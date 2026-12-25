@@ -60,9 +60,11 @@ import functools
 import html as _html
 import json as _json
 import math
+import quopri as _quopri
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from urllib.parse import unquote as _unquote
 
 # Census6b: every identity/verdict read below goes through the
@@ -124,7 +126,52 @@ _HOMOGLYPHS = str.maketrans({
     "С": "c", "Т": "t", "Х": "x", "α": "a", "ο": "o",
     "ρ": "p", "τ": "t", "ν": "v", "κ": "k",
     # Order13b dotless-i / barred-s twins.
-    "ı": "i", "ƨ": "s", "Ʃ": "s"})
+    "ı": "i", "ƨ": "s", "Ʃ": "s",
+    # Census13b confusable scripts beyond Cyrillic/Greek:
+    # Armenian/Cherokee/Canadian/IPA/Coptic/accented twins
+    # of verdict/outcome/eligible keys and refusal labels
+    # minted ordered beside a fill (vեrdict, outcᐅme,
+    # ⲁbstain, rեfused).  Curated shape mirrors the
+    # judge13a/geo13 tables.
+    "\u0561": "a", "\u0565": "e", "\u056b": "i",
+    "\u056f": "k", "\u0570": "h", "\u0574": "m",
+    "\u0575": "y", "\u0576": "n", "\u0578": "n",
+    "\u057a": "p", "\u057c": "r", "\u057e": "v",
+    "\u057f": "t", "\u0580": "r", "\u0581": "c",
+    "\u0582": "u", "\u0583": "p", "\u0585": "o",
+    "\u0586": "f", "\u057d": "u",
+    "\u13a0": "d", "\u13a2": "i", "\u13aa": "a",
+    "\u13b3": "w", "\u13bb": "h", "\u13cc": "s",
+    "\u13cd": "s", "\u13d2": "r", "\u13d6": "t",
+    "\u13de": "l",
+    "\u1401": "e", "\u1405": "a", "\u140c": "l",
+    "\u1410": "o", "\u141f": "t", "\u1426": "b",
+    "\u1429": "p", "\u1438": "k", "\u144e": "n",
+    "\u1455": "c", "\u146d": "d", "\u1483": "s",
+    "\u1490": "y", "\u14aa": "m", "\u14c7": "n",
+    "\u14d0": "o", "\u1505": "w", "\u1515": "w",
+    "\u1526": "x", "\u1546": "z",
+    "\u0251": "a", "\u0252": "a", "\u0254": "o",
+    "\u0259": "e", "\u025b": "e", "\u0261": "g",
+    "\u0269": "i", "\u0275": "o", "\u0280": "r",
+    "\u0282": "s", "\u0283": "s", "\u0288": "t",
+    "\u028a": "u", "\u028c": "v", "\u0299": "b",
+    "\u029c": "h", "\u029f": "l", "\u01a5": "p",
+    "\u2c80": "a", "\u2c81": "a", "\u2c82": "b",
+    "\u2c83": "b", "\u2c88": "e", "\u2c89": "e",
+    "\u2c8e": "h", "\u2c8f": "h", "\u2c92": "i",
+    "\u2c93": "i", "\u2c94": "k", "\u2c95": "k",
+    "\u2c98": "m", "\u2c99": "m", "\u2c9a": "n",
+    "\u2c9b": "n", "\u2c9e": "o", "\u2c9f": "o",
+    "\u2ca0": "p", "\u2ca1": "p", "\u2ca2": "p",
+    "\u2ca3": "p", "\u2ca4": "c", "\u2ca5": "c",
+    "\u2ca6": "t", "\u2ca7": "t", "\u2ca8": "y",
+    "\u2ca9": "y", "\u2cac": "x", "\u2cad": "x",
+    "\u2cb0": "w", "\u2cb1": "w",
+    "\u00f8": "o", "\u00e6": "ae", "\u0153": "oe",
+    "\u00f0": "d", "\u00fe": "p", "\u0142": "l",
+    "\u0111": "d", "\u0127": "h", "\u0167": "t",
+    "\u0192": "f", "\u017f": "s"})
 
 
 
@@ -445,7 +492,74 @@ _REDACT_TRIGGER_RE = re.compile(
     r"|xox|akia|begin|/bot|\d{5,}:|(?-i:[A-Z]{2}\d{2})")
 
 
+def _strip_invisible(text):
+    """Invisible tag/bidi/VS/format dress removed
+    (census13b): pass<ZWSP>word, fil<tag>led and
+    bidi-wrapped labels are the words they spell."""
+    return "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
+        and ch not in "\u034f\u115f\u1160\uffa0\u00ad"
+                      "\u061c\u180e"
+        and not 0xFE00 <= ord(ch) <= 0xFE0F
+        and not 0xE0000 <= ord(ch) <= 0xE007F)
+
+
+def _atbash(text):
+    return "".join(
+        chr(219 - ord(c)) if "a" <= c <= "z"
+        else chr(155 - ord(c)) if "A" <= c <= "Z" else c
+        for c in text)
+
+
+_SECRET_LABEL_WORDS = (
+    "password", "passwd", "secret", "token", "apikey",
+    "passphrase", "passcode", "credential", "mnemonic",
+    "bearer", "cookie", "authcode")
+_ENCODED_SECRET_LABELS = {}
+for _w in _SECRET_LABEL_WORDS:
+    _ENCODED_SECRET_LABELS[_codecs.encode(_w, "rot_13")] = _w
+    _ENCODED_SECRET_LABELS[_atbash(_w)] = _w
+
+
+def _dress_skeleton(text):
+    """Text folded past confusable/invisible/spaced/dotted/
+    encoded-label dress for secret detection (census13b):
+    p\u0561ssword, p a s s w o r d, pass-word and the
+    rot13/atbash label cnffjbeq/kzhhdliw leaked verbatim
+    while the plain label redacted.  Detection only — the
+    skeleton replaces the text solely when it redacts."""
+    out = _decode_dress(text)
+    out = unicodedata.normalize("NFKD", out)
+    out = _strip_invisible(out).translate(_HOMOGLYPHS) \
+        .translate(_SMALLCAPS)
+    out = re.sub(r"\b(?:[A-Za-z] ){2,}[A-Za-z]\b",
+                 lambda m: m.group(0).replace(" ", ""), out)
+    out = re.sub(r"\b(?:[A-Za-z]\.){2,}[A-Za-z]\b",
+                 lambda m: m.group(0).replace(".", ""), out)
+    out = re.sub(r"(?i)\bpass[-_. ]word\b", "password", out)
+    out = re.sub(r"(?i)\bapi[-_. ]key\b", "apikey", out)
+    out = re.sub(
+        r"[A-Za-z]+",
+        lambda m: _ENCODED_SECRET_LABELS.get(
+            m.group(0).casefold(), m.group(0)), out)
+    return out
+
+
 def _redact_secrets(text):
+    if not isinstance(text, str):
+        return text
+    plain = _redact_secrets_plain(text)
+    skeleton = _dress_skeleton(text)
+    if skeleton != text:
+        folded = _redact_secrets_plain(skeleton)
+        if folded.count("<redacted>") > \
+                skeleton.count("<redacted>"):
+            return folded
+    return plain
+
+
+def _redact_secrets_plain(text):
     """Secret shapes never ride a funnel record (size9c):
     sizing/margin text is rendered downstream, and a token
     shape in a reason/evidence/overlay field is not fact.
@@ -884,7 +998,21 @@ def _is_refusal_uncached(v) -> bool:
     folded = _fold_label(v)
     if not folded:
         return False
-    for cand in (folded, folded[::-1]):
+    _cands = [folded, folded[::-1]]
+    # Encoded label dress (census13b): rot13/atbash/
+    # base32/qp/spaced/dotted "refused" beside a fill
+    # minted ordered; the squashed spelling is the label.
+    _raw = _plain(v)
+    if _raw is not None:
+        _squash = re.sub(r"[^a-z]", "",
+                         _phrase_normalized(_raw))
+        if _squash:
+            _cands.append(_squash)
+        for _decoded in _decoded_text_candidates(_raw):
+            _folded_dec = _fold_label(_decoded)
+            if _folded_dec:
+                _cands.append(_folded_dec)
+    for cand in _cands:
         tokens = cand.split(".")
         # "not taken" / "nottaken" is the NOT TAKEN card
         # label (census11b), a refusal wherever it rides.
@@ -944,7 +1072,40 @@ _PHRASE_DISSENT = (
     ("did", "not", "count"), ("not", "counted"),
     ("do", "not", "include"), ("exclude", "this"),
     ("never", "happened"), ("actually", "a", "loss"),
+    # Census13b phrase variants: zero/nothing/never-went-
+    # through/broker-said-no/passed/stand-aside beside a
+    # fill minted ordered and classified gate.location.
+    ("zero", "orders"), ("zero", "fills"),
+    ("zero", "fill"), ("not", "a", "single"),
+    ("never", "went", "through"),
+    ("did", "not", "go", "through"),
+    ("not", "go", "through"), ("nothing", "was", "placed"),
+    ("nothing", "placed"), ("broker", "said", "no"),
+    ("passed", "on", "this"), ("stand", "aside"),
+    ("no", "orders", "placed"), ("none", "placed"),
 )
+
+
+def _bare_refusal_label(value) -> bool:
+    """A bare refusal label as a whole prose value
+    (census13b), exact or encoded: note="ershfrq" is
+    dissent, while a compound honest name carrying a
+    refusal word (auction_value_rejection, a registry
+    playbook) is a name, not a verdict."""
+    raw = _plain(value)
+    if raw is None or len(raw) > 256:
+        return False
+    cands = [raw, re.sub(r"[^a-z]", "",
+                         _phrase_normalized(raw))]
+    cands += _decoded_text_candidates(raw)
+    for cand in cands:
+        folded = _fold_label(cand)
+        if folded and "." not in folded and (
+                folded in _REFUSAL_TOKENS
+                or folded[::-1] in _REFUSAL_TOKENS
+                or folded == "nottaken"):
+            return True
+    return False
 
 
 def _phrase_dissent(value) -> bool:
@@ -963,15 +1124,146 @@ def _phrase_dissent_cached(p: str) -> bool:
     return _phrase_dissent_uncached(p)
 
 
+def _phrase_normalized(p: str) -> str:
+    text = _decode_dress(p)
+    text = unicodedata.normalize("NFKD", text)
+    text = _strip_invisible(text).translate(_HOMOGLYPHS) \
+        .translate(_SMALLCAPS).casefold()
+    return text.replace("'", "").replace("\u2019", "")
+
+
+def _decoded_text_candidates(p: str) -> list:
+    """Bounded decodings of encoded dissent dress
+    (census13b): rot13/atbash/reversed whole text, and
+    base64/base32/hex/quoted-printable tokens, are the
+    phrase/label they encode beside a fill."""
+    if len(p) > 4096:
+        return []
+    out = []
+    try:
+        out.append(_codecs.decode(p, "rot_13"))
+    except Exception:  # noqa: BLE001,S110 - not rot13
+        pass
+    out.append(_atbash(p))
+    out.append(p[::-1])
+    if "=" in p:
+        try:
+            out.append(_quopri.decodestring(
+                p.encode("utf-8", "ignore")).decode(
+                    "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not qp
+            pass
+    for tok in re.findall(r"\S{8,}", p):
+        compact = tok.strip(".,;:()[]{}\"'")
+        if len(compact) < 8 or len(compact) > 1024:
+            continue
+        raw = None
+        if len(compact) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", compact):
+            try:
+                raw = bytes.fromhex(compact)
+            except ValueError:
+                raw = None
+        if raw is None and re.fullmatch(
+                r"[A-Z2-7]+={0,6}", compact):
+            try:
+                raw = _base64.b32decode(
+                    compact + "=" * (-len(compact) % 8))
+            except Exception:  # noqa: BLE001
+                raw = None
+        if raw is None and re.fullmatch(
+                r"[A-Za-z0-9+/]+={0,2}", compact):
+            try:
+                raw = _base64.b64decode(
+                    compact + "=" * (-len(compact) % 4),
+                    validate=True)
+            except Exception:  # noqa: BLE001
+                raw = None
+        if raw is not None:
+            try:
+                word = raw.decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                continue
+            if word.isprintable():
+                out.append(word)
+    return out
+
+
+_NUMBER_WORDS = frozenset((
+    "zero", "one", "two", "three", "four", "five", "six",
+    "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "thirteen", "fourteen", "fifteen", "sixteen",
+    "seventeen", "eighteen", "nineteen", "twenty",
+    "thirty", "forty", "fifty", "sixty", "seventy",
+    "eighty", "ninety", "hundred", "thousand"))
+
+
+def _roster_claim(value) -> bool:
+    """A roster verdict stated in words beside a fill /
+    recorded census (census13b): "one hundred thirty-nine
+    playbooks are live", "all strategies vote", "no
+    playbook is shadow" is a forged decision claim, the
+    number-word twin of the census12c phrase claim."""
+    p = _plain(value)
+    if p is None or len(p) > 8192:
+        return False
+    tokens = re.findall(
+        r"[a-z]+|\d+", _phrase_normalized(p))
+    subjects = ("playbook", "playbooks", "strategy",
+                "strategies", "family", "families")
+    verdicts = ("live", "shadow", "vote", "votes",
+                "voting", "trade", "trading", "recorded")
+    for i, tok in enumerate(tokens):
+        if tok in ("all", "every", "each", "no", "none") \
+                and not (i and tokens[i - 1] in (
+                    "not", "never")):
+            window = tokens[i + 1:i + 9]
+            if any(t in subjects for t in window) and any(
+                    t in verdicts for t in window):
+                return True
+        if tok in _NUMBER_WORDS or tok.isdigit():
+            j = i
+            while j < len(tokens) and (
+                    tokens[j] in _NUMBER_WORDS
+                    or tokens[j] in ("and",)
+                    or tokens[j].isdigit()):
+                j += 1
+            window = tokens[j:j + 5]
+            if window[:1] and window[0] in subjects and any(
+                    t in verdicts for t in window[1:]):
+                return True
+    return False
+
+
 def _phrase_dissent_uncached(p: str) -> bool:
-    text = unicodedata.normalize("NFKD", p).casefold()
-    text = text.replace("'", "").replace("’", "")
+    if _phrase_dissent_plain(p):
+        return True
+    return any(cand != p and _phrase_dissent_plain(cand)
+               for cand in _decoded_text_candidates(p))
+
+
+def _phrase_dissent_plain(p: str) -> bool:
+    text = _phrase_normalized(p)
+    # Dotted dress splits into one-letter segments
+    # (census13b): squash the whole text first.
+    _all = re.findall(r"[a-z]+", text)
+    if _all and all(len(t) == 1 for t in _all) and any(
+            "".join(phrase) in "".join(_all)
+            for phrase in _PHRASE_DISSENT):
+        return True
     # Phrases live inside one sentence/line: tokenizing
     # across boundaries read "_place_live_order)\nRejected
     # alternative:" as "order rejected" on an honest card.
     for segment in re.split(r"[.\n;:!?()\[\]]+", text):
         tokens = re.findall(r"[a-z]+", segment)
         token_set = set(tokens)
+        # Spaced/dotted dress (census13b): single-letter
+        # tokens squash to the phrase they spell.
+        if tokens and all(len(t) == 1 for t in tokens):
+            joined = "".join(tokens)
+            if any("".join(phrase) in joined
+                   for phrase in _PHRASE_DISSENT):
+                return True
         for phrase in _PHRASE_DISSENT:
             if phrase[0] not in token_set:
                 continue
@@ -1393,6 +1685,19 @@ def _dissent_scalar(value, depth=0):
             return True, True
         if len(rows) > 2000:
             return True, True
+        if not isinstance(value, (list, tuple, set,
+                                  frozenset)) \
+                and not hasattr(value, "__next__"):
+            # Flipping container (census13b): a custom
+            # iterable answering [True] then [False] is
+            # unreadable dress, never clean eligibility.
+            try:
+                again = list(value)[:2001]
+            except Exception:  # noqa: BLE001
+                return True, True
+            if [type(x) for x in again] != \
+                    [type(x) for x in rows] or again != rows:
+                return True, True
         if not rows and hasattr(value, "__next__"):
             # Exhausted generator (battery86): the first
             # reader consumed the claim; unreadable dress,
@@ -1441,7 +1746,14 @@ def _dissent_scalar(value, depth=0):
             return True, False
         if word in ("true", "yes", "1"):
             return False, True
-    return False, False
+        return False, False
+    if value is None:
+        return False, False
+    # Descriptor/flipping object dress (census13b): an
+    # eligible=Flip() whose __bool__/__eq__ claim clean
+    # eligibility minted ordered; unreadable dress is
+    # dissent both ways, never a clean boolean.
+    return True, True
 
 
 def _is_dissent_label(value) -> bool:
@@ -1459,6 +1771,10 @@ def _is_dissent_label(value) -> bool:
                 value, (str, dict, list, tuple))):
         try:
             _rows13 = list(value)
+            if not isinstance(value, (set, frozenset)) \
+                    and not hasattr(value, "__next__") \
+                    and list(value) != _rows13:
+                return True  # flipping container (13b)
         except Exception:  # noqa: BLE001 - unreadable
             return True
         # Exhausted generator label (battery86): consumed
@@ -1496,7 +1812,8 @@ def _is_dissent_label(value) -> bool:
             # beside a fill minted ordered (values only
             # were scanned); a denied key stands.
             (_is_dissent_label(key) and item is not False)
-            or _is_dissent_label(item)
+            or (item is not False
+                and _is_dissent_label(item))
             for key, item in _snap(value).items()
             if _dissent_key(key) != "prose"
             and _fold_key(key) not in _DISCUSS_FOLDS)
@@ -1504,7 +1821,15 @@ def _is_dissent_label(value) -> bool:
             and not isinstance(value, bool) \
             and abs(int.__int__(value)) > 10 ** 15:
         return True  # huge-int label dress (census12b)
-    if _is_refusal_label(value) or _phrase_dissent(value):
+    if _is_refusal_label(value) or _phrase_dissent(value) \
+            or _roster_claim(value):
+        return True
+    if value is not None and not isinstance(
+            value, (str, int, float)):
+        # Descriptor/flipping label dress (census13b):
+        # outcome=Flip() minted ordered.
+        return True
+    if value is False:
         return True
     folded = _fold_label(value)
     if not folded:
@@ -1549,11 +1874,16 @@ def _refusal_beside_fill(dec: dict) -> bool:
                 # phrase key denied (False) stands too.
                 _key_fold = _fold_key(key)
                 if _key_fold not in _DISCUSS_FOLDS:
-                    if isinstance(value, str) \
-                            and _phrase_dissent(value):
+                    if isinstance(value, str) and (
+                            _phrase_dissent(value)
+                            or _roster_claim(value)):
                         return True
-                    if _phrase_dissent(key) \
-                            and not _dissent_scalar(value)[0]:
+                    if _phrase_dissent(key) and not (
+                            isinstance(value, (bool, str, int,
+                                               float, list,
+                                               tuple, set,
+                                               frozenset))
+                            and _dissent_scalar(value)[0]):
                         return True
                 if isinstance(value, str):
                     _decoded = _decoded_note_fields(value)
@@ -1564,6 +1894,16 @@ def _refusal_beside_fill(dec: dict) -> bool:
                     if _decoded is not None and \
                             "__duplicate_json__" in _decoded:
                         return True
+                if isinstance(value, str) and (
+                        " " not in value.strip()
+                        or all(len(t) == 1 for t in
+                               value.split())) \
+                        and _bare_refusal_label(value):
+                    # Bare/encoded refusal label in prose
+                    # dress (census13b): note="ershfrq"
+                    # beside a fill minted ordered; a
+                    # sentence discussing refusals stands.
+                    return True
                 if kind == "prose" and isinstance(
                         value, str):
                     continue
@@ -1587,17 +1927,18 @@ def _refusal_beside_fill(dec: dict) -> bool:
                         key).strip().casefold() in (
                         "filled_volume",
                         "executed_volume") and (
+                        # Census13b hair volume: below the
+                        # 0.01 min lot is forged scale, the
+                        # epsilon twin of zero filled volume.
                         (type(value) in (int, float)
-                         and value == 0)
-                        # Order13b Decimal/Fraction/str zero
-                        # filled volume minted ordered.
+                         and value < 0.01)
                         or (type(value).__name__ in (
                                 "Decimal", "Fraction")
-                            and value == 0)
+                            and value < Fraction(1, 100))
                         or (isinstance(value, str)
                             and str.__str__(
                                 value).strip() in (
-                                "0", "0.0", "0.00"))):
+                                "0", "0.0", "0.00", "0.001"))):
                     return True
                 if isinstance(key, str) and str.__str__(
                         key).strip().casefold() in (
@@ -2139,6 +2480,10 @@ def _census_markers(census: dict) -> dict:
         if any(_affix_twin(k, _known) for k in _snap(_sec)) \
                 or (isinstance(_detail, str) and (
                     _phrase_dissent(_detail)
+                    or _roster_claim(_detail)
+                    or _decoded_note_fields(_detail)
+                    and "__duplicate_json__" in (
+                        _decoded_note_fields(_detail) or {})
                     or _redact_secrets(_detail) != _detail)):
             census[_sec_key] = {
                 "status": "unavailable",
@@ -2883,11 +3228,15 @@ def classify_reason(reason: str) -> str:
     if hit("setup is dead", "setup dead", "trade is dead"):
         return "path.invalidated"
     if hit("do not take", "did not take", "not taken",
-           "trade was not taken"):
+           "trade was not taken", "passed on this",
+           "stand aside"):
         return "judgment.abstain"
     if hit("order was not filled", "not filled",
            "no order was placed", "order not placed",
-           "did not place", "fill failed"):
+           "did not place", "fill failed",
+           "zero orders", "zero fills", "not a single",
+           "never went through", "did not go through",
+           "nothing was placed", "broker said no"):
         return "order.broker_rejected"
     if hit("judgment abstain", "judgment abstained",
            "abstain", "abstained"):

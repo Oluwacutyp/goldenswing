@@ -66,7 +66,8 @@ _ORDINALS = {"first": 1, "second": 2, "third": 3,
              "seventh": 7, "eighth": 8, "ninth": 9}
 _NUM_WORD = "|".join(sorted(
     list(_ONES) + list(_TENS) + list(_ORDINALS)
-    + ["hundred", "thousand", "dozen", "score", "and"],
+    + ["hundred", "thousand", "dozen", "score", "and",
+       "a", "an"],
     key=len, reverse=True))
 
 # Adjectives a count claim hides behind (census9c/10c):
@@ -102,7 +103,16 @@ def _spelled_value(words: str):
         words.lower().strip(" -")) if w]
     if len(parts) == 1 and parts[0] in _ORDINALS:
         return None
-    for w in parts:
+    for i, w in enumerate(parts):
+        if w in ("a", "an"):
+            # "a hundred ..." is a count; a lone article
+            # before the noun is prose, not a claim.
+            if i + 1 < len(parts) and parts[i + 1] in (
+                    "hundred", "thousand", "dozen", "score"):
+                current += 1
+                seen = True
+                continue
+            return None
         if w in _ONES:
             current += _ONES[w]
         elif w in _ORDINALS:
@@ -310,6 +320,47 @@ _SMALL_CAPS = str.maketrans({
     "\u1d22": "z"})
 
 
+# Confusable scripts beyond Cyrillic/Greek (census13c):
+# Armenian/Cherokee/Canadian/IPA/Coptic twins of the noun
+# or count words fold to the claim a reader sees.
+_CONFUSABLES = str.maketrans({
+    "\u0561": "a", "\u0565": "e", "\u0578": "o",
+    "\u057d": "s", "\u13aa": "a", "\u13a0": "d",
+    "\u13b3": "w", "\u13c2": "h", "\u13ce": "s",
+    "\u13d2": "r", "\u13d4": "w", "\u13da": "s",
+    "\u13e2": "p", "\u13ec": "o", "\u13f4": "b",
+    "\u1438": "p", "\u142f": "e", "\u1431": "i",
+    "\u145e": "t", "\u1460": "o", "\u1455": "c",
+    "\u146d": "p", "\u148b": "r", "\u1490": "d",
+    "\u14c0": "n", "\u14c2": "i", "\u14c4": "o",
+    "\u14c7": "l", "\u14ed": "s", "\u14f0": "i",
+    "\u14f1": "o", "\u14f4": "s", "\u1516": "s",
+    "\u152d": "y", "\u154b": "r", "\u1555": "u",
+    "\u1559": "v", "\u0251": "a", "\u0254": "o",
+    "\u025b": "e", "\u026a": "i", "\u0262": "g",
+    "\u029c": "h", "\u0299": "b", "\u029f": "l",
+    "\u0274": "n", "\u0280": "r", "\u028f": "y",
+    "\u2c81": "a", "\u2c83": "b", "\u2c89": "e",
+    "\u2c8f": "h", "\u2c95": "k", "\u2c97": "l",
+    "\u2c99": "m", "\u2c9b": "n", "\u2c9f": "o",
+    "\u2ca3": "p", "\u2ca5": "c", "\u2ca7": "t",
+    "\u2ca9": "y", "\u2cad": "x", "\u2cb1": "w",
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03bf": "o", "\u03c1": "p",
+    "\u03c4": "t", "\u03c7": "x", "\u03b2": "b",
+    "\u03b8": "o", "\u03bb": "l", "\u03bc": "u",
+    "\u03c0": "n", "\u03c3": "o", "\u03c9": "w"})
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_DOTTED_LETTER_RE = re.compile(r"\b(?:[A-Za-z]\.){3,}[A-Za-z]\b")
 _PCT_U_RE = re.compile(r"%u([0-9a-fA-F]{4})")
 _PCT_RE = re.compile(r"%([0-9a-fA-F]{2})")
 _ESC_BIG_U_RE = re.compile(r"\\U([0-9a-fA-F]{8})")
@@ -359,21 +410,91 @@ def _normalized(text: str):
     if _SPACED_LETTER_RE.search(text):
         text = _SPACED_LETTER_RE.sub(
             lambda m: m.group(0).replace(" ", ""), text)
+    if _DOTTED_LETTER_RE.search(text):
+        # Dotted-letter noun (census13c).
+        text = _DOTTED_LETTER_RE.sub(
+            lambda m: m.group(0).replace(".", ""), text)
     if text.isascii():
         # NFKC + invisible/small-caps translates are the
         # identity on ASCII (perf21b).
         return text
+    folded = unicodedata.normalize(
+        "NFKD", text.translate(_INVISIBLE))
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M")
+        and not "\ufe00" <= ch <= "\ufe0f")
     return unicodedata.normalize(
-        "NFKC", text.translate(_INVISIBLE)).translate(
-        _SMALL_CAPS)
+        "NFKC", folded).translate(_SMALL_CAPS).translate(
+        _CONFUSABLES)
 
 
+@functools.lru_cache(maxsize=32)
 def _variants(text):
     """(text,) or (text, normalized): when normalization is
     the identity the second claim pass would re-find the
-    exact same claims and merge-dedupe them (perf21b)."""
+    exact same claims and merge-dedupe them (perf21b).
+    Encoded dissent (census13c) adds a decoded variant only
+    when its trigger spelling is present, so honest
+    surfaces keep the perf21b single pass."""
     norm = _normalized(text)
-    return (text,) if norm == text else (text, norm)
+    variants = [text] if norm == text else [text, norm]
+    lowered = norm.casefold()
+    if "cynloobxf" in lowered or "cynloobbx" in lowered:
+        variants.append(norm.translate(_ROT13))
+    if "kzzyllp" in lowered or "kzhhdliw" in lowered:
+        variants.append(norm.translate(_ATBASH))
+    if "skoobyalp" in lowered:
+        variants.append(norm[::-1])
+    if re.search(r"=[0-9A-Fa-f]{2}", norm):
+        variants.append(re.sub(
+            r"=([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), norm))
+    # Base64/base32/hex tokens decoding to a count claim:
+    # bounded token scan, only a decoded roster noun or
+    # digit run earns a variant.
+    # Alignment triggers for an encoded roster noun keep
+    # honest surfaces off the token decode scan entirely.
+    if not any(trigger in norm for trigger in (
+            "cGxheW", "BsYXli", "wbGF5Y", "ZmFtaW",
+            "GZhbW", "BmYW1p", "706c6179", "66616d69",
+            "OBWGC6", "MZQW22", "GMYSA4", "KBQXG4",
+            "OBQXG4")):
+        return tuple(variants)
+    for token in re.findall(r"[A-Za-z0-9+/=_-]{12,}", norm):
+        if not any(c.isdigit() for c in token):
+            continue
+        cands = []
+        if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+                and len(token) % 2 == 0:
+            try:
+                cands.append(bytes.fromhex(token))
+            except ValueError:
+                pass
+        padded = token.rstrip("=")
+        if len(padded) % 4 != 1:
+            try:
+                cands.append(base64.b64decode(
+                    padded + "=" * (-len(padded) % 4),
+                    altchars=b"-_", validate=False))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if re.fullmatch(r"[A-Z2-7]+", padded):
+            try:
+                cands.append(base64.b32decode(
+                    padded + "=" * (-len(padded) % 8)))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        for cand in cands:
+            try:
+                plain = cand.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if plain.isprintable() and (
+                    "playbook" in plain.casefold()
+                    or "famil" in plain.casefold()):
+                variants.append(norm.replace(token, plain))
+    return tuple(variants)
 
 
 def _merge_claims(*claim_lists):
@@ -625,6 +746,19 @@ _PHRASE_DISSENT_RE = re.compile(
     r"|\b(?:playbooks|strategies|setups|systems)\s+"
     r"(?:are|is)\s+all\s+(?:shadow|recorded[- ]only|"
     r"not\s+live|inactive|disabled)\b"
+    # Count+shadow and bare all-shadow (census13c): the
+    # honest count beside a shadow verdict still denies
+    # the live roster; "all live" stays honest.
+    r"|\b(?:\d+|one\s+hundred(?:\s+and)?\s+"
+    r"thirty[- ]nine|a\s+hundred(?:\s+and)?\s+"
+    r"thirty[- ]nine)\s+(?:playbooks?|strategies|"
+    r"setups|systems)\b[^.\n]{0,24}?\b(?<!no )"
+    r"(?<!not )(?<!never )(?:shadow|"
+    r"recorded[- ]only|not\s+live|disabled|inactive)\b"
+    r"|\b(?:all|every|each)\s+(?:playbooks?|strategies|"
+    r"setups|systems)\s+(?:all\s+)?(?:shadow|"
+    r"recorded[- ]only|disabled|inactive)\b"
+    r"|\bplaybooks\b[^.\n]{0,20}?,\s*all\s+shadow\b"
     r"|\b(?:no|none\s+of\s+the|not\s+one)\s+"
     r"(?:playbooks?|strategies|setups|systems|entries)\b"
     r"[^.\n]{0,30}?\b(?:live|trade|trades|trading|"
@@ -896,7 +1030,18 @@ def _count_test_functions(root):
         for node in stmts:
             if isinstance(node, (ast.FunctionDef,
                                  ast.AsyncFunctionDef)):
-                ns[node.name] = ("func", True, node, path)
+                decorators = {
+                    d.id if isinstance(d, ast.Name)
+                    else d.attr if isinstance(
+                        d, ast.Attribute) else ""
+                    for d in node.decorator_list}
+                if decorators & {"property",
+                                 "cached_property"}:
+                    # Descriptor dress (census13c): a
+                    # property test_ is not collected.
+                    ns[node.name] = ("other",)
+                else:
+                    ns[node.name] = ("func", True, node, path)
             elif isinstance(node, ast.ClassDef):
                 ns[node.name] = ("class", node, path)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -1163,6 +1308,12 @@ def _count_test_functions(root):
                                         set()).add(name)
                             expanded = True
                 if not expanded:
+                    if isinstance(node.target, ast.Name) \
+                            and node.target.id.startswith(
+                                "test_"):
+                        # for test_a in [lambda]: pass
+                        # collects (census13c).
+                        ns[node.target.id] = ("func", True)
                     _walk(node.body, ns, path)
                 _walk(node.orelse, ns, path)
 
@@ -1226,8 +1377,79 @@ def _count_test_functions(root):
                     stmt.value, ast.Constant) \
                     and type(stmt.value.value) is bool:
                 test_flag = stmt.value.value
+        # Dataclass dress (census13c): @dataclass mints
+        # __init__, so pytest skips the class exactly as
+        # an explicit __init__; init=False stands.
+        for dec in node.decorator_list:
+            dec_name = dec.id if isinstance(dec, ast.Name) \
+                else dec.attr if isinstance(
+                    dec, ast.Attribute) \
+                else dec.func.id if isinstance(
+                    dec, ast.Call) and isinstance(
+                        dec.func, ast.Name) \
+                else dec.func.attr if isinstance(
+                    dec, ast.Call) and isinstance(
+                        dec.func, ast.Attribute) else ""
+            if dec_name == "dataclass":
+                init_false = isinstance(dec, ast.Call) and any(
+                    kw.arg == "init" and isinstance(
+                        kw.value, ast.Constant)
+                    and kw.value.value is False
+                    for kw in dec.keywords)
+                if not init_false:
+                    has_init = True
+        # Metaclass dress (census13c): __new__ minting
+        # d['test_x'] / setattr(cls, 'test_x', ...) collects.
+        for kw in node.keywords:
+            if kw.arg == "metaclass" and isinstance(
+                    kw.value, ast.Name):
+                meta = _namespace(path).get(kw.value.id)
+                resolved_meta = _resolve_class(meta, path) \
+                    if meta else None
+                if resolved_meta is not None:
+                    for stmt in resolved_meta[0].body:
+                        if isinstance(stmt, (
+                                ast.FunctionDef,
+                                ast.AsyncFunctionDef)) and \
+                                stmt.name in (
+                                    "__new__", "__init__"):
+                            for sub in ast.walk(stmt):
+                                if isinstance(sub, ast.Assign):
+                                    for t in sub.targets:
+                                        if isinstance(
+                                                t, ast.Subscript) \
+                                                and isinstance(
+                                                    t.slice,
+                                                    ast.Constant) \
+                                                and isinstance(
+                                                    t.slice.value,
+                                                    str) and \
+                                                t.slice.value.startswith(
+                                                    "test_"):
+                                            methods.add(
+                                                t.slice.value)
+                                elif isinstance(sub, ast.Call) \
+                                        and isinstance(
+                                            sub.func, ast.Name) \
+                                        and sub.func.id == \
+                                        "setattr" and len(
+                                            sub.args) >= 2 \
+                                        and isinstance(
+                                            sub.args[1],
+                                            ast.Constant) \
+                                        and isinstance(
+                                            sub.args[1].value,
+                                            str) and \
+                                        sub.args[1].value.startswith(
+                                            "test_"):
+                                    methods.add(
+                                        sub.args[1].value)
         testcase = False
         for base_name, entry in _base_entries(node, path):
+            if base_name in ("Enum", "IntEnum", "StrEnum",
+                             "Flag", "IntFlag"):
+                # Enum dress (census13c): not collected.
+                has_init = True
             if base_name == "TestCase":
                 testcase = True
             if entry is None:
@@ -1235,6 +1457,33 @@ def _count_test_functions(root):
             resolved = _resolve_class(entry, path)
             if resolved is None:
                 continue
+            # __init_subclass__ dress (census13c): a base
+            # minting cls.test_x on subclasses collects
+            # that method on every subclass.
+            for stmt in resolved[0].body:
+                if isinstance(stmt, (ast.FunctionDef,
+                                     ast.AsyncFunctionDef)) \
+                        and stmt.name == "__init_subclass__":
+                    for sub in ast.walk(stmt):
+                        if isinstance(sub, ast.Assign):
+                            for t in sub.targets:
+                                if isinstance(
+                                        t, ast.Attribute) \
+                                        and t.attr.startswith(
+                                            "test_"):
+                                    methods.add(t.attr)
+                        elif isinstance(sub, ast.Call) \
+                                and isinstance(
+                                    sub.func, ast.Name) \
+                                and sub.func.id == "setattr" \
+                                and len(sub.args) >= 2 \
+                                and isinstance(
+                                    sub.args[1], ast.Constant) \
+                                and isinstance(
+                                    sub.args[1].value, str) \
+                                and sub.args[1].value.startswith(
+                                    "test_"):
+                            methods.add(sub.args[1].value)
             b_methods, _b_nested, b_init, b_flag, b_case = \
                 _class_facts(resolved[0], resolved[1], seen)
             methods |= b_methods
@@ -1422,6 +1671,18 @@ def _readme_census_errors(text, recorded, voting):
         r"|\bzero\s+families\s+(?:carry|carries)\s+"
         r"(?:decision\s+)?weight\b",
         text, re.IGNORECASE))
+    voting_claim = bool(re.search(
+        r"(?<!0 )(?<!zero )(?<!no )(?<!none )"
+        r"\b(?:playbooks|families|family)\s+"
+        r"(?:now\s+|all\s+)?vot(?:e|es|ing)\b"
+        r"(?!\s*:\s*(?:none|zero|0)\b)"
+        r"|\b(?:one|two|three|[1-9]\d*)\s+"
+        r"(?:families|family|playbooks)\s+vot\w*\b",
+        text, re.IGNORECASE))
+    if not voting and voting_claim:
+        errors.append(
+            "census: README claims a vote but no voting "
+            "family exists")
     if voting and none_votes:
         errors.append(
             "census: README says 'None votes' but voting "

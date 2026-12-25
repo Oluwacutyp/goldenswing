@@ -973,6 +973,16 @@ _KEY_CONFUSABLES = {
     "\u028c": "v", "\u0252": "a", "\u00e6": "a",
     "\u0250": "a", "\u025a": "e", "\u025c": "e",
     "\u0260": "g", "\u017f": "s", "\u0192": "f",
+    # Census13b Canadian/Cherokee counter twins
+    # (gate_fricti\u1410n / gate_friction\u13d6 read
+    # unclassified instead of risk.friction).
+    "\u140c": "l", "\u1410": "o", "\u141f": "t",
+    "\u1426": "b", "\u1429": "p", "\u1438": "k",
+    "\u144e": "n", "\u1455": "c", "\u146d": "d",
+    "\u1483": "s", "\u1490": "y", "\u14aa": "m",
+    "\u14c7": "n", "\u14d0": "o", "\u1505": "w",
+    "\u1526": "x", "\u1546": "z", "\u13cc": "s",
+    "\u13d6": "t", "\u13de": "l",
 }
 
 
@@ -1389,7 +1399,16 @@ _CENSUS12_FUNNEL_NAMES = (
     "_DISSENT_TRUE_KEYS", "_DISSENT_LABEL_KEYS",
     "_DISSENT_CODE_KEYS", "_DISSENT_PROSE_KEYS",
     "_SECRET_RE", "decision_bucket", "_phrase_dissent",
-    "_refusal_beside_fill", "_redact_secrets")
+    "_refusal_beside_fill", "_redact_secrets",
+    # Census13b: phrase vocab / fold tables / claim and
+    # restore helpers a callback cleared or rebound
+    # inside governing/announce dispatch.
+    "_PHRASE_DISSENT", "_HOMOGLYPHS", "_SMALLCAPS",
+    "_LEET", "_DISSENT_LABEL_CANON", "_roster_claim",
+    "_restore_canonical", "_fold_label", "_dissent_key",
+    "_is_refusal_label", "_dissent_scalar",
+    "_is_dissent_label", "_census_markers",
+    "classify_reason", "terminal_decision")
 _CENSUS12_RUNNER_NAMES = (
     "_decision_bucket", "_render_assessment",
     "_is_judgment_record")
@@ -1397,6 +1416,28 @@ _CENSUS12_RUNNER_NAMES = (
 
 def _census12_vocab_snapshot():
     from ..alerts import telegram as _tg
+    # Census13b TOCTOU pin: defaults/kwdefaults/code of
+    # the judging helpers and the runner class methods
+    # themselves — a callback swapping __code__ or
+    # MT5Runner._send_alert forged the next dispatch
+    # while the vocab snapshot stood clean.
+    _fns = []
+    for _mod, _names in (
+            (_funnel, _CENSUS12_FUNNEL_NAMES),
+            (None, _CENSUS12_RUNNER_NAMES)):
+        for _name in _names:
+            _fn = getattr(_mod, _name, None) if _mod \
+                else globals().get(_name)
+            if callable(_fn) and hasattr(_fn, "__code__"):
+                _fns.append((_fn, _fn.__defaults__,
+                             _fn.__kwdefaults__, _fn.__code__))
+    for _fn in (_tg.mirror_worthy,
+                globals().get("_redact_secret_dress"),
+                globals().get("_redact_text")):
+        if callable(_fn) and hasattr(_fn, "__code__"):
+            _fns.append((_fn, _fn.__defaults__,
+                         _fn.__kwdefaults__, _fn.__code__))
+    _cls = globals().get("MT5Runner")
     return {
         "funnel": {n: getattr(_funnel, n, None)
                    for n in _CENSUS12_FUNNEL_NAMES},
@@ -1405,6 +1446,19 @@ def _census12_vocab_snapshot():
         "mirror": _tg.mirror_worthy,
         "redact": globals().get("_redact_secret_dress"),
         "redact_text": globals().get("_redact_text"),
+        "fns": _fns,
+        "code_map": dict(getattr(
+            _funnel, "_CODE_TO_CATEGORY", {})),
+        "canonical": dict(getattr(
+            _funnel, "_CANONICAL_GLOBALS", {})),
+        "canonical_items": getattr(
+            _funnel, "_CANONICAL_ITEMS", None),
+        "class_methods": {
+            n: _cls.__dict__.get(n) for n in (
+                "_judgment_authority",
+                "_announce_assessment", "_send_alert",
+                "_order_outcome", "_order_snapshot")}
+        if _cls is not None else {},
     }
 
 
@@ -1419,6 +1473,39 @@ def _census12_vocab_restore(snap):
         globals()["_redact_secret_dress"] = snap["redact"]
     if snap["redact_text"] is not None:
         globals()["_redact_text"] = snap["redact_text"]
+    for _fn, _defaults, _kwdefaults, _code in snap.get(
+            "fns", []):
+        try:
+            _fn.__defaults__ = _defaults
+            _fn.__kwdefaults__ = _kwdefaults
+            _fn.__code__ = _code
+        except Exception:  # noqa: BLE001,S110 - pin best
+            pass
+    if snap.get("code_map") is not None:
+        _funnel._CODE_TO_CATEGORY = dict(snap["code_map"])
+    if snap.get("canonical"):
+        _funnel._CANONICAL_GLOBALS = dict(
+            snap["canonical"])
+        _funnel._CANONICAL_ITEMS = snap[
+            "canonical_items"]
+    _cls = globals().get("MT5Runner")
+    if _cls is not None:
+        for _name, _value in snap.get(
+                "class_methods", {}).items():
+            if _value is not None:
+                setattr(_cls, _name, _value)
+    # Poisoned label/phrase caches judge with the
+    # callback's vocab until cleared.
+    for _name in ("_fold_label_cached", "_token_ok",
+                  "_code_ok", "_is_refusal_cached",
+                  "_fold_key_cached",
+                  "_strip_affixes_cached",
+                  "_dissent_key_cached",
+                  "_phrase_dissent_cached",
+                  "_ts_parse_cached"):
+        _fn = getattr(_funnel, _name, None)
+        if _fn is not None and hasattr(_fn, "cache_clear"):
+            _fn.cache_clear()
 
 
 def _respelled_stop_attr(obj, canonical, *, stop_value):
@@ -12739,12 +12826,18 @@ class MT5Runner:
                 # recipients over a non-ordered record
                 # (census11b).  Phrase dissent in the text
                 # itself (census12b) never rides a TAKE.
+                # Phrase judged on the raw text too
+                # (census13b): redaction ate the base64
+                # phrase before the dissent check saw it.
+                _raw_phrase = _funnel._phrase_dissent(
+                    str.__str__(text))
                 text = _funnel._redact_secrets(_redact_text(
                     _redact_secret_dress(str.__str__(text))))
                 from ..alerts.telegram import mirror_worthy
                 _dec = _stored_get(record, "decision")
                 if mirror_worthy(text) and (
-                        _funnel._phrase_dissent(text)
+                        _raw_phrase
+                        or _funnel._phrase_dissent(text)
                         or not (
                             isinstance(_dec, dict)
                             and _decision_bucket(_dec)
@@ -42626,6 +42719,21 @@ class MT5Runner:
                     and _value is _stored_get(stats, _key):
                 continue  # exact top-level counter, above
             _folded = _fold_field_name(_key)
+            # Encoded counter key (census13b): rot13/b64
+            # gate_friction read unclassified, rot13
+            # executed read unclassified instead of
+            # corrupt taken evidence.
+            if isinstance(_key, str) and _folded not in \
+                    _syn_taken and _folded not in \
+                    _syn_refusal_codes:
+                for _cand in _funnel._decoded_text_candidates(
+                        _key):
+                    _cand_fold = _fold_field_name(_cand)
+                    if _cand_fold in _syn_taken or \
+                            _cand_fold in \
+                            _syn_refusal_codes:
+                        _folded = _cand_fold
+                        break
             # Affix/currency twins (census12b):
             # gate_friction2 / usd_gate_friction name the
             # refusal; executed2 / usd_executed are corrupt
@@ -42643,8 +42751,48 @@ class MT5Runner:
                 if _stripped == _folded:
                     break
                 _folded = _stripped
+            if _folded not in _syn_taken and _folded not in \
+                    _syn_refusal_codes and len(_folded) > 1:
+                # Affix-letter twin (census13b):
+                # gate_friction<cherokee-t> names the gate.
+                for _trim in (_folded[:-1], _folded[1:]):
+                    if _trim in _syn_taken or _trim in \
+                            _syn_refusal_codes:
+                        _folded = _trim
+                        break
             _count = _counter_value(_value)
-            if _count is None or _count <= 0:
+            if _count is None:
+                # Hair/junk nested counter (census13b):
+                # gate_friction=Fraction(1,2)/"1" nested
+                # read unclassified; a positive refusal
+                # counter names its gate, taken dress is
+                # corrupt.  Huge ints stay counter_invalid
+                # (census12b shape).
+                if type(_value) is int and \
+                        abs(_value) > 1_000_000_000:
+                    _invalid = True
+                    continue
+                _positive = (
+                    (type(_value) in (float, Decimal,
+                                      Fraction)
+                     and _value > 0
+                     and (type(_value) is not float
+                          or math.isfinite(_value)))
+                    or (isinstance(_value, str)
+                        and str.__str__(_value).strip()
+                        .replace(".", "", 1).isdigit()
+                        and float(str.__str__(
+                            _value).strip()) > 0))
+                if not _positive:
+                    continue
+                if _folded in _syn_taken or \
+                        _folded[::-1] in _syn_taken:
+                    _invalid = True
+                elif _folded in _syn_refusal_codes:
+                    _syn_refusals.append(
+                        _syn_refusal_codes[_folded])
+                continue
+            if _count <= 0:
                 continue
             if _folded in _syn_taken \
                     or _folded[::-1] in _syn_taken:
@@ -47643,11 +47791,13 @@ class MT5Runner:
         # text (census12b); phrase dissent under a TAKE
         # headline never mirrors to recipients (signals/
         # lifecycle only, no authority over a refusal).
+        _raw_phrase = _funnel._phrase_dissent(text)
         text = _funnel._redact_secrets(
             _redact_secret_dress(text))
         from ..alerts.telegram import mirror_worthy
         _mirror = mirror_worthy(
             text, has_chart=bool(chart_png or chart_pngs)) \
+            and not _raw_phrase \
             and not _funnel._phrase_dissent(text)
         for sender in list(self.senders):
             try:

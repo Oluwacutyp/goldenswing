@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import collections
+import collections.abc
 import functools
 import json
 import math
@@ -40,6 +42,8 @@ import tempfile
 import threading
 import time
 import unicodedata
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 from .finite import sanitize_finite
@@ -378,6 +382,22 @@ def _token_field_suffix(text: str, token: str) -> str:
         else f" (field one of {joined})"
 
 
+def _key_identity(key: str) -> str:
+    """Respelling identity of a state key (census13c):
+    case, separator, trailing-space/dot and confusable
+    twins of one count field are one key, never two
+    consumers reading two values."""
+    folded = unicodedata.normalize("NFKD", key)
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf"
+        and not "\ufe00" <= ch <= "\ufe0f")
+    folded = folded.translate(_SECRET_HOMOGLYPHS)
+    folded = re.sub(r"[-_ ]+", "_", folded.casefold())
+    return folded.strip("_. ")
+
+
 def _no_duplicate_keys(pairs, *, format_keys_as_absent=False):
     obj = {}
     seen = set()
@@ -388,7 +408,10 @@ def _no_duplicate_keys(pairs, *, format_keys_as_absent=False):
         # respelling trick risk guards already treat as
         # critical-field corruption.  Keys are identifiers —
         # invisible characters in one are corruption.
-        if _has_format_char(key):
+        if _has_format_char(key) or any(
+                "\ufe00" <= ch <= "\ufe0f"
+                or "\U000e0100" <= ch <= "\U000e01ef"
+                for ch in key):
             if format_keys_as_absent:
                 # Opt-in degrade (b46b): the forecast
                 # calibration loader validates field by field
@@ -402,9 +425,7 @@ def _no_duplicate_keys(pairs, *, format_keys_as_absent=False):
                 # keep the raise — this is never the default.
                 continue
             raise ValueError(f"JSON key has format characters {_echo(key)}")
-        # NFC is the identity on ASCII (perf17c).
-        folded = key if str.isascii(key) else \
-            unicodedata.normalize("NFC", key)
+        folded = _key_identity(key)
         if folded in seen:
             raise ValueError(f"duplicate JSON key {_echo(key)}")
         seen.add(folded)
@@ -657,7 +678,7 @@ def _check_wire_keys(value, seen=None) -> None:
         if isinstance(node, dict):
             seen.add(id(node))
             wire = set()
-            for key, sub in node.items():
+            for key, sub in dict.items(node):
                 # perf17c fast path: an exact ASCII str/int key
                 # is its own sanitize/wire/NFC spelling, so the
                 # encode+normalize+spelling-set dance below is
@@ -665,14 +686,17 @@ def _check_wire_keys(value, seen=None) -> None:
                 # respelled twin still collides: its slow-path
                 # folded spelling lands in the same wire set.
                 if type(key) is str and str.isascii(key):
-                    if _ASCII_FORMAT_RE.search(key):
+                    if _ASCII_FORMAT_RE.search(key) or any(
+                            "\ufe00" <= ch <= "\ufe0f"
+                            for ch in key):
                         raise ValueError(
                             f"state key has format characters {_echo(key)}")
-                    if key in wire:
+                    identity = _key_identity(key)
+                    if identity in wire:
                         raise ValueError(
                             f"duplicate JSON wire key {_echo(key)} after "
                             "key stringification")
-                    wire.add(key)
+                    wire.add(identity)
                     stack.append(sub)
                     continue
                 if type(key) is int:
@@ -680,11 +704,11 @@ def _check_wire_keys(value, seen=None) -> None:
                         raise ValueError(
                             "state integer past float magnitude")
                     name = str(key)
-                    if name in wire:
+                    if _key_identity(name) in wire:
                         raise ValueError(
                             f"duplicate JSON wire key {name!r} after "
                             "key stringification")
-                    wire.add(name)
+                    wire.add(_key_identity(name))
                     stack.append(sub)
                     continue
                 if isinstance(key, bool):
@@ -695,7 +719,9 @@ def _check_wire_keys(value, seen=None) -> None:
                             "state integer past float magnitude")
                     name = str(key)
                 elif isinstance(key, str):
-                    if any(_is_format_char(c) for c in key):
+                    if any(_is_format_char(c)
+                           or "\ufe00" <= c <= "\ufe0f"
+                           for c in key):
                         raise ValueError(
                             f"state key has format characters {_echo(key)}")
                     name = key
@@ -722,7 +748,7 @@ def _check_wire_keys(value, seen=None) -> None:
                     spellings.add("null")
                 elif isinstance(key, float):
                     spellings.add(json.dumps(key))
-                folded = {unicodedata.normalize("NFC", spelling)
+                folded = {_key_identity(spelling)
                           for spelling in spellings}
                 if folded & wire:
                     raise ValueError(
@@ -732,7 +758,16 @@ def _check_wire_keys(value, seen=None) -> None:
                 stack.append(sub)
         elif isinstance(node, (list, tuple, set, frozenset)):
             seen.add(id(node))
-            stack.extend(node)
+            if isinstance(node, list):
+                stack.extend(list.__getitem__(
+                    node, slice(100000)))
+            elif isinstance(node, tuple):
+                stack.extend(tuple.__getitem__(
+                    node, slice(100000)))
+            elif isinstance(node, frozenset):
+                stack.extend(frozenset.__iter__(node))
+            else:
+                stack.extend(set.__iter__(node))
 
 
 
@@ -780,6 +815,46 @@ _SECRET_HOMOGLYPHS = str.maketrans({
     "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
     "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
     "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+    # Armenian/Cherokee/Canadian/IPA/Coptic/small-caps
+    # twins (census13c), beyond the Cyrillic/Greek table.
+    "\u0561": "a", "\u0565": "e", "\u0578": "o",
+    "\u057d": "s", "\u0581": "g", "\u0582": "n",
+    "\u0531": "a", "\u0548": "o", "\u13aa": "a",
+    "\u13a0": "d", "\u13ac": "g", "\u13b3": "w",
+    "\u13c0": "g", "\u13c2": "h", "\u13c5": "b",
+    "\u13ce": "s", "\u13d2": "r", "\u13d4": "w",
+    "\u13d9": "v", "\u13da": "s", "\u13e2": "p",
+    "\u13e4": "g", "\u13ec": "o", "\u13f3": "y",
+    "\u13f4": "b", "\u13f8": "d", "\u13f9": "d",
+    "\u1438": "p", "\u142f": "e", "\u1431": "i",
+    "\u145e": "t", "\u1460": "o", "\u1455": "c",
+    "\u1456": "c", "\u146d": "p", "\u148b": "r",
+    "\u1490": "d", "\u14c0": "n", "\u14c2": "i",
+    "\u14c4": "o", "\u14c7": "l", "\u14ed": "s",
+    "\u14f0": "i", "\u14f1": "o", "\u14f4": "s",
+    "\u1516": "s", "\u152d": "y", "\u154b": "r",
+    "\u154c": "r", "\u1555": "u", "\u1557": "u",
+    "\u1559": "v", "\u155a": "v", "\u155b": "v",
+    "\u155c": "v", "\u155d": "v", "\u155e": "v",
+    "\u155f": "v", "\u0251": "a", "\u0254": "o",
+    "\u025b": "e", "\u026a": "i", "\u0262": "g",
+    "\u029c": "h", "\u0299": "b", "\u029f": "l",
+    "\u0274": "n", "\u0280": "r", "\u028f": "y",
+    "\u1d00": "a", "\u1d04": "c", "\u1d05": "d",
+    "\u1d07": "e", "\ua730": "f", "\u1d0a": "j",
+    "\u1d0b": "k", "\u1d0d": "m", "\u1d0f": "o",
+    "\u1d18": "p", "\u01eb": "q", "\ua731": "s",
+    "\u01b1": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u1d22": "z",
+    "\u2c81": "a", "\u2c83": "b", "\u2c89": "e",
+    "\u2c8f": "h", "\u2c95": "k", "\u2c97": "l",
+    "\u2c99": "m", "\u2c9b": "n", "\u2c9f": "o",
+    "\u2ca3": "p", "\u2ca5": "c", "\u2ca7": "t",
+    "\u2ca9": "y", "\u2cad": "x", "\u2cb1": "w",
+    "\u2c80": "a", "\u2c88": "e", "\u2c9e": "o",
+    "\u03b2": "b", "\u03b8": "o", "\u03bb": "l",
+    "\u03bc": "u", "\u03c0": "n", "\u03c3": "o",
+    "\u03c9": "w",
 })
 _SECRET_LEET = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
@@ -798,7 +873,7 @@ _SECRET_PLACEHOLDER = (
     r"[\"']?(?:<redacted>|\[redacted\]|redacted|\*{3,})"
     r"[\"']?(?![A-Za-z0-9])")
 _SECRET_TEXT_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:passphrase|passcode|password|"
+    r"(?i)(?<![A-Za-z0-9])[\"']?(?:passphrase|passcode|password|"
     r"pass[_\- ]?word|pass[_\- ]?code|"
     r"passwd|pwd|hmac|mnemonic|seed[_\- ]?phrase|"
     r"recovery[_\- ]?phrase|iban|cvv|otp|totp|"
@@ -806,7 +881,7 @@ _SECRET_TEXT_RE = re.compile(
     r"private[_\- ]?key|api[_\- ]?key|master[_\- ]?key|"
     r"signing[_\- ]?key|secret[_\- ]?key|access[_\- ]?code|"
     r"backup[_\- ]?code|recovery[_\- ]?code|authcode|"
-    r"keystore|(?<!fencing_)token|secret)"
+    r"keystore|(?<!fencing_)token|secret)[\"']?"
     r"\s*(?:[:=]|\b(?:is|was|are|were)\b\s*:?)\s*"
     r"(?:" + _SECRET_PLACEHOLDER
     + r"\s+(?=\S*\d)[A-Za-z0-9_\-]{12,}"
@@ -836,6 +911,117 @@ _SECRET_TEXT_RE = re.compile(
     # Spaced IBAN shape, labelled or bare (journal12c).
     r"|\b[A-Z]{2}\d{2}(?:[ ]\d{4}){3,}(?:[ ]\d{1,3})?\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+_ROT13_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+# Encoded-label triggers (census13c): a secret label in
+# rot13/atbash/reversed dress names the same secret; the
+# trigger scan keeps the journal hot path off full decodes.
+_ENCODED_LABELS = (
+    "cnffjbeq", "cnffcuenfr", "frperg", "gbxra", "xzhhdliw",
+    "kzhhdliw", "hvxivg", "glpvm", "drowssap", "esrev",
+    "terces", "nekot", "esahpssap", "edocssap")
+
+
+def _fold_secret_text(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf"
+        and not "\ufe00" <= ch <= "\ufe0f")
+    return unicodedata.normalize(
+        "NFKC", folded).translate(_SECRET_HOMOGLYPHS)
+
+
+@functools.lru_cache(maxsize=4096)
+def _secret_text_hit_cached(text: str) -> bool:
+    return _secret_text_hit_inner(text)
+
+
+def _secret_text_hit(text: str) -> bool:
+    if len(text) <= 128:
+        return _secret_text_hit_cached(text)
+    return _secret_text_hit_inner(text)
+
+
+def _secret_text_hit_inner(text: str) -> bool:
+    """Secret dress in any respelling (census13c):
+    confusable/accented/VS folding, then encoded variants
+    (rot13/atbash/reversed/spaced/dotted/url/entity/qp/
+    base64/base32/hex) judged by the same label regex."""
+    folded = _fold_secret_text(text)
+    if _SECRET_TEXT_RE.search(folded):
+        return True
+    lowered = folded.casefold()
+    variants = []
+    if any(label in lowered for label in _ENCODED_LABELS):
+        variants += [folded.translate(_ROT13_TABLE),
+                     folded.translate(_ATBASH_TABLE),
+                     folded[::-1]]
+    if re.search(r"\b(?:[A-Za-z] ){3,}[A-Za-z]\b", folded):
+        variants.append(re.sub(
+            r"\b(?:[A-Za-z] ){3,}[A-Za-z]\b",
+            lambda m: m.group(0).replace(" ", ""), folded))
+    if re.search(r"\b(?:[A-Za-z]\.){3,}[A-Za-z]\b", folded):
+        variants.append(folded.replace(".", ""))
+    if "%" in folded or "&#" in folded or re.search(
+            r"=[0-9A-Fa-f]{2}", folded):
+        decoded = re.sub(
+            r"&#x([0-9a-fA-F]+);",
+            lambda m: chr(int(m.group(1), 16))
+            if int(m.group(1), 16) <= 0x10FFFF
+            else m.group(0), folded)
+        decoded = re.sub(
+            r"&#([0-9]+);",
+            lambda m: chr(int(m.group(1)))
+            if int(m.group(1)) <= 0x10FFFF else m.group(0),
+            decoded)
+        decoded = re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"=([0-9A-Fa-f]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        variants.append(decoded)
+    for token in re.findall(r"[A-Za-z0-9+/=_-]{12,}", folded):
+        if not any(c.isdigit() for c in token):
+            continue
+        cands = []
+        if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+                and len(token) % 2 == 0:
+            try:
+                cands.append(bytes.fromhex(token))
+            except ValueError:
+                pass
+        padded = token.rstrip("=")
+        if len(padded) % 4 != 1:
+            try:
+                cands.append(base64.b64decode(
+                    padded + "=" * (-len(padded) % 4),
+                    altchars=b"-_", validate=False))
+            except (binascii.Error, ValueError):
+                pass
+        if re.fullmatch(r"[A-Z2-7]+", padded):
+            try:
+                cands.append(base64.b32decode(
+                    padded + "=" * (-len(padded) % 8)))
+            except (binascii.Error, ValueError):
+                pass
+        for cand in cands:
+            try:
+                plain = cand.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if plain.isprintable():
+                variants.append(plain)
+    return any(_SECRET_TEXT_RE.search(
+        _fold_secret_text(variant)) for variant in variants)
 
 
 def _decode_key_alias(text: str) -> str | None:
@@ -878,6 +1064,32 @@ def _decode_key_alias(text: str) -> str | None:
                 padded, altchars=b"-_", validate=False,
             ).decode("utf-8"))
         except (binascii.Error, ValueError, UnicodeDecodeError):
+            pass
+    # Rot13/atbash/reversed/base32 aliases (census13c).
+    # Only a candidate naming a secret is an alias: the
+    # unconditional rot13 of an honest key rot13s back,
+    # recursing _secret_key_name forever.
+    for cand in (text.translate(_ROT13_TABLE),
+                 text.translate(_ATBASH_TABLE), text[::-1]):
+        compact = re.sub(r"[^a-z0-9]", "", cand.casefold())
+        toks = [t for t in re.split(
+            r"[^a-z0-9]+", cand.casefold()) if t]
+        if any(t in _SECRET_TOKENS for t in toks) \
+                or compact in _SECRET_COMPOUNDS or any(
+                    compact.startswith(compound)
+                    or compact.endswith(compound)
+                    for compound in _SECRET_COMPOUNDS
+                    if compound != "nekot"):
+            candidates.append(cand)
+    if re.fullmatch(r"[A-Z2-7]+={0,6}", text) \
+            and len(text) >= 8:
+        try:
+            candidates.append(base64.b32decode(
+                text.rstrip("=")
+                + "=" * (-len(text.rstrip("=")) % 8),
+            ).decode("utf-8"))
+        except (binascii.Error, ValueError,
+                UnicodeDecodeError):
             pass
     for cand in candidates:
         if cand and cand != text and cand.isprintable() \
@@ -966,8 +1178,7 @@ def secret_bearing(value) -> bool:
                 placeholder = type(sub) is str \
                     and sub.strip().casefold() in (
                         "<redacted>", "[redacted]", "redacted")
-                if type(key) is str and _SECRET_TEXT_RE.search(
-                        key):
+                if type(key) is str and _secret_text_hit(key):
                     return True
                 if type(key) is str and _secret_key_name(key) \
                         and not placeholder \
@@ -1011,9 +1222,39 @@ def secret_bearing(value) -> bool:
             # Generator dress (census12c): cannot scan
             # without consuming it — fail closed.
             return True
-        elif isinstance(node, str) and _SECRET_TEXT_RE.search(
+        elif isinstance(node, str) and _secret_text_hit(
                 str.__str__(node)):
             return True
+        elif isinstance(node, (bytes, bytearray,
+                               memoryview)):
+            # Bytes dress (census13c): a secret in bytes
+            # nulled silently or rode an export whole.
+            try:
+                text = bytes(node).decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if _secret_text_hit(text):
+                return True
+        elif isinstance(node, collections.abc.Mapping):
+            # Mapping dress (census13c): UserDict and kin
+            # are not dicts and were never scanned.
+            try:
+                items = list(node.items())[:100000]
+            except Exception:  # noqa: BLE001 — fail closed
+                return True
+            stack.extend(
+                (sub, key_path) for _k, sub in items)
+            stack.extend(
+                (k, key_path) for k, _sub in items
+                if isinstance(k, str))
+            if any(isinstance(k, str)
+                   and _secret_key_name(str.__str__(k))
+                   for k, _sub in items):
+                return True
+        elif isinstance(node, collections.deque):
+            stack.extend(
+                (item, key_path)
+                for item in collections.deque.__iter__(node))
     return False
 
 
@@ -1242,6 +1483,15 @@ def atomic_write_text(path: str | Path, text: str,
             f"atomic_write_text text must be str, "
             f"got {type(text).__name__}")
     path = validate_state_path(path)
+    if _secret_text_hit(text):
+        # Text seam (census13c): secret dress persisted
+        # verbatim through atomic_write_text while the
+        # JSON seam refused it; one seam, one judgement.
+        # Honest metric/session fields and the redaction
+        # placeholder do not match the label regex.
+        raise ValueError(
+            "state text carries secret material; "
+            "refusing to persist it")
     parent_before = _parent_identity(path) \
         if _parent_before is ... else _parent_before
     _check_parent_unchanged(path, parent_before)
@@ -1325,9 +1575,114 @@ def atomic_write_text(path: str | Path, text: str,
             os.close(dir_fd)
 
 
+def _stored_plain(value, _depth=0, _seen=frozenset()):
+    """Exact stored shapes before sanitize (census13c): a
+    dict/list subclass claiming one count and storing
+    another persisted the claimed count; Mapping/deque/
+    bytes/Decimal/Fraction dress nulled the value whole.
+    Stored items/values are the record; exotic objects
+    (dates, numpy) pass to sanitize_finite untouched."""
+    if _depth > 64:
+        return value
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    if type(value) is Decimal:
+        if not value.is_finite():
+            return None
+        if value == value.to_integral_value() \
+                and abs(value) <= 10 ** 18:
+            return int(value)
+        out = float(value)
+        return out if math.isfinite(out) else None
+    if type(value) is Fraction:
+        if value.denominator == 1 \
+                and abs(value.numerator) <= 10 ** 18:
+            return value.numerator
+        out = value.numerator / value.denominator \
+            if abs(value.numerator).bit_length() <= 1024 \
+            and value.denominator.bit_length() <= 1024 \
+            else float("inf")
+        return out if math.isfinite(out) else None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        try:
+            text = bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return value
+        return text if text.isprintable() else value
+    if id(value) in _seen:
+        return None
+    seen = _seen | {id(value)}
+    if isinstance(value, dict):
+        if type(value).items is not dict.items:
+            # Serializer callback (journal11c): an items()
+            # override swapping the publish parent must
+            # still run under the parent-identity check
+            # and refuse there; its claimed items are
+            # never judged, stored items are.
+            try:
+                list(value.items())
+            except Exception:  # noqa: BLE001, S110 — stored wins
+                pass
+        return {
+            _stored_plain(k, _depth + 1, seen)
+            if isinstance(k, (str, int, float, bool))
+            or k is None else k:
+            _stored_plain(v, _depth + 1, seen)
+            for k, v in dict.items(value)}
+    if isinstance(value, collections.abc.Mapping):
+        try:
+            items = list(value.items())
+        except Exception:  # noqa: BLE001 — sanitize nulls
+            return value
+        return {
+            k: _stored_plain(v, _depth + 1, seen)
+            for k, v in items}
+    if isinstance(value, list):
+        if type(value).__iter__ is not list.__iter__:
+            try:
+                list(value)
+            except Exception:  # noqa: BLE001, S110 — stored wins
+                pass
+        return [_stored_plain(v, _depth + 1, seen)
+                for v in list.__getitem__(
+                    value, slice(100000))]
+    if isinstance(value, tuple):
+        return [_stored_plain(v, _depth + 1, seen)
+                for v in tuple.__getitem__(
+                    value, slice(100000))]
+    if isinstance(value, (set, frozenset)):
+        items = list(frozenset.__iter__(value)) \
+            if isinstance(value, frozenset) \
+            else list(set.__iter__(value))
+        return [_stored_plain(v, _depth + 1, seen)
+                for v in sorted(items, key=repr)]
+    if isinstance(value, collections.deque):
+        return [_stored_plain(v, _depth + 1, seen)
+                for v in collections.deque.__iter__(value)]
+    return value
+
+
 def atomic_write_json(path: str | Path, obj, **kw) -> None:
     """Atomic strict-JSON write: non-finite -> null, always.
     Secret-bearing state refuses at the seam (journal11c)."""
+    # Serializer callbacks (census13c): a custom encoder
+    # class minted secret/false-count JSON the pre-scan
+    # never saw; formatting kwargs only, default=str the
+    # one producer shape (judgment_thesis).
+    if set(kw) - {"allow_nan", "indent", "sort_keys",
+                  "separators", "ensure_ascii", "default",
+                  "cls"} or kw.get("cls") not in (
+                      None, json.JSONEncoder) \
+            or kw.get("default") not in (None, str):
+        raise TypeError(
+            "atomic_write_json serializer kwargs are "
+            "formatting-only (no custom encoder/default)")
     kw.setdefault("allow_nan", False)
     # Capture before any serializer callback can run
     # (journal11c): a dict/str subclass swapping the parent
@@ -1339,13 +1694,17 @@ def atomic_write_json(path: str | Path, obj, **kw) -> None:
         raise ValueError(
             "state carries secret material; refusing to "
             "persist it")
-    plain = sanitize_finite(obj)
+    plain = sanitize_finite(_stored_plain(obj))
     if secret_bearing(plain):
         raise ValueError(
             "state carries secret material; refusing to "
             "persist it")
     text = json.dumps(plain, **kw)
-    if secret_bearing(plain):
+    if loads_state_json(text) != plain:
+        raise ValueError(
+            "state serialization diverged from the "
+            "scanned record; refusing to persist it")
+    if secret_bearing(plain) or _secret_text_hit(text):
         raise ValueError(
             "state carries secret material; refusing to "
             "persist it")
@@ -1489,7 +1848,7 @@ def append_jsonl(path: str | Path, record: dict, *,
     # ensure_ascii: a surrogate that survived sanitization
     # (via ``default=str`` on an exotic value) is \uXXXX-escaped
     # on disk, never raw bytes a strict reader chokes on.
-    plain = sanitize_finite(record)
+    plain = sanitize_finite(_stored_plain(record))
     if secret_bearing(plain):
         raise ValueError(
             "journal record carries secret material; "
@@ -1497,6 +1856,10 @@ def append_jsonl(path: str | Path, record: dict, *,
     line = json.dumps(plain, allow_nan=False,
                       ensure_ascii=True,
                       default=default) + "\n"
+    if loads_state_json(line) != plain:
+        raise ValueError(
+            "journal serialization diverged from the "
+            "scanned record; refusing to persist it")
     if default is not None and secret_bearing(
             json.loads(line)):
         # Serializer callback (journal12c): default= returning

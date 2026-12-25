@@ -31,12 +31,17 @@ every registered playbook is config-manageable.
 from __future__ import annotations
 
 import abc
+import base64
+import binascii
 import codecs
 import copy
+import html
+import quopri
 import re
 import sys
 import threading
 import unicodedata
+import urllib.parse
 import weakref
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -590,7 +595,58 @@ def _canonical_tokens(raw: list) -> list:
             and not _INDEX_TOKEN_RE.fullmatch(t)]
 
 
-def _vocabulary_keys(name) -> frozenset:
+def _atbash(text: str) -> str:
+    return "".join(
+        chr(ord("a") + ord("z") - ord(c))
+        if "a" <= c <= "z" else c for c in text)
+
+
+def _decoded_identities(name: str) -> tuple:
+    """Snake-case identities an encoded name decodes to
+    (census13a): atbash / base64 / base32 / hex spellings
+    of qm_m5 or hot_scalp declared as second census
+    entries beside rot13/reversed (round10).  Only a
+    decoding that is itself a snake_case identity with
+    an underscore claims anything — honest names whose
+    bytes happen to decode to junk claim nothing."""
+    out = []
+    squashed = name.replace("_", "")
+    candidates = [name, squashed]
+    if len(name) > 6:
+        candidates.append(name[1:])
+    for cand in candidates:
+        raw = None
+        try:
+            if len(cand) >= 6 and len(cand) % 2 == 0 and all(
+                    c in "0123456789abcdef" for c in cand):
+                raw = bytes.fromhex(cand)
+            elif len(cand) >= 6 and all(
+                    c.isalnum() for c in cand):
+                padded = cand + "=" * (-len(cand) % 4)
+                raw = base64.b64decode(
+                    padded, validate=False)
+                text = raw.decode("ascii", "strict")
+                if not _NAME_RE.fullmatch(text) \
+                        or "_" not in text:
+                    raw = base64.b32decode(
+                        cand.upper()
+                        + "=" * (-len(cand) % 8))
+        except (ValueError, binascii.Error,
+                UnicodeDecodeError):
+            raw = None
+        if raw is None:
+            continue
+        try:
+            text = raw.decode("ascii", "strict")
+        except UnicodeDecodeError:
+            continue
+        if _NAME_RE.fullmatch(text) and "_" in text \
+                and text != name and text not in out:
+            out.append(text)
+    return tuple(out)
+
+
+def _vocabulary_keys(name, _depth: int = 0) -> frozenset:
     """Canonical identities a name claims, respellings
     folded (compound / plural / reversed-token / synonym /
     stem / small-caps / rot13 / reversed-string, plus
@@ -614,7 +670,7 @@ def _vocabulary_keys(name) -> frozenset:
         _stem_token(t, last=i == len(raw) - 1)
         for i, t in enumerate(raw))
              if t not in _WRAPPER_TOKENS]
-    return frozenset({
+    keys = {
         folded,
         "".join(raw),
         "".join(tokens),
@@ -623,8 +679,23 @@ def _vocabulary_keys(name) -> frozenset:
         "_".join(sorted(tokens)),
         "_".join(sorted(plain)),
         codecs.encode(folded, "rot_13"),
+        _atbash(folded),
         folded[::-1],
-    })
+        # Encodings OF the identity (census13a): a
+        # lowercase snake name cannot carry base64 case,
+        # so the twin is caught from the declared side —
+        # cw1fbtu is qm_m5's base64 wearing snake_case.
+        base64.b64encode(folded.encode()).decode()
+        .rstrip("=").lower(),
+        base64.b32encode(folded.encode()).decode()
+        .rstrip("=").lower(),
+        folded.encode().hex(),
+        "x" + folded.encode().hex(),
+    }
+    if _depth < 2:
+        for decoded in _decoded_identities(folded):
+            keys |= _vocabulary_keys(decoded, _depth + 1)
+    return frozenset(keys)
 
 
 _RESERVED_VOCAB: frozenset = frozenset(
@@ -658,19 +729,196 @@ _DISSENT_PHRASES = (
     ("is", "disabled"), ("playbook", "disabled"),
     ("disabled", "playbook"), ("trading", "disabled"),
     ("is", "not", "live"), ("never", "trade"),
-    ("never", "route"))
+    ("never", "route"),
+    # Variants (census13a): the same dissent in other
+    # plain words declared live beside the flag.
+    ("currently", "disabled"), ("now", "disabled"),
+    ("remains", "disabled"), ("kept", "disabled"),
+    ("still", "disabled"), ("must", "not", "trade"),
+    ("must", "not", "route"), ("cannot", "trade"),
+    ("can", "not", "trade"), ("should", "not", "trade"),
+    ("may", "not", "trade"), ("will", "not", "trade"),
+    ("never", "to", "trade"), ("no", "trading"),
+    ("not", "trading"), ("trading", "prohibited"),
+    ("trading", "forbidden"), ("orders", "forbidden"),
+    ("orders", "prohibited"), ("no", "orders"),
+    ("observe", "only"), ("paper", "only"),
+    ("not", "for", "live"), ("switched", "off"),
+    ("turned", "off"), ("kill", "switch", "on"),
+    ("do", "not", "enable"), ("never", "enable"),
+    ("setup", "is", "off"), ("playbook", "is", "off"),
+    ("live", "trading", "off"), ("trading", "is", "off"),
+    ("forbidden", "to", "trade"),
+    ("prohibited", "from", "trading"),
+    ("prohibited", "to", "trade"))
 _NEGATORS = frozenset({"not", "never", "no"})
 
+#: Confusable folding beyond the prior tables
+#: (census13a): Armenian / Cherokee / Canadian / IPA /
+#: Coptic / Greek / Cyrillic lookalikes and accented
+#: letters wore dissent and secret prose past the
+#: [a-z] word scan ("shádow ónly", "shadօw only",
+#: "sécret key ...").  Curated per script family, not
+#: full Unicode confusables.txt.
+_CONFUSABLE_FOLD = str.maketrans({
+    # Armenian
+    "ա": "a", "բ": "b", "գ": "g", "դ": "d", "ե": "e",
+    "զ": "z", "է": "e", "ը": "e", "թ": "t", "ժ": "zh",
+    "ի": "i", "լ": "l", "խ": "x", "ծ": "c", "կ": "k",
+    "հ": "h", "ձ": "dz", "ղ": "gh", "ճ": "ch", "մ": "m",
+    "յ": "y", "ն": "n", "շ": "sh", "ո": "o", "չ": "ch",
+    "պ": "p", "ջ": "j", "ռ": "r", "ս": "s", "վ": "v",
+    "տ": "t", "ր": "r", "ց": "c", "ւ": "w", "փ": "p",
+    "ք": "q", "օ": "o", "ֆ": "f",
+    # Cherokee (glyph lookalikes)
+    "Ꭰ": "a", "Ꭱ": "e", "Ꭲ": "i", "Ꭳ": "o", "Ꭴ": "u",
+    "Ꭵ": "v", "Ꭶ": "ga", "Ꭷ": "ka", "Ꭸ": "ge",
+    "Ꭹ": "gi", "Ꭺ": "go", "Ꭻ": "gu", "Ꭼ": "gv",
+    "Ꭽ": "ha", "Ꭾ": "he", "Ꭿ": "hi", "Ꮀ": "ho",
+    "Ꮁ": "hu", "Ꮂ": "hv", "Ꮃ": "la", "Ꮄ": "le",
+    "Ꮅ": "li", "Ꮆ": "lo", "Ꮇ": "lu", "Ꮈ": "lv",
+    "Ꮉ": "ma", "Ꮊ": "me", "Ꮋ": "mi", "Ꮌ": "mo",
+    "Ꮍ": "mu", "Ꮎ": "na", "Ꮏ": "hna", "Ꮐ": "nah",
+    "Ꮑ": "ne", "Ꮒ": "ni", "Ꮓ": "no", "Ꮔ": "nu",
+    "Ꮕ": "nv", "Ꮖ": "qua", "Ꮗ": "que", "Ꮘ": "qui",
+    "Ꮙ": "quo", "Ꮚ": "quu", "Ꮛ": "quv", "Ꮜ": "sa",
+    "Ꮝ": "s", "Ꮞ": "se", "Ꮟ": "si", "Ꮠ": "so",
+    "Ꮡ": "su", "Ꮢ": "sv", "Ꮣ": "da", "Ꮤ": "ta",
+    "Ꮥ": "de", "Ꮦ": "te", "Ꮧ": "di", "Ꮨ": "ti",
+    "Ꮩ": "do", "Ꮪ": "du", "Ꮫ": "dv", "Ꮬ": "dla",
+    "Ꮭ": "tla", "Ꮮ": "tle", "Ꮯ": "tli", "Ꮰ": "tlo",
+    "Ꮱ": "tlu", "Ꮲ": "tlv", "Ꮳ": "tsa", "Ꮴ": "tse",
+    "Ꮵ": "tsi", "Ꮶ": "tso", "Ꮷ": "tsu", "Ꮸ": "tsv",
+    "Ꮹ": "wa", "Ꮺ": "we", "Ꮻ": "wi", "Ꮼ": "wo",
+    "Ꮽ": "wu", "Ꮾ": "wv", "Ꮿ": "ya", "Ᏸ": "ye",
+    "Ᏹ": "yi", "Ᏺ": "yo", "Ᏻ": "yu", "Ᏼ": "yv",
+    # Canadian syllabics
+    "ᐁ": "e", "ᐃ": "i", "ᐅ": "o", "ᐊ": "a", "ᐯ": "pe",
+    "ᐱ": "pi", "ᐳ": "po", "ᐸ": "pa", "ᑌ": "te",
+    "ᑎ": "ti", "ᑐ": "to", "ᑕ": "ta", "ᑫ": "ke",
+    "ᑭ": "ki", "ᑯ": "ko", "ᑲ": "ka", "ᒉ": "ce",
+    "ᒋ": "ci", "ᒍ": "co", "ᒐ": "ca", "ᒣ": "me",
+    "ᒥ": "mi", "ᒧ": "mo", "ᒪ": "ma", "ᓀ": "ne",
+    "ᓂ": "ni", "ᓄ": "no", "ᓇ": "na", "ᓭ": "se",
+    "ᓯ": "si", "ᓱ": "so", "ᓴ": "sa", "ᔦ": "ye",
+    "ᔨ": "yi", "ᔪ": "yo", "ᔭ": "ya", "ᕃ": "re",
+    "ᕆ": "ri", "ᕈ": "ro", "ᕋ": "ra",
+    # IPA / phonetic
+    "ɑ": "a", "ɐ": "a", "ɒ": "o", "ə": "e", "ɛ": "e",
+    "ɪ": "i", "ʊ": "u", "ʌ": "v", "ɔ": "o", "ɡ": "g",
+    "ʃ": "sh", "ʒ": "zh", "ð": "d", "θ": "th",
+    "ŋ": "n", "ɾ": "r", "ʁ": "r", "ɦ": "h", "ɘ": "e",
+    "ɵ": "o", "ɤ": "o", "ɯ": "u", "ɰ": "w", "ʍ": "w",
+    "ɥ": "y", "ʏ": "y", "æ": "ae", "œ": "oe",
+    "ø": "o", "đ": "d", "ł": "l", "þ": "th",
+    # Coptic
+    "ⲁ": "a", "ⲃ": "b", "ⲅ": "g", "ⲇ": "d", "ⲉ": "e",
+    "ⲍ": "z", "ⲏ": "e", "ⲑ": "th", "ⲓ": "i", "ⲕ": "k",
+    "ⲗ": "l", "ⲙ": "m", "ⲛ": "n", "ⲟ": "o", "ⲡ": "p",
+    "ⲣ": "r", "ⲥ": "s", "ⲧ": "t", "ⲩ": "y", "ⲫ": "ph",
+    "ⲭ": "kh", "ⲯ": "ps", "ⲱ": "o", "ϣ": "sh",
+    "ϥ": "f", "ϧ": "h", "ϩ": "h", "ϫ": "j",
+    "ϭ": "ch", "ϯ": "ti",
+    # Greek / Cyrillic lookalikes
+    "α": "a", "ε": "e", "ι": "i", "ο": "o", "ρ": "p",
+    "τ": "t", "υ": "u", "χ": "x", "ω": "w", "ν": "v",
+    "κ": "k", "μ": "u", "π": "n", "а": "a", "е": "e",
+    "о": "o", "р": "p", "с": "c", "у": "y", "х": "x",
+    "і": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d",
+    "к": "k", "м": "m", "н": "h", "т": "t", "в": "b",
+    "г": "r", "з": "3", "л": "n", "п": "n", "ф": "o",
+    "ц": "u", "ч": "4", "ш": "w", "щ": "w", "ъ": "b",
+    "ы": "b", "ь": "b", "э": "e", "ю": "io", "я": "r",
+})
+_LEET_DIGIT_RE = re.compile(r"(?<=[a-z])[0-9](?=[a-z])")
 
-def _phrase_dissent(text) -> bool:
+
+def _fold_text(text: str) -> str:
+    """Prose folded to its plain reading (census13a):
+    NFKC (fullwidth), casefold, confusable scripts,
+    diacritics and invisible VS/tag/bidi marks stripped,
+    leet digits between letters read as letters."""
+    # Translate before casefold too: Cherokee capitals
+    # casefold to a different block than the table.
+    folded = unicodedata.normalize(
+        "NFKC", text).translate(_CONFUSABLE_FOLD)
+    folded = folded.casefold().translate(_SMALL_CAPS)
+    folded = folded.translate(_CONFUSABLE_FOLD)
+    folded = unicodedata.normalize("NFKD", folded)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Mn", "Me", "Cf"))
+    return _LEET_DIGIT_RE.sub(
+        lambda m: m.group().translate(_LEET), folded)
+
+
+def _decoded_texts(text: str) -> tuple:
+    """Bounded decodings of dressed prose (census13a):
+    entity / url / quoted-printable whole-text, plus
+    base64 / base32 / hex tokens.  Protective only —
+    a decoding is judged for dissent/secrets, never
+    trusted as the declaration."""
+    out = []
+    for cand in (html.unescape(text),
+                 urllib.parse.unquote(text)):
+        if cand != text:
+            out.append(cand)
+    if "=" in text:
+        try:
+            cand = quopri.decodestring(
+                text.encode("ascii", "ignore")).decode(
+                    "utf-8", "ignore")
+            if cand and cand != text:
+                out.append(cand)
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for token in re.findall(r"[A-Za-z0-9+/=_-]{6,}", text)[:64]:
+        decoders = []
+        if len(token) % 2 == 0 and all(
+                c in "0123456789abcdefABCDEF"
+                for c in token):
+            decoders.append(
+                lambda t=token: bytes.fromhex(t))
+        decoders.append(lambda t=token: base64.b64decode(
+            t + "=" * (-len(t) % 4), validate=False))
+        decoders.append(lambda t=token: base64.b32decode(
+            t.rstrip("=").upper()
+            + "=" * (-len(t.rstrip("=")) % 8)))
+        for decode in decoders:
+            try:
+                cand = decode().decode("utf-8", "strict")
+            except (ValueError, binascii.Error,
+                    UnicodeDecodeError):
+                continue
+            if cand.isprintable() and " " in cand \
+                    and cand not in out:
+                out.append(cand)
+    return tuple(out)
+
+
+def _phrase_dissent(text, _depth: int = 0) -> bool:
     if type(text) is not str:
         return False
-    words = re.findall(
-        r"[a-z0-9]+",
-        text.casefold().replace("n't", " not"))
+    folded = _fold_text(text).replace(
+        "can't", "cannot").replace(
+            "won't", "will not").replace("n't", " not")
+    words = re.findall(r"[a-z0-9]+", folded)
     if " ".join(words) in ("disabled", "shadow", "off",
                            "killed", "halted"):
         return True
+    # Compound dress: an invisible mark or missing
+    # space fuses the phrase into one word.
+    if any(w in ("shadowonly", "observeonly",
+                 "paperonly", "donottrade", "donotroute")
+           for w in words):
+        return True
+    # Spaced dress: single letters are one word wearing
+    # spaces ("s h a d o w o n l y").
+    if len(words) >= 4 and all(len(w) == 1 for w in words):
+        joined = "".join(words)
+        for phrase in _DISSENT_PHRASES:
+            if "".join(phrase) in joined:
+                return True
     for phrase in _DISSENT_PHRASES:
         width = len(phrase)
         for i in range(len(words) - width + 1):
@@ -684,7 +932,28 @@ def _phrase_dissent(text) -> bool:
                     for w in words[max(0, i - 3):i]):
                 continue
             return True
+    if _depth < 2:
+        # Encoded dissent: rot13 / atbash / reversed /
+        # entity / url / qp / base64 / base32 / hex.
+        variants = [codecs.encode(folded, "rot_13"),
+                    _atbash(folded), folded[::-1]]
+        variants.extend(_decoded_texts(text))
+        if any(_phrase_dissent(v, _depth + 1)
+               for v in variants if v != text):
+            return True
     return False
+
+
+def _secret_dressed(text: str) -> bool:
+    """Secret prose in confusable/invisible/encoded
+    dress (census13a) is the same leak as plain."""
+    if secret_shaped(text):
+        return True
+    folded = _fold_text(text)
+    if folded != text and secret_shaped(folded):
+        return True
+    return any(secret_shaped(v)
+               for v in _decoded_texts(text))
 
 
 def _clean_text(value, *, limit: int) -> bool:
@@ -697,7 +966,7 @@ def _clean_text(value, *, limit: int) -> bool:
     refused the same way (census12a)."""
     return type(value) is str and bool(value.strip()) \
         and len(value) <= limit \
-        and not secret_shaped(value) \
+        and not _secret_dressed(value) \
         and not _phrase_dissent(value) \
         and all(32 <= ord(ch) != 127
                 and unicodedata.category(ch) not in
@@ -869,7 +1138,132 @@ def _declaration_vocab_snapshot():
     if kill is not None:
         specs.extend((kill, attr, "exact")
                      for attr in _KILL_VOCAB_EXACT)
+    # Unpinned vocabularies/helpers (census13a): a
+    # construction callback rebinding _DISSENT_PHRASES
+    # (or _SPEC_FIELDS, the fold table, a route helper)
+    # poisoned every later declaration while the pinned
+    # vocabularies read clean.
+    specs.extend((own, attr, "exact") for attr in (
+        "_DISSENT_PHRASES", "_NEGATORS", "_CONFUSABLE_FOLD",
+        "_LEET_DIGIT_RE", "_CLOCK_TOKEN_RE",
+        "_INDEX_TOKEN_RE", "_DIGIT_STEM_RE", "_SPEC_FIELDS",
+        "_atbash", "_decoded_identities", "_fold_text",
+        "_decoded_texts", "_secret_dressed",
+        "_flatten_bounded", "_hunting_cell_ok", "_junk",
+        "_register_spec_pin",
+        "_declaration_vocab_snapshot",
+        "_integrity_snapshot", "_integrity_restore",
+        "PlaybookSpec", "ROSTER_SPECS_H1", "RANGE_SPECS",
+        "management_policy_for",
+        "management_policy_for_horizon",
+        "management_horizon_for", "policy_params_for",
+        "native_tf_of", "trigger_tf_of"))
     return _module_vocab_snapshot(specs)
+
+
+#: Gate functions whose own innards a callback may never
+#: rewrite (census13a): swapping _phrase_dissent.__code__
+#: or a helper's __defaults__ left the pinned name
+#: reading clean while every later declaration judged
+#: by the attacker's function.
+_PINNED_FUNC_NAMES = (
+    "_vocabulary_keys", "_canonical_tokens", "_stem_token",
+    "_known_stems", "_leet_variants", "_leet_squash",
+    "_clean_text", "_phrase_dissent",
+    "_validate_gate_attrs", "_exact_name",
+    "_flatten_bounded", "_hunting_cell_ok", "_junk",
+    "_atbash", "_decoded_identities", "_fold_text",
+    "_decoded_texts", "_secret_dressed",
+    "_register_spec_pin", "_declaration_vocab_snapshot",
+    "_integrity_snapshot", "_integrity_restore",
+    "secret_shaped", "spec_for", "order_route_for",
+    "decay_exempt", "management_policy_for",
+    "management_policy_for_horizon",
+    "management_horizon_for", "policy_params_for",
+    "native_tf_of", "trigger_tf_of")
+_PINNED_CLASS_METHODS = (
+    ("PlaybookSpec", (
+        "_validate_declaration", "__post_init__",
+        "__getattribute__", "__copy__", "__deepcopy__",
+        "__getstate__", "__setstate__", "trigger_kind")),
+    ("Playbook", (
+        "candidates", "live_signal", "check_context",
+        "check_live_signal", "export_state",
+        "import_state")))
+
+
+def _integrity_snapshot():
+    funcs = []
+    for name in _PINNED_FUNC_NAMES:
+        fn = globals().get(name)
+        if callable(fn) and hasattr(fn, "__code__"):
+            funcs.append((fn, fn.__code__, fn.__defaults__,
+                          fn.__kwdefaults__, fn.__globals__))
+    classes = []
+    for class_name, methods in _PINNED_CLASS_METHODS:
+        cls = globals().get(class_name)
+        if isinstance(cls, type):
+            classes.append((cls, {
+                m: vars(cls).get(m) for m in methods}))
+    # Hold pinned specs alive for the declaration: a
+    # weakref cleanup mid-validation is GC, not a
+    # callback rewriting the pin index.
+    alive = [ref() for ref, _pin in _SPEC_PINS.values()]
+    return (_declaration_vocab_snapshot(), funcs, classes,
+            alive)
+
+
+def _integrity_restore(snap, own_name=None) -> bool:
+    vocab_snap, funcs, classes, _alive = snap
+    own_keys = ()
+    if type(own_name) is str:
+        own_keys = (_vocabulary_keys(own_name)
+                    | set(_leet_variants(own_name)))
+    # Same-name redeclaration (pickle revival) rewrites
+    # declared-vocab entries with an equal, non-identical
+    # name string: same identity, not a callback rewrite.
+    for _module, _attr, _present, want, contents, mode \
+            in vocab_snap:
+        if mode == "additive" and type(want) is dict \
+                and contents:
+            for key, value in contents.items():
+                if type(value) is str \
+                        and want.get(key) == value:
+                    want[key] = value
+    changed = _module_vocab_restore(
+        vocab_snap, own_keys=own_keys, own_name=own_name)
+    for fn, code, defaults, kwdefaults, globs in funcs:
+        try:
+            if fn.__code__ is not code:
+                changed = True
+                fn.__code__ = code
+            if fn.__defaults__ != defaults:
+                changed = True
+                fn.__defaults__ = defaults
+            if fn.__kwdefaults__ != kwdefaults:
+                changed = True
+                fn.__kwdefaults__ = kwdefaults
+            if fn.__globals__ is not globs:
+                changed = True
+                fn.__globals__ = globs
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001 - best effort
+            changed = True
+    for cls, methods in classes:
+        for method, want in methods.items():
+            try:
+                if vars(cls).get(method) is not want:
+                    changed = True
+                    if want is None:
+                        delattr(cls, method)
+                    else:
+                        setattr(cls, method, want)
+            except (KeyboardInterrupt, GeneratorExit):
+                raise
+            except BaseException:  # noqa: BLE001
+                changed = True
+    return changed
 
 
 def _register_spec_pin(spec) -> None:
@@ -1097,11 +1491,29 @@ class PlaybookSpec:
     clocks: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
+        # Integrity authority (census13a): snapshot every
+        # vocabulary/helper/class-method the declaration
+        # reads BEFORE any callback runs, restore on every
+        # exit path (a refusal after __init__ must not
+        # leave the poison behind), and refuse a
+        # declaration minted under mutation.
+        snap = _integrity_snapshot()
         _VALIDATING_SPECS[id(self)] = weakref.ref(self)
         try:
             self._validate_declaration()
+        except BaseException:
+            _integrity_restore(
+                snap, own_name=self.__dict__.get("name"))
+            raise
         finally:
             _VALIDATING_SPECS.pop(id(self), None)
+        # Success path: no own_name — the declaration's
+        # own additive entries (declared vocab, spec pin)
+        # legitimately landed after _validate's restore.
+        if _integrity_restore(snap):
+            raise ValueError(
+                "construction rewrote the registry "
+                "vocabularies or gate functions")
 
     def _validate_declaration(self) -> None:
         """Refuse a degenerate spec loudly at construction.

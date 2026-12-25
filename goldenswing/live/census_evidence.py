@@ -37,6 +37,8 @@ reason — never zeros, never invented values.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import dataclasses
 import re
 import unicodedata
@@ -161,7 +163,7 @@ def _exact_int(v, allowed=None):
 #: Secret-synonym dress (census11b): a passphrase/token
 #: riding a detector detail/reason rode the record.
 _SECRET_DRESS_RE = re.compile(
-    r"(?i)(?<![a-z0-9])(passphrase|passcode|authcode"
+    r"(?i)(?<![a-z0-9])[\"']?(passphrase|passcode|authcode"
     r"|session[-_ ]?id|seed[-_ ]?(?:phrase|words)"
     r"|wallet[-_ ]?seed|passwords?|passwd|secrets?"
     r"|tokens?|api[-_ ]?key|apikey|credentials?"
@@ -174,11 +176,13 @@ _SECRET_DRESS_RE = re.compile(
     r"|one[-_ ]?time[-_ ]?(?:code|password)"
     r"|verification[-_ ]?code|pin[-_ ]?code"
     r"|card[-_ ]?number|account[-_ ]?number"
-    r"|iban|cvv|otp)"
-    r"((?:[-_][a-z]+)*\s*(?:[:=])\s*\S+"
+    r"|iban|cvv|otp)[\"']?"
+    r"((?:[-_][a-z]+)*\s*(?:[:=])\s*[\"']?\S+"
     r"|\s+(?:is\s+)?\S+)")
 
-#: Phrase dissent in a detector detail (census12b).
+#: Phrase/count dissent in a detector detail (census12b/13c):
+#: a shadow/vote verdict or a stale roster count riding a
+#: reason denies the recorded-only census it labels.
 _PHRASE_DISSENT_RE = re.compile(
     r"(?i)\b(?:not|never)\s+(?:filled|placed|taken|"
     r"executed|submitted|qualified)\b"
@@ -186,7 +190,193 @@ _PHRASE_DISSENT_RE = re.compile(
     r"|\bdo\s+not\s+(?:take|trade)\b"
     r"|\b(?:broker|order)\s+rejected\b"
     r"|\bsetup\s+(?:is\s+)?dead\b"
-    r"|\bwe\s+abstained\b|\bfill\s+failed\b")
+    r"|\bwe\s+abstained\b|\bfill\s+failed\b"
+    r"|\b(?:all|every|each|\d+|one hundred(?: and)?"
+    r" thirty[- ]nine|thirty[- ]one)\s+"
+    r"(?:playbooks?|strategies|setups|systems|families)\b"
+    r"[^.\n]{0,24}?\b(?<!no )(?<!not )(?<!never )"
+    r"(?:shadow|recorded[- ]only|not live|"
+    r"disabled|inactive|vote|votes|voting)\b"
+    r"|\b(?:playbooks|strategies|families)\b"
+    r"[^.\n]{0,20}?,\s*(?:all\s+shadow|none\s+"
+    r"(?:live|trade|trading|shadow))\b"
+    r"|\b(?:zero|no|none of the|not one)\s+"
+    r"(?:families|family|playbooks?)\b[^.\n]{0,30}?"
+    r"\b(?:carry|carries|vote|votes|voting|live|trade)\b"
+    r"|\bfamilies\s+never\s+vot\w*\b"
+    r"|\bvoting\s+is\s+(?:disabled|off)\b"
+    r"|\b(?:31|33|34|36|thirty[- ]one|thirty[- ]three|"
+    r"thirty[- ]four|thirty[- ]six)\s+"
+    r"(?:playbooks?|strategies|families)\b"
+    r"|\bno\s+(?:census\s+)?famil(?:y|ies)\s+"
+    r"(?:carries|carry)\s+(?:decision\s+)?weight\b")
+
+#: Confusable scripts beyond the prior Cyrillic/Greek tables
+#: (census13c): Armenian/Cherokee/Canadian/IPA/Coptic and
+#: small-caps twins of a secret/dissent word are that word.
+_CONFUSABLES = str.maketrans({
+    "\u0561": "a", "\u0565": "e", "\u0578": "o",
+    "\u057d": "s", "\u0581": "g", "\u0582": "n",
+    "\u13aa": "a", "\u13a0": "d", "\u13ac": "g",
+    "\u13b3": "w", "\u13c0": "g", "\u13c2": "h",
+    "\u13c5": "b", "\u13ce": "s", "\u13d2": "r",
+    "\u13d4": "w", "\u13d9": "v", "\u13da": "s",
+    "\u13e2": "p", "\u13e4": "g", "\u13ec": "o",
+    "\u13f3": "y", "\u13f4": "b", "\u13f8": "d",
+    "\u13f9": "d", "\u1438": "p", "\u142f": "e",
+    "\u1431": "i", "\u145e": "t", "\u1460": "o",
+    "\u1455": "c", "\u1456": "c", "\u146d": "p",
+    "\u148b": "r", "\u1490": "d", "\u14c0": "n",
+    "\u14c2": "i", "\u14c4": "o", "\u14c7": "l",
+    "\u14ed": "s", "\u14f0": "i", "\u14f1": "o",
+    "\u14f4": "s", "\u1516": "s", "\u152d": "y",
+    "\u154b": "r", "\u154c": "r", "\u1555": "u",
+    "\u1557": "u", "\u1559": "v", "\u155a": "v",
+    "\u155b": "v", "\u155c": "v", "\u155d": "v",
+    "\u155e": "v", "\u155f": "v", "\u0251": "a",
+    "\u0254": "o", "\u025b": "e", "\u026a": "i",
+    "\u0262": "g", "\u029c": "h", "\u0299": "b",
+    "\u029f": "l", "\u0274": "n", "\u0280": "r",
+    "\u028f": "y", "\u1d00": "a", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u1d0a": "j", "\u1d0b": "k", "\u1d0d": "m",
+    "\u1d0f": "o", "\u1d18": "p", "\u01eb": "q",
+    "\ua731": "s", "\u01b1": "s", "\u1d1b": "t",
+    "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w",
+    "\u1d22": "z", "\u2c81": "a", "\u2c83": "b",
+    "\u2c89": "e", "\u2c8f": "h", "\u2c95": "k",
+    "\u2c97": "l", "\u2c99": "m", "\u2c9b": "n",
+    "\u2c9f": "o", "\u2ca3": "p", "\u2ca5": "c",
+    "\u2ca7": "t", "\u2ca9": "y", "\u2cad": "x",
+    "\u2cb1": "w", "\u0430": "a", "\u0435": "e",
+    "\u043e": "o", "\u0440": "p", "\u0441": "c",
+    "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h",
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
+    "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+    "\u03b2": "b", "\u03b8": "o", "\u03bb": "l",
+    "\u03bc": "u", "\u03c0": "n", "\u03c3": "o",
+    "\u03c9": "w"})
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+#: Honest field dress (census13c): metric/session fields and
+#: the redaction placeholder are not secret material; the
+#: placeholder exempts only itself, never a trailing token.
+_HONEST_FIELD_RE = re.compile(
+    r"(?i)\b(?:token_count|fencing_token|sweep_index|"
+    r"planned_targets|pin_bar|session_(?!id\b)[a-z]+|"
+    r"margin_[a-z]+|currency_[a-z]+|stop_loss)\s*(?:[:=]\s*(?:<redacted>|\[redacted\]"
+    r"|redacted|[0-9][0-9.,]*|[a-z_]+))?")
+_PLACEHOLDER_ONLY_RE = re.compile(
+    r"(?i)^(?:passphrase|password|passcode|secret|token|"
+    r"session_id)\s*[:=]\s*(?:<redacted>|\[redacted\]"
+    r"|redacted)$")
+
+
+def _fold_text(text):
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf")
+    return unicodedata.normalize(
+        "NFKC", folded).translate(_CONFUSABLES)
+
+
+def _decoded_variants(text):
+    """Encoded spellings of the same text (census13c):
+    rot13/atbash/reversed/spaced/dotted/url/entity/qp and
+    base64/base32/hex tokens decode to the judged text."""
+    out = [text.translate(_ROT13), text.translate(_ATBASH),
+           text[::-1]]
+    spaced = re.sub(r"\b(?:[A-Za-z] ){3,}[A-Za-z]\b",
+                    lambda m: m.group(0).replace(" ", ""),
+                    text)
+    if spaced != text:
+        out.append(spaced)
+    if re.search(r"\b(?:[A-Za-z]\.){3,}[A-Za-z]\b", text):
+        out.append(text.replace(".", ""))
+    decoded = re.sub(
+        r"&#x([0-9a-fA-F]+);",
+        lambda m: chr(int(m.group(1), 16))
+        if int(m.group(1), 16) <= 0x10FFFF else m.group(0),
+        text)
+    decoded = re.sub(
+        r"&#([0-9]+);",
+        lambda m: chr(int(m.group(1)))
+        if int(m.group(1)) <= 0x10FFFF else m.group(0),
+        decoded)
+    decoded = re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    decoded = re.sub(
+        r"=([0-9A-Fa-f]{2})",
+        lambda m: chr(int(m.group(1), 16)), decoded)
+    if decoded != text:
+        out.append(decoded)
+    for token in re.findall(r"[A-Za-z0-9+/=_-]{8,}", text):
+        cands = []
+        if re.fullmatch(r"[0-9A-Fa-f]+", token) \
+                and len(token) % 2 == 0:
+            try:
+                cands.append(bytes.fromhex(token))
+            except ValueError:
+                pass
+        padded = token.rstrip("=")
+        try:
+            cands.append(base64.b64decode(
+                padded + "=" * (-len(padded) % 4),
+                altchars=b"-_", validate=False))
+        except (binascii.Error, ValueError):
+            pass
+        try:
+            cands.append(base64.b32decode(
+                padded.upper()
+                + "=" * (-len(padded) % 8)))
+        except (binascii.Error, ValueError):
+            pass
+        for cand in cands:
+            try:
+                plain = cand.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if plain.isprintable():
+                out.append(plain)
+    return out
+
+
+def _judged_variants(text):
+    folded = _fold_text(text)
+    variants = [folded]
+    for variant in _decoded_variants(folded):
+        variants.append(_fold_text(variant))
+    return variants
+
+
+def _secret_or_dissent(text):
+    for variant in _judged_variants(text):
+        if _PLACEHOLDER_ONLY_RE.fullmatch(variant.strip()):
+            continue
+        scrubbed = _HONEST_FIELD_RE.sub(" ", variant)
+        if _SECRET_DRESS_RE.search(scrubbed) \
+                or _PHRASE_DISSENT_RE.search(scrubbed):
+            return True
+        # Spaced/dotted dress collapses word boundaries
+        # (census13c): judge the compact form too.
+        compact = re.sub(r"[^a-z0-9:=]", "",
+                         scrubbed.casefold())
+        if any(phrase in compact for phrase in (
+                "donottrade", "donottake", "notfilled",
+                "noorderwasplaced", "setupdead",
+                "password:", "password=", "passphrase:",
+                "passphrase=")):
+            return True
+    return False
 
 
 def _str_or_none(v):
@@ -199,8 +389,7 @@ def _str_or_none(v):
             ch.isprintable()
             and unicodedata.category(ch) != "Cf"
             and ch not in "\u034f\u115f\u1160\uffa0"
-            for ch in v) or _SECRET_DRESS_RE.search(v) \
-            or _PHRASE_DISSENT_RE.search(v):
+            for ch in v) or _secret_or_dissent(v):
         return None
     return v
 
@@ -325,9 +514,23 @@ def _section(fn, *args):
             return {k: _copy(val, depth + 1)
                     for k, val in dict.items(v)
                     if type(k) is str}
-        if isinstance(v, (list, tuple)):
-            return [_copy(x, depth + 1) for x in _materialize(
-                v, 10000) or []]
+        if isinstance(v, (list, tuple, set, frozenset)) \
+                or hasattr(v, "__next__"):
+            # Container dress (census13c): a set/generator
+            # dissent value nulled beside a recorded status
+            # dropped the dissent; flatten bounded, sets
+            # sorted by repr so order is not evidence.
+            if isinstance(v, (set, frozenset)):
+                items = sorted(v, key=repr)[:10000]
+            else:
+                items = _materialize(v, 10000) or []
+            return [_copy(x, depth + 1) for x in items]
+        if type(v) in (bytes, bytearray):
+            try:
+                text = bytes(v).decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+            return text if text.isprintable() else None
         # Plain scalars only (census10b): an aliased custom
         # object rode the snapshot and a sibling detector
         # mutated it after recording — recorded evidence
@@ -345,19 +548,26 @@ def _section(fn, *args):
     return _copy(out)
 
 
+def _safe_get(inst, name):
+    try:
+        return getattr(inst, name, None)
+    except Exception:  # noqa: BLE001 — descriptor junk row
+        return None
+
+
 def _pattern_dict(inst, frame: pd.DataFrame) -> dict:
-    formed = _exact_int(getattr(inst, "formed_at", None))
+    formed = _exact_int(_safe_get(inst, "formed_at"))
     return {
-        "kind": _str_or_none(getattr(inst, "kind", None)),
+        "kind": _str_or_none(_safe_get(inst, "kind")),
         "direction": _exact_int(
-            getattr(inst, "direction", None), allowed=(-1, 1)),
-        "status": _str_or_none(getattr(inst, "status", None)),
+            _safe_get(inst, "direction"), allowed=(-1, 1)),
+        "status": _str_or_none(_safe_get(inst, "status")),
         "formed_bar_ts": (str(frame.index[formed])
                           if formed is not None
                           and 0 <= formed < len(frame) else None),
-        "neckline": _num(getattr(inst, "neckline", None)),
-        "extreme": _num(getattr(inst, "extreme", None)),
-        "target": _num(getattr(inst, "target", None))}
+        "neckline": _num(_safe_get(inst, "neckline")),
+        "extreme": _num(_safe_get(inst, "extreme")),
+        "target": _num(_safe_get(inst, "target"))}
 
 
 def _block_dict(b: dict, frame: pd.DataFrame,
@@ -407,13 +617,16 @@ def chart_patterns_snapshot(frame: pd.DataFrame,
         cfg = FeatureConfig()
     states = MarketReader().read(frame)
     series = _feat_patterns.compute(frame, states, cfg)
+    # Captured before judging (census13c): a detector
+    # callback rebinding helpers mid-roster must not
+    # re-judge sibling rows under forged vocabularies.
     if type(series) not in (list, tuple) or not series:
         return _unavailable("no bars to evaluate")
     last = series[-1]
     if last is None:
         return _unavailable("no bars to evaluate")
-    active = getattr(last, "active", None)
-    event = getattr(last, "event", None)
+    active = _safe_get(last, "active")
+    event = _safe_get(last, "event")
 
     def _sound_pattern(inst):
         # A counted pattern is a real producer shape: known
@@ -546,6 +759,8 @@ def blocks_snapshot(frame: pd.DataFrame) -> tuple[dict, dict]:
     window = min(len(frame), 60)
     offset = len(frame) - window
 
+    max_blocks = _MAX_BLOCKS
+
     def _snap(blocks, kinds) -> dict:
         blocks = _materialize(blocks, 4096)
         if blocks is None or len(blocks) > 4096:
@@ -582,7 +797,7 @@ def blocks_snapshot(frame: pd.DataFrame) -> tuple[dict, dict]:
         return {"status": "recorded", "count": len(valid),
                 "freshest": [_block_dict(b, frame, offset)
                              for _idx, b in
-                             valid[:_MAX_BLOCKS]]}
+                             valid[:max_blocks]]}
     return (_section(lambda: _snap(
                 _live_patterns.breaker_blocks(positional),
                 {"breaker": None})),
@@ -618,19 +833,19 @@ def relative_strength_snapshot(gold_h1: pd.DataFrame | None,
     def _peer(p) -> dict:
         # Exactly True is available; "false"/1 is corrupt, never
         # a fabricated peer read.
-        available = getattr(p, "available", None) is True
+        available = _safe_get(p, "available") is True
         return {"available": available,
-                "trend": _exact_int(getattr(p, "trend", None),
+                "trend": _exact_int(_safe_get(p, "trend"),
                                     allowed=(-1, 0, 1))
                 if available else None,
                 "percentile": _bounded(
-                    getattr(p, "percentile", None), 0.0, 100.0)
+                    _safe_get(p, "percentile"), 0.0, 100.0)
                 if available else None,
                 "ratio": _bounded(
-                    getattr(p, "ratio", None), 0.0, None)
+                    _safe_get(p, "ratio"), 0.0, None)
                 if available else None}
 
-    dollar = _peer(getattr(last, "dollar", None))
+    dollar = _peer(_safe_get(last, "dollar"))
     # Silver has no live feed (module contract): a producer row
     # claiming it available is forged, never recorded.  Score
     # is a mean of peer trends, so it lives in [-1, 1] and
@@ -638,7 +853,7 @@ def relative_strength_snapshot(gold_h1: pd.DataFrame | None,
     # Score is the mean of available peer trends; with silver
     # feedless and dollar the one peer, it must equal the
     # dollar trend — a +1 score over a -1 trend is forged.
-    score = _bounded(getattr(last, "score", None), -1.0, 1.0) \
+    score = _bounded(_safe_get(last, "score"), -1.0, 1.0) \
         if dollar["available"] else None
     if score is not None and dollar["trend"] is not None \
             and score != float(dollar["trend"]):
@@ -693,8 +908,16 @@ def candles_snapshot(frame: pd.DataFrame) -> dict:
 
 
 def _taxonomy(frame):
+    # Captured BEFORE the detector runs (census13c): a
+    # generator callback clearing/rebinding the direction
+    # table mid-roster accepted a fake pattern and dropped
+    # honest hits in the same section.
+    directions = dict(_TAXONOMY_DIRECTIONS)
+    window = _TAXONOMY_WINDOW
+    plain_dict, str_or_none = _plain_dict, _str_or_none
+    exact_int = _exact_int
     hits = _materialize(
-        detect_named_patterns(frame, window=_TAXONOMY_WINDOW),
+        detect_named_patterns(frame, window=window),
         512)
     if hits is None:
         # Set/junk container dress (census12b): unavailable,
@@ -704,17 +927,17 @@ def _taxonomy(frame):
         return None
     out, seen, claimed = [], set(), 0
     for hit in hits:
-        if not _plain_dict(hit):
+        if not plain_dict(hit):
             # Lying-dict rows are dropped, not read
             # (census6a), like junk block/pattern rows in
             # the sibling sections.
             continue
         claimed += 1
-        name = _str_or_none(hit.get("name"))
-        direction = _exact_int(hit.get("direction"),
+        name = str_or_none(hit.get("name"))
+        direction = exact_int(hit.get("direction"),
                                allowed=(-1, 0, 1))
-        bar_index = _exact_int(hit.get("bar_index"))
-        bars_ago = _exact_int(hit.get("bars_ago"))
+        bar_index = exact_int(hit.get("bar_index"))
+        bars_ago = exact_int(hit.get("bars_ago"))
         # Producer bounds: completing bar inside the frame,
         # age inside the taxonomy window.  Negative/huge ages
         # and duplicate hits inflated the recorded census.
@@ -722,13 +945,13 @@ def _taxonomy(frame):
         # or an invented pattern is not census evidence), and
         # age must agree with the completing bar — a forged
         # bars_ago made an old pattern read fresh (census5a).
-        if _TAXONOMY_DIRECTIONS.get(name) != direction \
+        if directions.get(name) != direction \
                 or direction is None \
                 or bar_index is None \
                 or not 0 <= bar_index < len(frame) \
                 or bars_ago is None \
                 or bars_ago != len(frame) - 1 - bar_index \
-                or not 0 <= bars_ago < _TAXONOMY_WINDOW:
+                or not 0 <= bars_ago < window:
             # Plural/synonym name, wrong direction or a
             # forged age: the junk row is dropped beside
             # honest hits (census4a/5a/6a), as in the
@@ -771,13 +994,22 @@ _VOCAB_NAMES = (
     "_taxonomy", "_unavailable", "_plain_dict",
     "chart_patterns_snapshot", "premium_discount_snapshot",
     "blocks_snapshot", "relative_strength_snapshot",
-    "candles_snapshot", "MarketReader")
+    "candles_snapshot", "MarketReader", "_MAX_BLOCKS",
+    "_TAXONOMY_WINDOW", "_EVIDENCE_WINDOW", "_NP_INTEGERS",
+    "_NP_SCALARS", "_CONFUSABLES", "_ROT13", "_ATBASH",
+    "_HONEST_FIELD_RE", "_PLACEHOLDER_ONLY_RE", "_fold_text",
+    "_decoded_variants", "_judged_variants",
+    "_secret_or_dissent", "_safe_get", "_pattern_dict",
+    "_block_dict", "_bounded", "_exc_name",
+    "_sound_frame_inner", "_vocab_snapshot",
+    "_vocab_restore")
 _LIVE_DETECTORS = ("premium_discount", "breaker_blocks",
                    "mitigation_blocks")
 
 
 def _vocab_snapshot():
     snap = {name: globals().get(name) for name in _VOCAB_NAMES}
+    snap["__directions__"] = dict(_TAXONOMY_DIRECTIONS)
     snap["__live__"] = {
         name: getattr(_live_patterns, name, None)
         for name in _LIVE_DETECTORS}
@@ -789,6 +1021,10 @@ def _vocab_snapshot():
 def _vocab_restore(snap):
     for name in _VOCAB_NAMES:
         globals()[name] = snap[name]
+    # In-place mutation (census13c): clearing the direction
+    # dict itself survived a rebind-only restore.
+    _TAXONOMY_DIRECTIONS.clear()
+    _TAXONOMY_DIRECTIONS.update(snap["__directions__"])
     for name, value in snap["__live__"].items():
         setattr(_live_patterns, name, value)
     _feat_patterns.compute = snap["__feat__"]
@@ -819,15 +1055,17 @@ def census_snapshot(*, frame: pd.DataFrame | None, tf: str,
     # poisoned every sibling section while bar_ts kept the
     # honest stamp — recorded evidence from a future frame.
     _vocab = _vocab_snapshot()
+    _restore = _vocab_restore
 
     def _guarded(fn, *args):
         # Snapshot/restore (census12b): a detector callback
         # rebinding vocabularies/helpers is judged and
         # left exactly as found, sibling sections clean.
+        # The restorer itself is captured (census13c).
         try:
             return fn(*args)
         finally:
-            _vocab_restore(_vocab)
+            _restore(_vocab)
 
     try:
         breakers, mitigation = _guarded(

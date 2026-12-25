@@ -63,8 +63,13 @@ ports this function byte-for-byte
 """
 from __future__ import annotations
 
+import base64
+import codecs
 import functools
+import html
+import json
 import math
+import quopri
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -189,7 +194,51 @@ _CONFUSABLES = str.maketrans({
     "К": "k", "М": "m", "Н": "h", "О": "o", "Р": "p",
     "С": "c", "Т": "t", "Х": "x", "α": "a", "ο": "o",
     "ρ": "p", "τ": "t", "ν": "v", "κ": "k",
-})
+    # Census13b confusable scripts beyond Cyrillic/Greek:
+    # Armenian/Cherokee/Canadian/IPA/Coptic/accented twins
+    # of verdict/outcome/eligible keys and refusal labels
+    # minted ordered beside a fill (vեrdict, outcᐅme,
+    # ⲁbstain, rեfused).  Curated shape mirrors the
+    # judge13a/geo13 tables.
+    "\u0561": "a", "\u0565": "e", "\u056b": "i",
+    "\u056f": "k", "\u0570": "h", "\u0574": "m",
+    "\u0575": "y", "\u0576": "n", "\u0578": "n",
+    "\u057a": "p", "\u057c": "r", "\u057e": "v",
+    "\u057f": "t", "\u0580": "r", "\u0581": "c",
+    "\u0582": "u", "\u0583": "p", "\u0585": "o",
+    "\u0586": "f", "\u057d": "u",
+    "\u13a0": "d", "\u13a2": "i", "\u13aa": "a",
+    "\u13b3": "w", "\u13bb": "h", "\u13cc": "s",
+    "\u13cd": "s", "\u13d2": "r", "\u13d6": "t",
+    "\u13de": "l",
+    "\u1401": "e", "\u1405": "a", "\u140c": "l",
+    "\u1410": "o", "\u141f": "t", "\u1426": "b",
+    "\u1429": "p", "\u1438": "k", "\u144e": "n",
+    "\u1455": "c", "\u146d": "d", "\u1483": "s",
+    "\u1490": "y", "\u14aa": "m", "\u14c7": "n",
+    "\u14d0": "o", "\u1505": "w", "\u1515": "w",
+    "\u1526": "x", "\u1546": "z",
+    "\u0251": "a", "\u0252": "a", "\u0254": "o",
+    "\u0259": "e", "\u025b": "e", "\u0261": "g",
+    "\u0269": "i", "\u0275": "o", "\u0280": "r",
+    "\u0282": "s", "\u0283": "s", "\u0288": "t",
+    "\u028a": "u", "\u028c": "v", "\u0299": "b",
+    "\u029c": "h", "\u029f": "l", "\u01a5": "p",
+    "\u2c80": "a", "\u2c81": "a", "\u2c82": "b",
+    "\u2c83": "b", "\u2c88": "e", "\u2c89": "e",
+    "\u2c8e": "h", "\u2c8f": "h", "\u2c92": "i",
+    "\u2c93": "i", "\u2c94": "k", "\u2c95": "k",
+    "\u2c98": "m", "\u2c99": "m", "\u2c9a": "n",
+    "\u2c9b": "n", "\u2c9e": "o", "\u2c9f": "o",
+    "\u2ca0": "p", "\u2ca1": "p", "\u2ca2": "p",
+    "\u2ca3": "p", "\u2ca4": "c", "\u2ca5": "c",
+    "\u2ca6": "t", "\u2ca7": "t", "\u2ca8": "y",
+    "\u2ca9": "y", "\u2cac": "x", "\u2cad": "x",
+    "\u2cb0": "w", "\u2cb1": "w",
+    "\u00f8": "o", "\u00e6": "ae", "\u0153": "oe",
+    "\u00f0": "d", "\u00fe": "p", "\u0142": "l",
+    "\u0111": "d", "\u0127": "h", "\u0167": "t",
+    "\u0192": "f", "\u017f": "s"})
 
 
 def _canon_key(key: str) -> str:
@@ -298,7 +347,15 @@ _PHRASE_DISSENT_RE = re.compile(
     r"|\bdo\s+not\s+(?:take|trade)\b"
     r"|\b(?:broker|order)\s+rejected\b"
     r"|\bsetup\s+(?:is\s+)?dead\b"
-    r"|\bwe\s+abstained\b|\bfill\s+failed\b")
+    r"|\bwe\s+abstained\b|\bfill\s+failed\b"
+    # Census13b phrase variants.
+    r"|\bzero\s+(?:orders?|fills?)\b"
+    r"|\bnot\s+a\s+single\b"
+    r"|\bnever\s+went\s+through\b"
+    r"|\bdid\s+not\s+go\s+through\b"
+    r"|\bnothing\s+(?:was\s+)?placed\b"
+    r"|\bbroker\s+said\s+no\b"
+    r"|\bpassed\s+on\s+this\b|\bstand\s+aside\b")
 
 
 #: Plain-phrase claim/dissent (census12c): a restored
@@ -325,6 +382,135 @@ _PHRASE_CLAIM_RE = re.compile(
     r"hundred))*\s+(?:playbooks?|strategies|families)\b")
 
 
+
+def _atbash(text):
+    return "".join(
+        chr(219 - ord(c)) if "a" <= c <= "z"
+        else chr(155 - ord(c)) if "A" <= c <= "Z" else c
+        for c in text)
+
+
+def _normalized_text(v: str) -> str:
+    """Detail/reason folded past confusable/invisible/
+    spaced/dotted/encoded-label dress (census13b):
+    p\u0561ssword, cnffjbeq and ord\u0565r was not
+    filled recorded as a premium read."""
+    from urllib.parse import unquote
+    out = unquote(html.unescape(v))
+    out = unicodedata.normalize("NFKD", out)
+    out = "".join(
+        ch for ch in out
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
+        and ch not in "\u034f\u115f\u1160\uffa0\u00ad"
+                      "\u061c\u180e"
+        and not 0xFE00 <= ord(ch) <= 0xFE0F
+        and not 0xE0000 <= ord(ch) <= 0xE007F)
+    out = out.translate(_CONFUSABLES)
+    out = re.sub(r"\b(?:[A-Za-z] ){2,}[A-Za-z]\b",
+                 lambda m: m.group(0).replace(" ", ""), out)
+    out = re.sub(r"\b(?:[A-Za-z]\.){2,}[A-Za-z]\b",
+                 lambda m: m.group(0).replace(".", ""), out)
+    out = re.sub(r"(?i)\bpass[-_. ]word\b", "password", out)
+    labels = {}
+    for word in ("password", "passwd", "secret", "token",
+                 "apikey", "passphrase", "passcode",
+                 "credential", "mnemonic", "bearer",
+                 "cookie", "authcode"):
+        labels[codecs.encode(word, "rot_13")] = word
+        labels[_atbash(word)] = word
+    return re.sub(
+        r"[A-Za-z]+",
+        lambda m: labels.get(m.group(0).casefold(),
+                             m.group(0)), out)
+
+
+def _decoded_candidates(v: str) -> list:
+    if len(v) > 4096:
+        return []
+    out = []
+    try:
+        out.append(codecs.decode(v, "rot_13"))
+    except Exception:  # noqa: BLE001,S110 - not rot13
+        pass
+    out.append(_atbash(v))
+    out.append(v[::-1])
+    if "=" in v:
+        try:
+            out.append(quopri.decodestring(
+                v.encode("utf-8", "ignore")).decode(
+                    "utf-8", "strict"))
+        except Exception:  # noqa: BLE001,S110 - not qp
+            pass
+    for tok in re.findall(r"\S{8,}", v):
+        compact = tok.strip(".,;:()[]{}\"'")
+        if len(compact) < 8 or len(compact) > 1024:
+            continue
+        raw = None
+        if len(compact) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", compact):
+            try:
+                raw = bytes.fromhex(compact)
+            except ValueError:
+                raw = None
+        if raw is None and re.fullmatch(
+                r"[A-Z2-7]+={0,6}", compact):
+            try:
+                raw = base64.b32decode(
+                    compact + "=" * (-len(compact) % 8))
+            except Exception:  # noqa: BLE001
+                raw = None
+        if raw is None and re.fullmatch(
+                r"[A-Za-z0-9+/]+={0,2}", compact):
+            try:
+                raw = base64.b64decode(
+                    compact + "=" * (-len(compact) % 4),
+                    validate=True)
+            except Exception:  # noqa: BLE001
+                raw = None
+        if raw is not None:
+            try:
+                word = raw.decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                continue
+            if word.isprintable():
+                out.append(word)
+    return out
+
+
+def _dress_claim(v: str) -> bool:
+    """Encoded/confusable/duplicate-JSON dissent, secret
+    or roster claim riding a census detail/reason."""
+    texts = [v, _normalized_text(v)]
+    texts += [_normalized_text(c)
+              for c in _decoded_candidates(v)]
+    for text in texts:
+        if _SECRET_DRESS_RE.search(text) \
+                or _PHRASE_DISSENT_RE.search(text) \
+                or _PHRASE_CLAIM_RE.search(text):
+            return True
+        tokens = re.findall(r"[a-z]+", text.casefold())
+        if tokens and all(len(t) == 1 for t in tokens) \
+                and "orderwasnotfilled" in "".join(tokens):
+            return True
+    stripped = v.strip()
+    if stripped.startswith("{"):
+        dup = []
+
+        def _pairs(pairs):
+            keys = [k for k, _v in pairs]
+            if len(keys) != len(set(keys)):
+                dup.append(True)
+            return dict(pairs)
+
+        try:
+            json.loads(stripped, object_pairs_hook=_pairs)
+        except Exception:  # noqa: BLE001,S110 - not JSON
+            pass
+        if dup:
+            return True
+    return False
+
+
 _ASCII_PRINTABLE_RE = re.compile(r"[!-~ ]+")
 
 
@@ -347,7 +533,8 @@ def _clean_str(v, cap=200):
         return None
     if _SECRET_DRESS_RE.search(v) \
             or _PHRASE_DISSENT_RE.search(v) \
-            or _PHRASE_CLAIM_RE.search(v):
+            or _PHRASE_CLAIM_RE.search(v) \
+            or _dress_claim(v):
         return None
     return v
 

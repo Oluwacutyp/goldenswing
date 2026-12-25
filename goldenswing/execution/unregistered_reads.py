@@ -21,6 +21,7 @@ from __future__ import annotations
 import math
 import re
 import threading
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 
@@ -62,6 +63,76 @@ UNREGISTERED_CATALOG = MappingProxyType({
 
 _TAILS = {"M15": 3000, "M5": 9000, "H1": 800, "H4": 300, "D1": 120}
 
+#: Confusable column twins (census13b): a cl\u043ese /
+#: cl\u056fse column beside close is a second identity
+#: claiming the close slot; the tail read one and ignored
+#: the other.
+_COL_CONFUSABLES = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u03bf": "o",
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bd": "v", "\u03c1": "p",
+    "\u03c4": "t", "\u03c7": "x",
+    # Census13b confusable scripts beyond Cyrillic/Greek:
+    # Armenian/Cherokee/Canadian/IPA/Coptic/accented twins
+    # of verdict/outcome/eligible keys and refusal labels
+    # minted ordered beside a fill (vեrdict, outcᐅme,
+    # ⲁbstain, rեfused).  Curated shape mirrors the
+    # judge13a/geo13 tables.
+    "\u0561": "a", "\u0565": "e", "\u056b": "i",
+    "\u056f": "k", "\u0570": "h", "\u0574": "m",
+    "\u0575": "y", "\u0576": "n", "\u0578": "n",
+    "\u057a": "p", "\u057c": "r", "\u057e": "v",
+    "\u057f": "t", "\u0580": "r", "\u0581": "c",
+    "\u0582": "u", "\u0583": "p", "\u0585": "o",
+    "\u0586": "f", "\u057d": "u",
+    "\u13a0": "d", "\u13a2": "i", "\u13aa": "a",
+    "\u13b3": "w", "\u13bb": "h", "\u13cc": "s",
+    "\u13cd": "s", "\u13d2": "r", "\u13d6": "t",
+    "\u13de": "l",
+    "\u1401": "e", "\u1405": "a", "\u140c": "l",
+    "\u1410": "o", "\u141f": "t", "\u1426": "b",
+    "\u1429": "p", "\u1438": "k", "\u144e": "n",
+    "\u1455": "c", "\u146d": "d", "\u1483": "s",
+    "\u1490": "y", "\u14aa": "m", "\u14c7": "n",
+    "\u14d0": "o", "\u1505": "w", "\u1515": "w",
+    "\u1526": "x", "\u1546": "z",
+    "\u0251": "a", "\u0252": "a", "\u0254": "o",
+    "\u0259": "e", "\u025b": "e", "\u0261": "g",
+    "\u0269": "i", "\u0275": "o", "\u0280": "r",
+    "\u0282": "s", "\u0283": "s", "\u0288": "t",
+    "\u028a": "u", "\u028c": "v", "\u0299": "b",
+    "\u029c": "h", "\u029f": "l", "\u01a5": "p",
+    "\u2c80": "a", "\u2c81": "a", "\u2c82": "b",
+    "\u2c83": "b", "\u2c88": "e", "\u2c89": "e",
+    "\u2c8e": "h", "\u2c8f": "h", "\u2c92": "i",
+    "\u2c93": "i", "\u2c94": "k", "\u2c95": "k",
+    "\u2c98": "m", "\u2c99": "m", "\u2c9a": "n",
+    "\u2c9b": "n", "\u2c9e": "o", "\u2c9f": "o",
+    "\u2ca0": "p", "\u2ca1": "p", "\u2ca2": "p",
+    "\u2ca3": "p", "\u2ca4": "c", "\u2ca5": "c",
+    "\u2ca6": "t", "\u2ca7": "t", "\u2ca8": "y",
+    "\u2ca9": "y", "\u2cac": "x", "\u2cad": "x",
+    "\u2cb0": "w", "\u2cb1": "w",
+    "\u00f8": "o", "\u00e6": "ae", "\u0153": "oe",
+    "\u00f0": "d", "\u00fe": "p", "\u0142": "l",
+    "\u0111": "d", "\u0127": "h", "\u0167": "t",
+    "\u0192": "f", "\u017f": "s"})
+
+
+def _fold_col(name) -> str:
+    if type(name) is not str:
+        return ""
+    out = unicodedata.normalize("NFKD", name)
+    out = "".join(
+        ch for ch in out
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
+        and not 0xFE00 <= ord(ch) <= 0xFE0F
+        and not 0xE0000 <= ord(ch) <= 0xE007F)
+    return out.translate(_COL_CONFUSABLES).casefold()
+
 
 def _tail(frames: dict, tf: str):
     """The sound tail a standing read may consume, or None.
@@ -88,6 +159,12 @@ def _tail(frames: dict, tf: str):
     cols = list(df.columns)
     if any(cols.count(c) != 1
            for c in ("open", "high", "low", "close")):
+        return None
+    if any(type(c) is str and c not in (
+            "open", "high", "low", "close", "time")
+            and _fold_col(c) in (
+                "open", "high", "low", "close", "time")
+            for c in cols):
         return None
     # Deep copy: the tail must not alias the caller's frame
     # (mutation after the cache key is computed would poison
@@ -122,6 +199,16 @@ def _tail(frames: dict, tf: str):
         clock = pd.DatetimeIndex(pd.to_datetime(
             out["time"], errors="coerce", utc=True))
     if isinstance(df.index, pd.DatetimeIndex):
+        # Evil tz judged before conversion (census13b):
+        # tz_convert laundered a 100h offset into UTC.
+        if df.index.tz is not None:
+            try:
+                _off = df.index[0].utcoffset()
+            except Exception:  # noqa: BLE001 - evil tz
+                return None
+            if _off is None or abs(
+                    _off.total_seconds()) > 14 * 3600:
+                return None
         index_clock = df.index[-len(out):]
         if index_clock.tz is not None:
             index_clock = index_clock.tz_convert("UTC")
@@ -136,6 +223,20 @@ def _tail(frames: dict, tf: str):
                               or clock.has_duplicates
                               or clock[0].year < 2000):
         return None
+    if clock is not None and clock.tz is not None:
+        # Evil tz (census13b): a tzinfo claiming a 100h
+        # offset read as a live bias; real zones sit
+        # within +/-14h and answer consistently.
+        try:
+            offsets = [clock[0].utcoffset(),
+                       clock[-1].utcoffset(),
+                       clock[0].utcoffset()]
+        except Exception:  # noqa: BLE001 - evil tz
+            return None
+        if any(o is None or abs(o.total_seconds()) > 14 * 3600
+               for o in offsets) \
+                or offsets[0] != offsets[2]:
+            return None
     if clock is not None:
         # No future bars (census8b): a 2099 frame read as a
         # live bias; +2d covers broker server-clock lead.
@@ -211,6 +312,29 @@ _CACHE: dict = {}
 _CACHE_LOCK = threading.RLock()
 
 
+def _globals_snapshot():
+    return {
+        "tails": dict(_TAILS),
+        "catalog": UNREGISTERED_CATALOG,
+        "cache": dict(_CACHE),
+        "helpers": {n: globals().get(n) for n in (
+            "_tail", "_dir_word", "_bounded_rows",
+            "_fail_line", "_exact_index", "_exact_np_int")},
+    }
+
+
+def _globals_restore(snap) -> None:
+    # Callback TOCTOU (census13b): a detector rebinding
+    # _TAILS/helpers/cache mid-read forged the next
+    # /status read; judged and left with the snapshot.
+    globals()["_TAILS"] = dict(snap["tails"])
+    globals()["UNREGISTERED_CATALOG"] = snap["catalog"]
+    _CACHE.clear()
+    _CACHE.update(snap["cache"])
+    for name, value in snap["helpers"].items():
+        globals()[name] = value
+
+
 def unregistered_lines(frames: dict) -> list[str]:
     with _CACHE_LOCK:
         return _unregistered_lines(frames)
@@ -231,6 +355,7 @@ def _unregistered_lines(frames: dict) -> list[str]:
     # crashed /status outright on a frame without a close
     # column — the key path sat outside the families' guards
     # (cache-identity lane).
+    _snap_globals = _globals_snapshot()
     tails: dict = {}
     key = None
     try:
@@ -271,6 +396,7 @@ def _unregistered_lines(frames: dict) -> list[str]:
                      + " — unregistered, +0.102R measured")
     except Exception as exc:  # noqa: BLE001 — surface, never crash
         lines.append(_fail_line("owner-method bias", exc))
+    _globals_restore(_snap_globals)
 
     # Sweep-reclaim: latest scored signal on the M15 tail.
     try:
@@ -313,6 +439,7 @@ def _unregistered_lines(frames: dict) -> list[str]:
                     "+0.079R measured")
     except Exception as exc:  # noqa: BLE001 — surface, never crash
         lines.append(_fail_line("sweep-reclaim", exc))
+    _globals_restore(_snap_globals)
 
     # Sequence composition + market-maker displacement: recent
     # conviction-sequenced entries on the bounded tail.  These
@@ -396,6 +523,7 @@ def _unregistered_lines(frames: dict) -> list[str]:
                            "MM +0.390R measured")
     except Exception as exc:  # noqa: BLE001 — surface, never crash
         lines.append(_fail_line("sequence/MM", exc))
+    _globals_restore(_snap_globals)
 
     if key is not None:
         _CACHE.update(key=key, lines=list(lines))

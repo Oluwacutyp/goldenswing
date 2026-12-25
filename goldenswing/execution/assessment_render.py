@@ -53,11 +53,59 @@ _HOMOGLYPHS = str.maketrans({
     "\u03bf": "o", "\u03b1": "a", "\u03b5": "e",
     "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
     "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
-    "@": "a", "$": "s"})
+    "@": "a", "$": "s",
+    # Census13b confusable scripts beyond Cyrillic/Greek:
+    # Armenian/Cherokee/Canadian/IPA/Coptic/accented twins
+    # of verdict/outcome/eligible keys and refusal labels
+    # minted ordered beside a fill (vեrdict, outcᐅme,
+    # ⲁbstain, rեfused).  Curated shape mirrors the
+    # judge13a/geo13 tables.
+    "\u0561": "a", "\u0565": "e", "\u056b": "i",
+    "\u056f": "k", "\u0570": "h", "\u0574": "m",
+    "\u0575": "y", "\u0576": "n", "\u0578": "n",
+    "\u057a": "p", "\u057c": "r", "\u057e": "v",
+    "\u057f": "t", "\u0580": "r", "\u0581": "c",
+    "\u0582": "u", "\u0583": "p", "\u0585": "o",
+    "\u0586": "f", "\u057d": "u",
+    "\u13a0": "d", "\u13a2": "i", "\u13aa": "a",
+    "\u13b3": "w", "\u13bb": "h", "\u13cc": "s",
+    "\u13cd": "s", "\u13d2": "r", "\u13d6": "t",
+    "\u13de": "l",
+    "\u1401": "e", "\u1405": "a", "\u140c": "l",
+    "\u1410": "o", "\u141f": "t", "\u1426": "b",
+    "\u1429": "p", "\u1438": "k", "\u144e": "n",
+    "\u1455": "c", "\u146d": "d", "\u1483": "s",
+    "\u1490": "y", "\u14aa": "m", "\u14c7": "n",
+    "\u14d0": "o", "\u1505": "w", "\u1515": "w",
+    "\u1526": "x", "\u1546": "z",
+    "\u0251": "a", "\u0252": "a", "\u0254": "o",
+    "\u0259": "e", "\u025b": "e", "\u0261": "g",
+    "\u0269": "i", "\u0275": "o", "\u0280": "r",
+    "\u0282": "s", "\u0283": "s", "\u0288": "t",
+    "\u028a": "u", "\u028c": "v", "\u0299": "b",
+    "\u029c": "h", "\u029f": "l", "\u01a5": "p",
+    "\u2c80": "a", "\u2c81": "a", "\u2c82": "b",
+    "\u2c83": "b", "\u2c88": "e", "\u2c89": "e",
+    "\u2c8e": "h", "\u2c8f": "h", "\u2c92": "i",
+    "\u2c93": "i", "\u2c94": "k", "\u2c95": "k",
+    "\u2c98": "m", "\u2c99": "m", "\u2c9a": "n",
+    "\u2c9b": "n", "\u2c9e": "o", "\u2c9f": "o",
+    "\u2ca0": "p", "\u2ca1": "p", "\u2ca2": "p",
+    "\u2ca3": "p", "\u2ca4": "c", "\u2ca5": "c",
+    "\u2ca6": "t", "\u2ca7": "t", "\u2ca8": "y",
+    "\u2ca9": "y", "\u2cac": "x", "\u2cad": "x",
+    "\u2cb0": "w", "\u2cb1": "w",
+    "\u00f8": "o", "\u00e6": "ae", "\u0153": "oe",
+    "\u00f0": "d", "\u00fe": "p", "\u0142": "l",
+    "\u0111": "d", "\u0127": "h", "\u0167": "t",
+    "\u0192": "f", "\u017f": "s"})
 _INVISIBLE = dict.fromkeys(
     [0x200b, 0x200c, 0x200d, 0xfeff, 0x2060, 0x00ad,
      0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066,
-     0x2067, 0x2068, 0x2069], None)
+     0x2067, 0x2068, 0x2069, 0x061c, 0x180e, 0x034f]
+    # Census13b tag/VS twins.
+    + list(range(0xE0000, 0xE0080))
+    + list(range(0xFE00, 0xFE10)), None)
 
 
 def _fold(value) -> str:
@@ -463,6 +511,18 @@ def _is_secret_text(text: str) -> bool:
     compact = _re.sub(r"[^a-z0-9]", "", _fold(text))
     if any(word in compact for word in _SECRET_WORDS):
         return True
+    # Encoded secret label (census13b): rot13/atbash
+    # cnffjbeq/kzhhdliw rendered verbatim.
+    for variant in (_codecs.encode(text, "rot_13"),
+                    "".join(
+                        chr(219 - ord(c))
+                        if "a" <= c <= "z" else c
+                        for c in text.casefold())):
+        vcompact = _re.sub(
+            r"[^a-z0-9]", "", _fold(variant))
+        if any(word in vcompact
+               for word in _SECRET_WORDS):
+            return True
     skeleton = _claim_skeleton(text)
     _skel_compact = _re.sub(r"[^a-z0-9]", "", skeleton)
     if any(word in _skel_compact for word in _SECRET_WORDS):
@@ -989,7 +1049,13 @@ def _census_table(record: dict) -> list[str]:
     # Affix twin beside the recorded snapshot (census12b:
     # usd_status/premium_discount2) is a second identity
     # claiming the census — not recorded, as census_reads.
-    from .funnel import _fold_key, _phrase_dissent, _strip_affixes
+    from .funnel import (
+        _decoded_note_fields,
+        _fold_key,
+        _phrase_dissent,
+        _roster_claim,
+        _strip_affixes,
+    )
     _top_known = {"status", "frame", "bar_ts", "basis",
                   "reason", "chart_patterns",
                   "premium_discount", "breaker_blocks",
@@ -1062,6 +1128,10 @@ def _census_table(record: dict) -> list[str]:
                 for k in pd_read)
             or (isinstance(pd_read.get("detail"), str)
                 and (_phrase_dissent(pd_read.get("detail"))
+                     or _roster_claim(pd_read.get("detail"))
+                     or "__duplicate_json__" in (
+                         _decoded_note_fields(
+                             pd_read.get("detail")) or {})
                      or _clean_text(
                          pd_read.get("detail"), "") == ""))):
         pd_read = None
