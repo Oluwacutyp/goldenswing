@@ -458,8 +458,20 @@ def _argv_arms_live(argv) -> bool:
                      "livedisabled", "liveoff",
                      "demoaccountonly",
                      "papertradingonly", "keepdemo",
-                     "staydemo", "forbidlive")
+                     "staydemo", "forbidlive",
+                     # Kill-switch/revoked countermands and
+                     # the no-allow-live countermand
+                     # (config13c): a false/off value on
+                     # any of these claims live.
+                     "killswitch", "authorizationrevoked",
+                     "liveauthorizationrevoked",
+                     "noallowlive", "notallowlive")
         _flag_stems = lib._decoded_stems(_flag_part) | {_stem0}
+        if token.startswith("-") and _stem0 in (
+                "notdemoonly", "notpaperonly",
+                "killswitchoff", "killswitchdisabled",
+                "authorizationnotrevoked"):
+            return True  # negated countermand claims live
         if token.startswith("-") and any(
                 stem == inv or stem.startswith(inv)
                 for stem in _flag_stems for inv in _inverted):
@@ -1782,12 +1794,22 @@ def _spawn_env() -> dict:
         # never ride (config12c): HTTPS_PROXY_USD /
         # PROXY_CREDENTIALS / GS_SESSION_COOKIE_2 and
         # GS_NOTE="live trading is off" rode verbatim.
-        if any(marker in stem for marker in
-               ("proxy", "credential", "cookie",
-                "passcode", "verificationcode",
-                "recoveryphrase", "signingkey",
-                "encryptionkey", "masterkey",
-                "magiclink")) \
+        if (any(lib._stem_wild_contains(stem, marker)
+                for marker in
+                ("proxy", "credential", "cookie", "session",
+                 "passcode", "verificationcode",
+                 "recoveryphrase", "signingkey",
+                 "encryptionkey", "masterkey",
+                 "magiclink"))
+                and not any(part in stem
+                            for part in
+                            lib._HONEST_STEM_PARTS)) \
+                or (canon == "tz" and not re.fullmatch(
+                    r"(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?"
+                    r"|[A-Za-z][A-Za-z0-9_+-]*"
+                    r"(?:/[A-Za-z0-9_+-]+)*", val.strip())) \
+                or (not lib._secret_shaped_key(key)
+                    and lib._secret_phrase_value(val)) \
                 or (canon.startswith(("gs_", "mt5_"))
                     and not lib._secret_shaped_key(key)
                     and lib._phrase_countermand(val)) \

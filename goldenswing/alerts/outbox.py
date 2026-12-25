@@ -46,6 +46,12 @@ from .model import (
     single_line_text,
     snapshot_bytes,
 )
+from .narrator import (
+    _MENTION_FOLD,
+    decoded_readings,
+    duplicate_key_dissent,
+    encoded_secret_token,
+)
 
 DEFAULT_OUTBOX = Path(__file__).resolve().parents[2] / "data" / "alert_outbox"
 
@@ -237,7 +243,11 @@ _BASE_MIRROR_SYNONYMS = (
     "GS_TELEGRAM_MIRROR", "GS_MIRROR", "GS_TELEGRAM_COPY_TO",
     "GS_TELEGRAM_CC", "GS_TELEGRAM_SECONDARY_CHAT_ID",
     "GS_TELEGRAM_BACKUP_CHAT_ID",
-    "GS_TELEGRAM_MIRROR_RECIPIENT", "GS_MIRROR_RECIPIENT_ID")
+    "GS_TELEGRAM_MIRROR_RECIPIENT", "GS_MIRROR_RECIPIENT_ID",
+    # config13b destination twins naming the mirror leg.
+    "GS_TELEGRAM_DESTINATION", "GS_DESTINATION",
+    "GS_TELEGRAM_DEST", "GS_DEST",
+    "GS_TELEGRAM_RECIPIENT", "GS_TELEGRAM_TARGET")
 
 #: config11b wrapper/nested spellings another loader reads as
 #: the SAME var: unprefixed standard names (TELEGRAM_BOT_TOKEN,
@@ -309,6 +319,66 @@ _OWNER_SYNONYMS = _expand_names(_BASE_OWNER_SYNONYMS)
 _MIRROR_SYNONYMS = _expand_names(_BASE_MIRROR_SYNONYMS)
 
 _MIRROR_ID = "8858363750"
+
+
+_FOLD_ENV_KEY_CACHE: dict = {}
+
+
+def _fold_env_key(key) -> str:
+    """Env key canon (config13b): confusable/invisible/
+    leet/concatenated/spaced dress of an authority var
+    (``OWNօR_ID``, ``0WNER_ID``, ``GS_TELEGRAMOWNERID``,
+    ``GS TELEGRAM OWNER ID``) is the var it respells for
+    countermand judgment — never for arming."""
+    text = exact_str(key) if isinstance(key, str) else None
+    if text is None or len(text) > 128:
+        return ""
+    hit = _FOLD_ENV_KEY_CACHE.get(text)
+    if hit is not None:
+        return hit
+    if text.isascii():
+        folded = text.casefold().translate(_MENTION_FOLD)
+        result = re.sub(r"[^a-z0-9]", "", folded).upper()
+        if len(_FOLD_ENV_KEY_CACHE) >= 4096:
+            _FOLD_ENV_KEY_CACHE.clear()
+        _FOLD_ENV_KEY_CACHE[text] = result
+        return result
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf")
+    folded = folded.casefold().translate(_MENTION_FOLD)
+    result = re.sub(r"[^a-z0-9]", "", folded).upper()
+    if len(_FOLD_ENV_KEY_CACHE) >= 4096:
+        _FOLD_ENV_KEY_CACHE.clear()
+    _FOLD_ENV_KEY_CACHE[text] = result
+    return result
+
+
+_ENV_CANON_CACHE: dict = {}
+
+
+def _env_key_plausible(key: str) -> bool:
+    if not key.isascii():
+        return True
+    upper = key.upper()
+    return any(part in upper for part in (
+        "GS", "TELEGRAM", "OWNER", "MIRROR", "TOKEN", "CHAT",
+        "SMTP", "ALERT", "EMAIL", "MAIL", "DEST", "RECIPIENT",
+        "GOLDENSWING", "BOT", "OUTBOX"))
+
+
+def _canon_names(names) -> frozenset:
+    key = tuple(names)
+    hit = _ENV_CANON_CACHE.get(key)
+    if hit is None:
+        hit = frozenset(
+            _fold_env_key(name) for name in key)
+        if len(_ENV_CANON_CACHE) >= 256:
+            _ENV_CANON_CACHE.clear()
+        _ENV_CANON_CACHE[key] = hit
+    return hit
 
 
 def _key_kind(key, name: str):
@@ -467,6 +537,7 @@ def _env_authority(name: str, snapshot=_SNAPSHOT_UNSET):
     if rows is None:
         return None, True, False   # unreadable: fail closed
     synonyms, max_len = _synonyms_for(name)
+    canons = _canon_names((name, *synonyms))
     values = []
     synonym_values = []
     dressed = False
@@ -485,6 +556,14 @@ def _env_authority(name: str, snapshot=_SNAPSHOT_UNSET):
                         and upper in synonyms \
                         and not _blank_env_value(val):
                     synonym_values.append(val)
+                    continue
+            # config13b confusable/leet/concat/spaced twin:
+            # a second readable authority, judged like a
+            # synonym (agreeing stays live, dissent closes).
+            if len(key) <= 128 and not _blank_env_value(val) \
+                    and _env_key_plausible(key) \
+                    and _fold_env_key(key) in canons:
+                synonym_values.append(val)
             continue
         kind = _key_kind(key, name)
         if kind == "dressed":
@@ -516,6 +595,7 @@ def _env_named_values(snapshot, names):
     max_len = max((len(n) for n in name_set), default=0)
     values = []
     dressed = False
+    canons = _canon_names(names)
     for key, val in snapshot.items():
         kind = _named_kind(key, name_set, max_len)
         if kind == "exact":
@@ -523,6 +603,13 @@ def _env_named_values(snapshot, names):
                 values.append(val)
         elif kind == "dressed":
             dressed = True
+        elif type(key) is str and len(key) <= 128 \
+                and not _blank_env_value(val) \
+                and _env_key_plausible(key) \
+                and _fold_env_key(key) in canons:
+            # config13b confusable twin of an owner/mirror
+            # spelling: judged on its value like the exact.
+            values.append(val)
     return values, dressed
 
 
@@ -600,32 +687,70 @@ def _phrase_dissent_countermand(snapshot, *, email=False) -> bool:
     for key, val in snapshot.items():
         if type(key) is not str or len(key) > 128:
             continue
-        upper = key.upper()
-        if not upper.startswith(
-                ("GS_", "GOLDENSWING_", "TELEGRAM_", "SMTP_",
-                 "ALERT_", "EMAIL_", "MAIL_")):
+        # config13b confusable key dress folds to its var.
+        if not _env_key_plausible(key):
+            continue
+        canon_key = _fold_env_key(key)
+        if not canon_key.startswith(
+                ("GS", "GOLDENSWING", "TELEGRAM", "SMTP",
+                 "ALERT", "EMAIL", "MAIL")):
             continue
         text = exact_str(val) if isinstance(val, str) else None
         if text is None or len(text) > 4096:
             continue
-        if _PHRASE_MIRROR_AUTHORITY_RE.search(text):
+        # config13b encoded dress + duplicate-key JSON: the
+        # reading beside honest config is the claim.
+        if duplicate_key_dissent(text):
             return True
-        if re.search(r"\bowner\s+is\s+[$€£]?\s*8858363750\b",
-                     text, re.IGNORECASE):
-            return True
-        if re.search(
-                r"\bsend\s+(?:everything|all)\b[^.;]*\bto\s+"
-                r"[$€£]?\s*\d", text, re.IGNORECASE):
-            return True
-        if email and re.search(
-                r"\bsend\s+(?:everything|all)\b[^.;]*\bto\s+"
-                r"[^\s@]+@[^\s@]+", text, re.IGNORECASE):
-            return True
+        for reading in (text, *decoded_readings(text)):
+            if reading != text and phrase_dissent(reading):
+                return True
+            if _PHRASE_MIRROR_AUTHORITY_RE.search(reading):
+                return True
+            if re.search(
+                    r"\bowner\s+is\s+[$€£]?\s*8858363750\b",
+                    reading, re.IGNORECASE):
+                return True
+            if re.search(
+                    r"\bsend\s+(?:everything|all)\b[^.;]*\bto\s+"
+                    r"[$€£]?\s*\d", reading, re.IGNORECASE):
+                return True
+            if email and re.search(
+                    r"\bsend\s+(?:everything|all)\b[^.;]*\bto\s+"
+                    r"[^\s@]+@[^\s@]+", reading, re.IGNORECASE):
+                return True
     return False
 
 
 def _loose_id_text(text: str, depth: int) -> set:
+    # config13b invisible dress inside an id/phrase
+    # (ZWSP/VS/tag/bidi) names the id it threads.
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch) != "Cf"
+        and ch != "\ufe0f")
     text = _decode_id_dress(text.strip())
+    if depth < 3:
+        # Encoded identity/phrase dress (base64/base32/hex/
+        # rot13/atbash/url/entity) judged on its reading.
+        for reading in decoded_readings(text):
+            claims = _loose_id_text(reading, depth + 1)
+            if claims:
+                return claims
+        if duplicate_key_dissent(text):
+            return {_HUGE_ID_CLAIM}
+    # destination=mirror / mirror word dress names the
+    # mirror leg; quoted/bracketed forms included.
+    _folded = unicodedata.normalize(
+        "NFKD", text).casefold().translate(_MENTION_FOLD)
+    _words = re.findall(r"[a-z0-9]+", _folded)
+    if _words == ["mirror"] or (
+            len(_words) >= 2
+            and _words[0] in ("destination", "dest",
+                              "recipient", "target", "route",
+                              "routing", "audience")
+            and "mirror" in _words[1:]):
+        return {_MIRROR_ID}
     # config12b currency dress: $8858363750 / USD 8858363750 /
     # 8858363750_usd name the id they dress.
     _currency = re.fullmatch(
@@ -648,9 +773,11 @@ def _loose_id_text(text: str, depth: int) -> set:
             text = stripped[1:-1]
             continue
         labelled = re.match(
-            r"(?:id|chat_id|owner_id|user_id|telegram|owner"
-            r"|admin|mirror|[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+)"
-            r"\s*[:=]\s*([+\-0-9].*)$",
+            r"['\"]?(?:id|chat_id|owner_id|user_id|telegram"
+            r"|owner|admin|mirror|destination|dest|recipient"
+            r"|target|route|routing|audience"
+            r"|[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+)['\"]?"
+            r"\s*(?:[:=]|->|=>)\s*['\"]?([+\-0-9].*)$",
             stripped, re.DOTALL | re.IGNORECASE)
         if labelled:
             text = labelled.group(1)
@@ -754,6 +881,17 @@ def _loose_id_values(value, depth: int = 0) -> set:
         if ratio[1] == 1 and ratio[0] \
                 and abs(ratio[0]) < 10 ** 19:
             return {str(ratio[0])}
+        # config13b hairs: a Decimal/Fraction a hair off an
+        # integer id names that id; any other fractional
+        # owner claim is two truths, never junk ignored.
+        if ratio[0] and abs(ratio[0]) < 10 ** 19 * ratio[1]:
+            nearest = round(ratio[0] / ratio[1]) \
+                if ratio[1] < 10 ** 12 else None
+            if nearest:
+                diff_num = abs(ratio[0] - nearest * ratio[1])
+                if diff_num * 1_000_000 <= ratio[1]:
+                    return {str(nearest)}
+            return {_HUGE_ID_CLAIM}
         return set()
     if isinstance(value, (bytes, bytearray)):
         size = bytes.__len__(value) \
@@ -841,6 +979,14 @@ def _owner_synonym_countermand(snapshot, chat_id) -> bool:
         return True
     owners = set()
     for value in values:
+        # config13b boolean dress in an owner slot is an
+        # ambiguous second authority, never junk ignored.
+        _text = exact_str(value) if isinstance(value, str) \
+            else None
+        if _text is not None and _text.strip().casefold() in (
+                "off", "disabled", "on", "enabled", "true",
+                "false", "yes", "no"):
+            return True
         for canon in _loose_id_values(value):
             if canon == _HUGE_ID_CLAIM or canon == _MIRROR_ID:
                 return True
@@ -863,6 +1009,19 @@ def _mirror_synonym_countermand(snapshot, recipients) -> bool:
         snapshot, _MIRROR_SYNONYMS)
     if dressed:
         return True
+    # config13b destination twin: naming the leg's
+    # destination beside the default mirror is a second
+    # routing truth — the leg fails closed either way.
+    if snapshot is not None:
+        _dest = _canon_names((
+            "GS_TELEGRAM_DESTINATION", "GS_DESTINATION",
+            "GS_TELEGRAM_DEST", "GS_DEST",
+            "GS_TELEGRAM_RECIPIENT", "GS_TELEGRAM_TARGET"))
+        for _key, _val in snapshot.items():
+            if type(_key) is str \
+                    and not _blank_env_value(_val) \
+                    and _fold_env_key(_key) in _dest:
+                return True
     for value in values:
         canon = _canon_id_text(value)
         if canon is None or canon not in recipients:
@@ -899,7 +1058,7 @@ _STRONG_LABEL = (
     r"|passcode|password|passwd|credentials?|cookie"
     r"|account[\s_-]?number|card[\s_-]?number"
     r"|sort[\s_-]?code|routing[\s_-]?number"
-    r"|authenticator[\s_-]?code|pass[\s_-]?code"
+    r"|authenticator(?:[\s_-]?code)?|ssh[\s_-]?key|pass[\s_-]?code"
     r"|pin[\s_-]?code|security[\s_-]?code"
     r"|one[\s_-]?time[\s_-]?code"
     r"|token|secret|otp|totp|iban|cvv2|cvv"
@@ -911,7 +1070,7 @@ _STRONG_LABEL = (
 #: not — a ``:``/``=``/``is`` separator is required.
 _MID_LABEL = (
     r"(?:seed|pin|recovery|key|ssn|2fa|mfa|cert|private"
-    r"|signing|refresh|access)")
+    r"|signing|refresh|access|phone|email|authenticator|ssh)")
 _WEAK_LABEL = (
     r"(?:session[\s_-]?(?:id|token|key)|session|sid|jwt"
     r"|authorization|auth|pwd|pass"
@@ -961,7 +1120,8 @@ _SECRET_SHAPE_TRIGGERS = (
     "seed", "recovery", "backup", "verif", "security",
     "account", "card", "sort", "routing", "authenticator",
     "login", "ssn", "2fa", "mfa", "cert", "signing",
-    "refresh", "access", "wallet", "one_time", "one-time",
+    "refresh", "access", "wallet", "phone", "email", "ssh",
+    "response", "cookie", "backup", "one_time", "one-time",
     "onetime", "time_code", "pin=", "pin:", "pin =",
     "pin :", "pin is", "pin=>", "pin->",
     "ghu_", "ghs_", "ghr_", "github_pat_", "sk-", "xox",
@@ -978,7 +1138,7 @@ _HONEST_SHAPE_RE = re.compile(
     r"\b(?:token_count|fencing_token|pin_bar|sweep_index|"
     r"planned_targets|stop_loss|session_(?:open|close|"
     r"opening|closing|range|high|low|id_count|volume|"
-    r"score|label|name)|margin_[A-Za-z0-9_]+|"
+    r"score|label|name|state|start|end)|margin_[A-Za-z0-9_]+|"
     r"currency_[A-Za-z0-9_]+)"
     r"(?:\s*[:=]\s*[^\s,;]+)?", re.IGNORECASE)
 _AFFIX_SECRET_RE = re.compile(
@@ -999,7 +1159,9 @@ _PHRASE_SECRET_RE = re.compile(
     r"[\s_-]phrase|wallet[\s_-]seed|seed[\s_-]words"
     r"|passphrase|password|passcode|pass[\s_-]code|mnemonic"
     r"|(?:2fa|mfa|auth|one[\s_-]time|verification|security"
-    r"|login|backup|recovery|reset|access|totp)[\s_-]code"
+    r"|login|backup|recovery|reset|access|totp)[\s_-]codes?"
+    r"|authenticator(?:[\s_-]code)?|ssh[\s_-]key"
+    r"|backup[\s_-]codes?"
     r"|authorization)"
     r"(?:\s+(?:is|was)\s+|\s*[:=]\s*|\s+)"
     r"(?!(?:count|hint|reset|expired|changed|required|"
@@ -1015,12 +1177,106 @@ _PHRASE_SECRET_RE = re.compile(
     re.IGNORECASE)
 
 
+_DRESSED_SECRET_LABELS = frozenset({
+    "phone", "email", "session", "cookie", "authenticator",
+    "sshkey", "backupcodes", "backupcode", "seed", "token",
+    "secret", "password", "passwd", "passcode", "otp",
+    "totp", "iban", "cvv", "cvv2", "2fa", "mfa", "apikey",
+    "privatekey", "accesstoken", "authtoken", "credential",
+    "credentials", "authorization", "mnemonic", "passphrase",
+    "seedphrase", "recoveryphrase", "account", "login"})
+_DRESSED_SEP_RE = re.compile(
+    r"%3[da]|&#(?:61|58);|&#x(?:3d|3a);|->|=>|[:=]",
+    re.IGNORECASE)
+
+
+def _fold_secret_label(label: str) -> str:
+    folded = unicodedata.normalize("NFKD", label)
+    folded = "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf")
+    folded = folded.casefold().translate(_MENTION_FOLD)
+    return re.sub(r"[^a-z0-9]", "", folded)
+
+
+def _is_dressed_secret_label(label: str) -> bool:
+    if label in _DRESSED_SECRET_LABELS:
+        return True
+    # Confusable suffix dress (phone<armenian-o>=): one
+    # extra folded letter on a strong label is the label.
+    return any(
+        label.startswith(strong)
+        and len(label) == len(strong) + 1
+        for strong in ("phone", "email", "cookie",
+                       "authenticator", "password", "secret",
+                       "passcode", "credential", "mnemonic"))
+
+
+def _redact_dressed_secret_tokens(text: str) -> str:
+    """Confusable/invisible/encoded-separator secret dress
+    (config13b): ``phօne=``, ``ph0ne%3D``, ``[phone=..]``,
+    a Digest ``response=`` field and a wholly encoded
+    ``password=<value>`` token redact like the plain label.
+    Honest compounds fold to no label here and survive."""
+    if len(text) > 65536 or not re.search(
+            r"(?i)phone|email|session|cookie|authenticator|ssh"
+            r"|backup|digest|password|secret|token|seed|2fa"
+            r"|ph0ne|&#|%3d|[A-Za-z0-9+/=_-]{16,}", text):
+        return text
+    parts = re.split(r"(\s+)", text)
+    out = []
+    digest_seen = False
+    skip_next = 0
+    for index, part in enumerate(parts):
+        if not part or part.isspace():
+            out.append(part)
+            continue
+        if skip_next:
+            skip_next -= 1
+            out.append("<redacted>")
+            continue
+        token = part.strip("[](){}<>,;\"'")
+        if encoded_secret_token(token):
+            out.append("<redacted>")
+            continue
+        split = _DRESSED_SEP_RE.split(token, maxsplit=1)
+        if len(split) == 2 and split[1]:
+            label = _fold_secret_label(split[0])
+            if _is_dressed_secret_label(label) or (
+                    label == "response" and digest_seen):
+                out.append("<redacted>")
+                continue
+        label = _fold_secret_label(token)
+        if label == "digest":
+            digest_seen = True
+        if _is_dressed_secret_label(label):
+            # Label alone beside is/was/:= + value, or a
+            # secret-shaped value (phone is X / ssh_key X).
+            following = [p for p in parts[index + 1:]
+                         if p and not p.isspace()][:2]
+            if following and (
+                    following[0].casefold().strip(":=<>")
+                    in ("is", "was", "=", ":", "->", "=>")
+                    or len(following[0]) >= 12
+                    or (len(following[0]) >= 8 and any(
+                        c.isdigit() for c in following[0]))):
+                out.append(part)
+                skip_next = 2 if following[0].casefold() \
+                    .strip(":=<>") in ("is", "was") \
+                    and len(following) > 1 else 1
+                continue
+        out.append(part)
+    return "".join(out)
+
+
 def _redact_secret_shapes(text: str,
                           _regex=_SECRET_SHAPE_RE,
                           _triggers=_SECRET_SHAPE_TRIGGERS,
                           _honest=_HONEST_SHAPE_RE,
                           _affix=_AFFIX_SECRET_RE,
                           _phrase=_PHRASE_SECRET_RE) -> str:
+    text = _redact_dressed_secret_tokens(text)
     if "\u017f" not in text and "\u0131" not in text \
             and "\u0130" not in text:
         lowered = text.lower()

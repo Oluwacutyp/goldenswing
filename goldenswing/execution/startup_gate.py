@@ -160,6 +160,8 @@ def _redact(text: str) -> str:
             break
         folded = decoded
 
+    from .mt5_config import _redact_encoded_label13
+    folded = _redact_encoded_label13(folded)
     folded = _SECRET_PHRASE_RE.sub(
         r"\1 is <redacted>", folded)
 
@@ -224,6 +226,11 @@ class GateVerdict:
         stored = object.__getattribute__(self, "__dict__")
         if type(stored.get("headline")) is not str:
             stored["headline"] = ""
+        # Raw phrase dissent (config13a): redaction first
+        # destroyed encoded/accented countermands
+        # (<redacted>== / liv trdng) before the judge ran.
+        _raw_headline = stored["headline"]
+        _raw_lines = stored.get("lines")
         stored["headline"] = _redact(stored["headline"])
         lines = stored.get("lines")
         stored["lines"] = [_redact(str.__str__(x)) for x in
@@ -239,7 +246,9 @@ class GateVerdict:
         # trading is off") opened entries on a ready gate.
         # Demo-only headlines agree and stand.
         from .mt5_config import _phrase_in_value
-        if _phrase_in_value(stored["headline"]) or \
+        if _phrase_in_value(_raw_headline) or \
+                _phrase_in_value(_raw_lines) or \
+                _phrase_in_value(stored["headline"]) or \
                 _phrase_in_value(stored["lines"]):
             stored["ready"] = False
             if not stored["block_reason"]:
@@ -260,8 +269,15 @@ class GateVerdict:
                     "block_reason"):
             stored = object.__getattribute__(self, "__dict__")
             if name == "ready":
-                return stored.get("ready") is True \
-                    and not stored.get("block_reason")
+                if stored.get("ready") is not True \
+                        or stored.get("block_reason"):
+                    return False
+                # Mutated-in dissent (config13a): lines
+                # stamped after construction countermand.
+                from .mt5_config import _phrase_in_value
+                return not (
+                    _phrase_in_value(stored.get("headline"))
+                    or _phrase_in_value(stored.get("lines")))
             if name == "headline":
                 headline = stored.get("headline")
                 return _redact(headline) \

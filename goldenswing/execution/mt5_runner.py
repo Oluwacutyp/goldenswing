@@ -286,7 +286,8 @@ from .mt5_commands import (mt5_back_keyboard, mt5_confirm_keyboard,
 from .mt5_config import (ALL_PLAYBOOK_NAMES, LiveConfigStore,
                          _encoded_scalar, _encoded_variants,
                          _kill_names, _phrase_in_value,
-                         _secret_shaped,
+                         _restore_pin13, _secret_shaped,
+                         _twin_dissent13,
                          canonical_token,
                          dropped_monthly_target,
                          unknown_disabled_names)
@@ -2824,6 +2825,8 @@ def _redact_secret_dress(text: str) -> str:
     price, playbook) carry no digit+letter chunk sequence and
     stand."""
     text = _fold_secret_label13(text)
+    from .mt5_config import _redact_encoded_label13
+    text = _redact_encoded_label13(text)
     # Exec13b encoded dress: a rot13/base32/base64 token
     # decoding to a credential label=value leaked whole.
     def _encoded_secret(m):
@@ -3548,8 +3551,10 @@ def _warm_frame_problem(frame, tf: str) -> str | None:
     return None
 
 
-_ENV_TRUE = ("1", "true", "yes", "on")
-_ENV_FALSE = ("0", "false", "no", "off")
+_ENV_TRUE = ("1", "true", "yes", "on",
+             "enabled", "active")
+_ENV_FALSE = ("0", "false", "no", "off",
+              "disabled", "inactive")
 # Frozen copies (config12a): a callback rebinding the
 # public tuples mid-check must not rewrite bool words.
 _ENV_TRUE_FROZEN = tuple(_ENV_TRUE)
@@ -5040,18 +5045,103 @@ class MT5RunnerConfig:
         _index = _ENV_SNAPSHOT_CTX.get() or _build_env_index()
         _exact_rows, _folded_rows, _unreadable = _index
         if not _unreadable:
-            for _name, _entries in _exact_rows.items():
-                if not _name.startswith(("GS_", "MT5_")):
+            # Original stored rows (config13a): the exact
+            # index uppercases keys, which destroys a
+            # base64 env key before it can decode.
+            _pairs13 = []
+            _seen13 = set()
+            for _entries in _folded_rows.values():
+                for _k13, _v13 in _entries:
+                    if (id(_k13), id(_v13)) in _seen13:
+                        continue
+                    _seen13.add((id(_k13), id(_v13)))
+                    _pairs13.append((_k13, _v13))
+            for _raw_name, _val in _pairs13:
+                _name = _raw_name.upper() \
+                    if type(_raw_name) is str else ""
+                _decoded_names = {
+                    c.strip().upper()
+                    for c in _encoded_variants(
+                        _raw_name.strip())} \
+                    if type(_raw_name) is str else set()
+                _is_gs = _name.startswith(("GS_", "MT5_")) \
+                    or any(c.startswith(("GS_", "MT5_"))
+                           for c in _decoded_names)
+                if not _is_gs:
                     continue
-                for _val, _is_exact in _entries:
-                    if _phrase_in_value(
-                            _val, demo_only=True):
+                if True:
+                    _counter = _phrase_in_value(
+                        _val, demo_only=True)
+                    if not _counter and any(
+                            c in ("GS_MT5_ALLOW_LIVE",
+                                  "GS_ALLOW_LIVE")
+                            for c in _decoded_names):
+                        _vtext = _env_text_value(_val)
+                        _counter = _vtext is not None \
+                            and _vtext.strip() != "1"
+                    if _counter:
                         if cfg.allow_live:
                             _log.warning(
                                 "phrase env countermand "
                                 "beside GS_MT5_ALLOW_LIVE "
                                 "- allow_live disarmed")
                         cfg.allow_live = False
+                        cfg.__dict__["_pin13_allow"] = False
+            # Wrapper env (config13a): GS_CONFIG JSON
+            # allow_live=false / paused=true / demo_only /
+            # duplicate or encoded-twin keys beside the
+            # exact grant read inert.  Wrapper only
+            # tightens/blocks, never grants.
+            for _wrap_name in ("GS_CONFIG", "GS_SETTINGS",
+                               "GS_MT5_CONFIG",
+                               "GS_CONFIG_JSON",
+                               "GS_SETTINGS_JSON"):
+                for _val, _is_exact in _exact_rows.get(
+                        _wrap_name, []):
+                    _wtext = _env_text_value(_val)
+                    if not _wtext or len(_wtext) > 16384:
+                        continue
+                    _wdups = []
+
+                    def _wpairs(pairs, _wdups=_wdups):
+                        obj = {}
+                        for _k, _v in pairs:
+                            if _k in obj:
+                                _wdups.append(_k)
+                            obj[_k] = _v
+                        return obj
+
+                    try:
+                        _wparsed = json.loads(
+                            _wtext,
+                            object_pairs_hook=_wpairs)
+                    except (ValueError, RecursionError):
+                        _wparsed = None
+                    _wbad = bool(_wdups) or not isinstance(
+                        _wparsed, dict)
+                    if isinstance(_wparsed, dict):
+                        _stack = [_wparsed]
+                        _seen = 0
+                        while _stack and _seen < 64:
+                            _node = _stack.pop()
+                            _seen += 1
+                            for _k, _v in dict.items(_node):
+                                if isinstance(_v, dict):
+                                    _stack.append(_v)
+                                    continue
+                                _dis, _pause, _rc, _pc = \
+                                    _twin_dissent13(
+                                        _k, _v,
+                                        demo_only=True)
+                                if _dis:
+                                    _wbad = True
+                    if _wbad and cfg.allow_live:
+                        _log.warning(
+                            "wrapper env countermand "
+                            "beside GS_MT5_ALLOW_LIVE "
+                            "- allow_live disarmed")
+                        cfg.allow_live = False
+                        cfg.__dict__["_pin13_allow"] = False
             for _cap_name in ("GS_MAX_RISK_PCT",
                               "GS_RISK_CAP_PCT"):
                 _caps = []
@@ -5114,12 +5204,45 @@ class MT5RunnerConfig:
         # flags={"do not trade"} beside allow_live armed
         # inertly; max_risk_pct / position_cap twins never
         # tightened.  Twins only disarm/tighten, then strip.
+        _restore_pin13()
         _twin_disarm = _twin_pause = False
         _twin_risk_cap = _twin_pos_cap = None
+        # Pin ratchet (config13a): effective allow_live is
+        # pin AND current; a disarm/cap refusal ratchets
+        # off and later re-arm/loosening cannot re-open.
+        if self.__dict__.get("_pin13_allow") is False:
+            _twin_disarm = True
+        _pin_risk = self.__dict__.get("_pin13_risk_cap")
+        if isinstance(_pin_risk, (int, float)) \
+                and not isinstance(_pin_risk, bool):
+            _twin_risk_cap = float(_pin_risk)
+        _pin_pos = self.__dict__.get("_pin13_pos_cap")
+        if type(_pin_pos) is int:
+            _twin_pos_cap = _pin_pos
         for _k in list(self.__dict__):
-            if _k in self.__dataclass_fields__:
+            if _k in self.__dataclass_fields__ \
+                    or (type(_k) is str
+                        and _k.startswith("_pin13_")):
                 continue
             _v = self.__dict__[_k]
+            _dis13, _pause13, _rcap13, _pcap13 = \
+                _twin_dissent13(_k, _v, demo_only=True)
+            if _dis13 or _rcap13 is not None \
+                    or _pcap13 is not None:
+                if _dis13:
+                    _twin_disarm = True
+                    _twin_pause = _twin_pause or _pause13
+                if _rcap13 is not None:
+                    _twin_risk_cap = _rcap13 \
+                        if _twin_risk_cap is None \
+                        else min(_twin_risk_cap, _rcap13)
+                if _pcap13 is not None:
+                    _twin_pos_cap = _pcap13 \
+                        if _twin_pos_cap is None \
+                        else min(_twin_pos_cap, _pcap13)
+                del self.__dict__[_k]
+                _entry.pop(_k, None)
+                continue
             _fold = _fold_field_name(_k) \
                 if type(_k) is str else ""
             _base = re.sub(
@@ -5156,6 +5279,11 @@ class MT5RunnerConfig:
             _entry.pop(_k, None)
         if _twin_disarm:
             _entry["allow_live"] = False
+            self.__dict__["_pin13_allow"] = False
+        if _twin_risk_cap is not None:
+            self.__dict__["_pin13_risk_cap"] = _twin_risk_cap
+        if _twin_pos_cap is not None:
+            self.__dict__["_pin13_pos_cap"] = _twin_pos_cap
         if _twin_pause:
             _entry["paused"] = True
         if _twin_risk_cap is not None:

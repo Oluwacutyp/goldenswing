@@ -66,7 +66,8 @@ from .manager import ExitStepper
 from .mt5 import MT5Executor, MT5Unavailable
 from .paper import CloseRecord, PaperExecutor
 from .mt5_config import (_encoded_scalar, _encoded_variants,
-                         _phrase_in_value, _secret_shaped)
+                         _phrase_in_value, _restore_pin13,
+                         _secret_shaped, _twin_dissent13)
 from .risk import RiskConfig, RiskGuards, gold_spec
 from ..state_io import validate_state_path
 
@@ -1948,8 +1949,33 @@ class RunnerConfig:
         _hier_twin_folds = {_fold_field(name) for name in (
             "mtf_required", "hierarchy_gate",
             "require_hierarchy")}
+        _restore_pin13()
         _twin_halt = _twin_hier = False
+        _twin_risk_cap = None
+        # Pin ratchet (config13a): a disarm/cap refusal
+        # observed once ratchets off — effective is pin
+        # AND current, so a callback/mutation re-arm or
+        # cap loosening after the refusal cannot re-open.
+        _pin_auto = self.__dict__.get("_pin13_auto")
+        _pin_risk = self.__dict__.get("_pin13_risk_cap")
+        if _pin_auto is False:
+            _twin_halt = True
         for _key in list(self.__dict__):
+            if _key.startswith("_pin13_"):
+                continue
+            if _key not in self.__dataclass_fields__:
+                _dis, _pause, _rcap, _pcap = _twin_dissent13(
+                    _key, self.__dict__[_key])
+                if _dis or _rcap is not None:
+                    if _dis:
+                        _twin_halt = True
+                    if _rcap is not None:
+                        _twin_risk_cap = _rcap \
+                            if _twin_risk_cap is None \
+                            else min(_twin_risk_cap, _rcap)
+                    del self.__dict__[_key]
+                    _entry.pop(_key, None)
+                    continue
             if _key not in self.__dataclass_fields__ and \
                     _phrase_in_value(self.__dict__[_key]):
                 # Phrase twin (config12a): note="do not
@@ -2072,6 +2098,18 @@ class RunnerConfig:
                 _set(_attr, _default)
         if _twin_halt:
             _set("auto_execute", False)
+            self.__dict__["_pin13_auto"] = False
+        _cap13 = _twin_risk_cap
+        if isinstance(_pin_risk, (int, float)) \
+                and not isinstance(_pin_risk, bool):
+            _cap13 = float(_pin_risk) if _cap13 is None \
+                else min(_cap13, float(_pin_risk))
+        if _cap13 is not None:
+            self.__dict__["_pin13_risk_cap"] = _cap13
+            _cur_risk = _validated.get("risk_pct")
+            if isinstance(_cur_risk, (int, float)) \
+                    and _cur_risk > _cap13:
+                _set("risk_pct", _cap13)
         if _twin_hier:
             _set("hierarchy_required", True)
         _inst = _symbol_shape(_get("instrument"))
@@ -2720,10 +2758,33 @@ class RunnerConfig:
                             if type(_k) is not str:
                                 continue
                             _fold = _fold_field(_k)
+                            # Encoded twin key (config13a):
+                            # base64 allow_live beside the
+                            # exact key is that key.
+                            for _cand in _encoded_variants(
+                                    _k.strip()):
+                                _cfold = _fold_field(_cand)
+                                if _cfold in {
+                                        _fold_field(_n)
+                                        for _n in (
+                                            "auto_execute",
+                                            "allow_live",
+                                            "paused",
+                                            "stand_down",
+                                            "demo_only",
+                                            "kill_switch",
+                                            "max_risk_pct")}:
+                                    _fold = _cfold
+                                    break
                             if isinstance(_v, dict):
                                 _stack.append(_v)
                             elif _fold not in _wrows:
                                 _wrows[_fold] = _v
+                            elif _wrows[_fold] != _v:
+                                # Two truths, one fold
+                                # (config13a encoded twin
+                                # beside exact): refuse.
+                                _wdups.append(_k)
             if _wrows is None or _wdups or _wamb:
                 if _auto:
                     print(f"RunnerConfig: {_wrap_name} "
@@ -2794,10 +2855,16 @@ class RunnerConfig:
                 if _ptext is None:
                     continue
                 _pupper = _ptext.strip().upper()
+                _pdecoded = {
+                    c.strip().upper()
+                    for c in _encoded_variants(
+                        _ptext.strip())}
                 if not (_pupper.startswith(("GS_", "MT5_"))
                         or _pupper in (
                             "NOTE", "COMMENT", "STATUS",
-                            "MESSAGE", "FLAGS")):
+                            "MESSAGE", "FLAGS")
+                        or any(c.startswith(("GS_", "MT5_"))
+                               for c in _pdecoded)):
                     continue
                 if _phrase_in_value(_pv):
                     print("RunnerConfig: phrase env "

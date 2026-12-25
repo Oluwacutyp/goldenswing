@@ -176,6 +176,10 @@ _CONFUSABLE_TEXT = {
     "\u2ca9": "u", "\u2cad": "x", "\u2cb1": "w",
     "\u0565": "e", "\u0561": "a", "\u0259": "e",
     "\u03e9": "h", "\u03b5": "e", "\u03b1": "a",
+    # config13a Canadian/Cherokee label dress.
+    "\u1401": "d", "\u1403": "i", "\u1405": "o",
+    "\u1408": "i", "\u140a": "a", "\u140b": "h",
+    "\u13a2": "i", "\uab72": "i", "\u13bb": "h",
 }
 
 
@@ -222,6 +226,8 @@ def _scrub_text(value, limit: int = 200) -> str:
     text = _fold_secret_text(
         str.__str__(value) if isinstance(value, str)
         else str(value))
+    from .mt5_config import _redact_encoded_label13
+    text = _redact_encoded_label13(text)
     # Phrase tail + parenthetical dress (exec13c): a
     # "password (rot13) is ..." tail rode past the plain
     # phrase scan; folded confusable labels judged too.

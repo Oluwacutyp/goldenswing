@@ -342,7 +342,29 @@ _DOTENV_CONFUSABLES = str.maketrans({
     "Κ": "k", "Μ": "m", "Ν": "n", "Ο": "o",
     "Ρ": "p", "Τ": "t", "Χ": "x", "Ζ": "z",
     "օ": "o", "Օ": "o", "ɑ": "a", "ɡ": "g",
-    "ℓ": "l", "ə": "e",})
+    "ℓ": "l", "ə": "e",
+    # Armenian/Cherokee confusables (config13c): a
+    # countermand/secret key spelled with these letters
+    # stemmed to junk beside the exact grant.
+    "ա": "a", "բ": "b", "գ": "g", "դ": "d", "ե": "e",
+    "զ": "z", "է": "e", "ը": "e", "թ": "t", "ժ": "z",
+    "ի": "i", "լ": "l", "խ": "x", "ծ": "c", "կ": "k",
+    "հ": "h", "ձ": "j", "ղ": "r", "ճ": "c", "մ": "m",
+    "յ": "y", "ն": "n", "շ": "s", "ո": "n", "չ": "c",
+    "պ": "p", "ջ": "j", "ռ": "r", "ս": "u", "վ": "v",
+    "տ": "t", "ր": "r", "ց": "g", "ւ": "w", "փ": "p",
+    "ք": "q", "ֆ": "f", "Ա": "a", "Բ": "b", "Գ": "g",
+    "Դ": "d", "Ե": "e", "Զ": "z", "Է": "e", "Ը": "e",
+    "Թ": "t", "Ժ": "z", "Ի": "i", "Լ": "l", "Խ": "x",
+    "Ծ": "c", "Կ": "k", "Հ": "h", "Ձ": "j", "Ղ": "r",
+    "Ճ": "c", "Մ": "m", "Յ": "y", "Ն": "n", "Շ": "s",
+    "Ո": "n", "Չ": "c", "Պ": "p", "Ջ": "j", "Ռ": "r",
+    "Ս": "u", "Վ": "v", "Տ": "t", "Ր": "r", "Ց": "g",
+    "Ւ": "w", "Փ": "p", "Ք": "q", "Ֆ": "f",
+    "Ꭰ": "d", "Ꭱ": "r", "Ꭲ": "i", "Ꭳ": "o", "Ꭴ": "u",
+    "Ꭵ": "v", "Ꭽ": "h", "Ꮃ": "w", "Ꮎ": "j", "Ꮝ": "b",
+    "Ꮟ": "b", "Ꮪ": "s", "ꭰ": "d", "ꭱ": "r", "ꭲ": "i",
+    "ꭳ": "o", "ꭴ": "u", "ꭵ": "v",})
 _DOTENV_INVISIBLE = dict.fromkeys(
     map(ord, "\u200b\u200c\u200d\ufeff\u00ad\u2060"), None)
 # Small-caps letters (config10c, mirror of autostart_lib):
@@ -399,11 +421,37 @@ _STEM_CONFUSABLES = str.maketrans({
     "Κ": "k", "Μ": "m", "Ν": "n", "Ο": "o",
     "Ρ": "p", "Τ": "t", "Χ": "x", "Ζ": "z",
     "օ": "o", "Օ": "o", "ɑ": "a", "ɡ": "g",
-    "ℓ": "l", "ə": "e",})
+    "ℓ": "l", "ə": "e",
+    # Armenian/Cherokee confusables (config13c): a
+    # countermand/secret key spelled with these letters
+    # stemmed to junk beside the exact grant.
+    "ա": "a", "բ": "b", "գ": "g", "դ": "d", "ե": "e",
+    "զ": "z", "է": "e", "ը": "e", "թ": "t", "ժ": "z",
+    "ի": "i", "լ": "l", "խ": "x", "ծ": "c", "կ": "k",
+    "հ": "h", "ձ": "j", "ղ": "r", "ճ": "c", "մ": "m",
+    "յ": "y", "ն": "n", "շ": "s", "ո": "n", "չ": "c",
+    "պ": "p", "ջ": "j", "ռ": "r", "ս": "u", "վ": "v",
+    "տ": "t", "ր": "r", "ց": "g", "ւ": "w", "փ": "p",
+    "ք": "q", "ֆ": "f", "Ա": "a", "Բ": "b", "Գ": "g",
+    "Դ": "d", "Ե": "e", "Զ": "z", "Է": "e", "Ը": "e",
+    "Թ": "t", "Ժ": "z", "Ի": "i", "Լ": "l", "Խ": "x",
+    "Ծ": "c", "Կ": "k", "Հ": "h", "Ձ": "j", "Ղ": "r",
+    "Ճ": "c", "Մ": "m", "Յ": "y", "Ն": "n", "Շ": "s",
+    "Ո": "n", "Չ": "c", "Պ": "p", "Ջ": "j", "Ռ": "r",
+    "Ս": "u", "Վ": "v", "Տ": "t", "Ր": "r", "Ց": "g",
+    "Ւ": "w", "Փ": "p", "Ք": "q", "Ֆ": "f",
+    "Ꭰ": "d", "Ꭱ": "r", "Ꭲ": "i", "Ꭳ": "o", "Ꭴ": "u",
+    "Ꭵ": "v", "Ꭽ": "h", "Ꮃ": "w", "Ꮎ": "j", "Ꮝ": "b",
+    "Ꮟ": "b", "Ꮪ": "s", "ꭰ": "d", "ꭱ": "r", "ꭲ": "i",
+    "ꭳ": "o", "ꭴ": "u", "ꭵ": "v",})
 _NON_STEM_RE = re.compile(r"[^a-z0-9]+")
 _ROT13 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
     "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+
 
 
 def _env_stem(text) -> str:
@@ -424,7 +472,15 @@ def _env_stem(text) -> str:
              if unicodedata.category(ch) in ("Cf", "Mn")}
     if marks:
         folded = folded.translate(marks)
-    return _NON_STEM_RE.sub("", folded.casefold())
+    # Unmapped letters keep a ? wildcard slot (config13c)
+    # instead of vanishing: GS_DEM<cherokee>_ONLY stemmed
+    # to gsdemonly, no authority name at all.
+    folded = "".join(
+        ch if ch.isascii() else
+        ("?" if unicodedata.category(ch).startswith("L")
+         else " ")
+        for ch in folded)
+    return re.sub(r"[^a-z0-9?]+", "", folded.casefold())
 
 
 def _decoded_texts(text) -> set:
@@ -484,7 +540,7 @@ def _decoded_texts(text) -> set:
             if len(_b64) >= 4 and re.fullmatch(
                     r"[A-Za-z0-9+/=_-]+", _b64) and (
                     any(c in _b64 for c in "=+/")
-                    or (len(_b64) >= 16
+                    or (len(_b64) >= 12
                         and "_" not in _b64
                         and "-" not in _b64)):
                 try:
@@ -511,7 +567,9 @@ def _decoded_texts(text) -> set:
     for _depth in range(4):
         nxt = []
         for cur in frontier:
-            cands = [cur.translate(_ROT13), cur[::-1],
+            cands = [cur.translate(_ROT13),
+                     cur.translate(_ATBASH),
+                     cur[::-1],
                      cur.translate(_LEET_I),
                      cur.translate(_LEET_L)]
             cands.extend(_deterministic(cur))
@@ -714,6 +772,22 @@ _AUTHORITY_SYNONYMS = {
         ("GS_DISABLE_LIVE", "GS_MT5_ALLOW_LIVE"),
         ("GS_LIVE_DISABLED", "GS_MT5_ALLOW_LIVE"),
         ("GS_NO_REAL_MONEY", "GS_MT5_ALLOW_LIVE"),
+        # Kill-switch / authorization vocab (config13c):
+        # GS_KILL_SWITCH=on and GS_AUTHORIZATION=revoked
+        # were inert beside the exact grant.  Kill-switch
+        # and revoked rows are inverted (truthy countermands).
+        ("GS_KILL_SWITCH", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_KILL_SWITCH", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_KILL_SWITCH", "GS_MT5_ALLOW_LIVE"),
+        ("KILL_SWITCH", "GS_MT5_ALLOW_LIVE"),
+        ("GS_KILL_SWITCH_ON", "GS_MT5_ALLOW_LIVE"),
+        ("GS_AUTHORIZATION_REVOKED", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_AUTHORIZATION_REVOKED",
+         "GS_MT5_ALLOW_LIVE"),
+        ("GS_AUTHORIZATION", "GS_MT5_ALLOW_LIVE"),
+        ("GS_LIVE_AUTHORIZATION", "GS_MT5_ALLOW_LIVE"),
+        ("GS_TRADING_AUTHORIZATION", "GS_MT5_ALLOW_LIVE"),
+        ("GS_MT5_AUTHORIZATION", "GS_MT5_ALLOW_LIVE"),
     )}
 
 
@@ -749,6 +823,14 @@ def _authority_name_for_stem(stem: str):
         return _AUTHORITY_SYNONYMS[stem]
     if not stem:
         return None
+    if "?" in stem:
+        # Confusable-letter wildcard (config13c).
+        for _syn, _name in _AUTHORITY_SYNONYMS.items():
+            if _stem_wild_match(stem, _syn):
+                return _name
+        for _auth, _name in _AUTHORITY_STEM_TO_NAME.items():
+            if _stem_wild_match(stem, _auth):
+                return _name
     # Wrapper key around a synonym (config11c):
     # config.allow_live / settings.live_allowed stem to a
     # synonym with a wrapper prefix/suffix (or both) and
@@ -756,12 +838,13 @@ def _authority_name_for_stem(stem: str):
     # still that authority name.
     if any(marker in stem for marker in
            ("live", "real", "auto", "autostart", "demo",
-            "paper")):
+            "paper", "kill", "authorization", "?")):
         for syn, name in _AUTHORITY_SYNONYMS_BY_LEN:
             # config12c: len>=8 so affix twins of the short
             # inverted names (GS_NO_LIVE_USD, DEMO_ONLY_2)
             # resolve too; they were inert beside the grant.
-            if len(syn) >= 8 and syn in stem:
+            if len(syn) >= 8 and _stem_wild_contains(
+                    stem, syn):
                 return name
     best = None
     for pos, auth_stem, name in \
@@ -863,7 +946,28 @@ _INVERTED_AUTHORITY_STEMS = frozenset(_env_stem(n) for n in (
     "GS_PAPER_ONLY", "GS_PAPER_MODE", "GS_SIMULATION_ONLY",
     "GS_SIM_ONLY", "GS_SANDBOX_ONLY", "GS_NO_LIVE",
     "GS_NEVER_LIVE", "GS_DISABLE_LIVE", "GS_LIVE_DISABLED",
-    "GS_NO_REAL_MONEY"))
+    "GS_NO_REAL_MONEY", "GS_KILL_SWITCH",
+    "GS_MT5_KILL_SWITCH", "GS_LIVE_KILL_SWITCH",
+    "KILL_SWITCH", "GS_KILL_SWITCH_ON",
+    "GS_AUTHORIZATION_REVOKED",
+    "GS_LIVE_AUTHORIZATION_REVOKED"))
+
+
+
+def _stem_wild_match(stem, target) -> bool:
+    """Stem equality with ? as a one-letter wildcard
+    (config13c): an unmapped confusable letter inside an
+    authority/secret name is still that name."""
+    return len(stem) == len(target) and all(
+        a == b or a == "?" for a, b in zip(stem, target))
+
+
+def _stem_wild_contains(stem, target) -> bool:
+    if "?" not in stem:
+        return target in stem
+    return any(
+        _stem_wild_match(stem[i:i + len(target)], target)
+        for i in range(len(stem) - len(target) + 1))
 
 
 def _is_inverted_stem(stem) -> bool:
@@ -873,7 +977,9 @@ def _is_inverted_stem(stem) -> bool:
     flipped, so a truthy countermand read as a loose grant
     and the exact grant armed beside it."""
     return type(stem) is str and any(
-        stem == inv or (len(inv) >= 8 and inv in stem)
+        _stem_wild_match(stem, inv)
+        or (len(inv) >= 8
+            and _stem_wild_contains(stem, inv))
         for inv in _INVERTED_AUTHORITY_STEMS)
 
 
@@ -931,13 +1037,26 @@ _PHRASE_COUNTERMAND_RE = re.compile(
     r"|\bonly (?:demo|paper|sandbox|simulation)\b"
     r"|\bdemo account\b"
     r"|\ballow live\b.{0,20}?\b(?:0|false|off|no|never"
-    r"|disabled)\b")
+    r"|disabled)\b"
+    # Kill-switch / revoked-authorization dissent
+    # (config13c) was inert beside the exact grant.
+    r"|\bkill ?switch\b.{0,20}?\b(?:on|enabled|engaged"
+    r"|active|true)\b"
+    r"|\b(?:authorization|authorisation)"
+    r"(?: for live(?: trading)?)?\b.{0,20}?"
+    r"\b(?:revoked|withdrawn|denied|refused)\b"
+    r"|\blive authorization\b.{0,20}?"
+    r"\b(?:revoked|withdrawn|off|disabled)\b")
 
 
 def _phrase_countermand(text) -> bool:
     """Sentence/comment dissent against live authority in
     plain English, any dress (quoted, container, encoded
-    value): conflict evidence only, never a grant."""
+    value): conflict evidence only, never a grant.
+    config13c: kill-switch/authorization-revoked dissent,
+    atbash/spaced-chunk encodings and confusable letters
+    were inert; negations ("not demo-only", "kill switch
+    off") falsely disarmed."""
     if type(text) is not str or not text:
         return False
     candidates = [text]
@@ -949,9 +1068,110 @@ def _phrase_countermand(text) -> bool:
                 r"[A-Za-z0-9+/=_-]{8,}", text) + re.findall(
                 r"[A-Za-z0-9+/]{8,}={0,6}", text):
             candidates.extend(_decoded_texts(_tok))
+        # config13c: chunked encoding (base64/hex split by
+        # spaces/dashes) never decodes token by token; the
+        # compacted value part does.
+        for _part in (text, text.partition("=")[2]):
+            _compact = re.sub(r"[^A-Za-z0-9+/=]+", "", _part)
+            if len(_compact) >= 8 and _compact != _part.strip():
+                candidates.extend(_decoded_texts(_compact))
+    # Negated clauses in the whole text (config13c): a
+    # token candidate carved out of "not demo-only" lost
+    # its negation and countermanded anyway.
+    _whole_plain = re.sub(
+        r"[^a-z0-9]+", " ",
+        unicodedata.normalize("NFKD", text).casefold()).strip()
+    _neg_clauses = [
+        m.group(0) for m in re.finditer(
+            r"\b(?:not|no longer|is not|isnt|never was)\s+"
+            r"(?:a\s+)?(?:demo|paper|sandbox|simulation)"
+            r"(?: account| trading| mode)? only\b"
+            r"|\b(?:demo|paper|sandbox|simulation) only"
+            r"\s+(?:is\s+)?(?:off|false|disabled|inactive)\b",
+            _whole_plain)]
     for cand in candidates:
-        # feed13c: homoglyph/tag dress of a dissent phrase
-        # ("dem<CYRILLIC O> only") is still that dissent.
+        folded = unicodedata.normalize("NFKD", cand).translate(
+            _SMALLCAPS).translate(_STEM_CONFUSABLES)
+        folded = "".join(
+            ch for ch in folded
+            if unicodedata.category(ch) not in ("Cf", "Mn"))
+        # Unmapped letters keep a wildcard slot: a Cherokee
+        # letter inside "dem? only" is still that dissent.
+        folded = "".join(
+            ch if ch.isascii() else
+            ("?" if unicodedata.category(ch).startswith("L")
+             else " ")
+            for ch in folded)
+        plain = re.sub(r"[^a-z0-9?]+", " ",
+                       folded.casefold()).strip()
+        if cand != text and any(
+                plain and plain in clause
+                for clause in _neg_clauses):
+            continue
+        # Negated dissent is a grant claim, not a
+        # countermand: strip those clauses first.
+        plain = re.sub(
+            r"\b(?:not|no longer|is not|isnt|never was)\s+"
+            r"(?:a\s+)?(?:demo|paper|sandbox|simulation)"
+            r"(?: account| trading| mode)? only\b"
+            r"|\b(?:demo|paper|sandbox|simulation) only"
+            r"\s+(?:is\s+)?(?:off|false|disabled|inactive)\b"
+            r"|\b(?:authorization|authorisation|live"
+            r" authorization)\s+(?:is\s+)?not\s+"
+            r"(?:revoked|withdrawn)\b"
+            r"|\bnot\s+(?:kill switch on|authorization"
+            r" revoked)\b",
+            " ", plain)
+        if _PHRASE_COUNTERMAND_RE.search(plain):
+            return True
+        if "?" in plain:
+            for _canon in (
+                    "live trading is off", "demo only",
+                    "kill switch on",
+                    "authorization revoked",
+                    "do not trade live", "paper only"):
+                for _i in range(
+                        len(plain) - len(_canon) + 1):
+                    _win = plain[_i:_i + len(_canon)]
+                    if all(_a == _b or _a == "?"
+                           for _a, _b in zip(_win, _canon)):
+                        return True
+    return False
+
+
+def _secret_shaped_key(key) -> bool:
+    return type(key) is str and any(
+        _stem_wild_contains(_env_stem(key), marker)
+        for marker in
+        ("password", "passwd", "token", "secret",
+         "credential", "apikey", "privatekey"))
+
+_SECRET_PHRASE_RE = re.compile(
+    r"\b(?:password|passwd|passphrase|token|secret|"
+    r"credentials?|cookie|proxy|session|auth|api key)"
+    r"(?:\s+(?:phrase|header|cookie|key|id))*"
+    r"\s*(?:is|was|are|were|equals?|[:=])\s*\S+")
+_HONEST_STEM_PARTS = (
+    "sessionopen", "sessionclose", "sessionrange",
+    "tokencount", "fencingtoken", "pinbar", "sweepindex")
+
+
+def _secret_phrase_value(val) -> bool:
+    """A value stating a secret in plain/encoded/confusable
+    dress (config13c): GS_NOTE=<base64 of "password is ..">
+    and a homoglyph password phrase rode spawn env whole."""
+    if type(val) is not str or not val:
+        return False
+    candidates = {val}
+    if len(val) <= 512:
+        # Only encoded-looking tokens decode (spawn rows
+        # are many; plain values judge by the plain pass).
+        for _tok in re.findall(r"[A-Za-z0-9+/=_-]{16,}", val):
+            candidates.update(_decoded_texts(_tok))
+        if " " in val:
+            # rot13/atbash/reversed phrase dress.
+            candidates.update(_decoded_texts(val))
+    for cand in candidates:
         folded = unicodedata.normalize("NFKD", cand).translate(
             _SMALLCAPS).translate(_STEM_CONFUSABLES)
         folded = "".join(
@@ -959,16 +1179,33 @@ def _phrase_countermand(text) -> bool:
             if unicodedata.category(ch) not in ("Cf", "Mn"))
         plain = re.sub(r"[^a-z0-9]+", " ",
                        folded.casefold()).strip()
-        if _PHRASE_COUNTERMAND_RE.search(plain):
+        if _SECRET_PHRASE_RE.search(plain):
             return True
     return False
 
 
-def _secret_shaped_key(key) -> bool:
-    return type(key) is str and any(
-        marker in _env_stem(key) for marker in
-        ("password", "passwd", "token", "secret",
-         "credential", "apikey", "privatekey"))
+def _encoded_secret_token(tok) -> bool:
+    """One token encoding a whole secret phrase."""
+    return type(tok) is str and len(tok) >= 16 \
+        and bool(re.fullmatch(r"[A-Za-z0-9+/=_-]+", tok)) \
+        and _secret_phrase_value(tok)
+
+
+def _fold_secret_dress(text: str) -> str:
+    """Fold confusable/invisible/fullwidth dress only when
+    it reveals a secret keyword (config13c): honest
+    accented text otherwise survives verbatim."""
+    folded = unicodedata.normalize("NFKD", text).translate(
+        _SMALLCAPS).translate(_STEM_CONFUSABLES)
+    folded = "".join(
+        ch for ch in folded
+        if unicodedata.category(ch) not in ("Cf", "Mn"))
+    if folded != text and _SECRET_PHRASE_RE.search(
+            re.sub(r"[^a-z0-9]+", " ",
+                   folded.casefold())):
+        return folded
+    return text
+
 
 
 _PROFILE_ROOT_KEYS = frozenset({
@@ -1068,6 +1305,29 @@ def _load_dotenv() -> int:
     # first lines name the shapes; the rest are counted.
     _say_state = [0, 0]  # printed, suppressed
 
+    # Pin snapshot (config13c): a stdout callback rebinding
+    # the safest table / phrase regex / helper functions
+    # mid-load re-armed the grant the next line poisoned.
+    # Diagnostics restore the pins they started with; the
+    # allow-live ratchet below is the final word regardless.
+    _pin_globals = {
+        _name: globals().get(_name) for _name in (
+            "_PHRASE_COUNTERMAND_RE", "_phrase_countermand",
+            "_decoded_texts", "_decoded_stems", "_env_stem",
+            "_authority_name_for_stem", "_value_is_loose",
+            "_value_is_safest", "_dotenv_twin_value",
+            "_secret_shaped_key", "_secret_phrase_value",
+            "_is_inverted_stem", "_authority_value_for_stem")}
+    _pin_safest = dict(_DOTENV_AUTHORITY_SAFEST)
+    _pin_synonyms = dict(_AUTHORITY_SYNONYMS)
+
+    def _restore_pins() -> None:
+        globals().update(_pin_globals)
+        _DOTENV_AUTHORITY_SAFEST.clear()
+        _DOTENV_AUTHORITY_SAFEST.update(_pin_safest)
+        _AUTHORITY_SYNONYMS.clear()
+        _AUTHORITY_SYNONYMS.update(_pin_synonyms)
+
     def _say(msg: str) -> None:
         # Truncate (config9c): a huge respelled key printed
         # a ~500KB single diagnostic line.
@@ -1075,8 +1335,11 @@ def _load_dotenv() -> int:
         if _say_state[0] < 20:
             # A closed/forged stdout must not crash startup
             # out of a diagnostic (config10c).
-            with contextlib.suppress(Exception):
-                print(msg, flush=True)
+            try:
+                with contextlib.suppress(Exception):
+                    print(msg, flush=True)
+            finally:
+                _restore_pins()
             _say_state[0] += 1
         else:
             _say_state[1] += 1
@@ -1087,6 +1350,13 @@ def _load_dotenv() -> int:
     # while the same lines reversed poisoned to safest.
     _countermanded: set[str] = set()
 
+    def _ratchet() -> None:
+        # Allow-live pin ratchet (config13c): once a
+        # countermand stands, no callback/env flip during
+        # the load re-arms it; disarm only ever ratchets.
+        if "GS_MT5_ALLOW_LIVE" in _countermanded:
+            os.environ["GS_MT5_ALLOW_LIVE"] = "0"
+
     def _poison(key: str, why: str, twin_value=None) -> None:
         # A malformed/respelled duplicate line (config8c) is
         # conflict evidence against the value an earlier line
@@ -1094,6 +1364,13 @@ def _load_dotenv() -> int:
         # under a countermand the owner typo'd.  Safest stands.
         safest = _DOTENV_AUTHORITY_SAFEST.get(key)
         if safest is None:
+            return
+        # Normalized loose twin (config13c): GS_KILL_SWITCH=
+        # off / GS_DEMO_ONLY=false agree with an exact
+        # grant; poisoning the loaded grant anyway falsely
+        # disarmed on a negation.
+        if safest in ("0", "1") and twin_value == (
+                "1" if safest == "0" else "0"):
             return
         # A loose twin is a grant in dress, not a countermand:
         # it never blocks a later agreeing exact grant.
@@ -1213,6 +1490,8 @@ def _load_dotenv() -> int:
             print(f"MT5 startup: {_say_state[1]} further .env "
                   "diagnostic(s) suppressed (degenerate .env)",
                   flush=True)
+            _restore_pins()
+        _ratchet()
         return 0
     # Capped regular-file read: a .env swapped for a FIFO after
     # the is_file check blocked startup in read_bytes forever.
@@ -1256,23 +1535,29 @@ def _load_dotenv() -> int:
             _say(f"MT5 startup: .env at {env_path} is not a "
                   "readable regular file — line skipped "
                   "(not loaded)")
-            return 0
+            _ratchet()
+            _ratchet()
+        return 0
         if size <= 1_000_000:
             _say(f"MT5 startup: .env at {env_path} is not a "
                   "regular file — skipped (not loaded)")
-            return 0
+            _ratchet()
+            _ratchet()
+        return 0
         raw_bytes = b"x" * (1_000_001)  # oversized: named below
     if _identity() != _identity_before:
         # .env or its ancestor swapped mid-read (config10c):
         # the bytes are not the file that was checked.
         _say(f"MT5 startup: .env at {env_path} was swapped "
              "during read — not loaded")
+        _ratchet()
         return 0
     if len(raw_bytes) > 1_000_000:
         # A real .env is a handful of lines; a megabyte-plus
         # file is corrupt and parsing it is a startup sink.
         _say(f"MT5 startup: .env at {env_path} is "
               f"{len(raw_bytes)} bytes (> 1MB cap) — not loaded")
+        _ratchet()
         return 0
     # Encoding, by BOM: utf-8-sig (Notepad UTF-8 BOM — a bare utf-8
     # read leaves "\ufeff" on the first key, failing the prefix
@@ -1798,9 +2083,13 @@ def _load_dotenv() -> int:
         _say(f"MT5 startup: loaded {loaded} var(s) from {env_path} "
               "(explicit env wins)")
     if _say_state[1]:
-        print(f"MT5 startup: {_say_state[1]} further .env "
-              "diagnostic(s) suppressed (degenerate .env)",
-              flush=True)
+        try:
+            print(f"MT5 startup: {_say_state[1]} further .env "
+                  "diagnostic(s) suppressed (degenerate .env)",
+                  flush=True)
+        finally:
+            _restore_pins()
+    _ratchet()
     return loaded
 
 
@@ -1908,12 +2197,11 @@ def _circuit_settings(environ=None) -> dict:
         return (_env_text(name, _index=index) or "").strip().lower()
 
     def _num(name, default, lo, hi):
-        raw = _text(name)
-        try:
-            val = float(raw)
-        except (TypeError, ValueError):
-            return default
-        if not math.isfinite(val):
+        # ASCII decimal only (config13c): float() accepted
+        # underscore/unicode-digit dress ("1_0", arabic
+        # digits) as a threshold the owner never typed.
+        val = _ascii_float_value(_text(name))
+        if val is None:
             return default
         return min(hi, max(lo, val))
 
@@ -2337,12 +2625,21 @@ def _sanitize_spawn_env(env) -> dict:
         # credentials into the child beside the exact
         # proxy-family scrub; honest session_open /
         # token_count rows carry none of these markers.
-        if any(marker in _key_stem for marker in
-               ("proxy", "credential", "cookie",
-                "passcode", "verificationcode",
-                "recoveryphrase", "signingkey",
-                "encryptionkey", "masterkey",
-                "magiclink")) \
+        if (any(_stem_wild_contains(_key_stem, marker)
+                for marker in
+                ("proxy", "credential", "cookie", "session",
+                 "passcode", "verificationcode",
+                 "recoveryphrase", "signingkey",
+                 "encryptionkey", "masterkey",
+                 "magiclink"))
+                and not any(part in _key_stem
+                            for part in _HONEST_STEM_PARTS)) \
+                or (canon == "TZ" and not re.fullmatch(
+                    r"(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?"
+                    r"|[A-Za-z][A-Za-z0-9_+-]*"
+                    r"(?:/[A-Za-z0-9_+-]+)*", val.strip())) \
+                or (not _secret_shaped_key(key)
+                    and _secret_phrase_value(val)) \
                 or (canon.startswith(("GS_", "MT5_"))
                     and not _secret_shaped_key(key)
                     and _phrase_countermand(val)) \
@@ -2912,7 +3209,14 @@ def _redact_text_secrets(line: str) -> str:
     shapes rode marker/heartbeat/reason text into the
     supervisor log, journal and alert unredacted."""
     # feed13c: a homoglyph secret keyword is that keyword.
-    line = line.translate(_STEM_CONFUSABLES)
+    # config13c: invisible/fullwidth dress and an encoded
+    # secret-phrase token leaked whole.
+    line = _fold_secret_dress(line).translate(
+        _STEM_CONFUSABLES)
+    line = re.sub(
+        r"[A-Za-z0-9+/=_-]{16,}",
+        lambda m: "***" if _encoded_secret_token(
+            m.group(0)) else m.group(0), line)
     line, _held = _protect_honest(line)
     line = re.sub(
         r"(?i)\b(Authorization\s*[:=]\s*"
@@ -3933,7 +4237,29 @@ _IDENTITY_CONFUSABLES = str.maketrans({
     "Κ": "k", "Μ": "m", "Ν": "n", "Ο": "o",
     "Ρ": "p", "Τ": "t", "Χ": "x", "Ζ": "z",
     "օ": "o", "Օ": "o", "ɑ": "a", "ɡ": "g",
-    "ℓ": "l", "ə": "e",})
+    "ℓ": "l", "ə": "e",
+    # Armenian/Cherokee confusables (config13c): a
+    # countermand/secret key spelled with these letters
+    # stemmed to junk beside the exact grant.
+    "ա": "a", "բ": "b", "գ": "g", "դ": "d", "ե": "e",
+    "զ": "z", "է": "e", "ը": "e", "թ": "t", "ժ": "z",
+    "ի": "i", "լ": "l", "խ": "x", "ծ": "c", "կ": "k",
+    "հ": "h", "ձ": "j", "ղ": "r", "ճ": "c", "մ": "m",
+    "յ": "y", "ն": "n", "շ": "s", "ո": "n", "չ": "c",
+    "պ": "p", "ջ": "j", "ռ": "r", "ս": "u", "վ": "v",
+    "տ": "t", "ր": "r", "ց": "g", "ւ": "w", "փ": "p",
+    "ք": "q", "ֆ": "f", "Ա": "a", "Բ": "b", "Գ": "g",
+    "Դ": "d", "Ե": "e", "Զ": "z", "Է": "e", "Ը": "e",
+    "Թ": "t", "Ժ": "z", "Ի": "i", "Լ": "l", "Խ": "x",
+    "Ծ": "c", "Կ": "k", "Հ": "h", "Ձ": "j", "Ղ": "r",
+    "Ճ": "c", "Մ": "m", "Յ": "y", "Ն": "n", "Շ": "s",
+    "Ո": "n", "Չ": "c", "Պ": "p", "Ջ": "j", "Ռ": "r",
+    "Ս": "u", "Վ": "v", "Տ": "t", "Ր": "r", "Ց": "g",
+    "Ւ": "w", "Փ": "p", "Ք": "q", "Ֆ": "f",
+    "Ꭰ": "d", "Ꭱ": "r", "Ꭲ": "i", "Ꭳ": "o", "Ꭴ": "u",
+    "Ꭵ": "v", "Ꭽ": "h", "Ꮃ": "w", "Ꮎ": "j", "Ꮝ": "b",
+    "Ꮟ": "b", "Ꮪ": "s", "ꭰ": "d", "ꭱ": "r", "ꭲ": "i",
+    "ꭳ": "o", "ꭴ": "u", "ꭵ": "v",})
 _IDENTITY_LEET = str.maketrans({
     "0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
     "7": "t", "@": "a", "$": "s"})
@@ -4884,6 +5210,9 @@ def _redact_cmdline(cmdline) -> str:
             if _supervisor_token_consumes(tok):
                 out.append("<redacted>")
                 continue
+        if _encoded_secret_token(tok.strip("\"'.,:;")):
+            out.append("<redacted>")
+            continue
         if tok.startswith("-") and len(tok) > 1:
             name, eq, _val = tok.lstrip("-").partition("=")
             if _is_secret_name(name):
@@ -4918,6 +5247,9 @@ def _redact_cmdline(cmdline) -> str:
                     r"(?i)authorization[:=]\S+", tok):
             out.append(tok)
             redact_next = 1
+            continue
+        if _encoded_secret_token(tok.strip("\"'.,:;")):
+            out.append("<redacted>")
             continue
         if _env_stem(tok.strip("\"'.,:;")) \
                 in _phrase_words:
@@ -5213,7 +5545,29 @@ _ARG_HOMOGLYPHS = str.maketrans({
     "Κ": "k", "Μ": "m", "Ν": "n", "Ο": "o",
     "Ρ": "p", "Τ": "t", "Χ": "x", "Ζ": "z",
     "օ": "o", "Օ": "o", "ɑ": "a", "ɡ": "g",
-    "ℓ": "l", "ə": "e",})
+    "ℓ": "l", "ə": "e",
+    # Armenian/Cherokee confusables (config13c): a
+    # countermand/secret key spelled with these letters
+    # stemmed to junk beside the exact grant.
+    "ա": "a", "բ": "b", "գ": "g", "դ": "d", "ե": "e",
+    "զ": "z", "է": "e", "ը": "e", "թ": "t", "ժ": "z",
+    "ի": "i", "լ": "l", "խ": "x", "ծ": "c", "կ": "k",
+    "հ": "h", "ձ": "j", "ղ": "r", "ճ": "c", "մ": "m",
+    "յ": "y", "ն": "n", "շ": "s", "ո": "n", "չ": "c",
+    "պ": "p", "ջ": "j", "ռ": "r", "ս": "u", "վ": "v",
+    "տ": "t", "ր": "r", "ց": "g", "ւ": "w", "փ": "p",
+    "ք": "q", "ֆ": "f", "Ա": "a", "Բ": "b", "Գ": "g",
+    "Դ": "d", "Ե": "e", "Զ": "z", "Է": "e", "Ը": "e",
+    "Թ": "t", "Ժ": "z", "Ի": "i", "Լ": "l", "Խ": "x",
+    "Ծ": "c", "Կ": "k", "Հ": "h", "Ձ": "j", "Ղ": "r",
+    "Ճ": "c", "Մ": "m", "Յ": "y", "Ն": "n", "Շ": "s",
+    "Ո": "n", "Չ": "c", "Պ": "p", "Ջ": "j", "Ռ": "r",
+    "Ս": "u", "Վ": "v", "Տ": "t", "Ր": "r", "Ց": "g",
+    "Ւ": "w", "Փ": "p", "Ք": "q", "Ֆ": "f",
+    "Ꭰ": "d", "Ꭱ": "r", "Ꭲ": "i", "Ꭳ": "o", "Ꭴ": "u",
+    "Ꭵ": "v", "Ꭽ": "h", "Ꮃ": "w", "Ꮎ": "j", "Ꮝ": "b",
+    "Ꮟ": "b", "Ꮪ": "s", "ꭰ": "d", "ꭱ": "r", "ꭲ": "i",
+    "ꭳ": "o", "ꭴ": "u", "ꭵ": "v",})
 
 
 def _arg_norm(arg) -> str:
@@ -6845,6 +7199,17 @@ def _apply_allow_live(cfg, value) -> None:
     True` could arm live but never countermand it."""
     if value is not None:
         cfg.allow_live = value is True
+        # Pin ratchet (config13c): a cfg setter/property
+        # that ignores the countermand (callback re-arming
+        # allow_live) must refuse the start, never arm.
+        try:
+            landed = cfg.allow_live
+        except Exception:  # noqa: BLE001 - unreadable cfg
+            landed = None
+        if landed is not (value is True):
+            raise RuntimeError(
+                "allow_live countermand refused by config "
+                "object — refusing to start armed")
 
 
 def _engine_arg_parser() -> argparse.ArgumentParser:

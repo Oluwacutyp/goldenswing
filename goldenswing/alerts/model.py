@@ -14,7 +14,12 @@ from fractions import Fraction
 from types import SimpleNamespace
 from urllib.parse import unquote as _unquote
 
-from .narrator import format_score, narrate, phrase_dissent
+from .narrator import (
+    encoded_secret_token,
+    format_score,
+    narrate,
+    phrase_dissent,
+)
 
 # --------------------------------------------------------------------- #
 # Shared strict-value helpers for the alerts surface.  The rule across
@@ -112,7 +117,7 @@ def exact_datetime(value) -> datetime | None:
     if not isinstance(value, datetime):
         return None
     try:
-        return datetime(
+        exact = datetime(
             datetime.year.__get__(value),
             datetime.month.__get__(value),
             datetime.day.__get__(value),
@@ -124,6 +129,20 @@ def exact_datetime(value) -> datetime | None:
             fold=datetime.fold.__get__(value))
     except Exception:  # noqa: BLE001 — junk stamp is unknown
         return None
+    if exact.tzinfo is not None:
+        # config13b evil tz: a tzinfo whose utcoffset raises
+        # or lies outside ±24h crashed summary/day judges
+        # and dressed a wall time as a converted stamp.
+        # Unverifiable zone = naive wall time, no UTC claim.
+        try:
+            offset = exact.utcoffset()
+        except Exception:  # noqa: BLE001 — evil tz
+            offset = None
+        if type(offset) is not timedelta or not (
+                timedelta(hours=-24) < offset
+                < timedelta(hours=24)):
+            exact = exact.replace(tzinfo=None)
+    return exact
 
 
 def finite_number(value) -> float | None:
@@ -315,7 +334,9 @@ _SECRET_LABELS = frozenset({
     "authenticatorcode", "passcodevalue",
     # tg13b identity labels: phone/email/account/login
     # beside a secret-shaped value rode out verbatim.
-    "phone", "email", "account", "login"})
+    "phone", "email", "account", "login",
+    # config13b identity/credential labels.
+    "authenticator", "backupcodes", "ssh", "digest"})
 _SECRET_PROVIDER_RE = re.compile(
     r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b"
     r"|\b(?:sk_live_|sk_test_|rk_live_|rk_test_|whsec_|"
@@ -348,7 +369,9 @@ _ASCII_FOLD = {
     **_VERDICT_LEET}
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]")
 _SKELETON_CACHE: dict[str, str] = {}
-_ENCODED_SEP_RE = re.compile(r"%(?:3d|3a|20|09)", re.IGNORECASE)
+_ENCODED_SEP_RE = re.compile(
+    r"%(?:3d|3a|20|09)|&#(?:61|58);|&#x(?:3d|3a);",
+    re.IGNORECASE)
 _LABEL_SEP_RE = re.compile(r"[:=]")
 _LEET_DIGITS = frozenset("0134578")
 
@@ -471,6 +494,14 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
         text = _provider.sub("<redacted>", text)
     if "@" in text or "+" in text:
         text = _IDENTITY_SHAPE_RE.sub("<redacted>", text)
+    # config13b encoded secret dress: a token decoding to
+    # password=<value> redacts whole, whatever the encoding.
+    if len(text) <= 65536:
+        text = re.sub(
+            r"\S{12,}",
+            lambda m: "<redacted>"
+            if encoded_secret_token(m.group(0)) else m.group(0),
+            text)
     # perf20c label-compact prefilter: the word loop below can
     # only redact beside a word (or labelled/encoded prefix)
     # whose skeleton IS a secret label.  When every non-ASCII
@@ -601,15 +632,25 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
         # One skeleton per word (battery80), not one per
         # judge below.
         _skel = _skeleton_word(word)
+        if _skel == "digest":
+            # config13b Digest auth dress: response=<hash>
+            # and sibling k=v fields are the credential.
+            for _k in range(i + 1, min(len(words), i + 9)):
+                if "=" in words[_k].group(0) or \
+                        ":" in words[_k].group(0):
+                    redact.add(_k)
+                else:
+                    break
+            continue
         if _skel in (
                 "seed", "recovery", "backup", "verification",
                 "security", "login", "wallet", "pass", "pin",
                 "account", "card", "sort", "routing",
-                "authenticator") \
+                "authenticator", "ssh", "2fa", "mfa") \
                 and i + 2 < len(words) and _skeleton_word(
                     words[i + 1].group(0)) in (
                         "phrase", "code", "codes", "words",
-                        "seed", "number"):
+                        "seed", "number", "key"):
             # config12b: "recovery phrase is X alpha" —
             # the filler is not the value, and a phrase
             # secret is the whole clause tail.
@@ -633,15 +674,24 @@ def redact_alert_secrets(text: str, _labels=_SECRET_LABELS,
                         if any(c in words[_k].group(0)
                                for c in ";|"):
                             break
-                elif _skel == "backup":
+                elif _skel in ("backup", "authenticator", "2fa", "mfa"):
                     # tg13b: backup codes are a list — every
                     # following code-shaped token goes, not
                     # only the first.
                     for _k in range(_j, len(words)):
                         _tok = words[_k].group(0) \
                             .strip(".,;)\"'")
-                        if not (len(_tok) >= 4 and any(
-                                ch.isdigit() for ch in _tok)):
+                        if not (len(_tok) >= 4
+                                and _tok.isalnum()
+                                and _tok.casefold() not in (
+                                    "count", "hint", "reset",
+                                    "expired", "changed",
+                                    "required", "invalid",
+                                    "missing", "empty",
+                                    "policy", "length",
+                                    "strength", "manager",
+                                    "field", "prompt",
+                                    "entry", "screen")):
                             break
                         redact.add(_k)
                         if any(c in words[_k].group(0)

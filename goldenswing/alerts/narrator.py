@@ -13,6 +13,8 @@ Rules:
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import html as _html
 import math
 import numbers
@@ -104,6 +106,30 @@ _MENTION_FOLD = str.maketrans({
     "\u03c7": "x", "\u03b2": "b", "\u03b7": "n",
     "\u03bc": "u", "\u03c0": "n", "\u03ba": "k",
     "\u03b9": "i",
+    # config13b: Armenian/Cherokee confusable dress —
+    # օ/ո read as o, ե as e, Ꮎ as o, Ꭼ as e beside the
+    # exact identity/phrase words they respell.
+    "\u0585": "o", "\u0578": "o", "\u0565": "e",
+    "\u0561": "a", "\u056b": "i", "\u057d": "u",
+    "\u057f": "t", "\u0580": "r", "\u0570": "h",
+    "\u0574": "m", "\u0576": "n", "\u057a": "p",
+    "\u0562": "b", "\u056f": "k",
+    "\u056e": "c", "\u0571": "x", "\u0575": "y",
+    "\u13be": "o", "\u13ac": "e", "\u13aa": "a",
+    "\u13a2": "i", "\u13b3": "s", "\u13bb": "h",
+    "\u13b7": "l", "\u13da": "d", "\u13c0": "g",
+    "\u13c1": "j", "\u13c3": "p", "\u13c4": "q",
+    "\u13c5": "r", "\u13c6": "t", "\u13c7": "u",
+    "\u13c8": "v", "\u13c9": "w", "\u13ca": "y",
+    "\u13cb": "z", "\u13a0": "d", "\u13a1": "r",
+    "\u13a3": "o", "\u13a4": "u", "\u13a5": "v",
+    "\u13a6": "k", "\u13a7": "g", "\u13a8": "h",
+    "\u13a9": "l", "\u13ab": "g", "\u13ad": "n",
+    "\u13ae": "p", "\u13af": "s", "\u13b0": "d",
+    "\u13b1": "t", "\u13b2": "i", "\u13b4": "q",
+    "\u13b5": "u", "\u13b6": "v", "\u13b8": "m",
+    "\u13b9": "n", "\u13ba": "p", "\u13bc": "l",
+    "\u13bd": "m", "\u13bf": "b", "\u13c2": "z",
     "1": "l", "0": "o", "3": "e", "@": "a"})
 
 
@@ -425,7 +451,19 @@ _PHRASE_DISSENT_PHRASES = frozenset({
     ("nothing", "was", "placed"), ("nothing", "placed"),
     ("zero", "fill"), ("fill", "count", "zero"),
     ("position", "size", "zero"), ("owner", "eyes", "only"),
-    ("eyes", "only"), ("do", "not", "share")})
+    ("eyes", "only"), ("do", "not", "share"),
+    # config13b: authorization revoked / mirror authority
+    # beside an exact claim is routing dissent in prose.
+    ("authorization", "revoked"), ("authorisation", "revoked"),
+    ("authorization", "withdrawn"), ("permission", "revoked"),
+    ("consent", "revoked"), ("approval", "revoked"),
+    ("keep", "off", "mirror"), ("keep", "off", "the", "mirror"),
+    ("off", "mirror"), ("mirror", "is", "the", "owner"),
+    ("mirror", "is", "owner"), ("owner", "is", "the", "mirror"),
+    ("send", "everything", "to", "mirror"),
+    ("send", "everything", "to", "the", "mirror"),
+    ("give", "the", "mirror", "authority"),
+    ("mirror", "gets", "everything")})
 _PHRASE_BY_FIRST: dict = {}
 for _phrase in _PHRASE_DISSENT_PHRASES:
     _PHRASE_BY_FIRST.setdefault(_phrase[0], []).append(_phrase)
@@ -489,12 +527,192 @@ def _phrase_variants(word: str) -> frozenset:
         folded.replace("1", "l")})
 
 
+_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+#: Words whose rot13/atbash dress signals an encoded phrase
+#: (config13b): the transform scan runs only beside one, so
+#: honest prose never pays for (or trips) the second reading.
+_ENCODED_TRIGGER_WORDS = frozenset(
+    word.translate(table)
+    for word in ("not", "never", "keep", "mirror", "owner",
+                 "send", "authorization", "revoked", "filled",
+                 "everything", "password", "secret", "token",
+                 "destination", "off", "do", "only", "chat",
+                 "outcome", "from", "status", "result",
+                 "verdict", "taken", "recipient", "authority",
+                 "sender", "user", "route", "target",
+                 "rejected", "dead")
+    for table in (_ROT13, _ATBASH))
+
+
+def _printable_reading(raw: bytes):
+    try:
+        text = raw[:8192].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not text or not any(c.isalnum() for c in text):
+        return None
+    good = sum(c.isprintable() or c in " \t\n" for c in text)
+    return text if good >= len(text) * 0.9 else None
+
+
+def decoded_token_readings(token: str) -> tuple:
+    """Plain readings of one encoded token (config13b):
+    base64/base32/hex/url/entity/rot13/atbash dress is the
+    text it decodes to, bounded and printable-only.  A token
+    decoding to gibberish is honest noise, no reading."""
+    if type(token) is not str or not 4 <= len(token) <= 8192:
+        return ()
+    out = []
+
+    def _add(text):
+        if text and text != token and text not in out:
+            out.append(text)
+
+    if "%" in token or "&#" in token:
+        _add(_html.unescape(urllib.parse.unquote(token)))
+    if "=" in token or ":" in token:
+        # config13b rot13/atbash assignment dress.
+        _add(token.translate(_ROT13))
+        _add(token.translate(_ATBASH))
+    stripped = token.strip("\"'[](){}<>,;")
+    if len(stripped) >= 8 and len(stripped) % 2 == 0 \
+            and re.fullmatch(r"[0-9A-Fa-f]+", stripped):
+        try:
+            _add(_printable_reading(bytes.fromhex(stripped)))
+        except ValueError:
+            pass
+    if len(stripped) >= 8 and re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", stripped):
+        padded = stripped.rstrip("=")
+        padded += "=" * (-len(padded) % 4)
+        try:
+            _add(_printable_reading(base64.b64decode(
+                padded, altchars=b"-_", validate=False)))
+        except (binascii.Error, ValueError):
+            pass
+    if len(stripped) >= 8 and re.fullmatch(
+            r"[A-Za-z2-7]+={0,6}", stripped):
+        padded = stripped.upper().rstrip("=")
+        padded += "=" * (-len(padded) % 8)
+        try:
+            _add(_printable_reading(
+                base64.b32decode(padded)))
+        except (binascii.Error, ValueError):
+            pass
+    return tuple(out)
+
+
+_ENCODED_SECRET_RE = re.compile(
+    r"(?:password|passwd|secret|api[\s_-]?key|access[\s_-]?token"
+    r"|auth|cookie|session|phone|email|seed|recovery|passcode"
+    r"|otp|totp|iban|cvv|private[\s_-]?key|ssh[\s_-]?key"
+    r"|authenticator|backup[\s_-]?codes?|2fa|credential|token)"
+    r"(?![a-z0-9]*count\b)[^a-z0-9]{0,3}[:=]\s*\S+",
+    re.IGNORECASE)
+
+
+def encoded_secret_token(token: str) -> bool:
+    """True when an encoded token decodes to a secret
+    assignment (config13b): the token itself is the secret
+    dress and redacts whole.  Honest counters
+    (``token_count=5``) decode to no such assignment."""
+    if type(token) is not str or len(token) < 12:
+        return False
+    if not ("&#" in token or "%" in token or "=" in token
+            or "+" in token or "/" in token
+            or (any(c.isdigit() for c in token)
+                and any(c.isupper() for c in token))
+            or re.fullmatch(r"[0-9a-f]{24,}", token)):
+        return False
+    return any(_ENCODED_SECRET_RE.search(reading)
+               for reading in decoded_token_readings(token))
+
+
+def decoded_readings(text: str) -> tuple:
+    """Every bounded plain reading of encoded dress in one
+    text (config13b): whole-text rot13/atbash beside a
+    trigger word, url/entity dress, and each encoded token
+    decoded.  Shared by env/phrase/secret judges so an
+    encoded claim is judged as the claim it reads as."""
+    if type(text) is not str or not text or len(text) > 65536:
+        return ()
+    out = []
+
+    def _add(reading):
+        if reading and reading != text \
+                and reading not in out and len(out) < 128:
+            out.append(reading)
+
+    words = re.findall(r"[a-z]+", text.casefold())
+    if any(word in _ENCODED_TRIGGER_WORDS for word in words):
+        _add(text.translate(_ROT13))
+        _add(text.translate(_ATBASH))
+    if "%" in text or "&#" in text:
+        _add(_html.unescape(urllib.parse.unquote(text)))
+    for token in re.findall(
+            r"[A-Za-z0-9+/=_%&#;-]{8,}", text[:8192])[:64]:
+        if len(token) < 12 and "=" not in token \
+                and "&#" not in token and "%" not in token \
+                and not (any(c.isupper() for c in token)
+                         and any(c.islower() or c.isdigit()
+                                 for c in token)) \
+                and not re.fullmatch(r"[0-9a-f]{8,}", token):
+            continue
+        for reading in decoded_token_readings(token):
+            _add(reading)
+    return tuple(out)
+
+
+_DUP_KEY_RE = re.compile(
+    r"[\"']?([A-Za-z][A-Za-z0-9_]{0,40})[\"']?\s*[:=]\s*"
+    r"(\"[^\"]*\"|'[^']*'|\{[^{}]{0,200}\}"
+    r"|\[[^\]]{0,200}\]|[A-Za-z0-9_+.\-]+)")
+_DUP_AUTHORITY_KEYS = frozenset({
+    "outcome", "status", "result", "verdict", "filled",
+    "taken", "mirror", "owner", "ownerid", "chatid",
+    "destination", "recipient", "authority", "from", "chat",
+    "sender", "user", "userid", "mirrorid", "send", "route",
+    "routing", "audience", "target"})
+
+
+def duplicate_key_dissent(text) -> bool:
+    """Duplicate-key JSON dress (config13b): the same
+    authority/outcome key twice in one payload is two
+    truths — a parser keeping the last (or first) read is
+    not the only read, so the shape refuses/tightens.
+    Encoded/confusable dress is judged on its reading."""
+    exact = _exact_str(text)
+    if exact is None or len(exact) > 65536:
+        return False
+    readings = (exact, *decoded_readings(exact)) \
+        if "{" in exact or '"' in exact else \
+        decoded_readings(exact)
+    for reading in readings:
+        folded = _fold_phrase(reading)
+        seen = {}
+        for key, value in _DUP_KEY_RE.findall(folded):
+            canon = re.sub(r"[^a-z0-9]", "", key)
+            if canon not in _DUP_AUTHORITY_KEYS:
+                continue
+            value = value.strip("\"'").casefold()
+            if canon in seen and seen[canon] != value:
+                return True
+            seen.setdefault(canon, value)
+    return False
+
+
 def phrase_dissent(text, _verbs=_PHRASE_VERBS,
                    _actions=_PHRASE_ACTIONS,
                    _subjects=_PHRASE_SUBJECTS,
                    _refusals=_PHRASE_REFUSALS,
                    _unfilled=_PHRASE_UNFILLED,
-                   _phrases=_PHRASE_BY_FIRST) -> bool:
+                   _phrases=_PHRASE_BY_FIRST,
+                   _depth=0) -> bool:
     """Plain-English refusal/authority dissent in one text.
 
     Vocabularies are captured defaults (tg12c): a callback
@@ -503,10 +721,47 @@ def phrase_dissent(text, _verbs=_PHRASE_VERBS,
     text = _exact_str(text)
     if text is None:
         return False
+    if _depth == 0:
+        # config13b encoded dress + duplicate-key JSON: the
+        # reading is the claim, two truths refuse.
+        if duplicate_key_dissent(text):
+            return True
+        for reading in decoded_readings(text):
+            if phrase_dissent(
+                    reading, _verbs, _actions, _subjects,
+                    _refusals, _unfilled, _phrases, _depth + 1):
+                return True
     folded = _fold_phrase(text)
     if _ZERO_QTY_RE.search(folded):
         return True     # lots=0 / volume 0.00 beside a claim
     words = re.findall(r"[a-z0-9]+", folded)
+    # config13b spaced/concatenated dress: "k e e p off
+    # mirror" and "keepoffthemirror" are the phrase with
+    # its spacing moved/dropped.
+    collapsed, run = [], []
+    for word in words + [""]:
+        if len(word) == 1:
+            run.append(word)
+            continue
+        if len(run) >= 2:
+            collapsed.append("".join(run))
+        elif run:
+            collapsed.append(run[0])
+        run = []
+        if word:
+            collapsed.append(word)
+    if collapsed != words and phrase_dissent(
+            " ".join(collapsed), _verbs, _actions, _subjects,
+            _refusals, _unfilled, _phrases, _depth + 1):
+        return True
+    _concat = {
+        "".join(phrase) for phrases in _phrases.values()
+        for phrase in phrases if len("".join(phrase)) >= 7}
+    if any(word in _concat or any(
+            word.startswith(c) or word.endswith(c)
+            for c in _concat) for word in words
+            if len(word) >= 7):
+        return True
     variants = [_phrase_variants(w) for w in words]
 
     def _is(index, vocab):

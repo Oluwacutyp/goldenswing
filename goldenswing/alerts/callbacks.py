@@ -73,6 +73,14 @@ _HOMOGLYPHS = str.maketrans({
     "\u0392": "B", "\u0395": "E", "\u0397": "H", "\u0399": "I",
     "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O",
     "\u03a1": "P", "\u03a4": "T", "\u03a7": "X", "\u0396": "Z",
+    # config13b Armenian/Cherokee confusables.
+    "\u0585": "o", "\u0578": "o", "\u0565": "e",
+    "\u0561": "a", "\u056b": "i", "\u057f": "t",
+    "\u0580": "r", "\u0570": "h", "\u0574": "m",
+    "\u0576": "n", "\u057a": "p", "\u0562": "b",
+    "\u056f": "k", "\u056e": "c", "\u0571": "x",
+    "\u13be": "o", "\u13ac": "e", "\u13aa": "a",
+    "\u13a2": "i", "\u13b3": "s", "\u13bb": "h",
 })
 
 
@@ -161,7 +169,10 @@ _SECRET_KV_RE = re.compile(
     r"|(?:b[a@]ckup|v[3e]r[1i]f[1i]c[a@]t[1i][0o]n|s[3e]cur[1i]ty"
     r"|l[0o]g[1i]n|[0o]n[3e]" + _SEP + r"t[1i]m[3e])"
     + _SEP + r"c[0o]d[3e]"
-    r"|2f[a@]|mf[a@]|k[3e]y)"
+    r"|2f[a@]|mf[a@]|k[3e]y|ph[0o]n[3e]|[3e]m[a@][1i]l"
+    r"|s[3e]ss[1i][0o]n|c[0o]{2}k[1i][3e]"
+    r"|[a@]uth[3e]nt[1i]c[a@]t[0o]r(?:[\s_-]c[0o]d[3e])?"
+    r"|ssh[\s_-]k[3e]y|b[a@]ckup[\s_-]c[0o]d[3e]s?)"
     r"([\"']?\s*(?::=|=>|->|[:=]|\||%3[da]"
     r"|&#(?:61|58|x3d|x3a);|\bis\b)\s*[\"']?)"
     r"[^\s\"',}]+")
@@ -283,7 +294,12 @@ def _blob_variants(token: str) -> list[str]:
     import base64
     import binascii
 
-    out = [token.translate(_ROT13), token[::-1]]
+    out = [token.translate(_ROT13), token[::-1],
+           token.translate(str.maketrans(
+               "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+               "abcdefghijklmnopqrstuvwxyz",
+               "ZYXWVUTSRQPONMLKJIHGFEDCBA"
+               "zyxwvutsrqponmlkjihgfedcba"))]
     # Every decoding is a reading (tg11a): a base32 blob is
     # also base64-shaped, and judging only the first decode
     # let the base32 "outcome unknown" walk past.
@@ -385,12 +401,15 @@ _SECRET_PHRASE_RE = re.compile(
     r"|reset|access|2fa|mfa|totp)[\s_-]code"
     r"|api[\s_-]key|private[\s_-]key|secret[\s_-]key"
     r"|access[\s_-]token|session[\s_-](?:token|id|key)"
-    r"|authorization|mnemonic|otp|totp|cvv|ssn|iban)"
+    r"|authorization|mnemonic|otp|totp|cvv|ssn|iban"
+    r"|authenticator(?:[\s_-]code)?|ssh[\s_-]key"
+    r"|backup[\s_-]codes?)"
     # config12b affix labels: passcode_usd= / iban_2= /
     # cvv_2 X are the same phrase secret with a twin suffix.
     r"(?:[_-](?:usd|eur|gbp|2|old|new|backup))?"
     r"(\s+(?:is|was)\s+|\s*[:=]\s*|\s+-\s+|\s+)"
-    r"|(pin|secret|token)"
+    r"|(pin|secret|token|phone[a-z]?|email[a-z]?|session"
+    r"|cookie[a-z]?|authenticator[a-z]?)"
     r"(\s+(?:is|was)\s+|\s*[:=]\s*|\s+-\s+))"
     r"(?!(?:count|hint|reset|expired|changed|required"
     r"|incorrect|invalid|missing|empty|not|never|policy"
@@ -429,6 +448,12 @@ def _dress_sub(match):
 
 
 def _redact_raw(text: str) -> str:
+    # config13b Digest auth dress: response=<hash> beside
+    # a Digest scheme is the credential field.
+    if "digest" in text.casefold():
+        text = re.sub(
+            r"(?i)(\bresponse\s*[:=]\s*)[^\s\"',}]+",
+            r"\1<redacted>", text)
     text = _BOT_URL_RE.sub("/bot<redacted>/", text)
     text = _BOT_TOKEN_RE.sub("<redacted>", text)
     text = _BEARER_RE.sub(r"\1<redacted>", text)
@@ -697,7 +722,12 @@ import weakref as _weakref
 
 _CLAIM_SHADOW: _weakref.WeakKeyDictionary = \
     _weakref.WeakKeyDictionary()
-_CLAIM_SHADOW_LOCK = threading.Lock()
+_CLAIM_SHADOW_LOCK = threading.RLock()
+#: config13b claim ledger: a handler clearing BOTH the
+#: visible store and the shadow mid-tap re-armed Execute;
+#: the ledger is consulted/merged like the shadow.
+_CLAIM_LEDGER: _weakref.WeakKeyDictionary = \
+    _weakref.WeakKeyDictionary()
 #: Redaction/ambiguity vocabularies a handler must not clear
 #: or rebind mid-tap (tg12b): clearing _SECRET_KV_RE or
 #: poisoning _REDACT_CACHE inside the handler leaked the
@@ -745,6 +775,18 @@ def _vocab_restore(snap) -> None:
                 continue
         if globals().get(name) is not value:
             globals()[name] = value
+
+
+def _ledger_for(registry):
+    try:
+        with _CLAIM_SHADOW_LOCK:
+            ledger = _CLAIM_LEDGER.get(registry)
+            if ledger is None:
+                ledger = {}
+                _CLAIM_LEDGER[registry] = ledger
+            return ledger
+    except BaseException:  # noqa: BLE001
+        return None
 
 
 def _shadow_for(registry):
@@ -894,7 +936,12 @@ class CallbackRegistry:
             # into the shadow, then judge the shadow too — a
             # store cleared/rebound mid-tap reads empty here
             # while the shadow still holds the inflight claim.
+            ledger = _ledger_for(self)
             with _CLAIM_SHADOW_LOCK:
+                if ledger:
+                    for old_key, state in ledger.items():
+                        if shadow.get(old_key) != "done":
+                            shadow[old_key] = state
                 for old_key, state in claims.items():
                     if shadow.get(old_key) != "done":
                         shadow[old_key] = state
@@ -915,6 +962,8 @@ class CallbackRegistry:
                                 len(shadow) > _MAX_CLAIMS * 4:
                             del shadow[old_key]
                 shadow[key] = "inflight"
+                if ledger is not None:
+                    ledger[key] = "inflight"
             if len(claims) >= _MAX_CLAIMS:
                 for old_key, state in list(claims.items()):
                     if state == "done":
@@ -923,6 +972,8 @@ class CallbackRegistry:
                 else:
                     with _CLAIM_SHADOW_LOCK:
                         shadow.pop(key, None)
+                        if ledger is not None:
+                            ledger.pop(key, None)
                     return (f"⛔ {action.value} refused — too many "
                             "actions in flight; nothing acted."), None
             snapshot = (dict(claims), claims, lock)
@@ -979,11 +1030,19 @@ class CallbackRegistry:
                                 snap_claims.items():
                             if state == "done":
                                 shadow[old_key] = "done"
+                    ledger = _ledger_for(self)
                     if keep:
                         shadow[(alert_id, action.value)] = "done"
+                        if ledger is not None:
+                            ledger[(alert_id,
+                                    action.value)] = "done"
                     elif shadow.get((alert_id, action.value)) \
                             == "inflight":
                         del shadow[(alert_id, action.value)]
+                        if ledger is not None and ledger.get(
+                                (alert_id, action.value)) \
+                                == "inflight":
+                            del ledger[(alert_id, action.value)]
         except BaseException:  # noqa: BLE001,S110 — never break reply
             pass
 

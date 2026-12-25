@@ -589,10 +589,14 @@ print(json.dumps(out))
 
 def probe_timeout_s() -> float:
     raw = os.environ.get("GS_MT5_PROBE_TIMEOUT_S", "")
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
+    # ASCII decimal only (config13c): float() accepted
+    # underscore/unicode-digit dress and raised
+    # OverflowError on a huge-int environ value.
+    if type(raw) is not str or not re.fullmatch(
+            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+            r"(?:[eE][+-]?[0-9]+)?", raw.strip()):
         return PROBE_TIMEOUT_DEFAULT_S
+    val = float(raw.strip())
     if not math.isfinite(val):
         return PROBE_TIMEOUT_DEFAULT_S
     return min(60.0, max(1.0, val))

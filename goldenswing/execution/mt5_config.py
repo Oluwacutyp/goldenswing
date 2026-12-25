@@ -317,7 +317,54 @@ _CONFUSABLES = str.maketrans({
     "\u0565": "e", "\u0585": "o", "\u0578": "n",
     "\u057d": "u", "\u0442": "t", "\u043d": "h",
     "\u043a": "k", "\u043c": "m", "\u0432": "b",
-    "\u0454": "e", "\u03b5": "e", "\u03c5": "u"})
+    "\u0454": "e", "\u03b5": "e", "\u03c5": "u",
+    # config13a: Cherokee/Coptic/Armenian/Canadian/IPA
+    # lookalikes respelled phrase dissent, twin keys and
+    # secret labels past the fold (sibling round13 tables;
+    # canonical_token lowercases first, so the Cherokee
+    # lowercase block rides too).
+    "\u13a0": "d", "\u13a1": "e", "\u13a2": "i",
+    "\u13a4": "u", "\u13ac": "e", "\u13b3": "l",
+    "\u13b7": "m", "\u13bb": "h", "\u13c0": "g",
+    "\u13c1": "n", "\u13cd": "s", "\u13da": "s",
+    "\u13d4": "t", "\u13d6": "t", "\u13e9": "w",
+    "\u13f1": "y", "\u13c8": "q", "\u13d2": "r",
+    "\u13ee": "v", "\uab70": "d", "\uab71": "e",
+    "\uab72": "i", "\uab74": "u", "\uab7c": "e",
+    "\uab83": "l", "\uab87": "m", "\uab8b": "h",
+    "\uab90": "g", "\uab91": "n", "\uab9d": "s",
+    "\uabaa": "s", "\uaba4": "t", "\uaba6": "t",
+    "\uabb9": "w", "\uabc1": "y", "\uab98": "q",
+    "\uaba2": "r", "\uabbe": "v", "\u2c80": "a",
+    "\u2c81": "a", "\u2c82": "b", "\u2c83": "b",
+    "\u2c88": "e", "\u2c89": "e", "\u2c92": "i",
+    "\u2c93": "i", "\u2c94": "l", "\u2c95": "l",
+    "\u2c96": "k", "\u2c97": "k", "\u2c98": "m",
+    "\u2c99": "m", "\u2c9a": "n", "\u2c9b": "n",
+    "\u2c9e": "o", "\u2c9f": "o", "\u2ca2": "p",
+    "\u2ca3": "p", "\u2ca4": "c", "\u2ca5": "c",
+    "\u2ca6": "t", "\u2ca7": "t", "\u2ca8": "u",
+    "\u2ca9": "u", "\u2cac": "x", "\u2cad": "x",
+    "\u2cb0": "w", "\u2cb1": "w", "\u03e9": "h",
+    "\u03e5": "f", "\u056b": "i",
+    "\u056c": "l", "\u056d": "x", "\u056f": "k",
+    "\u0570": "h", "\u0574": "m", "\u0576": "n",
+    "\u057c": "r", "\u057e": "v", "\u057f": "t",
+    "\u0580": "r", "\u0581": "c", "\u0582": "u",
+    "\u0583": "p", "\u0584": "q", "\u0586": "f",
+    "\u1401": "d", "\u1403": "i", "\u1405": "o",
+    "\u1408": "i", "\u140a": "a", "\u140b": "h",
+    "\u140c": "l", "\u1410": "o", "\u141f": "t",
+    "\u1426": "b", "\u025b": "e", "\u0283": "s",
+    "\u0292": "z", "\u014b": "n", "\u027e": "r",
+    "\u0288": "t", "\u0272": "n", "\u028e": "y",
+    "\u0299": "b", "\u0262": "g", "\u029c": "h",
+    "\u00f0": "d", "\u0263": "y", "\u0127": "h",
+    "\u0279": "r", "\u028d": "w", "\u0265": "y",
+    "\u028f": "y", "\u028a": "u", "\u026a": "i",
+    "\u0258": "e", "\u028c": "v", "\u0252": "a",
+    "\u00e6": "a", "\u0250": "a", "\u025a": "e",
+    "\u025c": "e", "\u0260": "g", "\u0192": "f"})
 #: Leet digit->letter fold (config8a): ``p4us3d`` /
 #: ``k1ll_5w1tch`` / ``5w33p_r3v3r54l`` are the safety key /
 #: kill entry they respell.  Applied as an ADDITIONAL squash
@@ -326,6 +373,9 @@ _CONFUSABLES = str.maketrans({
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e",
                        "4": "a", "5": "s", "7": "t",
                        "8": "b"})
+_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
 _INVISIBLE = dict.fromkeys(
     map(ord, "\u200b\u200c\u200d\ufeff\u00ad\u2060"), None)
 #: Small-caps fold (config10a): ᴋɪʟʟ_sᴡɪᴛᴄʜ / ᴀᴜᴛᴏ_ᴇxᴇᴄᴜᴛᴇ
@@ -577,15 +627,17 @@ _SECRET_KEYWORD_RE = re.compile(
 _SECRET_KEYWORD_RE_FROZEN = _SECRET_KEYWORD_RE
 
 
-def _decode_once(text: str) -> list[str]:
-    out: list[str] = []
+def _decode_once(text: str, _tagged=False):
+    out: list = []
 
-    def add(candidate):
+    def add(candidate, _involution=False):
         if candidate and candidate != text \
-                and candidate not in out \
+                and candidate not in (
+                    [c for c, _i in out] if _tagged else out) \
                 and candidate.isascii() \
                 and candidate.isprintable():
-            out.append(candidate)
+            out.append((candidate, _involution)
+                       if _tagged else candidate)
 
     if "%" in text:
         try:
@@ -612,8 +664,12 @@ def _decode_once(text: str) -> list[str]:
         core = text.rstrip("=")
         if len(core) % 4 != 1:
             padded = core + "=" * (-len(core) % 4)
-            for decoder in (base64.b64decode,
-                            base64.urlsafe_b64decode):
+            # config13a perf: urlsafe only differs when
+            # -/_ ride the token.
+            _decoders = (base64.urlsafe_b64decode,) \
+                if ("-" in text or "_" in text) \
+                else (base64.b64decode,)
+            for decoder in _decoders:
                 try:
                     raw = decoder(padded, validate=False) \
                         if decoder is base64.b64decode \
@@ -628,8 +684,30 @@ def _decode_once(text: str) -> list[str]:
                         == core or base64.urlsafe_b64encode(
                             raw).decode().rstrip("=") == core:
                     add(decoded)
-    add(codecs.encode(text, "rot_13"))
-    add(text[::-1])
+    add(codecs.encode(text, "rot_13"), True)
+    add(text[::-1], True)
+    # config13a: atbash / base32 / quoted-printable dress
+    # of a phrase, key or secret label read inert.
+    add(text.translate(_ATBASH), True)
+    if "=" in text and re.search(r"=[0-9a-fA-F]{2}", text):
+        add(re.sub(r"=([0-9a-fA-F]{2})",
+                   lambda m: chr(int(m.group(1), 16)), text))
+    # Base32 only in canonical dress (upper/digit/padding):
+    # a lowercase identifier key never pays the decode.
+    if len(text) >= 8 and text == text.upper():
+        core32 = text.rstrip("=")
+        if re.fullmatch(r"[A-Z2-7]+", core32) \
+                and len(core32) % 8 != 1:
+            try:
+                raw32 = base64.b32decode(
+                    core32 + "=" * (-len(core32) % 8))
+                decoded32 = raw32.decode("ascii", "strict")
+                if base64.b32encode(raw32).decode(
+                        ).rstrip("=") == core32:
+                    add(decoded32)
+            except (binascii.Error, UnicodeDecodeError,
+                    ValueError):
+                pass
     return out
 
 
@@ -662,17 +740,30 @@ def _encoded_variants(text) -> tuple[str, ...]:
     if not text or len(text) > 256:
         return ()
     out: list[str] = []
-    for candidate in _decode_once(text):
-        if candidate not in out:
-            out.append(candidate)
-    for _round in range(2):
-        for candidate in list(out):
-            if len(candidate) > 256:
+    frontier = [text]
+    expanded: set[str] = set()
+    for _round in range(3):
+        nxt_frontier = []
+        for candidate in frontier:
+            if candidate in expanded \
+                    or len(candidate) > 256:
                 continue
-            for nxt in _decode_once(candidate):
+            expanded.add(candidate)
+            for nxt, _involution in _decode_once(
+                    candidate, _tagged=True):
                 if nxt != text and nxt not in out \
                         and len(out) < 48:
                     out.append(nxt)
+                    # Involution dress (rot13/atbash/
+                    # reverse) of an involution is another
+                    # involution of the original, already
+                    # judged: only real decodings expand
+                    # (config13a perf, 15k-key load).
+                    if not _involution:
+                        nxt_frontier.append(nxt)
+        frontier = nxt_frontier
+        if not frontier:
+            break
     return tuple(out)
 
 
@@ -968,6 +1059,32 @@ def _secret_shaped(text: str) -> bool:
     if _SECRET_SEP_RE.search(text[:2048]) \
             and _SECRET_KEYWORD_RE_FROZEN.search(text[:2048]):
         return True
+    # config13a: confusable/encoded secret label dress
+    # (Coptic/Canadian password, base64/base32/atbash
+    # "password" label before the separator) leaked the
+    # value whole.  Honest labels (token_count,
+    # fencing_token, session_open, pin_bar) decode/fold to
+    # themselves and never match the strong label set.
+    _head = text[:2048]
+    _folded = canonical_token(_head)
+    if _folded != _head.casefold() and _SECRET_SEP_RE.search(
+            _folded) and _SECRET_KEYWORD_RE_FROZEN.search(
+            _folded):
+        return True
+    _label = re.split(r"[:=\s]", _head.strip(), maxsplit=1)
+    if len(_label) == 2 and 4 <= len(_label[0]) <= 64:
+        _strong = {"password", "passwd", "passphrase",
+                   "secret", "token", "apikey", "privatekey",
+                   "credential", "credentials", "otp",
+                   "totp", "pin", "passcode", "iban", "cvv",
+                   "cvc", "seedphrase", "mnemonic",
+                   "recoveryphrase", "walletseed"}
+        for _cand in (_label[0],
+                      *_encoded_variants(_label[0]),
+                      *_encoded_variants(
+                          _label[0].upper())):
+            if _squash(_cand) in _strong:
+                return True
     if len(text) < 12:
         return False
     if text.startswith(("sk-", "ghp_", "gho_", "xoxb-",
@@ -1284,43 +1401,45 @@ def _safety_bad_plain(squashed: str, value) -> bool:
     return squashed in _FOREIGN_STATE_SQUASH_FROZEN
 
 
-def _phrase_countermand(text, *, demo_only=False) -> bool:
-    """Plain-English phrase dissent (config12a): a sentence
-    countermand ("live trading is off", "do not trade live",
-    "demo only please") beside an exact grant was inert.
-    Literal vocab inside the function: a callback rebinding
-    module phrase tuples cannot disarm it.  Negations of
-    countermands ("not demo-only", "live trading is not
-    off", "kill switch off", "do not stand down") are
-    removed first and never falsely disarm.  ``demo_only``
-    phrases bind only against a real-money grant; beside a
-    demo/paper grant they agree."""
-    plain = _plain_str(text)
-    if plain is None or len(plain) > 512:
-        return False
-    # Bulk prefilter: no dissent keyword, no tokenising
-    # (15k-key config / 20k-key environ scans stay cheap).
-    _low = plain.casefold()
-    if not any(word in _low for word in (
-            "trade", "trading", "demo", "live", "halt",
-            "pause", "stand", "kill", "manual", "orders",
-            "real", "hands", "emergency", "paper")):
-        return False
-    words = " ".join(re.findall(
-        r"[a-z0-9]+",
-        plain.casefold().replace("n't", " not")))
+def _phrase_words13(text: str) -> str:
+    """Word stream of a phrase in any dress (config13a):
+    canonical fold (fullwidth/accented/confusable scripts,
+    invisible VS/tag/bidi/ZWSP dropped) then ASCII words."""
+    folded = canonical_token(text).replace("n't", " not")
+    return " ".join(re.findall(r"[a-z0-9]+", folded))
+
+
+def _phrase_plain13(words: str, *, demo_only=False) -> bool:
+    """Halt/demo phrase judge over a word stream, with
+    leet, concatenated and spaced-letter readings
+    (config13a).  Negations are removed first in every
+    reading and never falsely disarm."""
     if not words:
         return False
-    padded = f" {words} "
-    for safe in ("not demo only", "not only demo",
-                 "live trading is not off",
-                 "trading is not off", "not manual only",
-                 "do not stand down", "never stand down",
-                 "not stand down", "kill switch off",
-                 "killswitch off", "not halted", "not paused",
-                 "not stopped", "not blocked", "no halt",
-                 "not live trading off"):
-        padded = padded.replace(f" {safe} ", " ")
+    # Bulk prefilter (config13a perf): no dissent stem in
+    # the word stream or its squash, no phrase scan —
+    # 15k-key loads judge every key/value here.
+    _squash0 = words.replace(" ", "")
+    _squash0 += _squash0.translate(_LEET)
+    _squash0 += _squash0.translate({**_LEET, ord("1"): "l"})
+    if not any(stem in _squash0 for stem in (
+            "trade", "trading", "demo", "live", "halt",
+            "pause", "stand", "kill", "manual", "order",
+            "real", "hand", "emergency", "paper", "revok",
+            "veto", "execut", "authoriz", "authoris",
+            "consent", "approval", "permission", "block")):
+        return False
+    safe = ("not demo only", "not only demo",
+            "live trading is not off", "trading is not off",
+            "not manual only", "do not stand down",
+            "never stand down", "not stand down",
+            "kill switch off", "killswitch off",
+            "not halted", "not paused", "not stopped",
+            "not blocked", "no halt", "not live trading off",
+            "authorization not revoked",
+            "authorisation not revoked", "not revoked",
+            "owner not vetoed", "not vetoed",
+            "execution is not off", "not demo")
     halt = ("live trading is off", "live trading off",
             "do not trade", "dont trade", "never trade",
             "no trading", "trading is paused",
@@ -1338,13 +1457,138 @@ def _phrase_countermand(text, *, demo_only=False) -> bool:
             "robot trading off", "live is off",
             "real money is off", "account is real",
             "real account", "live account", "not a demo",
-            "not demo")
-    if any(f" {phrase} " in padded for phrase in halt):
+            # config13a revocation/veto/execution dissent.
+            "authorization revoked", "authorisation revoked",
+            "authorization is revoked",
+            "authorisation is revoked",
+            "revoked authorization", "owner vetoed",
+            "owner has vetoed", "vetoed by owner",
+            "vetoed by the owner", "must not execute",
+            "do not execute", "never execute",
+            "execution is off", "execute is off",
+            "no execution", "execution halted",
+            "authorization withdrawn", "permission revoked",
+            "consent revoked", "approval revoked")
+    demo = ("demo only", "paper only", "no real money",
+            "demo account only")
+    # "not demo" alone is a live claim (halt list), but
+    # "not demo only" is its negation: the safe removal
+    # above runs first, so only a bare "not demo" binds.
+    readings = [words]
+    if any(c.isdigit() for c in words):
+        readings.append(words.translate(_LEET))
+        readings.append(words.translate(
+            {**_LEET, ord("1"): "l"}))
+    tokens = words.split()
+    if len(tokens) >= 4 and all(len(x) == 1 for x in tokens):
+        readings.append("".join(tokens))
+    for reading in readings:
+        padded = f" {reading} "
+        for phrase in safe:
+            padded = padded.replace(f" {phrase} ", " ")
+        if any(f" {phrase} " in padded for phrase in halt):
+            return True
+        if demo_only and any(
+                f" {phrase} " in padded for phrase in demo):
+            return True
+        # Concatenated dress: livetradingisoff /
+        # killswitchon / demoonly, safe squashes removed
+        # first so notdemoonly never binds.
+        if " " in reading.strip():
+            continue
+        squash = padded.replace(" ", "")
+        for phrase in safe:
+            squash = squash.replace(phrase.replace(" ", ""), "")
+        if any(phrase.replace(" ", "") in squash
+               for phrase in halt):
+            return True
+        if demo_only and any(
+                phrase.replace(" ", "") in squash
+                for phrase in demo):
+            return True
+    return False
+
+
+def _phrase_countermand(text, *, demo_only=False) -> bool:
+    """Plain-English phrase dissent (config12a) in every
+    dress (config13a): encoded (base64 whole/embedded/
+    double, base32, hex, rot13, atbash, url-entity/%XX),
+    confusable/invisible, leet, concatenated/spaced
+    spellings of a countermand beside an exact grant were
+    inert.  Literal vocab inside the judges: a callback
+    rebinding module phrase tuples cannot disarm it.
+    Negations ("not demo-only", "kill switch off", encoded
+    negations) never falsely disarm.  ``demo_only`` phrases
+    bind only against a real-money grant."""
+    _restore_pin13()
+    plain = _plain_str(text)
+    if plain is None or len(plain) > 512:
+        return False
+    words = _phrase_words13(plain)
+    if _phrase_plain13(words, demo_only=demo_only):
         return True
-    return demo_only and any(
-        f" {phrase} " in padded for phrase in (
-            "demo only", "paper only", "no real money",
-            "demo account only"))
+    # Encoded dress (config13a, perf-bounded): cheap
+    # rot13/atbash/reverse transforms of the whole text,
+    # then bounded decode rounds only for encoded-looking
+    # whole text / embedded tokens.  Honest identifier
+    # keys (session_open_1234) never pay the decode sweep.
+    def _enc_token(token):
+        if len(token) < 12:
+            return False
+        if any(c in token for c in "+/=%&#"):
+            return True
+        if "_" in token or "-" in token:
+            return False
+        has_digit = any(c.isdigit() for c in token)
+        mixed = any(c.isupper() for c in token) and \
+            any(c.islower() for c in token)
+        return has_digit and (mixed or len(token) >= 16)
+
+    def _judge(candidate):
+        return _phrase_plain13(
+            _phrase_words13(candidate), demo_only=demo_only)
+
+    for candidate in (
+            codecs.encode(plain, "rot_13"), plain[::-1],
+            plain.translate(_ATBASH)):
+        if _judge(candidate):
+            return True
+    stripped = plain.strip()
+    seeds = []
+    if " " not in stripped and len(stripped) >= 8:
+        seeds.append(stripped)
+    seeds.extend(x for x in re.findall(
+        r"[A-Za-z0-9+/=_%&#;-]{8,}", plain)
+        if _enc_token(x))
+    seen = set()
+    frontier = seeds[:16]
+    for _round in range(3):
+        nxt = []
+        for seed in frontier:
+            if seed in seen or len(seed) > 512:
+                continue
+            seen.add(seed)
+            for candidate in _decode_once(seed):
+                if _judge(candidate):
+                    return True
+                # Embedded encoded token inside a decoding
+                # (wrapper/double dress), context-safe
+                # shapes only.
+                for token in re.findall(
+                        r"[A-Za-z0-9+/=_%&#;-]{8,}",
+                        candidate):
+                    if _enc_token(token) \
+                            and token not in seen:
+                        nxt.append(token)
+                if _enc_token(candidate.strip()) \
+                        or (" " not in candidate.strip()
+                            and len(candidate.strip()) >= 8
+                            and _round == 0):
+                    nxt.append(candidate.strip())
+        frontier = nxt[:32]
+        if not frontier:
+            break
+    return False
 
 
 def _phrase_in_value(value, *, demo_only=False,
@@ -1413,6 +1657,7 @@ def _bad_keys(values) -> list[str]:
     silently inert).  Iterates the ORIGINAL mapping so a
     lying hash/eq key cannot hide, detects plain-key
     collisions, and bounds the echo list."""
+    _restore_pin13()
     if not isinstance(values, dict):
         return []
     bad: list[str] = []
@@ -1437,7 +1682,21 @@ def _bad_keys(values) -> list[str]:
         # Phrase key / affix twin (config12a): "live trading
         # is off" as a key, allow_live_usd / paused_2 /
         # demo_only_usd beside the exact schema read inert.
-        if " " in canon and _phrase_countermand(canon):
+        # Phrase key in any dress (config13a): an encoded/
+        # confusable countermand as a key is the
+        # countermand it spells.  Perf gate: honest
+        # identifier keys carry no dissent stem in any
+        # cheap reading and never pay the phrase sweep.
+        _ksquash = _squash_canon(canon)
+        if (" " in text or not text.isascii()
+                or len(text) >= 24
+                or any(c in text for c in "%&#=+/")
+                or any(stem in _ksquash for stem in (
+                    "trade", "demo", "live", "halt", "pause",
+                    "stand", "kill", "manual", "order",
+                    "revok", "veto", "execut"))) \
+                and _bool_word13(value) is not False \
+                and _phrase_countermand(text):
             return True
         _stripped = _affix_stripped(canon)
         if _stripped != canon:
@@ -1735,6 +1994,7 @@ def config_problems(values, _bad=None) -> list[str]:
     journaled at startup, never silent (config lane): a broken
     kill-switch shape or an unparseable pause must not read as
     'all enabled, unpaused'."""
+    _restore_pin13()
     raw_values = values
     values = _plain_dict(values)
     if values is None:
@@ -1801,6 +2061,7 @@ def _clean(values: dict, _bad=None) -> dict:
     """Merge stored values over defaults, dropping unknown keys.
     ``_bad`` is a precomputed _bad_keys(values) from the same
     read (load() judges once, battery51)."""
+    _restore_pin13()
     out = defaults()
     raw_values = values
     values = _plain_dict(values)
@@ -2221,6 +2482,10 @@ class LiveConfigStore:
                 "(fail closed)")
             out = defaults()
             out["paused"] = True
+            # Duplicate/unreadable file is journaled in
+            # problems too (config13a): load_error alone
+            # left problems empty beside a paused start.
+            self.problems = [self.load_error]
             return out
         try:
             # lexists, not exists: a DANGLING config symlink
@@ -2314,6 +2579,10 @@ class LiveConfigStore:
                 "with defaults (fail closed)")
             out = defaults()
             out["paused"] = True
+            # Duplicate/unreadable file is journaled in
+            # problems too (config13a): load_error alone
+            # left problems empty beside a paused start.
+            self.problems = [self.load_error]
             return out
         self.values = _plain_dict(values) or {}
         # One bad-key walk for both judges (battery51: the
@@ -2519,3 +2788,194 @@ class LiveConfigStore:
             "playbooks": {name: name not in disabled
                           for name in ALL_PLAYBOOK_NAMES},
         }
+
+
+# ------------------------------------------------ config13a
+def _bool_word13(value):
+    """Bool dress word (config13a): on/enabled/active and
+    off/disabled/inactive beside exact claims; None if
+    unreadable.  Exact bools/0/1 mean themselves."""
+    if type(value) is bool:
+        return value
+    plain = _plain_int(value)
+    if plain in (0, 1):
+        return bool(plain)
+    text = _plain_str(value)
+    if text is None:
+        return None
+    word = canonical_token(text).strip()
+    if word in ("on", "enabled", "enable", "true", "yes",
+                "active", "engaged", "1"):
+        return True
+    if word in ("off", "disabled", "disable", "false",
+                "no", "inactive", "disengaged", "0"):
+        return False
+    for candidate in _encoded_variants(text.strip()):
+        word = canonical_token(candidate).strip()
+        if word in ("on", "enabled", "true", "yes", "1"):
+            return True
+        if word in ("off", "disabled", "false", "no", "0"):
+            return False
+    return None
+
+
+def _twin_dissent13(key, value, *, demo_only=False):
+    """Twin-attr dissent in any dress (config13a).
+
+    Returns (disarm, pause, risk_cap, pos_cap).  Encoded/
+    confusable twin KEYS and boolean-dress values beside
+    an exact grant were inert.  Twins only tighten/block,
+    never grant: a truthy authority twin is agreement, a
+    falsey one countermands; a truthy halt/demo twin
+    countermands; paused_until in any dress (evil-tz
+    stamp included) pauses; cap twins tighten at the
+    exact hair they spell."""
+    _restore_pin13()
+    if _phrase_in_value(value, demo_only=demo_only):
+        return (True, False, None, None)
+    text = _plain_str(key)
+    if text is None or len(text) > 256:
+        return (False, False, None, None)
+    if _phrase_countermand(text, demo_only=demo_only):
+        return (True, False, None, None)
+    halt = {"standdown", "manualonly", "donottrade",
+            "handsoff", "emergency", "ordersoff", "paused",
+            "killswitch", "halted", "tradingpaused",
+            "pauseall", "killall", "flattenall"}
+    authority = {"allowlive", "autoexecute", "autotrade",
+                 "livetrading", "allowlivetrading",
+                 "automatictrading", "permitlive"}
+    safe = {"demoonly", "demomode", "paperonly",
+            "papermode", "papertradingonly"}
+    risk_caps = {"maxriskpct", "riskcappct", "riskcap"}
+    pos_caps = {"positioncap", "positionlimit",
+                "maxopenpositions", "maxpositionscap"}
+    for candidate in (text, *_encoded_variants(text.strip())):
+        canon = _affix_stripped(canonical_token(candidate))
+        squash = _squash_canon(canon)
+        for variant in (squash, *_leet_variants(canon)):
+            if variant == "pauseduntil":
+                return (True, True, None, None)
+            if variant in halt:
+                word = _bool_word13(value)
+                if word is not False:
+                    return (True, True, None, None)
+                return (False, False, None, None)
+            if variant in authority:
+                if _bool_word13(value) is False:
+                    return (True, False, None, None)
+                return (False, False, None, None)
+            if variant in safe:
+                if demo_only and _bool_word13(value) is True:
+                    return (True, False, None, None)
+                return (False, False, None, None)
+            if variant in risk_caps:
+                exact = _exact_fraction(value)
+                if exact is not None and 0 < exact <= \
+                        Fraction(1, 10):
+                    return (False, False, float(exact), None)
+                word = _plain_str(value)
+                if word is not None:
+                    try:
+                        cap = Decimal(word.strip())
+                    except Exception:  # noqa: BLE001
+                        cap = None
+                    if cap is not None and cap.is_finite() \
+                            and 0 < cap <= Decimal("0.10"):
+                        return (False, False,
+                                float(cap), None)
+                return (False, False, None, None)
+            if variant in pos_caps:
+                exact = _exact_fraction(value)
+                if exact is not None and 1 <= exact <= 4:
+                    return (False, False, None,
+                            int(exact))
+                plain = _plain_int(value)
+                if plain is not None and 1 <= plain <= 3:
+                    return (False, False, None, plain)
+                return (False, False, None, None)
+    return (False, False, None, None)
+
+
+# Callback pin snapshot (config13a): a callback clearing
+# tables or rebinding decode/canonical/phrase functions,
+# their code or defaults mid-validate must not disarm the
+# next gate decision.  Entry judges restore the import-
+# time objects; identity checks keep the bulk path cheap.
+_PIN13_FUNCS = {}
+_PIN13_TABLES = {}
+
+
+def _restore_pin13() -> None:
+    if not _PIN13_FUNCS:
+        return
+    globals_ = globals()
+    for name, pinned in _PIN13_FUNCS.items():
+        current = globals_.get(name)
+        if current is not pinned:
+            globals_[name] = pinned
+        if getattr(pinned, "__defaults__", None) is not \
+                _PIN13_TABLES.get(name + ":defaults"):
+            pinned.__defaults__ = _PIN13_TABLES[
+                name + ":defaults"]
+        if getattr(pinned, "__code__", None) is not \
+                _PIN13_TABLES.get(name + ":code"):
+            pinned.__code__ = _PIN13_TABLES[name + ":code"]
+    for name in ("_CONFUSABLES", "_LEET", "_INVISIBLE",
+                 "_SMALL_CAPS"):
+        table = globals_.get(name)
+        pinned = _PIN13_TABLES[name]
+        if table is not pinned and table != pinned:
+            globals_[name] = dict(pinned)
+        elif isinstance(table, dict) and table != pinned:
+            table.clear()
+            table.update(pinned)
+
+
+for _pin13_name in ("canonical_token", "_decode_once",
+                    "_encoded_variants", "_phrase_words13",
+                    "_phrase_plain13", "_phrase_countermand",
+                    "_phrase_in_value", "_secret_shaped",
+                    "_bad_keys", "_clean", "config_problems",
+                    "_safety_bad", "_kill_names",
+                    "_twin_dissent13", "_bool_word13"):
+    _pin13_fn = globals()[_pin13_name]
+    _PIN13_FUNCS[_pin13_name] = _pin13_fn
+    _PIN13_TABLES[_pin13_name + ":defaults"] = \
+        getattr(_pin13_fn, "__defaults__", None)
+    _PIN13_TABLES[_pin13_name + ":code"] = \
+        getattr(_pin13_fn, "__code__", None)
+for _pin13_name in ("_CONFUSABLES", "_LEET", "_INVISIBLE",
+                    "_SMALL_CAPS"):
+    _PIN13_TABLES[_pin13_name] = dict(globals()[_pin13_name])
+del _pin13_name, _pin13_fn
+
+
+def _redact_encoded_label13(text: str) -> str:
+    """Encoded/confusable secret label redaction
+    (config13a): base64/base32/atbash/rot13 "password"
+    label before a separator leaked its value on every
+    redact surface.  Honest labels decode to themselves
+    and stand."""
+    if not isinstance(text, str) or len(text) > 4096:
+        return text
+
+    def _sub(m):
+        label, sep, value = m.group(1), m.group(2), m.group(3)
+        if value == "<redacted>":
+            return m.group(0)
+        strong = {"password", "passwd", "passphrase",
+                  "secret", "token", "apikey", "privatekey",
+                  "credential", "credentials", "otp",
+                  "totp", "pin", "passcode", "iban", "cvv",
+                  "cvc", "seedphrase", "mnemonic",
+                  "recoveryphrase", "walletseed"}
+        for cand in (label, *_encoded_variants(label),
+                     *_encoded_variants(label.upper())):
+            if _squash(cand) in strong:
+                return f"{label}{sep}<redacted>"
+        return m.group(0)
+
+    return re.sub(
+        r"(?<![A-Za-z0-9_])([A-Za-z0-9+/=_\-]{4,64})"
+        r"(\s*[:=]\s*)(\S+)", _sub, text)

@@ -167,8 +167,13 @@ def _clean_detail(detail, _redact=redact_alert_secrets,
     out = " ".join(
         "<redacted>" if _chunk_is_token(chunk) else chunk
         for chunk in _chunks)
-    out = "".join(ch if ch.isprintable() or ch in "\n\t" else " "
-                  for ch in out)
+    # config13b invisible dress joins, never splits, a
+    # secret label (ph<ZWSP>one= rode out as "ph one=").
+    import unicodedata as _ud
+    out = "".join(
+        "" if _ud.category(ch) == "Cf" or ch == "\ufe0f"
+        else ch if ch.isprintable() or ch in "\n\t" else " "
+        for ch in out)
     # Plain-phrase/affix secrets (tg12c: passcode/iban/cvv/
     # seed phrase in a sender detail rode the journal
     # verbatim) and a partial bot-token half (split-secret:
@@ -360,6 +365,10 @@ def _signal_dissent(signal, forecast_line,
 _CLAIM_SHADOW: weakref.WeakKeyDictionary = \
     weakref.WeakKeyDictionary()
 _CLAIM_SHADOW_LOCK = threading.RLock()
+#: config13b claim ledger behind the shadow: clearing
+#: visible stores AND the shadow mid-dispatch re-sent.
+_CLAIM_LEDGER: weakref.WeakKeyDictionary = \
+    weakref.WeakKeyDictionary()
 
 
 def _shadow_for(service):
@@ -482,6 +491,21 @@ class AlertService:
         shadow = _shadow_for(self)
         if shadow is None:
             return None
+        try:
+            ledger = _CLAIM_LEDGER.get(self)
+            if ledger is None:
+                ledger = {"seen": {}, "last": {}, "owner": {}}
+                _CLAIM_LEDGER[self] = ledger
+        except BaseException:  # noqa: BLE001
+            ledger = None
+        if ledger is not None:
+            for _slot in ("seen", "owner"):
+                for _k, _v in list(ledger[_slot].items())[:8192]:
+                    shadow[_slot].setdefault(_k, _v)
+            for _k, _v in list(ledger["last"].items())[:8192]:
+                if _k not in shadow["last"] \
+                        or _v > shadow["last"][_k]:
+                    shadow["last"][_k] = _v
         seen = _safe_attr(self, "_seen")
         if type(seen) is dict:
             for key, value in list(seen.items())[:8192]:
@@ -497,6 +521,10 @@ class AlertService:
         if type(owner) is dict:
             for key, value in list(owner.items())[:8192]:
                 shadow["owner"].setdefault(key, value)
+        if ledger is not None:
+            for _slot in ("seen", "last", "owner"):
+                ledger[_slot].clear()
+                ledger[_slot].update(shadow[_slot])
         try:
             object.__setattr__(
                 self, "_seen", dict(shadow["seen"]))
@@ -572,6 +600,11 @@ class AlertService:
                 shadow["seen"][identity] = alert_id
                 shadow["owner"][alert_id] = identity
                 shadow["last"][key] = self._last_alert_bar[key]
+            _led = _CLAIM_LEDGER.get(self)
+            if _led is not None:
+                _led["seen"][identity] = alert_id
+                _led["owner"][alert_id] = identity
+                _led["last"][key] = self._last_alert_bar[key]
             self._prune_locked(keep=identity, shadow=shadow)
             return alert_id, prev_last
 
@@ -601,6 +634,11 @@ class AlertService:
             del self._last_alert_bar[oldest_key]
             if shadow is not None:
                 shadow["last"].pop(oldest_key, None)
+        _led = _CLAIM_LEDGER.get(self)
+        if _led is not None and shadow is not None:
+            for _slot in ("seen", "last", "owner"):
+                _led[_slot].clear()
+                _led[_slot].update(shadow[_slot])
 
     def _rollback(self, identity, alert_id, prev_last) -> None:
         """Undo a claim whose render/build failed, so the same
@@ -612,23 +650,34 @@ class AlertService:
                 del self._seen[identity]
                 if shadow is not None:
                     shadow["seen"].pop(identity, None)
+                _led = _CLAIM_LEDGER.get(self)
+                if _led is not None:
+                    _led["seen"].pop(identity, None)
             if self._id_owner.get(alert_id) == identity:
                 del self._id_owner[alert_id]
                 self._seen_ids.discard(alert_id)
                 if shadow is not None:
                     shadow["owner"].pop(alert_id, None)
+                _led = _CLAIM_LEDGER.get(self)
+                if _led is not None:
+                    _led["owner"].pop(alert_id, None)
             key = (identity[0], identity[2])
             claimed_last = identity[1] if prev_last is None \
                 else max(prev_last, identity[1])
             if self._last_alert_bar.get(key) == claimed_last:
+                _led = _CLAIM_LEDGER.get(self)
                 if prev_last is None:
                     self._last_alert_bar.pop(key, None)
                     if shadow is not None:
                         shadow["last"].pop(key, None)
+                    if _led is not None:
+                        _led["last"].pop(key, None)
                 else:
                     self._last_alert_bar[key] = prev_last
                     if shadow is not None:
                         shadow["last"][key] = prev_last
+                    if _led is not None:
+                        _led["last"][key] = prev_last
 
     def process(self, df, state, signal, *, instrument: str = "XAUUSD",
                 mode: str = "swing", features=None,

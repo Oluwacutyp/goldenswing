@@ -66,6 +66,11 @@ from .bundle import (BUNDLE_MANIFEST_NAME, _validate_member_name,
                      bundle_manifest_bytes, bytes_member)
 from .callbacks import _redact_text, _safe_exc
 from .markup import _clean_text
+from .narrator import (
+    _MENTION_FOLD,
+    decoded_readings,
+    duplicate_key_dissent,
+)
 
 # Frozen export helpers (journal12c): a results/manifest
 # callback rebinding these module globals mid-export
@@ -101,6 +106,14 @@ _AFFIX_TOKENS = frozenset({
 
 
 def _twin_canon(key: str) -> str:
+    # config13b confusable/invisible dress folds to the
+    # field it respells (Armenian/Cherokee/fullwidth/VS).
+    key = unicodedata.normalize("NFKD", key)
+    key = "".join(
+        ch for ch in key
+        if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf")
+    key = key.casefold().translate(_MENTION_FOLD)
     tokens = []
     for token in re.split(r"[^a-z0-9]+", key.lower()):
         if not token or token in _AFFIX_TOKENS \
@@ -143,6 +156,12 @@ def _shape_ok(container, known) -> bool:
     if type(container) is not dict or len(container) > 64 \
             or not all(type(k) is str and len(k) <= 128
                        for k in container):
+        return False
+    # config13b iterator dress in ANY field (genuine
+    # included) is junk whole, never consumed: consuming
+    # it mid-scan flipped from/chat mirror->owner.
+    if any(hasattr(value, "__next__")
+           for value in container.values()):
         return False
     if _respelled_keys(container, known):
         return False
@@ -251,7 +270,10 @@ _FORGED_AUTHORITY = (
     "permitted", "is_permitted", "allowed", "is_allowed",
     "access_granted", "full_access", "can_execute",
     "may_execute", "execute_allowed", "command_authority",
-    "authority_id", "clearance", "access_level")
+    "authority_id", "clearance", "access_level",
+    # config13b destination/recipient twins.
+    "destination", "dest", "recipient", "recipient_id",
+    "target", "route", "routing", "audience", "mirror_id")
 
 #: Forged fields inside a from/chat subdict (tg10a): a User/Chat
 #: carries id/is_bot/type plus profile fields, never a second
@@ -289,7 +311,9 @@ _FORGED_SUB = (
     "creator", "privileged", "is_privileged", "trusted",
     "is_trusted", "whitelisted", "allowlisted",
     "can_execute", "authority_id", "clearance",
-    "access_level")
+    "access_level", "destination", "dest", "recipient",
+    "recipient_id", "target", "route", "routing",
+    "audience", "mirror_id")
 
 #: Forged update-payload vocabulary (tg10a): plural/reversed
 #: payload twins beside the real payload are a second read of
@@ -539,6 +563,8 @@ def _phrase_junk_text(text, _depth: int = 0) -> bool:
     exact = _exact_text(text)
     if exact is None:
         return False
+    if _depth == 0 and duplicate_key_dissent(exact):
+        return True
     words = _phrase_words(exact)
     if not words:
         return False
@@ -584,6 +610,11 @@ def _phrase_junk_text(text, _depth: int = 0) -> bool:
                     for word in reading):
                 return True
     if _depth == 0:
+        # config13b encoded readings (base32/rot13/atbash/
+        # url/entity beside base64/hex below).
+        for reading in decoded_readings(exact):
+            if _phrase_junk_text(reading, _depth + 1):
+                return True
         # Encoded dress (tg13a): a base64/hex token decoding
         # to the phrase is the phrase.  Bounded; a token
         # decoding to gibberish is honest noise.

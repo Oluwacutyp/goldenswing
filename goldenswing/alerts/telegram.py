@@ -47,6 +47,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
+import weakref
 from pathlib import Path
 from types import MappingProxyType
 
@@ -54,6 +55,7 @@ from . import outbox
 from .callbacks import AlertAction, _redact_text, make_callback_data
 from .markup import _clean_text, _exact_text, caption_parts, render_messages
 from .model import Alert, SendResult, direction_value
+from .narrator import duplicate_key_dissent, phrase_dissent
 
 _API_PHOTO = "https://api.telegram.org/bot{token}/sendPhoto"
 _API_MESSAGE = "https://api.telegram.org/bot{token}/sendMessage"
@@ -875,6 +877,13 @@ def inline_keyboard(alert: Alert) -> dict:
     ]]}
 
 
+#: config13b deduper ledger: clearing _last mid-window
+#: re-sent the same error; the ledger holds the stamp.
+_DEDUPER_LEDGER: weakref.WeakKeyDictionary = \
+    weakref.WeakKeyDictionary()
+_DEDUPER_LEDGER_LOCK = threading.Lock()
+
+
 class ErrorDeduper:
     """Flood guard for error/status chatter.
 
@@ -940,6 +949,20 @@ class ErrorDeduper:
                     if type(k) is str
                     and (nv := _exact_number(v)) is not None
                     and math.isfinite(nv)}
+            with _DEDUPER_LEDGER_LOCK:
+                try:
+                    _ledger = _DEDUPER_LEDGER.get(self)
+                    if _ledger is None:
+                        _ledger = {}
+                        _DEDUPER_LEDGER[self] = _ledger
+                except BaseException:  # noqa: BLE001
+                    _ledger = {}
+                for _k, _v in list(_ledger.items())[:4096]:
+                    if now - _v >= window and _v <= now:
+                        _ledger.pop(_k, None)
+                        continue
+                    if _k not in self._last or _v > self._last[_k]:
+                        self._last[_k] = _v
             last = self._last.get(key)
             if last is not None and now < last:
                 # Clock went backwards: still inside the window,
@@ -950,6 +973,14 @@ class ErrorDeduper:
                     and now - last < window:
                 return False
             self._last[key] = now
+            with _DEDUPER_LEDGER_LOCK:
+                try:
+                    _ledger = _DEDUPER_LEDGER.get(self)
+                    if _ledger is not None:
+                        _ledger.clear()
+                        _ledger.update(self._last)
+                except BaseException:  # noqa: BLE001,S110
+                    pass
             if len(self._last) > max_keys:
                 cutoff = now - window
                 self._last = {k: v for k, v in self._last.items()
@@ -1516,7 +1547,15 @@ def _field_pairs(folded: str):
     """(core variants, value variants, strong-sep) per
     field=value shape in folded text, leet dress included
     (``0utcome=fai1ed`` judges as outcome=failed)."""
-    for name, sep, value in _FIELD_VALUE_RE.findall(folded):
+    # config13b bracket/quote dress: "[outcome=rejected]"
+    # after a word was consumed as that word's bracket
+    # separator, swallowing the field name as its value.
+    # Judge the bracket-stripped reading beside the raw one.
+    _pairs = _FIELD_VALUE_RE.findall(folded)
+    _stripped = re.sub(r"[\[\](){}\"']", " ", folded)
+    if _stripped != folded:
+        _pairs = _pairs + _FIELD_VALUE_RE.findall(_stripped)
+    for name, sep, value in _pairs:
         value = value.rstrip(".-")
         cores = {_field_core(variant)
                  for variant in _leet_variants(name)}
@@ -1532,6 +1571,10 @@ def _dissent_blocked(text) -> bool:
     # Recipient named in the raw text, before any fold or
     # redactor can erase it (tg13b mirror_id dress).
     if "8858363750" in exact:
+        return True
+    # config13b encoded/confusable phrase dissent and
+    # duplicate-key JSON beside the exact claim.
+    if phrase_dissent(exact) or duplicate_key_dissent(exact):
         return True
     tokens = _dissent_tokens(exact)
     if any("8858363750" in token for token in tokens):
@@ -1598,6 +1641,8 @@ def _claim_outcome_blocked(text) -> bool:
     first = exact.strip().splitlines()[0] if exact.strip() else ""
     if not first.startswith(("✅ TAKE", "MT5 FILL")):
         return False
+    if duplicate_key_dissent(exact):
+        return True
     folded = _fold_dissent(_strip_honest_vocab(exact))
     for cores, values, strong in _field_pairs(folded):
         if strong and cores & _OUTCOME_FIELDS \
@@ -1903,7 +1948,11 @@ _CONFUSABLES = str.maketrans({
     "Ꭼ": "e", "Ꭰ": "d", "Ꮋ": "h", "Ꭵ": "i", "Ꭻ": "j",
     "Ꮶ": "k", "Ꮇ": "m", "Ꮎ": "o", "Ꮲ": "p", "Ꮢ": "r",
     "Ꮪ": "s", "Ꭲ": "t", "Ꮼ": "u", "Ꮩ": "v", "Ꮤ": "w",
-    "Ꭹ": "y", "Ꮓ": "z"})
+    "Ꭹ": "y", "Ꮓ": "z",
+    # config13b Armenian confusables.
+    "օ": "o", "ո": "o", "ե": "e", "ա": "a", "ի": "i",
+    "տ": "t", "ր": "r", "հ": "h", "մ": "m", "ն": "n",
+    "պ": "p", "բ": "b", "կ": "k", "ծ": "c", "ց": "x"})
 # tg10b: squared / negative-squared enclosed capitals
 # (🅱🅰🅻🅰🅽🅲🅴) have no NFKD fold and mirrored as a
 # neutral caption; circled/parenthesised forms fold via
@@ -3033,7 +3082,15 @@ _INTEGRITY_GLOBALS = (
     "AlertAction", "Alert", "SendResult", "direction_value",
     "outbox", "_FREEZE_MARKER", "_FAIL_CLOSED_SNAPSHOT",
     "_SPLIT_REGISTRY", "_SPLIT_LOCK",
-    "_integrity_capture", "_integrity_intact")
+    "_integrity_capture", "_integrity_intact",
+    # config13b pin tables / phrase judges.
+    "phrase_dissent", "duplicate_key_dissent",
+    "_DISSENT_PHRASES_BY_FIRST", "_OUTCOME_FIELDS",
+    "_OUTCOME_DISSENT", "_BOOL_FALSE_FIELDS",
+    "_BOOL_TRUE_FIELDS", "_AUTHORITY_FIELDS",
+    "_BOOL_FALSE_VALUES", "_BOOL_TRUE_VALUES",
+    "_PLAIN_SECRET_STOP", "_PLAIN_SECRET_SHAPED",
+    "_SYMBOL_LEET", "_REGIONAL", "_LEET")
 _INTEGRITY_METHODS = (
     "_direct_refusal", "_secret_refusal", "_fan_out",
     "_recipients", "_owner_chat", "_target_chat",
@@ -3045,7 +3102,141 @@ _INTEGRITY_METHODS = (
     "_split_secret_risk", "_record_non_owner",
     "_is_recipient_target", "_junk_target", "_token",
     "_token_blocked_now", "mode", "_frozen", "_freeze",
-    "_integrity_ok", "_tamper_refusal")
+    "_integrity_ok", "_tamper_refusal",
+    # config13b public/class methods a hook rebinds.
+    "send_text", "send_photo", "send_document", "send",
+    "_send_text_op", "_send_photo_op", "_send_document_op",
+    "_send_op", "from_env", "__init__")
+
+
+def _value_fingerprint(value, depth=0):
+    """Bounded value fingerprint for defaults/closure/pin
+    tables (config13b): identity alone missed a hook
+    rebinding __code__/__defaults__/closure cells or
+    clearing a pin table in place mid-send.  Container
+    fingerprints are order-insensitive hashes — capture
+    and compare run in one process, and this runs per leg."""
+    if value is None or type(value) in (bool, int, float, str):
+        return hash((type(value).__name__, value))
+    if depth > 3:
+        return hash((type(value).__name__, id(value)))
+    if isinstance(value, (tuple, list)):
+        if len(value) > 64:
+            return hash((type(value).__name__, len(value),
+                         tuple(id(item) for item in value[:64]),
+                         tuple(id(item) for item in value[-64:])))
+        return hash((type(value).__name__, tuple(
+            _value_fingerprint(item, depth + 1)
+            for item in value)))
+    if isinstance(value, (set, frozenset)):
+        if len(value) > 64:
+            return hash((type(value).__name__, len(value),
+                         frozenset(id(item) for item in value)))
+        return hash((type(value).__name__, frozenset(
+            _value_fingerprint(item, depth + 1)
+            for item in value)))
+    if isinstance(value, dict):
+        # Shallow-but-sized: clearing the table, replacing
+        # an entry, or clearing a list value all move this.
+        return hash(("dict", len(value), frozenset(
+            (hash(repr(key)), id(item),
+             len(item) if hasattr(item, "__len__") else None)
+            for key, item in list(value.items())[:1024])))
+    pattern = getattr(value, "pattern", None)
+    if type(pattern) is str and hasattr(value, "flags"):
+        return hash(("regex", pattern, value.flags))
+    return hash((type(value).__name__, id(value)))
+
+
+def _callable_fingerprint(fn):
+    try:
+        code = getattr(fn, "__code__", None)
+        closure = getattr(fn, "__closure__", None) or ()
+        return (
+            getattr(fn, "__module__", ""),
+            getattr(fn, "__qualname__", type(fn).__name__),
+            id(fn), id(code),
+            _value_fingerprint(getattr(fn, "__defaults__", None)),
+            _value_fingerprint(
+                getattr(fn, "__kwdefaults__", None)),
+            tuple(_value_fingerprint(cell.cell_contents)
+                  for cell in closure))
+    except BaseException:  # noqa: BLE001 — tampered callable
+        return ("unreadable", id(fn))
+
+
+def _integrity_fingerprint(sender, captured):
+    """Code/defaults/closure/pin-table fingerprint."""
+    try:
+        from . import callbacks as _cb
+        from . import commands as _cmd
+        from . import model as _model
+        from . import narrator as _narr
+        # Pre-populate synonym caches so a poisoned entry
+        # replaces a captured correct one (growth is honest,
+        # replacement is tamper).
+        for _name in list(outbox._ENV_SYNONYMS):
+            _synonyms, _max = outbox._synonyms_for(_name)
+            outbox._canon_names((_name, *_synonyms))
+        outbox._canon_names(outbox._OWNER_SYNONYMS)
+        outbox._canon_names(outbox._MIRROR_SYNONYMS)
+        outbox._canon_names((
+            "GS_TELEGRAM_DESTINATION", "GS_DESTINATION",
+            "GS_TELEGRAM_DEST", "GS_DEST",
+            "GS_TELEGRAM_RECIPIENT", "GS_TELEGRAM_TARGET"))
+        callables = [item for item in captured
+                     if callable(item)]
+        for _module, _names in (
+                (outbox, ("_redact_secret_shapes",
+                          "_redact_dressed_secret_tokens",
+                          "_env_authority", "_stored_env",
+                          "_loose_id_values",
+                          "_owner_synonym_countermand",
+                          "_mirror_synonym_countermand",
+                          "_phrase_dissent_countermand",
+                          "_fold_env_key")),
+                (_model, ("redact_alert_secrets",
+                          "phrase_dissent", "exact_datetime",
+                          "_timestamp_text")),
+                (_cb, ("_redact_text", "_redact_raw",
+                       "_blob_is_secret")),
+                (_narr, ("phrase_dissent",
+                         "duplicate_key_dissent",
+                         "decoded_readings",
+                         "encoded_secret_token")),
+                (_cmd, ("_valid_tg_id", "_owner_id",
+                        "_parse_recipient_ids",
+                        "_phrase_junk_text", "_shape_ok"))):
+            callables.extend(
+                getattr(_module, _name, None)
+                for _name in _names)
+        cls = type(sender)
+        callables.extend(
+            value for value in list(cls.__dict__.values())
+            if callable(value))
+        pins = (
+            _value_fingerprint(dict(_DISSENT_PHRASES_BY_FIRST)),
+            _value_fingerprint(dict(_narr._PHRASE_BY_FIRST)),
+            _value_fingerprint(dict(_cb._HOMOGLYPHS)),
+            _value_fingerprint(dict(_cb._SMALLCAPS)),
+            _value_fingerprint(dict(_cb._ROT13)),
+            _value_fingerprint(dict(_SYMBOL_LEET)),
+            _value_fingerprint(dict(_REGIONAL)),
+            _value_fingerprint(dict(_LEET)),
+            _value_fingerprint(dict(outbox._SYNONYMS_CACHE)),
+            _value_fingerprint(dict(outbox._ENV_CANON_CACHE)),
+            _cmd._MIRROR_ID, outbox._MIRROR_ID)
+        _seen_ids = set()
+        _unique = []
+        for fn in callables:
+            if fn is not None and id(fn) not in _seen_ids:
+                _seen_ids.add(id(fn))
+                _unique.append(fn)
+        return (tuple(_callable_fingerprint(fn)
+                      for fn in _unique),
+                pins)
+    except BaseException:  # noqa: BLE001 — tampered shape
+        return None
 
 
 def _integrity_capture(sender) -> tuple:
@@ -3105,6 +3296,7 @@ def _integrity_capture(sender) -> tuple:
     except Exception:  # noqa: BLE001
         split = frozenset()
     captured.append(split)
+    captured.append(_integrity_fingerprint(sender, captured))
     return tuple(captured)
 
 
@@ -3122,16 +3314,18 @@ def _integrity_intact(sender, captured) -> bool:
     # operation (_record_non_owner claims fragments); a
     # cleared/removed entry is tamper.  Everything else is
     # identity, with mutable vocabularies compared by value.
-    if not captured[-1] <= current[-1]:
+    if not captured[-2] <= current[-2]:
         return False
-    if captured[-3] != current[-3]:
+    if captured[-1] != current[-1]:
+        return False
+    if captured[-4] != current[-4]:
         return False
     mutable_at = {
         len(_INTEGRITY_GLOBALS),
         len(_INTEGRITY_GLOBALS) + 1,
         len(_INTEGRITY_GLOBALS) + 2}
     for index, (before, now) in enumerate(
-            zip(captured[:-3], current[:-3])):
+            zip(captured[:-4], current[:-4])):
         if index in mutable_at:
             if before != now:
                 return False
@@ -3140,7 +3334,7 @@ def _integrity_intact(sender, captured) -> bool:
     # An instance attribute shadowing a critical method
     # mid-send is rebinding by another name; a shadow that
     # was there at freeze is the caller's baseline.
-    before_shadows, now_shadows = captured[-2], current[-2]
+    before_shadows, now_shadows = captured[-3], current[-3]
     return len(before_shadows) == len(now_shadows) and not any(
         b_name != n_name or b_value is not n_value
         for (b_name, b_value), (n_name, n_value)

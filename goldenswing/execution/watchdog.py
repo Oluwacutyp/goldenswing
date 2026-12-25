@@ -435,7 +435,19 @@ class FeedWatchdog:
             return False
         if type(stored) is not dict:
             return False
+        from .mt5_config import _twin_dissent13
         for key, value in list(dict.items(stored)):
+            if key not in ("staleness_bars",
+                           "timeframe_seconds",
+                           "heartbeat_path",
+                           "heartbeat_stale_s",
+                           "deadman_outbox"):
+                # Encoded/confusable/bool-dress twin
+                # (config13a) beside a healthy feed.
+                _dis, _pause, _rc, _pc = _twin_dissent13(
+                    key, value, demo_only=True)
+                if _dis:
+                    return True
             if key in ("staleness_bars",
                        "timeframe_seconds",
                        "heartbeat_path",
