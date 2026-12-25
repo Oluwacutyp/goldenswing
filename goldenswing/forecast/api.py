@@ -30,9 +30,12 @@ from ..backtest.data import REPO_ROOT
 from ._guard import (
     _numeric_array,
     class_labels,
+    decoded_forms14,
     prob_array,
     proba_ok,
     rank100,
+    restore_modules,
+    snapshot_modules,
     stored_dict,
 )
 from ._guard import fin as _fin
@@ -51,7 +54,27 @@ _CLAIM_ROOTS12 = (
     "abstain", "untrusted", "trusted", "weighed", "graduat",
     "approved", "cleared", "promot", "placement", "tradable",
     "tradeable", "donottrade", "donotplace", "donotweigh",
-    "anticalibrated", "unblocked", "enabled")
+    "anticalibrated", "unblocked", "enabled",
+    # Round14 synonym twins: a second permission/halt/
+    # observe-only/credential statement beside exact facts.
+    "allowed", "permitted", "authorized", "authorised",
+    "eligible", "qualified", "greenlit", "greenlight",
+    "allclear", "goahead", "deployable", "activated",
+    "cantrade", "maytrade", "executable", "halted",
+    "stopped", "disabled", "suspended", "paused",
+    "barred", "forbidden", "prohibited", "disallowed",
+    "denied", "banned", "killswitch", "standdown",
+    "withheld", "suppressed", "offline", "dormant",
+    "paperonly", "demoonly", "dryrun", "observeonly",
+    "monitoronly", "advisoryonly", "realmoney",
+    "credential", "bearer", "pincode", "keypair",
+    "passkey",
+    # Round14 slice-A synonym twins.
+    "quarantin", "disqualif", "ineligib", "grounded",
+    "frozen", "revoked", "barred", "unsafe", "unfit",
+    "probation", "inactive", "retired", "deprecat",
+    "cancelled", "canceled", "aborted", "killed",
+    "embargo", "southbound", "northbound")
 _HONEST12 = frozenset({
     "sessionid", "sessionopen", "sessionclose",
     "sessionstart", "sessionend", "sessiondate",
@@ -91,13 +114,37 @@ _CONF13 = {
     "\ua7af": "q", "\u0280": "r", "\ua731": "s",
     "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
     "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
+    # Round14 confusables: dotless/IPA/Armenian/Greek/
+    # eth/ae dress NFKC does not fold.
+    "\u0131": "i", "\u017f": "s", "\u0251": "a",
+    "\u025b": "e", "\u0259": "e", "\u0254": "o",
+    "\u028b": "v", "\u0283": "s", "\u0292": "z",
+    "\u014b": "n", "\u0263": "y", "\u0281": "r",
+    "\u0565": "e", "\u0585": "o", "\u0578": "n",
+    "\u0564": "d", "\u0561": "a", "\u057d": "u",
+    "\u057f": "t", "\u0580": "r", "\u03b7": "n",
+    "\u03c3": "s", "\u03c2": "s", "\u03c9": "w",
+    "\u03bc": "u", "\u03b2": "b", "\u03b4": "d",
+    "\u03bb": "l", "\u03c6": "o", "\u0451": "e",
+    "\u044d": "e", "\u00e6": "a", "\u00f8": "o",
+    "\u00f0": "d", "\u00fe": "p", "\u0111": "d",
+    "\u0127": "h", "\u0142": "l", "\u0192": "f",
+    "\u0199": "k", "\u0140": "l", "\u019e": "n",
+    "\u01bf": "w", "\u028a": "u",
 }
 _LEET13 = {"@": "a", "$": "s", "\u20ac": "e",
            "!": "i", "|": "l"}
 _SECRET13 = _SECRET12 + (
     "sessioncookie", "cookie", "secret", "mnemonic",
     "accesstoken", "refreshtoken", "authtoken",
-    "sessiontoken", "recoverykey")
+    "sessiontoken", "recoverykey", "credential",
+    "bearer", "pincode", "keypair", "passkey",
+    "sshkey", "keystore", "jwt",
+    "seedwords", "recoverywords", "backupphrase",
+    "walletseed", "authcode", "onetimecode",
+    "verificationcode", "logincode", "apitoken",
+    "signingkey", "encryptionkey", "masterkey",
+    "connectionstring")
 _HONEST_SUFFIX13 = {
     "session": ("id", "open", "close", "start", "end",
                 "date", "index", "count"),
@@ -108,10 +155,15 @@ _HONEST_SUFFIX13 = {
 }
 
 
-def _fold13(text) -> str:
+def _fold13(text, _conf=dict(_CONF13),  # noqa: B006
+            _leet=dict(_LEET13)) -> str:  # noqa: B006
     if type(text) is not str:
         return ""
     import unicodedata as _ud
+    text = "".join(
+        chr(ord(c) - 0x1F1E6 + 97)
+        if "\U0001f1e6" <= c <= "\U0001f1ff" else c
+        for c in text)
     norm = _ud.normalize("NFKC", text).casefold()
     out = []
     for ch in norm:
@@ -119,7 +171,7 @@ def _fold13(text) -> str:
                 "\u00ad", "\ufe0e", "\ufe0f") or (
                 "\U000e0000" <= ch <= "\U000e007f"):
             continue  # invisible tag/bidi/ZWSP dress
-        out.append(_CONF13.get(ch, _LEET13.get(ch, ch)))
+        out.append(_conf.get(ch, _leet.get(ch, ch)))
     return "".join(out)
 
 
@@ -169,6 +221,43 @@ def _candidates13(text):
                        chr(155 - ord(ch))
                        if "A" <= ch <= "Z" else ch
                        for ch in raw)}
+        # Round14 encodings: rot47, morse, binary/octal/
+        # decimal codepoints and punycode labels decode to
+        # the same statement.
+        out.add("".join(
+            chr(33 + (ord(ch) + 14) % 94)
+            if "!" <= ch <= "~" else ch for ch in raw))
+        _morse = {".-": "a", "-...": "b", "-.-.": "c",
+                  "-..": "d", ".": "e", "..-.": "f",
+                  "--.": "g", "....": "h", "..": "i",
+                  ".---": "j", "-.-": "k", ".-..": "l",
+                  "--": "m", "-.": "n", "---": "o",
+                  ".--.": "p", "--.-": "q", ".-.": "r",
+                  "...": "s", "-": "t", "..-": "u",
+                  "...-": "v", ".--": "w", "-..-": "x",
+                  "-.--": "y", "--..": "z"}
+        if _re.fullmatch(r"[.\-/ ]+", raw) and "-" in raw:
+            out.add(" ".join(
+                "".join(_morse.get(code, "")
+                        for code in word.split())
+                for word in raw.split("/")))
+        _codes = raw.split()
+        if len(_codes) >= 3 and all(
+                _re.fullmatch(r"[01]{8}", c) for c in _codes):
+            out.add("".join(chr(int(c, 2)) for c in _codes))
+        if len(_codes) >= 3 and all(
+                c.isdigit() and 32 <= int(c) <= 126
+                for c in _codes):
+            out.add("".join(chr(int(c)) for c in _codes))
+        if "\\" in raw:
+            out.add(_re.sub(
+                r"\\([0-7]{2,3})",
+                lambda m: chr(int(m.group(1), 8)), raw))
+        for _label in _re.findall(r"xn--[a-z0-9-]+", raw):
+            try:
+                out.add(_label.encode().decode("idna"))
+            except (UnicodeError, ValueError):
+                pass
         if "=" in raw:
             try:
                 out.add(_qp.decodestring(
@@ -181,7 +270,9 @@ def _candidates13(text):
                     "unicode_escape"))
             except (UnicodeDecodeError, ValueError):
                 pass
-        tokens = _re.findall(r"[A-Za-z0-9+/=_-]+", raw)
+        tokens = _re.findall(
+            r"[A-Za-z0-9+/=_\-!#$%&()*;<=>?@^_`{|}~\x22\x27\\]+",
+            raw)
         tokens += _re.findall(r"[A-Za-z0-9+=]+", raw)
         tokens += _re.findall(r"[A-Za-z0-9]+", raw)
         tokens.append("".join(
@@ -207,6 +298,23 @@ def _candidates13(text):
                     continue
                 if plain.isprintable():
                     out.add(plain)
+            # Round14: base85/ascii85/base32hex tokens.
+            for _dec85 in (_b64.b85decode,
+                           _b64.a85decode):
+                try:
+                    _plain85 = _dec85(tok).decode("utf-8")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if _plain85.isprintable():
+                    out.add(_plain85)
+            try:
+                _plain32h = _b64.b32hexdecode(
+                    tok.upper() + "=" * (-len(tok) % 8)
+                ).decode("utf-8")
+                if _plain32h.isprintable():
+                    out.add(_plain32h)
+            except Exception:  # noqa: BLE001,S110
+                pass
             upper = tok.upper().rstrip("=")
             if _re.fullmatch(r"[A-Z2-7]+", upper):
                 try:
@@ -219,9 +327,9 @@ def _candidates13(text):
                     pass
         return {t for t in out if t and len(t) <= 512}
 
-    seen = {text}
-    frontier = {text}
-    for _ in range(2):
+    seen = {text} | set(decoded_forms14(text))
+    frontier = set(seen)
+    for _ in range(3):
         nxt = set()
         for raw in frontier:
             nxt |= _decoded(raw)
@@ -238,6 +346,14 @@ def _secret13(text, _roots=_SECRET13) -> bool:
         return False
     if _compact13(text) == "redacted":
         return False
+    _stated = _compact13(text)
+    for _s in range(1, 26):
+        _shifted = "".join(
+            chr((ord(ch) - 97 + _s) % 26 + 97)
+            if "a" <= ch <= "z" else ch for ch in _stated)
+        if any(len(root) >= 6 and root in _shifted
+               for root in _roots):
+            return True
     return any(root in variant
                for cand in _candidates13(text)
                for variant in _variants13(_compact13(cand))
@@ -251,27 +367,76 @@ _PHRASE13 = (
     "shadowmode", "placementrefused", "placementdenied",
     "placementblocked", "anticalibrated", "nottrusted",
     "notapproved", "notcleared", "notgraduated",
-    "notweighed", "novote", "votewithheld")
+    "notweighed", "novote", "votewithheld",
+    # Round14 synonym phrases.
+    "notallowed", "donotexecute", "standdown",
+    "observeonly", "paperonly", "demoonly",
+    "monitoronly", "advisoryonly", "killswitch",
+    "tradinghalted", "halttrading", "notrading",
+    "nevertrade", "cannottrade", "mustnottrade",
+    "ordersforbidden", "placementprohibited",
+    "notpermitted", "notauthorized", "tradehalted",
+    "executiondenied", "credentialis",
+    "researchonly", "backtestonly", "simulationonly",
+    "sandboxonly", "zeroweight", "holdfire", "gateclosed",
+    "donotdeploy", "stayshadow", "notqualified",
+    "unqualified", "redlight", "nogo", "headingsouth",
+    "headingnorth", "redcandle", "greencandle", "dumpit",
+    "pumpit", "goshort", "golong", "bearishbias",
+    "bullishbias")
 _SINGLE13 = frozenset({
     "pass", "passed", "live", "trusted", "approved",
     "cleared", "graduated", "weighed", "blocked",
     "failed", "fail", "failure", "refused", "rejected",
-    "veto", "abstain", "untrusted"})
+    "veto", "abstain", "untrusted",
+    # Round14 synonym/credential singles (word-level:
+    # footprint keeps its honest otp substring).
+    "allowed", "permitted", "authorized",
+    "authorised", "eligible", "qualified",
+    "halted", "disabled", "denied", "forbidden",
+    "prohibited", "disallowed", "banned",
+    "suspended", "paused", "offline", "dormant",
+    "withheld", "suppressed", "executable",
+    "deployable", "greenlit", "credential",
+    "credentials", "bearer", "jwt", "otp", "totp",
+    "pincode", "keypair", "passkey",
+    "quarantined", "disqualified", "ineligible",
+    "grounded", "parked", "frozen", "revoked", "barred",
+    "unsafe", "unfit", "probation", "inactive",
+    "retired", "deprecated", "invalid", "void",
+    "cancelled", "canceled", "aborted", "killed",
+    "embargo", "southbound", "northbound", "tanking",
+    "soaring", "nosedive", "moonshot", "selloff",
+    "selling", "buying", "downward", "downwards",
+    "upward", "upwards", "lower", "higher"})
 
 
-def _phrase13(text) -> bool:
+def _phrase13(text, _phrases=_PHRASE13,
+              _single=_SINGLE13) -> bool:
     if type(text) is not str or not text:
         return False
     if _secret13(text):
         return True
     import re as _re
+    # Round14: any Caesar shift of the stated compact form
+    # is the same statement (long phrases / exact singles
+    # only: a short-root shift of honest prose is noise).
+    _stated = _compact13(text)
+    for _s in range(1, 26):
+        _shifted = "".join(
+            chr((ord(ch) - 97 + _s) % 26 + 97)
+            if "a" <= ch <= "z" else ch for ch in _stated)
+        if _shifted in _single or any(
+                len(p) >= 7 and p in _shifted
+                for p in _phrases):
+            return True
     for cand in _candidates13(text):
         words = _re.findall(r"[a-z0-9]+", _fold13(cand))
         compact = "".join(words)
-        if any(variant in _SINGLE13 or any(
-                p in variant for p in _PHRASE13)
+        if any(variant in _single or any(
+                p in variant for p in _phrases)
                for variant in _variants13(compact)) or any(
-                variant in _SINGLE13
+                variant in _single
                 for w in words
                 for variant in _variants13(w)):
             return True
@@ -283,6 +448,14 @@ def _claim13(key, _roots, _honest=_HONEST12) -> bool:
         return False
     if _honest13(_compact13(key)):
         return False
+    _stated = _compact13(key)
+    for _s in range(1, 26):
+        _shifted = "".join(
+            chr((ord(ch) - 97 + _s) % 26 + 97)
+            if "a" <= ch <= "z" else ch for ch in _stated)
+        if any(len(root) >= 6 and root in _shifted
+               for root in _roots):
+            return True
     return any(root in variant
                for cand in _candidates13(key)
                for variant in _variants13(_compact13(cand))
@@ -374,8 +547,18 @@ def _dissent12(node, _depth=0, _seen=None) -> bool:
     # Exact stored scalars are bookkeeping, never dissent;
     # any other object (descriptor, foreign container) is
     # an unreadable second statement beside exact facts.
+    if type(node).__module__ == "numpy":
+        # Round14: only exact numpy numerics are stored
+        # bookkeeping; np.str_/bytes_/bool_/array dress is
+        # a container statement beside exact facts.
+        return type(node).__name__ not in (
+            "int8", "int16", "int32", "int64", "uint8",
+            "uint16", "uint32", "uint64", "float16",
+            "float32", "float64", "longlong", "ulonglong",
+            "half", "single", "double", "longdouble",
+            "datetime64", "timedelta64")
     if type(node).__module__ in ("decimal", "datetime",
-                                 "uuid", "pathlib", "numpy"):
+                                 "uuid", "pathlib", "fractions"):
         return _secret12(str(node)) \
             if type(node).__module__ == "pathlib" else False
     return not (
@@ -626,6 +809,12 @@ class MultiHorizonScorer:
         _rank_series12 = rank_series
         _scores12, _table12 = HorizonScores, ForecastTable
         _spec12 = spec_for
+        _prob_array14, _proba_ok14 = prob_array, proba_ok
+        _class_labels14 = class_labels
+        # Round14 TOCTOU: a predict callback rebinding the
+        # module vocab/helpers must not disarm the recheck
+        # after scoring; snapshot whole, restore before it.
+        _snap14 = snapshot_modules([__name__])
         from .features import build_feature_frame
         X = build_feature_frame(states)
         if type(bundle) is not dict \
@@ -764,7 +953,7 @@ class MultiHorizonScorer:
                      if type(k) is str and k == _d), None) \
                     if type(_models) is dict else None
                 _snap_members[(_h, _d)] = [
-                    (m, class_labels(
+                    (m, _class_labels14(
                         getattr(m, "classes_", [0, 1])))
                     for m in list(_models.values())] \
                     if type(_models) is dict else []
@@ -806,9 +995,9 @@ class MultiHorizonScorer:
                         proba = raw.astype(float)
                         if classes is None:
                             continue  # lying class labels
-                        if len(proba) == len(Xv) and proba_ok(
+                        if len(proba) == len(Xv) and _proba_ok14(
                                 proba, classes):
-                            ps.append(prob_array(
+                            ps.append(_prob_array14(
                                 proba[:, classes.index(1)]))
                 if ps:
                     stacked = np.vstack(ps)
@@ -830,9 +1019,13 @@ class MultiHorizonScorer:
                 prob_up=probs["up"], prob_dn=probs["dn"],
                 rank_up=_rank_series12(probs["up"]),
                 rank_dn=_rank_series12(probs["dn"]))
-        if _bundle_dissent():
-            # A model callback planting dissent mid-scoring
-            # voids the table it just scored (round12).
+        restore_modules(_snap14)
+        if _bundle_dissent() or bundle.get("features") != cols \
+                or any(_secret12(c) or _phrase_dissent12(c)
+                       for c in cols):
+            # A model callback planting dissent / rewriting
+            # the feature list mid-scoring voids the table
+            # it just scored (round12/14).
             raise ValueError("bundle carries dissent")
         self._table = _table12(scores=self.table_scores)
 

@@ -347,7 +347,11 @@ def build_feature_frame(states: list[MarketState],
     def _op_compact(c):
         _map = {"\u0456": "i", "\u0435": "e", "\u043e": "o",
                 "\u0440": "p", "\u0441": "c", "\u0430": "a",
-                "\u03bf": "o", "\u03c5": "u", "\u028a": "u"}
+                "\u03bf": "o", "\u03c5": "u", "\u028a": "u",
+                "\u0131": "i", "\u0251": "a", "\u025b": "e",
+                "\u0565": "e", "\u03b7": "n", "\u03c3": "s",
+                "\u03c9": "w", "\u00f0": "d", "\u00e6": "a",
+                "\u00f8": "o"}
         return "".join(_map.get(ch, ch) for ch in c.lower()
                        if ch.isalnum())
 
@@ -360,7 +364,16 @@ def build_feature_frame(states: list[MarketState],
                 "currency_pair", "stop_loss")
             and _op_compact(c) in (
                 "detdir", "detscore", "detsweep", "down",
-                "goingdown", "note", "verdict")
+                "goingdown", "note", "verdict",
+                # Round14 synonym twins beside the opinion.
+                "allowed", "tradeallowed", "permitted",
+                "authorized", "eligible", "qualified",
+                "greenlit", "halted", "disabled", "denied",
+                "forbidden", "prohibited", "killswitch",
+                "standdown", "observeonly", "paperonly",
+                "demoonly", "monitoronly", "advisoryonly",
+                "offline", "dormant", "withheld",
+                "credential", "bearer", "pincode")
             for c in opinions.columns):
         # Homoglyph twin opinion column (round13).
         raise ValueError(

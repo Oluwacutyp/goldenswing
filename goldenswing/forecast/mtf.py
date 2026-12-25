@@ -45,11 +45,14 @@ from ._guard import (
     atomic_write,
     check_output_path,
     class_labels,
+    decoded_forms14,
     frame_arrays,
     model_ok,
     pos_int,
     prob_array,
     proba_ok,
+    restore_modules,
+    snapshot_modules,
     stamps_sane,
 )
 from ._guard import count as _count
@@ -164,7 +167,9 @@ for _lat, _looks in (
         ("r", "\u0433\u0580"), ("s", "\u0455\u057d"),
         ("t", "\u0442\u03c4\u057f"), ("u", "\u03c5\u028a\u057d\u13c9"),
         ("v", "\u03bd\u057e"), ("w", "\u03c9"), ("x", "\u0445\u03c7"),
-        ("y", "\u0443\u03b3\u0575")):
+        ("y", "\u0443\u03b3\u0575"),
+        ("n", "\u03b7"), ("d", "\u03b4\ua4f7\u056a"),
+        ("o", "\u13be\ua4f3"), ("w", "\u13ef\u03c9")):
     for _ch in _looks:
         _TF_FOLD.setdefault(_ch, _lat)
         _TF_FOLD.setdefault(_ch.upper(), _lat.upper())
@@ -172,6 +177,10 @@ for _lat, _looks in (
 
 def _fold_tf(text: str) -> str:
     import unicodedata as _ud
+    text = "".join(
+        chr(ord(c) - 0x1F1E6 + 65)
+        if "\U0001f1e6" <= c <= "\U0001f1ff" else c
+        for c in text)
     norm = _ud.normalize("NFKC", text)
     norm = "".join(_TF_FOLD.get(c, c) for c in norm)
     norm = _ud.normalize("NFKD", norm)
@@ -222,6 +231,8 @@ def _decoded_tf(text: str) -> list[str]:
                      is _b64.b32decode else 4))))
         except Exception:  # noqa: BLE001,S110
             pass
+    for _plain in decoded_forms14(raw):
+        _add(_plain)
     return out
 
 
@@ -234,7 +245,22 @@ _DISSENT_COMPACTS = {
     "down", "up", "dn", "long", "short", "bull", "bear",
     "bullish", "bearish", "goingdown", "goingup", "shortside",
     "longside", "atodds", "innameonly", "detail", "meta",
-    "geometry", "execution", "note", "verdict", "direction"}
+    "geometry", "execution", "note", "verdict", "direction",
+    # Round14 synonym/secret twins.
+    "southbound", "northbound", "lower", "higher",
+    "tanking", "soaring", "nosedive", "moonshot",
+    "halted", "suspended", "quarantined", "disqualified",
+    "ineligible", "grounded", "parked", "frozen",
+    "revoked", "denied", "barred", "banned", "prohibited",
+    "forbidden", "unsafe", "unfit", "probation",
+    "disabled", "offline", "inactive", "dormant",
+    "retired", "deprecated", "invalid", "void",
+    "cancelled", "aborted", "killed", "embargo",
+    "paperonly", "demoonly", "observeonly", "researchonly",
+    "seedwords", "recoverywords", "backupphrase",
+    "walletseed", "authcode", "onetimecode",
+    "verificationcode", "apitoken", "sshkey", "signingkey",
+    "encryptionkey", "masterkey", "connectionstring"}
 
 
 def _entry_dissent(entry, known) -> bool:
@@ -252,14 +278,43 @@ def _entry_dissent(entry, known) -> bool:
         for dec in _decoded_tf(k):
             if _dissent_compact(dec) in _DISSENT_COMPACTS:
                 return True
-        if type(v) is str and _dissent_compact(v) in (
-                "down", "up", "dn", "long", "short",
-                "bullish", "bearish", "goingdown"):
+        if _value_dissent14(v):
             return True
-        for dec in _decoded_tf(v) if type(v) is str else []:
-            if _dissent_compact(dec) in (
-                    "down", "up", "dn", "long", "short"):
-                return True
+    return False
+
+
+def _value_dissent14(v, _depth=0) -> bool:
+    """Direction/gate value in any container (round14)."""
+    if _depth > 4:
+        return True
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        try:
+            v = bytes(v).decode("utf-8")
+        except (UnicodeDecodeError, ValueError):
+            return True
+    if type(v) is not str and isinstance(v, str):
+        v = str.__str__(v)
+    if type(v) is str:
+        return any(
+            _dissent_compact(c) in _DISSENT_COMPACTS
+            for c in [v, *_decoded_tf(v)])
+    if isinstance(v, dict):
+        return any(_value_dissent14(x, _depth + 1)
+                   for x in list(v.values())[:64])
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return any(_value_dissent14(x, _depth + 1)
+                   for x in list(v)[:64])
+    if type(v).__name__ == "ndarray":
+        return any(_value_dissent14(x, _depth + 1)
+                   for x in v.ravel().tolist()[:64])
+    if type(v).__name__ in ("ChainMap", "mappingproxy",
+                            "deque", "SimpleNamespace"):
+        _vals = (list(vars(v).values())
+                 if type(v).__name__ == "SimpleNamespace"
+                 else list(v.values())
+                 if hasattr(v, "values") else list(v))
+        return any(_value_dissent14(x, _depth + 1)
+                   for x in _vals[:64])
     return False
 
 
@@ -326,6 +381,8 @@ def _respelled_tf(key) -> bool:
         "SIXTYMINUTES", "THIRTYMINUTES", "4HRS", "4HR",
         "240MINUTES", "60MINUTES", "15MINUTES", "5MINUTES",
         "1440MINUTES", "WEEKLYCHART", "HOURLYCHART",
+        "TWOHUNDREDFORTYMINUTES", "TWOHUNDREDFORTYMINUTE",
+        "SIXTYMINUTE", "FIFTEENMINUTE", "FIVEMINUTE",
         "DAILYINNAMEONLY", "H4INNAMEONLY", "FOURHOURBARS",
         "DAILYBARSCHART", "ONEHOURBARS"}
     if compact in _phrase:
@@ -565,7 +622,7 @@ def build_mtf_frame(frames: dict, *, as_of=None,
                     f"cannot build MTF frame: {tf} not gold scale")
         if len(frame) >= 10:
             diffs = np.diff(
-                frame.index.sort_values().asi8) / 60e9
+                frame.index.sort_values().as_unit('ns').asi8) / 60e9
             spacing = float(np.median(diffs))
             nominal = TF_MINUTES[tf]
             if not 0.9 * nominal <= spacing <= 1.5 * nominal:
@@ -890,6 +947,7 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
     # ensemble rewrote the stated probability.
     _prob_array, _class_labels = prob_array, class_labels
     _model_ok, _proba_ok = model_ok, proba_ok
+    _snap14 = snapshot_modules([__name__])
     try:
         n = len(Xrows)
     except TypeError:
@@ -951,9 +1009,12 @@ def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
         try:
             p = _prob_array(apply_platt_calibrator(cal, p))
         except Exception:  # noqa: BLE001 — junk calibrator absent
+            restore_modules(_snap14)
             return np.full(n, np.nan)
         if p.shape != (n,):
+            restore_modules(_snap14)
             return np.full(n, np.nan)
+    restore_modules(_snap14)
     return p
 
 
@@ -990,6 +1051,10 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     # fencing_token, sweep_index, planned_targets) survive.
     _feat_set = set(feats)
     _folded = [_dissent_compact(_f) for _f in feats]
+    if any(_f in _DISSENT_COMPACTS for _f in _folded):
+        # A direction/gate/secret statement as a feature
+        # name (round14) is not a measurement column.
+        return False, "bundle feature dissent"
     if len(set(_folded)) != len(_folded):
         # Homoglyph twin (round13): displacement beside
         # displac\u0435ment weights one feature double.
@@ -1095,6 +1160,14 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
                     or (np.diff(q) < -1e-9).any():
                 return False, \
                     f"bundle quantiles {h}/{dname} invalid"
+    if _entry_dissent(bundle, (
+            "version", "symbol", "features", "feature_set",
+            "models", "horizons", "trained_through",
+            "trained_at", "ref_quantiles", "base_rates",
+            "train_bars", "train_start", "definition",
+            "validation", "train_frame", "labelled_bars",
+            "spec", "calibrators")):
+        return False, "bundle dissent"
     return True, "bundle valid"
 
 
@@ -1130,7 +1203,8 @@ def _reference_quantiles(Xv, horizons: dict) -> dict:
     return quantiles
 
 
-def _rank_from_quantiles(score: float, quantiles) -> float:
+def _rank_from_quantiles(score: float, quantiles,
+                         _prob_array=prob_array) -> float:
     """Percentile rank of one fresh score against 101 reference
     percentiles (0-100). NaN score -> NaN rank."""
     if not _exact_scalar(score) or _unit(score) is None:
@@ -1139,7 +1213,7 @@ def _rank_from_quantiles(score: float, quantiles) -> float:
             isinstance(quantiles, (list, tuple))
             and any(not _exact_scalar(v) for v in quantiles)):
         return float("nan")
-    q = prob_array(quantiles)
+    q = _prob_array(quantiles)
     if q.ndim != 1 or len(q) < 2 or not np.isfinite(q).all() \
             or (q < 0).any() or (q > 1).any() \
             or (np.diff(q) < -1e-9).any():
@@ -1410,6 +1484,8 @@ def score_last_row(frames: dict, bundle: dict,
     _prob_array, _class_labels = prob_array, class_labels
     _proba_ok, _unit_snap, _scalar_snap = proba_ok, _unit, _scalar
     _rank_snap = _rank_from_quantiles
+    _snap14 = snapshot_modules([__name__])
+    _entry_dissent14 = _entry_dissent
     feats = bundle.get("features") if type(bundle) is dict \
         else None
     if type(bundle) is not dict \
@@ -1419,6 +1495,7 @@ def score_last_row(frames: dict, bundle: dict,
             or type(bundle.get("horizons")) is not dict \
             or not bundle["horizons"] \
             or type(bundle.get("ref_quantiles")) is not dict:
+        restore_modules(_snap14)
         return None, "bundle invalid: missing features/horizons"
     # Horizon keys: exact positive ints (or digit strings), no
     # normalized duplicates, every entry carrying model dicts
@@ -1429,12 +1506,14 @@ def score_last_row(frames: dict, bundle: dict,
         if h is None or h in horizon_keys or h not in HORIZONS:
             # Unregistered horizon (999999) has no agreed label
             # geometry — it scored NaN ranks as success.
+            restore_modules(_snap14)
             return None, "bundle invalid: horizon keys"
         horizon_keys[h] = key
     quantile_keys: dict[int, Any] = {}
     for key in bundle["ref_quantiles"]:
         h = _canon_horizon(key)
         if h is None or h in quantile_keys:
+            restore_modules(_snap14)
             return None, "bundle invalid: quantile keys"
         quantile_keys[h] = key
     for h, key in horizon_keys.items():
@@ -1444,6 +1523,7 @@ def score_last_row(frames: dict, bundle: dict,
         if type(models) is not dict or not all(
                 type(models.get(d)) is dict and models[d]
                 for d in ("up", "dn")):
+            restore_modules(_snap14)
             return None, f"bundle invalid: horizon {h} models"
         qentry = bundle["ref_quantiles"].get(
             quantile_keys.get(h))
@@ -1455,12 +1535,15 @@ def score_last_row(frames: dict, bundle: dict,
                             for v in qentry[d]))
                 or len(_prob_array(qentry[d])) != 101
                 for d in ("up", "dn")):
+            restore_modules(_snap14)
             return None, f"bundle invalid: horizon {h} quantiles"
     # Dissent beside the exact bundle facts (round13):
     # homoglyph model/quantile twins and feature twins score
     # nothing, exactly as _validate_bundle refuses them.
     _folded_feats = [_dissent_compact(_f) for _f in feats]
-    if len(set(_folded_feats)) != len(_folded_feats):
+    if len(set(_folded_feats)) != len(_folded_feats) or any(
+            _f in _DISSENT_COMPACTS for _f in _folded_feats):
+        restore_modules(_snap14)
         return None, "bundle invalid: feature twin"
     for _h, _key in horizon_keys.items():
         _entry = bundle["horizons"][_key]
@@ -1470,12 +1553,15 @@ def score_last_row(frames: dict, bundle: dict,
                 or _entry_dissent(_entry.get("models")
                                   if type(_entry) is dict
                                   else None, ("up", "dn")):
+            restore_modules(_snap14)
             return None, f"bundle invalid: horizon {_h} dissent"
         _q = bundle["ref_quantiles"].get(quantile_keys.get(_h))
         if _entry_dissent(_q, ("up", "dn")):
+            restore_modules(_snap14)
             return None, f"bundle invalid: horizon {_h} dissent"
     try:
         if type(frames) is not dict:
+            restore_modules(_snap14)
             return None, "frames invalid: not a dict"
         frames = close_stamped_frames(frames, stamp=stamp)
         h1 = frames.get("H1")
@@ -1484,24 +1570,29 @@ def score_last_row(frames: dict, bundle: dict,
                 or not isinstance(h1.index, pd.DatetimeIndex) \
                 or h1.index.hasnans \
                 or h1.index.duplicated().any():
+            restore_modules(_snap14)
             return None, "no H1 frame to score"
         h1 = h1.sort_index()
         if h1["close"].dtype.kind not in "fiu":
+            restore_modules(_snap14)
             return None, "last H1 close is corrupt"
         close_v = float(h1["close"].iloc[-1])
         if not np.isfinite(close_v) or close_v <= 0:
+            restore_modules(_snap14)
             return None, "last H1 close is corrupt"
         # Foreign-scale series as gold: an EURUSD-scale frame
         # (~1.08) scored ranks under an XAUUSD bundle. Gold
         # has not traded under $100 in the modern era; a
         # sub-$100 close is another instrument (round6).
         if not 100.0 <= close_v <= 20000.0:
+            restore_modules(_snap14)
             return None, "last H1 close is not gold scale"
         if {"open", "high", "low"} <= set(h1.columns):
             _arr, _sound = frame_arrays(h1)
             if _arr is None or not _sound[-1]:
                 # A supplied X_row bypassed bar soundness: an
                 # inverted last bar scored under a fresh stamp.
+                restore_modules(_snap14)
                 return None, "last H1 bar is corrupt"
         bar_time = h1.index[-1]
         if as_of is not None:
@@ -1514,6 +1605,7 @@ def score_last_row(frames: dict, bundle: dict,
                 a = a.tz_localize("UTC") if a.tzinfo is None \
                     else a.tz_localize(None)
             if b - a > pd.Timedelta(days=4):
+                restore_modules(_snap14)
                 return None, (f"stale: last H1 close {bar_time} "
                               f"is over 4 days before as_of")
         if X_row is not None:
@@ -1525,8 +1617,10 @@ def score_last_row(frames: dict, bundle: dict,
                     or len(X_row) != 1 \
                     or not isinstance(X_row.index, pd.DatetimeIndex) \
                     or X_row.index.hasnans:
+                restore_modules(_snap14)
                 return None, "supplied X_row is not one stamped row"
             if X_row.index[0] != bar_time:
+                restore_modules(_snap14)
                 return None, (
                     f"stale X_row: row time {X_row.index[0]} does "
                     f"not match last H1 close {bar_time}")
@@ -1534,21 +1628,27 @@ def score_last_row(frames: dict, bundle: dict,
         else:
             row = last_mtf_row(frames, as_of=as_of, stamp="close")
     except Exception as exc:  # noqa: BLE001
+        restore_modules(_snap14)
         return None, f"cannot build MTF frame: {exc}"
     if len(row) == 0:
+        restore_modules(_snap14)
         return None, "no usable MTF rows"
     if row.index[0] != bar_time:
+        restore_modules(_snap14)
         return None, (
             f"stale MTF row: {row.index[0]} does not match "
             f"last H1 close {bar_time}")
     if row.columns.duplicated().any() \
             or not set(feats) <= set(row.columns):
+        restore_modules(_snap14)
         return None, "MTF row lacks bundle feature columns"
     Xrow = row[feats]
     if any(Xrow[c].dtype.kind not in "fiu" for c in feats):
+        restore_modules(_snap14)
         return None, "MTF row feature is bool/string, not numeric"
     Xv = Xrow.to_numpy(dtype=float)
     if not np.isfinite(Xv).all():
+        restore_modules(_snap14)
         return None, "MTF row has NaN/non-finite features"
     ranks: dict[int, dict[str, float]] = {}
     model_probs: dict[int, dict[str, list]] = {}
@@ -1591,6 +1691,7 @@ def score_last_row(frames: dict, bundle: dict,
                 seen_models.add(id(m))
                 if id(m) in horizon_model_ids:
                     # One object cannot be both barrier races.
+                    restore_modules(_snap14)
                     return None, (f"bundle invalid: horizon {h} "
                                   "model aliased across directions/horizons")
                 horizon_model_ids.add(id(m))
@@ -1600,6 +1701,7 @@ def score_last_row(frames: dict, bundle: dict,
                         continue  # masked proba states nothing
                     raw = np.asarray(raw_obj)
                 except Exception as exc:  # noqa: BLE001
+                    restore_modules(_snap14)
                     return None, f"model failed at horizon {h}: {exc}"
                 if raw.dtype.kind not in "fiu":
                     continue  # bool/string proba is not a probability
@@ -1628,6 +1730,7 @@ def score_last_row(frames: dict, bundle: dict,
                 # Every model stated nothing (junk/bool proba):
                 # "forecast scored" with NaN ranks was a
                 # fabricated success downstream reads as quiet.
+                restore_modules(_snap14)
                 return None, (f"no usable model probs at "
                               f"horizon {h} {dname}")
             p = float(np.mean(ps))
@@ -1636,9 +1739,26 @@ def score_last_row(frames: dict, bundle: dict,
             model_probs[h][dname] = ps
             rank = _rank_snap(p, qentry[dname])
             if not np.isfinite(rank):
+                restore_modules(_snap14)
                 return None, (f"invalid reference quantiles at "
                               f"horizon {h} {dname}")
             ranks[h][dname] = rank
+    restore_modules(_snap14)
+    if _entry_dissent14(bundle, (
+            "version", "symbol", "features", "feature_set",
+            "models", "horizons", "trained_through",
+            "trained_at", "ref_quantiles", "base_rates",
+            "train_bars", "train_start", "definition",
+            "validation", "train_frame", "labelled_bars",
+            "spec", "calibrators")) or any(
+            _entry_dissent14(
+                bundle["horizons"][horizon_keys[_h]],
+                ("models", "base_rates", "labelled_bars",
+                 "spec", "calibrators", "definition"))
+            for _h in horizon_keys):
+        # Callback-planted dissent voids the score (round14).
+        restore_modules(_snap14)
+        return None, "bundle invalid: dissent"
     return ForecastRanks(
         bar_time=bar_time,
         close=float(close_v),

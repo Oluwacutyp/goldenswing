@@ -124,6 +124,145 @@ def _nested_phrase_dissent(value, known_norm, depth=0) -> bool:
                            _phrase_only=True)
 
 
+# Direction dressed dissent (round14): a bias/lean/side/
+# signal key, an encoded direction key (rot13/base64/
+# homoglyph), an affix twin (usd_up / up_pct), or a plain/
+# encoded direction VALUE in a note is a second statement
+# of direction beside the exact ranks/outcome the read
+# took.  Registry/playbook names (diamond_dn,
+# bearish_engulfing_h1) and honest session/pin/token names
+# are bookkeeping, not direction statements.
+_DIRECTION_NORMS = frozenset({
+    "direction", "bias", "lean", "side", "signal", "stance",
+    "long", "short", "bullish", "bearish", "upside",
+    "downside", "down", "up", "dn", "northbound",
+    "southbound", "tanking", "soaring", "goingdown",
+    "goingup", "buy", "sell", "longside", "shortside",
+    "downtrend", "uptrend",
+})
+
+
+def _alnum_norm(text) -> str:
+    if type(text) is not str:
+        return ""
+    return "".join(
+        ch for ch in fold_text(text).casefold() if ch.isalnum())
+
+
+def _direction_key(key) -> bool:
+    if type(key) is not str or _honest_key(key):
+        return False
+    if _alnum_norm(key) in _DIRECTION_NORMS:
+        return True
+    if any(_alnum_norm(v) in _DIRECTION_NORMS
+           for v in text_variants(key)):
+        return True
+    import re as _re
+    spaced = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ",
+                     fold_text(key))
+    tokens = [t for t in _re.split(
+        r"[^A-Za-z0-9]+", spaced.lower()) if t]
+    direction = {"up", "dn", "down", "long", "short"}
+    affix = {"usd", "xau", "gold", "ens", "rank", "prob",
+             "probability", "y", "large", "pct", "percent",
+             "value", "score", "side"}
+    return bool(set(tokens) & direction) and all(
+        t in direction or t in affix for t in tokens) \
+        and len(tokens) > 1
+
+
+def _direction_value(value, depth=0) -> bool:
+    if depth > 4:
+        return True
+    if type(value) is str:
+        if any(_alnum_norm(v) in _DIRECTION_NORMS
+               for v in text_variants(value)):
+            return True
+        import re as _re
+        tokens = [t for t in _re.split(
+            r"[^A-Za-z]+", fold_text(value).lower()) if t]
+        return len(tokens) <= 4 and bool(
+            set(tokens) & {"down", "up", "long", "short",
+                           "bullish", "bearish",
+                           "southbound", "northbound"})
+    if isinstance(value, dict):
+        snap = stored_dict(value)
+        if snap is None:
+            return True
+        return any(
+            (_direction_key(k)
+             and not isinstance(v, dict))
+            or _direction_value(v, depth + 1)
+            for k, v in snap.items())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = stored_list(value)
+        if items is None:
+            try:
+                items = list(set.__iter__(value)) \
+                    if isinstance(value, set) else \
+                    list(frozenset.__iter__(value))
+            except Exception:  # noqa: BLE001 — forged
+                return True
+        return any(_direction_value(v, depth + 1)
+                   for v in items)
+    return False
+
+
+_HORIZON_WORDS = {
+    "twelve": 12, "twentyfour": 24, "seventytwo": 72,
+    "oneweek": 168, "twoweeks": 360,
+}
+_HORIZON_TAGS = {"12h": 12, "24h": 24, "1d": 24, "72h": 72,
+                 "3d": 72, "168h": 168, "1w": 168,
+                 "360h": 360, "2w": 360}
+
+
+def _dressed_horizon(key) -> int | None:
+    """A registered horizon in dress (round14): base64/hex/
+    fullwidth/tag/word spelling beside the canonical key is
+    the same horizon stated again, never decoration the
+    read drops.  Canonical keys return None here."""
+    from decimal import Decimal as _Dec
+    from fractions import Fraction as _Frac
+    if type(key) in (_Dec, _Frac):
+        return int(key) if key == int(key) \
+            and int(key) in HORIZONS else None
+    if type(key) is float:
+        return int(key) if key == int(key) \
+            and int(key) in HORIZONS else None
+    plain = stored_str(key)
+    if plain is None:
+        return None
+    if _canon_horizon(plain) is not None \
+            and plain == str(_canon_horizon(plain)):
+        return None
+    norm = _alnum_norm(plain)
+    if norm in _HORIZON_TAGS:
+        return _HORIZON_TAGS[norm]
+    if norm in _HORIZON_WORDS:
+        return _HORIZON_WORDS[norm]
+    if norm.isdigit() and int(norm) in HORIZONS:
+        return int(norm)
+    for variant in text_variants(plain):
+        vnorm = _alnum_norm(variant)
+        if vnorm in _HORIZON_TAGS:
+            return _HORIZON_TAGS[vnorm]
+        if vnorm.isdigit() and int(vnorm) in HORIZONS:
+            return int(vnorm)
+    # Short hex dress ("3234" = "24") the token decoder's
+    # length floor dropped.
+    text = plain.strip()
+    if len(text) >= 4 and len(text) % 2 == 0 and all(
+            ch in "0123456789abcdefABCDEF" for ch in text):
+        try:
+            decoded = bytes.fromhex(text).decode("ascii")
+        except Exception:  # noqa: BLE001 — not hex dress
+            decoded = ""
+        if decoded.isdigit() and int(decoded) in HORIZONS:
+            return int(decoded)
+    return None
+
+
 def _block_dissent(block, known) -> bool:
     """Nested-wrapper / plain-phrase dissent in a block
     (round12): ``meta={"up": 10}`` beside stated ranks, or a
@@ -138,15 +277,18 @@ def _block_dissent(block, known) -> bool:
             continue
         if type(key) is not str:
             return True
-        if _credential_key(key) or _respells_field(key, known):
+        if _credential_key(key) or _respells_field(key, known) \
+                or _direction_key(key):
             return True
         if _honest_key(key) and not isinstance(
                 value, (dict, list, tuple, set, frozenset)):
             if _phrase_dissent(value) or _nested_phrase_dissent(
-                    value, known_norm):
+                    value, known_norm) \
+                    or _direction_value(value):
                 return True
             continue
-        if _nested_phrase_dissent(value, known_norm):
+        if _nested_phrase_dissent(value, known_norm) \
+                or _direction_value(value):
             return True
     return False
 
@@ -225,16 +367,29 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
     # order put first (round9): contradictory duplicates are
     # unscored, identical duplicates are one statement.
     statements: dict[int, list] = {}
+    dressed: set[int] = set()
     for key, pair in dict.items(horizons):
         # Registered horizons under canonical keys only:
         # alias keys ("024"/24.9/999) minted extra magnitude
-        # reads beside the real one.
+        # reads beside the real one.  A dressed twin of a
+        # registered horizon (round14) poisons that horizon:
+        # it is the same clock stated again in dress.
         horizon = _canon_horizon(key)
         if horizon is None:
+            twin = _dressed_horizon(key)
+            if twin is not None:
+                dressed.add(twin)
             continue
         statements.setdefault(horizon, []).append(pair)
+    for horizon in dressed:
+        statements.setdefault(horizon, [])
     for horizon, pairs in statements.items():
         key = horizon
+        if horizon in dressed or not pairs:
+            out[str(key)] = {
+                "move_pressure": None, "lean": None,
+                "conviction": None, "side": None}
+            continue
         pair = stored_dict(pairs[0]) or {}
         stated = {
             (rank100((stored_dict(p) or {}).get("up")),
@@ -377,7 +532,26 @@ def resolve_record(record: dict, h1: pd.DataFrame,
 
     skip_items = stored_list(skip)
     if skip_items is None and isinstance(skip, (set, frozenset)):
-        skip_items = list(skip)
+        # Stored elements only: a set subclass's iteration
+        # hooks state a different skip set than it stores.
+        try:
+            skip_items = list(set.__iter__(skip)) \
+                if isinstance(skip, set) else \
+                list(frozenset.__iter__(skip))
+        except Exception:  # noqa: BLE001 — forged container
+            skip_items = None
+    skip_bad = skip_items is None or any(
+        _canon_horizon(s) is None for s in skip_items)
+    if skip_bad and (skip_items
+                     or not isinstance(skip, (list, tuple))):
+        # A dressed/malformed skip statement (round14: a
+        # dict/generator/"24h" skip) is ambiguous identity:
+        # void every stated horizon, never resolve a horizon
+        # the caller said was already resolved.
+        void_all = sorted({
+            h for h in (_canon_horizon(k) for k in horizons)
+            if h is not None})
+        return {"void": void_all} if void_all else {}
     skip_keys = {str(h) for h in (
         _canon_horizon(s) for s in (skip_items or []))
         if h is not None}
@@ -394,7 +568,9 @@ def resolve_record(record: dict, h1: pd.DataFrame,
     out: dict[str, Any] = {}
     void: list[int] = []
     seen_h: set[int] = set()
-    contradictory = _contradictory_horizons(horizons)
+    contradictory = _contradictory_horizons(horizons) | {
+        h for h in (_dressed_horizon(k) for k in horizons)
+        if h is not None}
     for key in horizons:
         # Exact horizon keys only: int(24.9)/int(True)/"024"
         # fabricated a registered horizon.
@@ -532,7 +708,27 @@ def apply_platt_calibrator(calibrator, probs):
         # is fetched once — a second fetch is a second
         # statement.
         predict = calibrator.predict_proba
-        raw = _numeric_array(predict(logit))
+        stated = predict(logit)
+        raw = _numeric_array(stated)
+        # Fraction/Decimal hair rows (round14): a row
+        # summing to 1+hair in exact arithmetic rounded to
+        # a distribution in float64 and stated its column.
+        from decimal import Decimal as _Dec
+        from fractions import Fraction as _Frac
+        rows = stored_list(stated)
+        if rows is not None:
+            for row in rows:
+                cells = stored_list(row)
+                if cells is not None and any(
+                        type(c) in (_Dec, _Frac)
+                        for c in cells):
+                    exact = [_Frac(c) if type(c) in (
+                        _Dec, _Frac) else None
+                        for c in cells]
+                    if any(e is None or e < 0 or e > 1
+                           for e in exact) or sum(
+                            exact, _Frac(0)) != 1:
+                        return out
     except Exception:  # noqa: BLE001 — absent, never a crash
         return out
     finally:
@@ -587,12 +783,28 @@ def realized_outcomes(record: dict, h1: pd.DataFrame) -> dict:
     if arrays is None or not sound[pos]:
         return {}
     close, high, low = arrays["close"], arrays["high"], arrays["low"]
+    # Same tape discipline as labels (round14): a foreign-
+    # scale (EUR/BTC) or dense-copy minute tape states no
+    # gold H1 outcome, however sound its bars look.
+    finite_close = close[np.isfinite(close)]
+    if len(finite_close) and not 50.0 <= float(
+            np.median(finite_close)) <= 20000.0:
+        return {}
+    index = h1.index
+    if isinstance(index, pd.DatetimeIndex) and len(index) > 2:
+        gaps = np.diff(index.as_unit('ns').asi8) / 1e9
+        median_gap = float(np.median(gaps))
+        if median_gap < 3300.0 or median_gap > 4 * 3600.0 \
+                or float(np.mean(gaps < 3300.0)) > 0.02:
+            return {}
     ref = close[pos]
     out: dict[str, Any] = {}
     record = stored_dict(record) or {}
     horizons = stored_dict(record.get("horizons")) or {}
     seen_h: set[int] = set()
-    contradictory = _contradictory_horizons(horizons)
+    contradictory = _contradictory_horizons(horizons) | {
+        h for h in (_dressed_horizon(k) for k in horizons)
+        if h is not None}
     for key in horizons:
         # Canonical horizon keys only: "024"/fullwidth digits
         # respelled a registered horizon and duplicate aliases
@@ -856,12 +1068,20 @@ class CalibrationBook:
                 items = stored_list(value)
                 if items is None and isinstance(
                         value, (set, frozenset)):
-                    items = list(value)
-                if items is None:
+                    try:
+                        items = list(set.__iter__(value)) \
+                            if isinstance(value, set) else \
+                            list(frozenset.__iter__(value))
+                    except Exception:  # noqa: BLE001
+                        items = None
+                if items is None or any(
+                        _canon_horizon(v) is None
+                        for v in items):
+                    # Dressed void entry (round14): "24h"
+                    # void beside a resolved 24 folded the
+                    # horizon the void statement killed.
                     return 0
-                void_h = {h for h in (
-                    _canon_horizon(v) for v in items)
-                    if h is not None}
+                void_h = {_canon_horizon(v) for v in items}
         # Duplicate statements (round9): one horizon stated
         # twice with contradictory outcomes folds nothing —
         # first-wins by dict order let the forger choose.
@@ -877,8 +1097,13 @@ class CalibrationBook:
                  label01(snap.get("y_dn"))))
         contradictory = {
             h for h, values in outcome_stated.items()
-            if len(values) > 1}
-        ambiguous_pair = _contradictory_horizons(horizons)
+            if len(values) > 1} | {
+            h for h in (_dressed_horizon(k)
+                        for k in resolution)
+            if h is not None}
+        ambiguous_pair = _contradictory_horizons(horizons) | {
+            h for h in (_dressed_horizon(k) for k in horizons)
+            if h is not None}
         # Replay guard (round9): a bar-stamped record folds
         # each horizon once, however often it is re-presented
         # (a respelled clock is the same bar).  Records
@@ -1154,6 +1379,58 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                 r"production ready)\b", variant) is not None
             for variant in text_variants(value))
 
+    def _leaves(value, depth=0):
+        if depth > 12:
+            return []
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, dict):
+            return [leaf for v in value.values()
+                    for leaf in _leaves(v, depth + 1)]
+        if isinstance(value, list):
+            return [leaf for v in value
+                    for leaf in _leaves(v, depth + 1)]
+        return []
+
+    def _secret_dressed(value) -> bool:
+        # Split/encoded/phrase credential dress (round14):
+        # fragments joining to the secret, a base64 secret
+        # token, and "code to get in / login details"
+        # phrasing state the credential the plain phrase
+        # check dropped.  Honest session/pin/token labels
+        # state no credential noun with a tail.
+        import re as _re
+        texts = _leaves(value)
+        if not texts:
+            return False
+        for text in texts + ["".join(texts), " ".join(texts)]:
+            if _secret_shaped(text):
+                return True
+            for variant in text_variants(text):
+                low = fold_text(variant).lower()
+                if _re.search(
+                        r"(?:code to get in|login details|"
+                        r"sign[- ]?in code|entry code|"
+                        r"access code|master (?:key|password))"
+                        r"\b.*\S", low):
+                    return True
+                compact = _re.sub(r"[^a-z0-9]+", "", low)
+                if _re.search(
+                        r"(?:secret|password|passcode|"
+                        r"credential)[a-z]*\d", compact):
+                    return True
+        return False
+
+    def _claim_dressed(value) -> bool:
+        texts = _leaves(value)
+        return any(_claim_shaped(t) for t in
+                   texts + ["".join(texts), " ".join(texts)])
+
+    _CRED_KEY_NORMS = {
+        "logindetails", "codetogetin", "signincode",
+        "entrycode", "accesscode", "masterkey",
+    }
+
     def _twin_keys(keys) -> set:
         """Keys stating one identity/critical field twice
         (battery90): folded twins ("x"/"X") and encoded-
@@ -1202,7 +1479,9 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                 if k in _twins:
                     continue
                 if _self_certifying(k) or _secret_shaped(k) \
-                        or _credential_key(k):
+                        or _credential_key(k) \
+                        or (metric_norm(k) or "") \
+                        in _CRED_KEY_NORMS:
                     # Credential field names drop whole
                     # (round13); honest token_count /
                     # fencing_token / session_label exempt.
@@ -1211,12 +1490,13 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                 # label / fencing token / token count is
                 # bookkeeping, not a credential statement —
                 # unless its value itself states one.
-                if _honest_key(k) and not _dissent_shaped(v):
+                if _honest_key(k) and not _dissent_shaped(v) \
+                        and not _secret_dressed(v):
                     out[k] = _strip_value(v, depth + 1) \
                         if isinstance(v, (dict, list)) else v
                     continue
                 key_norm = metric_norm(k) or ""
-                if _secret_shaped(v) or _claim_shaped(v) or (
+                if _secret_dressed(v) or _claim_dressed(v) or (
                         isinstance(v, str) and any(
                             word in key_norm for word in (
                                 "apikey", "secret", "password",
@@ -1236,12 +1516,12 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                     out[k] = _strip_value(v, depth + 1)
             return out
         if isinstance(value, list):
-            if value and all(
-                    isinstance(v, str) for v in value) \
-                    and _secret_shaped("".join(value)):
+            if _secret_dressed(value) \
+                    or _claim_dressed(value):
                 return ["<redacted>"]
             return [_strip_value(v, depth + 1) for v in value]
-        return "<redacted>" if _secret_shaped(value) else value
+        return "<redacted>" if _secret_dressed(value) \
+            else value
 
     def _strip_claims(entry: dict) -> dict:
         return _strip_value(entry)
@@ -1441,6 +1721,9 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         # a dressed fresh_gate drops whole, fail-closed.
         def _gate_poisoned(value, depth=0):
             if depth > 12:
+                return True
+            if depth == 0 and (_secret_dressed(value)
+                               or _claim_dressed(value)):
                 return True
             if isinstance(value, dict):
                 # A respelled twin inside the gate block

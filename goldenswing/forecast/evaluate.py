@@ -19,7 +19,8 @@ from ._guard import (
     tz_ok,
 )
 from ._guard import unit as _unit
-from .governance import _key_matches
+from .calibration import _direction_key
+from .governance import _honest_key, _key_matches
 
 #: scikit-learn is an optional dependency of this evaluation-only
 #: module: it is imported inside the functions that need it, so
@@ -28,6 +29,32 @@ from .governance import _key_matches
 #: raises ImportError at the call, with the missing module named.
 
 THRESHOLDS = (0.5, 0.6, 0.7)
+
+
+def _numeric_label(label):
+    """Exact numeric identity of an index label, else None."""
+    from decimal import Decimal as _Dec
+    from fractions import Fraction as _Frac
+    if isinstance(label, (bool, np.bool_)):
+        return _Frac(int(label))
+    if isinstance(label, (int, np.integer)):
+        return _Frac(int(label))
+    if isinstance(label, (float, np.floating)):
+        value = float(label)
+        return _Frac(value) if np.isfinite(value) else None
+    if type(label) in (_Dec, _Frac):
+        try:
+            return _Frac(label)
+        except Exception:  # noqa: BLE001 — non-finite dress
+            return None
+    plain = stored_str(label)
+    if plain is not None:
+        text = plain.strip()
+        try:
+            return _Frac(_Dec(text)) if text else None
+        except Exception:  # noqa: BLE001 — not numeric
+            return None
+    return None
 
 
 def _index_instants_unique(index) -> bool:
@@ -56,6 +83,11 @@ def _index_instants_unique(index) -> bool:
             aware = stamp if stamp.tzinfo is not None \
                 else stamp.tz_localize("UTC")
             key = ("instant", int(aware.tz_convert("UTC").value))
+        elif _numeric_label(label) is not None:
+            # Numeric twin dress (round14): "1" beside 1
+            # (or True / np.int64(1)) is one bar counted
+            # twice in every denominator.
+            key = ("number", _numeric_label(label))
         else:
             try:
                 shown = repr(label)
@@ -124,6 +156,22 @@ def _frames_ok(probs, labels) -> bool:
                 column, {metric_norm(k)
                          for k in ("y_up", "y_dn")}):
             return False
+    # Direction/future/label dress beside the exact reads
+    # (round14): bias / encoded-down / usd_ens_up /
+    # future_ret / y_up in the probs frame is a second
+    # statement (or the label itself) the table dropped.
+    # Honest session/pin/token/margin names survive.
+    for columns, known in ((probs.columns, read_probs),
+                           (labels.columns, ("y_up", "y_dn"))):
+        for column in columns:
+            if column in known or _honest_key(column):
+                continue
+            norm = metric_norm(column) or ""
+            if _direction_key(column) or any(
+                    word in norm for word in (
+                        "future", "label", "target",
+                        "outcome")):
+                return False
     return True
 
 
@@ -190,7 +238,14 @@ def alert_quality(probs: pd.DataFrame, labels: pd.DataFrame,
     # there (or a different one than stored).
     column, ycol = stored_str(column), stored_str(ycol)
     try:
-        cols_ok = column is not None and ycol is not None \
+        # Only a model probability column graded against a
+        # label column (round14): session_high dressed as
+        # a probability stated alert quality no model made.
+        cols_ok = column in {
+            f"{m}_{d}" for m in
+            ("gbm", "logreg", "extratrees", "ens")
+            for d in ("up", "dn")} \
+            and ycol in ("y_up", "y_dn") \
             and column in probs.columns \
             and ycol in labels.columns
     except Exception:  # noqa: BLE001 — unhashable junk column
@@ -253,7 +308,14 @@ def calibration(probs: pd.DataFrame, labels: pd.DataFrame,
     # there (or a different one than stored).
     column, ycol = stored_str(column), stored_str(ycol)
     try:
-        cols_ok = column is not None and ycol is not None \
+        # Only a model probability column graded against a
+        # label column (round14): session_high dressed as
+        # a probability stated alert quality no model made.
+        cols_ok = column in {
+            f"{m}_{d}" for m in
+            ("gbm", "logreg", "extratrees", "ens")
+            for d in ("up", "dn")} \
+            and ycol in ("y_up", "y_dn") \
             and column in probs.columns \
             and ycol in labels.columns
     except Exception:  # noqa: BLE001 — unhashable junk column

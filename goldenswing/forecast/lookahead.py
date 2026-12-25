@@ -34,6 +34,33 @@ def _exact_stamp(value) -> bool:
         type(pd.NaT))
 
 
+def _stored_items(value):
+    """Stored container items only (round14 TOCTOU): a set
+    subclass whose __iter__ yields past stamps hid its
+    stored future stamp from the guard, and a dict-keys
+    view stated keys while values hid behind them.  Exact
+    list/tuple/set/frozenset/ndarray/pandas containers are
+    the honest shapes; a custom iterable is a claim."""
+    snap = stored_list(value)
+    if snap is not None:
+        return snap
+    if isinstance(value, (set, frozenset)):
+        try:
+            return list(set.__iter__(value)) \
+                if isinstance(value, set) else \
+                list(frozenset.__iter__(value))
+        except Exception:  # noqa: BLE001 — forged container
+            return None
+    if isinstance(value, np.ndarray) \
+            and not isinstance(value, np.ma.MaskedArray):
+        return list(np.asarray(value, dtype=object).ravel()) \
+            if value.ndim == 1 else None
+    if type(value) in (pd.Series, pd.Index, pd.RangeIndex,
+                       pd.DatetimeIndex):
+        return list(value)
+    return None
+
+
 def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
     """Raise ValueError if any timestamp is after ``as_of``.
 
@@ -119,24 +146,11 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
         raise ValueError(  # noqa: TRY004 — guard channel
             f"look-ahead guard: masked timestamps in {what} "
             "are absent, not past")
-    snap = stored_list(timestamps)
+    snap = _stored_items(timestamps)
     if snap is None:
-        if hasattr(timestamps, "__array__") and not isinstance(
-                timestamps, np.ndarray) \
-                and type(timestamps).__module__ != "pandas" \
-                and not type(timestamps).__module__.startswith(
-                    "pandas"):
-            # A bare __array__ claim fabricates stamps
-            # nothing stored (round7).
-            raise ValueError(
-                f"look-ahead guard: no timestamps stated "
-                f"for {what}")
-        try:
-            snap = list(timestamps)
-        except TypeError as exc:
-            raise ValueError(
-                f"look-ahead guard: no timestamps stated "
-                f"for {what}") from exc
+        raise ValueError(
+            f"look-ahead guard: no timestamps stated "
+            f"for {what}")
     for ts in snap:
         # An int/float stamp is an epoch number (RangeIndex
         # read as 1970), not a bar time; NaT is a missing
@@ -196,17 +210,14 @@ def states_cutoff(states: Iterable[Any], as_of) -> None:
     if isinstance(states, (str, bytes, dict)):
         raise ValueError(  # noqa: TRY004 — guard channel
             "look-ahead guard: states is not a state sequence")
-    snap = stored_list(states)
+    snap = _stored_items(states)
     if snap is None:
         if states is None:
             snap = []
         else:
-            try:
-                snap = list(states)
-            except TypeError as exc:
-                raise ValueError(
-                    "look-ahead guard: states is not "
-                    "iterable") from exc
+            raise ValueError(
+                "look-ahead guard: states is not "
+                "a stored state sequence")
     def _stored_timestamp(state):
         """The timestamp the state STORES (round7): instance
         dict, slots member, or namedtuple field.  A property

@@ -24,7 +24,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from ._guard import _numeric_array
+from ._guard import _numeric_array, decoded_forms14
 
 
 def _matrix(X):
@@ -72,7 +72,13 @@ def _fold_compact(key) -> str:
             "\u0440": "p", "\u0441": "c", "\u0443": "y",
             "\u0445": "x", "\u0456": "i", "\u04bb": "h",
             "\u03bf": "o", "\u03c5": "u", "\u057d": "u",
-            "\u028a": "u"}
+            "\u028a": "u", "\u03b7": "n", "\u03b4": "d",
+            "\u13be": "o", "\u13ef": "w", "\ua4f7": "d",
+            "\ua4f3": "o", "\u056a": "d", "\u03c9": "w"}
+    key = "".join(
+        chr(ord(c) - 0x1F1E6 + 97)
+        if "\U0001f1e6" <= c <= "\U0001f1ff" else c
+        for c in key)
     norm = _ud.normalize("NFKC", key)
     norm = "".join(_map.get(c, _map.get(c.lower(), c))
                    for c in norm)
@@ -81,12 +87,31 @@ def _fold_compact(key) -> str:
                    if c.isalnum() and not _ud.combining(c))
 
 
+_DISSENT_NAMES14 = {
+    "southbound", "northbound", "down", "up", "halted",
+    "suspended", "quarantined", "seedwords", "authcode",
+    "sshkey", "masterkey", "paperonly", "observeonly"}
+
+
 def _names_ok(feature_names, cols) -> bool:
     """No homoglyph/encoded twin of a read column beside the
-    exact columns (round13): one read stated twice."""
+    exact columns (round13): one read stated twice.  A
+    direction/gate/secret statement as a feature name, or an
+    encoded twin (round14), states no structure read."""
     folded = [_fold_compact(n) for n in feature_names]
     if len(set(folded)) != len(folded):
         return False
+    # Digit-lookalike twin (round14): pos_12o with a Greek
+    # omicron states pos_120 in a second alphabet.
+    _digit = [f.replace("o", "0") for f in folded]
+    if len(set(_digit)) != len(_digit):
+        return False
+    if any(f in _DISSENT_NAMES14 for f in folded):
+        return False
+    for n in feature_names:
+        for dec in decoded_forms14(n):
+            if _fold_compact(dec) in folded:
+                return False
     return all(n in feature_names for n in cols)
 
 
@@ -379,7 +404,7 @@ def build_structure_features(h1: pd.DataFrame, *, as_of=None
     if as_of is not None:
         frame_cutoff(h1, as_of, what="H1 frame")
     if len(h1) >= 10:
-        diffs = np.diff(h1.index.sort_values().asi8) / 60e9
+        diffs = np.diff(h1.index.sort_values().as_unit('ns').asi8) / 60e9
         spacing = float(np.median(diffs))
         if not 54.0 <= spacing <= 90.0:
             # Daily-spaced bars labelled H1 make the 120-bar

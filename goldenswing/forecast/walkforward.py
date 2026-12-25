@@ -174,6 +174,14 @@ def make_folds(n: int, label_known: np.ndarray, horizon: int,
             raise ValueError(
                 "make_folds: label_known is not a 1-D mask")
     elif type(label_known) is pd.Series:
+        # Stamped mask chronology (round14): a reversed or
+        # duplicated stamp index read positionally applied
+        # known/unknown to the wrong bars.
+        if not label_known.index.is_monotonic_increasing \
+                or not label_known.index.is_unique:
+            raise ValueError(
+                "make_folds: label_known stamps are not a "
+                "chronology")
         if label_known.dtype == bool:
             known = label_known.to_numpy(dtype=bool)
         else:
@@ -265,7 +273,17 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
                 "xau_" + _c, "gold_" + _c)):
             raise ValueError(
                 "run_walk_forward: feature twin columns")
-    if not {"y_up", "y_dn"} <= set(labels.columns):
+    # Leak dress (round14): a future/label/target feature
+    # trains on the outcome it claims to predict, and a
+    # label frame carrying a second outcome statement
+    # (y_down / bias) is not the producer's label frame.
+    if any(set(_c.split("_")) & {
+            "future", "label", "target", "outcome", "next"}
+            or _c in ("y_up", "y_dn", "y") for _c in X.columns):
+        raise ValueError(
+            "run_walk_forward: feature columns state the "
+            "outcome")
+    if set(labels.columns) != {"y_up", "y_dn"}:
         raise ValueError("run_walk_forward: labels need y_up/y_dn")
     if X.shape[1] == 0 or len(X) == 0:
         raise ValueError("run_walk_forward: X has no rows/features")
@@ -306,7 +324,7 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
             # Dense-copy/future tape (round9): horizons are
             # H1-bar counts; a minute tape's purge window
             # is minutes wearing an H1 embargo.
-            _gaps = np.diff(idx.asi8) / 1e9
+            _gaps = np.diff(idx.as_unit('ns').asi8) / 1e9
             _median = float(np.median(_gaps))
             if _median < 3300.0 or _median > 4 * 3600.0 \
                     or float(np.mean(_gaps < 3300.0)) > 0.02:

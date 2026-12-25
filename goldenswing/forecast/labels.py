@@ -43,7 +43,13 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from ._guard import _numeric_array, fin, frame_arrays, pos_int
+from ._guard import (
+    _numeric_array,
+    fin,
+    frame_arrays,
+    metric_norm,
+    pos_int,
+)
 
 HORIZON = 72          # bars (~3 trading days of H1) — Phase-6 default
 FAV_MULT = 2.0        # favourable excursion, in ATRs
@@ -72,6 +78,8 @@ HORIZON_SPECS: dict[int, HorizonSpec] = {
 
 #: Horizons evaluated, shortest first.
 HORIZONS: tuple[int, ...] = tuple(sorted(HORIZON_SPECS))
+
+_FROZEN_SPECS = dict(HORIZON_SPECS)
 
 
 def _splice_mask(close: np.ndarray, sound: np.ndarray) -> np.ndarray:
@@ -104,12 +112,16 @@ def spec_for(horizon: int) -> HorizonSpec:
     agreed barrier geometry and must not be labelled ad hoc).
     A bool/float/str horizon is unregistered, not truncated."""
     h = pos_int(horizon)
-    if h is None or h not in HORIZON_SPECS:
+    if h is None or h not in _FROZEN_SPECS \
+            or HORIZON_SPECS != _FROZEN_SPECS:
         # Never carry a huge-int/Decimal horizon in the
         # exception: str(exc) crashed on the digit limit
-        # instead of naming the refusal (round12).
+        # instead of naming the refusal (round12).  A
+        # mutated spec table (round14 TOCTOU) is not the
+        # registered geometry: loosened barriers minted
+        # label wins no horizon ever stated.
         raise KeyError("unregistered horizon")
-    return HORIZON_SPECS[h]
+    return _FROZEN_SPECS[h]
 
 
 def build_labels(df: pd.DataFrame, atr: np.ndarray,
@@ -131,7 +143,31 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
     y_dn = np.full(n, np.nan)
     out = pd.DataFrame({"y_up": y_up, "y_dn": y_dn}, index=index)
     h = pos_int(horizon)
-    fav, adv = fin(fav_mult), fin(adv_mult)
+
+    def _fin_exact(value):
+        # Fraction/Decimal hair (round14): a barrier a hair
+        # past 2.0 rounded down to it in float64 and minted
+        # the win at exactly 2 ATR.  One ulp toward the
+        # exact value keeps the barrier honest.
+        import math as _math
+        from decimal import Decimal as _Dec
+        from fractions import Fraction as _Frac
+        got = fin(value)
+        if got is not None and type(value) in (_Dec, _Frac):
+            exact = _Frac(value)
+            if exact > _Frac(got):
+                return _math.nextafter(got, _math.inf)
+            if exact < _Frac(got):
+                return _math.nextafter(got, -_math.inf)
+        return got
+
+    fav, adv = _fin_exact(fav_mult), _fin_exact(adv_mult)
+    from decimal import Decimal as _Dec2
+    from fractions import Fraction as _Frac2
+    fav_exact = _Frac2(fav_mult) if type(fav_mult) in (
+        _Dec2, _Frac2) and fav is not None else None
+    adv_exact = _Frac2(adv_mult) if type(adv_mult) in (
+        _Dec2, _Frac2) and adv is not None else None
     # Geometry floors: registered specs run fav 1.5-4.0 /
     # adv 0.75-1.5 at the house 2:1.  An epsilon favourable
     # barrier against a huge adverse one minted a win on any
@@ -145,6 +181,26 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
         # index/columns between checks and reads labels a
         # different frame than it stated.
         return out
+    # Dissent columns (round14): a future_close /
+    # closing_price / bias column beside the exact OHLC is
+    # a second statement of the bar/outcome the label read
+    # dropped.  Honest volume/session/atr columns survive.
+    for column in df.columns:
+        if column in ("open", "high", "low", "close"):
+            continue
+        norm = metric_norm(column) or ""
+        tokens = set()
+        if type(column) is str:
+            import re as _re
+            tokens = set(_re.split(
+                r"[^a-z0-9]+", column.lower())) - {""}
+        if norm in ("open", "high", "low", "close",
+                    "closingprice", "closeprice", "bias",
+                    "direction", "lean", "side", "signal",
+                    "long", "short", "down", "up", "dn",
+                    "bullish", "bearish") or tokens & {
+                "future", "label", "target", "outcome"}:
+            return out
     # Unsorted/duplicate timestamps label from the past: the
     # window t+1..t+h is only forward if time is.  A numeric
     # index is a chronology claim too (round7): reversed
@@ -161,7 +217,7 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
         # dresses as H1 while a third of its bars are
         # 1-minute copies, and a monthly tape all mint
         # labels on a clock the horizon never named.
-        gaps = np.diff(index.asi8) / 1e9
+        gaps = np.diff(index.as_unit('ns').asi8) / 1e9
         median = float(np.median(gaps))
         if median < 3300.0 or median > 4 * 3600.0 \
                 or float(np.mean(gaps < 3300.0)) > 0.02:
@@ -249,15 +305,37 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
         dn: float | None = None
         for k in range(t + 1, t + h + 1):
             hh, ll = high[k], low[k]
+            if fav_exact is not None or adv_exact is not None:
+                # Exact excursion vs exact barrier: float
+                # barrier arithmetic rounded the hair away.
+                from fractions import Fraction as _F
+                up_exc = _F(float(hh)) - _F(float(ref))
+                dn_exc = _F(float(ref)) - _F(float(ll))
+                scale = _F(float(a))
+                fav_hit_up = up_exc >= (
+                    fav_exact * scale if fav_exact is not None
+                    else _F(fav) * scale)
+                adv_hit_up = dn_exc >= (
+                    adv_exact * scale if adv_exact is not None
+                    else _F(adv) * scale)
+                fav_hit_dn = dn_exc >= (
+                    fav_exact * scale if fav_exact is not None
+                    else _F(fav) * scale)
+                adv_hit_dn = up_exc >= (
+                    adv_exact * scale if adv_exact is not None
+                    else _F(adv) * scale)
+            else:
+                fav_hit_up, adv_hit_up = hh >= up_fav, ll <= up_adv
+                fav_hit_dn, adv_hit_dn = ll <= dn_fav, hh >= dn_adv
             if up is None:
-                if ll <= up_adv:
+                if adv_hit_up:
                     up = 0.0
-                elif hh >= up_fav:
+                elif fav_hit_up:
                     up = 1.0
             if dn is None:
-                if hh >= dn_adv:
+                if adv_hit_dn:
                     dn = 0.0
-                elif ll <= dn_fav:
+                elif fav_hit_dn:
                     dn = 1.0
             if up is not None and dn is not None:
                 break

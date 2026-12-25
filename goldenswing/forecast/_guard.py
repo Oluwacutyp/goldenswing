@@ -219,6 +219,10 @@ _CONFUSABLE = str.maketrans({
     "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o",
     "ᴘ": "p", "ꞯ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
     "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z",
+    # Round14: delta/Cherokee/Lisu lookalikes state the
+    # Latin letter they dress as (dowη, Ꮿ, ꓷown, ꓳ).
+    "δ": "d", "Δ": "D", "Ꮿ": "W", "ꓷ": "D", "ꓳ": "O",
+    "ժ": "d", "ω": "w", "Ω": "W",
 })
 _ATBASH = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -242,6 +246,10 @@ _DRESS_VOCAB = frozenset({
     "production", "down", "up", "direction", "state", "auc",
     "ece", "not", "do", "only", "allowed", "go", "auth",
     "cookie", "bearer", "session", "hit", "rate", "refused",
+    # Round14 synonym twins state the same verdict/direction.
+    "halted", "suspended", "quarantined", "southbound",
+    "northbound", "tanking", "soaring", "paper", "observe",
+    "ssh", "master", "connection", "signing", "encryption",
 })
 
 
@@ -264,6 +272,9 @@ def _fold_text_cached(text: str) -> str:
         code = ord(ch)
         if 0xE0020 <= code <= 0xE007E:
             out.append(chr(code - 0xE0000))
+        elif 0x1F1E6 <= code <= 0x1F1FF:
+            # Regional-indicator letters state A-Z (round14).
+            out.append(chr(code - 0x1F1E6 + 65))
         elif code == 0xE0001 or 0x202A <= code <= 0x202E \
                 or 0x2066 <= code <= 0x2069 \
                 or _ud.category(ch) in ("Cf", "Mn", "Me") \
@@ -287,6 +298,87 @@ def _qp_decode(text: str) -> str:
         r"=([0-9A-Fa-f]{2})",
         lambda m: chr(int(m.group(1), 16)), text)
     return raw.replace("=\n", "").replace("=\r\n", "")
+
+
+_MORSE14 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "-----": "0", ".----": "1",
+    "..---": "2", "...--": "3", "....-": "4", ".....": "5",
+    "-....": "6", "--...": "7", "---..": "8", "----.": "9",
+}
+
+
+def decoded_forms14(text) -> list:
+    """Round14 encoded readings: base85/ascii85, binary /
+    octal / decimal / hex code sequences, morse and HTML
+    entities state the plain statement they dress.  Bounded,
+    printable-ASCII only; honest text decodes to nothing
+    extra unless it is canonically that encoding."""
+    import base64 as _b64
+    import html as _html
+    import re as _re
+    if type(text) is not str or not text or len(text) > 1024:
+        return []
+    raw = text.strip()
+    out: list = []
+
+    def _add(v):
+        if isinstance(v, bytes):
+            try:
+                v = v.decode("ascii")
+            except UnicodeDecodeError:
+                return
+        if type(v) is str and v and v != raw and all(
+                32 <= ord(c) < 127 for c in v) and v not in out:
+            out.append(v)
+
+    if "&" in raw and ";" in raw:
+        _add(_html.unescape(raw))
+    if "%" in raw:
+        from urllib.parse import unquote as _unq14
+        _add(_unq14(raw))
+    # Code sequences: "01100100 01101111", "100 111 119",
+    # "0x64 0x6f", octal "144 157" — one byte per token.
+    tokens = raw.replace(",", " ").split()
+    if len(tokens) >= 2 and len(tokens) <= 128:
+        for base, pattern in (
+                (2, r"[01]{8}"), (16, r"0[xX][0-9a-fA-F]{1,2}"),
+                (10, r"\d{2,3}"), (8, r"[0-7]{3}")):
+            if all(_re.fullmatch(pattern, t) for t in tokens):
+                try:
+                    vals = [int(t, base) for t in tokens]
+                except ValueError:
+                    continue
+                if all(32 <= v < 127 for v in vals):
+                    _add("".join(chr(v) for v in vals))
+        if all(t in _MORSE14 or t == "/" for t in tokens) \
+                and any(t in _MORSE14 for t in tokens):
+            _add("".join(
+                " " if t == "/" else _MORSE14[t] for t in tokens))
+    # Base85/ascii85 single tokens (canonical re-encode).
+    for _raw_tok in _re.findall(r"\S+", raw):
+        # Also the unstripped token: a trailing comma is
+        # ascii85 payload, not punctuation (round14).
+        for tok in (_raw_tok, _raw_tok.strip(".,;:()[]{}")):
+            if len(tok) < 3 or len(tok) > 512:
+                continue
+            for decoder, encoder in ((_b64.b85decode,
+                                      _b64.b85encode),
+                                     (_b64.a85decode,
+                                      _b64.a85encode)):
+                try:
+                    plain = decoder(tok.encode())
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if plain and all(32 <= b < 127 for b in plain) \
+                        and encoder(plain).decode() == tok:
+                    _add(plain)
+        return out
 
 
 def _decoded_token(token: str) -> list:
@@ -334,6 +426,9 @@ def _decoded_token(token: str) -> list:
         plain = _qp_decode(token)
         if plain != token and plain.isprintable():
             out.append(plain)
+    for plain in decoded_forms14(token):
+        if plain not in out:
+            out.append(plain)
     return out
 
 
@@ -367,6 +462,7 @@ def _text_variants_cached(text: str):
             decoded.add(_qp_decode(item))
             decoded.add(_unquote(item))
             decoded.add(_html.unescape(item))
+            decoded.update(decoded_forms14(item))
             # "F A I L" / "p.a.s.s.w.o.r.d is x": single
             # letters separated by dress are one word.
             decoded.add(_re.sub(
@@ -578,6 +674,16 @@ def count(value: Any) -> int | None:
         return v if 0 <= v <= 10 ** 9 else None
     if isinstance(value, (bool, np.bool_)):
         return None
+    if type(value) in (Decimal, Fraction):
+        # Fraction/Decimal hair (round14): 1-1e-18 rounded
+        # to count 1 and cap+hair to the cap in float64.
+        # A count is exact or absent.
+        if fin(value) is None:
+            return None
+        exact = Fraction(value)
+        if exact.denominator != 1 or not 0 <= exact <= 10 ** 9:
+            return None
+        return int(exact)
     v = fin(value)
     if v is None or v < 0 or v > 10 ** 9 or v != int(v):
         return None
@@ -593,6 +699,12 @@ def label01(value: Any) -> int | None:
         return int(value) if value in (0.0, 1.0) else None
     if isinstance(value, (bool, np.bool_)):
         return None
+    if type(value) in (Decimal, Fraction):
+        # A hair under 1 is not label 1 (round14).
+        if fin(value) is None:
+            return None
+        exact = Fraction(value)
+        return int(exact) if exact in (0, 1) else None
     v = fin(value)
     if v is None or v not in (0.0, 1.0):
         return None
@@ -686,7 +798,7 @@ def _numeric_array(values) -> np.ndarray:
         for i, v in enumerate(flat):
             fv = fin(v)
             if fv is not None:
-                out[i] = fv
+                out[i] = _exact_float(v, fv)
         return out.reshape(shape)
     cls = type(values)
     # Exact pandas identity (round8): __module__/__name__ are

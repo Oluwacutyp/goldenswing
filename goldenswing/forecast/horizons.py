@@ -42,6 +42,7 @@ from ..golden.detector import GoldenSignal, GoldenSwingDetector
 from ..reader.reader import MarketReader
 from . import evaluate, trading
 from ._guard import count as _count_g
+from ._guard import decoded_forms14 as _decoded14
 from ._guard import fin as _fin_g
 from ._guard import pos_int as _pos_int_g
 from ._guard import stored_dict
@@ -105,7 +106,14 @@ def _fold_compact(key) -> str:
             "\u0445": "x", "\u0456": "i", "\u04bb": "h",
             "\u03b1": "a", "\u03b5": "e", "\u03bf": "o",
             "\u03c1": "p", "\u03c5": "u", "\u057d": "u",
-            "\u0570": "h", "\u13c9": "u", "\u028a": "u"}
+            "\u0570": "h", "\u13c9": "u", "\u028a": "u",
+            "\u03b7": "n", "\u03b4": "d", "\u13be": "o",
+            "\u13ef": "w", "\ua4f7": "d", "\ua4f3": "o",
+            "\u056a": "d", "\u03c9": "w"}
+    key = "".join(
+        chr(ord(c) - 0x1F1E6 + 97)
+        if "\U0001f1e6" <= c <= "\U0001f1ff" else c
+        for c in key)
     norm = _ud.normalize("NFKC", key)
     norm = "".join(_map.get(c, _map.get(c.lower(), c))
                    for c in norm)
@@ -145,6 +153,7 @@ def _decoded_compacts(key) -> list[str]:
                 ).decode("ascii"))
         except Exception:  # noqa: BLE001,S110
             pass
+    cands += _decoded14(raw)
     for c in cands:
         fc = _fold_compact(c)
         if fc and fc not in out:
@@ -156,7 +165,24 @@ _DISSENT_COLS = {
     "goingdown", "goingup", "shortside", "longside", "atodds",
     "usd ensdn".replace(" ", ""), "ensdn2", "ensdowns",
     "downside", "down", "nwod", "ensdown", "ensdn",
-    "ensup", "detail", "meta", "note", "verdict"}
+    "ensup", "detail", "meta", "note", "verdict",
+    "live", "pass", "blocked", "direction",
+    "gatefailed", "notlive",
+    # Round14 synonym/secret twins.
+    "southbound", "northbound", "lower", "higher",
+    "tanking", "soaring", "nosedive", "moonshot",
+    "halted", "suspended", "quarantined", "disqualified",
+    "ineligible", "grounded", "parked", "frozen",
+    "revoked", "denied", "barred", "banned", "prohibited",
+    "forbidden", "unsafe", "unfit", "probation",
+    "disabled", "offline", "inactive", "dormant",
+    "retired", "deprecated", "invalid", "void",
+    "cancelled", "aborted", "killed", "embargo",
+    "paperonly", "demoonly", "observeonly", "researchonly",
+    "seedwords", "recoverywords", "backupphrase",
+    "walletseed", "authcode", "onetimecode",
+    "verificationcode", "apitoken", "sshkey", "signingkey",
+    "encryptionkey", "masterkey", "connectionstring"}
 
 
 def _col_dissent(col, known) -> bool:
@@ -647,18 +673,35 @@ def verdict_for(r: HorizonResult) -> str:
                 "impossible numbers.")
     # Nested wrapper dissent inside the book/shadow/control
     # evidence (round12) is a second statement of the numbers.
-    def _nested_dissent(d):
-        if not isinstance(d, dict):
-            return False
-        for k, v in d.items():
-            if _col_dissent(k, ()):
+    def _nested_dissent(d, _depth=0):
+        if _depth > 4:
+            return True
+        if isinstance(d, dict):
+            return any(
+                _col_dissent(k, ()) or _nested_dissent(
+                    v, _depth + 1)
+                for k, v in d.items())
+        if isinstance(d, (list, tuple, set, frozenset)):
+            return any(_nested_dissent(v, _depth + 1)
+                       for v in list(d)[:64])
+        if type(d).__name__ == "ndarray":
+            return any(_nested_dissent(v, _depth + 1)
+                       for v in d.ravel().tolist()[:64])
+        if isinstance(d, (bytes, bytearray, memoryview)):
+            try:
+                d = bytes(d).decode("utf-8")
+            except (UnicodeDecodeError, ValueError):
                 return True
-            if type(v) is str and _fold_compact(v) in (
+        if type(d) is not str and isinstance(d, str):
+            d = str.__str__(d)
+        if type(d) is str:
+            return any(
+                _fold_compact(c) in _DISSENT_COLS
+                or _fold_compact(c) in (
                     "down", "up", "dn", "long", "short",
-                    "goingdown") and _fold_compact(k) in (
-                    "note", "verdict", "direction", "detail",
-                    "meta"):
-                return True
+                    "goingdown", "southbound", "northbound",
+                    "halted", "suspended")
+                for c in [d, *_decoded_compacts(d)])
         return False
 
     if _nested_dissent(r.standalone) or _nested_dissent(r.control):

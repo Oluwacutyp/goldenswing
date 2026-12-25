@@ -189,7 +189,102 @@ _SECRET_RE = re.compile(
     r"|\bone[-_ ]time[-_ ]code\s*(?:is\b|[:=])\s*\S+"
     r"|\b(?:verification|auth|security)[-_ ]code\s*"
     r"(?:is\b|[:=])\s*\S+"
+    r"|\b(?:credential|bearer|jwt|otp|totp|pincode|"
+    r"pin[-_ ]code|keypair|passkey)\s*(?:is\b|[:=])\s*\S+"
     r"|(?<![\w-])pin(?![\w-])\s*(?:is\b|[:=])\s*\S+)")
+
+
+def _dressed_variants14(value) -> set:
+    """Round14 encodings of a statement: Caesar/rot47 shifts,
+    base85/ascii85/base32hex tokens, morse/binary/octal/
+    decimal codepoints, punycode and one extra encoding
+    round (triple base64/url) decode to the same words."""
+    import base64
+
+    out = set()
+    if type(value) is not str or not value or len(value) > 512:
+        return out
+    for shift in range(1, 26):
+        out.add("".join(
+            chr((ord(ch) - 97 + shift) % 26 + 97)
+            if "a" <= ch <= "z" else
+            chr((ord(ch) - 65 + shift) % 26 + 65)
+            if "A" <= ch <= "Z" else ch for ch in value))
+    out.add("".join(
+        chr(33 + (ord(ch) + 14) % 94)
+        if "!" <= ch <= "~" else ch for ch in value))
+    morse = {".-": "a", "-...": "b", "-.-.": "c",
+             "-..": "d", ".": "e", "..-.": "f", "--.": "g",
+             "....": "h", "..": "i", ".---": "j", "-.-": "k",
+             ".-..": "l", "--": "m", "-.": "n", "---": "o",
+             ".--.": "p", "--.-": "q", ".-.": "r",
+             "...": "s", "-": "t", "..-": "u", "...-": "v",
+             ".--": "w", "-..-": "x", "-.--": "y",
+             "--..": "z"}
+    if re.fullmatch(r"[.\-/ ]+", value) and "-" in value:
+        out.add(" ".join(
+            "".join(morse.get(code, "")
+                    for code in word.split())
+            for word in value.split("/")))
+    codes = value.split()
+    if len(codes) >= 3 and all(
+            re.fullmatch(r"[01]{8}", c) for c in codes):
+        out.add("".join(chr(int(c, 2)) for c in codes))
+    if len(codes) >= 3 and all(
+            c.isdigit() and 32 <= int(c) <= 126
+            for c in codes):
+        out.add("".join(chr(int(c)) for c in codes))
+    if "\\" in value:
+        out.add(re.sub(
+            r"\\([0-7]{2,3})",
+            lambda m: chr(int(m.group(1), 8)), value))
+    for label in re.findall(r"xn--[a-z0-9-]+", value):
+        try:
+            out.add(label.encode().decode("idna"))
+        except (UnicodeError, ValueError):
+            pass
+    frontier = {value}
+    seen = {value}
+    for _ in range(3):
+        nxt = set()
+        for raw in frontier:
+            for tok in re.findall(
+                    r"[A-Za-z0-9+/=_\-!#$%&()*;<=>?@^_`{|}~\x22\x27\\]+",
+                    raw):
+                if len(tok) < 8:
+                    continue
+                padded = tok + "=" * (-len(tok) % 4)
+                for decoder in (base64.b64decode,
+                                base64.urlsafe_b64decode,
+                                base64.b85decode,
+                                base64.a85decode):
+                    try:
+                        plain = decoder(
+                            padded if decoder in (
+                                base64.b64decode,
+                                base64.urlsafe_b64decode)
+                            else tok).decode("utf-8")
+                    except Exception:  # noqa: BLE001,S112
+                        continue
+                    if plain.isprintable():
+                        nxt.add(plain)
+                try:
+                    plain = base64.b32hexdecode(
+                        tok.upper()
+                        + "=" * (-len(tok) % 8)).decode("utf-8")
+                    if plain.isprintable():
+                        nxt.add(plain)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            from urllib.parse import unquote
+            nxt.add(unquote(raw))
+        nxt = {x for x in nxt - seen if x and len(x) <= 512}
+        if not nxt:
+            break
+        seen |= nxt
+        out |= nxt
+        frontier = nxt
+    return out
 
 
 def _secret_shaped(value) -> bool:
@@ -206,7 +301,8 @@ def _secret_shaped(value) -> bool:
     # reversed/spaced/accented/homoglyph dress, and mixed
     # dress where only the noun is encoded, are the same
     # statement the plain phrase makes.
-    for variant in _text_variants(value):
+    for variant in _text_variants(value) | \
+            _dressed_variants14(value):
         if _SECRET_RE.search(variant) is not None:
             return True
         compact = re.sub(r"[\s\-_]+", "", variant.lower())
@@ -813,7 +909,20 @@ def _honest_key(key) -> bool:
 _DISSENT_RE = re.compile(
     r"(?i)\b(?:fail(?:ed|ure|s)?|blocked|not[- ]live|"
     r"do not trade|uncalibrated|outside[- ]band|"
-    r"gate[- ]failed|verdict[- ]fail|shadow[- ]only)\b")
+    r"gate[- ]failed|verdict[- ]fail|shadow[- ]only|"
+    # Round14 synonym twins: permission/halt/observe-only
+    # statements beside exact PASS facts.
+    r"not[- ]allowed|do not execute|stand[- ]down|"
+    r"(?:observe|paper|demo|monitor|advisory)[- ]only|"
+    r"trading[- ]halted|halt[- ]trading|no[- ]trading|"
+    r"never[- ]trade|cannot[- ]trade|must not trade|"
+    r"orders[- ]forbidden|placement[- ]prohibited|"
+    r"not[- ]permitted|not[- ]authorized|kill[- ]switch|"
+    r"allowed|permitted|authorized|authorised|eligible|"
+    r"qualified|greenlit|executable|deployable|halted|"
+    r"disabled|denied|forbidden|prohibited|disallowed|"
+    r"banned|suspended|paused|barred|offline|dormant|"
+    r"withheld|suppressed|stopped|activated)\b")
 
 
 def _dissent_phrase_shaped(value) -> bool:
@@ -822,7 +931,8 @@ def _dissent_phrase_shaped(value) -> bool:
     PASS facts is the FAIL statement."""
     return type(value) is str and any(
         _DISSENT_RE.search(variant) is not None
-        for variant in _text_variants(value))
+        for variant in _text_variants(value)
+        | _dressed_variants14(value))
 
 
 def _dissent_shaped(value) -> bool:
@@ -849,10 +959,13 @@ def _credential_key(key) -> bool:
             "apikey", "password", "passwd", "passphrase",
             "privatekey", "accesskey", "clientsecret",
             "credential", "cookie", "bearer", "authorization",
-            "sessiontoken", "sessioncookie", "secret")):
+            "sessiontoken", "sessioncookie", "secret",
+            "pincode", "keypair", "passkey", "sshkey",
+            "keystore", "jwt")):
         return True
     return bool(
-        {"token", "auth", "pwd", "cookie", "secret"}
+        {"token", "auth", "pwd", "cookie", "secret",
+         "otp", "totp", "jwt"}
         & set(tokens)) or (
             "private" in tokens and "key" in tokens)
 
@@ -861,7 +974,29 @@ _VERDICT_KEYS = {
     "liveallowed", "status", "verdict", "blockers",
     "gatesetversion", "state", "pass", "fail", "live",
     "approved", "withinband",
+    # Round14 synonym twins.
+    "allowed", "tradeallowed", "permitted", "authorized",
+    "authorised", "eligible", "qualified", "greenlit",
+    "greenlight", "allclear", "goahead", "deployable",
+    "activated", "cantrade", "maytrade", "executable",
+    "halted", "stopped", "disabled", "suspended", "paused",
+    "barred", "forbidden", "prohibited", "disallowed",
+    "denied", "banned", "killswitch", "standdown",
+    "withheld", "suppressed", "offline", "dormant",
+    "paperonly", "demoonly", "dryrun", "observeonly",
+    "monitoronly", "advisoryonly", "realmoney",
 }
+_SYNONYM_ROOTS14 = (
+    "allowed", "permitted", "authorized", "authorised",
+    "eligible", "qualified", "greenlit", "greenlight",
+    "allclear", "goahead", "deployable", "activated",
+    "cantrade", "maytrade", "executable", "halted",
+    "stopped", "disabled", "suspended", "paused", "barred",
+    "forbidden", "prohibited", "disallowed", "denied",
+    "banned", "killswitch", "standdown", "withheld",
+    "suppressed", "offline", "dormant", "paperonly",
+    "demoonly", "dryrun", "observeonly", "monitoronly",
+    "advisoryonly", "realmoney")
 _DISSENT_PATTERN = _DISSENT_RE.pattern
 _VERDICT_KEYS_FROZEN = frozenset(_VERDICT_KEYS)
 _HONEST_KEYS_FROZEN = frozenset(_HONEST_KEYS)
@@ -1141,6 +1276,13 @@ def _respelled(measured_in: dict, known: set) -> str | None:
         # Round9: homoglyph/leet/encoded spellings too.
         if _credential_key(key):
             return key
+        # Round14: a synonym verdict key beside the exact
+        # measurement is a second verdict, however honest
+        # its value reads; honest names survive.
+        if not _honest_key(key) and any(
+                root in (_metric_norm(key) or "")
+                for root in _SYNONYM_ROOTS14):
+            return key
         if _key_matches(key, known_norm):
             return key
         # Nested wrapper / plain-phrase dissent beside the
@@ -1389,6 +1531,23 @@ def _friction_gate(friction_in) -> dict:
          if abs(hit_rate * 10 ** d
                 - round(hit_rate * 10 ** d)) < 1e-9), 12)
     tol = 0.5 * 10 ** -decimals + 1e-9
+    _raw_hit = friction.get("hit_rate")
+    if type(_raw_hit) in (Decimal, Fraction) \
+            and not _huge_exact(_raw_hit) and surviving >= 1:
+        # Round14 Fraction hair: float precision detection
+        # read 0.500...001 as a 1dp statement and passed a
+        # hit rate no count over the survivors produces.
+        _exact_hit = Fraction(_raw_hit)
+        _decimals = next(
+            (d for d in range(13)
+             if (_exact_hit * 10 ** d).denominator == 1), 12)
+        _tol = Fraction(1, 2 * 10 ** _decimals)
+        if abs(_exact_hit - Fraction(
+                round(_exact_hit * surviving),
+                surviving)) > _tol:
+            return _gate("friction", FAIL,
+                         "hit rate is not a possible count "
+                         "over the surviving set", measured)
     if surviving < 1 or abs(
             hit_rate - round(hit_rate * surviving) / surviving) \
             > tol:

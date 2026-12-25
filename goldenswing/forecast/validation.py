@@ -113,6 +113,11 @@ from ._guard import label01, pos_int, stored_dict, stored_list, stored_str
 from ._guard import rank100 as _rank100
 from ._guard import text_variants as _text_variants
 from ._guard import unit as _unit
+from .calibration import (
+    _direction_key,
+    _direction_value,
+    _dressed_horizon,
+)
 from .governance import (
     _credential_key,
     _dissent_shaped,
@@ -334,6 +339,31 @@ SESSIONS: tuple[tuple[int, int, str], ...] = (
     (0, 8, "asia"), (8, 13, "london"), (13, 21, "new_york"),
     (21, 24, "off_hours"))
 
+# Frozen verdict bands (round14 TOCTOU): a callback or
+# dressed rebinding of the module constants loosened every
+# bar at once and minted a firm within_band on n=8.  The
+# predeclared bands are the contract; a rebound table is
+# unmeasured, never a looser verdict.
+_FROZEN_BANDS = {
+    "HOLDOUT_FRAC": HOLDOUT_FRAC, "WF_WINDOWS": WF_WINDOWS,
+    "REPORT_MIN_N": REPORT_MIN_N,
+    "VERDICT_MIN_N": VERDICT_MIN_N,
+    "COVERAGE_TOL": COVERAGE_TOL, "ECE_MAX": ECE_MAX,
+    "DIRECTION_MIN_HIT": DIRECTION_MIN_HIT,
+    "POINT_SKILL_MAX": POINT_SKILL_MAX,
+    "LARGE_CALL_P": LARGE_CALL_P, "PROB_BINS": PROB_BINS,
+    "SPLIT_MIN_CELL": SPLIT_MIN_CELL,
+    "SPLIT_MIN_ARM": SPLIT_MIN_ARM,
+    "DISAGREE_MIN_ARM": DISAGREE_MIN_ARM,
+    "DISAGREE_WORSE_RATIO": DISAGREE_WORSE_RATIO,
+    "SESSIONS": SESSIONS,
+}
+
+
+def _bands_intact() -> bool:
+    return all(globals().get(name) == value
+               for name, value in _FROZEN_BANDS.items())
+
 
 def read_journal(path: str | Path) -> tuple[list[dict], int]:
     """Tolerant JSONL read: returns (records, malformed_count).
@@ -409,9 +439,40 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
     def _no_dupes(pairs):
         out = {}
         seen_norm = {}
+        seen_horizon = {}
+        seen_direction = None
         for key, value in pairs:
             if key in out:
                 raise ValueError(f"duplicate key {key!r}")
+            # Dressed twins in one object (round14): a
+            # base64 horizon beside its canonical key, or a
+            # bias beside direction, is two statements of
+            # one fact in one record — malformed, never
+            # first/last-wins.
+            horizon = _dressed_horizon(key)
+            canon = key if type(key) is str \
+                and key.isdigit() and int(key) in HORIZONS \
+                else None
+            stated_h = horizon if horizon is not None else (
+                int(canon) if canon is not None else None)
+            if stated_h is not None:
+                if stated_h in seen_horizon \
+                        and seen_horizon[stated_h] != key:
+                    raise ValueError(
+                        f"dressed duplicate horizon {key!r}")
+                seen_horizon[stated_h] = key
+            # up/dn are a pair, not duplicates; the
+            # direction-statement keys are the twins.
+            if _direction_key(key) and "".join(
+                    ch for ch in key.lower()
+                    if ch.isalnum()) not in (
+                        "up", "dn", "yup", "ydn",
+                        "largeup", "largedn"):
+                if seen_direction is not None \
+                        and seen_direction != key:
+                    raise ValueError(
+                        f"dressed duplicate direction {key!r}")
+                seen_direction = key
             norms = _key_norms(key) & _critical
             for norm in norms:
                 if norm in seen_norm \
@@ -605,12 +666,13 @@ def _respelled_in(block: dict, known: set) -> bool:
     for key, value in block.items():
         if type(key) is str and key in known:
             continue
-        if _credential_key(key):
+        if _credential_key(key) or _direction_key(key):
             return True
         if _honest_key(key) and not isinstance(
                 value, (dict, list, tuple, set, frozenset)):
             if _dissent_shaped(value) or _nested_dissent(
-                    value, known_norm):
+                    value, known_norm) \
+                    or _direction_value(value):
                 return True
             continue
         if _respelled_key(key, known) \
@@ -618,7 +680,8 @@ def _respelled_in(block: dict, known: set) -> bool:
             return True
         # Container/custom-object dress (round13) reads
         # through the nested walk, never dropped.
-        if _nested_dissent(value, known_norm):
+        if _nested_dissent(value, known_norm) \
+                or _direction_value(value):
             return True
     return False
 
@@ -718,6 +781,12 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         horizons_in = stored_dict(row.get("horizons")) or {}
         for key, outcome in horizons_in.items():
             horizon = _canonical_horizon(key)
+            twin = _dressed_horizon(key)
+            if twin is not None:
+                # Dressed horizon twin (round14) poisons
+                # the outcome statement for that clock.
+                slot[str(twin)] = None
+                continue
             outcome = stored_dict(outcome)
             if outcome is not None and _respelled_in(
                     outcome, {"ret_pct", "run_up", "run_dn",
@@ -739,13 +808,19 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         close = _f(record.get("close"))
         ranks = stored_dict(record.get("horizons")) or {}
         outlook_h = stored_dict(outlook.get("horizons")) or {}
+        dressed_h = {h for h in (
+            _dressed_horizon(k) for k in outlook_h)
+            if h is not None} | {h for h in (
+            _dressed_horizon(k) for k in ranks)
+            if h is not None}
         seen_horizons: set[int] = set()
         for key, ho_in in outlook_h.items():
             ho = stored_dict(ho_in)
             if ho is None:
                 continue
             horizon = _canonical_horizon(key)
-            if horizon is None or horizon in seen_horizons:
+            if horizon is None or horizon in seen_horizons \
+                    or horizon in dressed_h:
                 if _method_of(ho) is not None:
                     n_unresolved += 1
                 continue
@@ -929,7 +1004,8 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             # on n=0/thin/bool evidence is unmeasured, never
             # self-certified. (Absent n is the legacy journal
             # shape and stays measured.)
-            probs_ok = stored_str(probs.get("state")) \
+            probs_ok = _bands_intact() \
+                and stored_str(probs.get("state")) \
                 == "calibrated" and (
                 "n" not in probs
                 or (_count(probs.get("n")) or 0)
@@ -1383,6 +1459,15 @@ def _verdict(scored: dict[str, dict]) -> dict[str, Any]:
     component measured AND passing; an unmeasured component
     makes the cell insufficient_data (named in ``unmeasured``),
     unless a measured component already failed it."""
+    if not _bands_intact():
+        return {"state": "insufficient_data",
+                "segment": "pooled", "firm": False,
+                "n": scored["pooled"].get("n", 0),
+                "checks": {}, "fails": [],
+                "unmeasured": ["coverage", "ece",
+                               "direction", "point_skill"],
+                "mae_usd": None, "coverage": None,
+                "hit_rate": None, "ece": None}
     hold = scored["holdout"]
     pooled = scored["pooled"]
     # Firmness reads the holdout's scored ROWS, not its point
@@ -1589,14 +1674,16 @@ def validate(records: list[dict], *,
         "head_to_head": _head_to_head(cells),
         "overall": overall,
         "bands": {
-            "holdout_frac": HOLDOUT_FRAC,
-            "report_min_n": REPORT_MIN_N,
-            "verdict_min_n": VERDICT_MIN_N,
-            "coverage_tol": COVERAGE_TOL,
-            "ece_max": ECE_MAX,
-            "direction_min_hit": DIRECTION_MIN_HIT,
-            "point_skill_max": POINT_SKILL_MAX,
-            "large_call_p": LARGE_CALL_P,
+            "holdout_frac": _FROZEN_BANDS["HOLDOUT_FRAC"],
+            "report_min_n": _FROZEN_BANDS["REPORT_MIN_N"],
+            "verdict_min_n": _FROZEN_BANDS["VERDICT_MIN_N"],
+            "coverage_tol": _FROZEN_BANDS["COVERAGE_TOL"],
+            "ece_max": _FROZEN_BANDS["ECE_MAX"],
+            "direction_min_hit":
+                _FROZEN_BANDS["DIRECTION_MIN_HIT"],
+            "point_skill_max":
+                _FROZEN_BANDS["POINT_SKILL_MAX"],
+            "large_call_p": _FROZEN_BANDS["LARGE_CALL_P"],
         },
         "note": _producer_note(),
     }
@@ -1661,10 +1748,52 @@ def _verdict_slice(verdict) -> dict | None:
     # not state its unmeasured set empty (legacy/forged shape)
     # wins nothing.  outside_band legacy slices stay readable —
     # a named fail blocks regardless of what else was unmeasured.
+    if not _bands_intact():
+        return None
     if state == "within_band" and (fails or n < REPORT_MIN_N
                                    or unmeasured != []):
         return None
     if state == "outside_band" and not fails:
+        return None
+    # Stated checks/metrics must agree with the state
+    # (round14): a within_band slice whose own ece check
+    # reads ok=False / ece=0.9 crowned a winner on the
+    # state word alone.  Legacy slices without checks
+    # stay readable; contradictory ones win nothing.
+    checks = stored_dict(verdict.get("checks"))
+    if "checks" in verdict:
+        if checks is None or not set(checks) <= _VERDICT_FAILS:
+            return None
+        for name, check in checks.items():
+            check = stored_dict(check)
+            if check is None or _respelled_in(
+                    check, {"ok", "value", "n"}) \
+                    or not isinstance(check.get("ok"), bool) \
+                    or _count(check.get("n")) is None \
+                    or _count(check.get("n")) > n:
+                return None
+            if check["ok"] and name in fails:
+                return None
+            if not check["ok"] and name not in fails:
+                return None
+        if state == "within_band" and (
+                set(checks) != _VERDICT_FAILS
+                or any(not stored_dict(c)["ok"]
+                       for c in checks.values())):
+            return None
+    ece = _unit(verdict.get("ece")) \
+        if verdict.get("ece") is not None else None
+    if verdict.get("ece") is not None and ece is None:
+        return None
+    if state == "within_band" and ece is not None \
+            and ece > _FROZEN_BANDS["ECE_MAX"]:
+        return None
+    hit = _unit(verdict.get("hit_rate")) \
+        if verdict.get("hit_rate") is not None else None
+    if verdict.get("hit_rate") is not None and hit is None:
+        return None
+    if state == "within_band" and hit is not None \
+            and hit <= _FROZEN_BANDS["DIRECTION_MIN_HIT"]:
         return None
     return {"state": state, "firm": firm, "segment": segment,
             "n": n, "fails": list(fails),
@@ -1703,6 +1832,11 @@ def battery_summary(result: dict[str, Any], *,
     for horizon in cell_horizons:
         entry: dict[str, Any] = {}
         within: list[str] = []
+        dressed_cell = any(
+            _dressed_horizon(
+                k.split("|")[0] if type(k) is str else k)
+            == horizon for k in cells) or any(
+            _dressed_horizon(k) == horizon for k in h2h)
         for method, label in ((METHOD_F1, "f1"), (METHOD_F2, "f2")):
             cell = stored_dict(cells.get(f"{horizon}|{method}"))
             if cell is None \
@@ -1715,7 +1849,8 @@ def battery_summary(result: dict[str, Any], *,
                     "wf_windows", "splits", "verdict"}):
                 entry[label] = None
                 continue
-            verdict = _verdict_slice(cell.get("verdict"))
+            verdict = None if dressed_cell else \
+                _verdict_slice(cell.get("verdict"))
             entry[label] = verdict
             if verdict is not None \
                     and verdict["state"] == "within_band":
@@ -1839,8 +1974,13 @@ def battery_block_for(summary: dict | None,
     horizons = stored_dict(summary.get("horizons"))
     if horizons is None:
         return None
+    if any(_dressed_horizon(k) == horizon for k in horizons):
+        return None
     entry = stored_dict(horizons.get(str(horizon)))
-    if entry is None:
+    if entry is None or set(entry) - {
+            "f1", "f2", "winner", "leader", "contested"}:
+        # Extra statement beside the summary entry
+        # (round14) is dress, never decoration.
         return None
     f2 = _verdict_slice(entry.get("f2"))
     if f2 is not None and f2["state"] == "outside_band" \

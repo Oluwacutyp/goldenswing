@@ -70,6 +70,7 @@ import numpy as np
 import pandas as pd
 
 from ._guard import count as _count_g
+from ._guard import decoded_forms14 as _decoded14
 from ._guard import fin as _fin2
 from ._guard import frame_arrays, label01, stored_dict
 from ._guard import rank100 as _rank100_g
@@ -199,7 +200,26 @@ _PHRASE_DISSENT = {
     "largedown", "largeup2", "directiondown", "directionup",
     "fall", "falls", "falling", "rise", "rises", "rising",
     "sell", "buy", "crash", "rally", "plunge", "surge",
-    "bearishside", "bullishside"}
+    "bearishside", "bullishside",
+    # Round14 synonym twins + gate/secret statements beside
+    # the exact facts state the same second read.
+    "southbound", "northbound", "headingsouth", "headingnorth",
+    "lower", "higher", "tanking", "soaring", "nosedive",
+    "moonshot", "redcandle", "greencandle", "dumpit", "pumpit",
+    "d0wn", "goshort", "golong", "shortit", "longit",
+    "selloff", "selling", "buying", "bearishbias",
+    "bullishbias", "halted", "suspended", "quarantined",
+    "disqualified", "ineligible", "grounded", "parked",
+    "frozen", "revoked", "denied", "barred", "banned",
+    "prohibited", "forbidden", "unsafe", "unfit", "probation",
+    "disabled", "offline", "inactive", "dormant", "retired",
+    "deprecated", "invalid", "void", "cancelled", "canceled",
+    "aborted", "killed", "embargo", "paperonly", "demoonly",
+    "observeonly", "researchonly", "seedwords",
+    "recoverywords", "backupphrase", "walletseed", "authcode",
+    "onetimecode", "verificationcode", "logincode",
+    "apitoken", "sshkey", "signingkey", "encryptionkey",
+    "masterkey", "connectionstring"}
 
 
 
@@ -213,7 +233,7 @@ for _lat, _looks in (
         ("a", "\u0430\u03b1\u0251\u0561\u13aa\u140a\u00e0\u00e1\u00e2\u00e4\u00e3\u00e5\u0101"),
         ("b", "\u0432\u03b2\u13cf\u142f\u0253\u00fe"),
         ("c", "\u0441\u03f2\u03c2\u13df\u1545\u00e7\u0107\u010d"),
-        ("d", "\u0501\u0256\u13e7\u0111\u00f0\u010f"),
+        ("d", "\u0501\u0256\u13e7\u0111\u00f0\u010f\u03b4\ua4f7\u056a"),
         ("e", "\u0435\u0454\u03b5\u0565\u13ac\u1401\u0259\u00e8\u00e9\u00ea\u00eb\u0113"),
         ("f", "\u0192\u0444"),
         ("g", "\u0261\u0563\u13c0\u011f"),
@@ -223,8 +243,8 @@ for _lat, _looks in (
         ("k", "\u043a\u03ba\u056f\u13e6"),
         ("l", "\u04cf\u056c\u13dd\u026d\u013a\u013e"),
         ("m", "\u043c\u03bc\u0574\u13b7\u146a\u0271"),
-        ("n", "\u0578\u13c1\u14a3\u0273\u014b\u00f1\u0144"),
-        ("o", "\u043e\u03bf\u0585\u13a4\u1405\u0254\u00f2\u00f3\u00f4\u00f6\u00f5\u014d"),
+        ("n", "\u0578\u13c1\u14a3\u0273\u014b\u00f1\u0144\u03b7"),
+        ("o", "\u043e\u03bf\u0585\u13a4\u13be\u1405\u0254\u00f2\u00f3\u00f4\u00f6\u00f5\u014d\ua4f3"),
         ("p", "\u0440\u03c1\u057a\u13a2\u1438"),
         ("q", "\u0566\u13b4"),
         ("r", "\u0433\u027e\u0280\u0580\u13d2"),
@@ -232,7 +252,7 @@ for _lat, _looks in (
         ("t", "\u0442\u03c4\u057f\u13d6\u146a\u0288\u0165"),
         ("u", "\u03c5\u057d\u028a\u13ec\u1404\u00f9\u00fa\u00fb\u00fc\u016b"),
         ("v", "\u03bd\u0475\u057e\u13c9\u142f\u028b"),
-        ("w", "\u0461\u03c9\u13d4\u140d"),
+        ("w", "\u0461\u03c9\u13d4\u13ef\u140d"),
         ("x", "\u0445\u03c7\u056d\u13ad"),
         ("y", "\u0443\u03b3\u0575\u13a9\u1420\u028f\u00fd\u00ff"),
         ("z", "\u0290\u0566\u13c3\u017a\u017e"),
@@ -250,6 +270,10 @@ def _fold_text(text: str) -> str:
     (tag/bidi/ZWSP/format) chars dropped. Identity on ASCII."""
     if text.isascii():
         return text
+    text = "".join(
+        chr(ord(c) - 0x1F1E6 + 65)
+        if "\U0001f1e6" <= c <= "\U0001f1ff" else c
+        for c in text)
     norm = unicodedata.normalize("NFKC", text)
     if "_SMALLCAPS" in globals():
         norm = norm.translate(_SMALLCAPS)
@@ -323,6 +347,20 @@ def _decoded_forms(text: str) -> list[str]:
             _add(_codecs.decode(raw, "unicode_escape"))
         except Exception:  # noqa: BLE001,S110
             pass
+    for _plain in _decoded14(raw):
+        _add(_plain)
+    # Double-encoded dress (round14): decode the decodings
+    # once more, bounded.
+    for _plain in tuple(out):
+        for _again in _decoded14(_plain):
+            _add(_again)
+        _s = "".join(c for c in _plain if not c.isspace())
+        try:
+            _add(_b64.b64decode(
+                _s.rstrip("=") + "=" * (-len(_s.rstrip("=")) % 4),
+                validate=False))
+        except Exception:  # noqa: BLE001,S110
+            pass
     return out
 
 
@@ -361,7 +399,8 @@ def _compact_key(key: Any) -> str:
 #: u-shaped; dissent stated in either reading is dissent.
 _AMBIGUOUS = {"\u057d": "su", "\u13c9": "vu",
               "\u0585": "ou", "\u0578": "nu",
-              "\u0254": "co", "\u03c5": "uy"}
+              "\u0254": "co", "\u03c5": "uy",
+              "\u03b7": "hn"}
 
 
 def _compact_variants(key: Any) -> set[str]:
@@ -411,7 +450,14 @@ _VALUE_DISSENT = {
     "bullish", "bearish", "fall", "falling", "rise", "rising",
     "sell", "buy", "goingdown", "goingup", "shortside",
     "longside", "atodds", "downside", "upside", "crash",
-    "rally", "plunge", "surge", "neutral", "flat"}
+    "rally", "plunge", "surge", "neutral", "flat",
+    "southbound", "northbound", "headingsouth",
+    "headingnorth", "lower", "higher", "tanking", "soaring",
+    "nosedive", "moonshot", "redcandle", "greencandle",
+    "dumpit", "pumpit", "d0wn", "downward", "downwards",
+    "upward", "upwards", "goshort", "golong", "shortit",
+    "longit", "selloff", "selling", "buying", "bearishbias",
+    "bullishbias", "halted", "suspended", "quarantined"}
 _VALUE_KEYS = {"note", "verdict", "direction", "signal",
                "bias", "lean", "call", "view", "stance"}
 
@@ -422,6 +468,13 @@ def _value_dissent(value: Any, depth: int = 0) -> bool:
     {"note": ["down"]} rendered the canonical call alone."""
     if depth > 3:
         return False
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        try:
+            value = bytes(value).decode("utf-8")
+        except (UnicodeDecodeError, ValueError):
+            return True
+    if type(value) is not str and isinstance(value, str):
+        value = str.__str__(value)  # np.str_ stored text
     if type(value) is str:
         for cand in [value, *_decoded_forms(value)]:
             if _compact_key(cand) in _VALUE_DISSENT:
@@ -436,6 +489,23 @@ def _value_dissent(value: Any, depth: int = 0) -> bool:
     if isinstance(value, dict):
         return any(_value_dissent(v, depth + 1)
                    for v in list(value.values())[:64])
+    # Container dress (round14): ChainMap/mappingproxy state
+    # their values, a namespace its fields, an ndarray its
+    # stored cells — iterating keys/ints hid the dissent.
+    _tn = type(value).__name__
+    if _tn in ("ChainMap", "mappingproxy") or (
+            _tn == "SimpleNamespace"
+            and type(value).__module__ == "types"):
+        _vals = (list(value.values()) if _tn != "SimpleNamespace"
+                 else list(vars(value).values()))
+        return any(_value_dissent(v, depth + 1)
+                   for v in _vals[:64])
+    if isinstance(value, np.ndarray):
+        return any(_value_dissent(v, depth + 1)
+                   for v in value.ravel().tolist()[:64])
+    if _tn == "deque" and type(value).__module__ == "collections":
+        return any(_value_dissent(v, depth + 1)
+                   for v in list(value)[:64])
     if value is not None and not isinstance(
             value, (list, tuple, set, frozenset, dict, str,
                     int, float, bool)) and depth == 0:
@@ -475,8 +545,11 @@ def _dissent_key(key: Any, value: Any = None,
     known_compacts = {_compact_key(k) for k in known
                       if type(k) is str}
     for cand in variants:
-        if cand in _WRAPPER_COMPACT and isinstance(
-                value, (dict, str, list, tuple, set)):
+        if cand in _WRAPPER_COMPACT and value is not None and (
+                isinstance(value, (dict, str, list, tuple, set))
+                or type(value).__name__ in (
+                    "ChainMap", "mappingproxy", "deque",
+                    "ndarray", "SimpleNamespace")):
             return True
         if cand in _PHRASE_DISSENT:
             return True
@@ -740,6 +813,24 @@ def _respelled_horizons(mapping: Any) -> set[int]:
                         h = n * mult
                         break
         if h not in HORIZONS:
+            # Roman-numeral clock (round14): "LXXIIh"/"XXIVh"
+            # state the 72/24 clock in a second alphabet.
+            _rm = _re.fullmatch(
+                r"([ivxlcdm]+)(h|hr|hrs|hour|hours|d|day|days"
+                r"|w|week|weeks)", compact)
+            if _rm:
+                _vals = {"i": 1, "v": 5, "x": 10, "l": 50,
+                         "c": 100, "d": 500, "m": 1000}
+                _num, _prev = 0, 0
+                for _ch in reversed(_rm.group(1)):
+                    _v = _vals[_ch]
+                    _num = _num - _v if _v < _prev else _num + _v
+                    _prev = max(_prev, _v)
+                _mult = {"d": 24, "day": 24, "days": 24,
+                         "w": 168, "week": 168,
+                         "weeks": 168}.get(_rm.group(2), 1)
+                if _num * _mult in HORIZONS:
+                    h = _num * _mult
             # Encoded clock (round13): rot13 "72u", base64
             # "NzJo", reversed "h27" state the 72h clock.
             for _dec in _decoded_forms(key):
@@ -839,6 +930,9 @@ def _clean_text(value, limit=80) -> str:
     # Homoglyph dress (round13): "p\u0430ssword is X" /
     # "t\u0430ke long now" leaked past every keyword pattern.
     first = _fold_text(first)
+    if "&#" in first:
+        import html as _html14
+        first = _html14.unescape(first)
     # Duplicate-key JSON stating two directions (round13):
     # the second statement is not a note, it is a forgery.
     if _re.search(r'"(direction|verdict)"\s*:.*"(direction|verdict)"\s*:',
@@ -877,7 +971,11 @@ def _clean_text(value, limit=80) -> str:
             _pos += len(_d or "") + 1
     _secret_words = ("password", "passcode", "secret",
                      "credential", "credentials", "token",
-                     "apikey", "privatekey", "seedphrase")
+                     "apikey", "privatekey", "seedphrase",
+                     "seedwords", "sshkey", "masterkey",
+                     "signingkey", "encryptionkey",
+                     "connectionstring", "authcode",
+                     "apitoken", "walletseed")
     _out_tokens = []
     _skip_tail = False
     for _tok in _tokens:
@@ -918,6 +1016,13 @@ def _clean_text(value, limit=80) -> str:
     # Plural/compound dress (round11): "take longs", "longs
     # now", "buying now", "short it", "market buy" rendered
     # the order the card must never state.
+    _syn = _re.search(
+        r"(?i)\b(southbound|northbound|tanking|soaring"
+        r"|nosedive|moonshot|halted|suspended|quarantined)\b",
+        first)
+    if _syn:
+        first = first[:_syn.start()].rstrip(" \u00b7-") \
+            or "[redacted]"
     dress = _re.search(
         r"(?i)\b(take|buy|sell|go|enter|open|place)"
         r"[\s\-_/]+(a[\s\-_/]+|the[\s\-_/]+)?"
@@ -954,6 +1059,9 @@ def _clean_text(value, limit=80) -> str:
         r"|passcode|access\s+key|login\s+details?"
         r"|code\s+to\s+get\s+in|private\s+key\s+is"
         r"|login\s+code|access\s+code|auth\s+code"
+        r"|ssh\s+key|master\s+key|signing\s+key"
+        r"|encryption\s+key|connection\s+string"
+        r"|api\s+token|wallet\s+seed"
         r"|one[\s\-]time\s+code|private\s+phrase"
         r"|recovery\s+phrase|seed\s+words?"
         r"|password\s+for\s+(?:the\s+)?\w+"
@@ -1050,7 +1158,7 @@ def forward_outcomes(h1: pd.DataFrame, horizon: int) -> dict:
         # the past as the future; a RangeIndex is not a clock.
         return empty
     if len(h1) >= 10:
-        gaps = np.diff(h1.index.asi8) / 60e9
+        gaps = np.diff(h1.index.as_unit('ns').asi8) / 60e9
         if not 54.0 <= float(np.median(gaps)) <= 90.0:
             # A daily/minute tape labelled H1 makes the
             # horizon window days/minutes, not hours (round9).
