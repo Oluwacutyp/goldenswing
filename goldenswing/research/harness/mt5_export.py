@@ -163,7 +163,55 @@ def _encoded_secret_token(token: str) -> bool:
     return False
 
 
+def _restore_canonical() -> None:
+    """Snapshot/restore (jrnl13b): a prior callback
+    rebinding _redact_secrets to identity leaked member
+    names/source paths.  Canonical globals captured at
+    import (module foot) are restored at entry."""
+    canonical = globals().get("_CANONICAL_GLOBALS")
+    if not canonical:
+        return
+    for name, value in canonical.items():
+        if globals().get(name) is not value and \
+                globals().get(name) != value:
+            globals()[name] = dict(value) \
+                if type(value) is dict else value
+
+
 def _redact_secrets(text: str) -> str:
+    # Contact/credential shapes (jrnl13b): email, phone
+    # dress, ssh public-key line, 2fa code, Digest
+    # response, session cookie and seed-words tails.
+    text = re.sub(
+        r"(?i)\bssh-(?:ed25519|rsa|dss|ecdsa[-\w]*)"
+        r"\s+\S+(?:\s+\S+)?", "ssh-key=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bdigest\b(?=[^\n]*(?:response|username)"
+        r"\s*=)[^\n]*", "digest=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:2fa|two[- ]factor|authenticator)"
+        r"(?:\s+code)?\s*[:=]?\s*\d{4,8}\b",
+        "2fa=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bsession\s+cookie\b\s*[:=]?\s*\S+",
+        "session=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bseed\s+words?\b[^\n]*",
+        "seed words=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:phone|whatsapp|mobile|telephone|tel)"
+        r"\b\s*[:=]?\s*\+?[\d][\d\s().-]{6,}\d",
+        "phone=<redacted>", text)
+    text = re.sub(r"\+\d{10,15}\b", "<redacted>", text)
+    text = re.sub(
+        r"\+\d{1,3}(?:[\s().-]+\(?\d{2,4}\)?){2,}"
+        r"[\s().-]*\d{3,4}\b", "<redacted>", text)
+    text = re.sub(
+        r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
+        "<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(recovery|seed|backup|private)[-_ ]phrase"
+        r"\b[^\n]*", r"\1 phrase=<redacted>", text)
     folded = unicodedata.normalize("NFKD", _decode_encoded(text))
     folded = "".join(
         ch for ch in folded
@@ -262,6 +310,13 @@ def _canon_label(value: str) -> str:
     # beside "time" and "usd_spread" beside "spread_usd"
     # are the same column, never an unrelated extra.
     _twins = {"times": "time", "emit": "time",
+              # Alias duplicate headers (jrnl13b):
+              # close_price/timestamp beside close/time
+              # is a second voice, silently dropped.
+              "closeprice": "close", "openprice": "open",
+              "highprice": "high", "lowprice": "low",
+              "timestamp": "time", "datetime": "time",
+              "barclose": "close", "baropen": "open",
               "opens": "open", "highs": "high",
               "lows": "low", "closes": "close",
               "volumes": "volume", "spreads": "spread",
@@ -313,7 +368,8 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
     The timeframe is an exact token, never a glob ("*" read
     whatever file sorted last); duplicate/non-monotonic
     timestamps, negative/inf spread, and corrupt prices raise
-    instead of entering the harness as measured data."""
+    the harness as measured data."""
+    _restore_canonical()
     if not isinstance(timeframe, str) \
             or not _TIMEFRAME_RE.match(timeframe) \
             or str.__str__(timeframe) not in _TF_MINUTES:
@@ -771,3 +827,16 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
         samples.append(sample)
     samples.sort(key=lambda s: (s.decision_ts, s.sample_id))
     return samples, skipped
+
+
+# Canonical snapshot (jrnl13b) for _restore_canonical:
+# vocabularies/thresholds and the redactor/formatter
+# functions themselves, captured once at import.
+_CANONICAL_GLOBALS = {
+    _name: (dict(_value) if type(_value) is dict else _value)
+    for _name, _value in list(globals().items())
+    if (_name.isupper() or _name.startswith("_"))
+    and (type(_value) in (str, int, float, bool, tuple,
+                          frozenset, re.Pattern, dict, set)
+         or callable(_value))
+    and not _name.startswith("__")}

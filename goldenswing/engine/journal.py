@@ -37,6 +37,7 @@ import fractions
 import functools
 import hashlib
 import hmac
+import html
 import json
 import math
 import os
@@ -280,8 +281,7 @@ def _decode_encoded(text: str) -> str:
             break
         decoded = text
         if "&" in decoded:
-            decoded = decoded.replace("&amp;", "&").replace(
-                "&AMP;", "&")
+            decoded = html.unescape(decoded)
         if "%" in decoded:
             decoded = _PCT_DECODE_RE.sub(pct, decoded)
         if "&#" in decoded:
@@ -296,6 +296,114 @@ def _decode_encoded(text: str) -> str:
             break
         text = decoded
     return text
+
+
+
+# Encoded/invisible/leet dress (journal13a): b64/b32/hex
+# tokens, rot13/atbash, leet spelling, zero-width/combining
+# respelling and named entities beside a booked win booked
+# clean — the phrase/secret scan only read the plain spelling.
+# Variants are judged, never stored; honest negations keep
+# their guard in every variant.
+_ATBASH_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_ROT13_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_LEET_FOLD_TABLE = str.maketrans({**_LEET, "!": "l", "|": "l"})
+_LEET_FOLD_I_TABLE = str.maketrans(
+    {**_LEET, "1": "i", "!": "i", "|": "i"})
+_DRESS_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{12,}")
+_EXTRA_FOLD = {
+    "\u017f": "s", "\u0131": "i", "\u00f8": "o",
+    "\u0111": "d", "\u0142": "l", "\u00e6": "ae",
+    "\u0153": "oe", "\u00fe": "th"}
+
+
+def _strip_invisible(text: str) -> str:
+    if text.isascii() and text.isprintable():
+        return text
+    return "".join(
+        c for c in text
+        if c in "\t\n\r" or unicodedata.category(c)
+        not in ("Cf", "Cc", "Cs", "Mn", "Me"))
+
+
+def _decoded_token(token: str) -> list:
+    outs = []
+    if len(token) > 8192:
+        return outs
+    blobs = []
+    if len(token) >= 16 and len(token) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", token):
+        try:
+            blobs.append(bytes.fromhex(token))
+        except ValueError:
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token):
+        try:
+            blobs.append(base64.b64decode(
+                token + "=" * (-len(token) % 4),
+                validate=True))
+        except Exception:  # noqa: BLE001, S110 — not b64 dress
+            pass
+    if re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", token):
+        try:
+            blobs.append(base64.urlsafe_b64decode(
+                token + "=" * (-len(token) % 4)))
+        except Exception:  # noqa: BLE001, S110 — not b64url dress
+            pass
+    upper = token.upper()
+    if len(token) >= 16 \
+            and re.fullmatch(r"[A-Z2-7]+={0,6}", upper):
+        try:
+            blobs.append(base64.b32decode(
+                upper + "=" * (-len(upper) % 8)))
+        except Exception:  # noqa: BLE001, S110 — not b32 dress
+            pass
+    for blob in blobs:
+        try:
+            text = blob.decode("utf-8")
+        except UnicodeDecodeError:
+            text = blob.decode("latin-1")
+        if text and sum(
+                c in "\t\n\r" or 32 <= ord(c) < 127
+                for c in text) >= 0.9 * len(text):
+            outs.append(text)
+    return outs
+
+
+def _dress_variants(text: str, _depth: int = 0) -> set:
+    base = _decode_encoded(text)
+    stripped = _strip_invisible(base)
+    seeds = {text, base, stripped}
+    if not stripped.isascii():
+        seeds.add("".join(
+            _EXTRA_FOLD.get(c, c) for c in stripped))
+    variants = set(seeds)
+    for seed in seeds:
+        variants.add(seed.translate(_ROT13_TABLE))
+        variants.add(seed.translate(_ATBASH_TABLE))
+        variants.add(seed.translate(_LEET_FOLD_TABLE))
+        variants.add(seed.translate(
+            _LEET_FOLD_I_TABLE))
+    if _depth < 2:
+        tokens = set()
+        for seed in seeds:
+            tokens.update(
+                _DRESS_TOKEN_RE.findall(seed)[:32])
+            squashed = re.sub(r"\s+", "", seed)
+            if 12 <= len(squashed) <= 8192 \
+                    and squashed != seed and any(
+                        c.isdigit() or c in "+/="
+                        for c in squashed):
+                tokens.add(squashed)
+        for token in list(tokens)[:32]:
+            for decoded in _decoded_token(token):
+                variants.update(
+                    _dress_variants(decoded, _depth + 1))
+    return {v[:8192] for v in variants if v}
 
 
 _SKELETON_FOLD = str.maketrans(
@@ -423,44 +531,37 @@ _PLAIN_SECRET_RE = re.compile(
 
 
 def _secret_value_hit(text: str) -> bool:
-    """Secret VALUE dress (journal11a): percent/entity
+    """Secret VALUE dress (journal11a/13a): percent/entity
     encoded, small-caps/homoglyph, reversed bearer/basic,
-    and whole-string base64/hex encodings of a secret shape
-    are the secret, not a spelling variant of a note."""
-    decoded = _decode_encoded(text)
-    if decoded.isascii():
-        folded = decoded
-    else:
-        folded = unicodedata.normalize(
-            "NFKC", decoded).translate(_SKELETON_FOLD)
-    variants = {text, decoded, folded}
-    stripped = text.strip()
-    if 16 <= len(stripped) <= 8192:
-        if len(stripped) % 4 == 0 and re.fullmatch(
-                r"[A-Za-z0-9+/]+={0,2}", stripped):
-            try:
-                variants.add(base64.b64decode(
-                    stripped, validate=True).decode("latin-1"))
-            except Exception:  # noqa: BLE001, S110 — not base64 dress
-                pass
-        if len(stripped) % 2 == 0 and re.fullmatch(
-                r"[0-9a-fA-F]+", stripped):
-            try:
-                variants.add(bytes.fromhex(
-                    stripped).decode("latin-1"))
-            except Exception:  # noqa: BLE001, S110 — not hex dress
-                pass
-    if any(_SECRET_VALUE_RE.search(v)
-           or _SECRET_VALUE_CI_RE.search(v)
-           or _PLAIN_SECRET_RE.search(v) for v in variants):
+    whole/embedded base64/base32/hex, rot13/atbash, leet and
+    invisible respellings of a secret shape are the secret,
+    not a spelling variant of a note."""
+    variants = set()
+    for variant in _dress_variants(text):
+        variants.add(variant)
+        if not variant.isascii():
+            variants.add("".join(
+                _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
+                for c in unicodedata.normalize(
+                    "NFKC", variant)))
+    markers = ("bearer", "basic", "sk-", "sk_", "akia",
+               "ghp_", "xox", "eyj", "begin", "://",
+               "recovery", "seed", "backup", "restore",
+               "mnemonic", "passphrase", "passcode", "cvv",
+               "cvc", "iban", "otp", "one")
+    if any(any(marker in v.casefold() for marker in markers)
+           and (_SECRET_VALUE_RE.search(v)
+                or _SECRET_VALUE_CI_RE.search(v)
+                or _PLAIN_SECRET_RE.search(v))
+           for v in variants):
         return True
     # Reversed dress: only the bearer/basic shape reversed is
     # unambiguous enough to refuse on.
     return any(
         re.search(r"(?:Bearer|Basic)\s+\S+", v)
         or _SECRET_VALUE_CI_RE.search(v)
-        for v in (decoded[::-1], folded[::-1]))
-
+        for v in variants
+        for v in (v[::-1],))
 
 
 # Outcome-voice dissent (journal11a): outcome/result/verdict
@@ -479,11 +580,12 @@ _OUTCOME_VOICE_KEYS = {
 _WIN_WORDS = {
     "win", "won", "winner", "profit", "profitable", "tp",
     "takeprofit", "targethit", "success", "successful",
-    "positive", "gain", "gains",
+    "positive", "gain", "gains", "green", "lossless",
 }
 _LOSS_WORDS = {
     "loss", "lost", "loser", "sl", "stoploss", "stoppedout",
-    "failure", "failed", "negative", "losing",
+    "failure", "failed", "negative", "losing", "red",
+    "unprofitable", "winless", "profitless",
 }
 _BE_WORDS = {
     "breakeven", "be", "scratch", "flat", "neutral", "draw",
@@ -525,6 +627,14 @@ _PHRASE_LOSS = (
     ("stop", "hit"), ("stopped", "out"),
     ("order", "cancelled"), ("order", "canceled"),
     ("fill", "failed"), ("execution", "failed"),
+    # Dressed losses (journal13a): sl/target-missed/red
+    # sentences beside a booked win.
+    ("sl", "hit"), ("target", "missed"),
+    ("missed", "target"), ("tp", "missed"),
+    ("no", "profit"), ("closed", "red"),
+    ("ended", "red"), ("in", "the", "red"),
+    ("took", "a", "loss"), ("took", "the", "loss"),
+    ("trade", "failed"), ("a", "loss"),
 )
 _PHRASE_WIN = (
     ("made", "money"), ("trade", "won"), ("won", "the", "trade"),
@@ -532,6 +642,8 @@ _PHRASE_WIN = (
     ("target", "was", "hit"), ("target", "hit"),
     ("take", "profit", "hit"), ("closed", "in", "profit"),
     ("ended", "in", "profit"),
+    ("closed", "green"), ("in", "the", "green"),
+    ("took", "profit"), ("a", "win"),
 )
 # Affix/currency/number twins (journal12a): outcome_usd,
 # verdict2, usd_outcome, gold_verdict and pnl_xau beside the
@@ -606,18 +718,20 @@ def _phrase_polarities_cached(stored, loss, win):
     return frozenset(_phrase_polarities_uncached(stored))
 
 
-def _phrase_polarities_uncached(stored) -> set:
+def _phrase_scan_one(stored) -> set:
     decoded = _decode_encoded(stored)
     folded = decoded if decoded.isascii() else \
         unicodedata.normalize("NFKC", decoded)
     if not folded.isascii():
-        # Confusable/small-caps tables key only non-ASCII;
-        # the per-char join is the identity on ASCII.
         folded = "".join(
             _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
             for c in folded)
+    folded = _strip_invisible(folded)
+    if not folded.isascii():
+        folded = "".join(
+            _EXTRA_FOLD.get(c, c) for c in folded)
     folded = folded.casefold().replace("n't", " not") \
-        .replace("’", "'").replace("'", "")
+        .replace("\u2019", "'").replace("'", "")
     found = set()
     # Phrases live inside one sentence/line.
     for segment in re.split(r"[.\n;:!?()\[\]]+", folded):
@@ -632,10 +746,6 @@ def _phrase_polarities_uncached(stored) -> set:
                 for i in range(len(words) - width + 1):
                     if tuple(words[i:i + width]) != phrase:
                         continue
-                    # A negated dissent ("did not lose
-                    # money", "stop not hit" shapes) stands
-                    # honest; phrases that carry their own
-                    # negation are the dissent itself.
                     if phrase[0] not in ("not", "never", "no") \
                             and any(w in ("not", "never", "no")
                                     for w in
@@ -645,23 +755,72 @@ def _phrase_polarities_uncached(stored) -> set:
     return found
 
 
+def _phrase_polarities_uncached(stored) -> set:
+    found = set()
+    for variant in _dress_variants(stored):
+        found.update(_phrase_scan_one(variant))
+        if len(found) > 1:
+            break
+    return found
+
+
+def _voice_polarities(value) -> set:
+    """Every polarity a voice slot claims (journal13a):
+    dressed/multiword/encoded spellings, numeric and bool
+    voices, and str-subclass stored values beside the exact
+    field are the same verdict slot."""
+    if isinstance(value, bool):
+        return {1 if value else -1}
+    if isinstance(value, (int, float, decimal.Decimal,
+                          fractions.Fraction, complex)) \
+            or type(value).__module__ in (
+                "decimal", "fractions", "numpy"):
+        sign = _econ_sign(value)
+        return {sign} if sign is not None else set()
+    if not isinstance(value, str):
+        return set()
+    text = str.__str__(value)[:8192]
+    found = set(_phrase_polarities(text))
+    sign = _econ_sign(text)
+    if sign is not None and re.fullmatch(
+            r"[\s($\u20ac\u00a3\u00a5+-]*[0-9][0-9,._eE+-]*"
+            r"[\s)%rR$\u20ac\u00a3\u00a5a-zA-Z]*", text):
+        found.add(sign)
+    for variant in _dress_variants(text):
+        word = re.sub(r"[^a-z0-9]", "", _skeleton(variant))
+        if word in _WIN_WORDS:
+            found.add(1)
+        elif word in _LOSS_WORDS:
+            found.add(-1)
+        elif word in _BE_WORDS:
+            found.add(0)
+        words = re.findall(
+            r"[a-z]+",
+            _strip_invisible(variant).casefold().translate(
+                _LEET_FOLD_TABLE))
+        for idx, item in enumerate(words):
+            base = 1 if item in _WIN_WORDS else \
+                -1 if item in _LOSS_WORDS else \
+                0 if item in _BE_WORDS else None
+            if base in (1, -1) and idx and words[idx - 1] \
+                    in ("not", "never", "no", "non"):
+                base = -base
+            if base is not None:
+                found.add(base)
+    return found
+
+
 def _voice_polarity(value):
-    if type(value) is not str:
-        return None
-    word = _skeleton(value)
-    if word in _WIN_WORDS:
-        return 1
-    if word in _LOSS_WORDS:
-        return -1
-    if word in _BE_WORDS:
-        return 0
-    return None
+    found = _voice_polarities(value)
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def _econ_sign(value):
-    # Sign without float() (journal12a): a huge-int pnl
-    # crashed dissent untyped (float overflow) and a
-    # Decimal / "1e400" string twin hid its sign entirely.
+    # Sign without float() (journal12a/13a): huge-int,
+    # Decimal/Fraction hairs, complex, numpy and dressed
+    # money strings ("-$50", "(50)", unicode minus, "-1.5R",
+    # a voice word in the econ slot) hid their sign beside a
+    # booked win.
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -672,27 +831,69 @@ def _econ_sign(value):
         if not math.isfinite(number):
             return None
         return (number > 0) - (number < 0)
-    if type(value).__module__ == "decimal":
+    if isinstance(value, decimal.Decimal) \
+            or type(value).__module__ == "decimal":
         try:
-            if not value.is_finite():
+            stored = decimal.Decimal(
+                decimal.Decimal.__str__(value))
+            if not stored.is_finite():
                 return None
-            return (value > 0) - (value < 0)
+            return (stored > 0) - (stored < 0)
         except Exception:  # noqa: BLE001 — degenerate dress
             return None
-    if type(value) is str and len(value) <= 64:
-        text = value.strip()
+    if isinstance(value, fractions.Fraction) \
+            or type(value).__module__ == "fractions":
         try:
-            number = float(text)
-        except ValueError:
+            numerator = fractions.Fraction.numerator.__get__(
+                value)
+            exact = int.__int__(numerator)
+            return (exact > 0) - (exact < 0)
+        except Exception:  # noqa: BLE001 — degenerate dress
             return None
-        if math.isfinite(number):
-            return (number > 0) - (number < 0)
-        # Overflow spelling ("1e400"): the sign is still
-        # readable from the mantissa.
-        match = re.fullmatch(
-            r"([+-]?)(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+", text)
-        if match and any(c in "123456789" for c in text):
-            return -1 if match.group(1) == "-" else 1
+    if type(value) is complex:
+        if value.imag != 0 or not math.isfinite(value.real):
+            return None
+        return (value.real > 0) - (value.real < 0)
+    if type(value).__module__ == "numpy":
+        try:
+            number = float(value)
+        except Exception:  # noqa: BLE001 — degenerate dress
+            return None
+        if not math.isfinite(number):
+            return None
+        return (number > 0) - (number < 0)
+    if isinstance(value, str) and len(value) <= 128:
+        text = str.__str__(value).strip()
+        word = re.sub(r"[^a-z0-9]", "", _skeleton(text))
+        if word in _WIN_WORDS:
+            return 1
+        if word in _LOSS_WORDS:
+            return -1
+        if word in _BE_WORDS:
+            return 0
+        negative = False
+        if text.startswith("(") and text.endswith(")"):
+            negative = True
+            text = text[1:-1].strip()
+        text = text.replace("\u2212", "-").replace(",", "")
+        text = re.sub(
+            r"(?i)\b(?:usd|eur|gbp|jpy|xau|gold)\b", "",
+            text)
+        text = re.sub(r"[$\u20ac\u00a3\u00a5]", "", text)
+        text = text.strip()
+        if text.endswith("-"):
+            negative = True
+            text = text[:-1].strip()
+        text = re.sub(r"(?i)[r%]$", "", text.strip())
+        text = text.strip(" \t$\u20ac\u00a3\u00a5")
+        if not re.fullmatch(
+                r"[+-]?(?:\d+\.?\d*|\.\d+)"
+                r"(?:[eE][+-]?\d+)?", text):
+            return None
+        if not any(c in "123456789" for c in text):
+            return 0
+        sign = -1 if text.startswith("-") else 1
+        return -sign if negative else sign
     return None
 
 
@@ -726,9 +927,9 @@ def _dissent_polarities(data):
                     phrases.update(_phrase_polarities(key))
                     kind = _voice_key_kind(_skeleton(key))
                     if kind == "voice":
-                        polarity = _voice_polarity(value)
-                        if polarity is not None:
-                            voices.add(polarity)
+                        polarities = _voice_polarities(value)
+                        if polarities:
+                            voices.update(polarities)
                         elif isinstance(value, str):
                             # The voice slot itself in prose
                             # ("outcome": "trade lost money")
@@ -853,6 +1054,12 @@ def _is_secret_key_uncached(key: str) -> bool:
         return True
     # Reversed vocabulary (journal10a): "nekot" / "terces" /
     # "drowssap" beside the honest field are the same word.
+    for dressed in (squashed.translate(_ROT13_TABLE),
+                    squashed.translate(_ATBASH_TABLE)):
+        if dressed in _SECRET_KEY_EXACT or any(
+                marker in dressed
+                for marker in _SECRET_KEY_MARKERS):
+            return True
     reversed_key = squashed[::-1]
     if reversed_key in _SECRET_KEY_EXACT or any(
             marker in reversed_key
@@ -1412,6 +1619,45 @@ def decode_frame(buf: bytes, offset: int):
     }, offset + total
 
 
+
+def _fn_pin(fn):
+    """Code/defaults/closure pin (journal13a): rebinding a
+    helper's __code__ or __defaults__ kept its identity, so
+    identity pins booked the next record clean."""
+    closure = []
+    for cell in fn.__closure__ or ():
+        try:
+            closure.append((True, copy.deepcopy(
+                cell.cell_contents)))
+        except ValueError:
+            closure.append((False, None))
+    defaults = fn.__defaults__
+    kwdefaults = fn.__kwdefaults__
+    if defaults and any(isinstance(v, (list, dict, set))
+                        for v in defaults):
+        defaults = copy.deepcopy(defaults)
+    if kwdefaults and any(
+            isinstance(v, (list, dict, set))
+            for v in kwdefaults.values()):
+        kwdefaults = copy.deepcopy(kwdefaults)
+    return (fn, fn.__code__, defaults, kwdefaults,
+            tuple(closure))
+
+
+def _fn_restore(pin) -> None:
+    fn, code, defaults, kwdefaults, closure = pin
+    fn.__code__ = code
+    fn.__defaults__ = copy.deepcopy(defaults)
+    fn.__kwdefaults__ = copy.deepcopy(kwdefaults)
+    for cell, (filled, value) in zip(
+            fn.__closure__ or (), closure):
+        if filled:
+            try:
+                cell.cell_contents = copy.deepcopy(value)
+            except ValueError:
+                pass
+
+
 class FencedAuthority:
     """Current fenced authority (epoch/term/leader/token_version)."""
 
@@ -1493,6 +1739,87 @@ class FencedAuthority:
                 token.encode("utf-8", "surrogatepass"),
                 expected.encode("ascii")):
             raise FencingError("fencing token HMAC mismatch")
+
+
+
+_JOURNAL_FN_NAMES = (
+    "_exact_int", "_has_surrogate", "_has_format_char",
+    "_has_small_caps", "_has_confusable", "_decode_encoded",
+    "_strip_invisible", "_decoded_token", "_dress_variants",
+    "_skeleton", "_skeleton_uncached", "_secret_value_hit",
+    "_strip_affixes", "_strip_affixes_uncached",
+    "_voice_key_kind", "_phrase_polarities",
+    "_phrase_polarities_uncached", "_phrase_scan_one",
+    "_voice_polarities", "_voice_polarity", "_econ_sign",
+    "_dissent_polarities", "_dissent_error", "_key_segments",
+    "_is_secret_key", "_is_secret_key_uncached",
+    "_redact_secret_value", "_check_leader_id",
+    "_canonical_key", "fencing_token", "_check_str_keys",
+    "_freeze_data", "_thaw_data", "_snapshot_data",
+    "payload_hash", "_parse_payload", "_crc", "encode_frame",
+    "decode_frame", "_fn_pin", "_fn_restore",
+    "_extra_pins", "_restore_extra_pins")
+_JOURNAL_TABLE_NAMES = (
+    "_SKELETON_FOLD", "_LEET_TABLE", "_SKELETON_DROP",
+    "_ATBASH_TABLE", "_ROT13_TABLE", "_LEET_FOLD_TABLE",
+    "_LEET_FOLD_I_TABLE",
+    "_EXTRA_FOLD")
+_JOURNAL_RE_NAMES = (
+    "_SURROGATE_RE", "_ASCII_FORMAT_RE", "_PCT_DECODE_RE",
+    "_ENT_DECODE_RE", "_ESC_U_DECODE_RE", "_ESC_X_DECODE_RE",
+    "_CAMEL_SPLIT_RE", "_SEGMENT_RE", "_DRESS_TOKEN_RE")
+
+
+def _extra_pins():
+    """Code/defaults/table/regex pins (journal13a)."""
+    g = globals()
+    return (
+        tuple((name, g[name], dict(g[name]))
+              for name in _JOURNAL_TABLE_NAMES),
+        tuple((name, g[name]) for name in _JOURNAL_RE_NAMES),
+        tuple((name, _fn_pin(g[name]))
+              for name in _JOURNAL_FN_NAMES),
+        tuple((cls, name, getattr(cls, name),
+               _fn_pin(getattr(cls, name)))
+              for cls in (FencedAuthority,
+                          DeterministicJournal)
+              for name in sorted(vars(cls))
+              if callable(vars(cls)[name])),
+        html, html.unescape, base64.b64decode,
+        base64.urlsafe_b64decode, base64.b32decode)
+
+
+def _restore_extra_pins(extra) -> None:
+    global html
+    tables, regexes, fn_pins, class_pins, html_mod, \
+        unescape, b64decode, urlsafe, b32decode = extra
+    g = globals()
+    for name, table, saved in tables:
+        table.clear()
+        table.update(saved)
+        g[name] = table
+    for name, pattern in regexes:
+        g[name] = pattern
+    for name, pin in fn_pins:
+        g[name] = pin[0]
+        _fn_restore(pin)
+    for cls, name, fn, pin in class_pins:
+        setattr(cls, name, fn)
+        _fn_restore(pin)
+    html = html_mod
+    html.unescape = unescape
+    base64.b64decode = b64decode
+    base64.urlsafe_b64decode = urlsafe
+    base64.b32decode = b32decode
+    # Memo caches poisoned under flipped vocab (journal13a):
+    # restoring the vocab alone left the poisoned verdict.
+    for cached in (_skeleton_cached, _strip_affixes_cached,
+                   _phrase_polarities_cached,
+                   _is_secret_key_cached):
+        try:
+            cached.cache_clear()
+        except Exception:  # noqa: BLE001, S110 — cache dress
+            pass
 
 
 class DeterministicJournal:
@@ -1892,7 +2219,7 @@ class DeterministicJournal:
             _PHRASE_WIN, _AFFIX_WORDS, _PLAIN_SECRET_RE,
             _voice_polarity, _econ_sign, _dissent_polarities,
             _phrase_polarities, _strip_affixes,
-            _voice_key_kind,)
+            _voice_key_kind, _extra_pins())
 
     def _check_pins(self, pins_before) -> None:
         try:
@@ -1935,7 +2262,7 @@ class DeterministicJournal:
          econ_keys, wrapper_keys, phrase_loss, phrase_win,
          affix_words, plain_secret_re, voice_polarity,
          econ_sign, dissent_polarities, phrase_polarities,
-         strip_affixes, voice_key_kind) = pins_before[28:]
+         strip_affixes, voice_key_kind) = pins_before[28:-1]
         _PHRASE_LOSS, _PHRASE_WIN = phrase_loss, phrase_win
         _AFFIX_WORDS = affix_words
         _PLAIN_SECRET_RE = plain_secret_re
@@ -1998,6 +2325,7 @@ class DeterministicJournal:
             (authority.epoch, authority.term,
              authority.leader_id, authority.token_version,
              authority.secret) = auth_fields
+        _restore_extra_pins(pins_before[-1])
 
     def append_batch(self, items: list[dict]) -> list[dict]:
         """Append a batch with ONE fsync (group commit)."""

@@ -302,22 +302,43 @@ _PHRASE_DISSENT_RE = re.compile(
 
 
 def _phrase_dissent(value) -> bool:
+    # Encoded dress (jrnl13b): base64/hex phrase, camelCase,
+    # leet, underscored and bytes dissent beside a booked
+    # win minted 100% — the sentence is the sentence in
+    # every dress.  Negations still match no pattern.
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "replace")
     if not isinstance(value, str):
         return False
     stored = str.__str__(value)
-    # perf22b: row values repeat per row; pure memo.  The
-    # pattern object rides the key: a rebind misses exactly.
     if len(stored) <= 256:
         return _phrase_dissent_cached(
             stored, _PHRASE_DISSENT_RE)
-    text = _canon(stored).replace("'", "")
-    return bool(_PHRASE_DISSENT_RE.search(text))
+    return _phrase_dissent_uncached(stored)
+
+
+def _phrase_dissent_uncached(stored: str) -> bool:
+    readings = [stored]
+    readings.append(re.sub(
+        r"(?<=[a-z0-9])(?=[A-Z])", " ", stored))
+    readings.extend(_encoded_variants(stored.strip()))
+    for tok in stored.split():
+        readings.extend(_encoded_variants(tok))
+    for reading in readings:
+        text = _canon(reading.replace("_", " ")
+                      .replace("-", " ")).replace("'", "")
+        for folded in (text, text.translate(_LEET),
+                       text.translate(str.maketrans({
+                           "0": "o", "1": "i", "3": "e",
+                           "4": "a", "5": "s", "7": "t"}))):
+            if _PHRASE_DISSENT_RE.search(folded):
+                return True
+    return False
 
 
 @functools.lru_cache(maxsize=8192)
 def _phrase_dissent_cached(stored, pattern) -> bool:
-    return bool(pattern.search(
-        _canon(stored).replace("'", "")))
+    return _phrase_dissent_uncached(stored)
 
 
 def _population_of(row: dict):
@@ -448,6 +469,37 @@ def _redact_secrets(text: str) -> str:
     """Secret spellings in any dress: space form, leet /
     homoglyph keyword, "Authorization Basic X" (jrnl8b);
     provider/id/URL shapes too (tg9c)."""
+    # Contact/credential shapes (jrnl13b): email, phone
+    # dress, ssh public-key line, 2fa code, Digest
+    # response, session cookie and seed-words tails rode
+    # recaps/exports verbatim beside the label redactors.
+    text = re.sub(
+        r"(?i)\bssh-(?:ed25519|rsa|dss|ecdsa[-\w]*)"
+        r"\s+\S+(?:\s+\S+)?", "ssh-key=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bdigest\b(?=[^\n]*(?:response|username)"
+        r"\s*=)[^\n]*", "digest=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:2fa|two[- ]factor|authenticator)"
+        r"(?:\s+code)?\s*[:=]?\s*\d{4,8}\b",
+        "2fa=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bsession\s+cookie\b\s*[:=]?\s*\S+",
+        "session=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bseed\s+words?\b[^\n]*",
+        "seed words=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:phone|whatsapp|mobile|telephone|tel)"
+        r"\b\s*[:=]?\s*\+?[\d][\d\s().-]{6,}\d",
+        "phone=<redacted>", text)
+    text = re.sub(r"\+\d{10,15}\b", "<redacted>", text)
+    text = re.sub(
+        r"\+\d{1,3}(?:[\s().-]+\(?\d{2,4}\)?){2,}"
+        r"[\s().-]*\d{3,4}\b", "<redacted>", text)
+    text = re.sub(
+        r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
+        "<redacted>", text)
     # Percent-encoded separator dress ("token%20X", jrnl9b).
     if "%" in text:
         text = _PCT_SEP_RE.sub(" ", text)
@@ -801,8 +853,48 @@ def _unbooked_row(row: dict) -> bool:
         return True
     if _authority_fields(row):
         return True
+    # Dressed-loss synonyms (jrnl13b): win/is_win/
+    # profitable/green/healthy/passed/success/counted=
+    # False, verdict="L"/"\U0001f4c9", outcome=-1 beside a
+    # booked win minted 100%; agreeing mirrors stand.
+    _sign13 = _finite(row.get("r_net"))
+    if _sign13 is None or abs(_sign13) < 0.005:
+        _sign13 = _finite(row.get("pnl_money"))
+    for _k, _v in dict.items(row):
+        if not isinstance(_k, str):
+            continue
+        _sq = re.sub(r"[^a-z0-9]", "",
+                     _canon(str.__str__(_k)))
+        if _sq in ("win", "iswin", "profitable", "green",
+                   "healthy", "passed", "success",
+                   "counted") and (
+                _v is False or (type(_v) in (int, float)
+                                and _v == 0)):
+            return True
+        if _sq in ("verdict", "outcome", "result",
+                   "status", "grade", "call") \
+                and _sign13 is not None \
+                and abs(_sign13) >= 0.005:
+            if type(_v) in (int, float) and (
+                    _v < 0) != (_sign13 < 0) and _v != 0:
+                return True
+            if isinstance(_v, (str, bytes, bytearray)):
+                _vt = (bytes(_v).decode("utf-8", "replace")
+                       if isinstance(_v, (bytes, bytearray))
+                       else str.__str__(_v)).strip()
+                if _vt in ("\U0001f4c9", "\U0001f534") \
+                        and _sign13 > 0:
+                    return True
+                if _vt in ("\U0001f4c8", "\U0001f7e2") \
+                        and _sign13 < 0:
+                    return True
+                if _vt.casefold() == "l" and _sign13 > 0:
+                    return True
+                if _vt.casefold() == "w" and _sign13 < 0:
+                    return True
     for _k, _v in row.items():
-        if isinstance(_k, str) and isinstance(_v, str) \
+        if isinstance(_k, str) and isinstance(
+                _v, (str, bytes, bytearray)) \
                 and _k not in ("playbook", "symbol",
                                "instrument", "alert_id"):
             # Phrase dissent in any prose slot (jrnl12b),
@@ -3410,8 +3502,13 @@ def build_report_file(journal: TradeJournal, *,
 _CANONICAL_GLOBALS = {
     _name: _value for _name, _value in list(globals().items())
     if (_name.isupper() or _name.startswith("_"))
-    and type(_value) in (str, int, float, bool, tuple,
+    and (type(_value) in (str, int, float, bool, tuple,
                          frozenset, re.Pattern, dict)
+         # jrnl13b: the redactor/formatter functions
+         # themselves are canonical — a callback
+         # rebinding _redact_secrets to identity leaked
+         # every later recap/export.
+         or callable(_value))
     and _name not in ("_KNOWN_SQ_CACHE",)
     and not _name.startswith("__")}
 _CANONICAL_GLOBALS = {

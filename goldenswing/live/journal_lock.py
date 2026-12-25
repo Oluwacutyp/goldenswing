@@ -31,6 +31,8 @@ Contract:
 from __future__ import annotations
 
 import base64
+import collections
+import collections.abc
 import datetime
 import decimal
 import errno
@@ -70,6 +72,32 @@ _CONFUSABLES = {
     "\u03b1": "a", "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
     "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
     "\u03c5": "u", "\u03c7": "x", "\u03c9": "w", "\u03b2": "b",
+    # Armenian/Cherokee/Canadian/IPA twins (journal13c):
+    # "tr\u0561de lost" beside a booked win read clean.
+    "\u0561": "a", "\u0565": "e", "\u0578": "o",
+    "\u057d": "s", "\u0581": "g", "\u0582": "n",
+    "\u0531": "a", "\u0548": "o", "\u13aa": "a",
+    "\u13a0": "d", "\u13ac": "g", "\u13c0": "g",
+    "\u13c2": "h", "\u13c5": "b", "\u13ce": "s",
+    "\u13d2": "r", "\u13d4": "w", "\u13da": "s",
+    "\u13e2": "p", "\u13e4": "g", "\u13ec": "o",
+    "\u13f3": "y", "\u13f4": "b", "\u1438": "p",
+    "\u142f": "e", "\u1431": "i", "\u145e": "t",
+    "\u1460": "o", "\u1455": "c", "\u146d": "p",
+    "\u148b": "r", "\u1490": "d", "\u14c0": "n",
+    "\u14c2": "i", "\u14c4": "o", "\u14c7": "l",
+    "\u14ed": "s", "\u14f0": "i", "\u14f1": "o",
+    "\u14f4": "s", "\u1516": "s", "\u152d": "y",
+    "\u154b": "r", "\u154c": "r", "\u1555": "u",
+    "\u1557": "u", "\u0251": "a", "\u0254": "o",
+    "\u025b": "e", "\u026a": "i", "\u0262": "g",
+    "\u029c": "h", "\u0299": "b", "\u029f": "l",
+    "\u0274": "n", "\u0280": "r", "\u028f": "y",
+    "\u2c81": "a", "\u2c83": "b", "\u2c89": "e",
+    "\u2c8f": "h", "\u2c95": "k", "\u2c97": "l",
+    "\u2c99": "m", "\u2c9b": "n", "\u2c9f": "o",
+    "\u2ca3": "p", "\u2ca5": "c", "\u2ca7": "t",
+    "\u2ca9": "y", "\u2cad": "x", "\u2cb1": "w",
     "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0397": "H",
     "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
     "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
@@ -116,6 +144,12 @@ def _decode_encoded(text: str) -> str:
     # exact field downstream, while one pass left it a second
     # identity beside the honest field.  Bounded; every pass
     # that changes the text shortens it.
+    # Tag-char dress (journal13c): U+E0074.. spells ASCII
+    # invisibly; decode, never strip to nothing.
+    text = "".join(
+        chr(ord(c) - 0xE0000)
+        if 0xE0020 <= ord(c) <= 0xE007E else c
+        for c in text)
     for _ in range(8):
         if "%" not in text and "&" not in text \
                 and "\\" not in text:
@@ -233,7 +267,13 @@ _PLAIN_SECRET_RE = re.compile(
     r"|\b[A-Z]{2}\d{2}(?: [A-Z0-9]{4}){3,}"
     r"(?: [A-Z0-9]{1,3})?\b"
     r"|\b(?:otp|one[ _-]?time(?:[ _-]?code)?)"
-    r"(?:[ _-]?code)?\b\s*(?:[:=]|is)?\s*\d{4,8}\b")
+    r"(?:[ _-]?code)?\b\s*(?:[:=]|is)?\s*\d{4,8}\b"
+    # Bare label dress (journal13c): "password=<v>" in a
+    # note (or its base64) persisted beside redacted keys;
+    # the <redacted> placeholder and token_count stand.
+    r"|(?<![A-Za-z0-9])(?:password|passwd|pwd|secret|"
+    r"(?<!fencing_)token)\s*[:=]\s*"
+    r"(?!<redacted>|\[redacted\])\S+")
 
 
 def _secret_value_hit(text: str) -> bool:
@@ -249,6 +289,22 @@ def _secret_value_hit(text: str) -> bool:
             _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
             for c in unicodedata.normalize("NFKC", decoded))
     variants = {text, decoded, folded}
+    # Leet / separator-spaced / reversed-label dress
+    # (journal13c): "p@ssw0rd:", "p a s s w o r d:" and
+    # "drowssap:" persisted verbatim.
+    _leet_table = str.maketrans({
+        "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+        "7": "t", "@": "a", "$": "s", "!": "i"})
+    variants.add(folded.translate(_leet_table))
+    if re.search(r"(?:[A-Za-z][ _\-./]){3,}[A-Za-z]", folded):
+        variants.add(re.sub(
+            r"(?<=[A-Za-z])[ _\-./](?=[A-Za-z])", "",
+            folded))
+        variants.add(folded.replace(".", ""))
+    if re.search(r"[A-Za-z]{4,}\s*[:=]", folded):
+        variants.add(re.sub(
+            r"[A-Za-z]{4,}",
+            lambda m: m.group(0)[::-1], folded))
     stripped = text.strip()
     if 16 <= len(stripped) <= 8192:
         if len(stripped) % 4 == 0 and re.fullmatch(
@@ -390,19 +446,25 @@ def _voice_key_kind(skeleton: str):
     return None
 
 
-def _phrase_polarities(text) -> set:
-    """Loss/win sentence polarities in one string."""
-    if not isinstance(text, str):
-        return set()
-    stored = str.__str__(text)[:8192]
-    decoded = _decode_encoded(stored)
-    folded = decoded if decoded.isascii() else \
-        unicodedata.normalize("NFKC", decoded)
-    folded = "".join(
-        _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
-        for c in folded)
-    folded = folded.casefold().replace("n't", " not") \
-        .replace("’", "'").replace("'", "")
+_ROT13_JL = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH_JL = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+# Dress words of the phrase vocabulary (journal13c): a
+# reversed/rot13/atbash phrase word triggers the variant
+# scan; honest prose pays nothing.
+_PHRASE_DRESS_WORDS = frozenset(
+    form
+    for phrase in _PHRASE_LOSS + _PHRASE_WIN
+    for word in phrase
+    for form in (word[::-1],
+                 word.translate(_ROT13_JL),
+                 word.translate(_ATBASH_JL)))
+
+
+def _phrase_scan(folded: str) -> set:
     found = set()
     # Phrases live inside one sentence/line.
     for segment in re.split(r"[.\n;:!?()\[\]]+", folded):
@@ -427,6 +489,71 @@ def _phrase_polarities(text) -> set:
                                     words[max(0, i - 2):i]):
                         continue
                     found.add(polarity)
+    return found
+
+
+def _phrase_polarities(text) -> set:
+    """Loss/win sentence polarities in one string."""
+    if not isinstance(text, str):
+        return set()
+    stored = str.__str__(text)[:8192]
+    decoded = _decode_encoded(stored)
+    # Camel dress (journal13c): "tradeLostMoney" is the
+    # sentence with its spaces eaten.
+    decoded = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", decoded)
+    folded = decoded if decoded.isascii() else \
+        unicodedata.normalize("NFKC", decoded)
+    folded = "".join(
+        _CONFUSABLES.get(c, _SMALL_CAPS.get(c, c))
+        for c in folded)
+    folded = folded.casefold().replace("n't", " not") \
+        .replace("\u2019", "'").replace("'", "")
+    found = _phrase_scan(folded)
+    if len(folded) > 4096:
+        return found
+    # Encoded dress (journal13c): leet, separator-spaced,
+    # reversed, rot13/atbash and base64 phrases beside a
+    # booked win read as honest notes.
+    variants = []
+    if re.search(r"[a-z][0-9@$][a-z]|[0-9@$][a-z]", folded):
+        for one in ("l", "i"):
+            variants.append(folded.translate(str.maketrans({
+                "0": "o", "1": one, "3": "e", "4": "a",
+                "5": "s", "7": "t", "@": "a", "$": "s"})))
+    if re.search(r"(?:[a-z][ _.\-/]){2,}[a-z]", folded):
+        variants.append(re.sub(
+            r"(?:[a-z][ _.\-/]){2,}[a-z]",
+            lambda m: re.sub(r"[ _.\-/]", "", m.group(0)),
+            folded))
+    words = set(re.findall(r"[a-z]+", folded))
+    if words & _PHRASE_DRESS_WORDS:
+        variants += [folded[::-1],
+                     folded.translate(_ROT13_JL),
+                     folded.translate(_ATBASH_JL)]
+    for token in re.findall(r"[A-Za-z0-9+/=]{12,}", stored):
+        try:
+            plain = base64.b64decode(
+                token + "=" * (-len(token) % 4),
+                validate=False).decode("utf-8")
+        except Exception:  # noqa: BLE001, S112 — not base64
+            continue
+        if plain.isprintable():
+            variants.append(plain.casefold())
+    for variant in variants:
+        found |= _phrase_scan(variant)
+    # Separator-spaced squashed phrase (journal13c):
+    # "t r a d e l o s t" joins to one word.  Negated
+    # squashes ("didnotlosemoney") are guarded.
+    squashed = re.sub(r"[^a-z]", "", folded)
+    for phrases, polarity in ((_PHRASE_LOSS, -1),
+                              (_PHRASE_WIN, 1)):
+        for phrase in phrases:
+            joined = "".join(phrase)
+            if joined in squashed and not any(
+                    neg + joined in squashed
+                    for neg in ("not", "never", "didnot",
+                                "dont")):
+                found.add(polarity)
     return found
 
 
@@ -502,11 +629,25 @@ def _dissent_polarities(data):
         if isinstance(node, str):
             phrases.update(_phrase_polarities(node))
             return
-        if isinstance(node, dict):
+        if isinstance(node, dict) or (
+                hasattr(node, "items")
+                and hasattr(node, "__getitem__")
+                and not isinstance(node, (list, tuple, set,
+                                          frozenset, str,
+                                          bytes))):
+            # Mapping dress (journal13c): dissent inside a
+            # UserDict/ChainMap/mappingproxy nulled whole.
             if id(node) in seen:
                 return
             seen.add(id(node))
-            for key, value in list(dict.items(node)):
+            try:
+                items = list(dict.items(node)) \
+                    if isinstance(node, dict) \
+                    else list(node.items())
+            except Exception:  # noqa: BLE001 — unreadable
+                unreadable[0] = True
+                return
+            for key, value in items:
                 if isinstance(key, str):
                     phrases.update(_phrase_polarities(key))
                     kind = _voice_key_kind(_skeleton(key))
@@ -545,6 +686,25 @@ def _dissent_polarities(data):
                 return
             for sub in stored:
                 scan(sub, depth + 1)
+            return
+        if isinstance(node, collections.deque):
+            for sub in collections.deque.__iter__(node):
+                scan(sub, depth + 1)
+            return
+        if hasattr(node, "__iter__") \
+                and not isinstance(node, (str, bytes,
+                                          bytearray)):
+            # Iterable dress (journal13c), generator or
+            # custom iterable alike: judged by what it
+            # yields, bounded.
+            try:
+                for count, sub in enumerate(node, 1):
+                    if count > 10_000:
+                        unreadable[0] = True
+                        return
+                    scan(sub, depth + 1)
+            except Exception:  # noqa: BLE001 — degenerate
+                unreadable[0] = True
             return
         if hasattr(node, "__next__") \
                 and hasattr(node, "__iter__"):
@@ -1483,6 +1643,7 @@ def _count_and_check_seq(f) -> int:
     Bounded chunk scanning; oversized is refused named, never
     skipped.  Unparseable damaged lines still count (evidence
     preserved, seq continues past them)."""
+    from goldenswing.state_io import _key_dress_criticals
     f.seek(0)
     count = 0
     seen: set = set()
@@ -1564,14 +1725,27 @@ def _count_and_check_seq(f) -> int:
             node = stack.pop()
             if isinstance(node, dict):
                 seen_nested = set()
+                seen_critical = set()
                 for nkey, nvalue in node.items():
                     nskeleton = _skeleton(nkey)
                     if nskeleton in seen_nested:
                         raise OSError(
                             "journal duplicate folded key forged")
                     seen_nested.add(nskeleton)
+                    # Encoded-dress critical twin on disk
+                    # (journal13c): "s3q" beside "seq" is a
+                    # second sequence truth.
+                    dress = _key_dress_criticals(nkey)
+                    if dress & seen_critical:
+                        raise OSError(
+                            "journal duplicate folded key forged")
+                    seen_critical |= dress
                     if _is_secret_key(nkey) \
-                            and nvalue != "[redacted]":
+                            and nvalue != "[redacted]" \
+                            and not (nkey == "fencing_token"
+                                     and type(nvalue) is int
+                                     and 0 <= nvalue
+                                     <= 10 ** 12):
                         raise OSError(
                             "journal secret value forged")
                     stack.append(nvalue)
@@ -1673,6 +1847,7 @@ def append_journal_record(journal_path: str, record: dict) -> int:
 
     nodes = [0]
     chars = [0]
+    callback_ran = [False]
 
     def plain(value, depth, path):
         # Plain-storage snapshot (journal6b): sanitize_finite
@@ -1686,12 +1861,27 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             raise ValueError("journal record too large")
         if depth > 64:
             raise TypeError("journal record nesting too deep")
-        if isinstance(value, dict):
+        if isinstance(value, (dict,
+                              collections.abc.Mapping)):
+            # Mapping dress (journal13c): dissent/secret
+            # inside a UserDict/ChainMap/mappingproxy
+            # journaled as null beside a clean win.  Its
+            # items are the record, judged like a dict's.
             if id(value) in path:
                 return None  # cycle: absent, as sanitize did
+            if isinstance(value, dict):
+                items = list(dict.items(value))
+            else:
+                callback_ran[0] = True
+                try:
+                    items = list(value.items())
+                except Exception as exc:
+                    raise TypeError(
+                        "journal record mapping unreadable"
+                    ) from exc
             out = {}
             folded = set()
-            for key, sub in list(dict.items(value)):
+            for key, sub in items:
                 if type(key) is not str or any(
                         ord(c) < 32 or ord(c) == 127
                         or 0xD800 <= ord(c) <= 0xDFFF
@@ -1724,9 +1914,14 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                     # a huge-int caller seq refused a record
                     # whose stamped form is honest.
                     out[key] = 0
-                elif _is_secret_key(key):
+                elif _is_secret_key(key) and not (
+                        key == "fencing_token"
+                        and type(sub) is int
+                        and 0 <= sub <= 10 ** 12):
                     # Secrets never reach the journal file (8a);
-                    # the subtree is not traversed.
+                    # the subtree is not traversed.  Exact
+                    # fencing_token int is a generation
+                    # counter, not a credential (journal13c).
                     out[key] = "[redacted]"
                 else:
                     out[key] = plain(sub, depth + 1,
@@ -1740,6 +1935,12 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                       else tuple.__getitem__(value, slice(None)))
             return [plain(sub, depth + 1, path | {id(value)})
                     for sub in stored]
+        if isinstance(value, collections.deque):
+            if id(value) in path:
+                return None
+            return [plain(sub, depth + 1, path | {id(value)})
+                    for sub in collections.deque.__iter__(
+                        value)]
         if isinstance(value, (set, frozenset)):
             # Copy stored elements first (journal9a): a leaf
             # callback mutating the set mid-iteration crashed
@@ -1791,6 +1992,7 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                               datetime.date, datetime.time)) \
                 or type(value) is fractions.Fraction \
                 or type(value).__module__ == "numpy":
+            callback_ran[0] = True
             return _Leaf(value)
         if isinstance(value, (bytes, bytearray, memoryview)) \
                 or (hasattr(value, "__next__")
@@ -1801,6 +2003,28 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             raise TypeError(
                 "journal record value has no exact JSON form: "
                 f"{type(value).__name__}")
+        if hasattr(value, "__iter__"):
+            # Iterable dress (journal13c): yielded values
+            # are the record; dissent inside a custom
+            # iterable journaled as null beside a clean win.
+            if id(value) in path:
+                return None
+            callback_ran[0] = True
+            items = []
+            try:
+                for item in value:
+                    items.append(item)
+                    if len(items) > 100_000:
+                        raise ValueError(
+                            "journal record too large")
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise TypeError(
+                    "journal record iterable unreadable"
+                ) from exc
+            return [plain(sub, depth + 1, path | {id(value)})
+                    for sub in items]
         return None
 
     def thaw(node):
@@ -1916,9 +2140,26 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             _PHRASE_WIN, _AFFIX_WORDS, _PLAIN_SECRET_RE,
             _voice_polarity, _econ_sign, _dissent_polarities,
             _phrase_polarities, _strip_affixes,
-            _voice_key_kind,)
+            _voice_key_kind,
+            # Cross-seam pins (journal13c): a callback
+            # flipping state_io's redactor/publish seam
+            # leaked the NEXT state write, not this append.
+            (_state_mod.secret_bearing,
+             _state_mod._secret_text_hit,
+             _state_mod.atomic_write_json,
+             _state_mod.atomic_write_text,
+             _state_mod.append_jsonl,
+             _state_mod.loads_state_json,
+             _state_mod.replace_with_retry,
+             _state_mod._check_wire_keys),)
 
     pins_before = _pins()
+    # Journal fingerprint before callbacks (journal13c): a
+    # tzinfo/mapping callback rewriting the journal with
+    # forged clean history mid-snapshot minted seq from it.
+    from pathlib import Path as _Path
+    _fingerprint = _state_mod._journal_fingerprint(
+        _Path(str(journal_path)))
     _saved_holds = (_holds, _state_lock, _skip_state_lock)
     _saved_hold_contents = {k: list(v)
                             for k, v in _holds.items()}
@@ -1953,7 +2194,8 @@ def append_journal_record(journal_path: str, record: dict) -> int:
          econ_keys, wrapper_keys, phrase_loss, phrase_win,
          affix_words, plain_secret_re, voice_polarity,
          econ_sign, dissent_polarities, phrase_polarities,
-         strip_affixes, voice_key_kind) = pins_before
+         strip_affixes, voice_key_kind,
+         state_seam) = pins_before
         _PHRASE_LOSS, _PHRASE_WIN = phrase_loss, phrase_win
         _AFFIX_WORDS = affix_words
         _PLAIN_SECRET_RE = plain_secret_re
@@ -1993,16 +2235,38 @@ def append_journal_record(journal_path: str, record: dict) -> int:
         unicodedata.normalize = uni_normalize
         _finite_mod.sanitize_finite = sanitize_attr
         _state_mod.validate_state_path = validate_attr
+        (_state_mod.secret_bearing,
+         _state_mod._secret_text_hit,
+         _state_mod.atomic_write_json,
+         _state_mod.atomic_write_text,
+         _state_mod.append_jsonl,
+         _state_mod.loads_state_json,
+         _state_mod.replace_with_retry,
+         _state_mod._check_wire_keys) = state_seam
 
     try:
         snapshot = thaw(plain(record, 0, frozenset()))
     except BaseException:
         _restore_pins()
         raise
-    if _pins() != pins_before:
+    _pins_now = _pins()
+    if _pins_now != pins_before and (
+            callback_ran[0]
+            or _pins_now[:33] + _pins_now[34:]
+            != pins_before[:33] + pins_before[34:]):
+        # Holds-snapshot element (index 33) legitimately
+        # moves under concurrent appends when no callback
+        # ran (journal13c fingerprint widened the window);
+        # a callback clearing holds still refuses.
         _restore_pins()
         raise TypeError(
             "journal pins changed during record snapshot")
+    if callback_ran[0] and _state_mod._journal_fingerprint(
+            _Path(str(journal_path))) != _fingerprint:
+        _restore_pins()
+        raise TypeError(
+            "journal changed identity during record "
+            "snapshot")
     if _dissent_error(snapshot):
         raise TypeError("record outcome voices contradict")
     journal_path = os.path.realpath(str(validate_state_path(

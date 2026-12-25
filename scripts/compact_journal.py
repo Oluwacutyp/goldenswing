@@ -300,6 +300,32 @@ def _respelled_load_bearing(rec: dict) -> bool:
     evidence (journal7c): the record is damaged — kept verbatim
     and reported, never dropped on one spelling and never
     laundered into a clean record."""
+    # Confusable duplicate keys (jrnl13b): verdict beside
+    # v\u0435rdict (top-level or nested) is duplicate-key
+    # dress — damaged evidence kept verbatim, never
+    # dropped as a clean bulky record.
+    _stack13 = [rec]
+    _seen13 = 0
+    while _stack13:
+        _seen13 += 1
+        if _seen13 > 10000:
+            return True
+        _node13 = _stack13.pop()
+        if isinstance(_node13, dict):
+            _canons13 = set()
+            for _k13, _v13 in dict.items(_node13):
+                if isinstance(_k13, str):
+                    _canon13 = re.sub(
+                        r"[^a-z0-9]", "",
+                        _fold_word(str.__str__(_k13)))
+                    if _canon13 and _canon13 in _canons13:
+                        return True
+                    _canons13.add(_canon13)
+                if isinstance(_v13, (dict, list)):
+                    _stack13.append(_v13)
+        elif isinstance(_node13, list):
+            _stack13.extend(list.__getitem__(
+                _node13, slice(None)))
     seen = {}
     for key in rec:
         canon = _canon_key(key)

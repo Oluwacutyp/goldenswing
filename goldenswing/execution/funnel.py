@@ -416,6 +416,9 @@ def _code(v):
 
 
 def _clean_text(v, cap=500):
+    # jrnl13b: a prior callback rebinding the redactor
+    # to identity leaked every later cleaned text.
+    _restore_canonical()
     p = _plain(v)
     if p is None:
         return None
@@ -568,6 +571,36 @@ def _redact_secrets_plain(text):
     stand (a count is not a credential)."""
     if not isinstance(text, str):
         return text
+    # Contact/credential shapes (jrnl13b): email, phone
+    # dress, ssh public-key line, 2fa code, Digest
+    # response, session cookie and seed-words tails.
+    text = re.sub(
+        r"(?i)\bssh-(?:ed25519|rsa|dss|ecdsa[-\w]*)"
+        r"\s+\S+(?:\s+\S+)?", "ssh-key=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bdigest\b(?=[^\n]*(?:response|username)"
+        r"\s*=)[^\n]*", "digest=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:2fa|two[- ]factor|authenticator)"
+        r"(?:\s+code)?\s*[:=]?\s*\d{4,8}\b",
+        "2fa=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bsession\s+cookie\b\s*[:=]?\s*\S+",
+        "session=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bseed\s+words?\b[^\n]*",
+        "seed words=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:phone|whatsapp|mobile|telephone|tel)"
+        r"\b\s*[:=]?\s*\+?[\d][\d\s().-]{6,}\d",
+        "phone=<redacted>", text)
+    text = re.sub(r"\+\d{10,15}\b", "<redacted>", text)
+    text = re.sub(
+        r"\+\d{1,3}(?:[\s().-]+\(?\d{2,4}\)?){2,}"
+        r"[\s().-]*\d{3,4}\b", "<redacted>", text)
+    text = re.sub(
+        r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
+        "<redacted>", text)
     if not _REDACT_TRIGGER_RE.search(text):
         return text
     held = []
@@ -1110,6 +1143,8 @@ def _bare_refusal_label(value) -> bool:
 
 def _phrase_dissent(value) -> bool:
     """A plain-English dissenting sentence, or False."""
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "replace")
     p = _plain(value)
     if p is None or len(p) > 8192:
         return False
@@ -1125,10 +1160,17 @@ def _phrase_dissent_cached(p: str) -> bool:
 
 
 def _phrase_normalized(p: str) -> str:
+    # Camel dress (jrnl13b): orderWasNotFilled is the
+    # sentence it concatenates.
+    p = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", p)
     text = _decode_dress(p)
     text = unicodedata.normalize("NFKD", text)
     text = _strip_invisible(text).translate(_HOMOGLYPHS) \
         .translate(_SMALLCAPS).casefold()
+    # Leet dress (jrnl13b): 0rd3r w45 n0t f1ll3d.
+    text = text.translate(str.maketrans({
+        "0": "o", "1": "i", "3": "e", "4": "a",
+        "5": "s", "7": "t"}))
     return text.replace("'", "").replace("\u2019", "")
 
 
@@ -1520,7 +1562,10 @@ _DISSENT_FALSE_KEYS = _dissent_keys(
     # Order13b eligibility synonyms beside a fill.
     "can_trade", "may_trade", "permitted", "authorized",
     "authorised", "cleared", "sanctioned", "demo_account",
-    "practice", "sandbox")
+    "practice", "sandbox",
+    # jrnl13b dressed-loss synonyms beside a fill.
+    "win", "is_win", "profitable", "green", "healthy",
+    "passed", "counted")
 _DISSENT_TRUE_KEYS = _dissent_keys(
     "veto", "vetoes", "blocked", "blocked_by", "denied",
     "declined", "rejected", "ineligible", "not_eligible",
@@ -1874,9 +1919,11 @@ def _refusal_beside_fill(dec: dict) -> bool:
                 # phrase key denied (False) stands too.
                 _key_fold = _fold_key(key)
                 if _key_fold not in _DISCUSS_FOLDS:
-                    if isinstance(value, str) and (
+                    if isinstance(value, (str, bytes,
+                                          bytearray)) and (
                             _phrase_dissent(value)
-                            or _roster_claim(value)):
+                            or (isinstance(value, str)
+                                and _roster_claim(value))):
                         return True
                     if _phrase_dissent(key) and not (
                             isinstance(value, (bool, str, int,
@@ -2001,8 +2048,17 @@ def _refusal_beside_fill(dec: dict) -> bool:
                                 or hasattr(value,
                                            "__next__"))):
                         return True
-                if kind == "label" \
-                        and _is_dissent_label(value):
+                if kind == "label" and (
+                        _is_dissent_label(value)
+                        # Dressed loss (jrnl13b):
+                        # verdict="L"/emoji, outcome=-1
+                        # beside a fill minted ordered.
+                        or (type(value) in (int, float)
+                            and value < 0)
+                        or (isinstance(value, str)
+                            and str.__str__(value).strip()
+                            in ("L", "l", "\U0001f4c9",
+                                "\U0001f534"))):
                     return True
                 if kind == "code":
                     codes = value if isinstance(
@@ -3884,8 +3940,13 @@ _CANONICAL_GLOBALS = {
     _name: (dict(_value) if type(_value) is dict else _value)
     for _name, _value in list(globals().items())
     if (_name.isupper() or _name.startswith("_"))
-    and type(_value) in (str, int, float, bool, tuple,
+    and (type(_value) in (str, int, float, bool, tuple,
                          frozenset, re.Pattern, dict)
+         # jrnl13b: the redactor/formatter functions
+         # themselves are canonical — a callback
+         # rebinding _redact_secrets to identity leaked
+         # every later recap/export.
+         or callable(_value))
     and _name != "_VALIDATED_ROUTE_KEYS"
     and not _name.startswith("__")}
 # perf22b: (canonical dict, names, values) for the C-level

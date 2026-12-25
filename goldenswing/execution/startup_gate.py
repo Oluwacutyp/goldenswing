@@ -446,6 +446,28 @@ def _twin_match(key, fields) -> bool:
                for c in canon)
 
 
+def _dress_word_set(words) -> frozenset:
+    forms = set()
+    for word in words:
+        forms.add(word[::-1])
+        forms.add("".join(
+            chr((ord(c) - 97 + 13) % 26 + 97)
+            if "a" <= c <= "z" else c for c in word))
+        forms.add("".join(
+            chr(219 - ord(c)) if "a" <= c <= "z" else c
+            for c in word))
+    return frozenset(forms)
+
+
+_TYPE_TICKET_DRESS = _dress_word_set(("type", "ticket"))
+_SYN_DRESS_WORDS = _dress_word_set((
+    "open", "close", "closed", "exit", "liquidation",
+    "liquidated", "settled", "filled", "executed",
+    "stopout", "margincall", "forcedliquidation",
+    "marginliquidation", "positionclosed", "forcedclose",
+    "emergencyclose", "brokerclose"))
+
+
 def _scan_journal_tail(path: Path,
                        max_bytes: int = JOURNAL_TAIL_BYTES) -> _JournalScan:
     if isinstance(max_bytes, bool) \
@@ -520,7 +542,11 @@ def _scan_journal_tail(path: Path,
             # evaded the prefilter entirely — the close
             # vanished and a broker-open divergence PASSed.
             # Non-ASCII lines pay a normalized substring check.
-            if not any(b > 127 for b in line):
+            if not any(b > 127 for b in line) \
+                    and b"==" not in line:
+                # Encoded-dress records (journal13c) carry
+                # base64 padding where the plain substrings
+                # were; a padded line pays the parse.
                 continue
             folded = _norm_token(
                 line.decode("utf-8", errors="ignore"))
@@ -604,6 +630,26 @@ def _scan_journal_tail(path: Path,
                      or _norm_token(k).startswith("ticket")
                      or _norm_token(k).startswith("type"))
                  and k not in ("type", "ticket")]
+        # Encoded key dress (journal13c): a base64/rot13/
+        # reversed "type"/"ticket" key beside the exact
+        # fields is a second voice.
+        for _k in rec:
+            if _k in ("type", "ticket") \
+                    or not isinstance(_k, str) \
+                    or len(_k) > 16:
+                continue
+            # Dress-set gate (journal13c perf): plain keys
+            # pay a set lookup, encoded keys the decode.
+            if _k.casefold() in _TYPE_TICKET_DRESS or (
+                    (any(c in _k for c in "=+/")
+                     or (len(_k) in (8, 12)
+                         and all(c in "0123456789abcdefABCDEF"
+                                 for c in _k)))
+                    and any(_norm_token(_v) in
+                            ("type", "ticket")
+                            for _v in
+                            _phrase_variants13(_k)[1:])):
+                _near.append(_k)
         _type_raw = rec.get("type")
         _type = _norm_token(_type_raw) \
             if isinstance(_type_raw, str) else None
@@ -634,6 +680,26 @@ def _scan_journal_tail(path: Path,
                                    "recordtype", "eventtype")
                 and _norm_token(v) in _syn_values
                 for k, v in rec.items())
+            # Encoded type dress (journal13c): base64/rot13/
+            # reversed/hex "open" beside a close vanished
+            # and the broker-open divergence PASSed.
+            if isinstance(_type_raw, str) and (
+                    _type_raw.strip().casefold()
+                    in _SYN_DRESS_WORDS or (
+                        len(_type_raw) <= 32 and (
+                            any(c in _type_raw
+                                for c in "=+/")
+                            or (len(_type_raw) >= 8
+                                and len(_type_raw) % 2 == 0
+                                and all(
+                                    c in "0123456789abcdef"
+                                         "ABCDEF"
+                                    for c in _type_raw)))
+                        and any(_norm_token(_v)
+                                in _syn_values
+                                for _v in _phrase_variants13(
+                                    _type_raw)[1:]))):
+                _syn = True
             if _syn or ("type" in rec and (
                     not isinstance(_type_raw, str)
                     or "close" in _type or "open" in _type

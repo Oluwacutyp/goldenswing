@@ -22,12 +22,16 @@ evidence of interaction.
 """
 from __future__ import annotations
 
+import base64
+import codecs
+import copy
+import html
 import json
 import math
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from goldenswing.live.monitor import (
     JOURNAL_RECORD_VERSION,
@@ -94,9 +98,205 @@ def _exact_int(value) -> int | None:
     return None
 
 
+
+# Encoded/invisible/leet dress (journal13a): a clearance
+# carrying b64/rot13/atbash/leet/invisible "still open"
+# cleared the startup gate while the plain sentence blocked.
+_ATBASH_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_ROT13_TABLE = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_LEET_FOLD = str.maketrans({
+    "0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "@": "a", "$": "s", "!": "l",
+    "|": "l"})
+_LEET_FOLD_I = str.maketrans({
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+    "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
+    "|": "i"})
+_DRESS_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{12,}")
+_SECRET_DRESS_RE = re.compile(
+    r"(?:Bearer|Basic)\s+\S+|sk[-_][A-Za-z0-9_-]{8,}"
+    r"|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
+    r"\.[A-Za-z0-9_-]{4,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|(?i:\b(?:recovery|seed|backup|mnemonic)"
+    r"(?:[ _-]?phrase|[ _-]?words)\s*(?:[:=]|is)\s*\S+"
+    r"|\bpass(?:phrase|code)\b\s*(?:[:=]|is)\s*\S+"
+    r"|\b(?:cvv|cvc)\b\s*(?:[:=]|is)?\s*\d{3,4}\b"
+    r"|\biban\b\s*(?:[:=]|is)?\s*[A-Za-z]{2}\d{2}"
+    r"(?:[ ]?[A-Za-z0-9]{4}){2,})")
+
+
+def _decoded_token(token: str) -> list:
+    outs = []
+    if len(token) > 8192:
+        return outs
+    blobs = []
+    if len(token) >= 16 and len(token) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", token):
+        try:
+            blobs.append(bytes.fromhex(token))
+        except ValueError:
+            pass
+    if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token):
+        try:
+            blobs.append(base64.b64decode(
+                token + "=" * (-len(token) % 4),
+                validate=True))
+        except Exception:  # noqa: BLE001, S110 — not b64 dress
+            pass
+    if re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", token):
+        try:
+            blobs.append(base64.urlsafe_b64decode(
+                token + "=" * (-len(token) % 4)))
+        except Exception:  # noqa: BLE001, S110 — not b64url dress
+            pass
+    upper = token.upper()
+    if len(token) >= 16 \
+            and re.fullmatch(r"[A-Z2-7]+={0,6}", upper):
+        try:
+            blobs.append(base64.b32decode(
+                upper + "=" * (-len(upper) % 8)))
+        except Exception:  # noqa: BLE001, S110 — not b32 dress
+            pass
+    for blob in blobs:
+        try:
+            text = blob.decode("utf-8")
+        except UnicodeDecodeError:
+            text = blob.decode("latin-1")
+        if text and sum(
+                c in "\t\n\r" or 32 <= ord(c) < 127
+                for c in text) >= 0.9 * len(text):
+            outs.append(text)
+    return outs
+
+
+def _dress_variants(text: str, _depth: int = 0) -> set:
+    base = html.unescape(_canon(text)) \
+        if type(text) is str else ""
+    seeds = {text, base, text.replace("_", " "),
+             base.replace("_", " ")}
+    variants = set(seeds)
+    for seed in seeds:
+        variants.add(seed.translate(_ROT13_TABLE))
+        variants.add(seed.translate(_ATBASH_TABLE))
+        variants.add(seed.translate(_LEET_FOLD))
+        variants.add(seed.translate(_LEET_FOLD_I))
+        variants.add(codecs.decode(
+            seed.translate(_LEET_FOLD), "rot_13")
+            if seed.isascii() else seed)
+    if _depth < 2:
+        tokens = set()
+        for seed in seeds:
+            tokens.update(
+                _DRESS_TOKEN_RE.findall(seed)[:32])
+            squashed = re.sub(r"\s+", "", seed)
+            if 12 <= len(squashed) <= 8192 \
+                    and squashed != seed and any(
+                        c.isdigit() or c in "+/="
+                        for c in squashed):
+                tokens.add(squashed)
+        for token in list(tokens)[:32]:
+            for decoded in _decoded_token(token):
+                variants.update(
+                    _dress_variants(decoded, _depth + 1))
+    return {v[:8192] for v in variants if v}
+
+
+def _secret_dress_hit(text) -> bool:
+    if type(text) is not str:
+        return False
+    return any(_SECRET_DRESS_RE.search(variant)
+               for variant in _dress_variants(text))
+
+
+def _clean_note(note: str) -> str:
+    return "[redacted]" if _secret_dress_hit(note) else note
+
+
+def _now_iso(now) -> str:
+    """Plain ISO stamp from stored fields (journal13a): a
+    datetime subclass isoformat lie and an evil tz flipping
+    vocab mid-append forged the detected/cleared stamp.
+    One utcoffset call, exact timedelta fields."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if not isinstance(now, datetime):
+        raise TypeError("reconciliation now is corrupt")
+    plain = datetime(
+        datetime.year.__get__(now),
+        datetime.month.__get__(now),
+        datetime.day.__get__(now),
+        datetime.hour.__get__(now),
+        datetime.minute.__get__(now),
+        datetime.second.__get__(now),
+        datetime.microsecond.__get__(now),
+        fold=datetime.fold.__get__(now))
+    tz = datetime.tzinfo.__get__(now)
+    if tz is None:
+        return plain.isoformat()
+    offset = tz.utcoffset(plain)
+    if offset is None:
+        return plain.isoformat()
+    if not isinstance(offset, timedelta):
+        raise TypeError("reconciliation tz is corrupt")
+    exact = timedelta(
+        days=timedelta.days.__get__(offset),
+        seconds=timedelta.seconds.__get__(offset),
+        microseconds=timedelta.microseconds.__get__(offset))
+    if abs(exact) >= timedelta(days=1):
+        raise ValueError("reconciliation tz is corrupt")
+    return plain.replace(
+        tzinfo=timezone(exact)).isoformat()
+
+
 _JOURNAL_KEYS = ("v", "seq", "type", "trade_id", "event",
                  "needs_review", "blind_window", "side", "qty",
                  "gap_start", "started_at", "ended_at", "kind")
+
+
+
+def _fn_pin(fn):
+    """Code/defaults/closure pin (journal13a): rebinding a
+    helper's __code__ or __defaults__ kept its identity, so
+    identity pins booked the next record clean."""
+    closure = []
+    for cell in fn.__closure__ or ():
+        try:
+            closure.append((True, copy.deepcopy(
+                cell.cell_contents)))
+        except ValueError:
+            closure.append((False, None))
+    defaults = fn.__defaults__
+    kwdefaults = fn.__kwdefaults__
+    if defaults and any(isinstance(v, (list, dict, set))
+                        for v in defaults):
+        defaults = copy.deepcopy(defaults)
+    if kwdefaults and any(
+            isinstance(v, (list, dict, set))
+            for v in kwdefaults.values()):
+        kwdefaults = copy.deepcopy(kwdefaults)
+    return (fn, fn.__code__, defaults, kwdefaults,
+            tuple(closure))
+
+
+def _fn_restore(pin) -> None:
+    fn, code, defaults, kwdefaults, closure = pin
+    fn.__code__ = code
+    fn.__defaults__ = copy.deepcopy(defaults)
+    fn.__kwdefaults__ = copy.deepcopy(kwdefaults)
+    for cell, (filled, value) in zip(
+            fn.__closure__ or (), closure):
+        if filled:
+            try:
+                cell.cell_contents = copy.deepcopy(value)
+            except ValueError:
+                pass
 
 
 def _loads_journal_line(line: str) -> dict | None:
@@ -112,6 +312,95 @@ def _loads_journal_line(line: str) -> dict | None:
             or _respelled_keys(d, _JOURNAL_KEYS):
         return None
     return d
+
+
+
+_RECONCILE_FN_NAMES = (
+    "_finite", "_clean_id", "_exact_int", "_decoded_token",
+    "_dress_variants", "_secret_dress_hit", "_clean_note",
+    "_now_iso", "_loads_journal_line",
+    "append_reconciliation_to_journal", "_open_trade_ids",
+    "_validate_broker_payload", "reconcile_positions",
+    "_has_reconciliation_event", "_has_reconnection_marker",
+    "append_reconnection_complete", "resolve_divergence",
+    "_compact_word", "_explicit_no_review", "_review_claim",
+    "_seq_present_corrupt", "_key_parts", "_phrase_dissent",
+    "_claim_key", "_value_dissent", "_record_dissent",
+    "_is_opening", "_is_clearance", "_clearance_seq_ok",
+    "_unresolved_divergences", "_closed_trade_ids",
+    "compute_heat", "run_reconnection_sequence",
+    "recover_if_needed", "_fn_pin", "_fn_restore",
+    "_reconcile_pins", "_restore_reconcile_pins",
+    "_check_reconcile_pins")
+_RECONCILE_VOCAB_NAMES = (
+    "_EVENTS", "_REVIEW_KEYS", "_OPEN_TYPES",
+    "_CLEAR_TYPES", "_CLEAR_EVENTS", "_CLAIM_KEY_PARTS",
+    "_CURRENCY_PARTS", "_HONEST_KEYS", "_HONEST_PREFIXES",
+    "_DISSENT_RES", "_JOURNAL_KEYS", "_ATBASH_TABLE",
+    "_ROT13_TABLE", "_LEET_FOLD", "_LEET_FOLD_I",
+    "_DRESS_TOKEN_RE",
+    "_SECRET_DRESS_RE")
+
+
+def _reconcile_pins():
+    """Vocab/code/defaults pins (journal13a): a zone/fetch/
+    tier/tz callback flipping _EVENTS, _DISSENT_RES or a
+    helper's __code__ cleared the next divergence."""
+    g = globals()
+    return (
+        tuple((name, copy.deepcopy(g[name]))
+              for name in _RECONCILE_VOCAB_NAMES),
+        tuple((name, _fn_pin(g[name]))
+              for name in _RECONCILE_FN_NAMES),
+        append_journal_record, append_trade_to_journal,
+        journal_transaction, atomic_write_json,
+        loads_state_json, _canon, _respelled_keys,
+        JOURNAL_RECORD_VERSION, html, html.unescape,
+        base64.b64decode, base64.urlsafe_b64decode,
+        base64.b32decode)
+
+
+def _restore_reconcile_pins(pins) -> None:
+    global append_journal_record, append_trade_to_journal
+    global journal_transaction, atomic_write_json
+    global loads_state_json, _canon, _respelled_keys
+    global JOURNAL_RECORD_VERSION, html
+    vocab, fn_pins, append_record, append_trade, \
+        transaction, atomic_write, loads_state, canon, \
+        respelled, record_version, html_mod, unescape, \
+        b64decode, urlsafe, b32decode = pins
+    g = globals()
+    for name, saved in vocab:
+        g[name] = copy.deepcopy(saved)
+    for name, pin in fn_pins:
+        g[name] = pin[0]
+        _fn_restore(pin)
+    append_journal_record = append_record
+    append_trade_to_journal = append_trade
+    journal_transaction = transaction
+    atomic_write_json = atomic_write
+    loads_state_json = loads_state
+    _canon = canon
+    _respelled_keys = respelled
+    JOURNAL_RECORD_VERSION = record_version
+    html = html_mod
+    html.unescape = unescape
+    base64.b64decode = b64decode
+    base64.urlsafe_b64decode = urlsafe
+    base64.b32decode = b32decode
+
+
+def _check_reconcile_pins(pins) -> None:
+    try:
+        current = _reconcile_pins()
+    except Exception as exc:
+        _restore_reconcile_pins(pins)
+        raise ValueError(
+            "reconcile pins changed during callback") from exc
+    if current != pins:
+        _restore_reconcile_pins(pins)
+        raise ValueError(
+            "reconcile pins changed during callback")
 
 
 def append_reconciliation_to_journal(
@@ -133,7 +422,9 @@ def append_reconciliation_to_journal(
     the record explicitly states what was NOT seen, so no downstream reader
     can mistake it for normally-observed data.
     """
-    if _clean_id(trade_id) is None:
+    pins = _reconcile_pins()
+    if _clean_id(trade_id) is None \
+            or _secret_dress_hit(trade_id):
         raise ValueError("reconciliation trade_id is corrupt")
     if type(event) is not str or event not in _EVENTS:
         raise ValueError(f"reconciliation event unknown: "
@@ -168,14 +459,15 @@ def append_reconciliation_to_journal(
         if lo is None or hi is None or lo > hi:
             raise ValueError("traversed range corrupt")
         clean_range = [lo, hi]
-    now = now or datetime.now(timezone.utc)
+    detected_at = _now_iso(now)
+    _check_reconcile_pins(pins)
     record = {
         "v": JOURNAL_RECORD_VERSION,
         "type": "reconciliation",
         "trade_id": trade_id,
         "event": event,
         "broker_ts": broker_ts,       # when the broker says it happened
-        "detected_at": now.isoformat(),  # when WE learned about it
+        "detected_at": detected_at,  # when WE learned about it
         "blind_window": list(blind_window),
         "close_price": close_price,
         "close_qty": close_qty,
@@ -183,9 +475,11 @@ def append_reconciliation_to_journal(
         "ticks_observed": False,
         "bars_observed": False,
         "needs_review": needs_review,
-        "note": note,
+        "note": _clean_note(note),
     }
-    return append_journal_record(journal_path, record)
+    seq = append_journal_record(journal_path, record)
+    _check_reconcile_pins(pins)
+    return seq
 
 
 @dataclass
@@ -350,11 +644,14 @@ def reconcile_positions(journal_path: str,
         (untracked exposure: never silently adopted/ignored).
     A corrupt/duplicate broker payload raises before any write.
     """
+    pins = _reconcile_pins()
     _validate_broker_payload(broker_open, broker_closed,
                              gap_start, gap_end,
                              last_observed_price)
     last_observed_price = float(last_observed_price)
-    now = now or datetime.now(timezone.utc)
+    now_iso = _now_iso(now)
+    _check_reconcile_pins(pins)
+    now = datetime.fromisoformat(now_iso)
     report = ReconciliationReport()
     journal_open = _open_trade_ids(journal_path)
     broker_open_ids = {p["trade_id"]: p for p in broker_open}
@@ -370,7 +667,7 @@ def reconcile_positions(journal_path: str,
                 journal_path, tid, gap_start, event):
             seq = append_reconciliation_to_journal(
                 journal_path, tid, event,
-                broker_ts or now.isoformat(), blind,
+                broker_ts or now_iso, blind,
                 close_price=close_price, close_qty=close_qty,
                 needs_review=True, note=note, now=now)
             report.events.append(seq)
@@ -409,7 +706,7 @@ def reconcile_positions(journal_path: str,
                 journal_path, tid, gap_start, event):
             seq = append_reconciliation_to_journal(
                 journal_path, tid, event,
-                bc.get("close_time") or now.isoformat(),
+                bc.get("close_time") or now_iso,
                 blind, close_price=cp,
                 close_qty=bc.get("close_qty"),
                 traversed_range=(lo, hi),
@@ -423,7 +720,26 @@ def reconcile_positions(journal_path: str,
         # write): a crashed run may have written the event
         # without persisting the tracker.  Corrupt zone bounds
         # never mark (NaN comparisons would lie either way).
-        for z in getattr(tracker, "zones", None) or []:
+        zones = getattr(tracker, "zones", None)
+        _check_reconcile_pins(pins)
+        if isinstance(zones, (list, tuple)):
+            # Stored zones (journal13a): a lying list
+            # subclass hid every zone from suspect marking.
+            zones = list.__getitem__(zones, slice(None)) \
+                if isinstance(zones, list) else list(
+                    tuple.__getitem__(zones, slice(None)))
+        elif zones is not None and hasattr(
+                zones, "__next__"):
+            iterator = zones
+            zones = []
+            for zone in iterator:
+                zones.append(zone)
+                if len(zones) > 10_000:
+                    raise ValueError("tracker zones corrupt")
+            _check_reconcile_pins(pins)
+        else:
+            zones = []
+        for z in zones:
             top = _finite(getattr(z, "top", None),
                           positive=True)
             bottom = _finite(getattr(z, "bottom", None),
@@ -436,6 +752,7 @@ def reconcile_positions(journal_path: str,
                 z.suspect = True
                 report.zones_suspected += 1
 
+        _check_reconcile_pins(pins)
         direction = jo["direction"]
         r_mult = float(bc.get("r_multiple", 0.0))
         append_trade_to_journal(
@@ -445,7 +762,7 @@ def reconcile_positions(journal_path: str,
             r_theoretical=r_mult,
             state_at_signal="unknown",
             exit_provenance="broker_reconciliation",
-            ts_closed=now.isoformat())
+            ts_closed=now_iso)
         report.trades_closed.append(tid)
         if event == BROKER_CLOSED_UNKNOWN \
                 and tid not in report.needs_review:
@@ -491,6 +808,7 @@ def reconcile_positions(journal_path: str,
                  "never tracked — untracked exposure, human "
                  "must resolve before entries resume")
 
+    _check_reconcile_pins(pins)
     return report
 
 def _has_reconciliation_event(journal_path: str, trade_id: str,
@@ -567,22 +885,26 @@ def append_reconnection_complete(journal_path: str, gap_start: str,
     cycle). If it does not exist, the batch did not commit — a restart
     safely re-runs the sequence (reconciliation is idempotent).
     """
-    now = now or datetime.now(timezone.utc)
+    pins = _reconcile_pins()
+    detected_at = _now_iso(now)
+    _check_reconcile_pins(pins)
     record = {
         "v": JOURNAL_RECORD_VERSION,
         "type": "reconnection",
         "event": "reconnection_complete",
         "gap_start": gap_start,
         "gap_end": gap_end,
-        "detected_at": now.isoformat(),
-        "trades_closed": report.trades_closed,
+        "detected_at": detected_at,
+        "trades_closed": list(report.trades_closed),
         "zones_suspected": report.zones_suspected,
         "heat_pct": report.heat_pct,
         "bars_backfilled": report.bars_backfilled,
         "backfill_complete": report.backfill_complete,
-        "needs_review": report.needs_review,
+        "needs_review": list(report.needs_review),
     }
-    return append_journal_record(journal_path, record)
+    seq = append_journal_record(journal_path, record)
+    _check_reconcile_pins(pins)
+    return seq
 
 
 def resolve_divergence(journal_path: str, trade_id: str, note: str,
@@ -595,20 +917,25 @@ def resolve_divergence(journal_path: str, trade_id: str, note: str,
     Usage (one-liner for the operator):
         resolve_divergence(jp, "t-0007", "closed stray broker position manually")
     """
+    pins = _reconcile_pins()
     if _clean_id(trade_id) is None \
+            or _secret_dress_hit(trade_id) \
             or type(note) is not str or not note.strip():
         raise ValueError("divergence clearance is corrupt")
-    now = now or datetime.now(timezone.utc)
+    cleared_at = _now_iso(now)
+    _check_reconcile_pins(pins)
     record = {
         "v": JOURNAL_RECORD_VERSION,
         "type": "review",
         "event": DIVERGENCE_CLEARED,
         "trade_id": trade_id,
-        "cleared_at": now.isoformat(),
+        "cleared_at": cleared_at,
         "cleared_by": "human",
-        "note": note,
+        "note": _clean_note(note),
     }
-    return append_journal_record(journal_path, record)
+    seq = append_journal_record(journal_path, record)
+    _check_reconcile_pins(pins)
+    return seq
 
 
 _REVIEW_KEYS = frozenset({
@@ -737,16 +1064,21 @@ def _key_parts(key) -> list:
         return []
     humps = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|"
                    r"(?<=[A-Z])(?=[A-Z][a-z])", "_", key)
+    folded = _canon(humps).casefold().translate(_LEET_FOLD)
     return [part.rstrip("0123456789") for part in
-            re.split(r"[^a-z0-9]+", _canon(humps).casefold())
+            re.split(r"[^a-z0-9]+", folded)
             if part]
 
 
 def _phrase_dissent(text) -> bool:
     if type(text) is not str or len(text) > 4096:
         return False
-    low = text.casefold().replace("\u2019", "'")
-    return any(pat.search(low) for pat in _DISSENT_RES)
+    for variant in _dress_variants(text):
+        low = variant.casefold().replace("\u2019", "'")
+        low = low.replace("_", " ")
+        if any(pat.search(low) for pat in _DISSENT_RES):
+            return True
+    return False
 
 
 def _claim_key(key) -> bool:
@@ -940,12 +1272,12 @@ def _unresolved_divergences(journal_path: str) -> dict:
                             if type(raw.get("event")) is str
                             else DIVERGENCE,
                             "seq": raw.get("seq")}
-                    elif tid is not None \
-                            and _is_clearance(raw) \
-                            and tid in pending \
-                            and _clearance_seq_ok(
-                                raw, pending[tid]):
-                        del pending[tid]
+                    # A corrupt line (duplicate/respelled
+                    # keys, NaN) never acts as a clearance
+                    # in either key order (journal13a):
+                    # first-wins let the first spelling of a
+                    # duplicated event/trade_id/seq clear a
+                    # divergence the second spelling denied.
                 else:
                     compact_line = _compact_word(line)
                     if any(word in compact_line for word in (
@@ -1102,7 +1434,10 @@ def run_reconnection_sequence(journal_path: str,
       broker had every bar in the window.
     """
     from goldenswing.live.monitor import LiveStats
-    now = now or datetime.now(timezone.utc)
+    pins = _reconcile_pins()
+    now_iso = _now_iso(now)
+    _check_reconcile_pins(pins)
+    now = datetime.fromisoformat(now_iso)
 
     with journal_transaction(journal_path):
         if _has_reconnection_marker(journal_path, gap_start):
@@ -1113,7 +1448,9 @@ def run_reconnection_sequence(journal_path: str,
         # 1. Broker facts + real historical bars. Fetched before the first
         #    write: a fetch failure raises with nothing written.
         broker_open, broker_closed = fetch_broker_state()
+        _check_reconcile_pins(pins)
         bars, complete = fetch_missing_bars(gap_start, gap_end)
+        _check_reconcile_pins(pins)
         # Validate EVERYTHING before the first write: corrupt
         # bars/heat discovered after the journal appends would
         # leave a half-committed batch.  Backfill bars are
@@ -1122,6 +1459,10 @@ def run_reconnection_sequence(journal_path: str,
         if not isinstance(bars, (list, tuple)) \
                 or not isinstance(complete, bool):
             raise TypeError("backfill result is corrupt")
+        # Stored bars: a lying list subclass hid the backfill.
+        bars = list.__getitem__(bars, slice(None)) \
+            if isinstance(bars, list) else list(
+                tuple.__getitem__(bars, slice(None)))
         prev_check = None
         for bar in bars:
             if not isinstance(bar, (list, tuple)) \
@@ -1154,6 +1495,7 @@ def run_reconnection_sequence(journal_path: str,
                            gap_before=gap_before)
             prev_idx = idx
 
+        _check_reconcile_pins(pins)
         # 4. Persist tracker atomically INSIDE the same transaction as the
         #    journal appends — the two can never disagree about what
         #    committed.
@@ -1169,11 +1511,14 @@ def run_reconnection_sequence(journal_path: str,
 
         # 6. Fresh T1/T2 on reconciled state.
         t1 = tier1_fn() if tier1_fn else None
+        _check_reconcile_pins(pins)
         t2 = tier2_fn(t1) if tier2_fn else None
+        _check_reconcile_pins(pins)
 
         # 7. The single evaluation boundary.
         live = LiveStats.from_journal(journal_path)
         status, checks = monitor.check(live)
+        _check_reconcile_pins(pins)
 
     # 8. Caller resumes entries after this returns.
     return status, checks, report, {"t1": t1, "t2": t2}
@@ -1191,7 +1536,9 @@ def recover_if_needed(journal_path: str, tracker, monitor, gap_state_dir: str,
     (gap_start, status, report) per recovered gap. Pure journal derivation —
     no extra state files to go stale.
     """
-    now = now or datetime.now(timezone.utc)
+    pins = _reconcile_pins()
+    now = datetime.fromisoformat(_now_iso(now))
+    _check_reconcile_pins(pins)
     gaps_path = os.path.join(gap_state_dir, "data_gaps.jsonl")
     ended = []
     if os.path.exists(gaps_path):
@@ -1225,9 +1572,12 @@ def recover_if_needed(journal_path: str, tracker, monitor, gap_state_dir: str,
         gs = g["started_at"]
         if _has_reconnection_marker(journal_path, gs):
             continue
+        _check_reconcile_pins(pins)
         status, _, report, _ = run_reconnection_sequence(
-            journal_path, tracker, monitor, gs, g.get("ended_at") or gs,
-            last_observed_price_fn(), fetch_broker_state, fetch_missing_bars,
+            journal_path, tracker, monitor, gs,
+            g.get("ended_at") or gs,
+            last_observed_price_fn(), fetch_broker_state,
+            fetch_missing_bars,
             tier1_fn=tier1_fn, tier2_fn=tier2_fn,
             tracker_state_path=tracker_state_path, now=now)
         results.append((gs, status, report))

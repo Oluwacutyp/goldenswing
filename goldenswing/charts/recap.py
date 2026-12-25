@@ -92,15 +92,65 @@ _PHRASE_DISSENT_RE = re.compile(
 
 def _phrase_dissent(value) -> bool:
     _restore_canonical()
+    # Encoded dress (jrnl13b): base64/hex/camel/leet/
+    # underscored/bytes phrase beside a healthy card.
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "replace")
     if not isinstance(value, str):
         return False
-    text = str.__str__(value).casefold().replace("'", "")
-    return bool(_PHRASE_DISSENT_RE.search(text))
+    from ..live.preflight import _canon, _encoded_variants
+    stored = str.__str__(value)
+    readings = [stored, re.sub(
+        r"(?<=[a-z0-9])(?=[A-Z])", " ", stored)]
+    readings.extend(_encoded_variants(stored.strip()))
+    for tok in stored.split():
+        readings.extend(_encoded_variants(tok))
+    for reading in readings:
+        text = _canon(reading.replace("_", " ")
+                      .replace("-", " ")).replace("'", "")
+        for folded in (text, text.translate(_LEET),
+                       text.translate(str.maketrans({
+                           "0": "o", "1": "i", "3": "e",
+                           "4": "a", "5": "s", "7": "t"}))):
+            if _PHRASE_DISSENT_RE.search(folded):
+                return True
+    return False
 
 
 def _plain_phrase_secrets(text: str) -> str:
     # Plain-phrase secrets (jrnl12b): recovery/seed phrase
     # tails, spaced IBANs, passcode/cvv filler dress.
+    # Contact/credential shapes (jrnl13b): email, phone
+    # dress, ssh public-key line, 2fa code, Digest
+    # response, session cookie and seed-words tails.
+    text = re.sub(
+        r"(?i)\bssh-(?:ed25519|rsa|dss|ecdsa[-\w]*)"
+        r"\s+\S+(?:\s+\S+)?", "ssh-key=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bdigest\b(?=[^\n]*(?:response|username)"
+        r"\s*=)[^\n]*", "digest=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:2fa|two[- ]factor|authenticator)"
+        r"(?:\s+code)?\s*[:=]?\s*\d{4,8}\b",
+        "2fa=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bsession\s+cookie\b\s*[:=]?\s*\S+",
+        "session=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bseed\s+words?\b[^\n]*",
+        "seed words=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:phone|whatsapp|mobile|telephone|tel)"
+        r"\b\s*[:=]?\s*\+?[\d][\d\s().-]{6,}\d",
+        "phone=<redacted>", text)
+    text = re.sub(r"\+\d{10,15}\b", "<redacted>", text)
+    text = re.sub(
+        r"\+\d{1,3}(?:[\s().-]+\(?\d{2,4}\)?){2,}"
+        r"[\s().-]*\d{3,4}\b", "<redacted>", text)
+    text = re.sub(
+        r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
+        "<redacted>", text)
+
     text = re.sub(
         r"(?i)\b(recovery|seed|backup|private|re\s+covery)"
         r"[-_ ]phrase\b[^\n]*", r"\1 phrase=<redacted>", text)
@@ -320,7 +370,54 @@ def _sanitize_recap_stats(stats):
                 r"planned_targets|margin_|currency_|"
                 r"stop_loss)", str.__str__(_k)):
             continue
-        if isinstance(_v, str) and _phrase_dissent(_v):
+        # Dressed-loss synonyms (jrnl13b): win/is_win/
+        # profitable/green/healthy/passed/success/
+        # counted=False, verdict="L"/emoji, outcome=-1
+        # beside a healthy card; agreeing mirrors stand.
+        _sq13 = re.sub(r"[^a-z0-9]", "",
+                       str.__str__(_k).casefold())
+        if _sq13 in ("win", "iswin", "profitable", "green",
+                     "healthy", "passed", "success",
+                     "counted") and (
+                _v is False or (type(_v) in (int, float)
+                                and _v == 0)):
+            contra.append(_k)
+            continue
+        if _sq13 in ("verdict", "outcome", "result",
+                     "status", "grade", "call"):
+            _pnl13 = plain.get("pnl")
+            if type(_pnl13) in (int, float) \
+                    and abs(_pnl13) >= 0.005:
+                if type(_v) in (int, float) and _v != 0 \
+                        and (_v < 0) != (_pnl13 < 0):
+                    contra.append(_k)
+                    continue
+                if isinstance(_v, (str, bytes, bytearray)):
+                    _vt = (bytes(_v).decode(
+                        "utf-8", "replace")
+                        if isinstance(_v, (bytes, bytearray))
+                        else str.__str__(_v)).strip()
+                    from ..live.preflight import _encoded_variants as _ev13
+                    _words13 = {_vt.casefold()} | {
+                        _x13.casefold()
+                        for _x13 in _ev13(_vt)}
+                    if (_vt in ("\U0001f4c9", "\U0001f534")
+                            and _pnl13 > 0) or (
+                            _vt in ("\U0001f4c8",
+                                    "\U0001f7e2")
+                            and _pnl13 < 0) or (
+                            _vt.casefold() == "l"
+                            and _pnl13 > 0) or (
+                            _vt.casefold() == "w"
+                            and _pnl13 < 0) or (
+                            _words13 & {"loss", "lost",
+                                           "lose", "red",
+                                           "failed"}
+                            and _pnl13 > 0):
+                        contra.append(_k)
+                        continue
+        if isinstance(_v, (str, bytes, bytearray)) \
+                and _phrase_dissent(_v):
             contra.append(_k)
             continue
         # Affix/authority twins (chart12b): resolved2 /
@@ -441,7 +538,7 @@ def _sanitize_recap_stats(stats):
                         _bad = True
                     continue
                 if isinstance(_cur, dict):
-                    for _nk, _nv in dict(_cur).items():
+                    for _nk, _nv in dict.items(_cur):
                         if isinstance(_nv, str) and \
                                 _phrase_dissent(_nv):
                             _bad = True
@@ -474,7 +571,16 @@ def _sanitize_recap_stats(stats):
                     if len(_cur) > 1001:
                         _bad = True
                         break
-                    _stack.extend(_cur)
+                    # Stored items (jrnl13b): a lying list
+                    # iterated ["win"] over stored ["loss"].
+                    if isinstance(_cur, list):
+                        _stack.extend(list.__getitem__(
+                            _cur, slice(None)))
+                    elif isinstance(_cur, tuple):
+                        _stack.extend(tuple.__getitem__(
+                            _cur, slice(None)))
+                    else:
+                        _stack.extend(_cur)
             if _bad:
                 contra.append(_k)
                 continue
@@ -1062,6 +1168,11 @@ _CANONICAL_GLOBALS = {
     _name: (dict(_value) if type(_value) is dict else _value)
     for _name, _value in list(globals().items())
     if (_name.isupper() or _name.startswith("_"))
-    and type(_value) in (str, int, float, bool, tuple,
+    and (type(_value) in (str, int, float, bool, tuple,
                          frozenset, re.Pattern, dict)
+         # jrnl13b: the redactor/formatter functions
+         # themselves are canonical — a callback
+         # rebinding _redact_secrets to identity leaked
+         # every later recap/export.
+         or callable(_value))
     and not _name.startswith("__")}

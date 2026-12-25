@@ -21,6 +21,7 @@ from ..live.preflight import (
     _authority_fields,
     _canon,
     _contradiction_fields,
+    _encoded_variants,
     _pct_text,
     _redact,
     _respelled_keys,
@@ -233,6 +234,37 @@ def _redact_secrets(text: str, _preflight=_redact,
                     _honest=_HONEST_SUMMARY_RE) -> str:
     """Space/leet/homoglyph secret spellings (jrnl8b: halt
     reason "token X" rode the summary verbatim)."""
+    # Contact/credential shapes (jrnl13b): email, phone
+    # dress, ssh public-key line, 2fa code, Digest
+    # response, session cookie and seed-words tails rode
+    # recaps/exports verbatim beside the label redactors.
+    text = re.sub(
+        r"(?i)\bssh-(?:ed25519|rsa|dss|ecdsa[-\w]*)"
+        r"\s+\S+(?:\s+\S+)?", "ssh-key=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bdigest\b(?=[^\n]*(?:response|username)"
+        r"\s*=)[^\n]*", "digest=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:2fa|two[- ]factor|authenticator)"
+        r"(?:\s+code)?\s*[:=]?\s*\d{4,8}\b",
+        "2fa=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bsession\s+cookie\b\s*[:=]?\s*\S+",
+        "session=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bseed\s+words?\b[^\n]*",
+        "seed words=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:phone|whatsapp|mobile|telephone|tel)"
+        r"\b\s*[:=]?\s*\+?[\d][\d\s().-]{6,}\d",
+        "phone=<redacted>", text)
+    text = re.sub(r"\+\d{10,15}\b", "<redacted>", text)
+    text = re.sub(
+        r"\+\d{1,3}(?:[\s().-]+\(?\d{2,4}\)?){2,}"
+        r"[\s().-]*\d{3,4}\b", "<redacted>", text)
+    text = re.sub(
+        r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
+        "<redacted>", text)
     # Percent-encoded separator dress ("token%20X", jrnl9b)
     # and any whitespace run: "token  X" / "token\tX" leaked
     # past the single-space word scan.
@@ -576,11 +608,29 @@ def _local_phrase_dissent(value) -> bool:
     # vocabulary misses: setup-is-dead / lost-money /
     # do-not-count beside a booked win wore green.
     # Negations stand ("stop not hit", "not a loss",
-    # "setup is not dead" match no pattern).
+    # "setup is not dead" match no pattern).  Encoded
+    # dress (jrnl13b): base64/hex/camel/leet/underscored/
+    # bytes phrase is the same sentence.
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "replace")
     if not isinstance(value, str):
         return False
-    text = _canon(str.__str__(value)).replace("'", "")
-    return bool(_PHRASE_DISSENT_RE.search(text))
+    stored = str.__str__(value)
+    readings = [stored, re.sub(
+        r"(?<=[a-z0-9])(?=[A-Z])", " ", stored)]
+    readings.extend(_encoded_variants(stored.strip()))
+    for tok in stored.split():
+        readings.extend(_encoded_variants(tok))
+    for reading in readings:
+        text = _canon(reading.replace("_", " ")
+                      .replace("-", " ")).replace("'", "")
+        for folded in (text, text.translate(_LEET),
+                       text.translate(str.maketrans({
+                           "0": "o", "1": "i", "3": "e",
+                           "4": "a", "5": "s", "7": "t"}))):
+            if _PHRASE_DISSENT_RE.search(folded):
+                return True
+    return False
 
 
 def _record_dissent(rec: dict, _phrase=phrase_dissent) -> bool:
@@ -626,15 +676,81 @@ def _record_dissent(rec: dict, _phrase=phrase_dissent) -> bool:
                             value, str) and _vocab(
                             value) & {"mirror", "owner"}:
                         return True
+                    # Dressed-loss synonyms (jrnl13b):
+                    # win/is_win/profitable/green/healthy/
+                    # passed/success/counted=False,
+                    # verdict="L"/emoji, outcome=-1 beside
+                    # a booked win wore green.
+                    if squashed in (
+                            "win", "iswin", "profitable",
+                            "green", "healthy", "passed",
+                            "success", "counted") and (
+                            value is False or (
+                                type(value) in (int, float)
+                                and value == 0)):
+                        return True
+                    if squashed in (
+                            "verdict", "outcome", "result",
+                            "status", "grade", "call") \
+                            and _sign0 is not None:
+                        if type(value) in (int, float) \
+                                and value != 0 and (
+                                value < 0) != (_sign0 < 0):
+                            return True
+                        if isinstance(value, (str, bytes,
+                                              bytearray)):
+                            _vt = (bytes(value).decode(
+                                "utf-8", "replace")
+                                if isinstance(value, (
+                                    bytes, bytearray))
+                                else str.__str__(
+                                    value)).strip()
+                            if _vt in ("\U0001f4c9",
+                                       "\U0001f534") \
+                                    and _sign0 > 0:
+                                return True
+                            if _vt in ("\U0001f4c8",
+                                       "\U0001f7e2") \
+                                    and _sign0 < 0:
+                                return True
+                            if _vt.casefold() == "l" \
+                                    and _sign0 > 0:
+                                return True
+                            if _vt.casefold() == "w" \
+                                    and _sign0 < 0:
+                                return True
+                            # Encoded verdict (jrnl13b):
+                            # base64/bytes "loss" is loss.
+                            _words13 = {_vt.casefold()}
+                            _words13.update(
+                                _v13.casefold()
+                                for _v13 in
+                                _encoded_variants(_vt))
+                            if _words13 & _LOSS_VOCAB \
+                                    and _sign0 > 0:
+                                return True
+                            if _words13 & _WIN_VOCAB \
+                                    and _sign0 < 0:
+                                return True
                     if squashed in ("ticket", "alertid") \
                             and isinstance(value, int) \
                             and not isinstance(value, bool) \
                             and int.bit_length(value) > 60:
                         return True
                 stack.append(value)
-        elif isinstance(current, (list, tuple, set,
-                                  frozenset)):
+        elif isinstance(current, list):
+            # Stored items (jrnl13b): a lying list subclass
+            # iterated ["win"] over a stored ["loss"].
+            stack.extend(list.__getitem__(
+                current, slice(None)))
+        elif isinstance(current, tuple):
+            stack.extend(tuple.__getitem__(
+                current, slice(None)))
+        elif isinstance(current, (set, frozenset)):
             stack.extend(current)
+        elif isinstance(current, (bytes, bytearray)):
+            if _local_phrase_dissent(current):
+                return True
         elif isinstance(current, str) and (
                 _phrase(exact_str(current) or "")
                 or _local_phrase_dissent(current)
@@ -876,7 +992,16 @@ def build_daily_summary(*, day: str | None = None,
                                   frozenset)) or \
                     type(value).__name__ == "generator":
                 try:
-                    items = list(value)[:1002]
+                    # Stored items (jrnl13b): a lying list
+                    # iterated ["win"] over stored ["loss"].
+                    if isinstance(value, list):
+                        items = list.__getitem__(
+                            value, slice(None))[:1002]
+                    elif isinstance(value, tuple):
+                        items = list(tuple.__getitem__(
+                            value, slice(None)))[:1002]
+                    else:
+                        items = list(value)[:1002]
                 except (Exception, SystemExit):  # noqa: BLE001
                     return [{"needs_review": True}]
                 plain_items = [_deep(v, depth + 1)
@@ -1415,6 +1540,11 @@ _CANONICAL_GLOBALS = {
     _name: (dict(_value) if type(_value) is dict else _value)
     for _name, _value in list(globals().items())
     if (_name.isupper() or _name.startswith("_"))
-    and type(_value) in (str, int, float, bool, tuple,
+    and (type(_value) in (str, int, float, bool, tuple,
                          frozenset, re.Pattern, dict)
+         # jrnl13b: the redactor/formatter functions
+         # themselves are canonical — a callback
+         # rebinding _redact_secrets to identity leaked
+         # every later recap/export.
+         or callable(_value))
     and not _name.startswith("__")}

@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import decimal
 import fractions
-import json
 import math
 import os
 import re
@@ -36,14 +35,15 @@ from dataclasses import dataclass, field
 from goldenswing.live.journal_lock import (
     journal_transaction, _journal_length, append_journal_record)
 from enum import Enum
-from ..state_io import (atomic_write_json, loads_state_json,
-                        read_state_text)
+from ..state_io import (append_jsonl, atomic_write_json,
+                        loads_state_json, read_state_text)
 from .preflight import (
     _authority_fields,
     _canon,
     _clean_text,
     _contradiction_fields,
     _encoded_variants,
+    _leet_variants,
     _respelled_keys,
 )
 
@@ -103,19 +103,19 @@ def _parse_stamp(value):
 # stop_loss) and negations ("stop not hit") stand.
 _TRADE_DISSENT_RES = tuple(re.compile(pat) for pat in (
     (r"\b(?:order|position|trade|entry)\b[^.]{0,30}"
-     r"\b(?:not|never)\s+(?:filled|executed|opened|closed)\b"),
+     r"\b(?:not|never)[\s_-]+(?:filled|executed|opened|closed)\b"),
     r"\bunfilled\b|\bunresolved\b",
-    (r"\b(?:do\s+not|don'?t|never)\s+"
+    (r"\b(?:do[\s_-]+not|don'?t|never)[\s_-]+"
      r"(?:resolve|clear|close|trade|enter)\b"),
-    (r"\bnot\s+(?:authorized|authorised|approved|cleared|"
+    (r"\bnot[\s_-]+(?:authorized|authorised|approved|cleared|"
      r"resolved|filled|executed)\b"),
-    r"\bstill\s+open\b",
-    (r"\b(?:needs?|requires?|requiring)\s+"
-     r"(?:human|manual|operator)\s+review\b"),
-    r"\breview\s+(?:required|pending)\b|\bpending\s+review\b",
-    (r"\b(?:trade|position|order)\s+"
-     r"(?:was\s+|is\s+)?(?:lost|a\s+loss)\b"),
-    r"\bdo\s+not\s+take\b|\bbroker\s+rejected\b",
+    r"\bstill[\s_-]+open\b",
+    (r"\b(?:needs?|requires?|requiring)[\s_-]+"
+     r"(?:human|manual|operator)[\s_-]+review\b"),
+    r"\breview[\s_-]+(?:required|pending)\b|\bpending[\s_-]+review\b",
+    (r"\b(?:trade|position|order)[\s_-]+"
+     r"(?:was[\s_-]+|is[\s_-]+)?(?:lost|a[\s_-]+loss)\b"),
+    r"\bdo[\s_-]+not[\s_-]+take\b|\bbroker[\s_-]+rejected\b",
 ))
 _TRADE_CLAIM_PARTS = frozenset({
     "verdict", "resolved", "recipient", "mirror", "admin",
@@ -133,6 +133,22 @@ _HONEST_TRADE_KEYS = frozenset({
 _HONEST_TRADE_PREFIXES = ("session_", "margin_", "currency_")
 
 
+def _trade_dress_words() -> frozenset:
+    forms = set()
+    for word in _TRADE_CLAIM_PARTS | _TRADE_VERDICT_KEYS:
+        forms.add(word[::-1])
+        forms.add(word.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz",
+            "nopqrstuvwxyzabcdefghijklm")))
+        forms.add(word.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz",
+            "zyxwvutsrqponmlkjihgfedcba")))
+    return frozenset(forms)
+
+
+_TRADE_KEY_DRESS = _trade_dress_words()
+
+
 def _trade_key_parts(key) -> list:
     if type(key) is not str or len(key) > 4096:
         return []
@@ -146,6 +162,14 @@ def _trade_key_parts(key) -> list:
 def _trade_phrase_dissent(text) -> bool:
     if type(text) is not str or len(text) > 4096:
         return False
+    # Tag-char dress (journal13c): decode before canon's
+    # ASCII fast path strips the evidence.
+    text = "".join(
+        chr(ord(c) - 0xE0000)
+        if 0xE0020 <= ord(c) <= 0xE007E else c
+        for c in text)
+    # Camel dress (journal13c): "tradeLost" is the phrase.
+    text = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
     # Confusable/encoded dress (risk13c): the phrase in
     # Armenian/Coptic/IPA or atbash/base32/QP is the phrase.
     readings = [_canon(text)]
@@ -154,6 +178,27 @@ def _trade_phrase_dissent(text) -> bool:
     readings.extend(_canon(variant)
                     for tok in text.split()
                     for variant in _encoded_variants(tok))
+    # Leet / separator-spaced dress (journal13c):
+    # "tr4de l0st" and "t r a d e l o s t" counted the win.
+    readings.extend(_canon(variant)
+                    for variant in _leet_variants(text))
+    if re.search(r"(?:[A-Za-z][ _.\-/]){2,}[A-Za-z]", text):
+        readings.append(_canon(re.sub(
+            r"(?:[A-Za-z][ _.\-/]){2,}[A-Za-z]",
+            lambda m: re.sub(r"[ _.\-/]", "", m.group(0)),
+            text)))
+    # Separator-spaced squashed phrase (journal13c):
+    # "t r a d e l o s t" joins to one word; the squashed
+    # dissent compounds are the phrase.  Negated squashes
+    # ("stopnothit", "didnotlosemoney") name no compound.
+    _squashed = re.sub(r"[^a-z0-9]", "", _canon(text))
+    if any(compound in _squashed for compound in (
+            "tradelost", "positionlost", "orderlost",
+            "ordernotfilled", "tradenotfilled", "notfilled",
+            "stillopen", "reviewpending", "pendingreview",
+            "brokerrejected", "donottake", "needsreview",
+            "requiresreview", "unresolved", "unfilled")):
+        return True
     return any(pat.search(low.replace("\u2019", "'"))
                for low in readings
                for pat in _TRADE_DISSENT_RES)
@@ -190,6 +235,34 @@ def _trade_dissent(d: dict) -> bool:
                              _trade_key_parts(key)
                              if part not in _CURRENCY_PARTS]
                     joined = "".join(parts)
+                    # Encoded key dress (journal13c): a
+                    # base64/rot13/reversed verdict key is
+                    # that verdict slot.
+                    for _variant in (
+                            _encoded_variants(key)
+                            if len(key) <= 24 and (
+                                key.casefold()
+                                in _TRADE_KEY_DRESS
+                                or any(c in key
+                                       for c in "=+/%&"))
+                            else ()):
+                        _vparts = [
+                            part for part in
+                            _trade_key_parts(_variant)
+                            if part not in _CURRENCY_PARTS]
+                        if set(_vparts) & _TRADE_CLAIM_PARTS \
+                                or "".join(_vparts) in \
+                                _TRADE_VERDICT_KEYS:
+                            if type(value) is str and (
+                                    re.sub(r"[^a-z0-9]", "",
+                                           _canon(value))
+                                    in _TRADE_DISSENT_VALUES
+                                    or _trade_phrase_dissent(
+                                        value)):
+                                return True
+                            if set(_vparts) & \
+                                    _TRADE_CLAIM_PARTS:
+                                return True
                     if not honest and (
                             set(parts) & _TRADE_CLAIM_PARTS
                             or joined in (
@@ -213,13 +286,46 @@ def _trade_dissent(d: dict) -> bool:
                         return True
                 stack.append((value, False))
         elif isinstance(node, (list, tuple, set, frozenset)):
-            if len(node) > 10000:
+            # Stored members (journal13c): a lying subclass
+            # __iter__/__len__ hid the dissent it stored.
+            if isinstance(node, list):
+                items = list.__getitem__(node, slice(10001))
+            elif isinstance(node, tuple):
+                items = list(tuple.__getitem__(
+                    node, slice(10001)))
+            elif isinstance(node, frozenset):
+                items = list(frozenset.__iter__(node))
+            else:
+                items = list(set.__iter__(node))
+            if len(items) > 10000:
                 return True
-            stack.extend((item, False) for item in node)
+            stack.extend((item, False) for item in items)
+        elif hasattr(node, "items") and hasattr(
+                node, "__getitem__"):
+            # Mapping dress (journal13c).
+            try:
+                items = list(node.items())[:10001]
+            except Exception:  # noqa: BLE001 — fail closed
+                return True
+            if len(items) > 10000:
+                return True
+            stack.append((dict(items), False))
         elif hasattr(node, "__next__") or (
                 type(node) is str
                 and _trade_phrase_dissent(node)):
             return True
+        elif hasattr(node, "__iter__") and not isinstance(
+                node, (str, bytes, bytearray)):
+            # Iterable/deque dress (journal13c).
+            try:
+                items = []
+                for item in node:
+                    items.append(item)
+                    if len(items) > 10000:
+                        return True
+            except Exception:  # noqa: BLE001 — fail closed
+                return True
+            stack.extend((item, False) for item in items)
     return False
 
 
@@ -340,8 +446,21 @@ class LiveStats:
             if not isinstance(record, dict):
                 raise ValueError("trade record is not a mapping")
             record = dict.copy(record)
-            if record.get("fill_seqs") and record.get(
-                    "exit_provenance", "observed") == "observed":
+            # Lying container dress (journal13c): a
+            # fill_seqs list subclass __bool__ minted
+            # wins/trades, and a provenance str subclass
+            # __eq__ claimed "observed" exec credit.
+            # Stored shape + exact str only, no callbacks.
+            _fills = record.get("fill_seqs")
+            _fills_present = (
+                isinstance(_fills, list)
+                and list.__len__(_fills) > 0) or (
+                isinstance(_fills, tuple)
+                and tuple.__len__(_fills) > 0)
+            _provenance = record.get(
+                "exit_provenance", "observed")
+            if _fills_present and type(_provenance) is str \
+                    and _provenance == "observed":
                 r_theo = record.get("r_theoretical")
                 if r_theo is not None:
                     if _finite(r_theo) is None:
@@ -542,20 +661,65 @@ class LiveStats:
                                      slice(None))
                    if isinstance(self.recent_records, list)
                    else [])
+        # Predicate TOCTOU (journal13c): the predicate
+        # mutated later records' R and rebound _finite
+        # mid-scan, minting wins.  Snapshot every record
+        # (deep, stored shapes) and the finite checker
+        # BEFORE the first predicate call; restore pins
+        # after.
+        def _deep(value, depth=0):
+            if depth > 32:
+                return None
+            if isinstance(value, dict):
+                return {k: _deep(v, depth + 1)
+                        for k, v in dict.items(value)}
+            if isinstance(value, list):
+                return [_deep(v, depth + 1) for v in
+                        list.__getitem__(value, slice(None))]
+            if isinstance(value, tuple):
+                return [_deep(v, depth + 1) for v in
+                        tuple.__getitem__(value, slice(None))]
+            if isinstance(value, (set, frozenset)):
+                return [_deep(v, depth + 1) for v in
+                        (set.__iter__(value)
+                         if isinstance(value, set)
+                         else frozenset.__iter__(value))]
+            if isinstance(value, str):
+                return str.__str__(value)
+            if isinstance(value, bool) or value is None:
+                return value
+            if isinstance(value, int):
+                return int.__int__(value)
+            if isinstance(value, float):
+                return float.__float__(value)
+            return value
+
+        snapshot = [_deep(r) if isinstance(r, dict) else None
+                    for r in records]
+        finite = _finite
+        pins = (_finite, _exact_int, _trade_dissent,
+                _trade_phrase_dissent)
         matching = []
-        for r in records:
-            if not isinstance(r, dict):
-                continue
-            plain = dict.copy(r)
-            if field in plain and (
-                    predicate is None
-                    or predicate(plain[field])):
-                matching.append(plain)
+        try:
+            for plain in snapshot:
+                if not isinstance(plain, dict):
+                    continue
+                if field in plain and (
+                        predicate is None
+                        or predicate(_deep(plain[field]))):
+                    matching.append(plain)
+        finally:
+            (_finite_saved, _exact_saved, _dissent_saved,
+             _phrase_saved) = pins
+            globals()["_finite"] = _finite_saved
+            globals()["_exact_int"] = _exact_saved
+            globals()["_trade_dissent"] = _dissent_saved
+            globals()["_trade_phrase_dissent"] = _phrase_saved
         n = len(matching)
         if n == 0:
             return MetricResult(None, 0, len(records), min_n)
         wins = sum(1 for r in matching
-                   if (_finite(r.get("r_multiple")) or 0) > 0)
+                   if (finite(r.get("r_multiple")) or 0) > 0)
         return MetricResult(wins / n, n, len(records), min_n)
 
 
@@ -814,19 +978,20 @@ def append_trade_to_journal(journal_path: str, r_multiple: float,
         "state_at_signal": state_at_signal,
         "exit_provenance": exit_provenance,
     }
-    # The default trade_id derives from seq, so it must be resolved inside
-    # the same critical section as the seq assignment — never before the lock.
-    os.makedirs(os.path.dirname(os.path.abspath(journal_path)), exist_ok=True)
+    # Publish through the journal keeper (journal13c):
+    # the direct open("a") here wrote through symlinks,
+    # journaled NaN and secret trade_ids verbatim, and
+    # appended past forged seq history the keeper refuses.
+    # The default trade_id derives from seq, so it is
+    # resolved inside the same critical section as the seq
+    # assignment — never before the lock.
+    os.makedirs(os.path.dirname(os.path.abspath(journal_path)),
+                exist_ok=True)
     with journal_transaction(journal_path):
-        seq = _journal_length(journal_path) + 1
-        record["seq"] = seq
         if not record["trade_id"]:
-            record["trade_id"] = f"t-{seq}"
-        with open(journal_path, "a", encoding="utf-8", errors="replace") as f:
-            f.write(json.dumps(record) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-    return record["seq"]
+            record["trade_id"] = (
+                f"t-{_journal_length(journal_path) + 1}")
+        return append_journal_record(journal_path, record)
 
 
 def write_snapshot(snapshot_path: str, live: "LiveStats", journal_seq: int) -> None:
@@ -1417,14 +1582,18 @@ class DivergenceMonitor:
         return self.check_segmented(result, baseline, name)
 
     def _log(self, checks: list[Check], live: LiveStats):
-        with open(self.history_path, "a", encoding="utf-8", errors="replace") as f:
-            f.write(json.dumps({
-                "trades": live.trades,
-                "checks": [{k: getattr(c, k) for k in
-                            ("metric", "live", "baseline", "low_95", "high_95",
-                             "n", "segment_status", "escalation_eligible")}
-                           for c in checks],
-            }) + "\n")
+        # Strict seam publish (journal13c): the direct
+        # append wrote Infinity/NaN history the strict
+        # reader then counted corrupt, and wrote through
+        # a planted symlink.
+        append_jsonl(self.history_path, {
+            "trades": live.trades,
+            "checks": [{k: getattr(c, k) for k in
+                        ("metric", "live", "baseline", "low_95",
+                         "high_95", "n", "segment_status",
+                         "escalation_eligible")}
+                       for c in checks],
+        })
 
     def _sustained_degraded(self) -> bool:
         """HALT only if the last 3 checks were all DEGRADED-or-worse."""

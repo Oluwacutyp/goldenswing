@@ -186,7 +186,59 @@ def _encoded_secret_token(token: str) -> bool:
     return False
 
 
+def _restore_canonical() -> None:
+    """Snapshot/restore (jrnl13b): a callback (lying
+    trades list) rebinding _redact_secrets to identity
+    mid-export leaked the period/rows.  Canonical
+    globals captured at import (module foot) are
+    restored before grading/rendering resumes."""
+    canonical = globals().get("_CANONICAL_GLOBALS")
+    if not canonical:
+        return
+    for name, value in canonical.items():
+        if globals().get(name) is not value and \
+                globals().get(name) != value:
+            globals()[name] = dict(value) \
+                if type(value) is dict else value
+
+
 def _redact_secrets(text: str) -> str:
+    # Contact/credential shapes (jrnl13b): email, phone
+    # dress, ssh public-key line, 2fa code, Digest
+    # response, session cookie and seed-words tails rode
+    # exports verbatim beside the label redactors.
+    text = re.sub(
+        r"(?i)\bssh-(?:ed25519|rsa|dss|ecdsa[-\w]*)"
+        r"\s+\S+(?:\s+\S+)?", "ssh-key=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bdigest\b(?=[^\n]*(?:response|username)"
+        r"\s*=)[^\n]*", "digest=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:2fa|two[- ]factor|authenticator)"
+        r"(?:\s+code)?\s*[:=]?\s*\d{4,8}\b",
+        "2fa=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bsession\s+cookie\b\s*[:=]?\s*\S+",
+        "session=<redacted>", text)
+    text = re.sub(
+        r"(?i)\bseed\s+words?\b[^\n]*",
+        "seed words=<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(?:phone|whatsapp|mobile|telephone|tel)"
+        r"\b\s*[:=]?\s*\+?[\d][\d\s().-]{6,}\d",
+        "phone=<redacted>", text)
+    text = re.sub(r"\+\d{10,15}\b", "<redacted>", text)
+    text = re.sub(
+        r"\+\d{1,3}(?:[\s().-]+\(?\d{2,4}\)?){2,}"
+        r"[\s().-]*\d{3,4}\b", "<redacted>", text)
+    text = re.sub(
+        r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
+        "<redacted>", text)
+    # Phrase tails (jrnl13b): only the first word after a
+    # recovery/seed phrase label was redacted in exports.
+    text = re.sub(
+        r"(?i)\b(recovery|seed|backup|private)[-_ ]phrase"
+        r"\b[^\n]*", r"\1 phrase=<redacted>", text)
     text = _fold_secret_text(text)
     text = re.sub(
         r"[A-Za-z0-9+/=_-]{12,}",
@@ -501,6 +553,131 @@ def _check_row_truth(row: dict) -> None:
     top-level closed_ts/symbol check, an unparseable
     2099-13-45 stamp and an epoch int were ignored)."""
     horizon = datetime.now(timezone.utc) + timedelta(days=1)
+    # Dressed/encoded dissent (jrnl13b): win/is_win/
+    # profitable/green/healthy/passed/success/counted=
+    # False, verdict="L"/emoji/base64-loss, outcome=-1,
+    # and an encoded/camel/leet/underscored phrase beside
+    # a winning row exported as a clean win.  Agreeing
+    # mirrors stand.
+    _sign13 = None
+    for _k13 in ("r_net", "pnl", "pnl_money"):
+        _v13 = row.get(_k13)
+        if type(_v13) in (int, float) and abs(_v13) >= 0.005:
+            _sign13 = _v13
+            break
+    _phrase13 = re.compile(
+        r"\b(?:not|never)\s+(?:filled|placed|taken|"
+        r"executed|submitted|counted)\b"
+        r"|\b(?:did\s+not|do\s+not|dont|never)\s+"
+        r"(?:take|place|fill|execute|count|trade|include)\b"
+        r"|\b(?:broker|order)\s+rejected\b"
+        r"|\b(?:setup|trade)\s+(?:is\s+)?(?:dead|invalid)\b"
+        r"|\blost\s+money\b|\bwe\s+lost\b"
+        r"|\bexclude\s+this\b|\bnever\s+happened\b")
+    _stack13 = [row]
+    _seen13 = 0
+    while _stack13:
+        _seen13 += 1
+        if _seen13 > 10000:
+            raise ValueError("trade row dissent flood")
+        _node13 = _stack13.pop()
+        if isinstance(_node13, list):
+            _stack13.extend(list.__getitem__(
+                _node13, slice(None)))
+            continue
+        if isinstance(_node13, str):
+            # Bare-string container dissent (jrnl13b):
+            # detail=["loss"] (lying-list stored items)
+            # beside a winning row exported clean.
+            _bare13 = re.sub(
+                r"[^a-z0-9]", "",
+                _canon_key(str.__str__(_node13)))
+            if _sign13 is not None and (
+                    _bare13 in ("loss", "lost", "lose",
+                                "red", "failed")
+                    and _sign13 > 0 or _bare13 in (
+                        "win", "won", "green", "passed")
+                    and _sign13 < 0):
+                raise ValueError(
+                    "trade row container dissent "
+                    "contradicts the exported result")
+            continue
+        if not isinstance(_node13, dict):
+            continue
+        for _k13, _v13 in dict.items(_node13):
+            if isinstance(_v13, (dict, list)):
+                _stack13.append(_v13)
+            if not isinstance(_k13, str):
+                continue
+            _sq13 = re.sub(r"[^a-z0-9]", "",
+                           _canon_key(_k13))
+            if _sq13 in ("win", "iswin", "profitable",
+                         "green", "healthy", "passed",
+                         "success", "counted") and (
+                    _v13 is False or (
+                        type(_v13) in (int, float)
+                        and _v13 == 0)):
+                raise ValueError(
+                    "trade row dressed-loss synonym "
+                    "contradicts the exported win")
+            if _sq13 in ("verdict", "outcome", "result",
+                         "status", "grade", "call") \
+                    and _sign13 is not None:
+                if type(_v13) in (int, float) \
+                        and _v13 != 0 and (
+                        _v13 < 0) != (_sign13 < 0):
+                    raise ValueError(
+                        "trade row verdict sign contradicts "
+                        "the exported result")
+                if isinstance(_v13, str):
+                    _vt13 = str.__str__(_v13).strip()
+                    _alias13 = _decoded_alias(_vt13)
+                    _words13 = {_vt13.casefold()}
+                    if _alias13:
+                        _words13.add(_alias13.casefold())
+                    if (_words13 & {"l", "loss", "lost",
+                                    "lose", "red",
+                                    "failed"}
+                            and _sign13 > 0) or (
+                            _words13 & {"w", "win", "won",
+                                        "green", "passed"}
+                            and _sign13 < 0) or (
+                            _vt13 in ("\U0001f4c9",
+                                      "\U0001f534")
+                            and _sign13 > 0) or (
+                            _vt13 in ("\U0001f4c8",
+                                      "\U0001f7e2")
+                            and _sign13 < 0):
+                        raise ValueError(
+                            "trade row verdict contradicts "
+                            "the exported result")
+            if isinstance(_v13, str) and _k13 not in (
+                    "playbook", "symbol", "instrument"):
+                _stored13 = str.__str__(_v13)
+                _readings13 = [_stored13, re.sub(
+                    r"(?<=[a-z0-9])(?=[A-Z])", " ",
+                    _stored13)]
+                _alias13 = _decoded_alias(
+                    _stored13.strip())
+                if _alias13:
+                    _readings13.append(_alias13)
+                for _tok13 in _stored13.split():
+                    _a13 = _decoded_alias(_tok13)
+                    if _a13:
+                        _readings13.append(_a13)
+                for _reading13 in _readings13:
+                    _text13 = _fold_secret_text(
+                        _reading13.replace("_", " ")
+                        .replace("-", " ")).casefold()
+                    _leet13 = _text13.translate(
+                        str.maketrans({
+                            "0": "o", "1": "i", "3": "e",
+                            "4": "a", "5": "s", "7": "t"}))
+                    if _phrase13.search(_text13) or \
+                            _phrase13.search(_leet13):
+                        raise ValueError(
+                            "trade row phrase dissent "
+                            "contradicts the exported win")
     stack = [row]
     while stack:
         node = stack.pop()
@@ -764,7 +941,9 @@ def summarize(trades: list[dict], *, period: str = "",
     Corrupt rows (missing/bool/string/NaN/inf r_net or pnl) raise:
     an export must never present them as valid trades, and a
     missing r_net is never fabricated as 0R."""
+    _restore_canonical()
     rows = _rows(trades)
+    _restore_canonical()
     # Count claims (data13c): a row/manifest claiming a
     # different trade/file/member count than the export
     # actually carries is a lying manifest field.
@@ -890,6 +1069,7 @@ def summarize(trades: list[dict], *, period: str = "",
     if gross_loss > 0 and (out["profit_factor"] == float("inf")
                            or out["profit_factor"] > _MAX_ABS):
         raise ValueError("summary profit_factor overflowed")
+    _restore_canonical()
     return out
 
 
@@ -1039,17 +1219,34 @@ def format_summary(summary: dict) -> str:
                     > gross_loss + tol:
                 raise ValueError(
                     "summary max_drawdown_r exceeds gross loss")
+    _restore_canonical()
+
+    def _hair(v, signed=True):
+        # R hair (jrnl13b): 1.4999999R rendered +1.50R and
+        # -1e-07R rendered -0.00R — rounding across a
+        # half/whole/zero threshold dresses the result.
+        # Precision grows until the printed value is on
+        # the true side; exact values render exact.
+        text = f"{v:+.2f}" if signed else f"{v:.2f}"
+        parsed = float(text)
+        if parsed != v and (
+                parsed == 0.0
+                or abs(parsed * 2 - round(parsed * 2)) < 1e-9
+                and abs(v * 2 - round(v * 2)) > 1e-9):
+            return format(v, "+.10g" if signed else ".10g")
+        return text
+
     lines = [
         "GoldenSwing backtest",
         f"period: {_one_line(period) or '(unspecified)'}",
         f"trades: {trades}",
-        f"win%: {win_pct:.1f}%",
-        f"total R: {total_r:+.2f}R",
-        f"avg R: {values['avg_r']:+.2f}R",
-        f"profit factor: {pf:.2f}"
+        f"win%: {_hair(win_pct, signed=False)}%",
+        f"total R: {_hair(total_r)}R",
+        f"avg R: {_hair(values['avg_r'])}R",
+        f"profit factor: {_hair(pf, signed=False)}"
         if pf != float("inf") else "profit factor: inf",
-        f"max drawdown: {values['max_drawdown_r']:.2f}R",
-        f"total PnL: {values['total_pnl']:+.2f}"
+        f"max drawdown: {_hair(values['max_drawdown_r'], signed=False)}R",
+        f"total PnL: {_hair(values['total_pnl'])}"
         + (f" (+{pnl_unknown} PnL unknown, excluded)"
            if pnl_unknown else ""),
     ]
@@ -1073,7 +1270,9 @@ def write_report(trades: list[dict], path: str | Path, *,
     symlink target is refused (never write through it), and the
     write is atomic (temp + replace): a partial write never
     replaces a complete report or claims completeness."""
+    _restore_canonical()
     rows = _rows(trades)
+    _restore_canonical()
     if not rows:
         raise ValueError("no trades to export — empty report refused")
     if type(path) not in (str, Path, type(Path())) \
@@ -1250,3 +1449,16 @@ def chunk_text(text: str, limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[str]:
     """
     from goldenswing.alerts.markup import split_text
     return split_text(text, limit)
+
+
+# Canonical snapshot (jrnl13b) for _restore_canonical:
+# vocabularies/thresholds and the redactor/formatter
+# functions themselves, captured once at import.
+_CANONICAL_GLOBALS = {
+    _name: (dict(_value) if type(_value) is dict else _value)
+    for _name, _value in list(globals().items())
+    if (_name.isupper() or _name.startswith("_"))
+    and (type(_value) in (str, int, float, bool, tuple,
+                          frozenset, re.Pattern, dict, set)
+         or callable(_value))
+    and not _name.startswith("__")}

@@ -32,7 +32,10 @@ import base64
 import binascii
 import collections
 import collections.abc
+import datetime
 import functools
+import hashlib
+import html
 import json
 import math
 import os
@@ -401,6 +404,7 @@ def _key_identity(key: str) -> str:
 def _no_duplicate_keys(pairs, *, format_keys_as_absent=False):
     obj = {}
     seen = set()
+    seen_critical = set()
     for key, value in pairs:
         # Respelled duplicates (win7c): NFC/NFD spellings of one
         # key coexisted, each consumer reading its own spelling;
@@ -428,7 +432,17 @@ def _no_duplicate_keys(pairs, *, format_keys_as_absent=False):
         folded = _key_identity(key)
         if folded in seen:
             raise ValueError(f"duplicate JSON key {_echo(key)}")
+        # Encoded-dress duplicates (journal13c): "w1ns" /
+        # "%77ins" / "sniw" / "jvaf" beside "wins" are a
+        # second truth for a critical field every downstream
+        # decoder collapses onto it.  Only critical-field
+        # dress collides — honest noncritical twins (bar/one,
+        # rot13 of each other) stand.
+        dress = _key_dress_criticals(key)
+        if dress & seen_critical:
+            raise ValueError(f"duplicate JSON key {_echo(key)}")
         seen.add(folded)
+        seen_critical |= dress
         obj[key] = value
     return obj
 
@@ -678,7 +692,20 @@ def _check_wire_keys(value, seen=None) -> None:
         if isinstance(node, dict):
             seen.add(id(node))
             wire = set()
+            critical = set()
             for key, sub in dict.items(node):
+                if isinstance(key, str):
+                    # Encoded-dress critical twin (journal13c):
+                    # the writer must not mint state the reader
+                    # refuses as two truths.
+                    dress = _key_dress_criticals(
+                        str.__str__(key))
+                    if dress & critical:
+                        raise ValueError(
+                            f"duplicate JSON wire key "
+                            f"{_echo(key)} after key "
+                            "stringification")
+                    critical |= dress
                 # perf17c fast path: an exact ASCII str/int key
                 # is its own sanitize/wire/NFC spelling, so the
                 # encode+normalize+spelling-set dance below is
@@ -768,6 +795,51 @@ def _check_wire_keys(value, seen=None) -> None:
                 stack.extend(frozenset.__iter__(node))
             else:
                 stack.extend(set.__iter__(node))
+        elif isinstance(node, collections.abc.Mapping):
+            # Mapping dress (journal13c): duplicate/respelled
+            # keys inside a UserDict/ChainMap collapsed
+            # last-wins in _stored_plain, unscanned here.
+            seen.add(id(node))
+            try:
+                items = list(node.items())[:100000]
+            except Exception as exc:
+                raise ValueError(
+                    "state mapping unreadable") from exc
+            wire = set()
+            critical = set()
+            for key, sub in items:
+                name = key if type(key) is str else str(key)
+                identity = _key_identity(name)
+                dress = _key_dress_criticals(name)
+                if identity in wire or dress & critical:
+                    raise ValueError(
+                        f"duplicate JSON wire key {_echo(name)} "
+                        "after key stringification")
+                wire.add(identity)
+                critical |= dress
+                stack.append(sub)
+        elif isinstance(node, collections.deque):
+            seen.add(id(node))
+            stack.extend(collections.deque.__iter__(node))
+        elif hasattr(node, "__iter__") \
+                and not hasattr(node, "__next__"):
+            # Iterable dress (journal13c): nested duplicate
+            # keys / huge ints inside a custom iterable
+            # persisted unscanned.
+            seen.add(id(node))
+            try:
+                items = []
+                for item in node:
+                    items.append(item)
+                    if len(items) > 100000:
+                        raise ValueError(
+                            "state iterable oversized")
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError(
+                    "state iterable unreadable") from exc
+            stack.extend(items)
 
 
 
@@ -860,6 +932,95 @@ _SECRET_LEET = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
     "7": "t", "@": "a", "$": "s", "!": "i",
 })
+
+# Critical-field dress forms (journal13c): a critical field
+# in leet/encoded/reversed/rot13/atbash/caesar dress beside
+# the honest spelling is a second truth.  Forms are
+# precomputed from the critical vocabulary so the per-key
+# check is a dict lookup, and only critical dress collides.
+_CRITICAL_KEYS = frozenset({
+    "wins", "trades", "halted", "seq", "verdict", "outcome",
+    "result", "status", "resolved", "cleared", "authorized",
+    "authorised", "approved", "liveallowed", "rmultiple",
+    "pnl", "netr", "rnet", "totalr", "tokencount",
+    "fencingtoken", "tradecount", "wincount", "losses",
+    "drawdown", "equity", "balance", "ticket", "type",
+    "event", "kind", "action", "open", "close", "closed",
+    "recipient", "mirror", "admin", "journalSeq".casefold(),
+    "schemav", "recentrs", "fieldcounts",
+})
+_CAESAR_TABLES = tuple(
+    str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "".join(chr((ord(c) - 97 + shift) % 26 + 97)
+                for c in "abcdefghijklmnopqrstuvwxyz"))
+    for shift in range(26))
+
+
+def _dress_forms(words) -> dict:
+    forms: dict = {}
+    for word in words:
+        variants = {word, word[::-1],
+                    word.translate(_ROT13_TABLE).casefold(),
+                    word.translate(_ATBASH_TABLE).casefold()}
+        variants.update(word.translate(table)
+                        for table in _CAESAR_TABLES[1:])
+        for variant in variants:
+            forms.setdefault(variant, set()).add(word)
+    return forms
+
+
+def _decode_key_dress(text: str) -> str:
+    """Repeated percent/entity/escape/tag decoding of a key
+    (journal13c): double-encoded "%2577ins" and tag-char
+    spellings name the field they decode to."""
+    out = text
+    for _ in range(4):
+        decoded = "".join(
+            chr(ord(c) - 0xE0000)
+            if 0xE0020 <= ord(c) <= 0xE007E else c
+            for c in out)
+        decoded = html.unescape(decoded)
+        decoded = re.sub(
+            r"%([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        decoded = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16))
+            if not 0xD800 <= int(m.group(1), 16) <= 0xDFFF
+            else m.group(0), decoded)
+        decoded = re.sub(
+            r"\\x([0-9a-fA-F]{2})",
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if decoded == out:
+            break
+        out = decoded
+    return out
+
+
+def _key_dress_criticals(key) -> set:
+    """Critical fields this key dresses as, in any spelling."""
+    if type(key) is not str or len(key) > 128:
+        return set()
+    found = set()
+    candidates = [key]
+    if any(c in key for c in "%&\\") or any(
+            0xE0020 <= ord(c) <= 0xE007E for c in key):
+        candidates.append(_decode_key_dress(key))
+    for candidate in candidates:
+        identity = _key_identity(candidate)
+        # Digit 1 / pipe / bang dress both l and i
+        # ("ha1ted" beside "halted", journal13c).
+        for spelling in (identity,
+                         identity.replace("1", "l")
+                         .replace("|", "l").replace("!", "l")):
+            compact = re.sub(
+                r"[^a-z0-9]", "",
+                spelling.translate(_SECRET_LEET))
+            if compact:
+                found |= _CRITICAL_DRESS_FORMS.get(
+                    compact, set())
+    return found
 # A redaction placeholder is not secret material
 # (battery77): producers clean "passphrase=<v>" to
 # "passphrase=<redacted>", and this seam then refused the
@@ -926,9 +1087,23 @@ _ENCODED_LABELS = (
     "cnffjbeq", "cnffcuenfr", "frperg", "gbxra", "xzhhdliw",
     "kzhhdliw", "hvxivg", "glpvm", "drowssap", "esrev",
     "terces", "nekot", "esahpssap", "edocssap")
+_CRITICAL_DRESS_FORMS = _dress_forms(_CRITICAL_KEYS)
+_SECRET_DRESS_FORMS = _dress_forms(
+    _SECRET_TOKENS | set(_SECRET_COMPOUNDS))
+_SECRET_LABEL_DRESS = frozenset(_dress_forms({
+    "password", "passwd", "passphrase", "passcode",
+    "secret", "token", "bearer", "cookie", "mnemonic",
+    "keystore", "hmac", "otp", "totp", "jwt", "pwd",
+    "cvv", "iban", "credentials", "authorization"}))
 
 
 def _fold_secret_text(text: str) -> str:
+    # Tag-char dress (journal13c): U+E0070.. spells ASCII
+    # invisibly; decode it, never strip it to nothing.
+    text = "".join(
+        chr(ord(c) - 0xE0000)
+        if 0xE0020 <= ord(c) <= 0xE007E else c
+        for c in text)
     folded = unicodedata.normalize("NFKD", text)
     folded = "".join(
         ch for ch in folded
@@ -964,32 +1139,67 @@ def _secret_text_hit_inner(text: str) -> bool:
         variants += [folded.translate(_ROT13_TABLE),
                      folded.translate(_ATBASH_TABLE),
                      folded[::-1]]
-    if re.search(r"\b(?:[A-Za-z] ){3,}[A-Za-z]\b", folded):
+    # Leet / separator-spaced / reversed-label dress
+    # (journal13c): "p@ssw0rd=", "p_a_s_s_w_o_r_d=" and
+    # "drowssap=" persisted verbatim beside the redacted
+    # exact spellings.
+    if re.search(r"[A-Za-z][0-9@$!][A-Za-z]|[0-9@$!][A-Za-z]",
+                 folded):
+        variants.append(folded.translate(_SECRET_LEET))
+    if re.search(r"(?:[A-Za-z][ _\-./]){3,}[A-Za-z]", folded):
         variants.append(re.sub(
-            r"\b(?:[A-Za-z] ){3,}[A-Za-z]\b",
-            lambda m: m.group(0).replace(" ", ""), folded))
-    if re.search(r"\b(?:[A-Za-z]\.){3,}[A-Za-z]\b", folded):
+            r"(?<=[A-Za-z])[ _\-./](?=[A-Za-z])", "",
+            folded))
         variants.append(folded.replace(".", ""))
-    if "%" in folded or "&#" in folded or re.search(
-            r"=[0-9A-Fa-f]{2}", folded):
-        decoded = re.sub(
-            r"&#x([0-9a-fA-F]+);",
-            lambda m: chr(int(m.group(1), 16))
-            if int(m.group(1), 16) <= 0x10FFFF
-            else m.group(0), folded)
-        decoded = re.sub(
-            r"&#([0-9]+);",
-            lambda m: chr(int(m.group(1)))
-            if int(m.group(1)) <= 0x10FFFF else m.group(0),
-            decoded)
-        decoded = re.sub(
-            r"%([0-9a-fA-F]{2})",
-            lambda m: chr(int(m.group(1), 16)), decoded)
-        decoded = re.sub(
-            r"=([0-9A-Fa-f]{2})",
-            lambda m: chr(int(m.group(1), 16)), decoded)
+    if re.search(r"[A-Za-z]{4,}\s*[:=]", folded):
+        variants.append(re.sub(
+            r"[A-Za-z]{4,}",
+            lambda m: m.group(0)[::-1], folded))
+        # Caesar dress (journal13c): any shift of a secret
+        # label before [:=] is that label; bounded to
+        # assignment-shaped short text.
+        if len(folded) <= 1024 and any(
+                token in _SECRET_LABEL_DRESS
+                for token in re.findall(
+                    r"[a-z]{3,16}(?=\s*[:=])", lowered)):
+            variants.extend(
+                lowered.translate(table)
+                for table in _CAESAR_TABLES[1:])
+    if "%" in folded or "&" in folded or "\\" in folded \
+            or re.search(r"=[0-9A-Fa-f]{2}|=\r?\n", folded):
+        # Repeated decoding (journal13c): double-encoded,
+        # named-entity, backslash-escape and qp-soft-break
+        # dress decode to the label they name.
+        decoded = folded
+        for _ in range(4):
+            nxt = re.sub(r"=\r?\n", "", decoded)
+            nxt = html.unescape(nxt)
+            nxt = re.sub(
+                r"%([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), nxt)
+            nxt = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16))
+                if not 0xD800 <= int(m.group(1), 16) <= 0xDFFF
+                else m.group(0), nxt)
+            nxt = re.sub(
+                r"\\x([0-9a-fA-F]{2})",
+                lambda m: chr(int(m.group(1), 16)), nxt)
+            nxt = re.sub(
+                r"=([0-9A-Fa-f]{2})",
+                lambda m: chr(int(m.group(1), 16)), nxt)
+            if nxt == decoded:
+                break
+            decoded = nxt
         variants.append(decoded)
-    for token in re.findall(r"[A-Za-z0-9+/=_-]{12,}", folded):
+    # Chunked base64 (journal13c): whitespace-split chunks
+    # are one token wearing spaces.
+    squashed = re.sub(r"\s+", "", folded) \
+        if len(folded) <= 8192 else folded
+    tokens = re.findall(r"[A-Za-z0-9+/=_-]{12,}", folded)
+    if squashed != folded:
+        tokens += re.findall(r"[A-Za-z0-9+/=_-]{12,}", squashed)
+    for token in tokens:
         if not any(c.isdigit() for c in token):
             continue
         cands = []
@@ -1007,10 +1217,12 @@ def _secret_text_hit_inner(text: str) -> bool:
                     altchars=b"-_", validate=False))
             except (binascii.Error, ValueError):
                 pass
-        if re.fullmatch(r"[A-Z2-7]+", padded):
+        if re.fullmatch(r"[A-Za-z2-7]+", padded):
+            # Lowercase base32 is the same dress (journal13c).
             try:
                 cands.append(base64.b32decode(
-                    padded + "=" * (-len(padded) % 8)))
+                    padded.upper()
+                    + "=" * (-len(padded) % 8)))
             except (binascii.Error, ValueError):
                 pass
         for cand in cands:
@@ -1029,19 +1241,9 @@ def _decode_key_alias(text: str) -> str | None:
     quoted-printable/base64/hex spellings of a key are that
     key (journal11c)."""
     candidates = []
-    decoded = re.sub(
-        r"\\u([0-9a-fA-F]{4})",
-        lambda m: chr(int(m.group(1), 16))
-        if not 0xD800 <= int(m.group(1), 16) <= 0xDFFF
-        else m.group(0), text)
-    decoded = re.sub(r"\\x([0-9a-fA-F]{2})",
-                     lambda m: chr(int(m.group(1), 16)), decoded)
-    decoded = re.sub(r"%([0-9a-fA-F]{2})",
-                     lambda m: chr(int(m.group(1), 16)), decoded)
-    decoded = re.sub(r"&#x([0-9a-fA-F]+);",
-                     lambda m: chr(int(m.group(1), 16)), decoded)
-    decoded = re.sub(r"&#([0-9]+);",
-                     lambda m: chr(int(m.group(1))), decoded)
+    # Repeated decoding (journal13c): double-encoded and
+    # tag-char key spellings name the decoded key.
+    decoded = _decode_key_dress(text)
     if decoded != text:
         candidates.append(decoded)
     if "=" in text and re.search(r"=[0-9A-Fa-f]{2}", text):
@@ -1111,10 +1313,16 @@ def _secret_key_name(key: str) -> bool:
     folded = folded.translate(_SECRET_HOMOGLYPHS)
     # CamelCase is a separator spelling (sessionCookie).
     folded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", folded)
-    tokens = [t.translate(_SECRET_LEET)
-              for t in re.split(r"[^a-z0-9]+", folded.casefold())
-              if t]
+    # Leet folds BEFORE splitting (journal13c): "p@ssw0rd"
+    # split at "@" into p/ssw0rd and named no secret.
+    tokens = [t for t in re.split(
+        r"[^a-z0-9]+",
+        folded.casefold().translate(_SECRET_LEET)) if t]
     compact = "".join(tokens)
+    # Caesar/rot13/atbash/reversed dress of a secret word
+    # (journal13c) is that word.
+    if compact in _SECRET_DRESS_FORMS:
+        return True
     if any(compound in compact
            for compound in _SECRET_COMPOUNDS):
         return True
@@ -1255,6 +1463,23 @@ def secret_bearing(value) -> bool:
             stack.extend(
                 (item, key_path)
                 for item in collections.deque.__iter__(node))
+        elif hasattr(node, "__iter__"):
+            # Iterable dress (journal13c): a custom iterable
+            # (not an iterator) carrying a secret scanned
+            # clean and nulled silently.  Scan what it
+            # yields, bounded; unreadable fails closed.
+            if (id(node), key_path) in seen:
+                continue
+            seen.add((id(node), key_path))
+            try:
+                items = []
+                for item in node:
+                    items.append(item)
+                    if len(items) > 100000:
+                        return True
+            except Exception:  # noqa: BLE001 — fail closed
+                return True
+            stack.extend((item, key_path) for item in items)
     return False
 
 
@@ -1372,6 +1597,20 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
         raise ValueError(
             f"attempts must be an exact int in [1, 100] with a "
             f"callable sleep, got {attempts!r}")
+    # Pinned publish names are basenames (journal13c): a
+    # "../" or "sub/" spelling escaped the pinned directory
+    # the fd was supposed to confine the publish to.
+    for _fd, _name, _what in (
+            (_src_dir_fd, src, "source"),
+            (_dst_dir_fd, dst, "destination")):
+        if _fd is not None:
+            _text = os.fspath(_name)
+            if not isinstance(_text, str) or _text in (
+                    "", ".", "..") or "/" in _text \
+                    or "\\" in _text:
+                raise ValueError(
+                    f"pinned replace {_what} must be a "
+                    f"basename: {_echo(_name)}")
     # A FIFO/symlink/dir source replaced the destination WITH
     # that shape: state path became a FIFO wedging every later
     # read, or a symlink the next append wrote through (win6c).
@@ -1415,7 +1654,27 @@ def replace_with_retry(src: str | Path, dst: str | Path, *,
                 f"replace destination is read-only and the "
                 f"attribute cannot be cleared: {dst}") from exc
     delay = 0.02
+    src_identity = (src_info.st_dev, src_info.st_ino,
+                    src_info.st_size, src_info.st_mtime_ns)
     for attempt in range(attempts):
+        if attempt:
+            # Tmp-swap during the retry sleep (journal13c):
+            # the source checked above was swapped for a
+            # symlink/foreign file while the destination was
+            # held open, and the retry published it whole.
+            # Only the exact inode judged may publish.
+            try:
+                now = os.lstat(src, dir_fd=_src_dir_fd)
+            except OSError as exc:
+                raise OSError(
+                    "replace source vanished during retry: "
+                    f"{src}") from exc
+            if not stat.S_ISREG(now.st_mode) or (
+                    now.st_dev, now.st_ino, now.st_size,
+                    now.st_mtime_ns) != src_identity:
+                raise OSError(
+                    "replace source changed identity during "
+                    f"retry; refusing to publish: {src}")
         try:
             if _src_dir_fd is None and _dst_dir_fd is None:
                 os.replace(src, dst)
@@ -1575,15 +1834,25 @@ def atomic_write_text(path: str | Path, text: str,
             os.close(dir_fd)
 
 
-def _stored_plain(value, _depth=0, _seen=frozenset()):
-    """Exact stored shapes before sanitize (census13c): a
-    dict/list subclass claiming one count and storing
+def _stored_plain(value, _depth=0, _seen=frozenset(),
+                  _flag=None):
+    """Exact stored shapes before sanitize (census13c):
+    a dict/list subclass claiming one count and storing
     another persisted the claimed count; Mapping/deque/
     bytes/Decimal/Fraction dress nulled the value whole.
-    Stored items/values are the record; exotic objects
-    (dates, numpy) pass to sanitize_finite untouched."""
+    Stored items/values are the record.
+
+    Exotic dress (journal13c): an object whose __float__ /
+    item() / isoformat() minted a false count or a secret
+    string reached sanitize_finite's callback dispatch and
+    persisted the minted value.  Only known stored shapes
+    convert (Decimal/Fraction/date-time at stored value,
+    numpy scalars to scalar item); anything else is absent
+    (None), never a callback verdict.  ``_flag`` records
+    that a caller callback ran, so publish identity checks
+    engage (journal swap inside a serializer callback)."""
     if _depth > 64:
-        return value
+        return None
     if isinstance(value, bool) or value is None:
         return value
     if isinstance(value, str):
@@ -1592,29 +1861,43 @@ def _stored_plain(value, _depth=0, _seen=frozenset()):
         return int.__int__(value)
     if isinstance(value, float):
         return float.__float__(value)
-    if type(value) is Decimal:
-        if not value.is_finite():
+    if isinstance(value, Decimal):
+        stored = Decimal(Decimal.__str__(value))
+        if not stored.is_finite():
             return None
-        if value == value.to_integral_value() \
-                and abs(value) <= 10 ** 18:
-            return int(value)
-        out = float(value)
+        if stored == stored.to_integral_value() \
+                and abs(stored) <= 10 ** 18:
+            return int(stored)
+        out = float(stored)
         return out if math.isfinite(out) else None
-    if type(value) is Fraction:
-        if value.denominator == 1 \
-                and abs(value.numerator) <= 10 ** 18:
-            return value.numerator
-        out = value.numerator / value.denominator \
-            if abs(value.numerator).bit_length() <= 1024 \
-            and value.denominator.bit_length() <= 1024 \
+    if isinstance(value, Fraction):
+        numerator = Fraction.numerator.fget(value)
+        denominator = Fraction.denominator.fget(value)
+        if denominator == 1 and abs(numerator) <= 10 ** 18:
+            return numerator
+        out = numerator / denominator \
+            if abs(numerator).bit_length() <= 1024 \
+            and denominator.bit_length() <= 1024 \
             else float("inf")
         return out if math.isfinite(out) else None
+    if isinstance(value, (datetime.datetime, datetime.date,
+                          datetime.time)):
+        if _flag is not None:
+            _flag[0] = True  # tzinfo callback may run
+        kind = (datetime.datetime if isinstance(
+            value, datetime.datetime) else datetime.date
+            if isinstance(value, datetime.date)
+            else datetime.time)
+        try:
+            return kind.isoformat(value)
+        except Exception:  # noqa: BLE001 — degenerate tzinfo
+            return None
     if isinstance(value, (bytes, bytearray, memoryview)):
         try:
-            text = bytes(value).decode("utf-8")
-        except UnicodeDecodeError:
-            return value
-        return text if text.isprintable() else value
+            text = bytes(memoryview(value)).decode("utf-8")
+        except (UnicodeDecodeError, TypeError, ValueError):
+            return None
+        return text if text.isprintable() else None
     if id(value) in _seen:
         return None
     seen = _seen | {id(value)}
@@ -1625,47 +1908,181 @@ def _stored_plain(value, _depth=0, _seen=frozenset()):
             # still run under the parent-identity check
             # and refuse there; its claimed items are
             # never judged, stored items are.
+            if _flag is not None:
+                _flag[0] = True
             try:
                 list(value.items())
             except Exception:  # noqa: BLE001, S110 — stored wins
                 pass
-        return {
-            _stored_plain(k, _depth + 1, seen)
-            if isinstance(k, (str, int, float, bool))
-            or k is None else k:
-            _stored_plain(v, _depth + 1, seen)
-            for k, v in dict.items(value)}
+        out = {}
+        wire = set()
+        critical = set()
+        for key, sub in dict.items(value):
+            plain_key = _stored_plain(
+                key, _depth + 1, seen, _flag) \
+                if isinstance(key, (str, int, float, bool)) \
+                or key is None else key
+            if isinstance(plain_key, str):
+                identity = _key_identity(plain_key)
+                dress = _key_dress_criticals(plain_key)
+                if identity in wire or dress & critical:
+                    raise ValueError(
+                        "duplicate JSON wire key after "
+                        "key stringification")
+                wire.add(identity)
+                critical |= dress
+            out[plain_key] = _stored_plain(
+                sub, _depth + 1, seen, _flag)
+        return out
     if isinstance(value, collections.abc.Mapping):
+        if _flag is not None:
+            _flag[0] = True  # items() is a caller callback
         try:
             items = list(value.items())
-        except Exception:  # noqa: BLE001 — sanitize nulls
-            return value
-        return {
-            k: _stored_plain(v, _depth + 1, seen)
-            for k, v in items}
+        except Exception as exc:
+            raise ValueError(
+                "state mapping unreadable") from exc
+        out = {}
+        wire = set()
+        critical = set()
+        for key, sub in items:
+            plain_key = _stored_plain(
+                key, _depth + 1, seen, _flag) \
+                if isinstance(key, (str, int, float, bool)) \
+                or key is None else key
+            if isinstance(plain_key, str):
+                identity = _key_identity(plain_key)
+                dress = _key_dress_criticals(plain_key)
+                if identity in wire or dress & critical:
+                    raise ValueError(
+                        "duplicate JSON wire key after "
+                        "key stringification")
+                wire.add(identity)
+                critical |= dress
+            out[plain_key] = _stored_plain(
+                sub, _depth + 1, seen, _flag)
+        return out
     if isinstance(value, list):
         if type(value).__iter__ is not list.__iter__:
+            if _flag is not None:
+                _flag[0] = True
             try:
                 list(value)
             except Exception:  # noqa: BLE001, S110 — stored wins
                 pass
-        return [_stored_plain(v, _depth + 1, seen)
+        return [_stored_plain(v, _depth + 1, seen, _flag)
                 for v in list.__getitem__(
                     value, slice(100000))]
     if isinstance(value, tuple):
-        return [_stored_plain(v, _depth + 1, seen)
+        return [_stored_plain(v, _depth + 1, seen, _flag)
                 for v in tuple.__getitem__(
                     value, slice(100000))]
     if isinstance(value, (set, frozenset)):
         items = list(frozenset.__iter__(value)) \
             if isinstance(value, frozenset) \
             else list(set.__iter__(value))
-        return [_stored_plain(v, _depth + 1, seen)
+        return [_stored_plain(v, _depth + 1, seen, _flag)
                 for v in sorted(items, key=repr)]
     if isinstance(value, collections.deque):
-        return [_stored_plain(v, _depth + 1, seen)
+        return [_stored_plain(v, _depth + 1, seen, _flag)
                 for v in collections.deque.__iter__(value)]
-    return value
+    if type(value).__module__ == "numpy":
+        if _flag is not None:
+            _flag[0] = True
+        try:
+            item = value.item()
+        except Exception:  # noqa: BLE001 — degenerate scalar
+            return None
+        if type(item) in (int, float, str, bool) \
+                or item is None:
+            return _stored_plain(item, _depth + 1, seen, _flag)
+        return None
+    if hasattr(value, "__iter__") \
+            and not hasattr(value, "__next__"):
+        # Iterable dress (journal13c): yielded values are
+        # the record, bounded; unreadable refuses typed.
+        if _flag is not None:
+            _flag[0] = True
+        items = []
+        try:
+            for item in value:
+                items.append(item)
+                if len(items) > 100000:
+                    raise ValueError("state iterable oversized")
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(
+                "state iterable unreadable") from exc
+        return [_stored_plain(v, _depth + 1, seen, _flag)
+                for v in items]
+    return None
+
+
+# Seam pins (journal13c): a serializer callback rebinding
+# the redactor/publish globals mid-write minted secret /
+# false-count state and left the flip live for the next
+# write.  Snapshot before callbacks, restore + refuse on
+# any change, like the journal keeper's pins.
+_SEAM_PIN_NAMES = (
+    "secret_bearing", "_secret_text_hit", "_check_wire_keys",
+    "loads_state_json", "atomic_write_text",
+    "validate_state_path", "sanitize_finite", "_stored_plain",
+    "replace_with_retry", "_parent_identity",
+    "_check_parent_unchanged", "_lock_for",
+)
+
+
+def _seam_snapshot() -> dict:
+    snap = {name: globals()[name]
+            for name in _SEAM_PIN_NAMES}
+    snap["os.replace"] = os.replace
+    snap["os.unlink"] = os.unlink
+    snap["json.dumps"] = json.dumps
+    snap["json.loads"] = json.loads
+    return snap
+
+
+def _seam_restore(snap: dict) -> None:
+    for name in _SEAM_PIN_NAMES:
+        globals()[name] = snap[name]
+    os.replace = snap["os.replace"]
+    os.unlink = snap["os.unlink"]
+    json.dumps = snap["json.dumps"]
+    json.loads = snap["json.loads"]
+
+
+def _seam_check(snap: dict) -> None:
+    if _seam_snapshot() != snap:
+        _seam_restore(snap)
+        raise TypeError(
+            "state seam pins changed during serialization")
+
+
+def _journal_fingerprint(path: Path):
+    """Identity + head/tail hash of a journal file, or an
+    absent marker (journal13c callback-swap check)."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    head = tail = b""
+    if stat.S_ISREG(info.st_mode) and info.st_size:
+        try:
+            fd = os.open(str(path), os.O_RDONLY
+                         | getattr(os, "O_NONBLOCK", 0))
+            try:
+                head = os.read(fd, 65536)
+                if info.st_size > 65536:
+                    os.lseek(fd, -65536, os.SEEK_END)
+                    tail = os.read(fd, 65536)
+            finally:
+                os.close(fd)
+        except OSError:
+            head = tail = b"?"
+    return (info.st_dev, info.st_ino, info.st_mode,
+            info.st_size, info.st_mtime_ns,
+            hashlib.sha256(head + tail).hexdigest())
 
 
 def atomic_write_json(path: str | Path, obj, **kw) -> None:
@@ -1684,32 +2101,44 @@ def atomic_write_json(path: str | Path, obj, **kw) -> None:
             "atomic_write_json serializer kwargs are "
             "formatting-only (no custom encoder/default)")
     kw.setdefault("allow_nan", False)
-    # Capture before any serializer callback can run
-    # (journal11c): a dict/str subclass swapping the parent
-    # during scan/sanitize must not redirect the publish.
-    parent_before = _parent_identity(
-        validate_state_path(path))
-    _check_wire_keys(obj)
-    if secret_bearing(obj):
-        raise ValueError(
-            "state carries secret material; refusing to "
-            "persist it")
-    plain = sanitize_finite(_stored_plain(obj))
-    if secret_bearing(plain):
-        raise ValueError(
-            "state carries secret material; refusing to "
-            "persist it")
-    text = json.dumps(plain, **kw)
-    if loads_state_json(text) != plain:
-        raise ValueError(
-            "state serialization diverged from the "
-            "scanned record; refusing to persist it")
-    if secret_bearing(plain) or _secret_text_hit(text):
-        raise ValueError(
-            "state carries secret material; refusing to "
-            "persist it")
-    atomic_write_text(path, text,
-                      _parent_before=parent_before)
+    pins = _seam_snapshot()
+    try:
+        # Capture before any serializer callback can run
+        # (journal11c): a dict/str subclass swapping the
+        # parent during scan/sanitize must not redirect
+        # the publish.
+        parent_before = _parent_identity(
+            validate_state_path(path))
+        _check_wire_keys(obj)
+        if secret_bearing(obj):
+            raise ValueError(
+                "state carries secret material; refusing to "
+                "persist it")
+        _seam_check(pins)
+        flag = [False]
+        plain = sanitize_finite(
+            _stored_plain(obj, _flag=flag))
+        _seam_check(pins)
+        if secret_bearing(plain):
+            raise ValueError(
+                "state carries secret material; refusing to "
+                "persist it")
+        text = json.dumps(plain, **kw)
+        _seam_check(pins)
+        if loads_state_json(text) != plain:
+            raise ValueError(
+                "state serialization diverged from the "
+                "scanned record; refusing to persist it")
+        if secret_bearing(plain) or _secret_text_hit(text):
+            raise ValueError(
+                "state carries secret material; refusing to "
+                "persist it")
+        atomic_write_text(path, text,
+                          _parent_before=parent_before)
+    except BaseException:
+        _seam_restore(pins)
+        raise
+    _seam_check(pins)
 
 
 def quarantine(path: str | Path) -> Path | None:
@@ -1837,52 +2266,72 @@ def append_jsonl(path: str | Path, record: dict, *,
             f"append_jsonl record must be a dict, "
             f"got {type(record).__name__}")
     path = validate_state_path(path, what="journal path")
-    parent_before = _parent_identity(path) \
-        if _parent_before is ... else _parent_before
-    _check_wire_keys(record)
-    if secret_bearing(record):
-        raise ValueError(
-            "journal record carries secret material; "
-            "refusing to persist it")
-    _check_parent_unchanged(path, parent_before)
-    # ensure_ascii: a surrogate that survived sanitization
-    # (via ``default=str`` on an exotic value) is \uXXXX-escaped
-    # on disk, never raw bytes a strict reader chokes on.
-    plain = sanitize_finite(_stored_plain(record))
-    if secret_bearing(plain):
-        raise ValueError(
-            "journal record carries secret material; "
-            "refusing to persist it")
-    line = json.dumps(plain, allow_nan=False,
-                      ensure_ascii=True,
-                      default=default) + "\n"
-    if loads_state_json(line) != plain:
-        raise ValueError(
-            "journal serialization diverged from the "
-            "scanned record; refusing to persist it")
-    if default is not None and secret_bearing(
-            json.loads(line)):
-        # Serializer callback (journal12c): default= returning
-        # or mutating in secret material the pre-scan never
-        # saw must not journal it.
-        raise ValueError(
-            "journal record carries secret material; "
-            "refusing to persist it")
-    line_bytes = line.encode("utf-8")
-    if len(line_bytes) > MAX_STATE_BYTES:
-        raise ValueError(
-            f"journal record oversized (> {MAX_STATE_BYTES} bytes)")
-    _check_parent_unchanged(path, parent_before)
-    with _lock_for(path, _resolved=_resolved):
-        path.parent.mkdir(parents=True, exist_ok=True)
+    pins = _seam_snapshot()
+    try:
+        parent_before = _parent_identity(path) \
+            if _parent_before is ... else _parent_before
+        # Journal fingerprint before any callback can run
+        # (journal13c): a serializer callback swapping the
+        # journal for a symlink/foreign file mid-append
+        # wrote the record through into the victim.
+        fingerprint = _journal_fingerprint(path)
+        _check_wire_keys(record)
+        if secret_bearing(record):
+            raise ValueError(
+                "journal record carries secret material; "
+                "refusing to persist it")
+        _seam_check(pins)
         _check_parent_unchanged(path, parent_before)
-        dir_fd = _pin_parent_dir(path)
-        try:
-            _append_jsonl_locked(
-                path, line_bytes, fsync=fsync, dir_fd=dir_fd)
-        finally:
-            if dir_fd is not None:
-                os.close(dir_fd)
+        flag = [False]
+        plain = sanitize_finite(
+            _stored_plain(record, _flag=flag))
+        _seam_check(pins)
+        if secret_bearing(plain):
+            raise ValueError(
+                "journal record carries secret material; "
+                "refusing to persist it")
+        line = json.dumps(plain, allow_nan=False,
+                          ensure_ascii=True,
+                          default=default) + "\n"
+        _seam_check(pins)
+        if loads_state_json(line) != plain:
+            raise ValueError(
+                "journal serialization diverged from the "
+                "scanned record; refusing to persist it")
+        if default is not None and secret_bearing(
+                json.loads(line)):
+            # Serializer callback (journal12c): default=
+            # returning or mutating in secret material the
+            # pre-scan never saw must not journal it.
+            raise ValueError(
+                "journal record carries secret material; "
+                "refusing to persist it")
+        line_bytes = line.encode("utf-8")
+        if len(line_bytes) > MAX_STATE_BYTES:
+            raise ValueError(
+                "journal record oversized "
+                f"(> {MAX_STATE_BYTES} bytes)")
+        _check_parent_unchanged(path, parent_before)
+        with _lock_for(path, _resolved=_resolved):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _check_parent_unchanged(path, parent_before)
+            if flag[0] and _journal_fingerprint(path) \
+                    != fingerprint:
+                raise OSError(
+                    "journal changed identity during "
+                    f"serialization; refusing: {path}")
+            dir_fd = _pin_parent_dir(path)
+            try:
+                _append_jsonl_locked(
+                    path, line_bytes, fsync=fsync,
+                    dir_fd=dir_fd)
+            finally:
+                if dir_fd is not None:
+                    os.close(dir_fd)
+    except BaseException:
+        _seam_restore(pins)
+        raise
+    _seam_check(pins)
 
 
 def _append_jsonl_locked(path, line_bytes, *, fsync, dir_fd):
