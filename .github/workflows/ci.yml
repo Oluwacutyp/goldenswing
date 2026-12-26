@@ -55,6 +55,7 @@ jobs:
           tests/test_terminal_health_alert.py
           tests/test_terminal_health_alert_delivery.py
           tests/test_terminal_health_alert_delivery_watch.py
+          tests/test_terminal_health_alert_delivery_watch_delivery.py
           tests/test_rehearse_lifecycle.py
           tests/test_placement_risk_evidence.py
           tests/test_book_risk_evidence.py
