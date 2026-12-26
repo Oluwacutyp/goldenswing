@@ -1,0 +1,513 @@
+"""Archive audit proof: chronology/continuity/index, never live.
+
+A forged archive of live-shaped bundles can audit consistent --
+the stated honesty bound, tested here so nobody upgrades the
+claim.  Live proof remains the host run, demo first, kept.
+"""
+import copy
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from collections import namedtuple
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from goldenswing.execution.terminal_snapshot import produce_manifest
+from goldenswing.execution.terminal_snapshot_archive import (
+    audit_archive, build_archive_index)
+
+NOW = datetime(2026, 12, 26, 5, 0, tzinfo=timezone.utc)
+KEY = "test-identity-key"
+ROOT = Path(__file__).resolve().parents[1]
+
+Terminal = namedtuple("Terminal", "connected build")
+Account = namedtuple(
+    "Account",
+    "login server balance equity margin_free currency trade_mode")
+Symbol = namedtuple(
+    "Symbol",
+    "name digits point volume_min volume_max volume_step "
+    "trade_mode filling_mode trade_stops_level trade_freeze_level")
+Tick = namedtuple("Tick", "bid ask time")
+Position = namedtuple(
+    "Position", "ticket symbol type volume price_open sl tp magic")
+
+
+class FakeMT5:
+    __name__ = "MetaTrader5"  # spoof attempt: still fake
+
+    def __init__(self, at, **over):
+        self.terminal = over.get("terminal", Terminal(True, 4755))
+        self.account = over.get("account", Account(
+            123456, "Broker-Demo", 10000.0, 10010.0, 9990.0,
+            "USD", 0))
+        self.symbol = over.get(
+            "symbol", Symbol("XAUUSD", 2, 0.01, 0.01, 50.0, 0.01,
+                             4, 2, 0, 0))
+        self.tick = over.get(
+            "tick", Tick(2650.10, 2650.40, at.timestamp() - 30))
+        self.positions = over.get("positions", (
+            Position(11, "XAUUSD", 0, 0.01, 2640.0, 0.0, 0.0, 7),))
+        self.orders = over.get("orders", ())
+
+    def initialize(self, **kw):
+        return True
+
+    def shutdown(self):
+        return None
+
+    def terminal_info(self):
+        return self.terminal
+
+    def account_info(self):
+        return self.account
+
+    def symbol_info(self, symbol):
+        return self.symbol
+
+    def symbol_select(self, symbol, enable):
+        return True
+
+    def symbol_info_tick(self, symbol):
+        return self.tick
+
+    def positions_get(self):
+        return self.positions
+
+    def orders_get(self):
+        return self.orders
+
+    def last_error(self):
+        return (1, "ok")
+
+
+def bundle(at=NOW, fake=None, with_snapshot=False,
+           symbol_name="XAUUSD", **kw):
+    result = produce_manifest(fake or FakeMT5(at),
+                              symbol=symbol_name,
+                              identity_key=KEY, now=at, **kw)
+    kept = {"manifest": result["manifest"],
+            "receipt": result["receipt"]}
+    if with_snapshot:
+        kept["snapshot"] = result["snapshot"]
+    return kept
+
+
+def _hash(value):
+    return hashlib.sha256(json.dumps(
+        value, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, default=str).encode()).hexdigest()
+
+
+def rehash(kept):
+    kept = copy.deepcopy(kept)
+    if "snapshot" in kept:
+        kept["receipt"]["snapshot_hash"] = _hash(kept["snapshot"])
+    manifest = kept["manifest"]
+    manifest["manifest_hash"] = _hash(
+        {k: v for k, v in manifest.items() if k != "manifest_hash"})
+    receipt = kept["receipt"]
+    receipt["receipt_hash"] = _hash(
+        {k: v for k, v in receipt.items() if k != "receipt_hash"})
+    return kept
+
+
+def forged_live(at, trade_mode=0, login=123456, server="Broker",
+                symbol="XAUUSD"):
+    fake = FakeMT5(at, account=Account(
+        login, server, 10000.0, 10010.0, 9990.0, "USD",
+        trade_mode), symbol=Symbol(
+            symbol, 2, 0.01, 0.01, 50.0, 0.01, 4, 2, 0, 0))
+    kept = bundle(at, fake, with_snapshot=True,
+                  symbol_name=symbol)
+    kept["snapshot"]["source"] = "live_terminal"
+    kept["manifest"]["source"] = "live_terminal"
+    kept["manifest"]["proof_level"] = "live_terminal"
+    kept["receipt"]["source"] = "live_terminal"
+    return rehash(kept)
+
+
+def demo_real_archive():
+    return [forged_live(NOW, 0),
+            forged_live(NOW + timedelta(hours=2), 2)]
+
+
+def test_demo_then_real_archive_complete_and_expired_named():
+    bundles = demo_real_archive()
+    index = build_archive_index(
+        bundles, created_at=NOW + timedelta(hours=3),
+        identity_key=KEY)
+    assert index["entry_count"] == 2
+    assert [e["environment"] for e in index["entries"]] == \
+        ["demo", "real"]
+    assert index["entries"][1]["prev_entry_hash"] == \
+        index["entries"][0]["entry_hash"]
+    assert "123456" not in repr(index)
+    assert "Broker" not in repr(index)
+    # Audited a week later: bundles are expired evidence, and
+    # the audit says so instead of failing them as stale.
+    verdict = audit_archive(
+        bundles, index=index, now=NOW + timedelta(days=7),
+        identity_key=KEY, require_index=True,
+        require_live_demo=True)
+    assert verdict["status"] == "complete"
+    assert verdict["ok"] is True
+    assert verdict["expired_at_audit"] == 2
+    assert verdict["fresh_at_audit"] == 0
+    assert verdict["demo_first"]["satisfied"] is True
+    assert verdict["demo_first"]["scope"] == \
+        "demo_reverified_at_capture_by_archive"
+    assert verdict["index"]["ok"] is True
+    assert verdict["live_allowed"] is False
+    assert verdict["promotion_authorized"] is False
+
+
+def test_real_before_or_without_demo_blocks_named():
+    real_only = [forged_live(NOW, 2)]
+    verdict = audit_archive(real_only, now=NOW + timedelta(hours=3), identity_key=KEY)
+    assert verdict["status"] == "blocked"
+    assert "demo_before_first_real_missing" in \
+        verdict["blocked_findings"]
+    # Demo captured after the real bundle does not cure it.
+    late_demo = [forged_live(NOW, 2),
+                 forged_live(NOW + timedelta(hours=1), 0)]
+    verdict = audit_archive(late_demo, now=NOW + timedelta(hours=3), identity_key=KEY)
+    assert verdict["status"] == "blocked"
+    assert verdict["demo_first"]["satisfied"] is False
+    # Same-instant demo is not strictly before.
+    same = [forged_live(NOW, 0), forged_live(NOW, 2)]
+    verdict = audit_archive(same, now=NOW + timedelta(hours=3), identity_key=KEY)
+    assert verdict["status"] == "blocked"
+    assert verdict["demo_first"]["satisfied"] is False
+    # A rehearsal demo is not a live demo.
+    rehearsal = [bundle(NOW), forged_live(
+        NOW + timedelta(hours=1), 2)]
+    verdict = audit_archive(rehearsal, now=NOW + timedelta(hours=3), identity_key=KEY,
+                            require_live_demo=True)
+    assert verdict["status"] == "blocked"
+    assert "live_demo_required_missing" in \
+        verdict["blocked_findings"]
+
+
+def test_tampered_and_future_bundles_inconsistent():
+    bundles = demo_real_archive()
+    bundles[1]["manifest"]["account"]["balance"] = 1.0
+    verdict = audit_archive(bundles, now=NOW, identity_key=KEY)
+    assert verdict["status"] == "inconsistent"
+    assert any("manifest_hash_mismatch" in f
+               for f in verdict["inconsistent_findings"])
+    future = [bundle(NOW + timedelta(days=1))]
+    verdict = audit_archive(future, now=NOW, identity_key=KEY)
+    assert verdict["status"] == "inconsistent"
+    assert any(f.endswith("captured_in_future")
+               for f in verdict["inconsistent_findings"])
+
+
+def test_duplicate_bundle_blocks_and_collision_inconsistent():
+    kept = bundle(NOW)
+    verdict = audit_archive([kept, copy.deepcopy(kept)], now=NOW,
+                            identity_key=KEY)
+    assert verdict["status"] == "blocked"
+    assert any(f.startswith("duplicate_bundle_in_archive")
+               for f in verdict["blocked_findings"])
+    # Same manifest, different receipt: a collision, not a copy.
+    other = copy.deepcopy(kept)
+    other["receipt"]["server_utc_offset_seconds"] = 3600
+    other = rehash(other)
+    verdict = audit_archive([kept, other], now=NOW,
+                            identity_key=KEY)
+    assert verdict["status"] == "inconsistent"
+    assert any(f.startswith("manifest_hash_collision")
+               for f in verdict["inconsistent_findings"])
+
+
+def test_identity_and_symbol_continuity_per_environment():
+    # Demo -> real legitimately changes account; within demo a
+    # second login is an owner decision, named blocked.
+    bundles = [forged_live(NOW, 0, login=111),
+               forged_live(NOW + timedelta(hours=1), 0, login=222),
+               forged_live(NOW + timedelta(hours=2), 2, login=333)]
+    verdict = audit_archive(bundles, now=NOW + timedelta(hours=3), identity_key=KEY)
+    assert verdict["status"] == "blocked"
+    assert "account_identity_changed_in_archive:demo" in \
+        verdict["blocked_findings"]
+    assert verdict["continuity"]["demo"][
+        "distinct_login_hmacs"] == 2
+    assert "111" not in repr(verdict["findings"])
+    # Broker suffix is the same instrument; a new symbol is not.
+    suffix = [forged_live(NOW, 0, symbol="XAUUSD.m"),
+              forged_live(NOW + timedelta(hours=1), 2)]
+    verdict = audit_archive(suffix, now=NOW + timedelta(hours=3), identity_key=KEY,
+                            expected_symbol="XAUUSD")
+    assert verdict["status"] == "complete"
+    changed = [forged_live(NOW, 0),
+               forged_live(NOW + timedelta(hours=1), 2,
+                           symbol="EURUSD")]
+    verdict = audit_archive(changed, now=NOW + timedelta(hours=3), identity_key=KEY)
+    assert verdict["status"] == "blocked"
+    assert any(f.startswith("symbol_changed_in_archive")
+               for f in verdict["blocked_findings"])
+
+
+def test_gap_and_retention_bounds_named_never_deleted():
+    bundles = [bundle(NOW), bundle(NOW + timedelta(days=3))]
+    verdict = audit_archive(
+        bundles, now=NOW + timedelta(days=30), identity_key=KEY,
+        max_gap_seconds=86400,
+        max_retention_seconds=7 * 86400)
+    assert verdict["status"] == "blocked"
+    assert any(f.startswith("capture_gap_exceeded")
+               for f in verdict["blocked_findings"])
+    assert sum(f.startswith("retention_exceeded")
+               for f in verdict["blocked_findings"]) == 2
+    assert verdict["max_capture_gap_seconds"] == 3 * 86400
+    assert len(bundles) == 2  # audit deleted nothing
+
+
+def test_index_tamper_missing_unindexed_and_backdating():
+    bundles = demo_real_archive()
+    index = build_archive_index(
+        bundles, created_at=NOW + timedelta(hours=3),
+        identity_key=KEY)
+    # Edited entry breaks its hash and the chain.
+    edited = copy.deepcopy(index)
+    edited["entries"][0]["environment"] = "real"
+    verdict = audit_archive(bundles, index=edited, now=NOW + timedelta(hours=3),
+                            identity_key=KEY)
+    assert verdict["status"] == "inconsistent"
+    assert any("hash_mismatch" in f
+               for f in verdict["inconsistent_findings"])
+    # Re-hashed forgery still disagrees with the bundles.
+    forged = copy.deepcopy(index)
+    forged["entries"][0]["status_at_capture"] = "blocked"
+    forged["entries"][0]["entry_hash"] = _hash({
+        k: v for k, v in forged["entries"][0].items()
+        if k != "entry_hash"})
+    forged["entries"][1]["prev_entry_hash"] = \
+        forged["entries"][0]["entry_hash"]
+    forged["entries"][1]["entry_hash"] = _hash({
+        k: v for k, v in forged["entries"][1].items()
+        if k != "entry_hash"})
+    forged["head_entry_hash"] = forged["entries"][1]["entry_hash"]
+    forged["index_hash"] = _hash({
+        k: v for k, v in forged.items() if k != "index_hash"})
+    verdict = audit_archive(bundles, index=forged, now=NOW + timedelta(hours=3),
+                            identity_key=KEY)
+    assert verdict["status"] == "inconsistent"
+    assert any("status_at_capture_mismatch" in f
+               for f in verdict["inconsistent_findings"])
+    # Dropped bundle and extra bundle both named.
+    verdict = audit_archive(bundles[:1], index=index, now=NOW + timedelta(hours=3),
+                            identity_key=KEY)
+    assert any(f.startswith("index_entry_without_bundle")
+               for f in verdict["inconsistent_findings"])
+    extra = bundles + [bundle(NOW + timedelta(hours=5))]
+    verdict = audit_archive(extra, index=index, now=NOW + timedelta(hours=3),
+                            identity_key=KEY)
+    assert any(f.startswith("unindexed_bundle")
+               for f in verdict["inconsistent_findings"])
+    # The builder refuses to backdate an index.
+    try:
+        build_archive_index(bundles, created_at=NOW,
+                            identity_key=KEY)
+        raise AssertionError("backdated index built")
+    except ValueError as exc:
+        assert "before_last_capture" in str(exc)
+    # Promotion claim in an index is inconsistent, rehash or not.
+    claimed = copy.deepcopy(index)
+    claimed["promotion_authorized"] = True
+    claimed["index_hash"] = _hash({
+        k: v for k, v in claimed.items() if k != "index_hash"})
+    verdict = audit_archive(bundles, index=claimed, now=NOW + timedelta(hours=3),
+                            identity_key=KEY)
+    assert "index_promotion_claimed" in \
+        verdict["inconsistent_findings"]
+    assert verdict["promotion_authorized"] is False
+
+
+def test_duplicate_bundle_in_index_inconsistent():
+    kept = bundle(NOW)
+    index = build_archive_index(
+        [kept, copy.deepcopy(kept)],
+        created_at=NOW + timedelta(hours=1), identity_key=KEY)
+    verdict = audit_archive(
+        [kept, copy.deepcopy(kept)], index=index,
+        now=NOW + timedelta(hours=1), identity_key=KEY)
+    assert verdict["status"] == "inconsistent"
+    assert any(f.endswith("duplicate_bundle_hash")
+               for f in verdict["inconsistent_findings"])
+
+
+def test_snapshot_privacy_and_recompute_requirement():
+    kept = bundle(NOW, with_snapshot=True)
+    verdict = audit_archive([kept], now=NOW, identity_key=KEY,
+                            require_snapshot_recompute=True)
+    assert verdict["status"] == "complete"
+    assert "private_snapshot_storage_owed" in verdict["owed"]
+    assert "123456" not in repr(verdict)
+    assert "Broker-Demo" not in repr(verdict)
+    # Without the snapshot, recompute-required blocks named.
+    verdict = audit_archive([bundle(NOW)], now=NOW,
+                            identity_key=KEY,
+                            require_snapshot_recompute=True)
+    assert verdict["status"] == "blocked"
+    assert any(f.endswith("snapshot_recompute_required")
+               for f in verdict["blocked_findings"])
+    assert "snapshot_recompute_owed" in verdict["owed"]
+
+
+def test_rehearsal_archive_complete_but_live_owed():
+    verdict = audit_archive([bundle(NOW)], now=NOW,
+                            identity_key=KEY)
+    assert verdict["status"] == "complete"
+    assert "host_live_capture_owed" in verdict["owed"]
+    assert "archive_index_owed" in verdict["owed"]
+    verdict = audit_archive([bundle(NOW)], now=NOW,
+                            identity_key=KEY, require_index=True)
+    assert verdict["status"] == "blocked"
+    assert "archive_index_required_missing" in \
+        verdict["blocked_findings"]
+    verdict = audit_archive([], now=NOW, identity_key=KEY)
+    assert verdict["status"] == "blocked"
+    assert "archive_empty" in verdict["blocked_findings"]
+
+
+def test_forged_archive_consistency_only_honesty_bound():
+    # The bound, stated as a test: unkeyed hashes + self-declared
+    # source cannot prove any bundle touched a terminal.
+    bundles = demo_real_archive()
+    index = build_archive_index(
+        bundles, created_at=NOW + timedelta(hours=3),
+        identity_key=KEY)
+    verdict = audit_archive(bundles, index=index, now=NOW + timedelta(hours=3),
+                            identity_key=KEY, require_index=True,
+                            require_live_demo=True)
+    assert verdict["status"] == "complete"
+    assert "authenticity" in verdict["honesty_bound"]
+    assert verdict["live_allowed"] is False
+    assert verdict["promotion_authorized"] is False
+
+
+def test_input_order_sorted_and_named():
+    bundles = demo_real_archive()[::-1]
+    verdict = audit_archive(bundles, now=NOW + timedelta(hours=3), identity_key=KEY)
+    assert verdict["status"] == "complete"
+    assert "input_not_chronological_sorted_for_audit" in \
+        verdict["notes"]
+    assert [e["environment"] for e in verdict["entries"]] == \
+        ["demo", "real"]
+
+
+def _cli(*argv, env_key=KEY):
+    env = dict(os.environ)
+    if env_key is None:
+        env.pop("GS_TERMINAL_IDENTITY_KEY", None)
+    else:
+        env["GS_TERMINAL_IDENTITY_KEY"] = env_key
+    return subprocess.run(
+        [sys.executable,
+         str(ROOT / "scripts" / "terminal_snapshot_archive.py"),
+         *argv], capture_output=True, text=True, env=env)
+
+
+def test_cli_build_index_then_audit_exit_codes(tmp_path=None):
+    import tempfile
+    tmp = Path(tmp_path or tempfile.mkdtemp())
+    archive = tmp / "archive"
+    archive.mkdir()
+    past = NOW - timedelta(days=2)
+    for name, kept in (("a-demo.json", forged_live(past, 0)),
+                       ("b-real.json", forged_live(
+                           past + timedelta(hours=2), 2))):
+        (archive / name).write_text(json.dumps(kept))
+    index_path = archive / "index.json"
+    run = _cli("--archive-dir", str(archive), "--build-index",
+               "--out", str(index_path))
+    assert run.returncode == 0, run.stderr
+    built = json.loads(index_path.read_text())
+    assert built["entry_count"] == 2
+    # The index inside the archive dir is not read as a bundle.
+    run = _cli("--archive-dir", str(archive),
+               "--index", str(index_path), "--require-index",
+               "--require-live-demo")
+    assert run.returncode == 0, run.stderr
+    verdict = json.loads(run.stdout)
+    assert verdict["status"] == "complete"
+    assert verdict["bundle_count"] == 2
+    # Tamper a kept bundle: audit must refuse named, exit 3.
+    kept = json.loads((archive / "b-real.json").read_text())
+    kept["manifest"]["account"]["balance"] = 1.0
+    (archive / "b-real.json").write_text(json.dumps(kept))
+    run = _cli("--archive-dir", str(archive),
+               "--index", str(index_path), "--require-index")
+    assert run.returncode == 3
+    assert json.loads(run.stdout)["status"] == "inconsistent"
+    # Duplicate JSON keys and missing inputs are usage, exit 2.
+    bad = tmp / "bad.json"
+    bad.write_text('{"manifest": {}, "manifest": {}}')
+    run = _cli("--bundle", str(bad))
+    assert run.returncode == 2
+    assert "duplicate_json_key" in run.stderr
+    run = _cli("--archive-dir", str(tmp / "missing"))
+    assert run.returncode == 2
+    run = _cli("--build-index", "--index", str(index_path),
+               "--archive-dir", str(archive))
+    assert run.returncode == 2
+    # Repeatable --bundle works; a symlinked bundle is refused.
+    one = tmp / "one.json"
+    one.write_text(json.dumps(bundle(
+        NOW - timedelta(days=2))))
+    run = _cli("--bundle", str(one), "--bundle", str(one))
+    assert run.returncode == 3  # duplicate bundle, named
+    assert "duplicate_bundle_in_archive" in run.stdout
+    link = tmp / "link.json"
+    try:
+        link.symlink_to(one)
+    except (OSError, NotImplementedError):
+        link = None
+    if link is not None:
+        run = _cli("--bundle", str(link))
+        assert run.returncode == 2
+
+
+def test_garbage_archive_and_index_never_crash():
+    for bundles, index in (
+            ("not-a-list", None),
+            ([None, 42, "x", {"manifest": []}], None),
+            ([bundle(NOW)], "not-an-index"),
+            ([bundle(NOW)], {"entries": "nope"}),
+            ([bundle(NOW)], {"entries": [None, {"x": [1]}],
+                             "live_allowed": True}),
+            ([{"manifest": {"captured_at": {"x": 1},
+                            "account": [], "symbol": "x"},
+              "receipt": []}], None)):
+        verdict = audit_archive(bundles, index=index, now=NOW + timedelta(hours=3),
+                                identity_key=KEY)
+        assert verdict["status"] in ("blocked", "inconsistent")
+        assert verdict["ok"] is False
+        json.dumps(verdict)
+    # Mutation fuzz over a real archive + index.
+    import random
+    rng = random.Random(20261226)
+    base_bundles = demo_real_archive()
+    base_index = build_archive_index(
+        base_bundles, created_at=NOW + timedelta(hours=3),
+        identity_key=KEY)
+    for _ in range(300):
+        bundles = copy.deepcopy(base_bundles)
+        index = copy.deepcopy(base_index)
+        target = rng.choice([bundles[0]["manifest"],
+                             bundles[1]["receipt"],
+                             index, index["entries"][0]])
+        key = rng.choice(list(target))
+        target[key] = rng.choice(
+            [None, 0, "x", [], {}, float("nan"), True])
+        verdict = audit_archive(bundles, index=index, now=NOW + timedelta(hours=3),
+                                identity_key=KEY)
+        assert verdict["status"] in (
+            "complete", "blocked", "inconsistent")
+        assert verdict["live_allowed"] is False
+        json.dumps(verdict, default=str)
+        assert "123456" not in repr(verdict["findings"])
