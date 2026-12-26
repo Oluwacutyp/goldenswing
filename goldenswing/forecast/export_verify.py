@@ -1,0 +1,571 @@
+"""Independent verification of a fresh MT5 export bundle.
+
+The ingest manifest (``forecast-fresh-ingest-v1``) is a claim, not
+proof. This verifier trusts none of it: it re-reads every export
+file once from a no-follow descriptor under a byte cap, hashes
+exactly the bytes it parses, recomputes per-timeframe row counts,
+spans, cadence, gaps, duplicates, monotonicity, OHLC sanity,
+spread presence, cross-timeframe close alignment, fresh-window
+coverage against ``FRESH_START``, warmup and -- via the real
+``audit_frames`` readiness derivation on the independently parsed
+frames -- potential complete blocks and purged train rows. Every
+manifest field that can be recomputed is compared; tampering,
+forgery (including a correctly re-hashed forgery claiming
+``live_allowed`` or altered constants) and bundle/manifest
+divergence are named blockers, never silently absorbed.
+
+The only positive verdict is ``fit_for_remeasure``. This module
+evaluates no gate block and invents no gate number: gate metrics
+are always ``None`` here, ``live_allowed`` and
+``promotion_authorized`` are always ``False``, and a bundle with
+zero fresh rows reports zero potential blocks honestly.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import stat
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .fresh_pipeline import (
+    BLOCK_BARS,
+    FRESH_START,
+    HORIZON,
+    MIN_TRAIN_ROWS,
+)
+from .ingest import (
+    MANIFEST_SCHEMA,
+    MAX_SOURCE_BYTES,
+    MAX_STACK_AGE_DAYS,
+    WARMUP_BARS,
+    _open_no_follow,
+    audit_frames,
+)
+from .mtf import MTF_TFS, TF_MINUTES
+
+VERIFY_SCHEMA = "forecast-fresh-export-verify-v1"
+EXTRA_TFS = ("M30", "H2")
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+_ALLOWED_COLUMNS = {"time", "open", "high", "low", "close",
+                    "volume", "tick_volume", "real_volume",
+                    "spread"}
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_TZ_SUFFIX_RE = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$")
+_MT5_FILE_RE = re.compile(r"mt5-([A-Za-z0-9]+)-.*\.csv")
+
+
+def _read_capped_no_follow(path: Path, cap: int) -> bytes:
+    fd = _open_no_follow(path)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise ValueError(f"{path.name}: not a regular file")
+        chunks, total = [], 0
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cap:
+                    raise ValueError(
+                        f"{path.name}: exceeds {cap} bytes")
+                chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def load_manifest(path) -> dict:
+    """Read an ingest manifest: no-follow, capped, JSON object."""
+    raw = _read_capped_no_follow(Path(path), MAX_MANIFEST_BYTES)
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"manifest is not valid JSON: {exc}") \
+            from exc
+    if type(manifest) is not dict:
+        raise ValueError("manifest is not a JSON object")
+    return manifest
+
+
+def _parse_export(tf, name, raw, blockers):
+    """Parse one export's hashed bytes; name every defect.
+
+    Returns a frame indexed by bar-open time (UTC) or ``None``
+    when the bytes cannot yield a frame at all. Defective but
+    parseable frames are returned alongside their blockers so
+    the report still shows recomputed statistics; nothing is
+    sorted, deduplicated or coerced into looking clean.
+    """
+    try:
+        df = pd.read_csv(io.BytesIO(raw))
+    except Exception as exc:  # noqa: BLE001 - named, not hidden
+        blockers.append(f"unparseable_export:{tf}:{type(exc).__name__}")
+        return None
+    if df.columns.duplicated().any() or any(
+            type(c) is not str or c not in _ALLOWED_COLUMNS
+            for c in df.columns) or "time" not in df.columns:
+        blockers.append(f"corrupt_columns:{tf}")
+        return None
+    if not len(df):
+        blockers.append(f"empty_export:{tf}")
+        return None
+    raw_times = df["time"].astype(str)
+    if not raw_times.str.contains(_TZ_SUFFIX_RE).all():
+        # The pipeline loader would silently assume UTC; a
+        # broker-local naive tape graded as UTC is a different
+        # clock. Named and blocking, never guessed.
+        blockers.append(f"naive_timestamps_assumed_utc:{tf}")
+    times = pd.to_datetime(df["time"], utc=True, errors="coerce")
+    if times.isna().any():
+        blockers.append(
+            f"unparseable_timestamps:{tf}:{int(times.isna().sum())}")
+        return None
+    frame = df.drop(columns=["time"]).copy()
+    frame.index = pd.DatetimeIndex(times)
+    for col in frame.columns:
+        if frame[col].dtype.kind not in "fiu":
+            blockers.append(f"corrupt_column:{tf}:{col}")
+    return frame
+
+
+def _frame_stats(tf, frame, now, blockers):
+    """Recomputed per-TF statistics + defect blockers."""
+    idx = frame.index
+    minutes = TF_MINUTES[tf]
+    duplicates = int(idx.duplicated().sum())
+    monotonic = bool(idx.is_monotonic_increasing)
+    if duplicates:
+        blockers.append(f"duplicate_timestamps:{tf}:{duplicates}")
+    if not monotonic:
+        blockers.append(f"non_monotonic_timestamps:{tf}")
+    for col in ("open", "high", "low", "close"):
+        if col not in frame.columns:
+            blockers.append(f"missing_column:{tf}:{col}")
+    ohlc_ok = all(c in frame.columns
+                  and frame[c].dtype.kind in "fiu"
+                  for c in ("open", "high", "low", "close"))
+    if ohlc_ok:
+        o = frame["open"].to_numpy(dtype=float)
+        h = frame["high"].to_numpy(dtype=float)
+        lo = frame["low"].to_numpy(dtype=float)
+        c = frame["close"].to_numpy(dtype=float)
+        if not (np.isfinite(o).all() and np.isfinite(h).all()
+                and np.isfinite(lo).all()
+                and np.isfinite(c).all()):
+            blockers.append(f"non_finite_ohlc:{tf}")
+        elif (np.minimum(np.minimum(o, h), np.minimum(lo, c))
+                < 0.01).any() or (h > 1e6).any():
+            blockers.append(f"implausible_ohlc_magnitude:{tf}")
+        elif (h < lo).any() or (o > h).any() or (o < lo).any() \
+                or (c > h).any() or (c < lo).any():
+            blockers.append(f"impossible_ohlc:{tf}")
+    for col in ("volume", "tick_volume", "real_volume"):
+        if col in frame.columns \
+                and frame[col].dtype.kind in "fiu":
+            vals = frame[col].to_numpy(dtype=float)
+            if np.isinf(vals).any() or (vals < 0).any():
+                blockers.append(f"corrupt_{col}:{tf}")
+    spread = None
+    if "spread" in frame.columns \
+            and frame["spread"].dtype.kind in "fiu" and len(frame):
+        vals = frame["spread"].to_numpy(dtype=float)
+        known = np.isfinite(vals) & (vals >= 0)
+        spread = {
+            "coverage": float(known.mean()),
+            "median": float(np.median(vals[known]))
+            if known.any() else None,
+        }
+        if (vals < 0).any() or np.isinf(vals).any():
+            blockers.append(f"corrupt_spread:{tf}")
+    gaps = (np.diff(idx.asi8) / 60e9) if len(idx) > 1 \
+        else np.array([])
+    close_idx = idx + pd.Timedelta(minutes=minutes)
+    fresh = idx >= FRESH_START
+    fresh_gaps = gaps[idx[1:] >= FRESH_START] if len(gaps) \
+        else np.array([])
+    return {
+        "rows": int(len(frame)),
+        "start": str(idx.min()) if len(idx) else None,
+        "end": str(idx.max()) if len(idx) else None,
+        "end_close": str(close_idx.max()) if len(idx) else None,
+        "duplicates": duplicates,
+        "monotonic": monotonic,
+        "median_cadence_minutes": float(np.median(gaps))
+        if len(gaps) else None,
+        "dense_gap_fraction": float(
+            (gaps < minutes * 55 / 60).mean()) if len(gaps) else 0.0,
+        "gaps_over_1p5x_cadence": int(
+            (gaps > 1.5 * minutes).sum()) if len(gaps) else 0,
+        "largest_gap_minutes": float(gaps.max()) if len(gaps)
+        else None,
+        "largest_fresh_gap_minutes": float(fresh_gaps.max())
+        if len(fresh_gaps) else None,
+        "fresh_rows": int(fresh.sum()),
+        "fresh_start": str(idx[fresh].min()) if fresh.any()
+        else None,
+        "fresh_end": str(idx[fresh].max()) if fresh.any() else None,
+        "warmup_bars_before_fresh": int(
+            (close_idx <= FRESH_START).sum()),
+        "spread": spread,
+        "trailing_bar_forming": bool(
+            len(idx) and close_idx.max() > now),
+    }
+
+
+def _cross_tf_closes(frames):
+    stamped = {}
+    for tf in MTF_TFS:
+        frame = frames.get(tf)
+        if frame is not None and len(frame) \
+                and "close" in frame.columns \
+                and frame["close"].dtype.kind in "fiu" \
+                and not frame.index.has_duplicates:
+            s = frame["close"].astype(float).copy()
+            s.index = s.index + pd.Timedelta(
+                minutes=TF_MINUTES[tf])
+            stamped[tf] = s
+    pairs, mismatches, worst = [], 0, 0.0
+    tfs = sorted(stamped, key=lambda t: TF_MINUTES[t])
+    for i, a in enumerate(tfs):
+        for b in tfs[i + 1:]:
+            common = stamped[a].index.intersection(stamped[b].index)
+            if not len(common):
+                continue
+            diff = (stamped[a].loc[common]
+                    - stamped[b].loc[common]).abs()
+            finite = np.isfinite(diff.to_numpy(dtype=float))
+            bad = int(((diff > 1e-6) & finite).sum()) \
+                + int((~finite).sum())
+            mismatches += bad
+            if finite.any():
+                worst = max(worst, float(diff[finite].max()))
+            pairs.append({"pair": f"{a}/{b}",
+                          "common_close_instants": int(len(common)),
+                          "mismatches": bad,
+                          "max_abs_diff": float(diff[finite].max())
+                          if finite.any() else None})
+    return {"pairs": pairs, "total_mismatches": mismatches,
+            "max_abs_diff": worst}
+
+
+def _close(claimed, actual) -> bool:
+    if isinstance(claimed, bool) or isinstance(actual, bool):
+        return claimed is actual
+    if isinstance(claimed, (int, float)) \
+            and isinstance(actual, (int, float)):
+        return bool(np.isclose(float(claimed), float(actual),
+                               rtol=1e-9, atol=1e-9,
+                               equal_nan=False))
+    if isinstance(actual, dict) and isinstance(claimed, dict):
+        return set(claimed) == set(actual) and all(
+            _close(claimed[k], actual[k]) for k in actual)
+    return claimed == actual
+
+
+def _manifest_blockers(manifest, bundle, stats, cross,
+                       recomputed, ignored_tfs):
+    """Every recomputable manifest claim, compared by name."""
+    blockers = []
+    if manifest.get("artifact") != MANIFEST_SCHEMA:
+        blockers.append("manifest_schema_mismatch")
+    claimed_hash = manifest.get("manifest_hash")
+    body = {k: v for k, v in manifest.items()
+            if k != "manifest_hash"}
+    try:
+        canonical = json.dumps(body, sort_keys=True, default=str,
+                               allow_nan=False)
+        actual_hash = hashlib.sha256(canonical.encode()).hexdigest()
+    except (TypeError, ValueError):
+        actual_hash = None
+    hash_valid = bool(type(claimed_hash) is str
+                      and _SHA256_RE.fullmatch(claimed_hash)
+                      and claimed_hash == actual_hash)
+    if not hash_valid:
+        blockers.append("manifest_hash_mismatch")
+    # Forgery checks hold even for a correctly re-hashed claim.
+    if manifest.get("live_allowed") is not False:
+        blockers.append("manifest_live_allowed_claim")
+    if manifest.get("promotion_authorized", False) is not False:
+        blockers.append("manifest_promotion_claim")
+    constants = {
+        "fresh_start": str(FRESH_START),
+        "block_bars": BLOCK_BARS,
+        "horizon": HORIZON,
+        "warmup_bars_required": WARMUP_BARS,
+        "min_train_rows": MIN_TRAIN_ROWS,
+        "max_stack_age_days": MAX_STACK_AGE_DAYS,
+    }
+    for field, expected in constants.items():
+        if not _close(manifest.get(field), expected):
+            blockers.append(f"manifest_constant_mismatch:{field}")
+    sources = manifest.get("sources")
+    if type(sources) is not list:
+        blockers.append("manifest_sources_not_a_list")
+        sources = []
+    seen = set()
+    for entry in sources:
+        if type(entry) is not dict or set(entry) != {
+                "timeframe", "path", "sha256", "bytes"}:
+            blockers.append("manifest_source_shape_mismatch")
+            continue
+        tf = entry["timeframe"]
+        if tf not in MTF_TFS or tf in seen:
+            blockers.append(
+                f"manifest_source_timeframe_mismatch:{tf}")
+            continue
+        seen.add(tf)
+        actual = bundle.get(tf)
+        if actual is None:
+            blockers.append(f"manifest_source_without_file:{tf}")
+            continue
+        if entry["sha256"] != actual["sha256"]:
+            blockers.append(f"source_hash_mismatch:{tf}")
+        if entry["bytes"] != actual["bytes"]:
+            blockers.append(f"source_bytes_mismatch:{tf}")
+        if entry["path"] not in (actual["path"], f"export:{tf}"):
+            blockers.append(f"source_path_mismatch:{tf}")
+    for tf in MTF_TFS:
+        if tf in bundle and tf not in seen:
+            blockers.append(f"manifest_source_missing:{tf}")
+    claimed_frames = manifest.get("frames")
+    if type(claimed_frames) is not dict:
+        blockers.append("manifest_frames_not_a_mapping")
+        claimed_frames = {}
+    for tf in sorted(set(claimed_frames) | set(stats)):
+        if tf not in claimed_frames:
+            blockers.append(f"manifest_frame_missing:{tf}")
+            continue
+        if tf not in stats:
+            blockers.append(f"manifest_frame_without_file:{tf}")
+            continue
+        claimed = claimed_frames[tf]
+        if type(claimed) is not dict:
+            blockers.append(f"manifest_frame_mismatch:{tf}:shape")
+            continue
+        for field, actual in stats[tf].items():
+            if field == "trailing_bar_forming":
+                continue  # clock-relative; checked via audit
+            if not _close(claimed.get(field), actual):
+                blockers.append(
+                    f"manifest_frame_mismatch:{tf}:{field}")
+        for field in sorted(set(claimed) - set(stats[tf])):
+            blockers.append(
+                f"manifest_frame_mismatch:{tf}:extra:{field}")
+    claimed_cross = manifest.get("cross_timeframe_closes")
+    if type(claimed_cross) is not dict or not _close(
+            claimed_cross.get("total_mismatches"),
+            cross["total_mismatches"]) or not _close(
+            claimed_cross.get("max_abs_diff"),
+            cross["max_abs_diff"]):
+        blockers.append("manifest_cross_close_mismatch")
+    if recomputed is not None:
+        for field in ("fresh_h1_rows", "feature_rows",
+                      "potential_complete_blocks",
+                      "train_rows_before_first_block",
+                      "frames_missing_from_full_stack"):
+            if not _close(manifest.get(field), recomputed[field]):
+                blockers.append(f"manifest_mismatch:{field}")
+        if manifest.get("ready_for_remeasure") is not \
+                recomputed["ready_for_remeasure"]:
+            blockers.append("manifest_ready_mismatch")
+        claimed_blockers = manifest.get("blockers")
+        if type(claimed_blockers) is not list or sorted(
+                map(str, claimed_blockers)) != sorted(
+                recomputed["blockers"]):
+            blockers.append("manifest_blockers_mismatch")
+    if manifest.get("ignored_timeframes") != sorted(ignored_tfs):
+        blockers.append("manifest_mismatch:ignored_timeframes")
+    return blockers, hash_valid
+
+
+def verify_export_bundle(export, manifest, *, now=None) -> dict:
+    """Verify bundle bytes against an ingest manifest claim.
+
+    ``export`` is the MT5 export directory, ``manifest`` the
+    parsed ingest manifest dict. Never raises for a defective
+    bundle or forged manifest -- defects are named blockers in
+    the returned report. Raises only when the bundle directory
+    itself cannot be listed.
+    """
+    if type(manifest) is not dict:
+        raise ValueError("verify_export_bundle: manifest not a dict")
+    export = Path(export)
+    if export.is_symlink() or any(
+            a.is_symlink() for a in export.absolute().parents) \
+            or not export.is_dir():
+        raise ValueError("export is not a directory")
+    if now is None:
+        now = pd.Timestamp.now(tz="UTC")
+    else:
+        if isinstance(now, (bool, int, float, str)):
+            raise ValueError("verify_export_bundle: now invalid")
+        now = pd.Timestamp(now)
+        if pd.isna(now) or now.tz is None:
+            raise ValueError(
+                "verify_export_bundle: now must be timezone-aware")
+        now = now.tz_convert("UTC")
+
+    blockers = []
+    bundle, frames, ignored_tfs = {}, {}, []
+    matched_names = set()
+    for tf in (*MTF_TFS, *EXTRA_TFS):
+        matches = sorted(export.glob(f"mt5-{tf}-*.csv"))
+        matched_names.update(p.name for p in matches)
+        if tf in EXTRA_TFS:
+            if matches:
+                ignored_tfs.append(tf)
+            continue
+        if not matches:
+            blockers.append(f"missing_export_file:{tf}")
+            continue
+        if len(matches) > 1:
+            blockers.append(f"ambiguous_export_file:{tf}")
+            continue
+        path = matches[0]
+        try:
+            raw = _read_capped_no_follow(path, MAX_SOURCE_BYTES)
+        except (OSError, ValueError) as exc:
+            blockers.append(f"unreadable_export:{tf}:{exc}")
+            continue
+        bundle[tf] = {
+            "timeframe": tf,
+            "path": path.name,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": len(raw),
+        }
+        frame = _parse_export(tf, path.name, raw, blockers)
+        if frame is not None:
+            frames[tf] = frame
+    unknown_files = sorted(
+        p.name for p in export.glob("mt5-*.csv")
+        if p.name not in matched_names)
+    for name in unknown_files:
+        blockers.append(f"unknown_export_file:{name}")
+
+    audited_at = None
+    raw_audited = manifest.get("audited_at")
+    try:
+        parsed = pd.Timestamp(raw_audited)
+        if pd.isna(parsed) or parsed.tz is None:
+            raise ValueError("naive")
+        audited_at = parsed.tz_convert("UTC")
+    except (TypeError, ValueError):
+        blockers.append("manifest_audited_at_invalid")
+    if audited_at is not None \
+            and audited_at > now + pd.Timedelta(days=1):
+        blockers.append("manifest_audited_in_future")
+    audit_now = audited_at if audited_at is not None else now
+
+    stats = {tf: _frame_stats(tf, frames[tf], audit_now, blockers)
+             for tf in sorted(frames)}
+    cross = _cross_tf_closes(frames)
+    if cross["total_mismatches"]:
+        blockers.append("cross_timeframe_close_mismatch")
+
+    sources = [bundle[tf] for tf in MTF_TFS if tf in bundle]
+    recomputed = current = None
+    try:
+        recomputed = audit_frames(frames, sources, now=audit_now)
+    except (ValueError, TypeError, KeyError) as exc:
+        blockers.append(
+            f"audit_recompute_failed:{type(exc).__name__}")
+    if recomputed is not None and now != audit_now:
+        try:
+            current = audit_frames(frames, sources, now=now)
+        except (ValueError, TypeError, KeyError) as exc:
+            blockers.append(
+                f"audit_recompute_failed:{type(exc).__name__}")
+    elif recomputed is not None:
+        current = recomputed
+
+    manifest_blockers, hash_valid = _manifest_blockers(
+        manifest, bundle, stats, cross, recomputed, ignored_tfs)
+    blockers.extend(manifest_blockers)
+
+    readiness_blockers = list(current["blockers"]) \
+        if current is not None else ["readiness_unrecomputable"]
+    if current is not None and recomputed is not None \
+            and recomputed["ready_for_remeasure"] \
+            and not current["ready_for_remeasure"]:
+        blockers.append("stale_at_verification")
+    all_blockers = sorted(set(blockers) | set(readiness_blockers))
+    fit = not all_blockers and current is not None \
+        and current["ready_for_remeasure"] is True
+    report = {
+        "artifact": VERIFY_SCHEMA,
+        "verified_at": str(now),
+        "manifest_audited_at": str(audited_at)
+        if audited_at is not None else None,
+        "fresh_start": str(FRESH_START),
+        "export_files": [bundle[tf] for tf in MTF_TFS
+                         if tf in bundle],
+        "ignored_timeframes": sorted(ignored_tfs),
+        "unknown_export_files": unknown_files,
+        "frames": stats,
+        "cross_timeframe_closes": cross,
+        "manifest_claims": {
+            "artifact": manifest.get("artifact"),
+            "manifest_hash": manifest.get("manifest_hash"),
+            "manifest_hash_valid": hash_valid,
+            "ready_for_remeasure_claimed":
+                manifest.get("ready_for_remeasure"),
+            "potential_complete_blocks_claimed":
+                manifest.get("potential_complete_blocks"),
+        },
+        "recomputed": {
+            "fresh_h1_rows": current["fresh_h1_rows"]
+            if current else stats.get("H1", {}).get("fresh_rows", 0),
+            "feature_rows": current["feature_rows"]
+            if current else 0,
+            "potential_complete_blocks":
+                current["potential_complete_blocks"]
+                if current else 0,
+            "train_rows_before_first_block":
+                current["train_rows_before_first_block"]
+                if current else 0,
+            "ready_at_audit": recomputed["ready_for_remeasure"]
+            if recomputed else False,
+            "ready_at_verification":
+                current["ready_for_remeasure"] if current else False,
+        },
+        "verification_blockers": sorted(set(blockers)),
+        "readiness_blockers": readiness_blockers,
+        "blockers": all_blockers,
+        "fit_for_remeasure": bool(fit),
+        "live_allowed": False,
+        "promotion_authorized": False,
+        "gate": {
+            "blocks_evaluated": 0,
+            "metrics": None,
+            "verdict": None,
+        },
+        "evidence_level": (
+            "independent bundle-vs-manifest verification only; "
+            "fit means fit to hand to remeasure, never a gate "
+            "measurement and never a promotion"),
+        "limits": [
+            "Hashes bind the exact bytes parsed here; a file "
+            "swapped after verification is a different bundle.",
+            "Naive export timestamps block: broker-local time "
+            "is never silently graded as UTC.",
+            "Potential blocks are recomputed by the real MTF "
+            "frame and plan_blocks rule; zero fresh rows means "
+            "zero potential blocks and null gate metrics.",
+            "A correctly re-hashed forgery still blocks when "
+            "its claims diverge from the bundle bytes or claim "
+            "live/promotion authority.",
+        ],
+    }
+    canonical = json.dumps(report, sort_keys=True, default=str,
+                           allow_nan=False)
+    report["verification_hash"] = hashlib.sha256(
+        canonical.encode()).hexdigest()
+    return report
