@@ -1,0 +1,984 @@
+"""Terminal health alert delivery/ack audit: prove the page landed.
+
+The alert organ (PR #22) decides; it never sends, and it names
+``owner_transport_to_send_decision`` as owed.  This organ audits
+what happened next: given the alert decision receipt, the same
+health chain it was decided from, and the owner transport's
+declared delivery records and acknowledgements, was a required
+notification actually delivered, how late, and was a page
+acknowledged in time?  It emits a hash-bound *audit* receipt.
+There is no send path here either: the only way a delivery
+record is produced by this module is
+``dispatch_via_injected_sender``, which hands a digest-only
+payload to a sender callable the owner injects -- this module
+opens no socket, speaks no protocol, and knows no address.
+``sent`` / ``external_send`` (by this organ) are always False.
+
+Trust, stated exactly:
+
+- The alert decision is **recomputed**, never trusted:
+  ``verify_health_alert`` re-derives it from the health
+  receipts and bundles, and the action / level / fingerprint
+  that decide whether delivery was required come from that
+  recomputation.  A tampered decision receipt is inconsistent
+  and no delivery record can satisfy it.
+- Delivery records and acknowledgements are hash-bound
+  *declared* inputs from the owner transport.  Schema, closed
+  vocabularies, hash, chronology, duplicate, digest-only
+  sender/actor, and deleted/sent/live/promotion claims are
+  checked; an invalid record is named inconsistent and
+  excluded from every count.  A declared ``delivered`` is
+  consistency over the records presented, never proof a human
+  saw anything: ``delivery_proven`` is always False.
+- **Fixture is not live.**  A record on the ``fixture``
+  channel / ``fixture`` transport source can never satisfy a
+  required delivery, however green its outcome.  Fixture-only
+  delivery of a required alert is blocked by name.
+- **Ack is not fixed.**  An acknowledgement records that an
+  opaque actor digest claimed the condition; it never clears
+  it.  ``condition_fixed`` is always False and an active ack
+  on a live condition owes a fresh health score to prove
+  recovery.  An ack of an alert with no declared delivery is
+  an evidence conflict, and a page acked after its SLA -- or
+  not acked at all once the SLA passes -- is named.
+- Delivery declared for a decision that required none
+  (``no_action`` / recovery / suppressed) is inconsistent:
+  the transport sent what the decision said not to send.
+  A fixture record there is only a warning, because a
+  fixture send reaches nobody.
+
+Closed vocabularies: ``status`` complete/blocked/inconsistent;
+``delivery_state`` not_required/suppressed_not_sent/
+delivered_declared/accepted_unconfirmed/failed/undelivered/
+fixture_only/inconsistent; ``channel`` owner_email/owner_sms/
+owner_push/owner_chat/fixture; ``transport_source`` fixture/
+owner_declared/unknown; ``outcome`` delivered/accepted/
+failed/bounced/unknown.  ``ok`` means the delivery evidence
+is complete, not that the terminal is healthy.
+
+Honesty bound, inherited: unkeyed hashes and self-declared
+source mean a forged live-shaped chain can decide no_action
+and a forged owner-declared record can claim delivered --
+tested explicitly.  This proves delivery consistency over
+the evidence presented, never capture authenticity, never
+that a human read the alert, and never that the condition
+is fixed.  ``live_allowed`` / ``promotion_authorized`` are
+always False.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime, timezone
+
+from goldenswing.execution.terminal_health import STATUSES
+from goldenswing.execution.terminal_health_alert import (
+    ACTIONS, SEVERITIES, evaluate_health_alert,
+    verify_health_alert)
+from goldenswing.execution.terminal_snapshot_archive import (
+    _scan_index)
+
+SCHEMA = "goldenswing-terminal-health-alert-delivery/1"
+VERIFY_SCHEMA = "goldenswing-terminal-health-alert-delivery-verify/1"
+RECORD_SCHEMA = "goldenswing-terminal-health-alert-delivery-record/1"
+CHANNELS = ("owner_email", "owner_sms", "owner_push",
+            "owner_chat", "fixture")
+TRANSPORT_SOURCES = ("fixture", "owner_declared", "unknown")
+OUTCOMES = ("delivered", "accepted", "failed", "bounced",
+            "unknown")
+DELIVERY_STATES = (
+    "not_required", "suppressed_not_sent",
+    "delivered_declared", "accepted_unconfirmed", "failed",
+    "undelivered", "fixture_only", "inconsistent")
+_REQUIRED_ACTIONS = ("notify_owner", "escalate_owner",
+                     "page_owner")
+_SUPPRESSED_ACTIONS = ("suppressed_duplicate",
+                       "acknowledged_suppressed")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_MAX_RECORDS = 1000
+_POLICY_DEFAULTS = {
+    "max_delivery_delay_seconds": 900,
+    "page_ack_sla_seconds": 1800,
+    "escalate_ack_sla_seconds": 3600,
+    "ack_max_seconds": 86400,
+    "require_ack_for_escalate": False,
+    "allow_accepted_as_delivered": False,
+}
+_POLICY_RANGES = {
+    "max_delivery_delay_seconds": (60, 7 * 86400),
+    "page_ack_sla_seconds": (60, 7 * 86400),
+    "escalate_ack_sla_seconds": (60, 7 * 86400),
+    "ack_max_seconds": (60, 7 * 86400),
+}
+_RECORD_KEYS = {
+    "schema", "alert_hash", "fingerprint", "action",
+    "escalation_level", "channel", "transport_source",
+    "sender_digest", "attempted_at", "outcome",
+    "provider_message_digest", "sender_return_valid",
+    "deleted", "delivery_proven", "live_allowed",
+    "promotion_authorized", "record_hash"}
+_RECEIPT_KEYS = {
+    "schema", "status", "ok", "audited_at", "policy",
+    "alert", "delivery", "acknowledgement", "reasons",
+    "findings", "inconsistent_findings", "blocked_findings",
+    "warnings", "owed", "deleted", "sent", "external_send",
+    "execution", "honesty_bound", "live_allowed",
+    "promotion_authorized", "delivery_audit_hash"}
+_ACK_KEYS = {"fingerprint", "acked_at", "expires_at",
+             "actor_digest"}
+_HONESTY = ("Delivery consistency over the evidence "
+            "presented only: the alert decision is "
+            "recomputation-verified, delivery records and "
+            "acknowledgements are hash-bound declared inputs "
+            "that can satisfy or fail a required delivery, "
+            "never prove a human saw it. Fixture delivery "
+            "is not live delivery; acknowledgement is not "
+            "recovery and condition_fixed is always False. "
+            "Unkeyed hashes and self-declared source cannot "
+            "prove capture or transport authenticity; a "
+            "forged live-shaped chain can decide no_action "
+            "and a forged record can claim delivered. "
+            "Nothing is sent by this organ; an owner-"
+            "injected sender and ack authentication are "
+            "owed. Live proof is the host run, demo first, "
+            "bundles kept.")
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True,
+                      separators=(",", ":"),
+                      ensure_ascii=True, default=str)
+
+
+def _hash(value) -> str:
+    return hashlib.sha256(_canonical(value).encode()).hexdigest()
+
+
+def _parse_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(
+            value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _iso(moment):
+    return moment.astimezone(timezone.utc).isoformat() \
+        if moment is not None else None
+
+
+def _is_digest(value) -> bool:
+    return isinstance(value, str) and bool(_HEX64.match(value))
+
+
+def normalize_delivery_policy(policy=None) -> dict:
+    """Strictly validate a delivery policy; refuse, never guess."""
+    if policy is None:
+        policy = {}
+    if not isinstance(policy, dict):
+        raise ValueError("policy_must_be_object")
+    unknown = sorted(set(policy) - set(_POLICY_DEFAULTS))
+    if unknown:
+        raise ValueError(f"policy_unknown_keys:{unknown}")
+    merged = dict(_POLICY_DEFAULTS)
+    for name, value in policy.items():
+        if name in _POLICY_RANGES:
+            low, high = _POLICY_RANGES[name]
+            if not isinstance(value, int) \
+                    or isinstance(value, bool) \
+                    or not low <= value <= high:
+                raise ValueError(
+                    f"policy_{name}_must_be_int_{low}_to_{high}")
+        elif not isinstance(value, bool):
+            raise ValueError(f"policy_{name}_must_be_bool")
+        merged[name] = value
+    return merged
+
+
+def _decision_fields(alert_receipt):
+    """Digest/closed-vocab fields of a decision, or refuse."""
+    if not isinstance(alert_receipt, dict):
+        raise ValueError("alert_receipt_must_be_object")
+    alert_hash = alert_receipt.get("alert_hash")
+    current = alert_receipt.get("current") \
+        if isinstance(alert_receipt.get("current"), dict) else {}
+    fingerprint = current.get("fingerprint")
+    action = alert_receipt.get("action")
+    level = alert_receipt.get("escalation_level")
+    if not _is_digest(alert_hash):
+        raise ValueError("alert_hash_must_be_digest")
+    if not _is_digest(fingerprint):
+        raise ValueError("alert_fingerprint_must_be_digest")
+    if action not in ACTIONS:
+        raise ValueError("alert_action_outside_closed_vocab")
+    if not isinstance(level, int) or isinstance(level, bool) \
+            or not 0 <= level <= 3:
+        raise ValueError("alert_level_out_of_range")
+    return alert_hash, fingerprint, action, level
+
+
+def build_delivery_record(alert_receipt, *, channel,
+                          sender_digest, outcome,
+                          attempted_at,
+                          provider_message_digest=None,
+                          transport_source="owner_declared",
+                          sender_return_valid=True) -> dict:
+    """Hash-bound declared delivery record; digest-only sender.
+
+    Refuses (``ValueError``) anything outside the closed
+    vocabularies, a raw sender string, or a channel/source
+    pair that would let a fixture pose as owner transport.
+    Building a record sends nothing.
+    """
+    alert_hash, fingerprint, action, level = \
+        _decision_fields(alert_receipt)
+    if channel not in CHANNELS:
+        raise ValueError("channel_outside_closed_vocab")
+    if transport_source not in TRANSPORT_SOURCES:
+        raise ValueError(
+            "transport_source_outside_closed_vocab")
+    if (channel == "fixture") != \
+            (transport_source == "fixture"):
+        raise ValueError(
+            "fixture_channel_and_source_must_agree")
+    if outcome not in OUTCOMES:
+        raise ValueError("outcome_outside_closed_vocab")
+    if not _is_digest(sender_digest):
+        raise ValueError("sender_must_be_digest")
+    if provider_message_digest is not None and \
+            not _is_digest(provider_message_digest):
+        raise ValueError(
+            "provider_message_must_be_digest_or_null")
+    if not isinstance(attempted_at, datetime) \
+            or attempted_at.tzinfo is None:
+        raise ValueError("attempted_at_must_be_aware_datetime")
+    if not isinstance(sender_return_valid, bool):
+        raise ValueError("sender_return_valid_must_be_bool")
+    record = {
+        "schema": RECORD_SCHEMA,
+        "alert_hash": alert_hash,
+        "fingerprint": fingerprint,
+        "action": action,
+        "escalation_level": level,
+        "channel": channel,
+        "transport_source": transport_source,
+        "sender_digest": sender_digest,
+        "attempted_at": _iso(attempted_at),
+        "outcome": outcome,
+        "provider_message_digest": provider_message_digest,
+        "sender_return_valid": sender_return_valid,
+        "deleted": False,
+        "delivery_proven": False,
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    record["record_hash"] = _hash(record)
+    return record
+
+
+def dispatch_via_injected_sender(alert_receipt, sender, *,
+                                 channel, sender_digest,
+                                 now=None,
+                                 transport_source="owner_declared"
+                                 ) -> dict:
+    """Hand a digest-only payload to an owner-injected sender.
+
+    This is the only dispatch path and it contains no
+    transport: ``sender`` is owner code, called once with
+    digests and closed-vocab fields only (no address, no raw
+    identity, no message body).  It must return exactly
+    ``{"outcome": ..., "provider_message_digest": ...}``;
+    a raise becomes a ``failed`` record and a malformed
+    return an ``unknown`` record, both named in the record
+    via ``sender_return_valid`` -- the exception text is
+    never echoed.  Dispatch for a decision that required no
+    delivery is refused before the sender is touched.
+    """
+    alert_hash, fingerprint, action, level = \
+        _decision_fields(alert_receipt)
+    if action not in _REQUIRED_ACTIONS:
+        raise ValueError(
+            f"delivery_not_required_for_action:{action}")
+    if not callable(sender):
+        raise ValueError("sender_must_be_injected_callable")
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    payload = {
+        "schema": RECORD_SCHEMA,
+        "alert_hash": alert_hash,
+        "fingerprint": fingerprint,
+        "severity": alert_receipt.get("severity")
+        if alert_receipt.get("severity") in SEVERITIES
+        else None,
+        "escalation_level": level,
+        "action": action,
+        "decided_at": alert_receipt.get("decided_at")
+        if isinstance(alert_receipt.get("decided_at"), str)
+        else None,
+    }
+    payload["payload_digest"] = _hash(payload)
+    outcome = "unknown"
+    provider_digest = None
+    return_valid = True
+    try:
+        result = sender(payload)
+    except Exception:
+        outcome = "failed"
+        return_valid = False
+    else:
+        if isinstance(result, dict) and set(result) == {
+                "outcome", "provider_message_digest"} \
+                and result.get("outcome") in OUTCOMES \
+                and (result.get("provider_message_digest")
+                     is None or _is_digest(
+                         result["provider_message_digest"])):
+            outcome = result["outcome"]
+            provider_digest = result[
+                "provider_message_digest"]
+        else:
+            return_valid = False
+    return build_delivery_record(
+        alert_receipt, channel=channel,
+        sender_digest=sender_digest, outcome=outcome,
+        attempted_at=now,
+        provider_message_digest=provider_digest,
+        transport_source=transport_source,
+        sender_return_valid=return_valid)
+
+
+def _record_findings(label, record, *, alert_hash, fingerprint,
+                     action, level, decided_at, now,
+                     seen_record_hashes, seen_provider):
+    """Structural/claim findings for one declared record."""
+    findings = []
+    scan: list[str] = []
+    _scan_index(record, label, 0, [0], scan)
+    findings += [f.replace("index", label, 1) for f in scan]
+    if set(record) != _RECORD_KEYS:
+        findings.append(f"{label}_keys_mismatch")
+    if record.get("schema") != RECORD_SCHEMA:
+        findings.append(f"{label}_schema_mismatch")
+    if record.get("alert_hash") != alert_hash:
+        findings.append(f"{label}_alert_hash_mismatch")
+    if record.get("fingerprint") != fingerprint:
+        findings.append(f"{label}_fingerprint_mismatch")
+    if record.get("action") != action:
+        findings.append(f"{label}_action_mismatch")
+    if record.get("escalation_level") != level:
+        findings.append(f"{label}_level_mismatch")
+    channel = record.get("channel")
+    source = record.get("transport_source")
+    if channel not in CHANNELS:
+        findings.append(f"{label}_channel_outside_closed_vocab")
+    if source not in TRANSPORT_SOURCES:
+        findings.append(
+            f"{label}_transport_source_outside_closed_vocab")
+    if channel in CHANNELS and source in TRANSPORT_SOURCES \
+            and (channel == "fixture") != (source == "fixture"):
+        findings.append(f"{label}_fixture_channel_source_disagree")
+    if record.get("outcome") not in OUTCOMES:
+        findings.append(f"{label}_outcome_outside_closed_vocab")
+    if not _is_digest(record.get("sender_digest")):
+        findings.append(f"{label}_sender_must_be_digest")
+    provider = record.get("provider_message_digest")
+    if provider is not None and not _is_digest(provider):
+        findings.append(
+            f"{label}_provider_message_must_be_digest")
+    if not isinstance(record.get("sender_return_valid"), bool):
+        findings.append(f"{label}_sender_return_valid_not_bool")
+    attempted = _parse_time(record.get("attempted_at"))
+    if attempted is None:
+        findings.append(f"{label}_attempted_at_invalid")
+    else:
+        if decided_at is not None and attempted < decided_at:
+            findings.append(f"{label}_attempted_before_decision")
+        if (attempted - now).total_seconds() > 60:
+            findings.append(f"{label}_attempted_in_future")
+    if record.get("deleted") is not False:
+        findings.append(f"{label}_deleted_claimed")
+    if record.get("delivery_proven") is not False:
+        findings.append(f"{label}_delivery_proven_claimed")
+    if record.get("live_allowed") is not False:
+        findings.append(f"{label}_live_allowed_claimed")
+    if record.get("promotion_authorized") is not False:
+        findings.append(f"{label}_promotion_claimed")
+    body = {k: v for k, v in record.items()
+            if k != "record_hash"}
+    if not _is_digest(record.get("record_hash")) \
+            or record["record_hash"] != _hash(body):
+        findings.append(f"{label}_hash_mismatch")
+    record_hash = record.get("record_hash")
+    if isinstance(record_hash, str):
+        if record_hash in seen_record_hashes:
+            findings.append(f"{label}_duplicate_record_hash")
+        seen_record_hashes.add(record_hash)
+    if isinstance(provider, str) and _is_digest(provider):
+        if provider in seen_provider:
+            findings.append(
+                f"{label}_duplicate_provider_message_digest")
+        seen_provider.add(provider)
+    return findings
+
+
+def _record_entry(record):
+    return {
+        "record_hash": record.get("record_hash")
+        if isinstance(record.get("record_hash"), str) else None,
+        "channel": record.get("channel")
+        if record.get("channel") in CHANNELS else None,
+        "transport_source": record.get("transport_source")
+        if record.get("transport_source") in TRANSPORT_SOURCES
+        else None,
+        "outcome": record.get("outcome")
+        if record.get("outcome") in OUTCOMES else None,
+        "attempted_at": record.get("attempted_at")
+        if isinstance(record.get("attempted_at"), str) else None,
+        "sender_digest": record.get("sender_digest")
+        if _is_digest(record.get("sender_digest")) else None,
+    }
+
+
+def audit_health_alert_delivery(
+        alert_receipt, health_receipts, bundles,
+        delivery_records=None, acknowledgements=None, *,
+        index=None, retention_plan=None, retention_audit=None,
+        before_bundles=None, before_index=None,
+        audit_index=None, continuity_receipt=None,
+        archive_verdict=None, prior_alert=None,
+        alert_acknowledgements=None,
+        now=None, policy=None, alert_policy=None,
+        health_policy=None, identity_key=None) -> dict:
+    """Audit declared delivery/ack against the recomputed decision.
+
+    ``alert_acknowledgements`` are the acks the *decision* was
+    made with (recomputation inputs); ``acknowledgements``
+    are the acks declared after delivery, audited here.
+    Garbage inputs never crash the audit: they are named
+    inconsistent and excluded.  An invalid policy raises
+    ``ValueError``.  Nothing is sent, ever.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    policy = normalize_delivery_policy(policy)
+    inconsistent: list[str] = []
+    blocked: list[str] = []
+    warnings: list[str] = []
+    owed: list[str] = []
+    reasons: list[str] = []
+
+    chain = dict(
+        index=index, retention_plan=retention_plan,
+        retention_audit=retention_audit,
+        before_bundles=before_bundles,
+        before_index=before_index, audit_index=audit_index,
+        continuity_receipt=continuity_receipt,
+        archive_verdict=archive_verdict,
+        prior_alert=prior_alert,
+        acknowledgements=alert_acknowledgements,
+        health_policy=health_policy,
+        identity_key=identity_key)
+    if not isinstance(alert_receipt, dict):
+        inconsistent.append("alert_receipt_not_object")
+        alert_receipt = {}
+    verdict = verify_health_alert(
+        alert_receipt, health_receipts, bundles, now=now,
+        policy=alert_policy, **chain)
+    decided_at = _parse_time(alert_receipt.get("decided_at"))
+    recomputed = None
+    if decided_at is not None:
+        try:
+            recomputed = evaluate_health_alert(
+                health_receipts, bundles, now=decided_at,
+                policy=alert_policy
+                if alert_policy is not None
+                else alert_receipt.get("policy"), **chain)
+        except ValueError as exc:
+            inconsistent.append(
+                f"alert_policy_invalid:{exc}")
+    if verdict["status"] == "inconsistent":
+        inconsistent.append("alert_decision_inconsistent")
+        inconsistent += [
+            f"alert_verify:{f}"
+            for f in verdict["inconsistent_findings"]]
+        reasons.append("tampered_decision_cannot_be_delivered")
+    elif verdict["status"] == "blocked":
+        # Authentic blocked decision: delivery is still owed
+        # exactly as decided.  The decision's own block is
+        # named as a warning, not propagated: this audit's
+        # status grades delivery evidence, and a page decided
+        # from blocked evidence can still be delivered and
+        # acked completely.  (An inconsistent decision above
+        # does block: its requirement cannot be trusted.)
+        warnings.append("alert_decision_blocked_authentic")
+        reasons.append("blocked_decision_still_owes_delivery")
+
+    truth = recomputed or {}
+    alert_hash = truth.get("alert_hash")
+    fingerprint = (truth.get("current") or {}).get(
+        "fingerprint")
+    action = truth.get("action")
+    level = truth.get("escalation_level")
+    severity = truth.get("severity")
+    required = action in _REQUIRED_ACTIONS
+
+    # --- Declared delivery records: checked, and excluded
+    # from every count when invalid. ---
+    if delivery_records is None:
+        delivery_records = []
+    if not isinstance(delivery_records, (list, tuple)):
+        inconsistent.append("delivery_records_not_list")
+        delivery_records = []
+    if len(delivery_records) > _MAX_RECORDS:
+        inconsistent.append("delivery_records_too_many")
+        delivery_records = list(delivery_records)[:_MAX_RECORDS]
+    valid_records = []
+    seen_record_hashes: set = set()
+    seen_provider: set = set()
+    for position, record in enumerate(delivery_records):
+        label = f"delivery_{position}"
+        if not isinstance(record, dict):
+            inconsistent.append(f"{label}_not_object")
+            continue
+        findings = _record_findings(
+            label, record, alert_hash=alert_hash,
+            fingerprint=fingerprint, action=action,
+            level=level, decided_at=decided_at, now=now,
+            seen_record_hashes=seen_record_hashes,
+            seen_provider=seen_provider)
+        if findings:
+            inconsistent += findings
+        else:
+            valid_records.append(record)
+    fixture_records = [
+        r for r in valid_records
+        if r["transport_source"] == "fixture"]
+    owner_records = [
+        r for r in valid_records
+        if r["transport_source"] != "fixture"]
+    delivered = [r for r in owner_records
+                 if r["outcome"] == "delivered"]
+    accepted = [r for r in owner_records
+                if r["outcome"] in ("accepted", "unknown")]
+    failed = [r for r in owner_records
+              if r["outcome"] in ("failed", "bounced")]
+    first_delivered_at = None
+    delivery_delay = None
+    if delivered and decided_at is not None:
+        first = min(
+            delivered,
+            key=lambda r: _parse_time(r["attempted_at"]))
+        first_delivered_at = first["attempted_at"]
+        delivery_delay = int((
+            _parse_time(first["attempted_at"])
+            - decided_at).total_seconds())
+
+    if verdict["status"] == "inconsistent" \
+            or recomputed is None:
+        state = "inconsistent"
+    elif not required:
+        sent_anyway = [r for r in owner_records
+                       if r["outcome"] in
+                       ("delivered", "accepted")]
+        if sent_anyway:
+            inconsistent.append(
+                "delivery_sent_when_not_required")
+            reasons.append(
+                "transport_sent_what_decision_forbade")
+            state = "inconsistent"
+        else:
+            if fixture_records:
+                warnings.append(
+                    "fixture_delivery_for_not_required_decision")
+            state = "suppressed_not_sent" \
+                if action in _SUPPRESSED_ACTIONS \
+                else "not_required"
+            reasons.append("no_delivery_required")
+    elif delivered:
+        state = "delivered_declared"
+        reasons.append("required_delivery_declared")
+        if delivery_delay is not None and delivery_delay > \
+                policy["max_delivery_delay_seconds"]:
+            warnings.append("delivery_exceeded_sla")
+            reasons.append("delivered_late")
+        if fixture_records:
+            warnings.append(
+                "fixture_records_present_not_counted")
+    elif accepted:
+        state = "accepted_unconfirmed"
+        if policy["allow_accepted_as_delivered"] and any(
+                r["outcome"] == "accepted" for r in accepted):
+            warnings.append(
+                "accepted_counted_as_delivered_by_policy")
+            reasons.append("accepted_unconfirmed_by_policy")
+        else:
+            blocked.append("delivery_accepted_unconfirmed")
+            owed.append("delivery_confirmation")
+            reasons.append("accepted_is_not_delivered")
+    elif failed:
+        state = "failed"
+        blocked.append("delivery_failed")
+        owed.append("owner_transport_retry")
+        reasons.append("all_delivery_attempts_failed")
+    elif fixture_records:
+        state = "fixture_only"
+        blocked.append("fixture_delivery_is_not_live_delivery")
+        owed.append("owner_transport_delivery")
+        reasons.append("fixture_never_satisfies_delivery")
+    else:
+        state = "undelivered"
+        blocked.append("required_delivery_missing")
+        owed.append("owner_transport_delivery")
+        reasons.append("decided_alert_not_delivered")
+
+    # --- Acknowledgements: declared, digest-only actor,
+    # bounded; ack is not fixed, ever. ---
+    if acknowledgements is None:
+        acknowledgements = []
+    if not isinstance(acknowledgements, (list, tuple)):
+        inconsistent.append("acknowledgements_not_list")
+        acknowledgements = []
+    if len(acknowledgements) > _MAX_RECORDS:
+        inconsistent.append("acknowledgements_too_many")
+        acknowledgements = list(acknowledgements)[:_MAX_RECORDS]
+    ack_summary = {
+        "present": False, "active": False, "expired": False,
+        "actor_digest": None, "acked_at": None,
+        "expires_at": None, "ack_delay_seconds": None,
+        "condition_fixed": False, "ack_is_not_fixed": True,
+    }
+    earliest_ack = None
+    for position, ack in enumerate(acknowledgements):
+        label = f"ack_{position}"
+        if not isinstance(ack, dict) \
+                or set(ack) != _ACK_KEYS:
+            inconsistent.append(f"{label}_keys_mismatch")
+            continue
+        findings = []
+        if not _is_digest(ack.get("fingerprint")):
+            findings.append(f"{label}_fingerprint_invalid")
+        if not _is_digest(ack.get("actor_digest")):
+            findings.append(f"{label}_actor_must_be_digest")
+        acked = _parse_time(ack.get("acked_at"))
+        expires = _parse_time(ack.get("expires_at"))
+        if acked is None or expires is None:
+            findings.append(f"{label}_time_invalid")
+        else:
+            if expires <= acked:
+                findings.append(
+                    f"{label}_expires_not_after_acked")
+            if (expires - acked).total_seconds() > \
+                    policy["ack_max_seconds"]:
+                findings.append(
+                    f"{label}_duration_exceeds_max")
+            if (acked - now).total_seconds() > 60:
+                findings.append(f"{label}_acked_in_future")
+            if decided_at is not None and acked < decided_at:
+                findings.append(f"{label}_before_decision")
+        if findings:
+            inconsistent += findings
+            continue
+        if ack["fingerprint"] != fingerprint:
+            warnings.append(
+                "acknowledgement_fingerprint_mismatch_ignored")
+            continue
+        ack_summary["present"] = True
+        if earliest_ack is None or acked < earliest_ack[0]:
+            earliest_ack = (acked, expires, ack)
+        if acked <= now < expires:
+            ack_summary.update({
+                "active": True,
+                "actor_digest": ack["actor_digest"],
+                "acked_at": _iso(acked),
+                "expires_at": _iso(expires),
+            })
+        elif now >= expires:
+            ack_summary["expired"] = True
+    if earliest_ack is not None and decided_at is not None:
+        ack_summary["ack_delay_seconds"] = int(
+            (earliest_ack[0] - decided_at).total_seconds())
+        if not ack_summary["active"]:
+            ack_summary["acked_at"] = _iso(earliest_ack[0])
+            ack_summary["expires_at"] = _iso(earliest_ack[1])
+            ack_summary["actor_digest"] = \
+                earliest_ack[2]["actor_digest"]
+    if ack_summary["present"] and required \
+            and state not in ("delivered_declared",
+                              "accepted_unconfirmed"):
+        inconsistent.append("acknowledgement_without_delivery")
+        reasons.append("cannot_ack_undelivered_alert")
+        if state != "inconsistent":
+            state = "inconsistent"
+    if ack_summary["active"] and required:
+        owed.append("fresh_health_score_to_prove_recovery")
+        reasons.append("acknowledgement_is_not_recovery")
+    if ack_summary["expired"] and not ack_summary["active"] \
+            and required \
+            and state == "delivered_declared":
+        warnings.append("acknowledgement_expired")
+        owed.append("owner_renotification_decision")
+
+    # --- Ack SLA: a page unacked past its SLA is blocked,
+    # however green the delivery record. ---
+    ack_sla = None
+    if required and level == 3:
+        ack_sla = policy["page_ack_sla_seconds"]
+    elif required and level == 2 \
+            and policy["require_ack_for_escalate"]:
+        ack_sla = policy["escalate_ack_sla_seconds"]
+    if ack_sla is not None and decided_at is not None \
+            and state == "delivered_declared":
+        delay = ack_summary["ack_delay_seconds"]
+        if delay is not None and delay > ack_sla:
+            warnings.append("acknowledgement_exceeded_sla")
+            reasons.append("acked_late")
+        elif delay is None and \
+                (now - decided_at).total_seconds() > ack_sla:
+            blocked.append("acknowledgement_overdue")
+            owed.append("owner_acknowledgement")
+            reasons.append("page_unacknowledged_past_sla")
+
+    inconsistent = sorted(set(inconsistent))
+    blocked = sorted(set(blocked))
+    warnings = sorted(set(warnings))
+    if inconsistent:
+        status = "inconsistent"
+        if state != "inconsistent" and required:
+            # Forged/invalid evidence never reads delivered.
+            state = "inconsistent"
+    elif blocked:
+        status = "blocked"
+    else:
+        status = "complete"
+    receipt = {
+        "schema": SCHEMA,
+        "status": status,
+        "ok": status == "complete",
+        "audited_at": _iso(now),
+        "policy": policy,
+        "alert": {
+            "alert_hash": alert_receipt.get("alert_hash")
+            if isinstance(
+                alert_receipt.get("alert_hash"), str) else None,
+            "recomputed_alert_hash": alert_hash,
+            "decided_at": alert_receipt.get("decided_at")
+            if isinstance(
+                alert_receipt.get("decided_at"), str) else None,
+            "verify_status": verdict["status"],
+            "severity": severity,
+            "escalation_level": level,
+            "action": action,
+            "fingerprint": fingerprint,
+        },
+        "delivery": {
+            "required": required,
+            "state": state,
+            "trust": "hash_bound_declared_not_proven",
+            "delivery_proven": False,
+            "declared_delivery": bool(delivered),
+            "record_count": len(delivery_records),
+            "valid_record_count": len(valid_records),
+            "fixture_record_count": len(fixture_records),
+            "delivered_count": len(delivered),
+            "accepted_count": len(accepted),
+            "failed_count": len(failed),
+            "first_delivered_at": first_delivered_at,
+            "delivery_delay_seconds": delivery_delay,
+            "entries": [_record_entry(r)
+                        for r in valid_records],
+        },
+        "acknowledgement": ack_summary,
+        "reasons": sorted(set(reasons)),
+        "findings": sorted(set(inconsistent + blocked)),
+        "inconsistent_findings": inconsistent,
+        "blocked_findings": blocked,
+        "warnings": warnings,
+        "owed": sorted(set(owed)),
+        "deleted": False,
+        "sent": False,
+        "external_send": False,
+        "execution": {
+            "deleted": False,
+            "executed": False,
+            "sent": False,
+            "external_send": False,
+            "refusal":
+                "terminal_health_alert_delivery_audit_"
+                "never_sends",
+        },
+        "honesty_bound": _HONESTY,
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    receipt["delivery_audit_hash"] = _hash(receipt)
+    return receipt
+
+
+def verify_health_alert_delivery(
+        receipt, alert_receipt, health_receipts, bundles,
+        delivery_records=None, acknowledgements=None, *,
+        index=None, retention_plan=None, retention_audit=None,
+        before_bundles=None, before_index=None,
+        audit_index=None, continuity_receipt=None,
+        archive_verdict=None, prior_alert=None,
+        alert_acknowledgements=None,
+        now=None, policy=None, alert_policy=None,
+        health_policy=None, identity_key=None) -> dict:
+    """Recompute a delivery audit; compare exact, never soften.
+
+    Recomputation happens at the receipt's own ``audited_at``
+    (a caller ``now`` only bounds future-dating).  A forged
+    delivered state, a forged acknowledgement, a
+    condition-fixed claim, and deleted/sent/live/promotion
+    claims are inconsistent by name.  An authentic blocked or
+    inconsistent audit verifies as exactly that.
+    """
+    inconsistent: list[str] = []
+    if not isinstance(receipt, dict):
+        inconsistent.append("receipt_not_object")
+        receipt = {}
+    scan: list[str] = []
+    _scan_index(receipt, "receipt", 0, [0], scan)
+    inconsistent += [f.replace("index", "receipt", 1)
+                     for f in scan]
+    if set(receipt) != _RECEIPT_KEYS:
+        inconsistent.append("receipt_keys_mismatch")
+    if receipt.get("schema") != SCHEMA:
+        inconsistent.append("receipt_schema_mismatch")
+    if receipt.get("status") not in STATUSES:
+        inconsistent.append("receipt_status_outside_closed_vocab")
+    delivery = receipt.get("delivery") \
+        if isinstance(receipt.get("delivery"), dict) else {}
+    if delivery.get("state") not in DELIVERY_STATES:
+        inconsistent.append(
+            "receipt_delivery_state_outside_closed_vocab")
+    if delivery.get("delivery_proven") is not False:
+        inconsistent.append("receipt_delivery_proven_claimed")
+    ack = receipt.get("acknowledgement") \
+        if isinstance(receipt.get("acknowledgement"), dict) \
+        else {}
+    if ack.get("condition_fixed") is not False:
+        inconsistent.append("receipt_condition_fixed_claimed")
+    if receipt.get("deleted") is not False:
+        inconsistent.append("receipt_deleted_claimed")
+    if receipt.get("sent") is not False \
+            or receipt.get("external_send") is not False:
+        inconsistent.append("receipt_send_claimed")
+    execution = receipt.get("execution")
+    if not isinstance(execution, dict) \
+            or execution.get("deleted") is not False \
+            or execution.get("executed") is not False \
+            or execution.get("sent") is not False \
+            or execution.get("external_send") is not False:
+        inconsistent.append("receipt_execution_claimed")
+    if receipt.get("live_allowed") is not False:
+        inconsistent.append("receipt_live_allowed_claimed")
+    if receipt.get("promotion_authorized") is not False:
+        inconsistent.append("receipt_promotion_claimed")
+    body = {k: v for k, v in receipt.items()
+            if k != "delivery_audit_hash"}
+    if not _is_digest(receipt.get("delivery_audit_hash")) \
+            or receipt["delivery_audit_hash"] != _hash(body):
+        inconsistent.append("delivery_audit_hash_mismatch")
+
+    audited_at = _parse_time(receipt.get("audited_at"))
+    recomputed = None
+    if audited_at is None:
+        inconsistent.append("receipt_audited_at_invalid")
+    else:
+        if now is not None:
+            if now.tzinfo is None:
+                raise ValueError("now must be timezone-aware")
+            if (audited_at - now).total_seconds() > 60:
+                inconsistent.append("receipt_audited_in_future")
+        try:
+            recomputed = audit_health_alert_delivery(
+                alert_receipt, health_receipts, bundles,
+                delivery_records, acknowledgements,
+                index=index, retention_plan=retention_plan,
+                retention_audit=retention_audit,
+                before_bundles=before_bundles,
+                before_index=before_index,
+                audit_index=audit_index,
+                continuity_receipt=continuity_receipt,
+                archive_verdict=archive_verdict,
+                prior_alert=prior_alert,
+                alert_acknowledgements=alert_acknowledgements,
+                now=audited_at,
+                policy=policy if policy is not None
+                else receipt.get("policy"),
+                alert_policy=alert_policy,
+                health_policy=health_policy,
+                identity_key=identity_key)
+        except ValueError as exc:
+            inconsistent.append(f"receipt_policy_invalid:{exc}")
+    blocked: list[str] = []
+    if recomputed is not None:
+        for key in sorted(_RECEIPT_KEYS
+                          - {"delivery_audit_hash"}):
+            if receipt.get(key) != recomputed[key]:
+                inconsistent.append(f"receipt_{key}_mismatch")
+        if delivery.get("state") == "delivered_declared" \
+                and recomputed["delivery"]["state"] != \
+                "delivered_declared":
+            inconsistent.append(
+                "delivery_state_forged_delivered_below_"
+                f"{recomputed['delivery']['state']}")
+        if ack.get("active") is True \
+                and recomputed["acknowledgement"]["active"] \
+                is not True:
+            inconsistent.append("acknowledgement_forged")
+        if not inconsistent \
+                and recomputed["status"] != "complete":
+            blocked.append(
+                f"receipt_authentic_but_{recomputed['status']}")
+            blocked += recomputed["blocked_findings"]
+            inconsistent += recomputed["inconsistent_findings"]
+    inconsistent = sorted(set(inconsistent))
+    blocked = sorted(set(blocked))
+    if inconsistent:
+        status = "inconsistent"
+    elif blocked:
+        status = "blocked"
+    else:
+        status = "complete"
+    verdict = {
+        "schema": VERIFY_SCHEMA,
+        "status": status,
+        "ok": status == "complete",
+        "delivery_audit_hash":
+            receipt.get("delivery_audit_hash")
+            if isinstance(
+                receipt.get("delivery_audit_hash"), str)
+            else None,
+        "recomputed_delivery_audit_hash":
+            recomputed["delivery_audit_hash"]
+            if recomputed else None,
+        "receipt_status": recomputed["status"]
+        if recomputed else None,
+        "delivery_state": recomputed["delivery"]["state"]
+        if recomputed else None,
+        "escalation_level":
+            recomputed["alert"]["escalation_level"]
+            if recomputed else None,
+        "action": recomputed["alert"]["action"]
+        if recomputed else None,
+        "findings": sorted(set(inconsistent + blocked)),
+        "inconsistent_findings": inconsistent,
+        "blocked_findings": blocked,
+        "deleted": False,
+        "sent": False,
+        "external_send": False,
+        "honesty_bound": _HONESTY,
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    verdict["verdict_hash"] = _hash(verdict)
+    return verdict
