@@ -20,6 +20,7 @@ import heapq
 import math
 import numbers
 import re as _re
+import unicodedata as _unicodedata
 from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
@@ -221,6 +222,9 @@ _CONFUSABLES = indicators._CONFUSABLES
 _LEET = indicators._LEET
 _OHLC = indicators._OHLC
 _fold_variants = indicators._fold_variants
+_stem_variants = indicators._stem_variants
+_decode_label = indicators._decode_label
+_SYMBOL_LEET = indicators._SYMBOL_LEET
 _base_header_positions = indicators._header_positions
 _plain_index = indicators._plain_index
 
@@ -256,22 +260,70 @@ _BRAILLE_LETTERS = _MappingProxy(
 _AUTHORITY_WORDS = frozenset(
     ("official", "authoritative", "verified", "certified",
      "canonical", "true", "real", "actual", "genuine",
-     "trusted", "definitive", "authentic"))
-_CHUNK_SEPS = " \t\r\n-"
+     "trusted", "definitive", "authentic",
+     # Synonym claims (reader-16a): an approved/validated/
+     # authorised close beside the honest one claims the
+     # same forged authority in plain English.
+     "approved", "validated", "authorised", "authorized",
+     "attested", "endorsed", "sanctioned", "legitimate",
+     "legit", "officially"))
+_CHUNK_SEPS = " \t\r\n-_./:;|,~*#@!?\\'\"()[]{}<>`^&+="
 _ALPHA_RE = _re.compile(r"[a-z]+")
+# Morse dress (reader-16a): dot/dash tokens (unicode dash
+# and dot variants included) spelling a stem or an
+# authority claim are the same second voice.
+_MORSE_LETTERS = _MappingProxy({
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"})
+_MORSE_RE = _re.compile(
+    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+_TOKEN_RE = _re.compile(r"[^\s_\-./:;|,\t]+")
 
 
-def _decoded_stem(s, _stems=_DISSENT_STEMS):
-    """Chunk-joined candidate decoding exactly to a stem."""
+def _transformed(words, caesar_min):
+    """Reversed/rot13/atbash spellings (caesar shifts for
+    longer words only: a shifted "open" is the honest word
+    "stir", atbash "low" is "old" — short words stay plain)."""
+    out = set()
+    for word in words:
+        if len(word) < 4:
+            continue
+        out.add(word[::-1])
+        out.add("".join(chr(219 - ord(c)) for c in word))
+        shifts = range(1, 26) if len(word) >= caesar_min \
+            else (13,)
+        for k in shifts:
+            out.add("".join(
+                chr((ord(c) - 97 + k) % 26 + 97) for c in word))
+    return frozenset(out - set(words))
+
+
+_TRANSFORMED_STEMS = _transformed(_DISSENT_STEMS, 5)
+_TRANSFORMED_AUTHORITY = _transformed(_AUTHORITY_WORDS, 6)
+
+
+def _decoded_word(s, vocab):
+    """Candidate decoding exactly to a vocab word: hex,
+    base64, base32/base32hex, base85/ascii85 and uu
+    (reader-16a), each re-encoding canonically so an
+    honest label is never mangled into a twin it is not."""
     import base64 as _b64
+    import binascii as _binascii
 
+    if not s or len(s) > 64:
+        return False
     if len(s) >= 6 and len(s) % 2 == 0 and all(
             c in "0123456789abcdefABCDEF" for c in s):
         try:
             raw = bytes.fromhex(s)
         except ValueError:
             raw = b""
-        if raw.decode("ascii", "ignore").lower() in _stems \
+        if raw.decode("ascii", "ignore").lower() in vocab \
                 and len(raw) == len(s) // 2:
             return True
     body = s.rstrip("=")
@@ -284,7 +336,7 @@ def _decoded_stem(s, _stems=_DISSENT_STEMS):
         except Exception:  # noqa: BLE001
             raw = b""
         if raw and raw.decode("ascii", "ignore").lower() \
-                in _stems and s in (
+                in vocab and s in (
                     _b64.b64encode(raw).decode(),
                     _b64.b64encode(raw).decode().rstrip("="),
                     _b64.urlsafe_b64encode(raw).decode(),
@@ -292,21 +344,233 @@ def _decoded_stem(s, _stems=_DISSENT_STEMS):
                     .rstrip("=")):
             return True
     upper = s.upper()
-    if len(upper) >= 5 and all(
-            c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
-            for c in upper):
-        padded = upper.rstrip("=")
-        padded += "=" * (-len(padded) % 8)
+    if len(upper) >= 5:
+        for decode, encode, alphabet in (
+                (_b64.b32hexdecode, _b64.b32hexencode,
+                 "0123456789ABCDEFGHIJKLMNOPQRSTUV="),
+                (_b64.b32decode, _b64.b32encode,
+                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567=")):
+            if not all(c in alphabet for c in upper):
+                continue
+            padded = upper.rstrip("=")
+            padded += "=" * (-len(padded) % 8)
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001, S112
+                continue
+            if raw and raw.decode(
+                    "ascii", "ignore").lower() in vocab \
+                    and upper in (
+                        encode(raw).decode(),
+                        encode(raw).decode().rstrip("=")):
+                return True
+    inner = s[2:-2] if s.startswith("<~") \
+        and s.endswith("~>") else s
+    if len(inner) >= 4 and len(inner) % 5 != 1:
+        for decode, encode in ((_b64.b85decode,
+                                _b64.b85encode),
+                               (_b64.a85decode,
+                                _b64.a85encode)):
+            try:
+                raw = decode(inner)
+            except Exception:  # noqa: BLE001, S112
+                continue
+            if raw and raw.decode(
+                    "ascii", "ignore").lower() in vocab \
+                    and encode(raw).decode() == inner:
+                return True
+    if len(s) >= 5 and 33 <= ord(s[0]) <= 64:
         try:
-            raw = _b64.b32hexdecode(padded)
+            raw = _binascii.a2b_uu(s)
         except Exception:  # noqa: BLE001
             raw = b""
         if raw and raw.decode("ascii", "ignore").lower() \
-                in _stems and upper in (
-                    _b64.b32hexencode(raw).decode(),
-                    _b64.b32hexencode(raw).decode()
-                    .rstrip("=")):
+                in vocab and _binascii.b2a_uu(
+                    raw).decode().strip() == s:
             return True
+    return False
+
+
+def _decoded_stem(s, _stems=_DISSENT_STEMS,
+                  _decode=_decoded_word):
+    """Chunk-joined candidate decoding exactly to a stem."""
+    return _decode(s, _stems)
+
+
+def _canon_variants(word, _conf=_CONFUSABLES,
+                    _sym=_SYMBOL_LEET,
+                    _variants=_stem_variants,
+                    _decode=_decode_label,
+                    _ud=_unicodedata):
+    """Folded spellings of one token: percent/entity/
+    backslash decoding, NFKD, invisible/combining strip,
+    confusables and leet variants (the shared fold, so an
+    obfuscated authority claim folds like a stem does)."""
+    try:
+        folded = _ud.normalize("NFKD", _decode(word))
+    except Exception:  # noqa: BLE001
+        return ()
+    folded = "".join(
+        c for c in folded
+        if _ud.category(c) not in ("Cf", "Cs", "Mn", "Me"))
+    folded = folded.strip().casefold().translate(_conf)
+    folded = folded.replace("()", "o").replace("(", "c")
+    folded = "".join(c for c in folded
+                     if c.isalnum() or c in _sym)
+    if not folded or len(folded) > 16:
+        return ()
+    return _variants(folded)
+
+
+def _word_kinds(word, _stems=_DISSENT_STEMS,
+                _authority=_AUTHORITY_WORDS,
+                _tstems=_TRANSFORMED_STEMS,
+                _tauthority=_TRANSFORMED_AUTHORITY,
+                _canon=_canon_variants,
+                _decode=_decoded_word):
+    """Evidence in one token: plain stem, dressed stem
+    (respelled/transformed/encoded) and/or authority."""
+    kinds = set()
+    if word.lower() in _stems and word.isascii() \
+            and word.isalpha():
+        kinds.add("stem")
+    variants = set(_canon(word))
+    if variants & _authority or variants & _tauthority \
+            or _decode(word, _authority):
+        kinds.add("authority")
+    if variants & _tstems or _decode(word, _stems) \
+            or (variants & _stems and "stem" not in kinds):
+        kinds.add("tstem")
+    if word.lower().startswith("xn--"):
+        # Punycode homoglyph dress: xn--lose-k6d is the
+        # Cyrillic-с "close" a human reads as the stem.
+        try:
+            plain = word.lower().encode("ascii").decode(
+                "idna")
+        except Exception:  # noqa: BLE001
+            plain = ""
+        got = set(_canon(plain)) if plain else set()
+        if got & _authority or got & _tauthority:
+            kinds.add("authority")
+        if got & _stems or got & _tstems:
+            kinds.add("tstem")
+    return kinds
+
+
+def _spelled_kinds(word, _stems=_DISSENT_STEMS,
+                   _authority=_AUTHORITY_WORDS):
+    """Evidence in a spelled-out word (NATO/morse/braille
+    letters): a stem, an authority claim, or both joined."""
+    kinds = set()
+    if word in _stems:
+        kinds.add("tstem")
+    if word in _authority:
+        kinds.add("authority")
+    for claim in _authority:
+        if word.startswith(claim) \
+                and word[len(claim):] in _stems:
+            kinds.update(("authority", "tstem"))
+        if word.endswith(claim) \
+                and word[:-len(claim)] in _stems:
+            kinds.update(("authority", "tstem"))
+    return kinds
+
+
+def _dissent16(text, _stems=_DISSENT_STEMS,
+               _nato=_NATO_WORDS,
+               _braille=_BRAILLE_LETTERS,
+               _morse=_MORSE_LETTERS,
+               _morse_re=_MORSE_RE,
+               _token_re=_TOKEN_RE,
+               _seps=_CHUNK_SEPS,
+               _decode=_decoded_word,
+               _kinds=_word_kinds,
+               _spelled=_spelled_kinds,
+               _decode_label=_decode_label):
+    """Reader-16a shapes merged into the dissent judge:
+    new chunk separators, base32/base85/ascii85/uu/morse/
+    punycode twins, transformed synonyms, and an authority
+    claim that is itself obfuscated, transformed, encoded
+    or spelled beside a stem in any dress."""
+    stripped = text.strip()
+    if _decode(stripped, _stems):
+        return True
+    compact = "".join(c for c in stripped if c not in _seps)
+    if compact != stripped and _decode(compact, _stems):
+        return True
+    # Whitespace-chunked base85/ascii85: their alphabets
+    # carry the punctuation other chunk separators use.
+    spaced = "".join(c for c in stripped if not c.isspace())
+    if spaced != stripped and _decode(spaced, _stems):
+        return True
+    evidence = set()
+    # Morse runs anywhere in the label.
+    for match in _morse_re.findall(text):
+        tokens = [tok.translate(str.maketrans(
+            "−–—·•", "---.."))
+            for tok in _re.split(r"[\s/|;:,]+", match) if tok]
+        if len(tokens) >= 3 and all(
+                tok in _morse for tok in tokens):
+            evidence.update(_spelled(
+                "".join(_morse[tok] for tok in tokens)))
+    # Braille letters anywhere in the label.
+    braille = "".join(_braille[c] for c in text
+                      if c in _braille)
+    if len(braille) >= 3:
+        evidence.update(_spelled(braille))
+    tokens = _token_re.findall(text)
+    token_kinds = [_kinds(tok) for tok in tokens]
+    # Entity/percent/backslash dress can split a claim
+    # across token boundaries (&#111;fficial): judge the
+    # decoded label's tokens as well.
+    try:
+        decoded = _decode_label(text)
+    except Exception:  # noqa: BLE001
+        decoded = text
+    if decoded != text:
+        for tok in _token_re.findall(decoded):
+            evidence.update(_kinds(tok))
+    for puny in _re.findall(r"(?i)xn--[a-z0-9-]+", text):
+        got = _kinds(puny)
+        if "tstem" in got and stripped.lower() == puny.lower():
+            return True
+        evidence.update(got)
+    for kinds in token_kinds:
+        evidence.update(kinds)
+    # NATO runs among the tokens.
+    run = []
+    for tok in tokens + [""]:
+        low = tok.lower()
+        if low in _nato:
+            run.append(_nato[low])
+            continue
+        if len(run) >= 3:
+            evidence.update(_spelled("".join(run)))
+        run = []
+    if "authority" in evidence and evidence & {"stem",
+                                                "tstem"}:
+        return True
+    # A dressed stem alone (or with a price/value affix)
+    # is a twin; a plain stem with one is the honest
+    # close_price field and stays.
+    if "tstem" in evidence and all(
+            kinds or tok.lower() in ("price", "value", "the")
+            or tok.lower() in _nato
+            or all(c in _braille or c in ".-−–—·•"
+                   for c in tok)
+            for tok, kinds in zip(tokens, token_kinds)):
+        return True
+    # Concatenated claim+stem in any dress: split the
+    # compact label and judge each half on its own.
+    if 7 <= len(compact) <= 64:
+        for cut in range(3, len(compact) - 2):
+            left = _kinds(compact[:cut])
+            right = _kinds(compact[cut:])
+            if ("authority" in left
+                    and right & {"stem", "tstem"}) or (
+                    "authority" in right
+                    and left & {"stem", "tstem"}):
+                return True
     return False
 
 
@@ -315,10 +579,13 @@ def _text_dissent(text, _stems=_DISSENT_STEMS,
                   _braille=_BRAILLE_LETTERS,
                   _authority=_AUTHORITY_WORDS,
                   _alpha_re=_ALPHA_RE,
-                  _decode=_decoded_stem):
+                  _decode=_decoded_stem,
+                  _extra=_dissent16):
     """One stored label text is an encoded/authority twin."""
     if not text or len(text) > 256:
         return False
+    if _extra(text):
+        return True
     if not text.isascii():
         # Braille cells (mixed with plain letters/separators
         # or a capital sign) spelling a stem.

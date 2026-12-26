@@ -38,6 +38,57 @@ def _canon(obj, cls, name, value):
     object.__setattr__(obj, name, value)
 
 
+def _slot_present(obj, cls, name) -> bool:
+    try:
+        cls.__dict__[name].__get__(obj)
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def _slots_complete(obj, cls, names) -> bool:
+    return all(_slot_present(obj, cls, name) for name in names)
+
+
+def _from_dataclass_init() -> bool:
+    """True when the assignment comes from a generated
+    dataclass __init__ (which calls __post_init__ itself
+    right after): re-canonicalizing per field there would
+    judge a half-built object.  Plain assignment anywhere
+    else is post-construction mutation and is judged."""
+    frame = _sys._getframe(2)
+    try:
+        code = frame.f_code
+        return code.co_name == "__init__" \
+            and code.co_filename == "<string>"
+    finally:
+        del frame
+
+
+class _AssignmentGuard:
+    """Mutable evidence classes (reader16b): plain
+    assignment after construction re-canonicalizes the
+    whole object, exactly as construction would — a pool
+    swept before it was created, an inverted zone or junk
+    dress assigned post-hoc reads absent, never minted.
+    Honest lifecycle mutation (mitigated/swept/cleared
+    stamps, pool merge price/strength) is the identity.
+    Frozen classes already refuse assignment;
+    object.__setattr__ remains the in-process boundary."""
+
+    __slots__ = ()
+    _guard_base = None
+    _guard_fields = ()
+
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+        if name in self._guard_fields \
+                and not _from_dataclass_init() \
+                and _slots_complete(self, self._guard_base,
+                                    self._guard_fields):
+            self.__post_init__()
+
+
 def _plain_float(v):
     """Plain finite float from a real number, else None."""
     if isinstance(v, bool):
@@ -390,7 +441,7 @@ class SwingPoint:
 
 
 @dataclass(slots=True)
-class FlipLevel:
+class FlipLevel(_AssignmentGuard):
     """A broken S/R level — support that broke (now resistance, direction=-1)
     or resistance that broke (now support, direction=+1). The polarity flip
     is a classic reversal setup: price retests the broken level from the
@@ -437,7 +488,7 @@ class FlipLevel:
 
 
 @dataclass(slots=True)
-class LiquidityPool:
+class LiquidityPool(_AssignmentGuard):
     """Resting stops around an obvious level (buy-side above highs,
     sell-side below lows)."""
 
@@ -529,9 +580,11 @@ class SweepEvent:
                         and _exact_price(self.extreme) \
                         and type(self.direction) is int \
                         and ((self.direction == 1
-                              and self.extreme < self.level)
+                              and self.extreme
+                              < self.level * (1.0 - 1e-12))
                              or (self.direction == -1
-                                 and self.extreme > self.level)):
+                                 and self.extreme
+                                 > self.level * (1.0 + 1e-12))):
                     return
             except AttributeError:
                 pass
@@ -541,10 +594,15 @@ class SweepEvent:
         direction = _direction(_stored(self, cls, "direction"))
         # Geometry: +1 swept lows (extreme below level), -1 swept
         # highs (extreme above level); anything else is absent.
+        # A sub-hair wick (reader16b, snapshot seam) took no
+        # liquidity: extreme must clear the level by 1e-12 rel.
         if _bar_index(_stored(self, cls, "index")) < 0 \
                 or _math.isnan(level) or _math.isnan(extreme) \
-                or not ((direction == 1 and extreme < level)
-                        or (direction == -1 and extreme > level)):
+                or not ((direction == 1
+                         and extreme < level * (1.0 - 1e-12))
+                        or (direction == -1
+                            and extreme
+                            > level * (1.0 + 1e-12))):
             direction = 0
         _canon(self, cls, "index", _bar_index(_stored(self, cls, "index")))
         _canon(self, cls, "level", level)
@@ -593,7 +651,7 @@ class StructureEvent:
 
 
 @dataclass(slots=True)
-class FairValueGap:
+class FairValueGap(_AssignmentGuard):
     """3-candle imbalance.  Bullish: low[t] > high[t-2], gap is
     (high[t-2], low[t]).  Known at the close of candle t."""
 
@@ -663,7 +721,7 @@ class FairValueGap:
 
 
 @dataclass(slots=True)
-class OrderBlock:
+class OrderBlock(_AssignmentGuard):
     """The last opposite candle before a displacement leg that broke
     structure.  Zone is the candle's [low, high]."""
 
@@ -723,6 +781,22 @@ class OrderBlock:
             and _stored(self, OrderBlock, "mitigated_at") is None
 
 
+for _guard_cls, _guard_names in (
+        (FlipLevel, ("price", "broken_at", "direction",
+                     "swing_index", "active")),
+        (LiquidityPool, ("price", "side", "strength",
+                         "created_at", "swept_at",
+                         "cleared_at")),
+        (FairValueGap, ("top", "bottom", "direction",
+                        "created_at", "mitigated_at")),
+        (OrderBlock, ("top", "bottom", "direction",
+                      "created_at", "candle_index",
+                      "mitigated_at"))):
+    _guard_cls._guard_base = _guard_cls
+    _guard_cls._guard_fields = _guard_names
+del _guard_cls, _guard_names
+
+
 def _exact_evidence(item, cls) -> bool:
     """The class __post_init__ exact-plain gate, read
     directly (perf20b): when it holds, reconstruction is
@@ -773,9 +847,11 @@ def _exact_evidence(item, cls) -> bool:
                 and _exact_price(item.extreme) \
                 and type(item.direction) is int \
                 and ((item.direction == 1
-                      and item.extreme < item.level)
+                      and item.extreme
+                      < item.level * (1.0 - 1e-12))
                      or (item.direction == -1
-                         and item.extreme > item.level))
+                         and item.extreme
+                         > item.level * (1.0 + 1e-12)))
         if cls is StructureEvent:
             return type(item.index) is int \
                 and 0 <= item.index <= 10**12 \
@@ -974,6 +1050,16 @@ def _exact_evidence_verdict(item, kind, want_kind, index,
               and (band is None
                    or (band[0] <= top <= band[1]
                        and band[0] <= bottom <= band[1])))
+        if kind == "fvg" and created == index \
+                and close is not None and _exact_price(close):
+            # Fresh gap geometry (reader16b, snapshot seam):
+            # a bullish gap created this bar sits at/below
+            # the close that created it, bearish at/above.
+            ok = ok and not (
+                (direction == 1
+                 and top > close * (1.0 + 1e-12))
+                or (direction == -1
+                    and bottom < close * (1.0 - 1e-12)))
         if kind == "ob":
             candle = item.candle_index
             if not (type(candle) is int
@@ -996,7 +1082,14 @@ def _exact_evidence_verdict(item, kind, want_kind, index,
             and 0 <= swing <= broken <= 10**12
             and type(active) is bool):
         return None
-    return (active is True and broken <= index
+    # Fresh flip (reader16b): minted this bar, it closed
+    # beyond its level — bullish level below the close,
+    # bearish above; older flips retest across it.
+    fresh_ok = not (broken == index and close is not None
+                    and _exact_price(close) and (
+                        (direction == 1 and price > close)
+                        or (direction == -1 and price < close)))
+    return (active is True and broken <= index and fresh_ok
             and (band is None
                  or band[0] <= price <= band[1]),
             (kind, round(price, 6), broken),
@@ -1039,11 +1132,13 @@ def _evidence_list(items, kind, index, close=None, seen=None):
         # one-voice first-wins (reader11b).  An exact
         # duplicate is one voice; a dissenting pool/OB twin
         # poisons the key even when its filing is incoherent.
-        # Sub-tick epsilon twin (reader15b): geometry within
-        # 1e-4 at the same stamp escaped the round-6 key
-        # (3710.000002 vs 3710.0) and both dissenting
-        # voices minted; it is the same structure, judged
-        # exactly as the exact-key twin.
+        # Sub-tick epsilon twin (reader15b, widened
+        # reader16b): geometry within a tick (0.0099 on a
+        # 0.01-tick instrument) at the same stamp escaped
+        # the round-6 key and both dissenting voices
+        # minted; it is the same structure, judged exactly
+        # as the exact-key twin.  A real tick apart is two
+        # structures.
         geom = _geom(item)
         prior_key = key
         prior = seen.get(key)
@@ -1054,7 +1149,7 @@ def _evidence_list(items, kind, index, close=None, seen=None):
                 if other is not None \
                         and len(other) == len(geom) \
                         and other[-1] == geom[-1] \
-                        and all(abs(a - b) <= 1e-4
+                        and all(abs(a - b) <= 0.0099
                                 for a, b in zip(other, geom)):
                     prior_key, prior = seen_key, entry
                     break
@@ -1139,6 +1234,15 @@ def _evidence_list(items, kind, index, close=None, seen=None):
                 # (synthetic OBs carry a fixed candle stamp);
                 # created_at is the causal stamp.
                 ok = ok and item.candle_index >= 0
+            elif item.created_at == index \
+                    and close is not None \
+                    and _exact_price(close):
+                ok = ok and not (
+                    (item.direction == 1
+                     and item.top > close * (1.0 + 1e-12))
+                    or (item.direction == -1
+                        and item.bottom
+                        < close * (1.0 - 1e-12)))
             key = (kind,
                    round(item.top, 6)
                    if not _math.isnan(item.top) else None,
@@ -1154,7 +1258,14 @@ def _evidence_list(items, kind, index, close=None, seen=None):
                 and item.direction in (1, -1) \
                 and 0 <= item.swing_index <= item.broken_at \
                 <= index and not _math.isnan(item.price) \
-                and _near_close(item.price, close)
+                and _near_close(item.price, close) \
+                and not (item.broken_at == index
+                         and close is not None
+                         and _exact_price(close) and (
+                             (item.direction == 1
+                              and item.price > close)
+                             or (item.direction == -1
+                                 and item.price < close)))
             key = (kind, round(item.price, 6)
                    if not _math.isnan(item.price) else None,
                    item.broken_at)
@@ -1184,6 +1295,14 @@ def _clean_event(item, cls, index, close=None):
             and _near_close(plain.level, close) \
             and _near_close(plain.extreme, close)
     if not ok or not 0 <= plain.index <= index:
+        return None, None
+    if plain.index == index and close is not None \
+            and _exact_price(close) and (
+                (plain.direction == 1 and plain.level > close)
+                or (plain.direction == -1
+                    and plain.level < close)):
+        # Fresh break/sweep (reader16b, snapshot seam):
+        # minted this bar it closed beyond its level.
         return None, None
     return plain, index - plain.index
 
@@ -1317,9 +1436,88 @@ def _exact_session_clock(year, month, day, hour):
 
 
 _FEATURE_FAMILY_TYPES = None
+_FEATURE_HINTS: dict = {}
 
 
-def _clean_features(value):
+def _feature_plain(value, depth) -> bool:
+    """Plain scalar / tuple / nested-dataclass dress for a
+    FeatureSet family field (reader16b): secret dress or
+    forged scale inside the honest container is absent.
+    Honest computed values are exact plain types within
+    price/ratio scale; NaN is the honest absent float."""
+    if depth > 6:
+        return False
+    tv = type(value)
+    if tv is float:
+        return _math.isnan(value) or abs(value) <= 1e12
+    if tv is int:
+        return abs(value) <= 10**12
+    if tv in (bool, str, type(None)):
+        return True
+    if tv is tuple:
+        return len(value) <= 512 and all(
+            _feature_plain(v, depth + 1) for v in value)
+    from dataclasses import is_dataclass
+
+    if is_dataclass(tv):
+        return _feature_fields_ok(value, tv, depth + 1)
+    return False
+
+
+def _feature_value_ok(value, hint, depth) -> bool:
+    if hint is float:
+        return type(value) in (float, int) \
+            and _feature_plain(value, depth)
+    if hint is int:
+        return type(value) is int and abs(value) <= 10**12
+    if hint is bool:
+        return type(value) is bool
+    if hint is str:
+        return type(value) is str
+    if hint is tuple:
+        return type(value) is tuple \
+            and _feature_plain(value, depth)
+    if hint is type(None):
+        return value is None
+    args = getattr(hint, "__args__", None)
+    if args:  # Optional[X] / X | None
+        return any(_feature_value_ok(value, arm, depth)
+                   for arm in args)
+    if isinstance(hint, type):
+        from dataclasses import is_dataclass
+
+        if is_dataclass(hint):
+            return type(value) is hint and \
+                _feature_fields_ok(value, hint, depth + 1)
+        return type(value) is hint
+    return False
+
+
+def _feature_fields_ok(obj, cls, depth) -> bool:
+    if depth > 6:
+        return False
+    hints = _FEATURE_HINTS.get(cls)
+    if hints is None:
+        from dataclasses import fields
+        from typing import get_type_hints
+
+        try:
+            resolved = get_type_hints(cls)
+        except Exception:  # noqa: BLE001
+            return False
+        hints = tuple((f.name, resolved.get(f.name))
+                      for f in fields(cls))
+        _FEATURE_HINTS[cls] = hints
+    try:
+        return all(
+            hint is not None and _feature_value_ok(
+                getattr(obj, name), hint, depth)
+            for name, hint in hints)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _clean_features(value, index=None):
     """FeatureSet or None: a junk/secret object filed as
     features must not ride into judgment surfaces.  The
     engine attaches a real FeatureSet post-read; a
@@ -1342,6 +1540,11 @@ def _clean_features(value):
         if type(value.index) is not int \
                 or not 0 <= value.index <= 10**12:
             return None
+        if index is not None and value.index != index:
+            # Another bar's FeatureSet is foreign evidence
+            # (reader16b): the engine attaches index == the
+            # state's own bar, always.
+            return None
         if _FEATURE_FAMILY_TYPES is None:
             from dataclasses import fields
 
@@ -1351,7 +1554,10 @@ def _clean_features(value):
                 if f.name != "index"
                 and isinstance(f.default_factory, type))
         for name, family in _FEATURE_FAMILY_TYPES:
-            if type(getattr(value, name)) is not family:
+            fam = getattr(value, name)
+            if type(fam) is not family:
+                return None
+            if not _feature_fields_ok(fam, family, 0):
                 return None
     except Exception:  # noqa: BLE001
         return None
@@ -1400,7 +1606,8 @@ def _coherent_claims(state, _hours=_SESSION_HOURS_FROZEN,
         want = min(1.0, max(0.0, (close - lo) / (hi - lo)))
         if abs(eq - want) > 1e-9:
             return False
-    if _clean_features(state.features) is not state.features:
+    if _clean_features(state.features, state.index) \
+            is not state.features:
         return False
     ts = state.timestamp
     if ts is None:
@@ -1467,6 +1674,81 @@ def _coherent_claims(state, _hours=_SESSION_HOURS_FROZEN,
         and utc_fields is not None \
         and _exact_session_clock(*utc_fields) == (
             state.session, state.killzone)
+
+
+def _dissent_verdicts(state):
+    """Cross-field dissent the reader snapshot already
+    judges (reader13a), merged into state construction
+    (reader16b): direct construction must not mint what
+    the snapshot would absent.  Runs on canonical stored
+    values in both post-init paths; honest reader shapes
+    are the identity.  Displacement threshold is the
+    field contract (body >= 1.0x ATR)."""
+    def get(name):
+        return _stored(state, MarketState, name)
+
+    def put(name, value):
+        object.__setattr__(state, name, value)
+
+    index, close = get("index"), get("close")
+    trend = get("trend")
+    event = get("last_structure_event")
+    if trend == "range":
+        if get("trend_since") is not None:
+            put("trend_since", None)
+    elif event is not None and event.index == index \
+            and trend != ("up" if event.direction == 1
+                          else "down"):
+        # Trend dissenting from the break minted this bar
+        # is absent evidence, never direction.
+        put("trend", "range")
+        put("bias", 0)
+        put("trend_since", None)
+    elif event is not None \
+            and get("trend_since") is not None \
+            and get("trend_since") > event.index:
+        put("trend_since", None)
+    hi, lo = get("session_high"), get("session_low")
+    if _exact_price(hi) and _exact_price(lo) \
+            and _exact_price(close) and not (
+                lo - abs(close) * 1e-12 <= close
+                <= hi + abs(close) * 1e-12):
+        # The session range includes this bar; a close
+        # outside it is dissenting evidence.
+        put("session_high", float("nan"))
+        put("session_low", float("nan"))
+    body = get("body_ratio")
+    if get("bull_disp_age") == 0 and body < 1.0:
+        put("bull_disp_age", None)
+    if get("bear_disp_age") == 0 and body > -1.0:
+        put("bear_disp_age", None)
+    if get("bull_disp_fvg_age") == 0 and not (
+            body >= 1.0 and any(
+                g.created_at == index and g.direction == 1
+                for g in get("active_fvgs"))):
+        put("bull_disp_fvg_age", None)
+    if get("bear_disp_fvg_age") == 0 and not (
+            body <= -1.0 and any(
+                g.created_at == index and g.direction == -1
+                for g in get("active_fvgs"))):
+        put("bear_disp_fvg_age", None)
+    # bull/bear_disp_3 below the body stands (reader11b
+    # pin): an understated displacement window is
+    # conservative, and the snapshot seam raises it there.
+    highs, lows = get("recent_swing_highs"), \
+        get("recent_swing_lows")
+    if highs and lows:
+        crossed = {h.index for h in highs for low_ in lows
+                   if low_.index == h.index
+                   and h.price <= low_.price}
+        if crossed:
+            # One bar cannot swing high below its swing
+            # low: both voices on a crossed index absent.
+            put("recent_swing_highs",
+                [h for h in highs if h.index not in crossed])
+            put("recent_swing_lows",
+                [low_ for low_ in lows
+                 if low_.index not in crossed])
 
 
 @dataclass(slots=True)
@@ -1556,6 +1838,56 @@ class MarketState:
     def __setstate__(self, state):
         _restore(self, MarketState, state)
 
+    def __setattr__(self, name, value):
+        """Authority-bearing attach assignment is judged
+        (reader16b): features attach must be a real
+        same-bar FeatureSet (the engine's honest attach is
+        identity) and a timestamp assignment must be a
+        real clock whose session/killzone verdict follows
+        it.  Other fields stay a mutable record — judgment
+        snapshot/restore detects and reverts their
+        mutation (perf21a pin), and construction / restore
+        / replace re-judge them whole.  Generated dataclass
+        __init__ assignments skip the assembly verdict (it
+        canonicalizes itself); object.__setattr__ and
+        list-append mutation remain the in-process
+        boundary."""
+        if name == "features":
+            present = _slot_present(
+                self, MarketState, "features")
+            index = _plain_int(
+                _stored(self, MarketState, "index"))
+            object.__setattr__(
+                self, name, _clean_features(value, index))
+            if not present and not _from_dataclass_init() \
+                    and _slots_complete(
+                        self, MarketState,
+                        _MARKET_STATE_FIELDS):
+                # Assembly completion by plain assignment:
+                # judge the whole state, not just features.
+                self.__post_init__()
+            return
+        if name == "timestamp":
+            present = _slot_present(
+                self, MarketState, "timestamp")
+            cleaned = _clean_timestamp(value)
+            object.__setattr__(self, name, cleaned)
+            if not present and not _from_dataclass_init() \
+                    and _slots_complete(
+                        self, MarketState,
+                        _MARKET_STATE_FIELDS):
+                self.__post_init__()
+            elif present and _slot_present(
+                    self, MarketState, "features"):
+                clock = _session_clock(cleaned)
+                if clock is not None:
+                    object.__setattr__(
+                        self, "session", clock[0])
+                    object.__setattr__(
+                        self, "killzone", clock[1])
+            return
+        object.__setattr__(self, name, value)
+
     @classmethod
     def _trusted(cls, *values):
         """Reader-private mint (perf22a): slots set directly,
@@ -1565,7 +1897,16 @@ class MarketState:
         evidence lists already deduplicated/active/near,
         session clock coherent); anything else constructs
         normally and every forged-input defense runs.
-        Direct construction is unchanged."""
+        Direct construction is unchanged.
+
+        Reader16b: the mint is capability-gated to that one
+        caller.  A direct call, or a copy/pickle __reduce__
+        forgery naming this mint, canonicalizes exactly as
+        construction would instead of minting forged state;
+        the honest reader path keeps the perf22a identity.
+        Determined in-process code (frame spoofing,
+        object.__setattr__ coherent tamper) is the boundary
+        every in-process defense shares."""
         if len(values) != len(_MARKET_STATE_FIELDS):
             raise TypeError(
                 f"_trusted takes {len(_MARKET_STATE_FIELDS)} "
@@ -1574,6 +1915,20 @@ class MarketState:
         for name, value in zip(_MARKET_STATE_FIELDS, values):
             object.__setattr__(obj, name, value)
         object.__setattr__(obj, "features", None)
+        frame = _sys._getframe(1)
+        try:
+            code = frame.f_code
+            reader_mint = cls is MarketState \
+                and code.co_name == "_snapshot_trusted" \
+                and frame.f_globals.get("__name__") \
+                == "goldenswing.reader.reader" \
+                and code.co_filename.replace(
+                    "\\", "/").endswith(
+                        "goldenswing/reader/reader.py")
+        finally:
+            del frame
+        if not reader_mint:
+            obj.__post_init__()
         return obj
 
     def __post_init__(self):
@@ -1721,6 +2076,7 @@ class MarketState:
                             object.__setattr__(
                                 self, "timestamp",
                                 _clean_timestamp(self.timestamp))
+                            _dissent_verdicts(self)
                             return
             except AttributeError:
                 pass
@@ -1844,11 +2200,13 @@ class MarketState:
             session, killzone = _clock
         put("session", session)
         put("killzone", killzone)
-        put("features", _clean_features(get("features")))
+        put("features",
+            _clean_features(get("features"), index))
         put("momentum", _signed(get("momentum")))
         put("body_ratio", _signed(get("body_ratio")))
         put("bull_disp_3", _magnitude(get("bull_disp_3")))
         put("bear_disp_3", _magnitude(get("bear_disp_3")))
+        _dissent_verdicts(self)
 
     def _nearest_zone(self, items, direction, kind):
         """Nearest ACTIVE zone in ``direction``; mitigated zones

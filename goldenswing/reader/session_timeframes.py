@@ -96,8 +96,10 @@ CONTRACT (standing rules)
 """
 from __future__ import annotations
 
+import unicodedata as _unicodedata_mod
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from types import MappingProxyType as _MappingProxyType
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -230,20 +232,20 @@ def _wall_is_real(ts: datetime, _utc=UTC) -> bool:
 
 
 def _as_utc(ts, _utc=UTC, _trusted=_trusted_tz,
-            _wall=_wall_is_real) -> datetime | None:
+            _wall=_wall_is_real, _pd=pd, _np=np):
     """Coerce a timestamp to an aware UTC datetime (naive == UTC).
 
     Degenerate input (None / NaT / non-datetime) is absent — None,
     never a crash and never a guessed clock."""
     try:
-        if ts is None or ts is pd.NaT:
+        if ts is None or ts is _pd.NaT:
             return None
-        if isinstance(ts, np.datetime64):
-            if np.isnat(ts):
+        if isinstance(ts, _np.datetime64):
+            if _np.isnat(ts):
                 return None
-            ts = pd.Timestamp(ts)
-        if isinstance(ts, pd.Timestamp):
-            if pd.isna(ts):
+            ts = _pd.Timestamp(ts)
+        if isinstance(ts, _pd.Timestamp):
+            if _pd.isna(ts):
                 return None
             ts = ts.to_pydatetime()
         if not isinstance(ts, datetime):
@@ -264,13 +266,13 @@ def _as_utc(ts, _utc=UTC, _trusted=_trusted_tz,
         return None
 
 
-def _plain_dti(index):
+def _plain_dti(index, _pd=pd):
     """Plain DatetimeIndex over stored stamps: a subclass
     lying about hour/asi8/tz must not mint a session/day."""
-    if type(index) is pd.DatetimeIndex:
+    if type(index) is _pd.DatetimeIndex:
         return index
     try:
-        return pd.DatetimeIndex(index)
+        return _pd.DatetimeIndex(index)
     except Exception:  # noqa: BLE001
         return None
 
@@ -368,13 +370,13 @@ _MODERN_LO_NS = 946_684_800_000_000_000   # 2000-01-01 UTC
 _MODERN_HI_NS = 4_102_444_800_000_000_000  # 2100-01-01 UTC
 
 
-def _offset_segments(asi8, zone):
+def _offset_segments(asi8, zone, _pd=pd, _np=np):
     """(offset_ns array, transition bar index or None), or
     None when an endpoint offset is not whole minutes."""
     n = len(asi8)
 
     def off_at(i):
-        off = pd.Timestamp(int(asi8[i]), unit="ns", tz="UTC") \
+        off = _pd.Timestamp(int(asi8[i]), unit="ns", tz="UTC") \
             .astimezone(zone).utcoffset()
         secs = int(off.total_seconds())
         return secs * 1_000_000_000 if secs % 60 == 0 else None
@@ -386,7 +388,7 @@ def _offset_segments(asi8, zone):
         # Equal ends + at most one transition in the gated
         # span => constant (one transition would move the
         # endpoint offset).
-        return np.full(n, o_first, dtype=np.int64), None
+        return _np.full(n, o_first, dtype=_np.int64), None
     lo, hi = 0, n - 1  # off(lo) == o_first, off(hi) != o_first
     while hi - lo > 1:
         mid = (lo + hi) // 2
@@ -394,23 +396,25 @@ def _offset_segments(asi8, zone):
             lo = mid
         else:
             hi = mid
-    out = np.empty(n, dtype=np.int64)
+    out = _np.empty(n, dtype=_np.int64)
     out[:hi] = o_first
     out[hi:] = o_last
     return out, hi
 
 
-def _segment_gate(index, _trusted=_trusted_tz):
+def _segment_gate(index, _trusted=_trusted_tz,
+                  _pd=pd, _day_ns=_DAY_NS,
+                  _lo=_MODERN_LO_NS, _hi=_MODERN_HI_NS):
     """asi8 for the offset-segment path, else None."""
-    if type(index) is not pd.DatetimeIndex or len(index) == 0 \
+    if type(index) is not _pd.DatetimeIndex or len(index) == 0 \
             or index.hasnans \
             or not index.is_monotonic_increasing \
             or (index.tz is not None
                 and not _trusted(index.tz)):
         return None
     asi8 = index.asi8
-    if asi8[0] < _MODERN_LO_NS or asi8[-1] > _MODERN_HI_NS \
-            or asi8[-1] - asi8[0] > 90 * _DAY_NS:
+    if asi8[0] < _lo or asi8[-1] > _hi \
+            or asi8[-1] - asi8[0] > 90 * _day_ns:
         return None
     return asi8
 
@@ -425,7 +429,8 @@ def _tag_sessions_segment(index, _gate=_segment_gate,
                           _london_close=LONDON_CLOSE,
                           _ny_open=NY_OPEN,
                           _ny_close=NY_CLOSE,
-                          _session_of_fn=session_of):
+                          _session_of_fn=session_of, _np=np,
+                          _day_ns=_DAY_NS):
     asi8 = _gate(index)
     if asi8 is None:
         return None
@@ -445,12 +450,12 @@ def _tag_sessions_segment(index, _gate=_segment_gate,
             if seg[1] is not None:
                 transitions.append(seg[1])
         offset = offsets[zone]
-        midnight = (asi8 + offset) // _DAY_NS * _DAY_NS
+        midnight = (asi8 + offset) // _day_ns * _day_ns
         cand = midnight + (wall.hour * 60 + wall.minute) \
             * 60_000_000_000 - offset
-        bounds.append(np.where(cand > asi8, cand - _DAY_NS, cand))
-    stacked = np.column_stack(bounds)
-    pick = np.argmax(stacked, axis=1)
+        bounds.append(_np.where(cand > asi8, cand - _day_ns, cand))
+    stacked = _np.column_stack(bounds)
+    pick = _np.argmax(stacked, axis=1)
     names = [_sessions[i] for i in pick]
     ny_mins = ((asi8 + offsets[_ny])
                // 60_000_000_000) % 1440
@@ -460,16 +465,16 @@ def _tag_sessions_segment(index, _gate=_segment_gate,
     if transitions:
         # Margin guard: scalar-fix suspect bars whose top-two
         # bound margin a <=1h candidate error could flip.
-        top2 = np.partition(stacked, -2, axis=1)[:, -2:]
+        top2 = _np.partition(stacked, -2, axis=1)[:, -2:]
         margin = top2[:, 1] - top2[:, 0]
-        suspect = np.zeros(len(index), dtype=bool)
+        suspect = _np.zeros(len(index), dtype=bool)
         for hi in transitions:
-            lo_i = np.searchsorted(
+            lo_i = _np.searchsorted(
                 asi8, asi8[hi] - 37 * 3_600_000_000_000)
-            hi_i = np.searchsorted(
+            hi_i = _np.searchsorted(
                 asi8, asi8[hi] + 37 * 3_600_000_000_000)
             suspect[lo_i:hi_i] = True
-        for i in np.flatnonzero(
+        for i in _np.flatnonzero(
                 suspect & (margin <= 2 * 3_600_000_000_000)):
             names[i], kzs[i] = _session_of_fn(index[i])
     return names, kzs
@@ -477,7 +482,8 @@ def _tag_sessions_segment(index, _gate=_segment_gate,
 
 def _trading_day_keys_segment(index, _gate=_segment_gate,
                               _segments=_offset_segments,
-                              _ny=NEW_YORK):
+                              _ny=NEW_YORK, _pd=pd,
+                              _day_ns=_DAY_NS):
     asi8 = _gate(index)
     if asi8 is None:
         return None
@@ -485,35 +491,35 @@ def _trading_day_keys_segment(index, _gate=_segment_gate,
     if seg is None:
         return None
     ny_ns = asi8 + seg[0]
-    keys = (ny_ns + 6 * 3_600_000_000_000) // _DAY_NS * _DAY_NS
-    return pd.DatetimeIndex(keys)
+    keys = (ny_ns + 6 * 3_600_000_000_000) // _day_ns * _day_ns
+    return _pd.DatetimeIndex(keys)
 
 
-def _stored_clock_items(index):
+def _stored_clock_items(index, _pd=pd, _np=np):
     """Stored elements of a Series/Index/ndarray clock input,
     or None when the input is not one of those.  A subclass
     __iter__ claiming killzone stamps while stored stamps
     are off-session must not mint a session."""
-    if isinstance(index, pd.Series):
-        if type(index) is not pd.Series:
+    if isinstance(index, _pd.Series):
+        if type(index) is not _pd.Series:
             try:
                 mgr = object.__getattribute__(index, "_mgr")
-                index = pd.Series._from_mgr(mgr, axes=mgr.axes)
+                index = _pd.Series._from_mgr(mgr, axes=mgr.axes)
             except Exception:  # noqa: BLE001
                 return []
         if len(index) > 1_000_000:
             return []
-        return pd.Series.tolist(index)
-    if isinstance(index, pd.Index):
+        return _pd.Series.tolist(index)
+    if isinstance(index, _pd.Index):
         if len(index) > 1_000_000:
             return []
-        return pd.Index.tolist(index)
-    if isinstance(index, np.ndarray):
+        return _pd.Index.tolist(index)
+    if isinstance(index, _np.ndarray):
         if index.ndim != 1 or len(index) > 1_000_000:
             return []
-        if isinstance(index, np.ma.MaskedArray):
-            return np.ma.MaskedArray.tolist(index)
-        return np.ndarray.tolist(index)
+        if isinstance(index, _np.ma.MaskedArray):
+            return _np.ma.MaskedArray.tolist(index)
+        return _np.ndarray.tolist(index)
     return None
 
 
@@ -527,7 +533,8 @@ def tag_sessions(index, _segment=_tag_sessions_segment,
                  _ny_open=NY_OPEN, _ny_close=NY_CLOSE,
                  _utc=UTC, _trusted=_trusted_tz,
                  _plain=_plain_dti,
-                 _stored=_stored_clock_items) -> tuple[list[str], list[str | None]]:
+                 _stored=_stored_clock_items, _pd=pd,
+                 _np=np):
     """Vectorised (session, killzone) labelling for a DatetimeIndex.
 
     Identical verdicts to the session_of loop (parity-pinned in
@@ -543,11 +550,11 @@ def tag_sessions(index, _segment=_tag_sessions_segment,
     kzs: list[str | None] = []
     if index is None or isinstance(
             index, (str, bytes, bytearray, memoryview, dict, set,
-                    frozenset, pd.DataFrame)):
+                    frozenset, _pd.DataFrame)):
         # A DataFrame iterated as column names / a bytearray
         # as byte ints fabricated absent rows per column/byte.
         return names, kzs
-    if isinstance(index, pd.DatetimeIndex):
+    if isinstance(index, _pd.DatetimeIndex):
         idx = _plain(index)
         if idx is None:
             return names, kzs
@@ -578,7 +585,7 @@ def tag_sessions(index, _segment=_tag_sessions_segment,
         day_ns = 86_400_000_000_000
         asi8 = idx.asi8
         bounds = []
-        suspect = np.zeros(len(idx), dtype=bool)
+        suspect = _np.zeros(len(idx), dtype=bool)
         # perf14: London/New_York each appear twice and NY again
         # for the killzone wall — convert once per zone, reuse
         # the identical offset/conversion arrays.
@@ -598,29 +605,29 @@ def tag_sessions(index, _segment=_tag_sessions_segment,
                 # Bars within 36h of a transition instant take
                 # the exact scalar path (offset-at-bar may differ
                 # from offset-at-candidate there).
-                for c in np.flatnonzero(offset[1:] != offset[:-1]):
-                    lo = np.searchsorted(
+                for c in _np.flatnonzero(offset[1:] != offset[:-1]):
+                    lo = _np.searchsorted(
                         asi8, asi8[c] - 36 * 3_600_000_000_000)
-                    hi = np.searchsorted(
+                    hi = _np.searchsorted(
                         asi8, asi8[c + 1] + 36 * 3_600_000_000_000)
                     suspect[lo:hi] = True
             midnight = (asi8 + offset) // day_ns * day_ns
             cand = midnight + (wall.hour * 60 + wall.minute) \
                 * 60_000_000_000 - offset
-            bounds.append(np.where(cand > asi8, cand - day_ns, cand))
-        pick = np.argmax(np.column_stack(bounds), axis=1)
-        names_arr = np.array([_sessions[i] for i in pick],
+            bounds.append(_np.where(cand > asi8, cand - day_ns, cand))
+        pick = _np.argmax(_np.column_stack(bounds), axis=1)
+        names_arr = _np.array([_sessions[i] for i in pick],
                              dtype=object)
         ny_wall = _converted[_ny]
-        ny = np.asarray(ny_wall.hour) * 60 + np.asarray(ny_wall.minute)
-        kz_arr = np.full(len(idx), None, dtype=object)
+        ny = _np.asarray(ny_wall.hour) * 60 + _np.asarray(ny_wall.minute)
+        kz_arr = _np.full(len(idx), None, dtype=object)
         kz_arr[(ny >= 120) & (ny < 300)] = "london_kz"
         kz_arr[(ny >= 420) & (ny < 600)] = "ny_kz"
         if not idx.is_monotonic_increasing:
             suspect[:] = True
-        for i in np.flatnonzero(suspect & ~np.asarray(idx.isna())):
+        for i in _np.flatnonzero(suspect & ~_np.asarray(idx.isna())):
             names_arr[i], kz_arr[i] = _session_of_fn(idx[i])
-        nat = np.asarray(idx.isna())
+        nat = _np.asarray(idx.isna())
         names_arr[nat] = "off"
         kz_arr[nat] = None
         return names_arr.tolist(), kz_arr.tolist()
@@ -666,15 +673,15 @@ _ISO_CLOCK_RE = _re_mod.compile(
 def _clean_clock_value(value, _iso_re=_ISO_CLOCK_RE,
                        _trusted=_trusted_tz,
                        _wall=_wall_is_real,
-                       _stored=_stored_str):
+                       _stored=_stored_str, _pd=pd, _np=np):
     """One clock element, or None (absent) if degenerate.
 
-    String clocks must name a full ISO date: pd.to_datetime
+    String clocks must name a full ISO date: _pd.to_datetime
     parses "08:00"/"now" as TODAY and "2026" as Jan 1, and
     ambiguous numeric orders (01/05/2026) pick MDY silently —
     each fabricates a trading day.  Aware datetimes must carry
     a trusted zone and a wall time that actually occurred."""
-    if value is None or value is pd.NaT:
+    if value is None or value is _pd.NaT:
         return None
     if isinstance(value, str):
         text = _stored(value)
@@ -692,17 +699,17 @@ def _clean_clock_value(value, _iso_re=_ISO_CLOCK_RE,
             return None
         if offset and offset not in ("Z", "z"):
             # "+00:60" / "+23:59" overflow-normalized in
-            # pd.to_datetime into a fabricated shifted clock;
+            # _pd.to_datetime into a fabricated shifted clock;
             # real UTC offsets end at 14:00.
             digits = offset[1:].replace(":", "")
             off_min = int(digits[:2]) * 60 + int(digits[2:])
             if int(digits[2:]) > 59 or off_min > 14 * 60:
                 return None
         return text
-    if isinstance(value, np.datetime64):
-        return None if np.isnat(value) else value
-    if isinstance(value, pd.Timestamp):
-        if pd.isna(value):
+    if isinstance(value, _np.datetime64):
+        return None if _np.isnat(value) else value
+    if isinstance(value, _pd.Timestamp):
+        if _pd.isna(value):
             return None
         # A forged-zone Timestamp element converted through
         # its lying offset into a fabricated trading day;
@@ -742,71 +749,72 @@ def _clean_clock_value(value, _iso_re=_ISO_CLOCK_RE,
 
 def _coerce_clock_index(index, _plain=_plain_dti,
                         _trusted=_trusted_tz,
-                        _clean=_clean_clock_value):
+                        _clean=_clean_clock_value, _pd=pd,
+                        _np=np):
     """DatetimeIndex from a clock-like input or None (absent).
 
     Numeric list/tuple/array/Index entries are NOT epoch-ns
     clocks (they fabricated 1970 trading days); generators and
     other iterables are absent, never consumed forever."""
-    if isinstance(index, pd.Series):
-        if type(index) is not pd.Series:
+    if isinstance(index, _pd.Series):
+        if type(index) is not _pd.Series:
             try:
                 mgr = object.__getattribute__(index, "_mgr")
-                index = pd.Series._from_mgr(mgr, axes=mgr.axes)
+                index = _pd.Series._from_mgr(mgr, axes=mgr.axes)
             except Exception:  # noqa: BLE001
                 return None
         if index.dtype.kind in "biufc":
-            return pd.DatetimeIndex([pd.NaT] * len(index))
+            return _pd.DatetimeIndex([_pd.NaT] * len(index))
         if index.dtype.kind == "M" or isinstance(
-                index.dtype, pd.DatetimeTZDtype):
+                index.dtype, _pd.DatetimeTZDtype):
             try:
-                idx = _plain(pd.DatetimeIndex(index))
+                idx = _plain(_pd.DatetimeIndex(index))
             except Exception:  # noqa: BLE001
                 return None
             if idx is not None and idx.tz is not None \
                     and not _trusted(idx.tz):
-                return pd.DatetimeIndex([pd.NaT] * len(idx))
+                return _pd.DatetimeIndex([_pd.NaT] * len(idx))
             return idx
         if len(index) > 1_000_000:
             return None
         # Object/categorical/string series: elementwise, so a
         # time-only string cannot fabricate today's day.
-        index = pd.Series.tolist(index)
-    elif isinstance(index, pd.DatetimeIndex):
+        index = _pd.Series.tolist(index)
+    elif isinstance(index, _pd.DatetimeIndex):
         idx = _plain(index)
         if idx is not None and idx.tz is not None \
                 and not _trusted(idx.tz):
-            return pd.DatetimeIndex([pd.NaT] * len(idx))
+            return _pd.DatetimeIndex([_pd.NaT] * len(idx))
         return idx
     elif index is None or isinstance(
             index, (str, bytes, bytearray, memoryview, int, float,
-                    dict, set, frozenset, pd.DataFrame)):
+                    dict, set, frozenset, _pd.DataFrame)):
         return None
-    elif isinstance(index, np.ndarray):
+    elif isinstance(index, _np.ndarray):
         if index.ndim != 1 or index.dtype.kind in "biufc":
             return None
-        if isinstance(index, np.ma.MaskedArray):
+        if isinstance(index, _np.ma.MaskedArray):
             # Masked stamps are absent; stored values must not
             # leak through an unmasked conversion.
-            index = np.ma.MaskedArray.tolist(index)
+            index = _np.ma.MaskedArray.tolist(index)
         elif index.dtype.kind == "M":
             try:
-                return _plain(pd.DatetimeIndex(
-                    np.ndarray.tolist(index)))
+                return _plain(_pd.DatetimeIndex(
+                    _np.ndarray.tolist(index)))
             except Exception:  # noqa: BLE001
                 return None
         else:
             # Stored elements win over a lying subclass tolist.
-            index = np.ndarray.tolist(index)
-    elif isinstance(index, pd.Index):
+            index = _np.ndarray.tolist(index)
+    elif isinstance(index, _pd.Index):
         if index.dtype.kind in "biufc":
             return None
-        index = pd.Index.tolist(index)
+        index = _pd.Index.tolist(index)
     elif isinstance(index, (list, tuple)):
         seq = list.__iter__(index) if isinstance(index, list) \
             else tuple.__iter__(index)
         index = list(seq)
-        if any(isinstance(v, (bool, int, float, np.number))
+        if any(isinstance(v, (bool, int, float, _np.number))
                for v in index):
             return None
     else:
@@ -815,15 +823,15 @@ def _coerce_clock_index(index, _plain=_plain_dti,
         return None
     index = [_clean(v) for v in index]
     try:
-        idx = pd.to_datetime(index, utc=True, errors="coerce")
+        idx = _pd.to_datetime(index, utc=True, errors="coerce")
     except (TypeError, ValueError, OverflowError):
         return None
-    return idx if isinstance(idx, pd.DatetimeIndex) else None
+    return idx if isinstance(idx, _pd.DatetimeIndex) else None
 
 
 def trading_day_keys(index, _segment=_trading_day_keys_segment,
                      _coerce=_coerce_clock_index,
-                     _utc=UTC, _ny=NEW_YORK) -> pd.DatetimeIndex:
+                     _utc=UTC, _ny=NEW_YORK, _pd=pd, _np=np):
     """NY trading-day date per bar (tz-naive normalized).
 
     The trading day opens at the 18:00 ET reopen: bars at/after
@@ -837,13 +845,13 @@ def trading_day_keys(index, _segment=_trading_day_keys_segment,
         return _seg
     idx = _coerce(index)
     if idx is None:
-        return pd.DatetimeIndex([])
+        return _pd.DatetimeIndex([])
     try:
         if idx.tz is None:
             idx = idx.tz_localize(_utc)
         ny_converted = idx.tz_convert(_ny)
     except Exception:  # noqa: BLE001
-        return pd.DatetimeIndex([pd.NaT] * len(idx))
+        return _pd.DatetimeIndex([_pd.NaT] * len(idx))
     # perf11: int64-ns arithmetic for (NY wall + 6h) floored to
     # the day — normalize() on a tz-aware index was the featurize
     # profile's pandas root (15 calls per 3-TF featurize).
@@ -855,30 +863,31 @@ def trading_day_keys(index, _segment=_trading_day_keys_segment,
     keys = (ny_ns + 6 * 3_600_000_000_000) // day_ns * day_ns
     if idx.hasnans:
         keys = keys.copy()
-        keys[ny_ns == np.iinfo(np.int64).min] = \
-            np.iinfo(np.int64).min
-    return pd.DatetimeIndex(keys)
+        keys[ny_ns == _np.iinfo(_np.int64).min] = \
+            _np.iinfo(_np.int64).min
+    return _pd.DatetimeIndex(keys)
 
 
-def trading_day_ids(index, _keys=trading_day_keys) -> np.ndarray:
+def trading_day_ids(index, _keys=trading_day_keys,
+                    _np=np):
     """Integer trading-day id per bar; NaT bars get unique
     negative ids so each resets its own session instead of
     grouping into a phantom day."""
     keys = _keys(index)
-    days = np.array(keys.view("int64"), copy=True) \
+    days = _np.array(keys.view("int64"), copy=True) \
         // 86_400_000_000_000
-    nat = np.asarray(keys.isna())
+    nat = _np.asarray(keys.isna())
     if nat.any():
         days = days.copy()
         # Far below any real day id (pre-1970 days are small
         # negatives; -1-pos collided with 1969-12-31 at pos 0).
-        days[nat] = -(2 ** 62) - np.arange(len(days))[nat]
+        days[nat] = -(2 ** 62) - _np.arange(len(days))[nat]
     return days
 
 
-def trading_day_close_ns(keys: pd.DatetimeIndex,
-                         _coerce=_coerce_clock_index,
-                         _utc=UTC, _ny=NEW_YORK) -> np.ndarray:
+def trading_day_close_ns(keys, _coerce=_coerce_clock_index,
+                         _utc=UTC, _ny=NEW_YORK, _pd=pd,
+                         _np=np):
     """Instant (int64 ns UTC) a trading day completes: 17:00 ET
     on its key date (the daily close; reopen is 18:00).
 
@@ -890,11 +899,11 @@ def trading_day_close_ns(keys: pd.DatetimeIndex,
     coerced = _coerce(keys)
     if coerced is None:
         # Numeric series keeps its length as absent closes.
-        if isinstance(keys, pd.Series) \
+        if isinstance(keys, _pd.Series) \
                 and keys.dtype.kind in "biufc":
-            return np.full(len(keys), np.iinfo(np.int64).min,
-                           dtype=np.int64)
-        return np.empty(0, dtype=np.int64)
+            return _np.full(len(keys), _np.iinfo(_np.int64).min,
+                           dtype=_np.int64)
+        return _np.empty(0, dtype=_np.int64)
     keys = coerced
     # Normalize to the represented calendar date, drop any tz,
     # then place 17:00 on that date's New York wall clock.
@@ -902,13 +911,13 @@ def trading_day_close_ns(keys: pd.DatetimeIndex,
         dates = keys.normalize()
         if dates.tz is not None:
             dates = dates.tz_localize(None)
-        close_wall = dates + pd.Timedelta(hours=17)
-        return np.array(
+        close_wall = dates + _pd.Timedelta(hours=17)
+        return _np.array(
             close_wall.tz_localize(_ny).tz_convert(_utc).asi8,
             copy=True)
     except Exception:  # noqa: BLE001
-        return np.full(len(keys), np.iinfo(np.int64).min,
-                       dtype=np.int64)
+        return _np.full(len(keys), _np.iinfo(_np.int64).min,
+                       dtype=_np.int64)
 
 
 
@@ -959,12 +968,14 @@ _HONEST_FIELD_RE = _re_mod.compile(
     r"|currency_(pair|code|symbol|rate)"
     r"|pass_(rate|through|band|age)"
     r"|pwd_(index|count|rate|total))\b")
-_LEET_FOLD = str.maketrans(
+# Immutable vocab (reader16c): a callback clearing the plain
+# maketrans dicts laundered Cyrillic/leet credential dress.
+_LEET_FOLD = _MappingProxyType(str.maketrans(
     {"@": "a", "0": "o", "1": "i", "3": "e", "4": "a",
-     "5": "s", "7": "t", "$": "s"})
+     "5": "s", "7": "t", "$": "s"}))
 
 
-_HOMOGLYPHS = str.maketrans({
+_HOMOGLYPHS = _MappingProxyType(str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o",
     "\u0440": "p", "\u0441": "c", "\u0445": "x",
     "\u0443": "y", "\u0456": "i", "\u0458": "j",
@@ -974,14 +985,32 @@ _HOMOGLYPHS = str.maketrans({
     "\u03c4": "t", "\u03c7": "x", "\u200b": "",
     "\u200c": "", "\u200d": "", "\ufeff": "",
     "\u00ad": "",
-})
+    # Small-cap / long-s / modifier dress (reader16c).
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c",
+    "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+    "\u0262": "g", "\u029c": "h", "\u026a": "i",
+    "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l",
+    "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o",
+    "\u1d18": "p", "\ua7af": "q", "\u0280": "r",
+    "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u",
+    "\u1d20": "v", "\u1d21": "w", "\u028f": "y",
+    "\u1d22": "z", "\u017f": "s",
+    "\u2c65": "a", "\u2c66": "t",
+}))
 
 
-def _normalize_secret_text(text: str, _table=_HOMOGLYPHS) -> str:
+def _normalize_secret_text(text: str, _table=_HOMOGLYPHS,
+                           _ud=_unicodedata_mod) -> str:
     """Homoglyph/zero-width dress folded to plain Latin:
     a Cyrillic а in "pаssword" or a zero-width joiner inside
-    "sec<zwsp>ret" must not launder a credential."""
-    return text.translate(_table)
+    "sec<zwsp>ret" must not launder a credential.  NFKD
+    folds fullwidth/math-bold dress; format (tag-char, bidi)
+    and combining marks are insertion dress (reader16c)."""
+    folded = _ud.normalize("NFKD", text)
+    folded = "".join(
+        c for c in folded
+        if _ud.category(c) not in ("Cf", "Cs", "Mn", "Me"))
+    return folded.translate(_table)
 
 
 # Encoded dress (reader15c): chunked base64/hex (space, dash
@@ -1005,6 +1034,28 @@ _BRAILLE_CELLS = _MappingProxy(dict(zip(
         1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13, 29,
         21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61, 53)),
     "abcdefghijklmnopqrstuvwxyz")))
+# Morse / rot13 / reversed dress (reader16c): the same
+# dissent or credential word spelled in dots and dashes,
+# Caesar-shifted or backwards.  Rot13/reversed readings
+# count only when they spell a target word, so honest
+# "now" (reversed "won") never becomes a claim.
+_MORSE_CELLS = _MappingProxy({
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"})
+_ROT13 = _MappingProxyType(str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM"))
+_DRESS_TARGET_RE = _re_mod.compile(
+    r"(?<![a-z])(long|short|buy|sell|bullish|bearish|take"
+    r"|filled|fill|executed|execution|valid|invalid|loss"
+    r"|verdict|accepted|placed|submitted|ordered|eligible"
+    r"|qualified|approved|password|passwd|passcode|secret"
+    r"|token|credential|session|killzone|direction)(?![a-z])")
 
 
 def _decode_candidate(cand: str):
@@ -1077,13 +1128,20 @@ from functools import lru_cache as _lru_cache
 @_lru_cache(maxsize=256)
 def _encoded_readings(text: str, _depth=0, _nato=_NATO_WORDS,
                       _braille=_BRAILLE_CELLS,
-                      _decode=_decode_candidate):
+                      _decode=_decode_candidate,
+                      _morse=_MORSE_CELLS, _rot13=_ROT13,
+                      _target_re=_DRESS_TARGET_RE,
+                      _normalize=_normalize_secret_text,
+                      _re=_re_mod, _self=None):
     """Decoded readings of encoded dress in ``text``.
 
     Braille transliteration, NATO-word runs (any contiguous
     run spelling a word), whole-text chunked encoding
     (separators removed) and single encoded tokens, recursed
-    for double encoding.  Bounded and deduplicated."""
+    for double encoding.  Reader16c dress: NFKC/confusable
+    normalization, rot13, reversed, percent, HTML-entity,
+    base85/ascii85 and morse spellings of the same word.
+    Bounded and deduplicated."""
     if not text or len(text) > 4096:
         return ()
     out = []
@@ -1093,9 +1151,42 @@ def _encoded_readings(text: str, _depth=0, _nato=_NATO_WORDS,
                 and len(out) < 64:
             out.append(reading)
 
+    _add(_normalize(text))
+    for _dress in (text.translate(_rot13), text[::-1]):
+        if _target_re.search(_dress.lower()):
+            _add(_dress)
+    if "%" in text or "&" in text:
+        import html as _html_mod
+        import urllib.parse as _url_mod
+
+        _add(_url_mod.unquote(text))
+        _add(_html_mod.unescape(text))
+    _morse_tokens = text.strip().split()
+    if len(_morse_tokens) >= 3 and all(
+            tok in _morse for tok in _morse_tokens):
+        _add("".join(_morse[tok] for tok in _morse_tokens))
+    import base64 as _b85_mod
+
+    for _cand in [text.strip()] + text.split() + [
+            tok.strip(".,;:()[]{}\"'")
+            for tok in text.split()]:
+        if len(_cand) < 5 or not _cand.isascii():
+            continue
+        for _decode85, _encode85 in (
+                (_b85_mod.b85decode, _b85_mod.b85encode),
+                (_b85_mod.a85decode, _b85_mod.a85encode)):
+            try:
+                _raw = _decode85(_cand.encode("ascii"))
+            except Exception:  # noqa: BLE001, S112
+                continue
+            if _raw and all(32 <= b < 127 for b in _raw) \
+                    and any(65 <= b <= 90 or 97 <= b <= 122
+                            for b in _raw) \
+                    and _encode85(_raw).decode("ascii") == _cand:
+                _add(_raw.decode("ascii"))
     if any(c in _braille for c in text):
         _add("".join(_braille.get(c, c) for c in text))
-    words = _re_mod.findall(
+    words = _re.findall(
         r"[a-z]+", text.lower().replace("x-ray", "xray")
         .replace("x ray", "xray"))
     run = []
@@ -1108,8 +1199,8 @@ def _encoded_readings(text: str, _depth=0, _nato=_NATO_WORDS,
                 for i in range(len(run) - size + 1):
                     _add("".join(run[i:i + size]))
         run = []
-    compact = _re_mod.sub(r"[\s\-._]+", "", text.strip())
-    if compact != text.strip() and _re_mod.fullmatch(
+    compact = _re.sub(r"[\s\-._]+", "", text.strip())
+    if compact != text.strip() and _re.fullmatch(
             r"[A-Za-z0-9+/=]+", compact):
         for reading in _decode(compact):
             _add(reading)
@@ -1118,21 +1209,30 @@ def _encoded_readings(text: str, _depth=0, _nato=_NATO_WORDS,
         if len(cand) >= 4:
             for reading in _decode(cand):
                 _add(reading)
-    if _depth < 2:
+    if _depth < 2 and _self is not None:
         for reading in out[:]:
-            for nested in _encoded_readings(
-                    reading, _depth + 1):
+            for nested in _self(reading, _depth + 1):
                 _add(nested)
     return tuple(out)
 
 
+# Recursion resolves the captured original, never a rebound
+# module name (reader16c callback poisoning).
+_encoded_readings.__wrapped__.__defaults__ = (
+    0, _NATO_WORDS, _BRAILLE_CELLS, _decode_candidate,
+    _MORSE_CELLS, _ROT13, _DRESS_TARGET_RE,
+    _normalize_secret_text, _re_mod, _encoded_readings)
+
+
 def _secret_plain(text: str, _secret_re=_SECRET_RE,
                   _honest_re=_HONEST_FIELD_RE,
-                  _leet=_LEET_FOLD) -> bool:
-    text = _normalize_secret_text(text)
+                  _leet=_LEET_FOLD,
+                  _normalize=_normalize_secret_text,
+                  _re=_re_mod) -> bool:
+    text = _normalize(text)
     # A trailing placeholder carries no value: "password is
     # <redacted>" is the cleaned form, not a credential.
-    text = _re_mod.sub(
+    text = _re.sub(
         r"(?i)\b(password|passcode|passphrase|secret|token"
         r"|otp|pin|cvv|iban|pass|pwd)\s*(is\s*)?[:=]?\s*"
         r"<redacted>\s*$",
@@ -1148,7 +1248,7 @@ def _secret_plain(text: str, _secret_re=_SECRET_RE,
     # Reader14b contact/credential shapes: email, grouped
     # phone/card/IBAN, bot-token colon value, AWS secret
     # access key and PEM header rode tags/context verbatim.
-    if _re_mod.search(
+    if _re.search(
             r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
             r"|\+\d{1,3}(?:[\s().-]+\d{2,4}){2,}"
             r"[\s().-]*\d{3,4}\b"
@@ -1170,7 +1270,7 @@ def _secret_plain(text: str, _secret_re=_SECRET_RE,
     # tags (lowercase words, no digits) never match.
     tokens = text.split()
     if len(tokens) >= 3 and all(
-            _re_mod.fullmatch(r"[A-Za-z0-9+/=_-]{2,}", tok)
+            _re.fullmatch(r"[A-Za-z0-9+/=_-]{2,}", tok)
             for tok in tokens):
         joined = "".join(tokens)
         alnum = sum(c.isalnum() for c in joined)
@@ -1187,7 +1287,7 @@ def _secret_plain(text: str, _secret_re=_SECRET_RE,
     # split into equal 2-8 char chunks by space/dash/dot/
     # underscore joins at 24+ joined chars.  Honest phrases
     # have varying word lengths and never match.
-    parts = [p for p in _re_mod.split(r"[\s\-._]+", text) if p]
+    parts = [p for p in _re.split(r"[\s\-._]+", text) if p]
     if len(parts) >= 3 and all(
             2 <= len(p) <= 8 and p.isalnum()
             for p in parts[:-1]) \
@@ -1237,7 +1337,8 @@ _DIRECTION_WORDS = frozenset((
     "upside", "downside"))
 
 
-def _direction_plain(text: str, _words=_DIRECTION_WORDS) -> bool:
+def _direction_plain(text: str, _words=_DIRECTION_WORDS,
+                     _re=_re_mod) -> bool:
     """Plain-phrase direction dissent: a spaced direction
     word at any position ("USD long", "we are bullish now",
     "expect upside", "price will rise"), leet/spaced-letter/
@@ -1262,17 +1363,17 @@ def _direction_plain(text: str, _words=_DIRECTION_WORDS) -> bool:
             tok,
             tok.translate(str.maketrans("013457", "oieast")),
             tok.translate(str.maketrans("013457", "oleast")),
-            _re_mod.sub(r"(.)\1+", r"\1", tok),
+            _re.sub(r"(.)\1+", r"\1", tok),
         }
         if variants & _words:
             return True
         if len(tokens) == 1:
-            segments = [seg for seg in _re_mod.split(r"[_-]", tok)
+            segments = [seg for seg in _re.split(r"[_-]", tok)
                         if seg]
             if len(segments) == 2 and any(
                     seg in _words for seg in segments):
                 return True
-    words = [_re_mod.split(r"[^a-z]+", tok)[0] if tok else ""
+    words = [_re.split(r"[^a-z]+", tok)[0] if tok else ""
              for tok in tokens]
     for i in range(len(words) - 1):
         if words[i] in ("will", "expect", "expects", "going") \
@@ -1306,7 +1407,8 @@ _CLAIM_WORDS = frozenset((
 
 def _execution_claim(text: str, _claim=_CLAIM_WORDS,
                      _readings=_encoded_readings,
-                     _normalize=_normalize_secret_text) -> bool:
+                     _normalize=_normalize_secret_text,
+                     _re=_re_mod) -> bool:
     """Execution/verdict claim dress (reader14b): TAKE /
     filled / win / valid=false / encoded or leet/
     confusable twins riding a session tag, amd/playbook
@@ -1316,7 +1418,7 @@ def _execution_claim(text: str, _claim=_CLAIM_WORDS,
     and honest session/structure tags stand."""
     readings = [text]
     # Camel dress: filledFalse / orderWasNotFilled.
-    readings.append(_re_mod.sub(
+    readings.append(_re.sub(
         r"(?<=[a-z0-9])(?=[A-Z])", " ", text))
     # Encoded dress (reader15c): chunked base64/hex,
     # NATO, braille, base32hex, unpadded base64.
@@ -1324,7 +1426,7 @@ def _execution_claim(text: str, _claim=_CLAIM_WORDS,
     for reading in readings:
         # Honest compounds stand (reader14b): stop_loss
         # carries "loss" as geometry, not a verdict.
-        reading = _re_mod.sub(
+        reading = _re.sub(
             r"(?i)\b(?:stop_loss|pin_bar|token_count|"
             r"fencing_token|sweep_index|planned_targets|"
             r"session_\w+|margin_\w+|currency_\w+)\b",
@@ -1332,7 +1434,7 @@ def _execution_claim(text: str, _claim=_CLAIM_WORDS,
         folded = _normalize(reading).lower()
         for table in (str.maketrans("013457", "oieast"),
                       str.maketrans("013457", "oleast")):
-            words = [w for w in _re_mod.split(
+            words = [w for w in _re.split(
                 r"[^a-z]+", folded.translate(table)) if w]
             if set(words) & _claim:
                 return True
@@ -1348,7 +1450,7 @@ def _clean_label(value, known=(), _label_re=_LABEL_RE,
                  _secret=_secret_shaped,
                  _direction=_direction_phrase,
                  _execution=_execution_claim,
-                 _stored_fn=_stored_str):
+                 _stored_fn=_stored_str, _re=_re_mod):
     """Canonical amd/playbook label or None.  Known labels
     canonicalize across case/whitespace; an unknown label must
     be a plain ASCII tag — a newline/control/homoglyph label
@@ -1378,6 +1480,14 @@ def _clean_label(value, known=(), _label_re=_LABEL_RE,
     # off-session through the amd field itself.
     if squashed in ("manipulationinkillzone", "inkillzone",
                     "killzone", "entryclock", "session"):
+        return None
+    # Bare timeframe alias (reader16c): "m1" / "1m" / "60s" /
+    # "PT1M" / "240m" as a phase/playbook label is a clock
+    # claim the mapping never makes, not a playbook name.
+    if _re.fullmatch(
+            r"(?:m\d+|h\d+|d\d+|w\d+|mn\d+|\d+[smhd]"
+            r"|pt\d+[smh]|p\d+d|tf|timeframe|trigger|clock)",
+            text.strip().lower()):
         return None
     # A direction claim is not a phase/playbook label: it
     # minted "playbook:long" / "amd:buy" context the mapping
@@ -1427,13 +1537,17 @@ def _clean_tags(tags, _secret=_secret_shaped,
 _RESERVED_TAG_RE = _re_mod.compile(
     r"^(session|killzone|entry[-_ ]?clock|amd|playbook"
     r"|direction|bias|in[-_ ]?killzone|side"
-    r"|trigger[-_ ]?tf|zone[-_ ]?tf|bias[-_ ]?tf)"
+    r"|trigger[-_ ]?tf|zone[-_ ]?tf|bias[-_ ]?tf"
+    # Clock stems (reader16c): tf/timeframe/trigger/clock
+    # claim separators mint the same clock as entry_clock.
+    r"|entry[-_ ]?tf|tf|timeframe|trigger|clock)"
     r"\s*[:=/\.\-]")
 
 
 def _reserved_tag(text: str, _reserved_re=_RESERVED_TAG_RE,
                   _direction=_direction_phrase,
-                  _execution=_execution_claim) -> bool:
+                  _execution=_execution_claim,
+                  _re=_re_mod) -> bool:
     """Reserved context stems under respelling: claim
     separators (killzone=ny_kz, entry-clock:M5), leet
     (k1llzone, sessi0n) and case/space dress must not mint
@@ -1451,7 +1565,7 @@ def _reserved_tag(text: str, _reserved_re=_RESERVED_TAG_RE,
             leet.startswith(("qm_ms keeps", "qm_di keeps")):
         return True
     # Stem + spaced claim value ("session overlap").
-    if _re_mod.match(
+    if _re.match(
             r"^(session|killzone|bias|direction|side|amd"
             r"|playbook)\s+(asia|london|overlap|newyork|off"
             r"|london_kz|ny_kz|true|false|m5|m15|m30|h1|h4"
@@ -1459,12 +1573,23 @@ def _reserved_tag(text: str, _reserved_re=_RESERVED_TAG_RE,
         return True
     # Identifier stem + shadow suffix.
     first = leet.split()[0] if leet.split() else ""
-    match = _re_mod.match(
+    match = _re.match(
         r"^(direction|side|amd|playbook|trigger_tf|zone_tf"
-        r"|bias_tf|entry_clock|in_killzone)_(.+)$", first)
+        r"|bias_tf|entry_clock|entry_tf|in_killzone)_(.+)$",
+        first)
     if match:
         return True
-    match = _re_mod.match(r"^(session|killzone|bias)_(.+)$", first)
+    # Clock stem + timeframe value (tf_m1 / timeframe_m15);
+    # honest trigger_price / clock_skew identifiers stand.
+    if _re.match(
+            r"^(tf|timeframe|trigger|clock)_"
+            r"(m\d+|h\d+|d\d+|w\d+|\d+[smhd]|pt\d+[smh])$",
+            text.strip().lower().split()[0]
+            if text.strip() else ""):
+        return True
+    if match:
+        return True
+    match = _re.match(r"^(session|killzone|bias)_(.+)$", first)
     if match:
         suffix = match.group(2)
         head = suffix.split("_")[0]
@@ -1479,7 +1604,7 @@ def _reserved_tag(text: str, _reserved_re=_RESERVED_TAG_RE,
     # Execution/verdict claim tags (reader14b).
     if _execution(text):
         return True
-    words = [w for w in _re_mod.split(r"[^a-z]+", leet) if w]
+    words = [w for w in _re.split(r"[^a-z]+", leet) if w]
     return bool(words and words[0] == "take"
                 and len(words) <= 3)
 
@@ -1581,13 +1706,18 @@ class SessionMapping:
         except Exception:  # noqa: BLE001
             return default
 
-    def __post_init__(self) -> None:
+    def __post_init__(
+            self, _canon=_canonical_mapping_captured,  # noqa: RUF033
+            _bias=_bias_tf_captured,  # noqa: RUF033
+            _zone=_zone_tf_captured) -> None:  # noqa: RUF033
+        # Captured by default (reader16c): rebinding the
+        # module alias names must not redirect judgment.
         raw = vars(self)
-        facts = _canonical_mapping_captured(raw)
+        facts = _canon(raw)
         raw.update(session=facts["session"],
                    killzone=facts["killzone"],
-                   bias_tf=_bias_tf_captured,
-                   zone_tf=_zone_tf_captured,
+                   bias_tf=_bias,
+                   zone_tf=_zone,
                    trigger_tf=facts["trigger_tf"],
                    amd_phase=facts["amd_phase"],
                    playbook=facts["playbook"],
@@ -1607,12 +1737,12 @@ class SessionMapping:
             raw[name] = state.get(name)
         self.__post_init__()
 
-    def _facts(self):
+    def _facts(self, _canon=_canonical_mapping_captured):
         try:
             raw = dict(vars(self))
         except Exception:  # noqa: BLE001
             raw = {}
-        return _canonical_mapping_captured(raw)
+        return _canon(raw)
 
     @property
     def entry_clock(self) -> str:
@@ -1626,16 +1756,18 @@ class SessionMapping:
         return facts["trigger_tf"]
 
     @property
-    def active_tfs(self) -> tuple[str, ...]:
+    def active_tfs(  # noqa: PLR0206 captured defaults
+            self, _bias=_bias_tf_captured,
+            _zone=_zone_tf_captured) -> tuple[str, ...]:
         """The TF set live at this instant: (bias, zone, trigger)."""
-        return (_bias_tf_captured, _zone_tf_captured,
-                self.entry_clock)
+        return (_bias, _zone, self.entry_clock)
 
     @property
     def in_killzone(self) -> bool:
         return self._facts()["killzone"] is not None
 
-    def as_dict(self) -> dict:
+    def as_dict(self, _bias=_bias_tf_captured,
+                _zone=_zone_tf_captured) -> dict:
         """JSON-safe form for journal rows / signal live_context.
 
         Re-canonicalized from stored fields: incoherent
@@ -1646,8 +1778,8 @@ class SessionMapping:
             "session": facts["session"],
             "killzone": facts["killzone"],
             "in_killzone": facts["killzone"] is not None,
-            "bias_tf": _bias_tf_captured,
-            "zone_tf": _zone_tf_captured,
+            "bias_tf": _bias,
+            "zone_tf": _zone,
             "trigger_tf": facts["trigger_tf"],
             "entry_clock": self.entry_clock,
             "active_tfs": list(self.active_tfs),
@@ -1713,7 +1845,8 @@ def compose(ts, *, amd_phase: str | None = None,
 
 def _shadow_context_key(name: str, _secret=_secret_shaped,
                         _readings=_encoded_readings,
-                        _normalize=_normalize_secret_text) -> bool:
+                        _normalize=_normalize_secret_text,
+                        _re=_re_mod) -> bool:
     """Shadow/credential context key under case/space/leet/
     separator respelling ("sessi0n", "token_id", "auth-token")
     — it must not ride beside the real session entry, at any
@@ -1758,11 +1891,23 @@ def _shadow_context_key(name: str, _secret=_secret_shaped,
             "logincode", "verificationcode", "authcode",
             "securitycode", "pincode", "seedphrase",
             # pass/pwd synonyms (reader15c).
-            "pass", "pwd", "passkey", "password"):
+            "pass", "pwd", "passkey", "password",
+            # Clock stems (reader16c); trigger_price and
+            # clock_skew are honest fields and stand.
+            "tf", "timeframe", "trigger", "clock",
+            "entrytf", "triggertf", "timeframeid",
+            "triggertimeframe"):
         return True
-    segments = [seg for seg in _re_mod.split(
+    segments = [seg for seg in _re.split(
                     r"[^a-z0-9]+", normalized)
                 if seg]
+    if segments and segments[0] in (
+            "tf", "timeframe", "trigger", "clock", "entry") \
+            and len(segments) > 1 and segments[1] in (
+                "id", "flag", "name", "value", "state", "tf",
+                "clock", "code", "type", "info", "data",
+                "ctx", "context", "timeframe"):
+        return True
     if segments and segments[0] in ("session", "killzone",
                                     "bias"):
         if len(segments) == 1:
@@ -1806,7 +1951,8 @@ def _shadow_context_key(name: str, _secret=_secret_shaped,
                       "secret", "password", "passwd",
                       "pass", "pwd", "passkey",
                       "direction", "valid", "filled",
-                      "take", "long", "short"):
+                      "take", "long", "short", "tf",
+                      "timeframe", "trigger", "clock"):
             return True
     return _secret(name)
 
@@ -1816,7 +1962,8 @@ def _scrub_context_value(value, depth, path_ids, budget,
                          _execution=_execution_claim,
                          _shadow=_shadow_context_key,
                          _stored_fn=_stored_str,
-                         _enc_direction=_encoded_direction):
+                         _enc_direction=_encoded_direction,
+                         _self=None, _np=np):
     """(kept, plain copy) for one live_context value.
 
     Nested containers are copied and scrubbed recursively:
@@ -1852,14 +1999,14 @@ def _scrub_context_value(value, depth, path_ids, budget,
     if isinstance(value, int):
         iv = int.__int__(value)
         return (True, iv) if abs(iv) < 2 ** 63 else (False, None)
-    if isinstance(value, np.integer):
-        iv = int(np.integer.__int__(value))
+    if isinstance(value, _np.integer):
+        iv = int(_np.integer.__int__(value))
         return (True, iv) if abs(iv) < 2 ** 63 else (False, None)
     if isinstance(value, float):
         fv = float.__float__(value)
         return (True, fv) if _math.isfinite(fv) else (False, None)
-    if isinstance(value, np.floating):
-        fv = float(np.floating.__float__(value))
+    if isinstance(value, _np.floating):
+        fv = float(_np.floating.__float__(value))
         return (True, fv) if _math.isfinite(fv) else (False, None)
     if isinstance(value, _decimal.Decimal):
         try:
@@ -1934,10 +2081,10 @@ def _scrub_context_value(value, depth, path_ids, budget,
             if folded in seen_names \
                     or _shadow(name):
                 continue
-            kept, cleaned = _scrub_context_value(
+            kept, cleaned = _self(
                 val, depth + 1, path_ids | {id(value)}, budget,
                 _secret, _execution, _shadow,
-                _stored_fn, _enc_direction)
+                _stored_fn, _enc_direction, _self)
             if kept:
                 seen_names.add(folded)
                 out[name] = cleaned
@@ -1963,14 +2110,20 @@ def _scrub_context_value(value, depth, path_ids, budget,
                     and isinstance(val[0], str) \
                     and _shadow(str.__str__(val[0])):
                 continue
-            kept, cleaned = _scrub_context_value(
+            kept, cleaned = _self(
                 val, depth + 1, path_ids | {id(value)}, budget,
                 _secret, _execution, _shadow,
-                _stored_fn, _enc_direction)
+                _stored_fn, _enc_direction, _self)
             if kept:
                 out.append(cleaned)
         return True, out if isinstance(value, list) else tuple(out)
     return False, None
+
+
+_scrub_context_value.__defaults__ = (
+    _secret_shaped, _execution_claim, _shadow_context_key,
+    _stored_str, _encoded_direction, _scrub_context_value,
+    np)
 
 
 def attach_session_context(signal, ts, *, amd_phase: str | None = None,

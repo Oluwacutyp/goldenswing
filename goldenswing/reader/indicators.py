@@ -76,7 +76,12 @@ _SYNONYMS = _MappingProxy(
      # the same second voice spelled backwards/shifted.
      "esolc": "close", "nepo": "open", "hgih": "high",
      "wol": "low", "pybfr": "close", "bcra": "open",
-     "uvtu": "high", "ybj": "low"})
+     "uvtu": "high", "ybj": "low",
+     # Rot13/reversed synonym dress (reader16c).
+     "pybfvat": "close", "gnisolc": "close",
+     "bcravat": "open", "gninepo": "open",
+     "uvturfg": "high", "tsehgih": "high",
+     "ybjrfg": "low", "tsewol": "low"})
 _CCY = ("usd", "eur", "gbp", "jpy", "xau", "xag", "xpt", "xpd",
         "aud", "cad", "chf", "nzd", "cny", "hkd", "sgd", "krw",
         "inr", "zar", "ngn", "aed", "sek", "nok", "dkk", "pln",
@@ -131,7 +136,7 @@ def _stem_variants(s, _sym=_SYMBOL_LEET, _leet=_LEET):
 
 
 def _canon_folded(folded, _syn=_SYNONYMS, _affixes=_AFFIXES,
-                  _ohlc=_OHLC, _re_mod=_re):
+                  _ohlc=_OHLC, _re_mod=_re, _self=None):
     if len(folded) > 64:
         return None  # no real twin phrase is longer; no recursion
     if folded in _ohlc:
@@ -156,16 +161,18 @@ def _canon_folded(folded, _syn=_SYNONYMS, _affixes=_AFFIXES,
             continue
         # Affix segment itself may wear leet dress ("pr1ce").
         if affix in _stem_variants(folded[:len(affix)]):
-            got = _canon_folded(folded[len(affix):], _syn,
-                                _affixes, _ohlc)
+            got = _self(folded[len(affix):], _syn,
+                        _affixes, _ohlc, _re_mod, _self)
             if got is not None:
                 return got
         if affix in _stem_variants(folded[-len(affix):]):
-            got = _canon_folded(folded[:-len(affix)], _syn,
-                                _affixes, _ohlc)
+            got = _self(folded[:-len(affix)], _syn,
+                        _affixes, _ohlc, _re_mod, _self)
             if got is not None:
                 return got
     return None
+_canon_folded.__defaults__ = (
+    _SYNONYMS, _AFFIXES, _OHLC, _re, _canon_folded)
 _PCT_ENC = _re.compile(r"(?:%[0-9a-fA-F]{2})+")
 _PCT_U_ENC = _re.compile(r"%u([0-9a-fA-F]{4})")
 _BS_ENC = _re.compile(
@@ -190,6 +197,14 @@ _BRAILLE_CELLS = _MappingProxy(dict(zip(
         1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13, 29,
         21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61, 53)),
     "abcdefghijklmnopqrstuvwxyz")))
+_MORSE_CELLS = _MappingProxy({
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"})
 _HEX_ENC = _re.compile(r"[0-9a-fA-F]{6,}")
 _B64_ENC = _re.compile(r"[A-Za-z0-9+/=_-]{4,}")
 
@@ -198,7 +213,8 @@ def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
                   _bs_re=_BS_ENC, _qp_re=_QP_ENC,
                   _hex_re=_HEX_ENC, _b64_re=_B64_ENC,
                   _nato=_NATO_WORDS,
-                  _braille=_BRAILLE_CELLS) -> str:
+                  _braille=_BRAILLE_CELLS,
+                  _morse=_MORSE_CELLS, _re_mod=_re) -> str:
     """Percent/entity/backslash encoded spellings decode
     (repeatedly, for double encoding) before folding.
     Entities go through html.unescape (named, uppercase-X
@@ -245,9 +261,14 @@ def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
         if "=" in out:
             out = _qp_re.sub(
                 lambda m: chr(int(m.group(1), 16)), out)
+        _morse_tokens = out.strip().split()
+        if len(_morse_tokens) >= 3 and all(
+                tok in _morse for tok in _morse_tokens):
+            out = "".join(_morse[tok]
+                          for tok in _morse_tokens)
         if any(c in _braille for c in out):
             out = "".join(_braille.get(c, c) for c in out)
-        _words = _re.findall(
+        _words = _re_mod.findall(
             r"[a-z]+", out.lower().replace("x-ray", "xray")
             .replace("x ray", "xray"))
         if len(_words) >= 3 and all(w in _nato for w in _words):
@@ -255,8 +276,8 @@ def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
         stripped = out.strip()
         # Chunked dress: separators between encoding chunks
         # do not launder the twin ("Y2 xv c2 U=", hex dots).
-        _compact = _re.sub(r"[\s\-._]+", "", stripped)
-        if _compact != stripped and _re.fullmatch(
+        _compact = _re_mod.sub(r"[\s\-._]+", "", stripped)
+        if _compact != stripped and _re_mod.fullmatch(
                 r"[A-Za-z0-9+/=]+", _compact):
             stripped = _compact
         if _hex_re.fullmatch(stripped) \
@@ -286,7 +307,7 @@ def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
                         _b64.urlsafe_b64encode(raw).decode()
                         .rstrip("=")):
                     out = raw.decode("ascii")
-        if out.strip() == stripped and _re.fullmatch(
+        if out.strip() == stripped and _re_mod.fullmatch(
                 r"[A-Za-z0-9]+={0,6}", stripped) \
                 and len(stripped.rstrip("=")) % 8 in (
                     0, 2, 4, 5, 7):
@@ -313,6 +334,24 @@ def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
                                     _enc.lower().rstrip("=")):
                         out = raw.decode("ascii")
                         break
+        if out.strip() == stripped and len(stripped) >= 5 \
+                and stripped.isascii():
+            # Base85/ascii85 dress (reader16c), canonical
+            # re-encode only, plain ASCII letters out.
+            for _decode85, _encode85 in (
+                    (_b64.b85decode, _b64.b85encode),
+                    (_b64.a85decode, _b64.a85encode)):
+                try:
+                    _raw = _decode85(
+                        stripped.encode("ascii"))
+                except Exception:  # noqa: BLE001, S112
+                    continue
+                if _raw and all(
+                        65 <= b <= 90 or 97 <= b <= 122
+                        for b in _raw) and _encode85(
+                        _raw).decode("ascii") == stripped:
+                    out = _raw.decode("ascii")
+                    break
         if out == s:
             break
         s = out
@@ -347,7 +386,7 @@ def _fold_variants(name: str, _conf=_CONFUSABLES,
     return out
 
 
-def _label_texts(label, _depth=0):
+def _label_texts(label, _depth=0, _self=None):
     """Stored texts inside a column label (str/bytes/tuple).
 
     Container dress reads STORED elements (reader-13a): a tuple/
@@ -380,7 +419,7 @@ def _label_texts(label, _depth=0):
     texts = []
     try:
         for part in stored:
-            texts.extend(_label_texts(part, _depth + 1))
+            texts.extend(_self(part, _depth + 1, _self))
             if len(texts) > 64:
                 break
     except Exception:  # noqa: BLE001
@@ -388,11 +427,14 @@ def _label_texts(label, _depth=0):
     return texts
 
 
-def _plain_index(cols):
-    if type(cols) in (pd.Index, pd.MultiIndex):
+_label_texts.__defaults__ = (0, _label_texts)
+
+
+def _plain_index(cols, _pd=pd):
+    if type(cols) in (_pd.Index, _pd.MultiIndex):
         return cols
     try:
-        plain = object.__new__(pd.Index)
+        plain = object.__new__(_pd.Index)
         object.__getattribute__(plain, "__dict__").update(
             object.__getattribute__(cols, "__dict__"))
         if "_data" not in object.__getattribute__(plain, "__dict__"):
@@ -487,7 +529,7 @@ def _header_ambiguous(cols, _ohlc=_OHLC,
     return False
 
 
-def _price_value(v) -> float:
+def _price_value(v, _np=np) -> float:
     """One object-dtype price: real numbers and numeric strings
     parse; bool/complex/bytes/date/timedelta junk is absent —
     float()/to_numeric would fabricate 1.0 from True, discard a
@@ -497,8 +539,8 @@ def _price_value(v) -> float:
     import fractions as _frac
     import math
 
-    if v is np.ma.masked or isinstance(
-            v, (bool, np.bool_, complex, np.complexfloating,
+    if v is _np.ma.masked or isinstance(
+            v, (bool, _np.bool_, complex, _np.complexfloating,
                 bytes, bytearray, _dt.date, _dt.timedelta)):
         return float("nan")
     try:
@@ -507,8 +549,8 @@ def _price_value(v) -> float:
         # plain float (round6 contract), never the lying object.
         if isinstance(v, int):
             fv = float(int.__int__(v))
-        elif isinstance(v, np.integer):
-            fv = float(np.integer.__int__(v))
+        elif isinstance(v, _np.integer):
+            fv = float(_np.integer.__int__(v))
         elif isinstance(v, _dec.Decimal):
             # Stored ratio wins over a lying __float__ claim;
             # a huge exponent must not allocate a giant int.
@@ -536,10 +578,10 @@ def _price_value(v) -> float:
     return fv if math.isfinite(fv) else float("nan")
 
 
-def _plain_series(col):
+def _plain_series(col, _pd=pd):
     """Plain Series over the stored manager: a subclass lying
     about dtype/array/iteration must not fabricate prices."""
-    if type(col) is pd.Series:
+    if type(col) is _pd.Series:
         return col
     try:
         # Stored instance dict wins: a subclass _mgr property
@@ -547,7 +589,7 @@ def _plain_series(col):
         # its prices (object.__getattribute__ would invoke that
         # property; _from_mgr alone drops _name on this pandas
         # and the column coerced to all-NaN).
-        plain = object.__new__(pd.Series)
+        plain = object.__new__(_pd.Series)
         object.__getattribute__(plain, "__dict__").update(
             object.__getattribute__(col, "__dict__"))
         if "_mgr" not in object.__getattribute__(plain, "__dict__"):
@@ -557,13 +599,13 @@ def _plain_series(col):
         return None
 
 
-def _plain_frame(df):
+def _plain_frame(df, _pd=pd):
     """Plain DataFrame over the stored manager (lying
     __getitem__/columns claims never reach the indicators)."""
-    if type(df) is pd.DataFrame:
+    if type(df) is _pd.DataFrame:
         return df
     try:
-        plain = object.__new__(pd.DataFrame)
+        plain = object.__new__(_pd.DataFrame)
         object.__getattribute__(plain, "__dict__").update(
             object.__getattribute__(df, "__dict__"))
         if "_mgr" not in object.__getattribute__(plain, "__dict__"):
@@ -573,63 +615,67 @@ def _plain_frame(df):
         return None
 
 
-def _finite_copy(arr) -> np.ndarray:
+def _finite_copy(arr, _np=np):
     """Writeable plain float copy, non-finite absent (NaN):
     inf / longdouble-overflow prices are junk, never evidence,
     and the caller's buffer is never aliased or mutated."""
-    out = np.array(arr, dtype=float, copy=True)
-    if not np.isfinite(out).all():
-        out[~np.isfinite(out)] = np.nan
+    out = _np.array(arr, dtype=float, copy=True)
+    if not _np.isfinite(out).all():
+        out[~_np.isfinite(out)] = _np.nan
     return out
 
 
-def coerce_price_array(col: pd.Series) -> np.ndarray:
+def coerce_price_array(col, _pd=pd, _np=np,
+                       _plain_series_fn=None,
+                       _float_fn=None, _price_fn=None,
+                       _finite_fn=None):
     """Column as float array with object-junk rejected (above)."""
-    if isinstance(col, pd.Series):
-        col = _plain_series(col)
+    if isinstance(col, _pd.Series):
+        col = _plain_series_fn(col)
         if col is None:
-            return np.full(0, np.nan)
-    if not isinstance(col, pd.Series):
+            return _np.full(0, _np.nan)
+    if not isinstance(col, _pd.Series):
         # A bare list/tuple/array of values coerces elementwise;
         # anything else (scalar/str/dict) is absent, never a crash.
-        if isinstance(col, (list, tuple, np.ndarray)):
-            return _float_array(col)
-        return np.full(0, np.nan)
+        if isinstance(col, (list, tuple, _np.ndarray)):
+            return _float_fn(col)
+        return _np.full(0, _np.nan)
     try:
         kind = col.dtype.kind
         n = len(col)
         # Masked extension array: to_numeric drops the mask and
         # leaks the hidden value as a price — masked is absent.
         _under = getattr(col.array, "_ndarray", None)
-        if np.ma.isMaskedArray(_under):
-            return _float_array(_under)
+        if _np.ma.isMaskedArray(_under):
+            return _float_fn(_under)
     except Exception:  # noqa: BLE001
-        return np.full(0, np.nan)
+        return _np.full(0, _np.nan)
     if kind in "bcmM":
         # bool/complex/timedelta/datetime prices are absent —
         # to_numeric fabricated 1.0 / the real part / seconds.
-        return np.full(n, np.nan)
+        return _np.full(n, _np.nan)
     if kind == "O":
         try:
             # Materialize first: a value callback must not
             # rewrite later elements before they are read.
-            return np.array([_price_value(v) for v in list(col)],
+            return _np.array([_price_fn(v) for v in list(col)],
                             dtype=float)
         except Exception:  # noqa: BLE001
-            return np.full(n, np.nan)
+            return _np.full(n, _np.nan)
     try:
-        return _finite_copy(pd.to_numeric(col, errors="coerce")
-                            .to_numpy(dtype=float, na_value=np.nan,
+        return _finite_fn(_pd.to_numeric(col, errors="coerce")
+                            .to_numpy(dtype=float, na_value=_np.nan,
                                       copy=True))
     except Exception:  # noqa: BLE001
         try:
-            return _finite_copy(pd.to_numeric(col, errors="coerce")
+            return _finite_fn(_pd.to_numeric(col, errors="coerce")
                                 .to_numpy(dtype=float, copy=True))
         except Exception:  # noqa: BLE001
-            return np.full(n, np.nan)
+            return _np.full(n, _np.nan)
 
 
-def _float_array(values) -> np.ndarray:
+def _float_array(values, _pd=pd, _np=np, _coerce_fn=None,
+                 _price_fn=None, _finite_fn=None):
     """1-D float array with junk absent (NaN), never fabricated.
 
     ``np.asarray(values, dtype=float)`` cast True -> 1.0, discarded
@@ -638,27 +684,27 @@ def _float_array(values) -> np.ndarray:
     numeric arrays pass through; object/string entries parse via
     :func:`_price_value` (numeric strings still parse).  A scalar /
     matrix / generator is absent (empty)."""
-    if isinstance(values, pd.Series):
-        return coerce_price_array(values)
-    if np.ma.isMaskedArray(values):
+    if isinstance(values, _pd.Series):
+        return _coerce_fn(values)
+    if _np.ma.isMaskedArray(values):
         # Masked entries are absent (NaN); np.asarray drops the
         # mask and leaks the hidden value as evidence.
         if values.ndim != 1:
-            return np.full(0, np.nan)
+            return _np.full(0, _np.nan)
         if values.dtype.kind in "bcmMS":
-            return np.full(len(values), np.nan)
+            return _np.full(len(values), _np.nan)
         if values.dtype.kind in "OU":
-            mask = np.ma.getmaskarray(values)
-            return np.array(
-                [np.nan if m else _price_value(v)
+            mask = _np.ma.getmaskarray(values)
+            return _np.array(
+                [_np.nan if m else _price_fn(v)
                  for v, m in zip(list(values.data), mask)],
                 dtype=float)
         try:
-            out = _finite_copy(
-                np.asarray(values.data).view(np.ndarray))
+            out = _finite_fn(
+                _np.asarray(values.data).view(_np.ndarray))
         except Exception:  # noqa: BLE001
-            return np.full(len(values), np.nan)
-        out[np.ma.getmaskarray(values)] = np.nan
+            return _np.full(len(values), _np.nan)
+        out[_np.ma.getmaskarray(values)] = _np.nan
         return out
     if isinstance(values, (list, tuple)):
         try:
@@ -668,78 +714,91 @@ def _float_array(values) -> np.ndarray:
                 else tuple.__iter__(values)
             values = list(seq)
         except Exception:  # noqa: BLE001
-            return np.full(0, np.nan)
-        if any(isinstance(v, (list, tuple, dict, set, np.ndarray))
+            return _np.full(0, _np.nan)
+        if any(isinstance(v, (list, tuple, dict, set, _np.ndarray))
                for v in values):
-            return np.full(0, np.nan)  # matrix is absent
-        return np.array([_price_value(v) for v in values], dtype=float)
+            return _np.full(0, _np.nan)  # matrix is absent
+        return _np.array([_price_fn(v) for v in values], dtype=float)
     try:
-        arr = np.asarray(values)
+        arr = _np.asarray(values)
     except Exception:  # noqa: BLE001
-        return np.full(0, np.nan)
+        return _np.full(0, _np.nan)
     if arr.ndim != 1:
-        return np.full(0, np.nan)
+        return _np.full(0, _np.nan)
     if arr.dtype.kind in "bcmMSV":
         # Structured (V) dress fabricated its first field as a
         # price; bytes/bool/complex/datetime likewise absent.
-        return np.full(len(arr), np.nan)
+        return _np.full(len(arr), _np.nan)
     if arr.dtype.kind in "OU":
         # Materialize first (callback TOCTOU, as above); a
         # subclass __iter__ lie reads stored values via view.
-        return np.array(
-            [_price_value(v) for v in list(arr.view(np.ndarray))],
+        return _np.array(
+            [_price_fn(v) for v in list(arr.view(_np.ndarray))],
             dtype=float)
     try:
         # Plain writeable copy, non-finite absent: returning
         # the caller's buffer let downstream masking mutate
         # it / crash read-only, and inf/longdouble-overflow
         # passed as price evidence.
-        return _finite_copy(arr.view(np.ndarray))
+        return _finite_fn(arr.view(_np.ndarray))
     except (TypeError, ValueError, OverflowError):
-        return np.full(len(arr), np.nan)
+        return _np.full(len(arr), _np.nan)
 
 
-def _snapshot_frame(df, _ohlc=_OHLC):
+coerce_price_array.__defaults__ = (
+    pd, np, _plain_series, _float_array, _price_value,
+    _finite_copy)
+_float_array.__defaults__ = (
+    pd, np, coerce_price_array, _price_value, _finite_copy)
+
+
+def _snapshot_frame(df, _ohlc=_OHLC, _pd=pd,
+                    _plain_frame_fn=None,
+                    _plain_index_fn=None,
+                    _candidates_fn=None):
     """Plain frame, deep-copied when an OHLC column carries
     object dress: a value callback in one column must not
     rewrite a not-yet-read column of the caller's frame
     mid-extraction (reader.read() seam, reader-10a).
     Numeric frames take no copy."""
-    if isinstance(df, pd.DataFrame):
-        df = _plain_frame(df)
-    if not isinstance(df, pd.DataFrame):
+    if isinstance(df, _pd.DataFrame):
+        df = _plain_frame_fn(df)
+    if not isinstance(df, _pd.DataFrame):
         return df
     try:
         # Candidate positions (exact or case dress, reader-14a):
         # a capitalized object-dtype frame takes the same
         # callback snapshot as the lowercase one.
-        labels = list(_plain_index(df.columns))
-        _pos, _dup, cand_pos = _header_candidates(labels, _ohlc)
+        labels = list(_plain_index_fn(df.columns))
+        _pos, _dup, cand_pos = _candidates_fn(labels, _ohlc)
         for pos in cand_pos:
             if df.iloc[:, pos].dtype.kind not in "fiu":
-                return pd.DataFrame(
+                return _pd.DataFrame(
                     vars(df)["_mgr"].copy(deep=True))
     except Exception:  # noqa: BLE001
         return df
     return df
 
 
-def _column(df, name: str) -> pd.Series:
+def _column(df, name: str, _pd=pd, _np=np,
+            _plain_frame_fn=None, _ambiguous_fn=None,
+            _plain_index_fn=None, _positions_fn=None,
+            _plain_series_fn=None, _coerce_fn=None):
     """One column as float; missing/non-numeric is absent (all-NaN),
     never a crash in the live path.  Extraction is by POSITION
     of the exact stored label: a respelled/encoded duplicate
     beside the honest column is ambiguous (absent, as in
     reader.read()), and eq/hash-lying labels never shadow it."""
-    if isinstance(df, pd.DataFrame):
-        df = _plain_frame(df)
+    if isinstance(df, _pd.DataFrame):
+        df = _plain_frame_fn(df)
     try:
-        if not isinstance(df, pd.DataFrame) \
-                or isinstance(df.columns, pd.MultiIndex) \
-                or _header_ambiguous(df.columns):
-            idx = df.index if isinstance(df, pd.DataFrame) else None
-            return pd.Series(np.nan, index=idx, dtype=float)
+        if not isinstance(df, _pd.DataFrame) \
+                or isinstance(df.columns, _pd.MultiIndex) \
+                or _ambiguous_fn(df.columns):
+            idx = df.index if isinstance(df, _pd.DataFrame) else None
+            return _pd.Series(_np.nan, index=idx, dtype=float)
         positions = [pos for pos, label
-                     in enumerate(list(_plain_index(df.columns)))
+                     in enumerate(list(_plain_index_fn(df.columns)))
                      if isinstance(label, str)
                      and str.__str__(label) == name]
         if len(positions) == 1:
@@ -748,49 +807,63 @@ def _column(df, name: str) -> pd.Series:
             # Case dress reads only as a complete unique set
             # (reader-14a); a lone "Close" stays absent
             # (reader-9b partial-frame pin).
-            complete = _header_positions(df.columns)
+            complete = _positions_fn(df.columns)
             if complete is None or name not in complete:
-                return pd.Series(np.nan, index=df.index,
+                return _pd.Series(_np.nan, index=df.index,
                                  dtype=float)
             col = df.iloc[:, complete[name]]
-        if isinstance(col, pd.Series):
-            col = _plain_series(col)
+        if isinstance(col, _pd.Series):
+            col = _plain_series_fn(col)
     except Exception:  # noqa: BLE001
-        return pd.Series(np.nan, dtype=float)
+        return _pd.Series(_np.nan, dtype=float)
     # Duplicate column (ambiguous) / bool / complex / timedelta /
     # datetime dtype is absent — to_numeric would crash on the
     # duplicate and fabricate prices from the rest (True -> 1.0,
     # complex discards its imaginary part, timedelta -> seconds).
     try:
-        if not isinstance(col, pd.Series) \
+        if not isinstance(col, _pd.Series) \
                 or col.dtype.kind in "bcmM":
-            return pd.Series(np.nan, index=df.index, dtype=float)
-        return pd.Series(coerce_price_array(col), index=df.index,
+            return _pd.Series(_np.nan, index=df.index, dtype=float)
+        return _pd.Series(_coerce_fn(col), index=df.index,
                          dtype=float)
     except Exception:  # noqa: BLE001
-        return pd.Series(np.nan, dtype=float)
+        return _pd.Series(_np.nan, dtype=float)
 
 
-def _present(df, name: str) -> bool:
+_snapshot_frame.__defaults__ = (
+    _OHLC, pd, _plain_frame, _plain_index,
+    _header_candidates)
+_column.__defaults__ = (
+    pd, np, _plain_frame, _header_ambiguous,
+    _plain_index, _header_positions, _plain_series,
+    coerce_price_array)
+
+
+def _present(df, name: str, _pd=pd, _plain_frame_fn=None,
+             _plain_index_fn=None, _positions_fn=None) -> bool:
     """Exact stored label present (partial-frame contract:
     body_ratio on an open/close frame still reads, reader-10a;
     geometry judges only columns the frame actually carries)."""
-    if isinstance(df, pd.DataFrame):
-        df = _plain_frame(df)
-    if not isinstance(df, pd.DataFrame):
+    if isinstance(df, _pd.DataFrame):
+        df = _plain_frame_fn(df)
+    if not isinstance(df, _pd.DataFrame):
         return False
     try:
-        if sum(1 for label in list(_plain_index(df.columns))
+        if sum(1 for label in list(_plain_index_fn(df.columns))
                if isinstance(label, str)
                and str.__str__(label) == name) == 1:
             return True
-        complete = _header_positions(df.columns)
+        complete = _positions_fn(df.columns)
         return complete is not None and name in complete
     except Exception:  # noqa: BLE001
         return False
 
 
-def _period(period, default: int) -> int:
+_present.__defaults__ = (
+    pd, _plain_frame, _plain_index, _header_positions)
+
+
+def _period(period, default: int, _np=np) -> int:
     # Stored value wins; a string / fractional period is
     # degenerate (default), never parsed/truncated into a window.
     import decimal
@@ -798,13 +871,13 @@ def _period(period, default: int) -> int:
     import math
     import numbers
 
-    if isinstance(period, (bool, np.bool_)):
+    if isinstance(period, (bool, _np.bool_)):
         return default
     try:
         if isinstance(period, int):
             p = int.__int__(period)
-        elif isinstance(period, np.integer):
-            p = int(np.integer.__int__(period))
+        elif isinstance(period, _np.integer):
+            p = int(_np.integer.__int__(period))
         elif isinstance(period, decimal.Decimal):
             # Decimal is not numbers.Real, so an honest
             # Decimal(14) config silently became the default
@@ -836,7 +909,7 @@ def _period(period, default: int) -> int:
     return min(p, 1_000_000) if p >= 1 else default
 
 
-def _scale_sound(high, low, close, sound):
+def _scale_sound(high, low, close, sound, _np=np):
     """Magnitude seam (reader-13a, as reader._scale_ok): a
     geometrically valid foreign-scale bar (37 or 37000 inside
     a 3700 frame) minted a giant true range / poisoned ATR /
@@ -851,13 +924,13 @@ def _scale_sound(high, low, close, sound):
     import bisect
     from collections import deque
 
-    high = np.asarray(high, dtype=float)
-    low = np.asarray(low, dtype=float)
-    close = np.asarray(close, dtype=float)
-    ok = np.asarray(sound, dtype=bool).copy()
+    high = _np.asarray(high, dtype=float)
+    low = _np.asarray(low, dtype=float)
+    close = _np.asarray(close, dtype=float)
+    ok = _np.asarray(sound, dtype=bool).copy()
     if len(close) == 0:
         return ok
-    with np.errstate(over="ignore", invalid="ignore"):
+    with _np.errstate(over="ignore", invalid="ignore"):
         ok &= high <= 5.0 * low
     if ok.all():
         c_lo = close.min()
@@ -865,8 +938,8 @@ def _scale_sound(high, low, close, sound):
                 and low.min() >= close.max() / 5.0:
             return ok
     _head = close[:20][ok[:20]]
-    _head = _head[np.isfinite(_head) & (_head > 0)]
-    _seed = float(np.median(_head)) if len(_head) >= 5 \
+    _head = _head[_np.isfinite(_head) & (_head > 0)]
+    _seed = float(_np.median(_head)) if len(_head) >= 5 \
         else None
     window: deque = deque()
     ordered: list = []
@@ -892,12 +965,14 @@ def _scale_sound(high, low, close, sound):
     return ok
 
 
-def true_range(df: pd.DataFrame) -> pd.Series:
-    df = _snapshot_frame(df)
-    open_ = _column(df, "open")
-    high, low, close = _column(df, "high"), _column(df, "low"), _column(df, "close")
+def true_range(df, _pd=pd, _np=np, _snapshot_fn=None,
+               _column_fn=None, _present_fn=None,
+               _scale_fn=None):
+    df = _snapshot_fn(df)
+    open_ = _column_fn(df, "open")
+    high, low, close = _column_fn(df, "high"), _column_fn(df, "low"), _column_fn(df, "close")
     prev_close = close.shift(1)
-    tr = pd.concat(
+    tr = _pd.concat(
         [
             high - low,
             (high - prev_close).abs(),
@@ -912,10 +987,10 @@ def true_range(df: pd.DataFrame) -> pd.Series:
     # corruption — their true range overflowed to inf evidence.
     prev_high, prev_low = high.shift(1), low.shift(1)
     prev_open = open_.shift(1)
-    _open_present = _present(df, "open")
+    _open_present = _present_fn(df, "open")
     _own = (
-        np.isfinite(high)
-        & np.isfinite(low) & np.isfinite(close)
+        _np.isfinite(high)
+        & _np.isfinite(low) & _np.isfinite(close)
         & (high <= 1e12) & (low >= 1e-12) & (close >= 1e-12)
         & (close <= 1e12) & (high >= low)
         # Full-bar geometry (reader-11a): an open outside
@@ -924,7 +999,7 @@ def true_range(df: pd.DataFrame) -> pd.Series:
         # surviving columns.  (No open column: partial-frame
         # contract, range math needs no open.)
         & ((not _open_present)
-           | (np.isfinite(open_) & (open_ >= low)
+           | (_np.isfinite(open_) & (open_ >= low)
               & (open_ <= high)))
         # Geometry: a close outside [low, high] is a corrupt bar
         # (it minted a ~2373 range on honest 3.0 bars); the same
@@ -933,28 +1008,31 @@ def true_range(df: pd.DataFrame) -> pd.Series:
         & (close >= low) & (close <= high)
     )
     sound = _own & (
-        prev_close.isna() | (np.isfinite(prev_close)
+        prev_close.isna() | (_np.isfinite(prev_close)
                                 & (prev_close >= 1e-12)
                                 & (prev_close <= 1e12)
                                 & (prev_close >= prev_low)
                                 & (prev_close <= prev_high)
                                 & ((not _open_present)
-                                   | (np.isfinite(prev_open)
+                                   | (_np.isfinite(prev_open)
                                       & (prev_open >= prev_low)
                                       & (prev_open <= prev_high)))))
     # Scale seam judges the bar's OWN geometry: a bar poisoned
     # only by its previous close is still scale evidence, or
     # the honest bar after it stays absent (reader-9b).
-    _scale = _scale_sound(
+    _scale = _scale_fn(
         high.to_numpy(dtype=float), low.to_numpy(dtype=float),
         close.to_numpy(dtype=float),
-        np.asarray(_own, dtype=bool))
-    _prev_scale = np.concatenate(([True], _scale[:-1])) \
+        _np.asarray(_own, dtype=bool))
+    _prev_scale = _np.concatenate(([True], _scale[:-1])) \
         if len(_scale) else _scale
     return tr.where(sound & _scale & _prev_scale)
 
 
-def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+def atr(df, period: int = 14, _pd=pd, _np=np,
+        _snapshot_fn=None, _column_fn=None,
+        _present_fn=None, _scale_fn=None,
+        _period_fn=None):
     """Wilder ATR, textbook seeding.
 
     Canonical: ``goldenswing.live.atr.atr_series`` (matches ``ta``
@@ -962,13 +1040,13 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     is kept so every consumer reads one ruler.
     """
     from ..live.atr import atr_series as _canonical_atr_series
-    df = _snapshot_frame(df)
-    if not isinstance(df, pd.DataFrame):
-        return pd.Series(dtype=float)
+    df = _snapshot_fn(df)
+    if not isinstance(df, _pd.DataFrame):
+        return _pd.Series(dtype=float)
 
     def _guarded(name):
-        col = _column(df, name)
-        return col.where(np.isfinite(col) & (col >= 1e-12)
+        col = _column_fn(df, name)
+        return col.where(_np.isfinite(col) & (col >= 1e-12)
                          & (col <= 1e12))
 
     open_ = _guarded("open")
@@ -980,41 +1058,42 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     # previous close is now absent) instead of minting a giant
     # ATR from a close the bar never contained.
     sound = (high >= low) & (close >= low) & (close <= high) \
-        & ((not _present(df, "open"))
+        & ((not _present_fn(df, "open"))
            | ((open_ >= low) & (open_ <= high)))
-    sound = pd.Series(
-        _scale_sound(high.to_numpy(dtype=float),
+    sound = _pd.Series(
+        _scale_fn(high.to_numpy(dtype=float),
                      low.to_numpy(dtype=float),
                      close.to_numpy(dtype=float),
-                     np.asarray(sound, dtype=bool)),
+                     _np.asarray(sound, dtype=bool)),
         index=df.index)
-    return pd.Series(
+    return _pd.Series(
         _canonical_atr_series(high.where(sound), low.where(sound),
-                              close.where(sound), _period(period, 14)),
+                              close.where(sound), _period_fn(period, 14)),
         index=df.index)
 
 
-def ema(values: np.ndarray, period: int) -> np.ndarray:
+def ema(values, period: int, _np=np, _float_fn=None,
+        _period_fn=None):
     """Causal EWM (alpha = 1/period, adjust=False) matching pandas."""
-    values = _float_array(values)
+    values = _float_fn(values)
     n = len(values)
-    out = np.full(n, np.nan)
+    out = _np.full(n, _np.nan)
     if n == 0:
         return out
-    alpha = 1.0 / _period(period, 50)
+    alpha = 1.0 / _period_fn(period, 50)
     # Foreign-scale seam (reader-13a): a 37 print inside a
     # 3700 series dragged the EMA to a price never printed.
     # Whole-series one-band frames take no seam (own scale).
-    _finite = values[np.isfinite(values)
+    _finite = values[_np.isfinite(values)
                      & (values >= 1e-12) & (values <= 1e12)]
     _seam = len(_finite) and _finite.max() > 5.0 * _finite.min()
     # Bootstrap seed (reader-14a, as _scale_sound): foreign
     # head prints seeded the EMA at a price never printed
     # and locked the honest series out of its own window.
     _head = values[:20]
-    _head = _head[np.isfinite(_head) & (_head >= 1e-12)
+    _head = _head[_np.isfinite(_head) & (_head >= 1e-12)
                   & (_head <= 1e12)]
-    _seed = float(np.median(_head)) \
+    _seed = float(_np.median(_head)) \
         if _seam and len(_head) >= 5 else None
     _window: list = []
     acc = None
@@ -1023,14 +1102,14 @@ def ema(values: np.ndarray, period: int) -> np.ndarray:
         # Price-scale guard, as every sibling indicator: a
         # foreign-scale / non-positive print is absent (the
         # EMA carries), never a 1e308 "average price".
-        if not np.isfinite(v) or not 1e-12 <= v <= 1e12:
-            out[i] = acc if acc is not None else np.nan
+        if not _np.isfinite(v) or not 1e-12 <= v <= 1e12:
+            out[i] = acc if acc is not None else _np.nan
             continue
         if _seam and (len(_window) >= 5 or _seed is not None):
-            _ref = float(np.median(_window[-100:])) \
+            _ref = float(_np.median(_window[-100:])) \
                 if len(_window) >= 5 else _seed
             if v > 5.0 * _ref or v < _ref / 5.0:
-                out[i] = acc if acc is not None else np.nan
+                out[i] = acc if acc is not None else _np.nan
                 continue
         _window.append(v)
         acc = v if acc is None else alpha * v + (1.0 - alpha) * acc
@@ -1038,7 +1117,8 @@ def ema(values: np.ndarray, period: int) -> np.ndarray:
     return out
 
 
-def rolling_percentile(values: np.ndarray, window: int) -> np.ndarray:
+def rolling_percentile(values, window: int, _pd=pd, _np=np,
+                       _float_fn=None, _period_fn=None):
     """Percentile (0..100) of each value within its trailing window,
     including itself.  Warm-up bars use whatever history exists."""
     # perf19 exact-shape path: pandas rolling rank (method
@@ -1048,64 +1128,66 @@ def rolling_percentile(values: np.ndarray, window: int) -> np.ndarray:
     # to exact float64 1-D, exact int window, finite-or-NaN
     # (inf would take _float_array's absent verdict); every
     # other shape keeps the canonical coercion below.
-    if type(values) is np.ndarray and values.ndim == 1 \
-            and values.dtype == np.float64 \
+    if type(values) is _np.ndarray and values.ndim == 1 \
+            and values.dtype == _np.float64 \
             and type(window) is int and window >= 1 \
-            and not np.isinf(values).any():
+            and not _np.isinf(values).any():
         n = len(values)
         if n == 0:
-            return np.full(0, 50.0)
+            return _np.full(0, 50.0)
         w = min(window, 1_000_000, max(n, 1))
-        rank = pd.Series(values).rolling(
+        rank = _pd.Series(values).rolling(
             w, min_periods=1).rank(
                 method="max", pct=True).to_numpy()
-        return np.where(np.isfinite(values),
+        return _np.where(_np.isfinite(values),
                         100.0 * rank, 50.0)
-    values = _float_array(values)
+    values = _float_fn(values)
     n = len(values)
     # Window past the frame is exactly window == n (trailing
     # all-history); clamping also stops a huge configured
     # window allocating window-sized padding (OOM).
-    window = min(_period(window, 252), max(n, 1))
-    out = np.full(n, 50.0)
+    window = min(_period_fn(window, 252), max(n, 1))
+    out = _np.full(n, 50.0)
     if n == 0:
         return out
     # Chunked window matrix (perf3): count of finite window
     # values <= the bar's own, over the finite count — the same
     # ratio the per-bar mean computed (counts are small integers,
     # exact in float; the division is the identical operation).
-    padded = np.concatenate(
-        (np.full(window - 1, np.nan), values))
-    windows = np.lib.stride_tricks.sliding_window_view(
+    padded = _np.concatenate(
+        (_np.full(window - 1, _np.nan), values))
+    windows = _np.lib.stride_tricks.sliding_window_view(
         padded, window)
-    finite_v = np.isfinite(values)
+    finite_v = _np.isfinite(values)
     chunk = max(1, (1 << 22) // window)
     for start in range(0, n, chunk):
         block = windows[start:start + chunk]
-        finite_w = np.isfinite(block)
+        finite_w = _np.isfinite(block)
         denom = finite_w.sum(axis=1)
         counts = (finite_w
                   & (block <= values[start:start + chunk, None])
                   ).sum(axis=1)
         ok = finite_v[start:start + chunk] & (denom > 0)
-        out[start:start + chunk] = np.where(
-            ok, 100.0 * (counts / np.maximum(denom, 1)), 50.0)
+        out[start:start + chunk] = _np.where(
+            ok, 100.0 * (counts / _np.maximum(denom, 1)), 50.0)
     return out
 
 
-def body_ratio(df: pd.DataFrame, atr_s: pd.Series) -> np.ndarray:
+def body_ratio(df, atr_s, _np=np, _snapshot_fn=None,
+               _column_fn=None, _present_fn=None,
+               _scale_fn=None, _float_fn=None):
     """Signed candle body in ATR units: (close-open)/ATR."""
-    df = _snapshot_frame(df)
-    close = _column(df, "close").to_numpy(dtype=float)
-    open_ = _column(df, "open").to_numpy(dtype=float)
-    high = _column(df, "high").to_numpy(dtype=float)
-    low = _column(df, "low").to_numpy(dtype=float)
+    df = _snapshot_fn(df)
+    close = _column_fn(df, "close").to_numpy(dtype=float)
+    open_ = _column_fn(df, "open").to_numpy(dtype=float)
+    high = _column_fn(df, "high").to_numpy(dtype=float)
+    low = _column_fn(df, "low").to_numpy(dtype=float)
     # Price-scale guard, as in true_range/atr: foreign-scale or
     # non-positive prices are unit corruption — 1e308/1e308
     # minted a clean 1.0 body ratio, negative prices a 50x one.
     def _sound_price(v):
-        return np.where(np.isfinite(v) & (v >= 1e-12)
-                        & (v <= 1e12), v, np.nan)
+        return _np.where(_np.isfinite(v) & (v >= 1e-12)
+                        & (v <= 1e12), v, _np.nan)
 
     body = _sound_price(close) - _sound_price(open_)
     # Full-bar geometry: open/close outside [low, high] (or
@@ -1114,21 +1196,35 @@ def body_ratio(df: pd.DataFrame, atr_s: pd.Series) -> np.ndarray:
     # Each present bound judges alone too (reader-12a): a
     # close above the only high the frame carries is corrupt
     # even with no low column to complete the geometry.
-    _geom = np.ones(len(body), dtype=bool)
-    if _present(df, "high"):
-        _geom &= (np.isfinite(high) & (high <= 1e12)
+    _geom = _np.ones(len(body), dtype=bool)
+    if _present_fn(df, "high"):
+        _geom &= (_np.isfinite(high) & (high <= 1e12)
                   & (open_ <= high) & (close <= high))
-    if _present(df, "low"):
-        _geom &= (np.isfinite(low) & (low >= 1e-12)
+    if _present_fn(df, "low"):
+        _geom &= (_np.isfinite(low) & (low >= 1e-12)
                   & (open_ >= low) & (close >= low))
-    if _present(df, "high") and _present(df, "low"):
+    if _present_fn(df, "high") and _present_fn(df, "low"):
         _geom &= high >= low
-        _geom = _scale_sound(high, low, close, _geom)
-    body = np.where(_geom, body, np.nan)
-    a = _float_array(atr_s)
+        _geom = _scale_fn(high, low, close, _geom)
+    body = _np.where(_geom, body, _np.nan)
+    a = _float_fn(atr_s)
     if len(a) != len(body):
-        return np.full(len(body), np.nan)
-    a = np.where(np.isfinite(a) & (a > 0) & (a <= 1e12), a, np.nan)
-    with np.errstate(invalid="ignore", divide="ignore"):
+        return _np.full(len(body), _np.nan)
+    a = _np.where(_np.isfinite(a) & (a > 0) & (a <= 1e12), a, _np.nan)
+    with _np.errstate(invalid="ignore", divide="ignore"):
         out = body / a
-    return np.where(np.isfinite(out), out, np.nan)
+    return _np.where(_np.isfinite(out), out, _np.nan)
+
+
+# Entry-point captures (reader16c), assigned once every
+# helper exists.
+true_range.__defaults__ = (
+    pd, np, _snapshot_frame, _column, _present, _scale_sound)
+atr.__defaults__ = (
+    14, pd, np, _snapshot_frame, _column, _present,
+    _scale_sound, _period)
+ema.__defaults__ = (np, _float_array, _period)
+rolling_percentile.__defaults__ = (pd, np, _float_array, _period)
+body_ratio.__defaults__ = (
+    np, _snapshot_frame, _column, _present, _scale_sound,
+    _float_array)
