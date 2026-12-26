@@ -1,0 +1,898 @@
+"""Terminal health scorecard: one grade over the evidence chain.
+
+The archive audit (planned PR #17) checks a kept set of
+bundles, the retention planner (#18) names what may leave, the
+retention audit (#19) checks an observed prune matched its
+plan, and the continuity monitor (#20) measures cadence,
+staleness, drift, demo-to-real chronology, and retention-chain
+coherence against the present.  Each answers its own question
+in its own vocabulary.  This module is the scorecard an owner
+reads first: it consumes the continuity receipt, the archive
+verdict, and the retention-audit receipt, recomputes every one
+of them from the bundles actually presented, and grades six
+named components -- archive integrity, cadence, staleness,
+identity drift, demo-to-real chronology, retention chain --
+in one closed vocabulary.
+
+Closed vocabularies, never free text:
+
+- ``status``: ``complete`` / ``blocked`` / ``inconsistent``
+  (the evidence verdict, as in every predecessor organ).
+- ``health_grade`` and every component ``grade``:
+  ``healthy`` / ``degraded`` / ``critical`` / ``unknown``.
+  ``ok`` means the evidence is complete; it does not mean
+  healthy.  A complete-but-late stream grades ``degraded``
+  with ``ok: True``; a blocked or inconsistent stream grades
+  ``critical`` (or ``unknown`` when there is no timed capture
+  to grade at all); ``healthy`` requires every component known
+  and healthy, so an unsupplied retention chain or a
+  gapless single capture grades ``degraded`` by named unknown,
+  never silently healthy.
+
+Component scores are named, not invented.  Every component
+carries ``score_bps`` (0..10000, or ``None`` when unknown), a
+``score_basis`` string naming the exact formula, and a
+``basis`` object with the counted inputs the formula consumed
+(gaps ok/late/exceeded, captures complete at capture, drift
+checks passed, and so on).  There are no weights: the overall
+``score_bps`` is the minimum known component score, with the
+weakest component(s) named.  A score can always be traced to
+the counts printed beside it.
+
+Supplied verdicts are consumed, never trusted.  A supplied
+continuity receipt or archive verdict must equal the
+recomputation at ``scored_at`` field for field -- the
+scorecard is a snapshot at one instant, so a stale or forged
+verdict mismatches by name instead of being averaged in.  The
+retention-audit receipt is historical, so it is consumed the
+way continuity consumes it: recomputed over its audit-time
+subset, or the owed input named.  ``require_continuity_receipt``
+/ ``require_archive_verdict`` policy flags make a missing
+verdict block by name.
+
+``verify_terminal_health()`` recomputes the scorecard at its
+own ``scored_at`` and compares field by field.  A re-hashed
+promotion to complete, a forged ``healthy`` grade, an inflated
+score, a forged consumed-verdict agreement, and deleted /
+sent / live / promotion claims are inconsistent by name.  An
+authentic blocked, inconsistent, or degraded receipt verifies
+as exactly that.
+
+The scorecard never deletes, rotates, rewrites, or sends:
+there is no such code path, and every receipt carries
+``deleted: False`` with the refusal named.
+
+Honesty bound, inherited and unchanged: hashes are unkeyed and
+``source`` is self-declared, so a hand-forged archive,
+retention plan, prune, rebuilt index, audit receipt,
+continuity receipt, and archive verdict of live-shaped
+bundles can grade *healthy* without ever touching a terminal
+-- tested explicitly.  This proves consistency at capture,
+chronology, continuity, cadence, drift location, and chain
+coherence only, never capture authenticity and never that a
+capture will happen next.  ``live_allowed`` /
+``promotion_authorized`` are always False.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime, timezone
+
+from goldenswing.execution.terminal_continuity import (
+    SCHEMA as CONTINUITY_SCHEMA, monitor_continuity,
+    normalize_continuity_policy)
+from goldenswing.execution.terminal_retention_audit import (
+    SCHEMA as AUDIT_SCHEMA)
+from goldenswing.execution.terminal_snapshot_archive import (
+    SCHEMA as ARCHIVE_SCHEMA, _scan_index, audit_archive)
+
+SCHEMA = "goldenswing-terminal-health/1"
+VERIFY_SCHEMA = "goldenswing-terminal-health-verify/1"
+HEALTH_GRADES = ("healthy", "degraded", "critical", "unknown")
+STATUSES = ("complete", "blocked", "inconsistent")
+COMPONENT_NAMES = (
+    "archive_integrity", "cadence", "staleness",
+    "identity_drift", "demo_real_chronology",
+    "retention_chain")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_EXTRA_POLICY_KEYS = {
+    "require_continuity_receipt", "require_archive_verdict"}
+_RECEIPT_KEYS = {
+    "schema", "status", "ok", "health_grade", "score_bps",
+    "weakest_components", "scored_at", "policy", "components",
+    "consumed_verdicts", "continuity", "archive",
+    "retention_audit", "findings", "inconsistent_findings",
+    "blocked_findings", "warnings", "owed", "deleted",
+    "execution", "honesty_bound", "live_allowed",
+    "promotion_authorized", "health_hash"}
+_HONESTY = ("Consistency at capture, chronology, continuity, "
+            "cadence, identity-drift location and retention-"
+            "chain coherence only; unkeyed hashes and self-"
+            "declared source cannot prove capture authenticity "
+            "or that a capture will happen next. A forged "
+            "live-shaped archive+plan+prune+index+audit+"
+            "continuity+archive-verdict chain can grade "
+            "healthy. Live proof is the host run, demo first, "
+            "bundles kept.")
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, default=str)
+
+
+def _hash(value) -> str:
+    return hashlib.sha256(_canonical(value).encode()).hexdigest()
+
+
+def _parse_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _iso(moment):
+    return moment.astimezone(timezone.utc).isoformat() \
+        if moment is not None else None
+
+
+def normalize_health_policy(policy=None) -> dict:
+    """Strictly validate a health policy; refuse, never guess.
+
+    The continuity policy keys keep their continuity meaning
+    and validation; the two extra keys only say whether a
+    supplied continuity receipt / archive verdict is required
+    for the scorecard to be complete.  Unknown keys refuse.
+    ``policy=None`` is the documented daily-capture default set
+    with neither verdict required (supplying one still
+    cross-checks it exactly).
+    """
+    if policy is None:
+        policy = {}
+    if not isinstance(policy, dict):
+        raise ValueError("policy_must_be_object")
+    extra = {k: policy[k] for k in _EXTRA_POLICY_KEYS
+             if k in policy}
+    continuity_policy = {
+        k: v for k, v in policy.items()
+        if k not in _EXTRA_POLICY_KEYS}
+    merged = normalize_continuity_policy(continuity_policy)
+    for name in sorted(_EXTRA_POLICY_KEYS):
+        value = extra.get(name, False)
+        if not isinstance(value, bool):
+            raise ValueError(f"policy_{name}_must_be_bool")
+        merged[name] = value
+    return merged
+
+
+def _verdict_claim_findings(label, obj, schema, hash_field,
+                            deleted_expected):
+    """Forgery-shaped claims inside a supplied verdict itself."""
+    inconsistent = []
+    scan: list[str] = []
+    _scan_index(obj, label, 0, [0], scan)
+    inconsistent += [f.replace("index", label, 1) for f in scan]
+    if obj.get("schema") != schema:
+        inconsistent.append(f"{label}_schema_mismatch")
+    if deleted_expected and obj.get("deleted") is not False:
+        inconsistent.append(f"{label}_deleted_claimed")
+    if obj.get("live_allowed") is not False:
+        inconsistent.append(f"{label}_live_allowed_claimed")
+    if obj.get("promotion_authorized") is not False:
+        inconsistent.append(f"{label}_promotion_claimed")
+    body = {k: v for k, v in obj.items() if k != hash_field}
+    if not isinstance(obj.get(hash_field), str) \
+            or not _HEX64.match(obj[hash_field]) \
+            or obj[hash_field] != _hash(body):
+        inconsistent.append(f"{label}_hash_mismatch")
+    return inconsistent
+
+
+def _component(name, grade, score_bps, score_basis, basis,
+               findings, warnings):
+    assert grade in HEALTH_GRADES
+    assert score_bps is None or 0 <= score_bps <= 10000
+    return {
+        "name": name,
+        "grade": grade,
+        "score_bps": score_bps,
+        "score_basis": score_basis,
+        "basis": basis,
+        "findings": sorted(set(findings)),
+        "warnings": sorted(set(warnings)),
+    }
+
+
+def _prefixed(findings, prefixes):
+    return [f for f in findings if f.startswith(prefixes)]
+
+
+def score_terminal_health(bundles, *, index=None,
+                          retention_plan=None,
+                          retention_audit=None,
+                          before_bundles=None, before_index=None,
+                          audit_index=None,
+                          continuity_receipt=None,
+                          archive_verdict=None,
+                          now=None, policy=None,
+                          identity_key=None) -> dict:
+    """Grade terminal evidence health at one instant.
+
+    Read-only, send-free.  Continuity and archive verdicts are
+    always recomputed from ``bundles`` at ``now``; supplied
+    ``continuity_receipt`` / ``archive_verdict`` objects are
+    consumed only if they equal that recomputation exactly
+    (a verdict from another instant mismatches by name).
+    ``retention_audit`` is the historical audit receipt,
+    consumed through the continuity chain recomputation.
+    Garbage bundles/verdicts never crash the scorecard: they
+    grade blocked/inconsistent/unknown with the reason named.
+    An invalid policy raises ``ValueError``.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    policy = normalize_health_policy(policy)
+    continuity_policy = {
+        k: v for k, v in policy.items()
+        if k not in _EXTRA_POLICY_KEYS}
+    inconsistent: list[str] = []
+    blocked: list[str] = []
+    owed: list[str] = []
+
+    continuity = monitor_continuity(
+        bundles, index=index, retention_plan=retention_plan,
+        retention_audit=retention_audit,
+        before_bundles=before_bundles, before_index=before_index,
+        audit_index=audit_index, now=now,
+        policy=continuity_policy, identity_key=identity_key)
+    archive = audit_archive(
+        bundles if isinstance(bundles, (list, tuple)) else [],
+        index=index, now=now, identity_key=identity_key,
+        expected_symbol=policy["expected_symbol"],
+        require_index=policy["require_index"],
+        require_live_demo=policy["require_live_demo"])
+    inconsistent += continuity["inconsistent_findings"]
+    blocked += continuity["blocked_findings"]
+    warnings = list(continuity["warnings"])
+    owed += continuity["owed"]
+
+    # --- Consume supplied verdicts: exact agreement or named. ---
+    def consume(label, supplied, recomputed, schema, hash_field,
+                required, deleted_expected):
+        summary = {
+            "present": supplied is not None,
+            "required": required,
+            "supplied_hash": None,
+            "recomputed_hash": recomputed[hash_field],
+            "supplied_status": None,
+            "recomputed_status": recomputed["status"],
+            "agrees": None,
+        }
+        if supplied is None:
+            if required:
+                blocked.append(f"{label}_required_missing")
+                owed.append(f"{label}_owed")
+            return summary
+        if not isinstance(supplied, dict):
+            inconsistent.append(f"{label}_not_object")
+            summary["agrees"] = False
+            return summary
+        summary["supplied_hash"] = supplied.get(hash_field) \
+            if isinstance(supplied.get(hash_field), str) else None
+        summary["supplied_status"] = supplied.get("status") \
+            if isinstance(supplied.get("status"), str) else None
+        inconsistent.extend(_verdict_claim_findings(
+            label, supplied, schema, hash_field, deleted_expected))
+        if label == "continuity_receipt":
+            alert_plan = supplied.get("alert_plan") \
+                if isinstance(supplied.get("alert_plan"), dict) \
+                else {}
+            if alert_plan.get("digest_only") is not True \
+                    or alert_plan.get("external_send") is not False \
+                    or alert_plan.get("sent") is not False:
+                inconsistent.append(
+                    "continuity_receipt_alert_send_claimed")
+        agrees = supplied == recomputed
+        summary["agrees"] = agrees
+        if not agrees:
+            inconsistent.append(
+                f"{label}_mismatch_recomputed_at_scored_at")
+            if supplied.get("status") == "complete" \
+                    and recomputed["status"] != "complete":
+                inconsistent.append(
+                    f"{label}_status_promoted_to_complete_over_"
+                    f"{recomputed['status']}")
+        return summary
+
+    continuity_consumed = consume(
+        "continuity_receipt", continuity_receipt, continuity,
+        CONTINUITY_SCHEMA, "continuity_hash",
+        policy["require_continuity_receipt"], True)
+    archive_consumed = consume(
+        "archive_verdict", archive_verdict, archive,
+        ARCHIVE_SCHEMA, "verdict_hash",
+        policy["require_archive_verdict"], False)
+    chain = continuity["retention_chain"]
+    audit_consumed = {
+        "present": retention_audit is not None,
+        "required": policy["require_retention_chain"],
+        "supplied_hash": chain["audit_hash"],
+        "supplied_status": chain["audit_status"],
+        "supplied_phase": chain["audit_phase"],
+        "recompute_status": chain["recompute_status"],
+        "agrees": (
+            chain["recompute_status"] == "verified_complete"
+            if retention_audit is not None else None),
+    }
+
+    counts = continuity["counts"]
+    all_findings = continuity["findings"]
+    bundle_count = counts["bundles"]
+
+    # --- Component 1: archive integrity. ---
+    if bundle_count == 0:
+        archive_component = _component(
+            "archive_integrity", "unknown", None,
+            "unknown_no_bundles_to_score", {
+                "bundles": 0,
+                "complete_at_capture": 0,
+                "blocked_at_capture": 0,
+                "inconsistent_at_capture": 0,
+                "archive_status": archive["status"],
+                "index_present": archive["index"]["present"],
+                "index_ok": archive["index"]["ok"],
+            },
+            _prefixed(all_findings, ("archive:", "archive_empty")),
+            [])
+    else:
+        score = counts["complete_at_capture"] * 10000 \
+            // bundle_count
+        if archive["status"] == "inconsistent":
+            grade, score = "critical", 0
+        elif archive["status"] == "blocked":
+            grade = "critical"
+        else:
+            grade = "healthy"
+        archive_component = _component(
+            "archive_integrity", grade, score,
+            "complete_at_capture*10000//bundles"
+            " (0 if archive inconsistent)", {
+                "bundles": bundle_count,
+                "complete_at_capture":
+                    counts["complete_at_capture"],
+                "blocked_at_capture":
+                    counts["blocked_at_capture"],
+                "inconsistent_at_capture":
+                    counts["inconsistent_at_capture"],
+                "archive_status": archive["status"],
+                "index_present": archive["index"]["present"],
+                "index_ok": archive["index"]["ok"],
+            },
+            _prefixed(all_findings, ("archive:",)), [])
+
+    # --- Component 2: cadence. ---
+    gaps = counts["gaps"]
+    if gaps == 0:
+        cadence_component = _component(
+            "cadence", "unknown", None,
+            "unknown_no_inter_capture_gaps_to_score", {
+                "gaps": 0, "gaps_ok": 0, "gaps_late": 0,
+                "gaps_exceeded": 0,
+                "gaps_explained_by_retention_prune": 0,
+                "estimated_missing_captures":
+                    counts["estimated_missing_captures"],
+                "median_gap_seconds":
+                    continuity["cadence"]["median_gap_seconds"],
+            }, [], [])
+    else:
+        passing = counts["gaps_ok"] + counts[
+            "gaps_explained_by_retention_prune"]
+        score = passing * 10000 // gaps
+        if counts["gaps_exceeded"] > 0:
+            grade = "critical"
+        elif counts["gaps_late"] > 0 or counts[
+                "gaps_explained_by_retention_prune"] > 0:
+            grade = "degraded"
+        else:
+            grade = "healthy"
+        cadence_component = _component(
+            "cadence", grade, score,
+            "(gaps_ok+gaps_explained_by_retention_prune)"
+            "*10000//gaps", {
+                "gaps": gaps,
+                "gaps_ok": counts["gaps_ok"],
+                "gaps_late": counts["gaps_late"],
+                "gaps_exceeded": counts["gaps_exceeded"],
+                "gaps_explained_by_retention_prune": counts[
+                    "gaps_explained_by_retention_prune"],
+                "estimated_missing_captures":
+                    counts["estimated_missing_captures"],
+                "median_gap_seconds":
+                    continuity["cadence"]["median_gap_seconds"],
+            },
+            _prefixed(all_findings, ("capture_gap_exceeded",)),
+            _prefixed(warnings, ("capture_gap_",)))
+
+    # --- Component 3: staleness. ---
+    staleness = continuity["staleness"]
+    expected = policy["expected_cadence_seconds"]
+    stale_after = policy["stale_after_seconds"]
+    age = staleness["last_capture_age_seconds"]
+    if staleness["status"] == "no_timed_capture":
+        grade, score = "unknown", None
+        basis_name = "unknown_no_timed_capture_to_score"
+    elif staleness["status"] == "stale":
+        grade, score = "critical", 0
+        basis_name = "0_when_age_past_stale_after_seconds"
+    elif staleness["status"] == "late":
+        window = stale_after - expected
+        score = max(0, min(9999,
+                           10000 * (stale_after - age) // window)) \
+            if window > 0 else 0
+        grade = "degraded"
+        basis_name = ("10000*(stale_after_seconds-age_seconds)"
+                      "//(stale_after_seconds"
+                      "-expected_cadence_seconds) when late")
+    else:
+        grade, score = "healthy", 10000
+        basis_name = "10000_when_age_within_expected_cadence"
+    staleness_component = _component(
+        "staleness", grade, score, basis_name, {
+            "status": staleness["status"],
+            "last_capture_age_seconds": age,
+            "expected_cadence_seconds": expected,
+            "stale_after_seconds": stale_after,
+            "overdue_seconds": staleness["overdue_seconds"],
+            "next_expected_capture_at":
+                staleness["next_expected_capture_at"],
+            "stale_deadline_at": staleness["stale_deadline_at"],
+        },
+        _prefixed(all_findings,
+                  ("capture_stale", "no_timed_capture")),
+        _prefixed(warnings, ("capture_late",)))
+
+    # --- Component 4: identity drift. ---
+    identity = continuity["identity"]
+    login_transitions = sum(
+        len(env["login_transitions"])
+        for env in identity["environments"].values())
+    server_transitions = sum(
+        len(env["server_transitions"])
+        for env in identity["environments"].values())
+    drift_checks = {
+        "login_stable_all_environments": login_transitions == 0,
+        "server_stable_all_environments": server_transitions == 0,
+        "symbol_base_stable": len(identity["symbol_bases"]) <= 1,
+        "symbol_variant_unchanged":
+            len(identity["symbol_variants"]) <= 1,
+    }
+    if bundle_count == 0:
+        drift_component = _component(
+            "identity_drift", "unknown", None,
+            "unknown_no_bundles_to_score", {
+                "checks": drift_checks,
+                "login_transitions": login_transitions,
+                "server_transitions": server_transitions,
+                "symbol_bases": identity["symbol_bases"],
+                "symbol_variants": identity["symbol_variants"],
+            }, [], [])
+    else:
+        passed = sum(drift_checks.values())
+        score = passed * 10000 // len(drift_checks)
+        hard_drift = _prefixed(all_findings, (
+            "account_identity_drift", "server_identity_drift",
+            "symbol_base_drift", "symbol_variant_drift"))
+        if hard_drift:
+            grade = "critical"
+        elif not drift_checks["symbol_variant_unchanged"]:
+            grade = "degraded"  # variant change explicitly allowed
+        else:
+            grade = "healthy"
+        drift_component = _component(
+            "identity_drift", grade, score,
+            "drift_checks_passed*10000//4_named_checks", {
+                "checks": drift_checks,
+                "login_transitions": login_transitions,
+                "server_transitions": server_transitions,
+                "symbol_bases": identity["symbol_bases"],
+                "symbol_variants": identity["symbol_variants"],
+            }, hard_drift,
+            _prefixed(warnings, ("symbol_variant_",)))
+
+    # --- Component 5: demo-to-real chronology. ---
+    chronology = continuity["chronology"]
+    demo_checks = {
+        "demo_first_satisfied_or_not_required":
+            chronology["demo_first_satisfied"] is True,
+        "no_proof_downgrade_after_live":
+            not chronology["proof_downgrade_sequences"],
+        "live_demo_present_when_required_or_real": bool(
+            chronology["first_complete_live_demo_sequence"]
+            is not None
+            or not (chronology["demo_first_required"]
+                    or policy["require_live_demo"])),
+    }
+    if bundle_count == 0:
+        demo_component = _component(
+            "demo_real_chronology", "unknown", None,
+            "unknown_no_bundles_to_score", {
+                "checks": demo_checks,
+                "demo_first_required":
+                    chronology["demo_first_required"],
+                "demo_first_satisfied":
+                    chronology["demo_first_satisfied"],
+                "first_complete_live_demo_sequence": chronology[
+                    "first_complete_live_demo_sequence"],
+                "first_real_live_sequence":
+                    chronology["first_real_live_sequence"],
+                "demo_to_real_delta_seconds":
+                    chronology["demo_to_real_delta_seconds"],
+                "demo_bundles_before_first_real": chronology[
+                    "demo_bundles_before_first_real"],
+                "proof_downgrade_sequences":
+                    chronology["proof_downgrade_sequences"],
+            }, [], [])
+    else:
+        passed = sum(demo_checks.values())
+        score = passed * 10000 // len(demo_checks)
+        demo_findings = _prefixed(
+            all_findings, ("demo_before_first_real",))
+        if demo_findings:
+            grade = "critical"
+        elif not all(demo_checks.values()):
+            grade = "degraded"
+        else:
+            grade = "healthy"
+        demo_component = _component(
+            "demo_real_chronology", grade, score,
+            "chronology_checks_passed*10000//3_named_checks", {
+                "checks": demo_checks,
+                "demo_first_required":
+                    chronology["demo_first_required"],
+                "demo_first_satisfied":
+                    chronology["demo_first_satisfied"],
+                "first_complete_live_demo_sequence": chronology[
+                    "first_complete_live_demo_sequence"],
+                "first_real_live_sequence":
+                    chronology["first_real_live_sequence"],
+                "demo_to_real_delta_seconds":
+                    chronology["demo_to_real_delta_seconds"],
+                "demo_bundles_before_first_real": chronology[
+                    "demo_bundles_before_first_real"],
+                "proof_downgrade_sequences":
+                    chronology["proof_downgrade_sequences"],
+            }, demo_findings,
+            _prefixed(warnings, ("proof_level_",)))
+
+    # --- Component 6: retention chain. ---
+    retention_findings = _prefixed(all_findings, (
+        "retention_", "bundle_predates_audit"))
+    if not chain["plan_present"] and not chain["audit_present"]:
+        if policy["require_retention_chain"]:
+            retention_component = _component(
+                "retention_chain", "critical", 0,
+                "0_when_required_chain_absent", {
+                    "plan_present": False, "audit_present": False,
+                    "recompute_status": chain["recompute_status"],
+                    "checks": {},
+                }, retention_findings, [])
+        else:
+            retention_component = _component(
+                "retention_chain", "unknown", None,
+                "unknown_no_retention_chain_supplied", {
+                    "plan_present": False, "audit_present": False,
+                    "recompute_status": chain["recompute_status"],
+                    "checks": {},
+                }, retention_findings, [])
+    else:
+        retention_checks = {
+            "plan_present": chain["plan_present"] is True,
+            "audit_present": chain["audit_present"] is True,
+            "plan_audit_hash_agree":
+                chain["plan_audit_hash_agree"] is True,
+            "remaining_all_present":
+                chain["remaining_all_present"] is True,
+            "audit_recompute_verified_complete":
+                chain["recompute_status"] == "verified_complete",
+            "audit_status_complete":
+                chain["audit_status"] == "complete",
+        }
+        passed = sum(retention_checks.values())
+        score = passed * 10000 // len(retention_checks)
+        grade = "healthy" if all(retention_checks.values()) \
+            and not retention_findings else "critical"
+        retention_component = _component(
+            "retention_chain", grade, score,
+            "retention_checks_passed*10000//6_named_checks", {
+                "checks": retention_checks,
+                "plan_present": chain["plan_present"],
+                "audit_present": chain["audit_present"],
+                "audit_status": chain["audit_status"],
+                "audit_phase": chain["audit_phase"],
+                "recompute_status": chain["recompute_status"],
+                "added_since_retention_audit":
+                    counts["added_since_retention_audit"],
+                "chronology_preserved_post_prune": chain[
+                    "chronology_preserved_post_prune"],
+                "index_rebuild_verified":
+                    chain["index_rebuild_verified"],
+            }, retention_findings, [])
+
+    components = [
+        archive_component, cadence_component,
+        staleness_component, drift_component, demo_component,
+        retention_component]
+    assert [c["name"] for c in components] == list(COMPONENT_NAMES)
+
+    inconsistent = sorted(set(inconsistent))
+    blocked = sorted(set(blocked))
+    warnings = sorted(set(warnings))
+    if inconsistent:
+        status = "inconsistent"
+    elif blocked:
+        status = "blocked"
+    else:
+        status = "complete"
+
+    known_scores = [c["score_bps"] for c in components
+                    if c["score_bps"] is not None]
+    score_bps = min(known_scores) if known_scores else None
+    weakest = [c["name"] for c in components
+               if c["score_bps"] is not None
+               and c["score_bps"] == score_bps]
+    if status == "inconsistent":
+        health_grade = "critical"
+    elif status == "blocked":
+        health_grade = "unknown" \
+            if staleness["status"] == "no_timed_capture" \
+            else "critical"
+    elif any(c["grade"] != "healthy" for c in components) \
+            or warnings:
+        # Complete evidence with a degraded/unknown component
+        # -- or a critical component continuity does not block
+        # on, e.g. a retention plan supplied without its audit
+        # -- grades degraded, never healthy.
+        health_grade = "degraded"
+    else:
+        health_grade = "healthy"
+    assert health_grade in HEALTH_GRADES
+
+    receipt = {
+        "schema": SCHEMA,
+        "status": status,
+        "ok": status == "complete",
+        "health_grade": health_grade,
+        "score_bps": score_bps,
+        "weakest_components": weakest,
+        "scored_at": _iso(now),
+        "policy": policy,
+        "components": components,
+        "consumed_verdicts": {
+            "continuity": continuity_consumed,
+            "archive": archive_consumed,
+            "retention_audit": audit_consumed,
+        },
+        "continuity": {
+            "status": continuity["status"],
+            "continuity_hash": continuity["continuity_hash"],
+            "monitored_at": continuity["monitored_at"],
+            "highest_severity":
+                continuity["alert_plan"]["highest_severity"],
+            "alert_count": continuity["alert_plan"]["alert_count"],
+            "alert_sent": continuity["alert_plan"]["sent"],
+            "external_send":
+                continuity["alert_plan"]["external_send"],
+        },
+        "archive": {
+            "status": archive["status"],
+            "verdict_hash": archive["verdict_hash"],
+            "audited_at": archive["audited_at"],
+            "bundle_count": archive["bundle_count"],
+        },
+        "retention_audit": {
+            "present": chain["audit_present"],
+            "audit_hash": chain["audit_hash"],
+            "status": chain["audit_status"],
+            "phase": chain["audit_phase"],
+            "recompute_status": chain["recompute_status"],
+        },
+        "findings": sorted(set(inconsistent + blocked)),
+        "inconsistent_findings": inconsistent,
+        "blocked_findings": blocked,
+        "warnings": warnings,
+        "owed": sorted(set(owed)),
+        "deleted": False,
+        "execution": {
+            "deleted": False,
+            "executed": False,
+            "sent": False,
+            "external_send": False,
+            "refusal": "terminal_health_never_deletes_or_sends",
+        },
+        "honesty_bound": _HONESTY,
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    receipt["health_hash"] = _hash(receipt)
+    return receipt
+
+
+def verify_terminal_health(receipt, bundles, *, index=None,
+                           retention_plan=None,
+                           retention_audit=None,
+                           before_bundles=None, before_index=None,
+                           audit_index=None,
+                           continuity_receipt=None,
+                           archive_verdict=None,
+                           now=None, policy=None,
+                           identity_key=None) -> dict:
+    """Recompute a health receipt; compare exact, never upgrade.
+
+    Recomputation happens at the receipt's own ``scored_at``
+    (a caller ``now`` only bounds future-dating).  ``policy``
+    defaults to the receipt's declared policy, so a supplied
+    policy that differs surfaces as a mismatch.  A matching
+    blocked, inconsistent, or degraded receipt verifies as
+    exactly that -- authentic, not healthy.  Any divergence is
+    inconsistent by name, including a re-hashed promotion to
+    complete, a forged healthy grade, an inflated score, a
+    forged consumed-verdict agreement, a grade or component
+    outside the closed vocabularies, and deleted/sent/live/
+    promotion claims.
+    """
+    inconsistent: list[str] = []
+    if not isinstance(receipt, dict):
+        inconsistent.append("receipt_not_object")
+        receipt = {}
+    scan: list[str] = []
+    _scan_index(receipt, "receipt", 0, [0], scan)
+    inconsistent += [f.replace("index", "receipt", 1) for f in scan]
+    if set(receipt) != _RECEIPT_KEYS:
+        inconsistent.append("receipt_keys_mismatch")
+    if receipt.get("schema") != SCHEMA:
+        inconsistent.append("receipt_schema_mismatch")
+    if receipt.get("status") not in STATUSES:
+        inconsistent.append("receipt_status_outside_closed_vocab")
+    if receipt.get("health_grade") not in HEALTH_GRADES:
+        inconsistent.append(
+            "receipt_health_grade_outside_closed_vocab")
+    score = receipt.get("score_bps")
+    if score is not None and (
+            not isinstance(score, int) or isinstance(score, bool)
+            or not 0 <= score <= 10000):
+        inconsistent.append("receipt_score_bps_out_of_range")
+    components = receipt.get("components")
+    if not isinstance(components, list) or [
+            c.get("name") if isinstance(c, dict) else None
+            for c in components] != list(COMPONENT_NAMES):
+        inconsistent.append(
+            "receipt_components_outside_closed_vocab")
+    elif any(c.get("grade") not in HEALTH_GRADES
+             for c in components):
+        inconsistent.append(
+            "receipt_component_grade_outside_closed_vocab")
+    if receipt.get("deleted") is not False:
+        inconsistent.append("receipt_deleted_claimed")
+    execution = receipt.get("execution")
+    if not isinstance(execution, dict) \
+            or execution.get("deleted") is not False \
+            or execution.get("executed") is not False:
+        inconsistent.append("receipt_execution_claimed")
+    elif execution.get("sent") is not False \
+            or execution.get("external_send") is not False:
+        inconsistent.append("receipt_send_claimed")
+    if receipt.get("live_allowed") is not False:
+        inconsistent.append("receipt_live_allowed_claimed")
+    if receipt.get("promotion_authorized") is not False:
+        inconsistent.append("receipt_promotion_claimed")
+    body = {k: v for k, v in receipt.items() if k != "health_hash"}
+    if not isinstance(receipt.get("health_hash"), str) \
+            or not _HEX64.match(receipt["health_hash"]) \
+            or receipt["health_hash"] != _hash(body):
+        inconsistent.append("health_hash_mismatch")
+
+    scored_at = _parse_time(receipt.get("scored_at"))
+    recomputed = None
+    if scored_at is None:
+        inconsistent.append("receipt_scored_at_invalid")
+    else:
+        if now is not None:
+            if now.tzinfo is None:
+                raise ValueError("now must be timezone-aware")
+            if (scored_at - now).total_seconds() > 60:
+                inconsistent.append("receipt_scored_in_future")
+        try:
+            recomputed = score_terminal_health(
+                bundles, index=index,
+                retention_plan=retention_plan,
+                retention_audit=retention_audit,
+                before_bundles=before_bundles,
+                before_index=before_index,
+                audit_index=audit_index,
+                continuity_receipt=continuity_receipt,
+                archive_verdict=archive_verdict, now=scored_at,
+                policy=policy if policy is not None
+                else receipt.get("policy"),
+                identity_key=identity_key)
+        except ValueError as exc:
+            inconsistent.append(f"receipt_policy_invalid:{exc}")
+    blocked: list[str] = []
+    if recomputed is not None:
+        for key in sorted(_RECEIPT_KEYS - {"health_hash"}):
+            if receipt.get(key) != recomputed[key]:
+                inconsistent.append(f"receipt_{key}_mismatch")
+        if receipt.get("status") == "complete" \
+                and recomputed["status"] != "complete":
+            inconsistent.append(
+                "health_status_promoted_to_complete_over_"
+                f"{recomputed['status']}")
+        if receipt.get("health_grade") == "healthy" \
+                and recomputed["health_grade"] != "healthy":
+            inconsistent.append(
+                "health_grade_promoted_to_healthy_over_"
+                f"{recomputed['health_grade']}")
+        if isinstance(score, int) and not isinstance(score, bool) \
+                and recomputed["score_bps"] is not None \
+                and score > recomputed["score_bps"]:
+            inconsistent.append("health_score_inflated")
+        claimed = receipt.get("consumed_verdicts") \
+            if isinstance(receipt.get("consumed_verdicts"), dict) \
+            else {}
+        for label in ("continuity", "archive",
+                      "retention_audit"):
+            claimed_agrees = claimed.get(label, {}).get("agrees") \
+                if isinstance(claimed.get(label), dict) else None
+            if claimed_agrees is True and recomputed[
+                    "consumed_verdicts"][label]["agrees"] is not True:
+                inconsistent.append(
+                    f"consumed_{label}_agreement_forged")
+        if not inconsistent and recomputed["status"] != "complete":
+            blocked.append(
+                f"receipt_authentic_but_{recomputed['status']}")
+            blocked += recomputed["blocked_findings"]
+            inconsistent += recomputed["inconsistent_findings"]
+    inconsistent = sorted(set(inconsistent))
+    blocked = sorted(set(blocked))
+    if inconsistent:
+        status = "inconsistent"
+    elif blocked:
+        status = "blocked"
+    else:
+        status = "complete"
+    verdict = {
+        "schema": VERIFY_SCHEMA,
+        "status": status,
+        "ok": status == "complete",
+        "health_hash": receipt.get("health_hash")
+        if isinstance(receipt.get("health_hash"), str) else None,
+        "recomputed_health_hash":
+            recomputed["health_hash"] if recomputed else None,
+        "receipt_status": recomputed["status"]
+        if recomputed else None,
+        "health_grade": recomputed["health_grade"]
+        if recomputed else None,
+        "score_bps": recomputed["score_bps"]
+        if recomputed else None,
+        "weakest_components": recomputed["weakest_components"]
+        if recomputed else [],
+        "findings": sorted(set(inconsistent + blocked)),
+        "inconsistent_findings": inconsistent,
+        "blocked_findings": blocked,
+        "deleted": False,
+        "sent": False,
+        "external_send": False,
+        "honesty_bound": _HONESTY,
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    verdict["verdict_hash"] = _hash(verdict)
+    return verdict

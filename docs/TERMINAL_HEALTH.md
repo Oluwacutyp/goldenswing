@@ -1,0 +1,162 @@
+# Terminal health scorecard
+
+The archive audit checks a kept set of bundles, the retention
+planner names what may leave, the retention audit checks an
+observed prune matched its plan, and the continuity monitor
+measures cadence, staleness, drift, demo-to-real chronology,
+and retention-chain coherence against the present. This layer
+is the scorecard an owner reads first: it consumes the
+continuity receipt, the archive verdict, and the
+retention-audit receipt, recomputes every one of them from the
+bundles actually presented, and grades six named components in
+one closed vocabulary.
+
+The scorecard is read-only and send-free. There is no delete,
+rotate, rewrite, or send mode and no such flag. Every receipt
+carries `deleted: false`, `sent: false`, and
+`external_send: false`.
+
+## Closed vocabularies
+
+- `status`: `complete` / `blocked` / `inconsistent` — the
+  evidence verdict, as in every predecessor organ.
+- `health_grade` and every component `grade`: `healthy` /
+  `degraded` / `critical` / `unknown`. No other grade exists;
+  a receipt claiming one outside the vocabulary verifies
+  inconsistent by name.
+
+`ok` means the evidence is complete; it does not mean
+healthy. A complete-but-late stream grades `degraded` with
+`ok: true`. `healthy` requires every component known and
+healthy: an unsupplied retention chain, or a single capture
+with no inter-capture gap to score, grades `degraded` by
+named unknown rather than silently healthy. Blocked or
+inconsistent evidence grades `critical`, except that no timed
+capture at all grades `unknown` — there is nothing to grade.
+
+## Score
+
+```bash
+set GS_TERMINAL_IDENTITY_KEY=<same secret as capture>
+python scripts/terminal_health.py score \
+    --current-dir terminal-archive \
+    --index terminal-archive/index.json \
+    --plan terminal-archive/retention-plan.json \
+    --audit-receipt terminal-archive/retention-audit.json \
+    --before-dir terminal-archive-before \
+    --before-index terminal-archive-before/index.json \
+    --audit-index terminal-archive-audit-time-index.json \
+    --continuity-receipt terminal-archive/continuity.json \
+    --archive-verdict terminal-archive/archive-verdict.json \
+    --require-retention-chain \
+    --require-continuity-receipt --require-archive-verdict \
+    --out terminal-archive/health.json
+```
+
+`--current-bundle` / `--before-bundle` (repeatable) may be used
+instead of the directories. Policy flags are the continuity
+policy (`--expected-cadence-seconds`, `--max-gap-seconds`,
+`--stale-after-seconds`, `--expected-symbol`,
+`--require-live-demo`, `--require-retention-chain`,
+`--allow-symbol-variant-change`, `--no-require-index`) plus
+`--require-continuity-receipt` and `--require-archive-verdict`.
+The identity key is read from the named environment variable
+(`--identity-key-env`, default `GS_TERMINAL_IDENTITY_KEY`),
+never argv. An incoherent policy is a usage error (exit 2),
+never silently adjusted.
+
+## Consumed verdicts are recomputed, never trusted
+
+- **Continuity receipt / archive verdict.** Always recomputed
+  from the bundles at the scored instant. A supplied verdict
+  is consumed only if it equals that recomputation field for
+  field: the scorecard is a snapshot at one instant, so a
+  stale verdict (another `monitored_at` / `audited_at`) or a
+  forged one mismatches by name
+  (`continuity_receipt_mismatch_recomputed_at_scored_at`,
+  `archive_verdict_mismatch_recomputed_at_scored_at`) instead
+  of being averaged in. Generate both verdicts at the instant
+  you score, or omit them and let the scorecard recompute.
+  With the `--require-*` flags, a missing verdict blocks by
+  name. Deleted / sent / live / promotion claims inside a
+  supplied verdict are inconsistent by name.
+- **Retention-audit receipt.** Historical, so consumed the
+  way continuity consumes it: recomputed over its audit-time
+  subset when the before archive and audit-time index are
+  supplied, remaining set checked against the present, missing
+  recomputation inputs blocked by name. The scorecard reports
+  `consumed_verdicts.retention_audit.agrees: true` only when
+  that recomputation verifies complete.
+
+## Components: scores named, not invented
+
+Every component carries `grade`, `score_bps` (0–10000, or
+`null` when unknown), a `score_basis` string naming the exact
+formula, and a `basis` object with the counted inputs. There
+are no weights anywhere: the overall `score_bps` is the
+minimum known component score, with `weakest_components`
+named.
+
+| Component | Score basis | Degraded | Critical |
+|---|---|---|---|
+| `archive_integrity` | `complete_at_capture*10000//bundles` (0 if archive inconsistent) | — | archive blocked/inconsistent |
+| `cadence` | `(gaps_ok+gaps_explained_by_retention_prune)*10000//gaps` | late or prune-explained gap | exceeded gap |
+| `staleness` | 10000 fresh; `10000*(stale_after-age)//(stale_after-cadence)` late; 0 stale | late past cadence | stale past `stale_after_seconds` |
+| `identity_drift` | named checks passed `*10000//4` (login stable, server stable, symbol base stable, symbol variant unchanged) | variant change explicitly allowed | login/server/base drift, or variant drift not allowed |
+| `demo_real_chronology` | named checks passed `*10000//3` (demo-first satisfied or not required, no proof downgrade, live demo present when required/real) | proof downgrade, or required live demo missing | real without strictly earlier complete live demo |
+| `retention_chain` | named checks passed `*10000//6` (plan present, audit present, plan/audit hash agree, remaining all present, audit recompute verified complete, audit status complete) | — | any check failing, or required chain absent |
+
+Unknown components (no bundles, no gaps, no timed capture, no
+retention chain supplied) score `null` with the reason in
+`score_basis`; they are excluded from the minimum but keep
+the overall grade from `healthy`.
+
+## Verify
+
+```bash
+python scripts/terminal_health.py verify \
+    --receipt terminal-archive/health.json \
+    --current-dir terminal-archive \
+    --index terminal-archive/index.json \
+    --plan terminal-archive/retention-plan.json \
+    --audit-receipt terminal-archive/retention-audit.json \
+    --before-dir terminal-archive-before \
+    --before-index terminal-archive-before/index.json \
+    --audit-index terminal-archive-audit-time-index.json \
+    --continuity-receipt terminal-archive/continuity.json \
+    --archive-verdict terminal-archive/archive-verdict.json
+```
+
+Verification recomputes the scorecard at its own `scored_at`
+and compares field by field. Policy flags default to the
+receipt's declared policy; supplying a different policy
+surfaces as a mismatch. A re-hashed promotion to complete, a
+forged `healthy` grade, an inflated score, a forged
+consumed-verdict agreement, a grade/component outside the
+closed vocabularies, and deleted/sent/live/promotion claims
+are inconsistent by name. An authentic blocked, inconsistent,
+or degraded receipt verifies as exactly that — authentic, not
+healthy.
+
+Exit codes: `0` evidence complete / receipt verified complete
+(the grade may still be `degraded` — read it), `3` blocked or
+inconsistent, `2` usage or unreadable input. Inputs are
+size-capped (5 MB), regular-file, no-follow where supported;
+duplicate JSON keys and NaN/Infinity are refused. Plan, audit
+receipt, indexes, continuity receipt, archive verdict,
+receipt, and `--out` inside a bundle directory are excluded
+from the bundle set.
+
+## Honesty bound
+
+Hashes are unkeyed and `source` is self-declared, so a
+hand-forged archive, retention plan, prune, rebuilt index,
+audit receipt, continuity receipt, and archive verdict of
+live-shaped bundles can grade *healthy* without ever touching
+a terminal — tested explicitly. This proves consistency at
+capture, chronology, continuity, cadence, identity-drift
+location, and retention-chain coherence only, never capture
+authenticity and never that a capture will happen next. Live
+proof remains the host run itself, demo first, bundles kept,
+captures continuing on cadence.
+`live_allowed` / `promotion_authorized` are always `false`.
