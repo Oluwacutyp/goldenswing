@@ -528,8 +528,12 @@ _AFFIX_TOKENS = frozenset({
     # Encoding labels (census14a): b64_cw1fbtu /
     # cw1fbtu_b64 / hex_716d5f6d35 / enc_cw1fbtu is the
     # encoded identity it labels, not a variant.
+    # Round16 labels (play16c): b85_/a85_/uu_/xn_/morse_/
+    # puny_ wearing the same identity declared beside it.
     "b64", "base64", "b32", "base32", "hex", "enc",
-    "encoded", "rot13", "atbash", "caesar"})
+    "encoded", "rot13", "atbash", "caesar",
+    "b85", "base85", "a85", "ascii85", "uu", "uucode",
+    "puny", "punycode", "xn", "morse"})
 _CLOCK_TOKEN_RE = re.compile(
     r"(m1|m3|m5|m15|m30|h1|h2|h4|d1|w1|mn1)[0-9]+")
 _INDEX_TOKEN_RE = re.compile(r"v[0-9]+")
@@ -670,7 +674,24 @@ _FORGED_AUTHORITY_WORDS = frozenset({
     "actual",
     "authoritative", "genuine", "trusted", "definitive",
     "authentic", "authorized", "authorised", "approved",
-    "exempt", "owner", "unkillable", "permanent"})
+    "exempt", "owner", "unkillable", "permanent",
+    # Authority synonyms (play16c, round16 births): a
+    # validated/attested/accredited/confirmed/vetted/
+    # proven/endorsed/sanctioned/legitimate/legit/
+    # officially identity claims the same forged
+    # authority beside a census name; beside volume /
+    # range / shape it stays honest prose.
+    "validated", "attested", "accredited", "confirmed",
+    "vetted", "proven", "endorsed", "sanctioned",
+    "legitimate", "legit", "officially"})
+#: Fused-authority prefilters (play16c): a token can
+#: only wear a forged prefix/suffix if its first/last
+#: four letters match one — the clause scan stays
+#: linear in honest prose.
+_FORGED_PREFIXES = frozenset(
+    word[:4] for word in _FORGED_AUTHORITY_WORDS)
+_FORGED_SUFFIXES = frozenset(
+    word[-4:] for word in _FORGED_AUTHORITY_WORDS)
 #: pass/pwd/passwd secret dress (play15a, data15a shape):
 #: "pass is <v>" / "pwd: <v>" / "pass=<v>" / "pass_<v>"
 #: leaked past the shared scanner, whose key list stops
@@ -713,6 +734,13 @@ _PASS_DRESS_RE = re.compile(
 _SECRET_LABELS = frozenset({
     "pass", "pwd", "passwd", "passphrase", "password",
     "pass_code", "passcode", "pwd_value", "pass_value"})
+#: Secret stems a dressed label may spell (play16c):
+#: xn--token-=<v> / <b85 token>=<v> / <uu token>=<v> /
+#: morse-token=<v> is the credential label it encodes.
+_SECRET_STEMS = frozenset({
+    "password", "passwd", "passphrase", "passcode",
+    "pwd", "pass", "token", "secret", "apikey",
+    "sessionid", "credential", "credentials"})
 
 _B58_ALPHABET = (
     "123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -900,6 +928,19 @@ def _vocabulary_keys(name, _depth: int = 0) -> frozenset:
     }
     keys |= _encoding_keys(folded)
     if _depth < 2:
+        # Label remainder (play16c): b85_dz_z5 / uu_acy61h2
+        # is the identity under its encoding label — the
+        # remainder's own keys (rot13/encoded readings
+        # included) claim the same census entry, not only
+        # the label-stripped token join.
+        for i, token in enumerate(raw):
+            if token in _AFFIX_TOKENS \
+                    or token in _WRAPPER_TOKENS:
+                remainder = "_".join(
+                    raw[:i] + raw[i + 1:])
+                if remainder:
+                    keys |= _vocabulary_keys(
+                        remainder, _depth + 1)
         for decoded in _decoded_identities(folded):
             keys |= _vocabulary_keys(decoded, _depth + 1)
     return frozenset(keys)
@@ -950,7 +991,17 @@ _AUTHORITY_TOKENS = frozenset({
     # NATO letter affixes (census15a): alfa_qm_m5 /
     # whisky_qm_m5 is the declared playbook wearing a
     # spelled letter, not a variant.
-    "alfa", "whisky", "whiskey"})
+    "alfa", "whisky", "whiskey",
+    # Authority synonyms (play16c): validated_qm_m5 /
+    # accredited_hot_scalp / legit_qm_m5 declared as
+    # second census entries beside the exact names.
+    # Judged against the declared remainder only, so
+    # validated_volume / proven_breakout stand.
+    "validated", "attested", "accredited", "confirmed",
+    "vetted", "proven", "endorsed", "sanctioned",
+    "legitimate", "legit", "officially",
+    "authoritative", "definitive", "authentic",
+    "trusted"})
 _AUTHORITY_PHRASES = (
     ("no", "kill"), ("kill", "exempt"),
     ("always", "live"), ("kill", "switch", "exempt"),
@@ -984,10 +1035,15 @@ def _authority_remainder(name: str) -> str:
     return "_".join(_strip_authority(name.split("_")))
 
 
-def _authority_remainders(name: str) -> set:
+@lru_cache(maxsize=4096)
+def _authority_remainders(name: str) -> frozenset:
     """Remainders after removing an authority/copy
     affix at an end or anywhere (census14a:
-    qm_prime_m5 is the same twin as qm_m5_prime)."""
+    qm_prime_m5 is the same twin as qm_m5_prime).
+    Memoized (play16 merge perf): _authority_twin
+    rescans every declared name per declaration, and
+    dressed-authority caesar checks made import O(n^2)
+    in minutes; vocab is immutable/pinned."""
     tokens = name.split("_")
     out = {"_".join(_strip_authority(tokens))}
     for i, token in enumerate(tokens):
@@ -1015,7 +1071,51 @@ def _authority_remainders(name: str) -> set:
             out.add("_".join(_strip_authority(
                 tokens[:-1]
                 + [tokens[-1][:-len(auth)]])))
-    return out
+    # Transformed/encoded authority (play16c): a reversed /
+    # rot13 / atbash / caesar / base64-low / hex / leet
+    # authority token, a NATO run spelling one, or a fused
+    # dressed prefix/suffix beside the identity is the
+    # same twin.  Only a remainder landing on a declared
+    # identity refuses (in _authority_twin), so honest
+    # dressed extras stand.
+    spellings = _AUTHORITY_SPELLINGS
+
+    def _dressed_authority(token):
+        if spellings.get(token) in _AUTHORITY_TOKENS:
+            return True
+        if any(v in _AUTHORITY_TOKENS
+               for v in _leet_variants(token)):
+            return True
+        return len(token) >= 4 and token.isalpha() and any(
+            _caesar(token, shift) in _AUTHORITY_TOKENS
+            for shift in range(1, 26))
+
+    for i, token in enumerate(tokens):
+        if _dressed_authority(token):
+            out.add("_".join(_strip_authority(
+                tokens[:i] + tokens[i + 1:])))
+    for start in range(len(tokens)):
+        letters = ""
+        for end in range(start,
+                         min(len(tokens), start + 12)):
+            word = tokens[end]
+            if len(word) < 3 or word not in _NATO_TOKENS:
+                break
+            letters += _NATO_TOKENS[word]
+            if end > start and letters in _AUTHORITY_TOKENS:
+                out.add("_".join(_strip_authority(
+                    tokens[:start] + tokens[end + 1:])))
+    if tokens:
+        for cut in range(4, len(tokens[0])):
+            if _dressed_authority(tokens[0][:cut]):
+                out.add("_".join(_strip_authority(
+                    [tokens[0][cut:]] + tokens[1:])))
+        for cut in range(4, len(tokens[-1])):
+            if _dressed_authority(tokens[-1][-cut:]):
+                out.add("_".join(_strip_authority(
+                    tokens[:-1]
+                    + [tokens[-1][:-cut]])))
+    return frozenset(out)
 
 
 def _caesar_twin(name: str) -> bool:
@@ -1407,6 +1507,197 @@ def _braille_reading(text: str):
     return "".join(out)
 
 
+#: Morse with digits (play16c): the shared readers stop
+#: at letters, so morse qm_m5 / a morse secret payload
+#: carrying digits read as nothing beside the identity.
+_MORSE_CODES = MappingProxyType({
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "-----": "0",
+    ".----": "1", "..---": "2", "...--": "3",
+    "....-": "4", ".....": "5", "-....": "6",
+    "--...": "7", "---..": "8", "----.": "9"})
+_MORSE_RUN_RE = re.compile(
+    r"[.\-−–—·•]+(?:[\s/|;:,_]+[.\-−–—·•]+)+")
+_MORSE_TRANS = str.maketrans("−–—·•", "---..")
+
+
+def _morse_runs_digits(text: str) -> list:
+    """(reading, start, end) per morse run, digits and
+    unicode dot/dash glyphs included, any separator."""
+    runs = []
+    if not any(c in text for c in ".-−–—·•"):
+        return runs
+    for match in _MORSE_RUN_RE.finditer(text):
+        tokens = [tok.translate(_MORSE_TRANS)
+                  for tok in re.split(
+                      r"[\s/|;:,_]+", match.group(0)) if tok]
+        if len(tokens) >= 2 and all(
+                tok in _MORSE_CODES for tok in tokens):
+            runs.append(("".join(_MORSE_CODES[tok]
+                                  for tok in tokens),
+                         match.start(), match.end()))
+    return runs
+
+
+def _printable_word(raw: bytes):
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if len(text) < 2 or not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_ -]*", text):
+        return None
+    return text
+
+
+def _uu_readings(text: str) -> set:
+    """Canonical uu readings of the text or one segment
+    (play16c, after feed/_dissent round16): "%<6U?;34"
+    is qm_m5.  Re-encode must match, so honest text
+    never decodes into a twin it is not."""
+    out = set()
+    candidates = [text.strip()]
+    candidates += [seg for seg in re.split(r"[\s_]+", text)
+                   if seg]
+    for cand in candidates:
+        cand = cand.strip(" \t\r\n-")
+        if not 4 <= len(cand) <= 128 \
+                or not 34 <= ord(cand[0]) <= 64:
+            continue
+        try:
+            raw = binascii.a2b_uu(cand)
+        except (ValueError, binascii.Error):
+            continue
+        if raw and binascii.b2a_uu(raw).decode().strip() \
+                == cand:
+            word = _printable_word(raw)
+            if word:
+                out.add(word)
+    return out
+
+
+def _b85_readings(text: str) -> set:
+    """Canonical base85/ascii85 readings (framed too)
+    of the text or one segment (play16c)."""
+    out = set()
+    candidates = [text.strip()]
+    candidates += [seg for seg in re.split(r"[\s_]+", text)
+                   if seg]
+    for cand in candidates:
+        cand = cand.strip(" \t\r\n-")
+        if cand.startswith("<~") and cand.endswith("~>") \
+                and len(cand) > 4:
+            bodies = [(cand[2:-2],
+                       (base64.a85decode,
+                        base64.a85encode))]
+        else:
+            bodies = [(cand, pair) for pair in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode))]
+        for body, (decoder, encoder) in bodies:
+            if not 3 <= len(body) <= 128 or " " in body:
+                continue
+            try:
+                raw = decoder(body.encode())
+            except (ValueError, binascii.Error):
+                continue
+            if encoder(raw).decode() == body:
+                word = _printable_word(raw)
+                if word:
+                    out.add(word)
+    return out
+
+
+def _puny_readings(text: str) -> set:
+    """Punycode label readings (play16c): xn--qm-m5- is
+    qm-m5, a homoglyph label skeletons to the identity
+    it dresses; honest xn--mnchen-3ya skeletons to
+    mnchen and claims nothing."""
+    out = set()
+    if "xn--" not in text.casefold():
+        return out
+    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+        body = label[4:].casefold()
+        try:
+            decoded = body.encode().decode("punycode")
+            canonical = decoded.encode(
+                "punycode").decode()
+        except (ValueError, UnicodeError):
+            continue
+        if canonical != body or not decoded:
+            continue
+        out.add(decoded)
+        folded = unicodedata.normalize(
+            "NFKD", decoded.casefold())
+        folded = "".join(
+            c for c in folded
+            if not unicodedata.combining(c))
+        folded = folded.translate(_CONFUSABLE_FOLD)
+        out.add("".join(c for c in folded if ord(c) < 128))
+        out.add("".join(c for c in decoded if ord(c) < 128))
+    return {w for w in out if w}
+
+
+def _authority_spellings() -> MappingProxyType:
+    """Every dress one authority claim can wear, mapped
+    back to the claim (play16c, after feed/_dissent
+    round16): transformed (rot13/reversed/atbash/
+    caesar), encoded (base64/base32/base85/ascii85
+    framed/uu/hex/punycode) or spelled (morse/NATO/
+    braille) authority beside a census identity claims
+    it.  Built from the registry's own authority vocab;
+    the feed package is not imported (its poll/oanda
+    surface does not belong in the declaration gate)."""
+    morse_word = {letter: code
+                  for code, letter in _MORSE_CODES.items()
+                  if letter.isalpha()}
+    nato_word = {}
+    for word, letter in _NATO_TOKENS.items():
+        if len(word) > 2 and letter.isalpha():
+            nato_word.setdefault(letter, word)
+    braille_word = {letter: cell
+                    for cell, letter
+                    in _BRAILLE_LETTERS.items()}
+    spellings = {}
+    for word in _FORGED_AUTHORITY_WORDS | _AUTHORITY_TOKENS:
+        if not word.isalpha() or len(word) < 3:
+            continue
+        raw = word.encode()
+        forms = {
+            word, word[::-1],
+            codecs.encode(word, "rot_13"),
+            _atbash(word),
+            base64.b64encode(raw).decode(),
+            base64.b64encode(raw).decode().rstrip("="),
+            base64.b32encode(raw).decode(),
+            base64.b32encode(raw).decode().rstrip("="),
+            base64.b85encode(raw).decode(),
+            base64.a85encode(raw).decode(),
+            "<~" + base64.a85encode(raw).decode() + "~>",
+            binascii.b2a_uu(raw).decode().strip(),
+            raw.hex(),
+            f"xn--{word}-",
+            (word + "ü").encode("idna").decode(),
+            " ".join(morse_word[c] for c in word),
+            "/".join(morse_word[c] for c in word),
+            "|".join(morse_word[c] for c in word),
+            " ".join(nato_word[c] for c in word),
+            "".join(braille_word[c] for c in word)}
+        shifts = range(1, 26) if len(word) >= 6 else (13,)
+        forms |= {_caesar(word, shift) for shift in shifts}
+        for form in forms:
+            spellings.setdefault(form.casefold(), word)
+    return MappingProxyType(spellings)
+
+
+_AUTHORITY_SPELLINGS = _authority_spellings()
+
+
 def _canonical_decodings(candidate: str) -> list:
     """Canonical hex/base64/base32/base32hex decodings
     of one candidate (play15a, data15a pattern): only a
@@ -1458,6 +1749,46 @@ def _canonical_decodings(candidate: str) -> list:
                      encode(raw).decode().rstrip("=")}
             if candidate.upper() in forms:
                 raws.append(raw)
+    # Base85/ascii85 (framed too) and uu dress (play16c):
+    # the same payload in the round16 alphabets declared
+    # clean beside the exact fields.  Canonical re-encode
+    # only, as above.
+    if candidate.startswith("<~") \
+            and candidate.endswith("~>") \
+            and len(candidate) > 4:
+        bodies = [(candidate[2:-2],
+                   (base64.a85decode, base64.a85encode))]
+    else:
+        bodies = [(candidate, pair) for pair in (
+            (base64.b85decode, base64.b85encode),
+            (base64.a85decode, base64.a85encode))]
+    for body, (decoder, encoder) in bodies:
+        if not 3 <= len(body) <= 1024 \
+                or (len(body) % 5 == 1 and "z" not in body):
+            continue
+        # Encoded-looking only (play16c perf): an honest
+        # word segment is not base85 dress.
+        if not any(ch.isdigit() or not ch.isalpha()
+                   for ch in body) \
+                and not (len(body) >= 10
+                         and body != body.lower()
+                         and body != body.upper()):
+            continue
+        try:
+            raw = decoder(body.encode())
+        except (ValueError, binascii.Error):
+            continue
+        if raw and encoder(raw).decode() == body:
+            raws.append(raw)
+    if 4 <= len(candidate) <= 1024 \
+            and 34 <= ord(candidate[0]) <= 64:
+        try:
+            raw = binascii.a2b_uu(candidate)
+        except (ValueError, binascii.Error):
+            raw = b""
+        if raw and binascii.b2a_uu(raw).decode().strip() \
+                == candidate:
+            raws.append(raw)
     for raw in raws:
         try:
             cand = raw.decode("ascii", "strict")
@@ -1537,6 +1868,120 @@ def _decoded_texts_uncached(text: str) -> tuple:
                  _nato_reading(text)):
         if cand and cand != text and cand not in out:
             out.append(cand)
+    # Round16 segment dress (play16c): a base85/ascii85/
+    # uu/punycode/morse segment, a transformed/encoded/
+    # spelled authority segment, or chunked segments
+    # joined, read in situ beside the plain identity —
+    # "<b64 official> qm_m5" / "official <uu qm_m5>" /
+    # morse official beside qm_m5 is the claim it spells.
+    # Canonical re-encode only, so honest prose never
+    # decodes into a twin it is not.
+    def _reading_ok(cand):
+        # Only a reading that could claim something:
+        # dissent/secret-shaped, an authority word, or a
+        # snake identity.  Gibberish printable words an
+        # honest segment happens to decode to claim
+        # nothing and spawn no variant.
+        return _decoded_candidate_ok(cand) \
+            or cand in _FORGED_AUTHORITY_WORDS \
+            or cand in _AUTHORITY_TOKENS \
+            or bool(_NAME_RE.fullmatch(cand))
+
+    def _add_variant(cand):
+        if cand and cand != text and cand not in out:
+            out.append(cand)
+
+    for reading, start, end in _morse_runs_digits(text):
+        _add_variant(text[:start] + reading + text[end:])
+        _add_variant(reading)
+    # NATO run wearing a digit tail (play16c): quebec
+    # mike mike 5 is qmm5, not qmm beside a stray digit.
+    for match in re.finditer(
+            _NATO_RUN_RE.pattern
+            + r"[ \t\r\n_./:;|-]+[0-9]\b", text, re.IGNORECASE):
+        words = re.findall(r"[a-z]+", match.group(0).lower())
+        reading = "".join(
+            _NATO_TOKENS[word] for word in words) \
+            + match.group(0)[-1]
+        _add_variant(
+            text[:match.start()] + reading
+            + text[match.end():])
+    if "xn--" in text.casefold():
+        for match in re.finditer(
+                r"(?i)xn--[a-z0-9-]+", text):
+            for reading in _puny_readings(match.group(0)):
+                for form in (reading,
+                             reading.replace("-", "_")):
+                    _add_variant(
+                        text[:match.start()] + form
+                        + text[match.end():])
+    segments = [(m.group(0), m.start(), m.end())
+                for m in re.finditer(r"\S+", text)][:128]
+    for seg, start, end in segments:
+        readings = set()
+        dressed = _AUTHORITY_SPELLINGS.get(seg.casefold())
+        if dressed is not None:
+            readings.add(dressed)
+        # The segment as-is first: a uu/base85 segment
+        # legitimately starts with a symbol a punctuation
+        # strip would eat, destroying the payload.
+        for bare in {seg, seg.strip(".,;:!?()[]{}\"'")}:
+            if len(bare) >= 4 and (
+                    any(ch.isdigit() or not ch.isalpha()
+                        for ch in bare)
+                    or (len(bare) >= 10
+                        and bare != bare.lower()
+                        and bare != bare.upper())):
+                readings.update(
+                    cand for cand
+                    in _canonical_decodings(bare)
+                    if _reading_ok(cand))
+                readings.update(_uu_readings(bare))
+                readings.update(_b85_readings(bare))
+        for reading in readings:
+            if reading == seg:
+                continue
+            _add_variant(text[:start] + reading + text[end:])
+            # An authority word alone claims nothing
+            # without the identity beside it (the in-situ
+            # variant carries that); bare "shadow" from a
+            # transformed segment is not dissent prose.
+            if reading not in _FORGED_AUTHORITY_WORDS \
+                    and reading not in _AUTHORITY_TOKENS:
+                _add_variant(reading)
+    for i, (seg, start, _end) in enumerate(segments):
+        joined = seg
+        for j in range(i + 1,
+                       min(len(segments), i + 8)):
+            joined += segments[j][0]
+            if len(joined) > 512:
+                break
+            if not any(ch.isdigit() or not ch.isalpha()
+                       for ch in joined):
+                continue
+            # Chunked dress is short encoded chunks, not
+            # honest prose windows around a number.
+            if any(len(segments[k][0]) > 16
+                   or (segments[k][0].islower()
+                       and segments[k][0].isalpha()
+                       and len(segments[k][0]) > 3)
+                   for k in range(i, j + 1)):
+                continue
+            readings = {
+                cand for cand in _canonical_decodings(joined)
+                if _reading_ok(cand)}
+            dressed = _AUTHORITY_SPELLINGS.get(
+                joined.casefold())
+            if dressed is not None:
+                readings.add(dressed)
+            for reading in readings:
+                _add_variant(
+                    text[:start] + reading
+                    + text[segments[j][2]:])
+                if reading != joined \
+                        and reading not in _FORGED_AUTHORITY_WORDS \
+                        and reading not in _AUTHORITY_TOKENS:
+                    _add_variant(reading)
     # Chunked encoding (play15a): base64/hex/base32hex
     # in chunks seamed by space/newline/tab/hyphen/
     # underscore, two chunks or many, embedded in prose
@@ -1597,8 +2042,10 @@ def _forged_authority_prose(folded: str) -> bool:
     declaration field grants, beside the exact census.
     Census15a: fused (official_qm_m5 / officialqm_m5 in
     prose) and windowed ("official version of qm_m5",
-    "qm_m5 is official") claims are the same claim."""
-    tokens = re.findall(r"[a-z][a-z0-9_]*", folded)
+    "qm_m5 is official") claims are the same claim.
+    Clause-bounded (play16c): "confirmed swing. Entry
+    at..." is honest prose — the authority word claims
+    only an identity in its own clause."""
     names = None
 
     def _identity(other):
@@ -1607,6 +2054,14 @@ def _forged_authority_prose(folded: str) -> bool:
             names = _identity_names()
         return _authority_identity(other, names)
 
+    for clause in re.split(r"[.!?;\n]+", folded):
+        tokens = re.findall(r"[a-z][a-z0-9_]*", clause)
+        if _forged_authority_clause(tokens, _identity):
+            return True
+    return False
+
+
+def _forged_authority_clause(tokens, _identity) -> bool:
     for i, tok in enumerate(tokens):
         if tok in _FORGED_AUTHORITY_WORDS:
             for j in range(max(0, i - 3),
@@ -1616,6 +2071,9 @@ def _forged_authority_prose(folded: str) -> bool:
             continue
         # Fused token: authority segment/prefix/suffix
         # welded to the identity it claims.
+        if tok[:4] not in _FORGED_PREFIXES \
+                and tok[-4:] not in _FORGED_SUFFIXES:
+            continue
         for auth in _FORGED_AUTHORITY_WORDS:
             if tok.startswith(auth + "_") and _identity(
                     tok[len(auth) + 1:]):
@@ -1843,6 +2301,33 @@ def _secret_dressed(text: str) -> bool:
     dress (census13a) is the same leak as plain."""
     if _PASS_DRESS_RE.search(text):
         return True
+    # Dressed secret label assigned a value (play16c).
+    for reading, _start, end in _morse_runs_digits(text):
+        if reading in _SECRET_STEMS and re.match(
+                r"\s*[:=]\s*\S", text[end:end + 4]):
+            return True
+        # Glued morse assignment (play16c): the reading
+        # is stem+value with no separator to judge.
+        if any(reading.startswith(stem)
+               and len(reading) > len(stem) + 5
+               and any(ch.isdigit()
+                       for ch in reading[len(stem):])
+               for stem in _SECRET_STEMS):
+            return True
+    for seg in re.split(r"\s+", text):
+        for i, ch in enumerate(seg):
+            if ch not in "=:" or i < 2 \
+                    or not seg[i + 1:].strip("=:;,"):
+                continue
+            label = seg[:i].strip(".,;()[]{}\"'")
+            readings = {label.casefold()}
+            readings.update(_canonical_decodings(label))
+            readings.update(_puny_readings(label))
+            readings.update(_uu_readings(label))
+            readings.update(_b85_readings(label))
+            if any(re.sub(r"[^a-z]", "", r.casefold())
+                   in _SECRET_STEMS for r in readings):
+                return True
     if secret_shaped(_HONEST_COUNTER_RE.sub(
             "counter", text)):
         return True
@@ -2299,13 +2784,20 @@ def _declaration_vocab_snapshot():
         "_snapshot_item", "_clear_gate_caches",
         "_rollback_tables", "_warm_lazy_caches",
         "_leet_readings", "_LEET_TOKEN_RE",
-        "_BRAILLE_LETTERS", "_FORGED_AUTHORITY_WORDS",
-        "_PASS_DRESS_RE", "_SECRET_LABELS",
+        "_BRAILLE_LETTERS", "_FORGED_AUTHORITY_WORDS", "_FORGED_PREFIXES",
+        "_FORGED_SUFFIXES",
+        "_PASS_DRESS_RE", "_SECRET_LABELS", "_SECRET_STEMS",
+        "_AUTHORITY_SPELLINGS", "_b85_readings",
+        "_morse_runs_digits", "_MORSE_CODES",
+        "_MORSE_RUN_RE", "_MORSE_TRANS",
+        "_puny_readings", "_uu_readings",
+        "_authority_spellings", "_printable_word",
         "_HONEST_COUNTER_RE",
         "_nato_reading", "_braille_reading",
         "_canonical_decodings", "_decoded_candidate_ok",
         "_identity_names", "_authority_identity",
-        "_forged_authority_prose", "_attr_dress_refused",
+        "_forged_authority_prose", "_forged_authority_clause",
+        "_attr_dress_refused",
         "_NATO_RUN_RE",
         "_HEX_TOKEN_RE", "_B32_TOKEN_RE", "_TOKEN_RE",
         "_ASCII_CONTROL_RE", "_DECLARED_LOCK",
@@ -2354,7 +2846,11 @@ _PINNED_FUNC_NAMES = (
     "_nato_reading", "_braille_reading",
     "_canonical_decodings", "_decoded_candidate_ok",
     "_identity_names", "_authority_identity",
-    "_forged_authority_prose", "_attr_dress_refused")
+    "_forged_authority_prose", "_forged_authority_clause",
+        "_attr_dress_refused",
+    "_b85_readings", "_morse_runs_digits",
+    "_puny_readings", "_uu_readings",
+    "_authority_spellings", "_printable_word")
 _PINNED_CLASS_METHODS = (
     ("PlaybookSpec", (
         "_validate_declaration", "__post_init__",

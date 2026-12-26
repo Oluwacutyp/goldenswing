@@ -211,7 +211,17 @@ _BRAILLE15 = MappingProxyType(dict(zip(
 _AUTHORITY15 = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "real", "actual", "genuine",
-    "trusted", "definitive", "authentic"))
+    "trusted", "definitive", "authentic",
+    # Round16 synonyms: an approved/validated/attested/
+    # accredited/confirmed/vetted/proven/authorised/
+    # endorsed/sanctioned/legitimate/officially stem
+    # claims the same forged authority.  Only over a
+    # dissent stem: approved_volume / confirmed_volume /
+    # accredited_investor / provenance stay honest.
+    "approved", "validated", "attested", "accredited",
+    "confirmed", "vetted", "proven", "authorised",
+    "authorized", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially"))
 _STEMS15 = frozenset((
     "direction", "entry", "stop", "invalidation", "target",
     "targets", "score", "index", "zone", "side", "action",
@@ -241,12 +251,234 @@ _AUTHORITY_STEMS15 = frozenset(
         "long", "short", "buy", "sell", "data", "meta",
         "info", "body", "content", "record", "details"))
 _CHUNK_SEPS15 = " \t\r\n-"
+# Round16 dress (reader16/data16 births, after the shared
+# feed/_dissent helpers; copied small, layering: this
+# module cannot import the feed package without dragging
+# its poll/oanda surface into every playbook gate):
+# base85/ascii85 (framed <~ ~> too), uu, morse (space/
+# slash/pipe/unicode separators), punycode (xn--stem-,
+# homoglyph skeleton, xn--stem-ova), rot13/reversed/
+# atbash/caesar (all shifts; alpha length >= 4, so short
+# pf/tf/pin dress stays honest), and authority claims
+# themselves transformed/encoded/spelled beside a stem.
+# Canonical re-encode only: honest names (xn--mnchen-3ya,
+# pass_rate) never decode into a twin they are not.
+_MORSE15 = MappingProxyType({
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"})
+_MORSE_RUN_RE15 = re.compile(
+    r"[.\-−–—·•]+(?:[\s/|;:,_\t]+[.\-−–—·•]+)+")
+_MORSE_TRANS15 = str.maketrans("−–—·•", "---..")
+_ATBASH15 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_CAESAR_TABLES15 = tuple(
+    str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "".join(chr((i + shift) % 26 + base)
+                for base in (97, 65) for i in range(26)))
+    for shift in range(1, 26))
+
+
+def _printable_word15(raw):
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if len(text) < 2 or not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_ -]*", text):
+        return None
+    return text
+
+
+def _uu_readings15(text):
+    out = set()
+    candidates = [text.strip()]
+    candidates += [seg for seg in re.split(r"[\s_]+", text)
+                   if seg]
+    for cand in candidates:
+        cand = cand.strip(_CHUNK_SEPS15)
+        if not 4 <= len(cand) <= 128 \
+                or not 34 <= ord(cand[0]) <= 64:
+            continue
+        try:
+            raw = binascii.a2b_uu(cand)
+        except Exception:  # noqa: BLE001,S112 - not uu
+            continue
+        if raw and binascii.b2a_uu(raw).decode().strip() \
+                == cand:
+            word = _printable_word15(raw)
+            if word:
+                out.add(word)
+    return out
+
+
+def _b85_readings15(text):
+    out = set()
+    candidates = [text.strip()]
+    candidates += [seg for seg in re.split(r"[\s_]+", text)
+                   if seg]
+    for cand in candidates:
+        cand = cand.strip(_CHUNK_SEPS15)
+        framed = cand.startswith("<~") \
+            and cand.endswith("~>") and len(cand) > 4
+        if framed:
+            bodies = [(cand[2:-2], (base64.a85decode,
+                                     base64.a85encode))]
+        else:
+            bodies = [(cand, pair) for pair in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode))]
+        for body, (decoder, encoder) in bodies:
+            if not 3 <= len(body) <= 128 \
+                    or " " in body:
+                continue
+            # Canonical 85 bodies are multiple-of-5
+            # (a85 'z' aside) and a stem encoding always
+            # carries digit/punct/upper dress; attempting
+            # both decoders on every prose token was a
+            # registry-import perf blowup (play16 merge).
+            if len(body) % 5 == 1 and "z" not in body:
+                continue
+            if body.isalpha() and body.islower():
+                continue
+            try:
+                raw = decoder(body.encode())
+            except Exception:  # noqa: BLE001,S112 - not 85
+                continue
+            if encoder(raw).decode() == body:
+                word = _printable_word15(raw)
+                if word:
+                    out.add(word)
+    return out
+
+
+def _puny_readings15(text, _conf=_CONFUSABLES):
+    out = set()
+    if "xn--" not in text.casefold():
+        return out
+    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+        body = label[4:].casefold()
+        try:
+            decoded = body.encode().decode("punycode")
+            canonical = decoded.encode(
+                "punycode").decode()
+        except Exception:  # noqa: BLE001,S112 - not puny
+            continue
+        if canonical != body or not decoded:
+            continue
+        out.add(decoded)
+        folded = unicodedata.normalize(
+            "NFKD", decoded.casefold())
+        folded = "".join(
+            c for c in folded
+            if not unicodedata.combining(c))
+        out.add("".join(_conf.get(c, c) for c in folded
+                        if ord(c) < 128 or c in _conf))
+        out.add("".join(c for c in decoded if ord(c) < 128))
+    return {w for w in out if w}
+
+
+def _morse_runs15(text, _morse=_MORSE15):
+    """(reading, start, end) per morse run, any
+    separator dress (space/slash/pipe/unicode)."""
+    runs = []
+    if not any(c in text for c in ".-−–—·•"):
+        return runs
+    for match in _MORSE_RUN_RE15.finditer(text):
+        tokens = [tok.translate(_MORSE_TRANS15)
+                  for tok in re.split(
+                      r"[\s/|;:,_\t]+", match.group(0))
+                  if tok]
+        if len(tokens) >= 2 and all(
+                tok in _morse for tok in tokens):
+            runs.append(("".join(_morse[tok]
+                                  for tok in tokens),
+                         match.start(), match.end()))
+    return runs
+
+
+def _nato_runs15(text, _nato=_NATO15):
+    runs = []
+    tokens = [(m.group(0), m.start(), m.end())
+              for m in re.finditer(r"[A-Za-z]+", text)]
+    run = []
+    for tok, start, end in tokens + [("", len(text),
+                                      len(text))]:
+        if tok.casefold() in _nato:
+            run.append((_nato[tok.casefold()], start, end))
+            continue
+        if len(run) >= 3:
+            runs.append(("".join(c for c, _, _ in run),
+                         run[0][1], run[-1][2]))
+        run = []
+    return runs
+
+
+def _authority_spellings15(_authority=_AUTHORITY15,
+                           _nato=_NATO15,
+                           _braille=_BRAILLE15,
+                           _morse=_MORSE15):
+    """Every dress one authority claim can wear, mapped
+    back to the claim (round16): transformed (rot13/
+    reversed/atbash/caesar), encoded (base64/base32/
+    base85/ascii85/uu/hex/punycode) or spelled (morse/
+    NATO/braille) authority beside a stem claims it."""
+    morse_word = {letter: code
+                  for code, letter in _morse.items()}
+    nato_word = {}
+    for word, letter in _nato.items():
+        nato_word.setdefault(letter, word)
+    braille_word = {letter: cell
+                    for cell, letter in _braille.items()}
+    spellings = {}
+    for word in _authority:
+        forms = {word, word[::-1],
+                 codecs.encode(word, "rot_13"),
+                 word.translate(_ATBASH15),
+                 base64.b64encode(word.encode()).decode(),
+                 base64.b64encode(
+                     word.encode()).decode().rstrip("="),
+                 base64.b32encode(word.encode()).decode(),
+                 base64.b32encode(
+                     word.encode()).decode().rstrip("="),
+                 base64.b85encode(word.encode()).decode(),
+                 base64.a85encode(word.encode()).decode(),
+                 "<~" + base64.a85encode(
+                     word.encode()).decode() + "~>",
+                 binascii.b2a_uu(
+                     word.encode()).decode().strip(),
+                 word.encode().hex(),
+                 f"xn--{word}-",
+                 (word + "ü").encode("idna").decode(),
+                 " ".join(morse_word[c] for c in word),
+                 "/".join(morse_word[c] for c in word),
+                 "|".join(morse_word[c] for c in word),
+                 " ".join(nato_word[c] for c in word),
+                 "".join(braille_word[c] for c in word)}
+        shifts = range(1, 26) if len(word) >= 6 else (13,)
+        forms |= {word.translate(_CAESAR_TABLES15[n - 1])
+                  for n in shifts}
+        for form in forms:
+            spellings.setdefault(form.casefold(), word)
+    return MappingProxyType(spellings)
+
+
+_AUTHORITY_SPELLINGS15 = _authority_spellings15()
 
 
 def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
     """Plain readings of one dressed text: braille, NATO
-    (separated or concatenated) and chunk-joined hex/
-    base64/base32/base32hex, canonical re-encode only."""
+    (separated or concatenated), chunk-joined hex/
+    base64/base32/base32hex, base85/ascii85, uu, morse,
+    punycode and rot13/reversed/atbash/caesar dress,
+    canonical re-encode only."""
     out = set()
     if not text or len(text) > 256:
         return out
@@ -289,6 +521,7 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
         if not joined or len(joined) > 128:
             continue
         if len(joined) >= 4 and len(joined) % 2 == 0 and \
+                any(c.isdigit() for c in joined) and \
                 re.fullmatch(r"[0-9a-fA-F]+", joined):
             try:
                 out.add(bytes.fromhex(joined).decode("ascii"))
@@ -305,6 +538,14 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
                  body.upper())):
             if len(cand) < 3:
                 continue
+            if "b64" in decoder.__name__ \
+                    and body.isalpha() and body.islower():
+                # Canonical b64 of a printable stem
+                # always carries upper/digit/pad dress;
+                # a plain lowercase word is prose
+                # (play16 merge perf).  b32 lowercase
+                # form still judged below.
+                continue
             pad = 4 if "b64" in decoder.__name__ else 8
             try:
                 raw = decoder(cand + "=" * (-len(cand) % pad))
@@ -315,16 +556,93 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
                     out.add(raw.decode("ascii"))
                 except UnicodeDecodeError:
                     pass
+    # Round16 dress: uu / base85 / ascii85 / punycode /
+    # morse-run readings anywhere in the key.
+    out |= _uu_readings15(text)
+    out |= _b85_readings15(text)
+    out |= _puny_readings15(text)
+    out |= {reading for reading, _, _
+            in _morse_runs15(text)}
+    # Transformed dress: rot13/reversed/atbash/caesar of
+    # the alpha squash.  Length >= 4 only — a short stem
+    # (pf/tf/pin) in caesar dress is an honest short name,
+    # never a twin; a long stem in any shift is itself.
+    squash = re.sub(r"[^A-Za-z]", "", text)
+    if 4 <= len(squash) <= 40 and re.fullmatch(
+            r"[A-Za-z][A-Za-z _\-]*", text.strip()):
+        low_squash = squash.casefold()
+        out.add(low_squash[::-1])
+        out.add(low_squash.translate(_ATBASH15))
+        out |= {low_squash.translate(table)
+                for table in _CAESAR_TABLES15}
     return out
 
 
 def _authority_readings15(text, _authority=_AUTHORITY15,
                           _stems=_AUTHORITY_STEMS15,
-                          _readings=_readings15):
+                          _readings=_readings15,
+                          _spellings=_AUTHORITY_SPELLINGS15,
+                          _nato=_NATO15):
     out = set()
-    remainders = []
+    if len(text) > 160:
+        # Authority + stem in any dress (morse/NATO
+        # spelled longest) fits well under this; longer
+        # text is prose, and judging every remainder of
+        # it made secret_shaped ~0.5s per description
+        # (play16 merge perf).
+        return out
     tokens = [t for t in re.split(r"[^A-Za-z0-9=+/]+", text)
               if t]
+    if tokens and all(t.isalpha() for t in tokens) \
+            and re.fullmatch(
+                r"[A-Za-z\s_\-.,;:()\[\]']+", text) \
+            and not any(t.casefold() in _authority
+                        or t.casefold() in _spellings
+                        or t.casefold() in _nato
+                        for t in tokens):
+        # Alpha-token fast path (play16 merge perf):
+        # encoded/spelled authority segment carries
+        # digits/punctuation or is itself a spelling /
+        # NATO token, so plain alpha tokens claim only
+        # via glued authority spelling or a whole-squash
+        # transform landing on authority+stem / stem.
+        # Prose through the full remainder machinery
+        # made secret_shaped ~0.3s per description and
+        # registry import minutes.
+        low = "".join(tokens).casefold()
+        if len(low) < 8 or any(
+                word in low for word in _authority):
+            if len(low) < 8:
+                return out
+        else:
+            for cut in range(4, min(len(low), 24)):
+                if low[:cut] in _spellings \
+                        and low[cut:] in _stems:
+                    out.add(low[cut:])
+                if low[-cut:] in _spellings \
+                        and low[:-cut] in _stems:
+                    out.add(low[:-cut])
+            plains = {low[::-1],
+                      low.translate(_ATBASH15)}
+            plains |= {low.translate(table)
+                       for table in _CAESAR_TABLES15}
+            for plain in plains:
+                if plain in _stems:
+                    out.add(plain)
+                if plain.startswith(tuple(_authority)) \
+                        or plain.endswith(
+                            tuple(_authority)):
+                    for word in _authority:
+                        if plain.startswith(word) and \
+                                plain[len(word):] \
+                                in _stems:
+                            out.add(plain[len(word):])
+                        if plain.endswith(word) and \
+                                plain[:-len(word)] \
+                                in _stems:
+                            out.add(plain[:-len(word)])
+            return out
+    remainders = []
     if any(t.casefold() in _authority for t in tokens):
         rest = [t for t in tokens
                 if t.casefold() not in _authority
@@ -343,20 +661,53 @@ def _authority_readings15(text, _authority=_AUTHORITY15,
         if low.endswith(word) and len(low) > len(word):
             remainders.append(text.strip()[:-len(word)])
     remainders += list(_readings(text))
-    for remainder in remainders:
+    # Round16: a transformed/encoded/spelled authority
+    # segment, glued prefix/suffix, or morse/NATO run
+    # beside a stem claims the same stem.  The remainder
+    # must still land on a dissent stem, so a dressed
+    # authority beside volume/session stays honest.
+    for match in re.finditer(r"[^\s_]+", text):
+        segment = match.group(0)
+        if segment.casefold() in _spellings or any(
+                re.sub(r"[^a-z]", "", reading.casefold())
+                in _authority
+                for reading in _readings(segment)):
+            remainders.append(
+                text[:match.start()] + text[match.end():])
+    stripped = text.strip()
+    low = stripped.casefold()
+    for cut in range(4, min(len(low), 24)):
+        if low[:cut] in _spellings:
+            remainders.append(stripped[cut:])
+        if low[-cut:] in _spellings:
+            remainders.append(stripped[:-cut])
+    for reading, start, end in (
+            _morse_runs15(text) + _nato_runs15(text, _nato)):
+        if reading in _authority:
+            remainders.append(text[:start] + text[end:])
+    for remainder in dict.fromkeys(remainders):
         if not remainder:
             continue
-        for reading in _readings(remainder) | {remainder}:
+        candidates = {remainder}
+        if len(remainder) <= 96:
+            candidates |= _readings(remainder)
+        for reading in candidates:
             plain = re.sub(r"[^a-z]", "", reading.casefold())
             if plain in _stems:
                 out.add(plain)
-            for word in _authority:
-                if plain.startswith(word) and \
-                        plain[len(word):] in _stems:
-                    out.add(plain[len(word):])
-                if plain.endswith(word) and \
-                        plain[:-len(word)] in _stems:
-                    out.add(plain[:-len(word)])
+            # Tuple startswith/endswith in C first: the
+            # per-word loop over every caesar reading of
+            # every remainder was ~750k calls per prose
+            # description (play16 merge perf).
+            if plain.startswith(tuple(_authority)) \
+                    or plain.endswith(tuple(_authority)):
+                for word in _authority:
+                    if plain.startswith(word) and \
+                            plain[len(word):] in _stems:
+                        out.add(plain[len(word):])
+                    if plain.endswith(word) and \
+                            plain[:-len(word)] in _stems:
+                        out.add(plain[:-len(word)])
     return out
 
 
@@ -372,7 +723,6 @@ def _round15_identity(text, _stems=_STEMS15,
             return plain
     hits = _authority(text)
     return min(hits) if hits else None
-
 
 def _label_texts15(label):
     """Stored texts inside a container label (play15c):
@@ -426,8 +776,11 @@ def _pinned_machinery(*modules, _names=None):
     container label, evil dict): a callback rebinding a
     judge or vocab mid-scan must not change the gates
     the scan is judged by, or the next scan (play15c,
-    after data15a).  Entry state is pinned, so a
-    caller's own monkeypatch before the call stands."""
+    after data15a).  Yields a holder whose ``changed``
+    is set when anything was rebound/mutated and
+    restored (round16): a verdict minted under the
+    mutation is refused by the judge, never waved
+    through on the strength of the restore alone."""
     import sys
     modules = list(modules)
     for _name in (
@@ -461,15 +814,18 @@ def _pinned_machinery(*modules, _names=None):
                                    fn.__defaults__,
                                    fn.__kwdefaults__)
         pins.append((mod, pinned, fns))
+    holder = SimpleNamespace(changed=False)
     try:
-        yield
+        yield holder
     finally:
         changed = False
         for mod, pinned, fns in pins:
             g = vars(mod)
             for name in list(g):
-                if _names is None and name not in pinned \
-                        and not name.startswith("__"):
+                if name not in pinned and not \
+                        name.startswith("__") and (
+                            _names is None
+                            or name in _names):
                     del g[name]
                     changed = True
             for name, (value, copied) in pinned.items():
@@ -492,6 +848,7 @@ def _pinned_machinery(*modules, _names=None):
                 fn.__code__ = code
                 fn.__defaults__ = defaults
                 fn.__kwdefaults__ = kwdefaults
+        holder.changed = changed
         if changed:
             # A verdict cached under poisoned vocab is
             # poison too (normalize/secret caches).
@@ -521,10 +878,22 @@ _JUDGE_NAMES15 = frozenset((
     "_CONFUSABLES", "_LEET", "_SMALL_CAPS", "_ENCLOSED",
     "_NORM_ASCII_TABLE", "_SIGNAL_ATTRS", "_DUP_YAML_KEYS",
     "_readings15", "_round15_identity", "_label_texts15",
+    "_MORSE15", "_AUTHORITY_SPELLINGS15", "_ATBASH15",
+    "_CAESAR_TABLES15", "_authority_readings15",
+    "_claim_readings15", "_gold_symbol", "_tf_claim_ok",
+    "_secret_shaped_uncached", "_secret_fact_key_uncached",
+    "signal_sane", "geometry_facts_ok", "facts_match_signal",
+    "append_unique_setup", "safe_error_text", "fin",
+    "fin_pos", "direction_of", "bar_index", "exact_int",
+    "_TF_MINUTES", "_DIGIT_WORDS15", "_morse_runs15",
+    "_nato_runs15", "_puny_readings15", "_uu_readings15",
+    "_b85_readings15", "_plain_stamp", "plain_stamp",
+    "_facts_normalize15", "_GEOMETRY_CAPTURED15",
     "_decoded_blobs", "_secret_key_dress_text",
     "_normalize_key_plain", "_secret_shaped_cached",
     "_secret_fact_key_cached", "_plain_copy",
-    "_folded_for_secret", "_blob_texts"))
+    "_folded_for_secret", "_blob_texts",
+    "_normalize_key_captured15", "_secret_shaped_captured15", "_secret_fact_key_captured15", "_secret_free_facts_captured15", "_clean_text_captured15", "_duplicate_json_keys_captured15", "_format_text_ok_captured15", "_facts_keys_ok_captured15", "_geometry_fact_twins_ok_captured15", "_snapshot_signal_captured15", "_safe_error_text_captured15", "_frame_meta_ok_captured15", "_signal_sane_captured15", "_geometry_facts_ok_captured15", "_facts_match_signal_captured15", "_append_unique_setup_captured15", "_plain_copy_captured15", "_decoded_blobs_captured15", "_secret_key_dress_text_captured15", "_folded_for_secret_captured15", "_fin_pos_captured15", "_direction_of_captured15", "_bar_index_captured15", "_exact_int_captured15", "_plain_stamp_captured15", "_frame_scale_ok_captured15", "_context_of_captured15", "_lying_dunders_captured15", "_same_value_captured15", "_label_texts15_captured15", "_claim_readings15_captured15", "_gold_symbol_captured15", "_tf_claim_ok_captured15", "_tf_norm_captured15", "_instrument_ok_captured15", "_safe_echo_captured15", "_fin_captured15"))
 
 
 def _pinned_judge(fn):
@@ -552,9 +921,40 @@ def _pinned_judge(fn):
             if mod is not None:
                 modules.append(mod)
         with _pinned_machinery(
-                *modules, _names=_JUDGE_NAMES15):
-            return fn(*args, **kwargs)
+                *modules, _names=_JUDGE_NAMES15) as pin:
+            result = fn(*args, **kwargs)
+        if pin.changed:
+            # Minted under mutation (round16): restore
+            # alone does not un-mint the verdict.
+            return None if fn.__name__ == "snapshot_signal" \
+                else False
+        return result
     return wrapper
+
+
+def _pinned_composed(refusal):
+    """Pin for composed tuple/dict judges (round16):
+    a callback/container/copy mutation during the
+    judgement restores and refuses, never mints."""
+    def decorate(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            import sys
+            modules = [sys.modules[__name__]]
+            for name in (
+                    "goldenswing.playbooks.hierarchy",
+                    "goldenswing.playbooks.registered_earners",
+                    "goldenswing.playbooks.qm_m5",
+                    "goldenswing.playbooks.killzone_open"):
+                mod = sys.modules.get(name)
+                if mod is not None:
+                    modules.append(mod)
+            with _pinned_machinery(
+                    *modules, _names=_JUDGE_NAMES15) as pin:
+                result = fn(*args, **kwargs)
+            return refusal if pin.changed else result
+        return wrapper
+    return decorate
 
 
 def normalize_key(key) -> str | None:
@@ -627,8 +1027,14 @@ def _normalize_key_plain_uncached(
     return _identity(plain) or folded
 
 
+#: Captured judge (round16): an injected permissive
+#: normalize_key cannot mint through composed gates.
+_facts_normalize15 = normalize_key
+
+
 @_pinned_judge
-def facts_keys_ok(context: dict, known) -> bool:
+def facts_keys_ok(context: dict, known,
+                  _normalize=None) -> bool:
     """No respelled/duplicate twin of a known fact key: a key
     that normalizes to a known key but is not that exact key
     ("Direction", "direction ", homoglyph) is a second,
@@ -639,7 +1045,7 @@ def facts_keys_ok(context: dict, known) -> bool:
         raise
     except BaseException:  # noqa: BLE001 - evil dict unreadable
         return False
-    _normalize = normalize_key
+    _normalize = _normalize or _facts_normalize15
     known = set(known)
     known_norm = {_normalize(k) for k in known}
     seen = set()
@@ -772,11 +1178,22 @@ _WRAPPER_KEYS = frozenset({
     "content", "info"})
 
 
+#: Captured canon/judges (round16): clearing the
+#: synonym dict or injecting a permissive judge
+#: before the call cannot mint a twin through.
+_GEOMETRY_CAPTURED15 = (
+    normalize_key,
+    MappingProxyType(dict(_GEOMETRY_SYNONYMS)),
+    _GEOMETRY_CANON, _WRAPPER_KEYS, _label_texts15,
+    _readings15, _authority_readings15)
+
+
 @_pinned_judge
 def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
                            invalidation=None, stop=None,
                            target=None, targets=None,
-                           score=None, index=None) -> bool:
+                           score=None, index=None,
+                           _captured=None) -> bool:
     """No synonym/plural/compound/reversed or nested-wrapper
     geometry twin contradicts the trade (round12).
 
@@ -797,44 +1214,40 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
     # Captured judges/vocab (play15c): a callback during
     # the plain copy / container extraction rebinding
     # module globals must not judge the remaining facts.
-    _normalize = normalize_key
-    _synonyms = _GEOMETRY_SYNONYMS
-    _canon_set = _GEOMETRY_CANON
-    _wrappers = _WRAPPER_KEYS
-    _label_texts = _label_texts15
-    _readings = _readings15
-    _authority = _authority_readings15
+    (_normalize, _synonyms, _canon_set, _wrappers,
+     _label_texts, _readings, _authority) = \
+        _captured or _GEOMETRY_CAPTURED15
     # Snapshot first (round14): an evil dict answered
     # clean on the secret/keys reads and dissent on the
     # plain-copy read; judge one plain copy only.
     try:
-        facts = _plain_copy(facts)
+        facts = _plain_copy_captured15(facts)
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001 - unreadable facts
         return False
-    d = direction_of(direction) if direction else 0
-    entry_f = fin_pos(entry) if entry is not None else None
-    inv_f = fin_pos(invalidation) \
+    d = _direction_of_captured15(direction) if direction else 0
+    entry_f = _fin_pos_captured15(entry) if entry is not None else None
+    inv_f = _fin_pos_captured15(invalidation) \
         if invalidation is not None else None
     _ = stop  # stop twins judge side/scale, not equality
-    target_f = fin_pos(target) if target is not None else None
+    target_f = _fin_pos_captured15(target) if target is not None else None
     if target_f is None and type(targets) in (list, tuple) \
             and targets:
-        target_f = fin_pos(targets[0])
+        target_f = _fin_pos_captured15(targets[0])
     target_list = None
     if type(targets) in (list, tuple):
-        target_list = [fin_pos(t) for t in targets]
+        target_list = [_fin_pos_captured15(t) for t in targets]
         if any(t is None for t in target_list):
             target_list = None
-    score_f = fin(score) if score is not None else None
-    index_i = bar_index(index) if index is not None else None
+    score_f = _fin_captured15(score) if score is not None else None
+    index_i = _bar_index_captured15(index) if index is not None else None
     # Declared facts inside the payload itself anchor twins
     # when the caller has no signal geometry (geometry_facts_ok).
     if entry_f is None and "entry" in facts:
-        entry_f = fin_pos(facts.get("entry"))
+        entry_f = _fin_pos_captured15(facts.get("entry"))
     if d == 0 and "direction" in facts:
-        d = direction_of(facts.get("direction"))
+        d = _direction_of_captured15(facts.get("direction"))
 
     def _close(got, want):
         return got is not None and want is not None and \
@@ -880,22 +1293,22 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
                                              or want == d)
             if canon == "direction_soft":
                 return True
-            got = direction_of(value)
+            got = _direction_of_captured15(value)
             return got != 0 and (d == 0 or got == d)
         if canon == "entry":
-            got = fin_pos(value)
+            got = _fin_pos_captured15(value)
             return _on_scale(got) and (
                 entry_f is None or _close(got, entry_f))
         if canon == "entry_scale":
-            return _on_scale(fin_pos(value))
+            return _on_scale(_fin_pos_captured15(value))
         if canon == "stop":
-            got = fin_pos(value)
+            got = _fin_pos_captured15(value)
             return _on_scale(got) and (
                 entry_f is None or d == 0 or
                 entry_f * 1e-9 < (entry_f - got) * d
                 <= entry_f)
         if canon == "invalidation":
-            got = fin_pos(value)
+            got = _fin_pos_captured15(value)
             if not _on_scale(got):
                 return False
             if inv_f is not None:
@@ -913,7 +1326,7 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
                     in ("poc", "vah", "val", "opposite_edge",
                         "asia_mid", "ib_mid", "mid", "midpoint"):
                 return True
-            got = fin_pos(value)
+            got = _fin_pos_captured15(value)
             if not _on_scale(got):
                 return False
             if target_f is not None:
@@ -925,7 +1338,7 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
             if type(value) not in (list, tuple) \
                     or len(value) > 32:
                 return False
-            vals = [fin_pos(v) for v in value]
+            vals = [_fin_pos_captured15(v) for v in value]
             if any(v is None or not _on_scale(v)
                    for v in vals):
                 return False
@@ -942,12 +1355,12 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
                         zip(vals, target_list))
             return True
         if canon == "score":
-            got = fin(value)
+            got = _fin_captured15(value)
             return got is not None and 0 <= got <= 100 and (
                 not strict or score_f is None
                 or _close(got, score_f))
         if canon == "index":
-            got = bar_index(value)
+            got = _bar_index_captured15(value)
             return got is not None and (
                 not strict or index_i is None
                 or got == index_i)
@@ -972,14 +1385,14 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
                        and type(v) not in _EXACT_NUMBERS
                        for v in named):
                     return False
-                prices = [fin_pos(v) for v in named
+                prices = [_fin_pos_captured15(v) for v in named
                           if v is not None]
                 return bool(prices) and all(
                     _on_scale(v) for v in prices)
             if type(value) not in (list, tuple) \
                     or len(value) != 2:
                 return False
-            zlo, zhi = fin_pos(value[0]), fin_pos(value[1])
+            zlo, zhi = _fin_pos_captured15(value[0]), _fin_pos_captured15(value[1])
             return zlo is not None and zhi is not None \
                 and zlo <= zhi and _on_scale(zlo) \
                 and _on_scale(zhi)
@@ -1044,7 +1457,7 @@ def geometry_fact_twins_ok(facts, *, direction=0, entry=None,
                     return False
                 continue
             if norm == "sweepindex":
-                got = bar_index(value) \
+                got = _bar_index_captured15(value) \
                     if value is not None else None
                 if value is not None and (got is None or
                                           (index_i is not None
@@ -1308,19 +1721,82 @@ def _secret_key_dress_text(value, _nato=_NATO15,
         r"(?i)(?<![A-Za-z])(?:(?:" + nato_alt
         + r")[ _\-])+(?:" + nato_alt + r")(?![A-Za-z])",
         _nato_sub, out)
+    # Round16 dress: morse runs, punycode labels, framed
+    # ascii85 and whole dressed label tokens (base85/uu/
+    # rot13/caesar/atbash/reversed, transformed authority
+    # beside the stem) spell the secret label plain.
+    # Only a reading landing on a secret stem rewrites,
+    # so pass_rate= / pwd_changed_at= stay honest.
+    def _stem_of(label):
+        if len(label) > 48:
+            # Encoded authority+secret-stem label fits
+            # here; longer is prose chunk, and judging
+            # every chunk prefix of a description was
+            # the secret_shaped perf blowup (play16).
+            plain = re.sub(r"[^a-z]", "", label.casefold())
+            return plain if plain in _stems else None
+        for reading in _readings(label) | _authority(label):
+            plain = re.sub(r"[^a-z]", "", reading.casefold())
+            if plain in _stems:
+                return plain
+        plain = re.sub(r"[^a-z]", "", label.casefold())
+        return plain if plain in _stems else None
+
+    for reading, start, end in reversed(_morse_runs15(out)):
+        if reading in _stems:
+            out = out[:start] + reading + out[end:]
+
+    def _puny_sub(m):
+        stem = _stem_of(m.group(0))
+        return stem if stem else m.group(0)
+    out = re.sub(r"(?i)xn--[a-z0-9-]+", _puny_sub, out)
+    out = re.sub(r"<~[^~\s]+~>", _puny_sub, out)
+
+    def _label_sub(m):
+        token = m.group(0)
+        core = token.rstrip(".;:!?")
+        suffix = token[len(core):]
+        # A uu/base85 label may itself carry = or :;
+        # try the longest label first.
+        for cut in range(len(core) - 1, 0, -1):
+            if core[cut] in "=:" and cut + 1 < len(core):
+                stem = _stem_of(core[:cut])
+                if stem:
+                    return stem + core[cut] \
+                        + core[cut + 1:] + suffix
+        stem = _stem_of(core)
+        return stem + suffix if stem else token
+    out = re.sub(r"[^\s\"',}]{4,}", _label_sub, out)
     # Chunked / single encoded tokens decoding to a stem.
     def _chunk_sub(m):
         text = m.group(0)
+        if m.string[m.end():m.end() + 1] == "_" \
+                or m.string[m.start() - 1:m.start()] == "_":
+            # Part of a longer underscore label, judged
+            # whole by _label_sub: rewriting the chunk
+            # alone turned rot13 pass_rate into pass_engr
+            # and flagged the honest counter (play16).
+            return text
         parts = re.split(r"([ \t\r\n\-])", text)
         chunks = parts[::2]
         for k in range(len(chunks), 0, -1):
             prefix = "".join(parts[:2 * k - 1])
-            for reading in _readings(prefix) | \
-                    _authority(prefix):
-                plain = re.sub(
-                    r"[^a-z]", "", reading.casefold())
-                if plain in _stems:
-                    return plain + "".join(parts[2 * k - 1:])
+            if prefix.replace(" ", "").replace(
+                    "-", "").isalpha() \
+                    and len(prefix) > 24:
+                # Plain prose chunk: a transformed
+                # authority+stem squash fits in 24; longer
+                # alpha prefixes are description words and
+                # judging each was the import blowup.
+                continue
+            plain = _stem_of(prefix)
+            if plain and not (
+                    prefix[-1:] in ("=", ":")
+                    and prefix[:-1].casefold() in _stems):
+                # Plain stem + assignment separator is
+                # already spelled plain; rewriting it
+                # would eat the separator (play16 merge).
+                return plain + "".join(parts[2 * k - 1:])
         return text
     out = re.sub(
         r"[A-Za-z0-9+/=]{2,}(?:[ \t\r\n\-]"
@@ -1362,7 +1838,14 @@ def _decoded_blobs(text: str):
             r"[A-Za-z0-9+/=]{2,})+", text)[:64]:
         joined = re.sub(r"[ \t\r\n\-]", "", seq)
         for reading in _readings15(joined):
-            if reading.isprintable() and len(reading) >= 4:
+            # Decodings shrink; rot13/caesar/atbash/reversed
+            # readings are the same length as the joined
+            # prose and are judged as dress elsewhere —
+            # yielding all 25 shifts per prose chunk flooded
+            # the secret budget and refused honest long
+            # descriptions (play16 merge).
+            if reading.isprintable() \
+                    and 4 <= len(reading) < len(joined):
                 yield reading
     for blob in _BLOB_RE.findall(text)[:256]:
         # Base32hex dress (play15c).
@@ -1472,18 +1955,18 @@ def _secret_shaped_uncached(value, _depth=0,
         value = _REDACTED_RE.sub("x", value)
     if _PLAIN_SECRET_RE.search(value.casefold()):
         return True
-    if _SECRET_RE.search(_folded_for_secret(value)):
+    if _SECRET_RE.search(_folded_for_secret_captured15(value)):
         return True
     # pass/pwd/passwd + encoded secret-key dress
     # (play15c), judged on the plain-spelled reading.
-    dressed = _secret_key_dress_text(value)
+    dressed = _secret_key_dress_text_captured15(value)
     for candidate in {value, dressed}:
         if _PASS_DRESS_RE.search(candidate):
             return True
         if candidate != value and (
                 _PLAIN_SECRET_RE.search(candidate.casefold())
                 or _SECRET_RE.search(
-                    _folded_for_secret(candidate))):
+                    _folded_for_secret_captured15(candidate))):
             return True
     # Rot13 dress (round13): "gbxra=..." is token= rotated;
     # the key gate already knew rot13, the text gate did not.
@@ -1491,7 +1974,7 @@ def _secret_shaped_uncached(value, _depth=0,
         rotated = codecs.encode(value, "rot_13")
         if _PLAIN_SECRET_RE.search(rotated.casefold()) \
                 or _SECRET_RE.search(
-                    _folded_for_secret(rotated)):
+                    _folded_for_secret_captured15(rotated)):
             return True
         # Octal escape dress (round14): r"\164oken=" is
         # "token="; CSS hex reads it differently, so the
@@ -1503,7 +1986,7 @@ def _secret_shaped_uncached(value, _depth=0,
             if octal != value and (
                     _PLAIN_SECRET_RE.search(octal.casefold())
                     or _SECRET_RE.search(
-                        _folded_for_secret(octal))):
+                        _folded_for_secret_captured15(octal))):
                 return True
     # Triple/quadruple base64 (round12): depth 4 is the
     # plain text under four encodings.  A shared node
@@ -1513,7 +1996,7 @@ def _secret_shaped_uncached(value, _depth=0,
         return False
     if _budget is None:
         _budget = [128]
-    for decoded in _decoded_blobs(value):
+    for decoded in _decoded_blobs_captured15(value):
         _budget[0] -= 1
         if _budget[0] < 0:
             return True
@@ -1541,13 +2024,13 @@ def _secret_fact_key_uncached(key) -> bool:
         # the identity; ambiguous refuses.
         if isinstance(key, (tuple, list, set, frozenset)) \
                 or hasattr(type(key), "__iter__"):
-            texts = _label_texts15(key)
+            texts = _label_texts15_captured15(key)
             if texts is None:
                 return True
             return any(_secret_fact_key_uncached(text)
                        for text in texts)
         return False
-    norm = normalize_key(key)
+    norm = _normalize_key_captured15(key)
     if norm is None:
         return False
     if norm in _SECRET_KEYS:
@@ -1585,8 +2068,8 @@ def _secret_fact_key_uncached(key) -> bool:
     candidates = [plain[::-1],
                   codecs.encode(plain, "rot_13")
                   if plain.isascii() else ""]
-    candidates.extend(_decoded_blobs(plain))
-    return any(normalize_key(c) in _SECRET_KEYS
+    candidates.extend(_decoded_blobs_captured15(plain))
+    return any(_normalize_key_captured15(c) in _SECRET_KEYS
                for c in candidates if c)
 
 
@@ -1599,9 +2082,9 @@ def secret_free_facts(value, _depth=0, _budget=None) -> bool:
     if _budget[0] < 0 or _depth > 12:
         return False
     if type(value) is str:
-        return not secret_shaped(value) \
-            and format_text_ok(value) \
-            and not duplicate_json_keys(value)
+        return not _secret_shaped_captured15(value) \
+            and _format_text_ok_captured15(value) \
+            and not _duplicate_json_keys_captured15(value)
     if type(value) in (bytes, bytearray):
         # A credential in bytes dress is the credential
         # (round11): decode strict or refuse unreadable.
@@ -1609,9 +2092,9 @@ def secret_free_facts(value, _depth=0, _budget=None) -> bool:
             text = bytes(value).decode("utf-8", "strict")
         except (UnicodeDecodeError, ValueError):
             return False
-        return not secret_shaped(text) \
-            and format_text_ok(text) \
-            and not duplicate_json_keys(text)
+        return not _secret_shaped_captured15(text) \
+            and _format_text_ok_captured15(text) \
+            and not _duplicate_json_keys_captured15(text)
     if isinstance(value, dict):
         try:
             items = list(value.items())
@@ -1625,7 +2108,7 @@ def secret_free_facts(value, _depth=0, _budget=None) -> bool:
             # wearing an exact bounded int is a counter,
             # not credential material; the same key
             # wearing a string is the credential.
-            norm = normalize_key(k)
+            norm = _normalize_key_captured15(k)
             if norm is not None and type(v) is int \
                     and abs(v) <= 10 ** 15 and (
                         norm in ("tokencount",
@@ -1634,12 +2117,12 @@ def secret_free_facts(value, _depth=0, _budget=None) -> bool:
                             and norm[:-5] in (
                                 "token", "sessionid",
                                 "session", "pin"))):
-                return secret_free_facts(
+                return _secret_free_facts_captured15(
                     k, _depth + 1, _budget)
-            return not secret_fact_key(k) \
-                and secret_free_facts(
+            return not _secret_fact_key_captured15(k) \
+                and _secret_free_facts_captured15(
                     k, _depth + 1, _budget) \
-                and secret_free_facts(
+                and _secret_free_facts_captured15(
                     v, _depth + 1, _budget)
 
         return all(_entry_ok(k, v) for k, v in items)
@@ -1650,7 +2133,7 @@ def secret_free_facts(value, _depth=0, _budget=None) -> bool:
             raise
         except BaseException:  # noqa: BLE001 - evil container
             return False
-        return all(secret_free_facts(v, _depth + 1, _budget)
+        return all(_secret_free_facts_captured15(v, _depth + 1, _budget)
                    for v in items)
     return True
 
@@ -1660,7 +2143,7 @@ def safe_echo(value) -> str:
     honest short labels verbatim, anything else (secret,
     control text, unbounded) named unreadable, never leaked."""
     if type(value) is str and len(value) <= 32 \
-            and clean_text(value):
+            and _clean_text_captured15(value):
         return repr(value)
     return "'<unreadable>'"
 
@@ -1676,7 +2159,7 @@ def safe_error_text(exc) -> str:
         raise
     except BaseException:  # noqa: BLE001 - hostile __str__
         return f"{name}: <unreadable>"
-    if secret_shaped(message):
+    if _secret_shaped_captured15(message):
         return f"{name}: [redacted]"
     message = "".join(
         ch if 32 <= ord(ch) != 127 else " "
@@ -1720,7 +2203,7 @@ def duplicate_json_keys(text) -> bool:
             r"""\s*["']?([A-Za-z_][\w -]*)["']?\s*:\s+\S""",
             line)
         if match:
-            norm = normalize_key(match.group(1))
+            norm = _normalize_key_captured15(match.group(1))
             if norm in _DUP_YAML_KEYS:
                 if norm in seen_yaml:
                     return True
@@ -1729,7 +2212,7 @@ def duplicate_json_keys(text) -> bool:
         return False
 
     def _pairs(pairs):
-        norms = [normalize_key(k) for k, _v in pairs]
+        norms = [_normalize_key_captured15(k) for k, _v in pairs]
         if len(set(norms)) != len(norms):
             raise ValueError("duplicate json key")
         return dict(pairs)
@@ -1771,8 +2254,8 @@ def clean_text(value, *, limit: int = 128) -> bool:
     fake journal lines, whitespace-only is no identity)."""
     return type(value) is str and bool(value.strip()) \
         and value == value.strip() and len(value) <= limit \
-        and not secret_shaped(value) \
-        and not duplicate_json_keys(value) \
+        and not _secret_shaped_captured15(value) \
+        and not _duplicate_json_keys_captured15(value) \
         and all(unicodedata.category(ch) not in
                 ("Cc", "Cf", "Zl", "Zp") for ch in value)
 
@@ -1786,7 +2269,7 @@ def _plain_copy(value, _seen=frozenset()):
         seen = _seen | {id(value)}
         out = {}
         for k, v in value.items():
-            plain_k = _plain_copy(k, seen)
+            plain_k = _plain_copy_captured15(k, seen)
             # Duplicate keys after plain normalization (an
             # EvilStr("direction") twin beside "direction")
             # collapse last-wins: the surviving fact is chosen
@@ -1799,18 +2282,18 @@ def _plain_copy(value, _seen=frozenset()):
             if duplicate:
                 raise ValueError(
                     f"duplicate fact key {plain_k!r}")
-            out[plain_k] = _plain_copy(v, seen)
+            out[plain_k] = _plain_copy_captured15(v, seen)
         return out
     if isinstance(value, (set, frozenset)):
         try:
-            return {_plain_copy(v, _seen) for v in value}
+            return {_plain_copy_captured15(v, _seen) for v in value}
         except TypeError:
             return set(value)
     if isinstance(value, (list, tuple)):
         if id(value) in _seen:
             raise ValueError("cyclic fact data")
         seen = _seen | {id(value)}
-        items = [_plain_copy(v, seen) for v in value]
+        items = [_plain_copy_captured15(v, seen) for v in value]
         return items if isinstance(value, list) else tuple(items)
     if isinstance(value, str):
         return str.__str__(value)
@@ -1843,7 +2326,7 @@ def exact_int(value) -> int | None:
 
 def bar_index(value) -> int | None:
     """A non-negative exact bar index, else None."""
-    out = exact_int(value)
+    out = _exact_int_captured15(value)
     return out if out is not None and 0 <= out <= 10 ** 7 else None
 
 
@@ -1864,19 +2347,20 @@ def fin_pos(value) -> float | None:
     # Price floor (round13): a subnormal price (5e-324)
     # passed every relative-epsilon geometry check scaled
     # to itself; no gold price lives below 1e-12.
-    out = fin(value)
+    out = _fin_captured15(value)
     return out if out is not None \
         and 1e-12 < out <= 10 ** 7 else None
 
 
 def direction_of(value) -> int:
     """Exactly +1/-1 (int or exact float), else 0."""
-    out = fin(value)
+    out = _fin_captured15(value)
     if out is None or out not in (1.0, -1.0):
         return 0
     return int(out)
 
 
+@_pinned_composed({})
 def context_of(signal, context) -> dict:
     """Setup facts: explicit context, else the signal's own
     live_context, else {} — a junk shape is absent, never a
@@ -1887,11 +2371,11 @@ def context_of(signal, context) -> dict:
     # absent facts, never a crash and never a picked winner.
     try:
         if isinstance(context, dict) and context:
-            return _plain_copy(context)
+            return _plain_copy_captured15(context)
         live = getattr(signal, "live_context", None)
         if isinstance(live, dict):
-            return _plain_copy(live)
-        return _plain_copy(context) \
+            return _plain_copy_captured15(live)
+        return _plain_copy_captured15(context) \
             if isinstance(context, dict) else {}
     except (KeyboardInterrupt, GeneratorExit):
         raise
@@ -1906,13 +2390,13 @@ def instrument_ok(ctx, instruments, label: str) -> tuple[bool, str]:
         raise
     except BaseException:  # noqa: BLE001 - evil ctx absent
         instrument = None
-    if not clean_text(instrument) \
+    if not _clean_text_captured15(instrument) \
             or type(instruments) not in (tuple, list, set,
                                          frozenset) \
             or instrument not in [x for x in instruments
                                   if type(x) is str]:
         return False, (f"validated universe is {label}, "
-                       f"got {safe_echo(instrument)}")
+                       f"got {_safe_echo_captured15(instrument)}")
     return True, ""
 
 
@@ -1928,7 +2412,7 @@ def frame_scale_ok(entry, df, index=None) -> bool:
     >2x across the frame (gold 2000 -> 4300: every old touch
     read "foreign") and judged a bar by future closes.  No
     readable close column is no scale anchor: refuse."""
-    price = fin_pos(entry)
+    price = _fin_pos_captured15(entry)
     if price is None or df is None:
         return False
     try:
@@ -2001,13 +2485,13 @@ def _same_value(a, b) -> bool:
     if a is b:
         return True
     if type(a) in _EXACT_NUMBERS and type(b) in _EXACT_NUMBERS:
-        fa, fb = fin(a), fin(b)
+        fa, fb = _fin_captured15(a), _fin_captured15(b)
         return fa is not None and fa == fb
     if type(a) is not type(b):
         return False
     if isinstance(a, (list, tuple)):
         return len(a) == len(b) and all(
-            _same_value(x, y) for x, y in zip(a, b))
+            _same_value_captured15(x, y) for x, y in zip(a, b))
     try:
         return bool(a == b)
     except (KeyboardInterrupt, GeneratorExit):
@@ -2024,7 +2508,7 @@ def snapshot_signal(signal) -> dict | None:
     if signal is None or isinstance(
             signal, (str, bytes, dict, list, tuple)):
         return None
-    if lying_dunders(type(signal)):
+    if _lying_dunders_captured15(type(signal)):
         return None
     # A gate attr backed by a data descriptor (property) can
     # answer differently on every read AFTER any finite
@@ -2075,7 +2559,7 @@ def snapshot_signal(signal) -> dict | None:
     for attr in stored:
         if type(attr) is not str or attr in _SIGNAL_ATTRS:
             continue
-        norm = normalize_key(attr)
+        norm = _normalize_key_captured15(attr)
         if norm in ("plannedtargets", "sweepindex",
                     "pinbar") or norm.startswith("session"):
             continue
@@ -2094,7 +2578,7 @@ def snapshot_signal(signal) -> dict | None:
             default = _SIGNAL_DEFAULTS.get(attr)
             first = getattr(signal, attr, default)
             second = getattr(signal, attr, default)
-            if not _same_value(first, second):
+            if not _same_value_captured15(first, second):
                 return None
             if isinstance(first, (list, tuple)):
                 first = list(first)
@@ -2104,7 +2588,7 @@ def snapshot_signal(signal) -> dict | None:
                 # snapshot aliased the dict, so a check body
                 # rewriting live_context in place poisoned
                 # the facts the restore claimed to restore.
-                first = _plain_copy(first)
+                first = _plain_copy_captured15(first)
             snap[attr] = first
     except (KeyboardInterrupt, GeneratorExit):
         raise
@@ -2194,12 +2678,12 @@ def stamp_in_frame(stamp, df) -> bool:
     An empty/unreadable/non-datetime frame cannot verify the
     stamp at all: unverifiable refuses, never passes
     (round8 — the old except-branch returned True)."""
-    stamp = plain_stamp(stamp)
+    stamp = _plain_stamp_captured15(stamp)
     if stamp is None:
         return False
     try:
         index = df.index
-        first, last = plain_stamp(index[0]), plain_stamp(index[-1])
+        first, last = _plain_stamp_captured15(index[0]), _plain_stamp_captured15(index[-1])
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001
@@ -2223,13 +2707,14 @@ def stamp_in_frame(stamp, df) -> bool:
         return False
 
 
+@_pinned_composed((False, "signal is not a signal"))
 def signal_sane(signal, ctx=None) -> tuple[bool, str]:
     """The signal itself is a tradable shape: exact direction and
     bar, finite positive entry/invalidation on opposite sides of
     the trade, targets ahead, finite score/ATR.  ``ctx`` (when it
     carries a frame) bounds the signal bar to bars that exist —
     a future index is a different signal, not this one."""
-    snap = snapshot_signal(signal)
+    snap = _snapshot_signal_captured15(signal)
     if snap is None:
         return False, "signal is not a signal"
     try:
@@ -2241,15 +2726,15 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
         raise
     except BaseException:  # noqa: BLE001 - evil ctx absent
         return False, "context carries no instrument"
-    if ctx is not None and not clean_text(instrument):
+    if ctx is not None and not _clean_text_captured15(instrument):
         return False, "context carries no instrument"
-    d = direction_of(snap["direction"])
+    d = _direction_of_captured15(snap["direction"])
     if d == 0:
         return False, "signal direction degenerate"
-    index = bar_index(snap["index"])
+    index = _bar_index_captured15(snap["index"])
     if index is None:
         return False, "signal bar degenerate"
-    if snap["kind"] is not None and not clean_text(snap["kind"]):
+    if snap["kind"] is not None and not _clean_text_captured15(snap["kind"]):
         # Kind absent stays readable here (older producers);
         # the owner band requires it.  A present-but-forged
         # kind (control/whitespace/subclass) refuses.
@@ -2277,12 +2762,12 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
             except BaseException:  # noqa: BLE001
                 bar_stamp = None
             if bar_stamp is not None and (
-                    plain_stamp(stamp) is None
-                    or plain_stamp(stamp)
-                    != plain_stamp(bar_stamp)):
+                    _plain_stamp_captured15(stamp) is None
+                    or _plain_stamp_captured15(stamp)
+                    != _plain_stamp_captured15(bar_stamp)):
                 return False, "signal timestamp != signal bar"
-    entry = fin_pos(snap["entry_ref"])
-    invalidation = fin_pos(snap["invalidation"])
+    entry = _fin_pos_captured15(snap["entry_ref"])
+    invalidation = _fin_pos_captured15(snap["invalidation"])
     if entry is None or invalidation is None:
         return False, "signal entry/invalidation unmeasured"
     risk = (entry - invalidation) * d
@@ -2300,8 +2785,8 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
     # 0 skipped this check while carrying a wrong-side stop.
     if broker_stop is not None and not (
             type(broker_stop) in _EXACT_NUMBERS
-            and fin(broker_stop) == 0.0):
-        stop = fin_pos(broker_stop)
+            and _fin_captured15(broker_stop) == 0.0):
+        stop = _fin_pos_captured15(broker_stop)
         if stop is None or not math.isfinite((entry - stop) * d) \
                 or (entry - stop) * d <= entry * 1e-9 \
                 or (entry - stop) * d > entry:
@@ -2313,7 +2798,7 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
         return False, "signal targets degenerate"
     prev = entry
     for target in targets:
-        value = fin_pos(target)
+        value = _fin_pos_captured15(target)
         # A ladder climbs away from entry: unsorted/duplicate/
         # epsilon rungs double-bank one level or bank nothing;
         # a rung farther than the entry price is off-scale.
@@ -2323,11 +2808,11 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
                 or (value - entry) * d > entry:
             return False, "target not ahead of entry"
         prev = value
-    score = fin(snap["score"])
+    score = _fin_captured15(snap["score"])
     if score is None or not 0 <= score <= 100 \
             or 0 < score <= 1e-9:
         return False, "signal score unmeasured"
-    atr = fin(snap["atr"])
+    atr = _fin_captured15(snap["atr"])
     if atr is None or atr < 0 or atr > entry \
             or (0 < atr <= entry * 1e-9):
         # ATR larger than the price itself (or denormal) is a
@@ -2335,8 +2820,8 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
         # it is meaningless.  0 stays readable (unmeasured is
         # the owner band's refusal, not sanity's).
         return False, "signal ATR unmeasured"
-    if df is not None and not frame_scale_ok(
-            entry, df, index=bar_index(snap.get("index"))):
+    if df is not None and not _frame_scale_ok_captured15(
+            entry, df, index=_bar_index_captured15(snap.get("index"))):
         # Foreign-scale entry on this chart (round10).
         return False, "signal entry off the chart scale"
     # The rest of the surface downstream reads (round10):
@@ -2345,12 +2830,12 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
     zone = snap.get("entry_zone")
     zone_unset = zone is None or (
         type(zone) in (list, tuple) and len(zone) == 2
-        and all(type(z) in _EXACT_NUMBERS and fin(z) == 0.0
+        and all(type(z) in _EXACT_NUMBERS and _fin_captured15(z) == 0.0
                 for z in zone))
     if not zone_unset:
         if type(zone) not in (list, tuple) or len(zone) != 2:
             return False, "signal entry zone degenerate"
-        zlo, zhi = fin_pos(zone[0]), fin_pos(zone[1])
+        zlo, zhi = _fin_pos_captured15(zone[0]), _fin_pos_captured15(zone[1])
         if zlo is None or zhi is None or zlo > zhi \
                 or zhi - zlo > entry \
                 or zlo < 0.5 * entry or zhi > 2.0 * entry:
@@ -2362,23 +2847,23 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
     if factors is not None and (
             type(factors) not in (list, tuple)
             or len(factors) > 32
-            or not all(clean_text(f) for f in factors)):
+            or not all(_clean_text_captured15(f) for f in factors)):
         return False, "signal factors degenerate"
     sweep = snap.get("sweep_index")
     if sweep is not None:
-        sweep_i = bar_index(sweep)
+        sweep_i = _bar_index_captured15(sweep)
         if sweep_i is None or sweep_i > index:
             return False, "signal sweep bar degenerate"
     live = snap.get("live_context")
     if live is not None:
         if not isinstance(live, dict) \
-                or not secret_free_facts(live) \
-                or not facts_keys_ok(
+                or not _secret_free_facts_captured15(live) \
+                or not _facts_keys_ok_captured15(
                     live, ("direction", "entry", "stop",
                            "invalidation", "target",
                            "targets")):
             return False, "signal live facts degenerate"
-        if not geometry_fact_twins_ok(
+        if not _geometry_fact_twins_ok_captured15(
                 live, direction=d, entry=entry,
                 invalidation=invalidation,
                 targets=targets if type(targets)
@@ -2386,18 +2871,18 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
                 score=score, index=index):
             return False, "signal live facts twin geometry"
         try:
-            live = _plain_copy(live)
+            live = _plain_copy_captured15(live)
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException:  # noqa: BLE001
             return False, "signal live facts degenerate"
-        if "direction" in live and direction_of(
+        if "direction" in live and _direction_of_captured15(
                 live.get("direction")) != d:
             return False, "signal live facts direction mismatch"
         for key, want in (("entry", entry),
                           ("invalidation", invalidation)):
             if key in live:
-                got = fin_pos(live.get(key))
+                got = _fin_pos_captured15(live.get(key))
                 if got is None or abs(got - want) > \
                         1e-6 * max(1.0, abs(want)):
                     return False, \
@@ -2406,7 +2891,7 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
             # Live stop is the buffered broker stop: on the
             # loss side at/beyond invalidation, on entry
             # scale — never a foreign price (round11).
-            live_stop = fin_pos(live.get("stop"))
+            live_stop = _fin_pos_captured15(live.get("stop"))
             if live_stop is None \
                     or (entry - live_stop) * d <= entry * 1e-9 \
                     or (entry - live_stop) * d > entry \
@@ -2416,7 +2901,7 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
                     "signal live facts geometry mismatch"
         if "targets" in live:
             live_targets = live.get("targets")
-            vals = [fin_pos(v) for v in live_targets] \
+            vals = [_fin_pos_captured15(v) for v in live_targets] \
                 if type(live_targets) in (list, tuple) else []
             if type(live_targets) not in (list, tuple) \
                     or not vals or len(vals) > 32 \
@@ -2427,13 +2912,13 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
                     or [(v - entry) * d for v in vals] != \
                     sorted((v - entry) * d for v in vals) \
                     or (targets and abs(
-                        vals[0] - fin_pos(targets[0]))
+                        vals[0] - _fin_pos_captured15(targets[0]))
                         > 1e-6 * max(1.0, abs(vals[0]))):
                 return False, \
                     "signal live facts geometry mismatch"
         if "target" in live and targets:
-            got = fin_pos(live.get("target"))
-            want = fin_pos(targets[0])
+            got = _fin_pos_captured15(live.get("target"))
+            want = _fin_pos_captured15(targets[0])
             if got is None or want is None or abs(got - want) \
                     > 1e-6 * max(1.0, abs(want)):
                 return False, \
@@ -2441,6 +2926,7 @@ def signal_sane(signal, ctx=None) -> tuple[bool, str]:
     return True, ""
 
 
+@_pinned_composed((False, "setup facts unreadable"))
 def facts_match_signal(signal, context: dict,
                        direction_key: str = "direction"
                        ) -> tuple[bool, str]:
@@ -2453,33 +2939,34 @@ def facts_match_signal(signal, context: dict,
     # one plain copy, never a dict that answers clean
     # on the secret read and dissent on the copy read.
     try:
-        context = _plain_copy(context)
+        context = _plain_copy_captured15(context)
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001 - duplicate keys refuse
         return False, "setup facts unreadable"
-    if not secret_free_facts(context):
+    if not _secret_free_facts_captured15(context):
         return False, "setup facts carry a credential"
-    if not facts_keys_ok(context, (direction_key,)):
+    if not _facts_keys_ok_captured15(context, (direction_key,)):
         return False, "setup facts carry a respelled direction"
-    snap = snapshot_signal(signal) if signal is not None \
+    snap = _snapshot_signal_captured15(signal) if signal is not None \
         else None
     if signal is not None and snap is None:
         return False, "setup facts direction != signal direction"
-    _sig_d = direction_of(snap.get("direction")) \
+    _sig_d = _direction_of_captured15(snap.get("direction")) \
         if snap else 0
-    _sig_entry = fin_pos(snap.get("entry_ref")) if snap \
+    _sig_entry = _fin_pos_captured15(snap.get("entry_ref")) if snap \
         else None
-    if not geometry_fact_twins_ok(
+    if not _geometry_fact_twins_ok_captured15(
             context, direction=_sig_d, entry=_sig_entry):
         return False, "setup facts carry twin geometry"
     if direction_key in context:
-        d = direction_of(context.get(direction_key))
+        d = _direction_of_captured15(context.get(direction_key))
         if d == 0 or d != _sig_d:
             return False, "setup facts direction != signal direction"
     return True, ""
 
 
+@_pinned_composed((False, "setup facts unreadable"))
 def geometry_facts_ok(context: dict, direction: int
                       ) -> tuple[bool, str]:
     """Entry/stop/invalidation/target facts (when declared) are
@@ -2489,21 +2976,21 @@ def geometry_facts_ok(context: dict, direction: int
     if not isinstance(context, dict):
         return False, "setup facts unreadable"
     try:
-        context = _plain_copy(context)
+        context = _plain_copy_captured15(context)
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001 - duplicate keys refuse
         return False, "setup facts unreadable"
-    if not secret_free_facts(context):
+    if not _secret_free_facts_captured15(context):
         return False, "setup facts carry a credential"
-    if not facts_keys_ok(
+    if not _facts_keys_ok_captured15(
             context, ("entry", "stop", "invalidation",
                       "target", "targets", "direction")):
         return False, "setup facts carry respelled geometry"
-    d = direction_of(direction)
+    d = _direction_of_captured15(direction)
     if d == 0:
         return False, "setup facts direction degenerate"
-    entry = fin_pos(context.get("entry")) \
+    entry = _fin_pos_captured15(context.get("entry")) \
         if "entry" in context else None
     if "entry" in context and entry is None:
         return False, "entry fact degenerate"
@@ -2514,11 +3001,11 @@ def geometry_facts_ok(context: dict, direction: int
         # A stop/target with no entry fact has no verifiable
         # side: wrong-side geometry verified clean (round8).
         return False, "geometry facts carry no entry"
-    if not geometry_fact_twins_ok(
+    if not _geometry_fact_twins_ok_captured15(
             context, direction=d, entry=entry,
-            invalidation=fin_pos(context.get("invalidation"))
+            invalidation=_fin_pos_captured15(context.get("invalidation"))
             if "invalidation" in context else None,
-            target=fin_pos(context.get("target"))
+            target=_fin_pos_captured15(context.get("target"))
             if "target" in context else None,
             targets=context.get("targets")
             if type(context.get("targets"))
@@ -2526,7 +3013,7 @@ def geometry_facts_ok(context: dict, direction: int
         return False, "setup facts carry twin geometry"
     for key in ("stop", "invalidation"):
         if key in context:
-            value = fin_pos(context.get(key))
+            value = _fin_pos_captured15(context.get(key))
             if value is None:
                 return False, f"{key} fact degenerate"
             if entry is not None and (
@@ -2535,7 +3022,7 @@ def geometry_facts_ok(context: dict, direction: int
                     or (entry - value) * d > entry):
                 return False, f"{key} on the wrong side of entry"
     if "target" in context:
-        value = fin_pos(context.get("target"))
+        value = _fin_pos_captured15(context.get("target"))
         if value is None:
             return False, "target fact degenerate"
         if entry is not None and (
@@ -2552,7 +3039,7 @@ def geometry_facts_ok(context: dict, direction: int
             return False, "targets fact degenerate"
         prev = entry
         for rung in raw:
-            value = fin_pos(rung)
+            value = _fin_pos_captured15(rung)
             if value is None or prev is None \
                     or not math.isfinite((value - prev) * d) \
                     or (value - prev) * d <= entry * 1e-9 \
@@ -2562,6 +3049,7 @@ def geometry_facts_ok(context: dict, direction: int
     return True, ""
 
 
+@_pinned_judge
 def append_unique_setup(out: list, setup: dict) -> bool:
     """Append a setup unless this bar already emitted the same
     trade (same direction + entry).  Multiple pending records
@@ -2572,24 +3060,24 @@ def append_unique_setup(out: list, setup: dict) -> bool:
     if type(out) is not list or not isinstance(setup, dict):
         return False
     try:
-        setup = _plain_copy(setup)
+        setup = _plain_copy_captured15(setup)
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001 - duplicate keys refuse
         return False
-    if not secret_free_facts(setup):
+    if not _secret_free_facts_captured15(setup):
         return False
-    if not facts_keys_ok(
+    if not _facts_keys_ok_captured15(
             setup, ("direction", "entry", "stop",
                     "invalidation", "target", "targets")):
         return False
-    if not geometry_fact_twins_ok(
+    if not _geometry_fact_twins_ok_captured15(
             setup,
-            direction=direction_of(setup.get("direction")),
-            entry=fin_pos(setup.get("entry")),
-            invalidation=fin_pos(setup.get("invalidation"))
+            direction=_direction_of_captured15(setup.get("direction")),
+            entry=_fin_pos_captured15(setup.get("entry")),
+            invalidation=_fin_pos_captured15(setup.get("invalidation"))
             if "invalidation" in setup else None,
-            target=fin_pos(setup.get("target"))
+            target=_fin_pos_captured15(setup.get("target"))
             if "target" in setup else None,
             targets=setup.get("targets")
             if type(setup.get("targets"))
@@ -2603,8 +3091,8 @@ def append_unique_setup(out: list, setup: dict) -> bool:
     # stays distinct at the emission dedupe layer, where
     # kind is a real field.
     def _setup_key(item):
-        return (direction_of(item.get("direction")),
-                fin_pos(item.get("entry")))
+        return (_direction_of_captured15(item.get("direction")),
+                _fin_pos_captured15(item.get("entry")))
     key = _setup_key(setup)
     if key[0] == 0 or key[1] is None:
         return False
@@ -2621,8 +3109,8 @@ def append_unique_setup(out: list, setup: dict) -> bool:
             # Snapshot the kept record too (round14): an
             # evil dict's get() answered a different trade
             # on the dedupe read than downstream reads.
-            existing_plain = _plain_copy(existing)
-            if not secret_free_facts(existing_plain):
+            existing_plain = _plain_copy_captured15(existing)
+            if not _secret_free_facts_captured15(existing_plain):
                 return False
             existing_key = _setup_key(existing_plain)
         except (KeyboardInterrupt, GeneratorExit):
@@ -2677,11 +3165,53 @@ def _claim_readings15(value, _nato=_NATO15,
                       _braille=_BRAILLE15,
                       _digits=_DIGIT_WORDS15,
                       _readings=_readings15,
-                      _authority=_authority_readings15):
+                      _authority=_authority_readings15,
+                      _authority_words=_AUTHORITY15,
+                      _spellings=_AUTHORITY_SPELLINGS15,
+                      _morse=_MORSE15):
     """Plain readings of a symbol/timeframe claim value
     in encoded dress (play15c), NATO/braille digit
-    forms included ("hotel one" / braille H1)."""
+    forms included ("hotel one" / braille H1).  Round16:
+    authority/transformed-authority dress beside the
+    claim (official_M5 / approved_xauusd) and morse +
+    digit-word clocks ("-- five") read as the claim."""
     out = set(_readings(value)) | set(_authority(value))
+    remainders = []
+    for match in re.finditer(r"[^\s_]+", value):
+        if match.group(0).casefold() in _spellings:
+            remainders.append(
+                value[:match.start()] + value[match.end():])
+    low = value.strip().casefold()
+    for word in _authority_words:
+        if low.startswith(word) and len(low) > len(word):
+            remainders.append(value.strip()[len(word):])
+        if low.endswith(word) and len(low) > len(word):
+            remainders.append(value.strip()[:-len(word)])
+    for reading, start, end in (
+            _morse_runs15(value) + _nato_runs15(value, _nato)):
+        if reading in _authority_words:
+            remainders.append(value[:start] + value[end:])
+    for remainder in remainders:
+        remainder = remainder.strip(" _-")
+        if remainder:
+            out.add(remainder)
+            out |= _readings(remainder)
+    parts = [t for t in re.split(r"[\s/|]+", value) if t]
+    if len(parts) >= 2 and any(t in _morse for t in parts):
+        letters, ok = [], True
+        for part in parts:
+            low_part = part.casefold()
+            if part in _morse:
+                letters.append(_morse[part])
+            elif low_part in _digits:
+                letters.append(_digits[low_part])
+            elif low_part in _nato:
+                letters.append(_nato[low_part])
+            else:
+                ok = False
+                break
+        if ok:
+            out.add("".join(letters))
     tokens = [t.casefold() for t in
               re.split(r"[^A-Za-z]+", value) if t]
     if len(tokens) >= 2 and all(
@@ -2704,7 +3234,7 @@ def _claim_readings15(value, _nato=_NATO15,
 def _gold_symbol(value) -> bool:
     if type(value) is not str:
         return False
-    norm = normalize_key(value)
+    norm = _normalize_key_captured15(value)
     if bool(norm) and (
             norm.startswith(("xauusd", "gold"))
             or norm in ("xau", "gcf", "gc")):
@@ -2712,8 +3242,8 @@ def _gold_symbol(value) -> bool:
     # Encoded claim value (play15c): decoded gold is
     # gold, decoded foreign is foreign; plain foreign
     # already refused above.
-    for reading in _claim_readings15(value):
-        got = normalize_key(reading)
+    for reading in _claim_readings15_captured15(value):
+        got = _normalize_key_captured15(reading)
         if got and (got.startswith(("xauusd", "gold"))
                     or got in ("xau", "gcf", "gc")):
             return True
@@ -2723,17 +3253,19 @@ def _gold_symbol(value) -> bool:
 def _tf_claim_ok(value, tf) -> bool:
     if tf is None:
         return True
-    want = _tf_norm(tf)
+    want = _tf_norm_captured15(tf)
     if type(value) is str:
-        norm = _tf_norm(value)
+        norm = _tf_norm_captured15(value)
         if norm in _TF_VOCAB:
             return norm == want
         # Encoded wrong-clock claim (play15c) is the
         # clock it encodes, not honest junk text.
-        for reading in _claim_readings15(value):
-            got = _tf_norm(reading)
-            if got in _TF_VOCAB:
-                return got == want
+        clocks = {_tf_norm_captured15(reading)
+                  for reading in
+                  _claim_readings15_captured15(value)}
+        clocks &= _TF_VOCAB
+        if clocks:
+            return clocks == {want}
         return True
     if type(value) is int and type(tf) is str:
         return _TF_MINUTES.get(tf) in (None, value)
@@ -2745,13 +3277,13 @@ def frame_meta_ok(df, tf=None) -> bool:
     """No foreign symbol / wrong-clock claim in frame
     attrs or symbol/timeframe columns, in encoded/
     authority/container dress alike (play15c)."""
-    _normalize = normalize_key
+    _normalize = _normalize_key_captured15
     _symbol_keys = _SYMBOL_KEYS
     _tf_keys = _TF_KEYS
-    _label_texts = _label_texts15
-    _secret_key = secret_fact_key
-    _secret_shaped = secret_shaped
-    _secret_free = secret_free_facts
+    _label_texts = _label_texts15_captured15
+    _secret_key = _secret_fact_key_captured15
+    _secret_shaped = _secret_shaped_captured15
+    _secret_free = _secret_free_facts_captured15
 
     def _key_norms(key):
         if isinstance(key, str):
@@ -2775,10 +3307,10 @@ def frame_meta_ok(df, tf=None) -> bool:
                 if _secret_key(key):
                     return False
                 if any(n in _symbol_keys for n in norms) \
-                        and not _gold_symbol(value):
+                        and not _gold_symbol_captured15(value):
                     return False
                 if any(n in _tf_keys for n in norms) \
-                        and not _tf_claim_ok(value, tf):
+                        and not _tf_claim_ok_captured15(value, tf):
                     return False
                 if type(value) is str and len(value) <= 512 \
                         and _secret_shaped(value):
@@ -2802,9 +3334,9 @@ def frame_meta_ok(df, tf=None) -> bool:
             for value in values[:100000]:
                 if value is None:
                     continue
-                if symbol and not _gold_symbol(value):
+                if symbol and not _gold_symbol_captured15(value):
                     return False
-                if clock and not _tf_claim_ok(value, tf):
+                if clock and not _tf_claim_ok_captured15(value, tf):
                     return False
     except (KeyboardInterrupt, GeneratorExit):
         raise
@@ -2817,12 +3349,56 @@ def scale_coherent(anchor, values) -> bool:
     """Every value on the anchor's price scale (half to
     twice): a foreign-scale threaded frame beside a gold
     scan is a different instrument voting (round14)."""
-    anchor_f = fin_pos(anchor)
+    anchor_f = _fin_pos_captured15(anchor)
     if anchor_f is None:
         return False
     for value in values:
-        got = fin_pos(value)
+        got = _fin_pos_captured15(value)
         if got is None or not 0.5 * anchor_f <= got \
                 <= 2.0 * anchor_f:
             return False
     return True
+
+
+#: Captured judges (round16): composed gates call these
+#: originals, so an injected permissive judge/canon
+#: rebound in the module namespace cannot mint through
+#: them; a callback rebinding a capture itself is
+#: pinned, restored and refused by _pinned_judge.
+_normalize_key_captured15 = normalize_key
+_secret_shaped_captured15 = secret_shaped
+_secret_fact_key_captured15 = secret_fact_key
+_secret_free_facts_captured15 = secret_free_facts
+_clean_text_captured15 = clean_text
+_duplicate_json_keys_captured15 = duplicate_json_keys
+_format_text_ok_captured15 = format_text_ok
+_facts_keys_ok_captured15 = facts_keys_ok
+_geometry_fact_twins_ok_captured15 = geometry_fact_twins_ok
+_snapshot_signal_captured15 = snapshot_signal
+_safe_error_text_captured15 = safe_error_text
+_frame_meta_ok_captured15 = frame_meta_ok
+_signal_sane_captured15 = signal_sane
+_geometry_facts_ok_captured15 = geometry_facts_ok
+_facts_match_signal_captured15 = facts_match_signal
+_append_unique_setup_captured15 = append_unique_setup
+_plain_copy_captured15 = _plain_copy
+_decoded_blobs_captured15 = _decoded_blobs
+_secret_key_dress_text_captured15 = _secret_key_dress_text
+_folded_for_secret_captured15 = _folded_for_secret
+_fin_pos_captured15 = fin_pos
+_direction_of_captured15 = direction_of
+_bar_index_captured15 = bar_index
+_exact_int_captured15 = exact_int
+_plain_stamp_captured15 = plain_stamp
+_frame_scale_ok_captured15 = frame_scale_ok
+_context_of_captured15 = context_of
+_lying_dunders_captured15 = lying_dunders
+_same_value_captured15 = _same_value
+_label_texts15_captured15 = _label_texts15
+_claim_readings15_captured15 = _claim_readings15
+_gold_symbol_captured15 = _gold_symbol
+_tf_claim_ok_captured15 = _tf_claim_ok
+_tf_norm_captured15 = _tf_norm
+_instrument_ok_captured15 = instrument_ok
+_safe_echo_captured15 = safe_echo
+_fin_captured15 = fin

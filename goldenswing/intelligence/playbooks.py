@@ -60,7 +60,16 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 from ..charts.safe_json import redact_secret_text
-from ..execution.playbook_registry import PLAYBOOK_NAMES, spec_for, trigger_tf_of
+from ..execution.playbook_registry import (
+    PLAYBOOK_NAMES,
+    _b85_readings,
+    _canonical_decodings,
+    _morse_runs_digits,
+    _puny_readings,
+    _uu_readings,
+    spec_for,
+    trigger_tf_of,
+)
 from .data import (
     ABOVE_TF,
     NINE_TFS,
@@ -86,11 +95,62 @@ from .roles import TimeframeRoleMap
 from .setup import Setup, copy_setup
 from .situation import situation_from_slice
 
+_SECRET_STEMS16 = frozenset({
+    "password", "passwd", "passphrase", "passcode",
+    "pwd", "pass", "token", "secret", "apikey",
+    "sessionid", "credential", "credentials"})
+
 
 def _redact_text(v):
     # Both redactors (reader12c): data's synonym/plain-
     # English dress rode reasons/theses verbatim.
-    return redact_secret_text(redact_secrets(v))
+    text = redact_secret_text(redact_secrets(v))
+    if type(text) is not str:
+        return text
+    # Round16 dress (play16c): a uu/morse secret payload
+    # and a punycode/base85/uu/morse secret label assigned
+    # a value rode the record verbatim past both redactors.
+    # Canonical readings only (registry helpers), so
+    # pass_rate / true_range / xn--mnchen-3ya /
+    # official_volume stand whole.
+    whole = text.strip()
+    for reading in set(_canonical_decodings(whole)) \
+            | _uu_readings(whole) | _b85_readings(whole):
+        plain = re.sub(r"[^a-z0-9=]", "", reading.casefold())
+        if any(plain.startswith((stem + "=", stem + ":"))
+               for stem in _SECRET_STEMS16):
+            return "[redacted]"
+    for reading, start, end in _morse_runs_digits(text):
+        glued = reading.casefold()
+        if any(glued.startswith(stem)
+               and len(glued) > len(stem) + 5
+               and any(ch.isdigit()
+                       for ch in glued[len(stem):])
+               for stem in _SECRET_STEMS16):
+            text = text[:start] + "[redacted]" + text[end:]
+            continue
+        if reading in _SECRET_STEMS16:
+            tail = re.match(r"\s*[:=]\s*\S+", text[end:])
+            if tail:
+                text = text[:start] + "[redacted]" \
+                    + text[end + tail.end():]
+    out = []
+    for seg in re.split(r"(\s+)", text):
+        redacted = seg
+        for i, ch in enumerate(seg):
+            if ch not in "=:" or i < 2 \
+                    or not seg[i + 1:].strip("=:;,"):
+                continue
+            label = seg[:i].strip(".,;()[]{}\"'")
+            readings = _puny_readings(label) \
+                | _uu_readings(label) \
+                | _b85_readings(label)
+            if any(re.sub(r"[^a-z]", "", r.casefold())
+                   in _SECRET_STEMS16 for r in readings):
+                redacted = "[redacted]"
+                break
+        out.append(redacted)
+    return "".join(out)
 
 #: Playbooks whose scan path requires featurized MarketState
 #: objects (``needs_states = True`` on the class) — the migration

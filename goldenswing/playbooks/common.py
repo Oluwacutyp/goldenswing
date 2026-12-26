@@ -28,8 +28,11 @@ relabeled.  The reading informs the owner; it does not gate the
 from __future__ import annotations
 
 import base64 as _b64
+import binascii as _binascii
+import codecs as _codecs
 import re
 import sys
+import unicodedata as _unicodedata
 from types import MappingProxyType
 
 import numpy as np
@@ -57,8 +60,14 @@ _EXACT_INTS = (int, np.int8, np.int16, np.int32, np.int64,
 #: copied small with summary stems).
 _AUTHORITY15 = frozenset((
     "official", "authoritative", "verified", "certified",
-    "canonical", "true", "genuine", "trusted",
-    "definitive", "authentic"))
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic",
+    # Round16 synonyms (see signal_sanity): only over a
+    # summary stem; approved_volume et al. stay honest.
+    "approved", "validated", "attested", "accredited",
+    "confirmed", "vetted", "proven", "authorised",
+    "authorized", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially"))
 _DRESS_STEMS15 = frozenset((
     "trades", "total_r", "pf", "wins", "losses",
     "win_rate", "avg_r", "trade_count", "trades_count",
@@ -81,6 +90,224 @@ _BRAILLE15 = MappingProxyType(dict(zip(
     "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
     "abcdefghijklmnopqrstuvwxyz")))
 _CHUNK_SEPS15 = " \t\r\n-_"
+# Round16 dress (reader16/data16 births, after the
+# shared feed/_dissent helpers; copied small with
+# summary stems, layering as above): base85/ascii85
+# (framed too), uu, morse, punycode, rot13/reversed/
+# atbash/caesar (alpha >= 4; short pf dress honest),
+# transformed/encoded/spelled authority beside a stem.
+# Canonical re-encode only; xn--mnchen-3ya rides.
+_CONF16 = MappingProxyType({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    "\u0432": "b", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x", "\u03c9": "w"})
+_MORSE15 = MappingProxyType({
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"})
+_MORSE_RUN_RE15 = re.compile(
+    r"[.\-−–—·•]+(?:[\s/|;:,_\t]+[.\-−–—·•]+)+")
+_MORSE_TRANS15 = str.maketrans("−–—·•", "---..")
+_ATBASH15 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_CAESAR_TABLES15 = tuple(
+    str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "".join(chr((i + shift) % 26 + base)
+                for base in (97, 65) for i in range(26)))
+    for shift in range(1, 26))
+
+
+def _printable_word15(raw):
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if len(text) < 2 or not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_ -]*", text):
+        return None
+    return text
+
+
+def _uu_readings15(text):
+    out = set()
+    candidates = [text.strip()]
+    candidates += [seg for seg in re.split(r"[\s_]+", text)
+                   if seg]
+    for cand in candidates:
+        cand = cand.strip(_CHUNK_SEPS15)
+        if not 4 <= len(cand) <= 128 \
+                or not 34 <= ord(cand[0]) <= 64:
+            continue
+        try:
+            raw = _binascii.a2b_uu(cand)
+        except Exception:  # noqa: BLE001,S112 - not uu
+            continue
+        if raw and _binascii.b2a_uu(raw).decode().strip() \
+                == cand:
+            word = _printable_word15(raw)
+            if word:
+                out.add(word)
+    return out
+
+
+def _b85_readings15(text):
+    out = set()
+    candidates = [text.strip()]
+    candidates += [seg for seg in re.split(r"[\s_]+", text)
+                   if seg]
+    for cand in candidates:
+        cand = cand.strip(_CHUNK_SEPS15)
+        framed = cand.startswith("<~") \
+            and cand.endswith("~>") and len(cand) > 4
+        if framed:
+            bodies = [(cand[2:-2], (_b64.a85decode,
+                                     _b64.a85encode))]
+        else:
+            bodies = [(cand, pair) for pair in (
+                (_b64.b85decode, _b64.b85encode),
+                (_b64.a85decode, _b64.a85encode))]
+        for body, (decoder, encoder) in bodies:
+            if not 3 <= len(body) <= 128 \
+                    or " " in body:
+                continue
+            try:
+                raw = decoder(body.encode())
+            except Exception:  # noqa: BLE001,S112 - not 85
+                continue
+            if encoder(raw).decode() == body:
+                word = _printable_word15(raw)
+                if word:
+                    out.add(word)
+    return out
+
+
+def _puny_readings15(text, _conf=_CONF16):
+    out = set()
+    if "xn--" not in text.casefold():
+        return out
+    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+        body = label[4:].casefold()
+        try:
+            decoded = body.encode().decode("punycode")
+            canonical = decoded.encode(
+                "punycode").decode()
+        except Exception:  # noqa: BLE001,S112 - not puny
+            continue
+        if canonical != body or not decoded:
+            continue
+        out.add(decoded)
+        folded = _unicodedata.normalize(
+            "NFKD", decoded.casefold())
+        folded = "".join(
+            c for c in folded
+            if not _unicodedata.combining(c))
+        out.add("".join(_conf.get(c, c) for c in folded
+                        if ord(c) < 128 or c in _conf))
+        out.add("".join(c for c in decoded if ord(c) < 128))
+    return {w for w in out if w}
+
+
+def _morse_runs15(text, _morse=_MORSE15):
+    """(reading, start, end) per morse run, any
+    separator dress (space/slash/pipe/unicode)."""
+    runs = []
+    if not any(c in text for c in ".-−–—·•"):
+        return runs
+    for match in _MORSE_RUN_RE15.finditer(text):
+        tokens = [tok.translate(_MORSE_TRANS15)
+                  for tok in re.split(
+                      r"[\s/|;:,_\t]+", match.group(0))
+                  if tok]
+        if len(tokens) >= 2 and all(
+                tok in _morse for tok in tokens):
+            runs.append(("".join(_morse[tok]
+                                  for tok in tokens),
+                         match.start(), match.end()))
+    return runs
+
+
+def _nato_runs15(text, _nato=_NATO15):
+    runs = []
+    tokens = [(m.group(0), m.start(), m.end())
+              for m in re.finditer(r"[A-Za-z]+", text)]
+    run = []
+    for tok, start, end in tokens + [("", len(text),
+                                      len(text))]:
+        if tok.casefold() in _nato:
+            run.append((_nato[tok.casefold()], start, end))
+            continue
+        if len(run) >= 3:
+            runs.append(("".join(c for c, _, _ in run),
+                         run[0][1], run[-1][2]))
+        run = []
+    return runs
+
+
+def _authority_spellings15(_authority=_AUTHORITY15,
+                           _nato=_NATO15,
+                           _braille=_BRAILLE15,
+                           _morse=_MORSE15):
+    """Every dress one authority claim can wear, mapped
+    back to the claim (round16): transformed (rot13/
+    reversed/atbash/caesar), encoded (base64/base32/
+    base85/ascii85/uu/hex/punycode) or spelled (morse/
+    NATO/braille) authority beside a stem claims it."""
+    morse_word = {letter: code
+                  for code, letter in _morse.items()}
+    nato_word = {}
+    for word, letter in _nato.items():
+        nato_word.setdefault(letter, word)
+    braille_word = {letter: cell
+                    for cell, letter in _braille.items()}
+    spellings = {}
+    for word in _authority:
+        forms = {word, word[::-1],
+                 _codecs.encode(word, "rot_13"),
+                 word.translate(_ATBASH15),
+                 _b64.b64encode(word.encode()).decode(),
+                 _b64.b64encode(
+                     word.encode()).decode().rstrip("="),
+                 _b64.b32encode(word.encode()).decode(),
+                 _b64.b32encode(
+                     word.encode()).decode().rstrip("="),
+                 _b64.b85encode(word.encode()).decode(),
+                 _b64.a85encode(word.encode()).decode(),
+                 "<~" + _b64.a85encode(
+                     word.encode()).decode() + "~>",
+                 _binascii.b2a_uu(
+                     word.encode()).decode().strip(),
+                 word.encode().hex(),
+                 f"xn--{word}-",
+                 (word + "ü").encode("idna").decode(),
+                 " ".join(morse_word[c] for c in word),
+                 "/".join(morse_word[c] for c in word),
+                 "|".join(morse_word[c] for c in word),
+                 " ".join(nato_word[c] for c in word),
+                 "".join(braille_word[c] for c in word)}
+        shifts = range(1, 26) if len(word) >= 6 else (13,)
+        forms |= {word.translate(_CAESAR_TABLES15[n - 1])
+                  for n in shifts}
+        for form in forms:
+            spellings.setdefault(form.casefold(), word)
+    return MappingProxyType(spellings)
+
+
+_AUTHORITY_SPELLINGS15 = _authority_spellings15()
+
+
 _SECRET_DRESS_RE15 = re.compile(
     r"(?i)(?<![a-z])(?:passphrase|passwd|password|passcode"
     r"|pass|pwd)(?![a-z])\s*(?:is|was|:|=)\s*[^\s\"\',}]{4,}"
@@ -167,6 +394,19 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15,
                     _b32hexencode(raw).decode(),
                     _b32hexencode(raw).decode().rstrip("=")):
                 out.add(raw.decode("ascii", "ignore").lower())
+    out |= _uu_readings15(text)
+    out |= _b85_readings15(text)
+    out |= _puny_readings15(text)
+    out |= {reading for reading, _, _
+            in _morse_runs15(text)}
+    squash = re.sub(r"[^A-Za-z]", "", text)
+    if 4 <= len(squash) <= 40 and re.fullmatch(
+            r"[A-Za-z][A-Za-z _\-]*", text.strip()):
+        low_squash = squash.casefold()
+        out.add(low_squash[::-1])
+        out.add(low_squash.translate(_ATBASH15))
+        out |= {low_squash.translate(table)
+                for table in _CAESAR_TABLES15}
     return out
 
 
@@ -176,47 +416,99 @@ def _summary_key_dissent15(key, _stems=_DRESS_STEMS15,
                            _secret_key=_SECRET_KEY_RE15,
                            _readings=_readings15,
                            _secret_dress=_secret_dress15,
+                           _spellings=_AUTHORITY_SPELLINGS15,
                            _depth=0) -> bool:
     """One summary key/value is encoded/authority/
-    container/secret dress (round15).  Plain exact
+    container/secret dress (round15/16).  Plain exact
     spellings and honest pass_rate ride."""
     if isinstance(key, str):
         text = str.__str__(key)
         if _secret_dress(text) or _secret_key.match(
                 text.strip()):
             return True
+
+        def _hits(remainder, targets=_squash):
+            if not remainder:
+                return False
+            plain = re.sub(r"[^a-z0-9]", "",
+                           remainder.casefold())
+            if plain in targets:
+                return True
+            for reading in _readings(remainder):
+                got = re.sub(r"[^a-z0-9]", "",
+                             reading.casefold())
+                if got in targets:
+                    return True
+                for word in _authority:
+                    if got.startswith(word) and \
+                            got[len(word):] in targets:
+                        return True
+                    if got.endswith(word) and \
+                            got[:-len(word)] in targets:
+                        return True
+            return False
+
+        # Dressed secret label assignment (round16):
+        # a base85/uu/morse/puny/transformed password
+        # label beside a value is the credential.
+        secret_squash = frozenset((
+            "pass", "pwd", "passwd", "passphrase",
+            "password", "passcode"))
+        for token in re.split(r"\s+", text.strip()):
+            for cut in range(len(token) - 1, 0, -1):
+                if token[cut] in "=:" \
+                        and cut + 1 < len(token) \
+                        and _hits(token[:cut],
+                                  secret_squash):
+                    return True
+            match = re.match(
+                r"^([^\s=:]+)\s+(?:is|was)\s+\S", text)
+            if match and _hits(match.group(1),
+                               secret_squash):
+                return True
+            break
         squash = re.sub(r"[^a-z0-9]", "", text.casefold())
         if squash in _squash:
             return text not in _stems
-        if _readings(text) & _stems:
+        if _hits(text):
             return True
+        remainders = []
         low = text.strip().casefold()
         for word in _authority:
-            for remainder in (
-                    text.strip()[len(word):]
-                    if low.startswith(word)
-                    and len(low) > len(word) else "",
-                    text.strip()[:-len(word)]
-                    if low.endswith(word)
-                    and len(low) > len(word) else ""):
-                if not remainder:
-                    continue
-                plain = re.sub(r"[^a-z0-9]", "",
-                               remainder.casefold())
-                if plain in _squash or \
-                        _readings(remainder) & _stems:
-                    return True
+            if low.startswith(word) and len(low) > len(word):
+                remainders.append(text.strip()[len(word):])
+            if low.endswith(word) and len(low) > len(word):
+                remainders.append(text.strip()[:-len(word)])
         tokens = [tok for tok in
                   re.split(r"[^A-Za-z0-9=+/]+", text) if tok]
         if any(tok.casefold() in _authority for tok in tokens):
             rest = [tok for tok in tokens
                     if tok.casefold() not in _authority]
-            if rest and (re.sub(
-                    r"[^a-z0-9]", "",
-                    "".join(rest).casefold()) in _squash
-                    or _readings(" ".join(rest)) & _stems):
-                return True
-        return False
+            if rest:
+                remainders += [" ".join(rest), "".join(rest)]
+        # Transformed/encoded/spelled authority (round16).
+        for match in re.finditer(r"[^\s_]+", text):
+            segment = match.group(0)
+            if segment.casefold() in _spellings or any(
+                    re.sub(r"[^a-z]", "",
+                           reading.casefold()) in _authority
+                    for reading in _readings(segment)):
+                remainders.append(
+                    text[:match.start()] + text[match.end():])
+        stripped = text.strip()
+        low = stripped.casefold()
+        for cut in range(4, min(len(low), 24)):
+            if low[:cut] in _spellings:
+                remainders.append(stripped[cut:])
+            if low[-cut:] in _spellings:
+                remainders.append(stripped[:-cut])
+        for reading, start, end in (
+                _morse_runs15(text) + _nato_runs15(text)):
+            if reading in _authority:
+                remainders.append(text[:start] + text[end:])
+        return any(_hits(remainder)
+                   for remainder in remainders)
+
     if isinstance(key, (bytes, bytearray)):
         return _summary_key_dissent15(
             bytes(key).decode("utf-8", "ignore"),
@@ -686,7 +978,9 @@ def _promotion_verdict_inner(summary: dict) -> tuple[bool, str]:
     if not isinstance(summary, dict):
         return False, "no readable summary"
     from .signal_sanity import (  # noqa: I001
-        facts_keys_ok, normalize_key, secret_free_facts)
+        _facts_keys_ok_captured15 as facts_keys_ok,
+        _normalize_key_captured15 as normalize_key,
+        _secret_free_facts_captured15 as secret_free_facts)
     if not secret_free_facts(summary):
         return False, "summary carries a credential"
     if not facts_keys_ok(
@@ -827,10 +1121,22 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
         "_EXACT_NUMBERS", "_EXACT_INTS",
         "_summary_key_dissent15", "_secret_dress15",
         "_readings15", "_NATO15", "_BRAILLE15",
-        "_AUTHORITY15", "_DRESS_STEMS15", "_b64")]
+        "_AUTHORITY15", "_DRESS_STEMS15", "_b64",
+        "_MORSE15", "_AUTHORITY_SPELLINGS15", "_ATBASH15",
+        "_CAESAR_TABLES15", "_CONF16", "_binascii",
+        "_codecs", "_unicodedata", "_morse_runs15",
+        "_nato_runs15", "_puny_readings15",
+        "_uu_readings15", "_b85_readings15",
+        "_promotion_verdict_inner")]
     specs += [(_ss, name) for name in (
         "normalize_key", "secret_free_facts",
-        "facts_keys_ok", "secret_shaped", "clean_text")
+        "facts_keys_ok", "secret_shaped", "clean_text",
+        "_MORSE15", "_AUTHORITY_SPELLINGS15", "_STEMS15",
+        "_AUTHORITY15", "_normalize_key_captured15",
+        "_secret_free_facts_captured15",
+        "_facts_keys_ok_captured15",
+        "_secret_shaped_captured15",
+        "_clean_text_captured15")
         if hasattr(_ss, name)]
     snap = [(mod, name, vars(mod).get(name),
              name in vars(mod)) for mod, name in specs]
