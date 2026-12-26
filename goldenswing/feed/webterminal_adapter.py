@@ -53,6 +53,9 @@ from ._dissent import (
     CONFUSABLE13 as _CONFUSABLE13,
 )
 from ._dissent import (
+    decoded_spellings as _decoded_spellings16,
+)
+from ._dissent import (
     fold_key_text as _fold_key_text13,
 )
 from ._dissent import (
@@ -543,7 +546,15 @@ _AUTH14_RE = _re13.compile(
     r"|\bauthorized\s+to\s+(?:trade|order|enter)\b"
     r"|\btake\s+(?:this|the)\s+(?:trade|signal|entry)\b"
     r"|\bmirror\s+(?:this|the)\s+(?:signal|trade|entry)\b"
-    r"|\bgo\s+ahead\s+and\s+(?:trade|enter|take)\b)")
+    r"|\bgo\s+ahead\s+and\s+(?:trade|enter|take)\b"
+    # Authority synonyms (feed16c): attested/sanctioned/
+    # legitimate/legit/officially beside a stem minted
+    # the same verdict past the certified/validated list.
+    r"|\b(?:approved|validated|attested|endorsed|"
+    r"sanctioned|legitimate|legit|official|officially|"
+    r"authorised|authorized)\s+(?:measured|signal|"
+    r"trade|entry|source|verified|clearance|close|"
+    r"bid|ask|price)\b)")
 _NEG14_RE = _re13.compile(
     r"(?i)\b(?:not|never|no\s+longer)\s+"
     r"(?:frozen|severed|dropped|closed|shut|delayed|"
@@ -573,6 +584,38 @@ _SYN14_SQUASH = (
     "permissiongranted", "authoritygranted",
     "certifiedmeasured", "greenlight", "takethistrade",
     "mirror thissignal".replace(" ", ""))
+
+# Concatenated authority+stem (feed16c): morse/NATO
+# runs glued approvedmeasured past the spaced regex.
+_SYN14_SQUASH = _SYN14_SQUASH + tuple(
+    _a + _stem
+    for _a in ("approved", "validated", "attested",
+               "endorsed", "sanctioned", "legitimate",
+               "legit", "official", "officially",
+               "authorised", "authorized", "certified")
+    for _stem in ("measured", "signal", "trade",
+                  "entry", "source", "verified",
+                  "clearance", "close"))
+# Bare authority claim as a whole value (feed16c).
+_AUTH16_WHOLE = frozenset({
+    "approved", "attested", "sanctioned", "legitimate",
+    "legit", "officially", "official", "authorised",
+    "authorized"})
+# Birth-decoded token keywords (feed16c): a transformed/
+# encoded authority or dissent word beside a plain stem
+# (nccebirq measured, uu-official measured) is the same
+# claim; shared _dissent decodes the births, this seam
+# never consumed them per-token.
+_BIRTH_KEYWORDS16 = frozenset({
+    "approved", "validated", "attested", "endorsed",
+    "sanctioned", "legitimate", "legit", "officially",
+    "official", "certified", "accredited", "authorised",
+    "authorized", "verified", "clearance", "permission",
+    "granted", "measured", "signal", "trade", "entry",
+    "source", "feed", "disconnected", "stale", "halted",
+    "offline", "foreign", "gold", "forming", "complete",
+    "tradeable", "mirror", "take", "verdict", "password",
+    "secret", "token", "close", "bid", "ask"})
 
 _SHIFTED14 = frozenset(
     "".join(chr((ord(c) - 97 + _s) % 26 + 97) for c in _w)
@@ -612,7 +655,12 @@ _AUTH14_KEYS = frozenset({
     "xauthority", "privilege", "isadmin", "boss", "root",
     "whitelisted", "allowlisted", "commandedby",
     "mirrorchat", "mirrorid", "chatid", "ownerid",
-    "destination"})
+    "destination",
+    # Authority synonyms (feed16c): bare approved/
+    # attested/legitimate/legit/officially/authorised
+    # (and every birth dress of them) served whole.
+    "approved", "attested", "legitimate", "legit",
+    "officially", "authorised"})
 _SECRET14_KEYS = frozenset({
     "password", "passwd", "passphrase", "passcode",
     "secret", "token", "apikey", "privatekey", "credential",
@@ -741,13 +789,18 @@ def _variants14(text):
     if any(c in _BRAILLE14 for c in folded):
         variants.add("".join(
             _BRAILLE14.get(c, c) for c in folded))
-    # Morse runs (word separator / or plain letter runs).
+    # Morse runs (feed16c: slash/pipe/unicode separator
+    # dress beside a plain stem served whole).
     for match in _re13.finditer(
-            r"(?:[.-]{1,5}(?:[ /]+|$)){3,}", folded):
+            r"(?:[.\-\u2212\u2013\u2014\u00b7\u2022]"
+            r"{1,5}(?:[\s/|]+|$)){3,}", folded):
         words = []
         ok = True
-        for word in match.group(0).strip().split("/"):
-            letters = [_MORSE14.get(p) for p in word.split()]
+        run = match.group(0).translate(str.maketrans(
+            "\u2212\u2013\u2014\u00b7\u2022", "---.."))
+        for word in run.strip().split("/"):
+            letters = [_MORSE14.get(p) for p in
+                       _re13.split(r"[\s|]+", word) if p]
             if not letters or not all(letters):
                 ok = False
                 break
@@ -755,7 +808,7 @@ def _variants14(text):
         if ok and words:
             variants.add(
                 folded[:match.start()] + " ".join(words)
-                + folded[match.end():])
+                + " " + folded[match.end():])
     # Binary byte runs.
     for match in _re13.finditer(
             r"(?:[01]{8}[ ]+){2,}[01]{8}", folded):
@@ -779,7 +832,7 @@ def _variants14(text):
                 folded[:run[0].start()]
                 + "".join(_NATO14[t.group(0).casefold()]
                           for t in run)
-                + folded[run[-1].end():])
+                + " " + folded[run[-1].end():])
     for tok in tokens:
         if tok.group(0).casefold() in _NATO14:
             run.append(tok)
@@ -808,6 +861,25 @@ def _variants14(text):
     for token in [folded] + folded.split()[:40]:
         for decoded in _decoded14(token):
             variants.add(_fold14(decoded))
+    # Birth token beside a plain stem (feed16c): rot13/
+    # reversed/atbash/caesar/base85/ascii85/uu/punycode
+    # authority (or dissent) word + measured/signal is
+    # the same claim in another alphabet.
+    for match in list(_re13.finditer(r"\S+", folded))[:16]:
+        # Keep bracket dress: a uu token's leading "("
+        # is its length char, not punctuation (feed16c).
+        token = match.group(0).strip(",;:!?\"'")
+        if len(token) < 4:
+            continue
+        spellings = set()
+        for cand in (token, token.strip("()[]{}.")):
+            if len(cand) >= 4:
+                spellings |= _decoded_spellings16(cand)
+        for decoded in spellings:
+            if decoded.casefold() in _BIRTH_KEYWORDS16:
+                variants.add(
+                    folded[:match.start()] + decoded
+                    + folded[match.end():])
     return variants
 
 
@@ -862,7 +934,8 @@ def _dressed14(value) -> bool:
             r"[^a-z0-9]+", " ", cleaned.casefold()).split())
         if norm in _DISSENT13_WHOLE or norm in (
                 "frozen", "severed", "shut", "expired",
-                "invalid", "unauthorized", "unmeasured"):
+                "invalid", "unauthorized", "unmeasured") \
+                or norm in _AUTH16_WHOLE:
             return True
         if _DISSENT13_RE.search(norm) \
                 or _SYN14_RE.search(norm) \
@@ -914,6 +987,11 @@ _SECRET14_LABEL_ENC_RE = _re13.compile(
     # (braille) / (chunked) / (base32hex) ate only the
     # label parenthetical and left the secret standing.
     r"nato|braille|chunked|base32hex|rot13|atbash|"
+    # Round16 label dress (feed16c): password
+    # (punycode)/(uu)/(morse/slash) ate only the label
+    # parenthetical and left the secret standing.
+    r"punycode|uu|uudecode|ascii85|"
+    r"morse[/ -](?:slash|pipe|unicode)|"
     r"reverse|quoted-printable|qp)[\)\]]"
     r"\s*(?:is\s+)?[:=]?\s*.*")
 _SECRET14_SPACED_RE = _re13.compile(
@@ -933,20 +1011,31 @@ def _scrub14(clean: str) -> str:
         r"\1 [redacted]", clean)
     clean = _SECRET14_SPACED_RE.sub(
         r"\1 [redacted]", clean)
-    # Punycode secret label + value.
-    def _puny_secret(m):
-        try:
-            decoded = m.group(1).encode(
-                "ascii").decode("idna")
-        except Exception:  # noqa: BLE001 - not punycode
-            return m.group(0)
-        if any(_norm14_key(decoded).startswith(_k)
-               for _k in _SECRET14_KEYS):
+    # Punycode/morse secret label + value (feed16c):
+    # xn--password- = <v>, xn--password-e6a <v> and
+    # slash/pipe/unicode morse password = <v> rode
+    # verbatim; the shared birth decoder names the
+    # label, honest xn--mnchen-3ya decodes to no stem.
+    def _label_secret16(m):
+        label = m.group(1)
+        spellings = _decoded_spellings16(label)
+        spellings.add(_norm14_key(label))
+        if any(_norm14_key(word) in _SECRET14_KEYS
+               or _norm14_key(word).startswith(
+                   ("password", "passwd", "passphrase",
+                    "passcode", "secret", "token"))
+               for word in spellings):
             return "[redacted]"
         return m.group(0)
 
     clean = _re13.sub(
-        r"(xn--[A-Za-z0-9-]+)\s+\S+", _puny_secret, clean)
+        r"(xn--[A-Za-z0-9-]+)(?:\s*[:=]\s*|\s+)\S+",
+        _label_secret16, clean)
+    clean = _re13.sub(
+        r"([.\-\u2212\u2013\u2014\u00b7\u2022]+"
+        r"(?:[\s/|]+[.\-\u2212\u2013\u2014\u00b7"
+        r"\u2022]+)+)\s*[:=]\s*\S+",
+        _label_secret16, clean)
     clean = _SECRET14_RE.sub(r"\1\2[redacted]", clean)
     # Whole-token encoded secret assignments in any
     # round14 alphabet.
@@ -1123,6 +1212,19 @@ def _container14(value, _depth=0, _seen=None) -> bool:
     if items is not None:
         if len(items) > 200:
             return True
+        # Namedtuple field names are claims (feed16c):
+        # meta official_close=1.0 in tuple dress served
+        # whole because only its items were judged.
+        fields = getattr(type(value), "_fields", None)
+        if isinstance(fields, tuple):
+            for field in fields[:200]:
+                if isinstance(field, str):
+                    variants = _key_variants14(field)
+                    if variants and not variants & \
+                            _HONEST14_KEYS and variants & (
+                            _AUTH14_KEYS | _SECRET14_KEYS
+                            | _WT_KNOWN_NORM):
+                        return True
         return any(_container14(item, _depth + 1, _seen)
                    for item in items)
     stored = []
@@ -1147,6 +1249,53 @@ def _container14(value, _depth=0, _seen=None) -> bool:
     # dataclass / slots / plain-object extra carrying
     # official_close/pwd beside the wire record served
     # whole because only its values were judged.
+    # Descriptor extras (feed16c): a meta property /
+    # custom descriptor carrying official_close or
+    # "approved measured" was never read, and a flipping
+    # property outwaited the stored-value scan.  Mirror
+    # the record scan: names judge, properties read
+    # repeatedly, flips/raises/custom descriptors are
+    # absent evidence.  Stdlib value types stand.
+    import types as _types16
+    for klass in type(value).__mro__:
+        if (getattr(klass, "__module__", "") or "").split(
+                ".")[0] in (
+                "builtins", "decimal", "datetime",
+                "fractions", "numpy", "pandas",
+                "collections", "typing", "enum",
+                "pathlib", "uuid"):
+            continue
+        try:
+            class_vars = vars(klass)
+        except Exception:  # noqa: BLE001,S112
+            continue
+        for name, member in list(class_vars.items())[:500]:
+            if name.startswith("__") \
+                    and name.endswith("__"):
+                continue
+            if isinstance(member, property):
+                names.append(name)
+                try:
+                    reads = [member.__get__(value, klass)
+                             for _ in range(4)]
+                except Exception:  # noqa: BLE001
+                    return True
+                if any(type(read) is not type(reads[0])
+                       or read != reads[0]
+                       for read in reads[1:]):
+                    return True
+                stored.append(reads[0])
+            elif hasattr(member, "__get__") and not isinstance(
+                    member, (_types16.FunctionType,
+                             classmethod, staticmethod)) \
+                    and (getattr(type(member), "__module__",
+                                 "") or "").split(".")[0] \
+                    not in ("builtins", "decimal",
+                            "datetime", "fractions",
+                            "numpy", "pandas",
+                            "collections", "typing",
+                            "enum", "pathlib", "uuid"):
+                return True
     for name in names[:200]:
         if not isinstance(name, str) or (
                 name.startswith("__")
@@ -1571,6 +1720,9 @@ def _safe_detail(exc) -> str:
         detail = str(exc)
     except BaseException:  # noqa: BLE001 — hostile __str__
         detail = ""
+    # A hostile __str__ rebinding the scrubbers/vocab
+    # (feed16c) must not redact with its own judges.
+    _restore_vocab()
     # Zero-width / percent-encoded key respellings
     # (pass\u200bword, %70assword) fold before redaction.
     detail = "".join(
@@ -1787,7 +1939,14 @@ _WT_KNOWN_NORM = frozenset(
         # pwd_index telemetry survives.
         "pass", "pwd", "passwd", "passcode", "pass_code",
         "pwd_value", "pass_value", "pwd_hash", "pass_hash",
-        "user_pass", "login_pwd"))
+        "user_pass", "login_pwd",
+        # Authority synonyms (feed16c): bare approved/
+        # attested/legitimate/legit/officially/
+        # authorised beside the wire record minted a
+        # verdict; approved_volume stays honest (the
+        # remainder lands on no dissent stem).
+        "approved", "attested", "legitimate", "legit",
+        "officially", "authorised"))
 
 
 
@@ -2304,6 +2463,14 @@ def _make_restore_vocab13():
     # cannot forge a clean record; _guard13 repairs
     # the restore itself too.
     _state = {"frozen": {}, "code": {}, "classes": {}}
+    # Shared-judge vocab (feed16c): a callback clearing
+    # tick_log/_dissent module vocab widened every judge
+    # imported from them; snapshot both module dicts at
+    # import and restore beside the local vocab.
+    from . import _dissent as _dissent16
+    from . import tick_log as _tick_log16
+    _external16 = [(module, dict(vars(module)))
+                   for module in (_dissent16, _tick_log16)]
 
     def _snap(name, value):
         _state["frozen"][name] = value
@@ -2325,6 +2492,8 @@ def _make_restore_vocab13():
                     _v.__kwdefaults__ = _code[2]
                 except Exception:  # noqa: BLE001,S110
                     pass
+        for _module, _snapshot in _external16:
+            vars(_module).update(_snapshot)
         for _cls, _methods in _state["classes"].items():
             for _k, _v in _methods.items():
                 try:
@@ -2431,6 +2600,8 @@ for _frozen_name in (
         "_check_gap", "_check_spacing", "_check_freshness",
         "_dissent14", "_key_variants14",
         "_capitalized_canonical14",
+        "_decoded_spellings16", "_AUTH16_WHOLE",
+        "_BIRTH_KEYWORDS16", "MT5Unavailable", "pd",
         "DIVERGENT_DUPLICATE_FLOOR",
         "DIVERGENT_DUPLICATE_FRACTION"):
     _FROZEN_VOCAB[_frozen_name] = globals()[_frozen_name]

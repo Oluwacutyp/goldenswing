@@ -33,6 +33,7 @@ Two MT5 realities this adapter handles honestly:
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -44,6 +45,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
+from types import MappingProxyType as _MappingProxy
 
 import pandas as pd
 
@@ -59,6 +61,9 @@ from ._dissent import (
 )
 from ._dissent import (
     fold_key_text as _fold_key_text13,
+)
+from ._dissent import (
+    health_authority_key as _health_authority16,
 )
 from ._dissent import (
     honest_norm as _honest_norm13,
@@ -81,6 +86,23 @@ from ._dissent import (
 from ._dissent import (
     untag as _untag13,
 )
+
+# Callback pin/restore (feed16a audit): a property /
+# descriptor getter or broker callback rebinding the
+# judge/vocab globals mid-judgment minted the verdict
+# and persisted for every later judge.  Originals are
+# captured once at module load (below _valid_tick) and
+# restored on judge entry and after every getter.
+_JUDGES16 = None
+
+
+def _restore_judges16():
+    if _JUDGES16:
+        _g = globals()
+        for _name, _value in _JUDGES16:
+            if _g.get(_name) is not _value:
+                _g[_name] = _value
+
 
 #: MT5 account trade modes (ACCOUNT_TRADE_MODE_*).
 TRADE_MODE_DEMO = 0
@@ -335,10 +357,12 @@ def _safe_text(value, *, secrets=(), limit=240) -> str:
     with a forged second line.  Secret shapes and the exact
     configured secret (plus its hex/base64/url encodings)
     redact; control/bidi characters flatten; length caps."""
+    _restore_judges16()
     try:
         text = value if isinstance(value, str) else str(value)
     except Exception:  # noqa: BLE001 - hostile __str__
         text = f"<{type(value).__name__}>"
+    _restore_judges16()
     text = _plain_str(text) or ""
     # Encoded/homoglyph key dress (feed12a audit):
     # password%3DX, password&#61;X, p<cyrllic-a>ssword=X and
@@ -504,8 +528,10 @@ _HOMOGLYPHS = {
     "\u0131": "i", "\u017f": "s", "\u2113": "l",
 }
 _HOMOGLYPHS.update(_CONFUSABLE13)
-_LEET = {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
-         "8": "b", "@": "a", "$": "s"}
+_HOMOGLYPHS = _MappingProxy(_HOMOGLYPHS)
+_LEET = _MappingProxy(
+    {"0": "o", "3": "e", "4": "a", "5": "s", "7": "t",
+     "8": "b", "@": "a", "$": "s"})
 
 #: perf21c: _key_variants/_respelled_key are pure functions of
 #: the stored key text / canonical set, and the tick path ran
@@ -522,7 +548,12 @@ _RESPELLED_ID_CACHE: dict = {}
 _HONEST_TELEMETRY = frozenset(("pinbar", "tokencount"))
 
 
-def _key_variants(key, _depth13=0) -> set:
+def _key_variants(key, _depth13=0,
+                  _decoded13=_decoded_spellings13,
+                  _untag=_untag13, _strip=_strip_invisible13,
+                  _fold=_fold_key_text13,
+                  _homoglyphs=_HOMOGLYPHS,
+                  _leet=_LEET) -> set:
     """Normalised spellings of one field/column key: NFKC,
     casefold, homoglyph and leet folds (1 reads as i or l),
     separators/zero-width stripped (feed9a audit)."""
@@ -541,15 +572,22 @@ def _key_variants(key, _depth13=0) -> set:
         and _depth13 == 0 else None
     if _cache_key is not None:
         cached = _KEY_VARIANTS_CACHE.get(_cache_key)
-        if cached is not None:
-            return set(cached)
+        # Key-bound checksum (feed16a audit): a callback
+        # poisoning the cache with a benign variant set
+        # must not widen the judge; recompute instead.
+        if type(cached) is tuple and len(cached) == 2 \
+                and type(cached[0]) is frozenset \
+                and cached[1] == hashlib.blake2b(
+                    _cache_key.encode()
+                    + repr(sorted(cached[0])).encode(),
+                    digest_size=16).digest():
+            return set(cached[0])
     _pending13 = set()
     if _depth13 == 0:
-        _forms13 = {plain, _untag13(plain),
-                    _strip_invisible13(plain),
-                    _fold_key_text13(plain)}
+        _forms13 = {plain, _untag(plain),
+                    _strip(plain), _fold(plain)}
         for _form13 in _forms13:
-            for _dec13 in _decoded_spellings13(_form13):
+            for _dec13 in _decoded13(_form13):
                 _pending13 |= _key_variants(_dec13, 1)
         for _form13 in _forms13 - {plain}:
             _pending13 |= _key_variants(_form13, 1)
@@ -612,7 +650,7 @@ def _key_variants(key, _depth13=0) -> set:
     # b:i:d / bid=1.08 beside bid folded onto nothing.
     # Only alphanumerics carry the key's identity.
     norm = "".join(
-        _HOMOGLYPHS.get(ch, ch) for ch in norm
+        _homoglyphs.get(ch, ch) for ch in norm
         if unicodedata.category(ch) not in ("Mn", "Me", "Cf"))
     # Leet symbols @/$ carry identity (p@ssw0rd is
     # password); stripping them before the leet fold
@@ -620,7 +658,7 @@ def _key_variants(key, _depth13=0) -> set:
     norm = "".join(ch for ch in norm
                    if ch.isalnum() or ch in "@$")
     variants = {norm}
-    for ch, folded in _LEET.items():
+    for ch, folded in _leet.items():
         variants = {v.replace(ch, folded) for v in variants}
     for ambiguous in ("1", "!", "|"):
         variants = {v.replace(ambiguous, repl)
@@ -640,7 +678,11 @@ def _key_variants(key, _depth13=0) -> set:
     if _cache_key is not None:
         if len(_KEY_VARIANTS_CACHE) >= 4096:
             _KEY_VARIANTS_CACHE.clear()
-        _KEY_VARIANTS_CACHE[_cache_key] = frozenset(out)
+        _KEY_VARIANTS_CACHE[_cache_key] = (
+            frozenset(out), hashlib.blake2b(
+                _cache_key.encode()
+                + repr(sorted(out)).encode(),
+                digest_size=16).digest())
     return out
 
 
@@ -650,10 +692,15 @@ def _respelled_key(keys, canonical) -> object:
     canonical key is honest; any other key folding to it
     (case/separator/homoglyph/leet/bytes/fullwidth) makes
     the payload ambiguous — which print is the truth?"""
-
+    _restore_judges16()
     if type(canonical) is frozenset:
         _hit = _RESPELLED_ID_CACHE.get(id(canonical))
-        if _hit is not None and _hit[0] is canonical:
+        if type(_hit) is tuple and len(_hit) == 3 \
+                and _hit[0] is canonical \
+                and _hit[2] == hashlib.blake2b(
+                    repr(sorted(_hit[1])).encode()
+                    + repr(sorted(canonical)).encode(),
+                    digest_size=16).digest():
             return _respelled_scan(keys, canonical, _hit[1])
     _orig_canonical = canonical
     canonical = set(canonical)
@@ -663,13 +710,25 @@ def _respelled_key(keys, canonical) -> object:
     _cache_key = frozenset(canonical) if all(
         type(name) is str for name in canonical) else None
     if _cache_key is not None:
-        _folded = _RESPELLED_FOLDED_CACHE.get(_cache_key)
+        _entry = _RESPELLED_FOLDED_CACHE.get(_cache_key)
+        _folded = _entry[0] if type(_entry) is tuple \
+            and len(_entry) == 2 \
+            and type(_entry[0]) is frozenset \
+            and _entry[1] == hashlib.blake2b(
+                repr(sorted(_entry[0])).encode()
+                + repr(sorted(_cache_key)).encode(),
+                digest_size=16).digest() else None
         if _folded is not None:
             if type(_orig_canonical) is frozenset:
                 if len(_RESPELLED_ID_CACHE) >= 512:
                     _RESPELLED_ID_CACHE.clear()
                 _RESPELLED_ID_CACHE[id(_orig_canonical)] = (
-                    _orig_canonical, _folded)
+                    _orig_canonical, _folded,
+                    hashlib.blake2b(
+                        repr(sorted(_folded)).encode()
+                        + repr(sorted(
+                            _orig_canonical)).encode(),
+                        digest_size=16).digest())
             return _respelled_scan(keys, canonical, _folded)
     folded = set()
     for name in canonical:
@@ -891,7 +950,12 @@ def _respelled_key(keys, canonical) -> object:
             "official", "verified", "canonical", "trusted",
             "genuine", "certified", "authoritative",
             "actual", "real", "true", "definitive",
-            "authentic")
+            "authentic",
+            # Round16 synonyms (feed16a audit).
+            "approved", "validated", "authorised",
+            "authorized", "attested", "endorsed",
+            "sanctioned", "legitimate", "legit",
+            "officially")
         for _s in ("connected", "healthy", "ok")}
     folded |= {
         "token", "sessionid", "sessiontoken", "password",
@@ -911,12 +975,21 @@ def _respelled_key(keys, canonical) -> object:
     if _cache_key is not None:
         if len(_RESPELLED_FOLDED_CACHE) >= 512:
             _RESPELLED_FOLDED_CACHE.clear()
-        _RESPELLED_FOLDED_CACHE[_cache_key] = frozenset(folded)
+        _RESPELLED_FOLDED_CACHE[_cache_key] = (
+            frozenset(folded), hashlib.blake2b(
+                repr(sorted(folded)).encode()
+                + repr(sorted(_cache_key)).encode(),
+                digest_size=16).digest())
         if type(_orig_canonical) is frozenset:
             if len(_RESPELLED_ID_CACHE) >= 512:
                 _RESPELLED_ID_CACHE.clear()
             _RESPELLED_ID_CACHE[id(_orig_canonical)] = (
-                _orig_canonical, frozenset(folded))
+                _orig_canonical, frozenset(folded),
+                hashlib.blake2b(
+                    repr(sorted(folded)).encode()
+                    + repr(sorted(
+                        _orig_canonical)).encode(),
+                    digest_size=16).digest())
     return _respelled_scan(keys, canonical, folded)
 
 
@@ -941,6 +1014,12 @@ def _respelled_scan(keys, canonical, folded):
             continue
         variants = _key_variants(key)
         if variants & canonical_folded:
+            return key
+        # Transformed authority over health (feed16a
+        # audit): rot13/morse/uu official_connected
+        # decodes onto the health stem; plain connected
+        # telemetry stands.
+        if _health_authority16(key, variants):
             return key
         # Honest telemetry names survive (feed12a): session_*
         # statistics, pin_bar and token_count are not a
@@ -995,7 +1074,9 @@ def _obj_keys(obj) -> list:
 _AUTHORITY_PHRASE15 = re.compile(
     r"(?i)\b(?:official|verified|canonical|trusted|"
     r"genuine|certified|authoritative|actual|real|true|"
-    r"definitive|authentic)\s+(?:close|bid|ask|mid|price|"
+    r"definitive|authentic|approved|validated|authorised|"
+    r"authorized|attested|endorsed|sanctioned|legitimate|"
+    r"legit|officially)\s+(?:close|bid|ask|mid|price|"
     r"symbol|instrument|complete|connected|healthy|demo|"
     r"password|pass|pwd|token)\b")
 
@@ -1013,9 +1094,14 @@ def _extra_dissent15(value, depth=0) -> bool:
         return bool(_AUTHORITY_PHRASE15.search(
             str.__str__(value)[:512]))
     if depth <= 4 and value is not None and not isinstance(
-            value, (bool, int, float, str, bytes, bytearray,
-                    list, tuple, set, frozenset, dict)) \
-            and hasattr(value, "__dict__"):
+            value, (bool, int, float, complex, str, bytes,
+                    bytearray, list, tuple, set, frozenset,
+                    dict, datetime, timedelta, Decimal,
+                    Fraction)):
+        # Descriptor/slots object (feed16a audit): a meta
+        # object with only a descriptor or __slots__
+        # carrying the dissent has no __dict__ and was
+        # dropped whole beside the print.
         return _respelled_attr(value, set(), depth + 1) \
             is not None
     return False
@@ -1026,8 +1112,44 @@ def _single_norm13(name) -> str:
     return min(variants) if variants else ""
 
 
+def _class_attr_values16(obj, canonical):
+    """Class-attr/descriptor values beside the stored
+    claim (feed16a audit): a descriptor returning
+    {"complete": false}, a slots note, or a dict subclass
+    carrying approved_close as a class attr was invisible
+    to the stored-items scan.  Getters are callbacks:
+    judges restore after every invocation."""
+    values = []
+    for klass in type(obj).__mro__:
+        if klass in (object, dict, list, tuple, set,
+                     frozenset, str, bytes, int, float,
+                     bool):
+            continue
+        try:
+            _kv = vars(klass)
+        except Exception:  # noqa: BLE001,S112 - exotic
+            continue
+        for _k, _v in list(_kv.items())[:200]:
+            if _k.startswith("__") or _k in canonical:
+                continue
+            if isinstance(_v, property) or (
+                    hasattr(_v, "__get__")
+                    and not callable(_v)):
+                try:
+                    values.append(_v.__get__(obj, klass))
+                except Exception:  # noqa: BLE001
+                    _restore_judges16()
+                    return values, _k
+                _restore_judges16()
+            elif isinstance(_v, (str, bytes, dict, list,
+                                 tuple, set, frozenset)):
+                values.append(_v)
+    return values, None
+
+
 def _respelled_attr(obj, canonical, _depth=0):
     """Respelled twin field on a broker object, else None."""
+    _restore_judges16()
     if obj is None or isinstance(
             obj, (bool, int, float, str, bytes, list, tuple)):
         return None
@@ -1035,13 +1157,29 @@ def _respelled_attr(obj, canonical, _depth=0):
         twin = _respelled_key(dict.keys(obj), canonical)
         if twin is not None:
             return twin
-        for _k, _v in dict.items(obj):
-            if _k not in canonical and (
-                    _phrase_dissent13(_v)
-                    or _extra_dissent15(_v, _depth)
+        values = [
+            _v for _k, _v in dict.items(obj)
+            if _k not in canonical]
+        if type(obj) is not dict:
+            # Dict-subclass class attr/descriptor dissent
+            # (feed16a audit) beside its stored claim.
+            twin = _respelled_key(
+                _obj_keys(obj), canonical)
+            if twin is not None:
+                return twin
+            _class_values, _bad = _class_attr_values16(
+                obj, canonical)
+            if _bad is not None:
+                return _bad
+            values.extend(_class_values)
+        for _v in values[:500]:
+            if _phrase_dissent13(_v) \
+                    or _extra_dissent15(_v, _depth) \
                     or _nested_dissent13(
-                        _v, _single_norm13)):
+                        _v, _single_norm13):
+                _restore_judges16()
                 return "nested-dissent"
+        _restore_judges16()
         return None
     twin = _respelled_key(_obj_keys(obj), canonical)
     if twin is not None:
@@ -1059,26 +1197,18 @@ def _respelled_attr(obj, canonical, _depth=0):
                 if k not in canonical)
     except Exception:  # noqa: BLE001,S110 - no stored attrs
         pass
-    for klass in type(obj).__mro__:
-        try:
-            _kv = vars(klass)
-        except Exception:  # noqa: BLE001,S112 - exotic class
-            continue
-        for _k, _v in list(_kv.items())[:200]:
-            if _k.startswith("__") or _k in canonical:
-                continue
-            if isinstance(_v, property):
-                try:
-                    values.append(_v.__get__(obj, klass))
-                except Exception:  # noqa: BLE001
-                    return _k
-            elif isinstance(_v, str):
-                values.append(_v)
+    _class_values, _bad = _class_attr_values16(
+        obj, canonical)
+    if _bad is not None:
+        return _bad
+    values.extend(_class_values)
     for _v in values[:500]:
         if _phrase_dissent13(_v) \
                 or _extra_dissent15(_v, _depth) \
                 or _nested_dissent13(_v, _single_norm13):
+            _restore_judges16()
             return "nested-dissent"
+    _restore_judges16()
     return None
 
 
@@ -1102,6 +1232,30 @@ def _column_twin(df, canonical):
     ambiguous print served as truth.  An IDENTICAL duplicate
     column stays the honest feed3 shape.  Returns the
     offending column name, else None."""
+    # Frame index/columns name dissent (feed16a audit):
+    # an approved_close / feed-disconnected index name
+    # rode the cleaned frame downstream whole; honest
+    # time/open/symbol names stand.
+    try:
+        _names = [df.index.name, df.columns.name]
+        if isinstance(df.columns, pd.MultiIndex):
+            _names.extend(df.columns.names)
+    except Exception:  # noqa: BLE001 - unreadable meta
+        return "frame-meta"
+    for _name in _names:
+        if not isinstance(_name, str):
+            continue
+        _plain = re.sub(
+            r"[^a-z]", "", str.__str__(_name).casefold())
+        if _plain in ("time", "timestamp", "date",
+                      "datetime", "ts", "open", "high",
+                      "low", "close", "volume", "symbol",
+                      "index", "price", "ticker",
+                      "adjclose"):
+            continue
+        if _phrase_dissent13(_name) or _respelled_key(
+                [_name], set()) is not None:
+            return _name
     columns = list(df.columns)
     twin = _respelled_key(columns, canonical)
     if twin is not None:
@@ -1265,12 +1419,16 @@ def _strict_json_load(f):
     last-won into proven provenance."""
     import json
 
+    _restore_judges16()
+    _kv16 = _key_variants
+    _sr16 = _safe_repr
+
     def _pairs(pairs):
         out = {}
         seen_norms = set()
         _all_variants = set()
         for key, val in pairs:
-            _all_variants |= _key_variants(key)
+            _all_variants |= _kv16(key)
         # Forged authority/health beside the canonical
         # classification (feed14a audit): {"trade_mode": 2,
         # "demo": true} / {"connected": false,
@@ -1292,15 +1450,20 @@ def _strict_json_load(f):
         for key, val in pairs:
             # Respelled duplicate (feed13a audit): two
             # spellings of one key describing two truths.
-            variants = _key_variants(key)
+            variants = _kv16(key)
             if key in out or variants & seen_norms:
                 raise ValueError(
-                f"duplicate JSON key {_safe_repr(key)}")
+                f"duplicate JSON key {_sr16(key)}")
             seen_norms |= variants
             out[key] = val
         return out
 
-    return json.load(f, object_pairs_hook=_pairs)
+    try:
+        return json.load(f, object_pairs_hook=_pairs)
+    finally:
+        # A file-read callback rebinding the judges does
+        # not persist past the load (feed16a audit).
+        _restore_judges16()
 
 
 def _numeric_series(series) -> pd.Series:
@@ -7017,6 +7180,7 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
     mismatched spread, inf/fractional volume, junk/foreign
     symbol, sub-resolution price, or ancient stamp each make
     the print absent evidence, never a delivered tick."""
+    _restore_judges16()
     if not isinstance(tick, dict):
         return False
     # Underlying values only (feed6r audit): a dict subclass
@@ -7027,6 +7191,11 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
     # Symbol=EURUSD beside symbol=XAUUSD validated gold.
     if _respelled_key(dict.keys(tick),
                       _TICK_CANONICAL) is not None:
+        return False
+    if type(tick) is not dict and _respelled_attr(
+            tick, _TICK_CANONICAL) is not None:
+        # Dict-subclass class attr/descriptor dissent
+        # beside the stored print (feed16a audit).
         return False
     # Nested/container/phrase dissent in an extra value
     # (feed13a audit) beside the healthy print.
@@ -7127,6 +7296,30 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
                 else _plain_str(expected_symbol)):
             return False
     return True
+
+
+# Captured judge/vocab originals for pin/restore
+# (feed16a audit); see _restore_judges16.
+_JUDGES16 = tuple(
+    (_name, globals()[_name]) for _name in (
+        "_CONFUSABLE13", "_decoded_spellings13",
+        "_fold_key_text13", "_health_authority16",
+        "_honest_norm13", "_nested_dissent13",
+        "_phrase_dissent13", "_redact_encoded13",
+        "_snapshot_tz13", "_strip_invisible13",
+        "_untag13", "_HOMOGLYPHS", "_LEET",
+        "_KEY_VARIANTS_CACHE", "_RESPELLED_FOLDED_CACHE",
+        "_RESPELLED_ID_CACHE", "_HONEST_TELEMETRY",
+        "_AUTHORITY_PHRASE15", "_SECRET_PATTERNS",
+        "_CAPITALIZED_COLUMNS", "_TICK_CANONICAL",
+        "_key_variants", "_respelled_key",
+        "_respelled_scan", "_obj_keys",
+        "_extra_dissent15", "_single_norm13",
+        "_class_attr_values16", "_respelled_attr",
+        "_respelled_account_attr", "_column_twin",
+        "_safe_text", "_safe_repr", "_strict_json_load",
+        "_connected", "_valid_tick", "_plain_str",
+        "_fin", "_exact_int"))
 
 
 class TickPump:

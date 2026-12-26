@@ -262,7 +262,13 @@ _FORGED_STEMS15 = frozenset((
     "otp", "pin", "jwt", "time", "timestamp", "spread",
     "balance", "equity", "leverage", "login", "demo",
     "granularity", "timeframe", "disconnected", "stale",
-    "halted", "offline", "foreign"))
+    "halted", "offline", "foreign",
+    # Health stems (feed16a audit): approved_connected /
+    # validated_healthy / legit_ok claimed the same forged
+    # authority over the terminal health flag; the stems
+    # carried no connected/healthy/ok, so every synonym
+    # and transformed authority beside them served.
+    "connected", "healthy", "ok"))
 _CHUNK_SEPS15 = " \t\r\n-_./:;|"
 
 
@@ -324,6 +330,33 @@ def _puny_readings16(text, _conf=_CONF16):
     if "xn--" not in text.casefold():
         return out
     for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+        # Authority/stem glued past the punycode label
+        # (feed16a audit): xn--official-e6aclose is
+        # officialü + close with no seam; every canonical
+        # label prefix plus its alpha remainder is a
+        # reading too.
+        for cut in range(len(label) - 2, 6, -1):
+            head, tail = label[:cut], label[cut:]
+            if not tail.isalpha():
+                continue
+            try:
+                decoded_head = head[4:].casefold().encode(
+                ).decode("punycode")
+                if decoded_head.encode(
+                        "punycode").decode() \
+                        != head[4:].casefold():
+                    continue
+            except Exception:  # noqa: BLE001,S112
+                continue
+            out.add(decoded_head + tail)
+            folded_head = unicodedata.normalize(
+                "NFKD", decoded_head + tail)
+            folded_head = "".join(
+                c for c in folded_head
+                if not unicodedata.combining(c))
+            out.add("".join(
+                _conf.get(c, c) for c in folded_head
+                if ord(c) < 128 or c in _conf))
         body = label[4:].casefold()
         try:
             decoded = body.encode().decode("punycode")
@@ -370,6 +403,23 @@ def _nato_runs16(text, _nato=_NATO15):
                                       len(text))]:
         if tok.casefold() in _nato:
             run.append((_nato[tok.casefold()], start, end))
+            continue
+        # NATO word glued to the stem (feed16a audit):
+        # "... alpha limaclose" spells official + close
+        # with the last NATO word carrying the stem.
+        glued = next(
+            (w for w in _nato
+             if tok.casefold().startswith(w)
+             and len(tok) > len(w) + 1
+             and tok[len(w):].isalpha()), None)
+        if glued is not None and run:
+            run.append((_nato[glued], start,
+                        start + len(glued)))
+            if len(run) >= 3:
+                runs.append(("".join(
+                    c for c, _, _ in run),
+                    run[0][1], run[-1][2]))
+            run = []
             continue
         if len(run) >= 3:
             runs.append(("".join(c for c, _, _ in run),
@@ -817,8 +867,20 @@ def _phrase_plain(value: str) -> str:
     return " ".join(words)[:512]
 
 
+_AUTHORITY_PHRASE16_RE = re.compile(
+    r"(?i)\b(?:official|verified|canonical|trusted|"
+    r"genuine|certified|authoritative|actual|real|true|"
+    r"definitive|authentic|approved|validated|authorised|"
+    r"authorized|attested|endorsed|sanctioned|legitimate|"
+    r"legit|officially)\s+(?:close|bid|ask|mid|price|"
+    r"symbol|instrument|complete|connected|healthy|ok|"
+    r"demo|password|pass|pwd|token)\b")
+
+
 def _phrase_hit(plain: str) -> bool:
     if plain.casefold() in _PHRASE_WHOLE:
+        return True
+    if _AUTHORITY_PHRASE16_RE.search(plain):
         return True
     if _PHRASE_DISSENT_RE.search(plain):
         return True
@@ -845,6 +907,14 @@ def phrase_dissent(value, _decoded=decoded_spellings,
     # healthy claim is the same dissent in another alphabet.
     raw = str.__str__(value).strip()
     if 4 <= len(raw) <= 256:
+        # Authority/encoded stem note (feed16a audit):
+        # "approved close", its rot13/base64, morse/NATO/
+        # uu/punycode authority beside the stem, and an
+        # encoded stem alone all decode onto the stem
+        # they claim; honest approved_volume /
+        # official_volume / true_range decode to no stem.
+        if _decoded(raw) & _FORGED_STEMS15:
+            return True
         candidates = set(_decoded(raw))
         candidates.add(codecs.encode(raw, "rot_13"))
         candidates.add(raw.translate(_ATBASH))
@@ -902,6 +972,36 @@ def _nested_vocab(normfn, _words=_NESTED_WORDS,
 
 _NESTED_JUDGES15 = ((phrase_dissent, key_norm_variants,
                      honest_norm, _nested_vocab),)
+_HEALTH_STEMS16 = frozenset(("connected", "healthy", "ok"))
+
+
+def health_authority_key(key, variants, normfn=None) -> bool:
+    """Authority/encoded health claim (feed16a audit):
+    approved_connected and its transformed dress decode
+    onto the health stem, while the plain connected /
+    healthy telemetry name itself stands.  Variants are
+    in the organ's norm (OANDA healthy -> heaithy, MT5
+    nested min-variant representative), so the stems
+    are normed the same way."""
+    stems = _HEALTH_STEMS16 if normfn is None else {
+        normfn(h) for h in _HEALTH_STEMS16}
+    if not variants & stems:
+        return False
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            key = bytes(key).decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            return True
+    if not isinstance(key, str):
+        return False
+    # Only separator/case dress is the plain telemetry
+    # name; morse/encoded dress stripping to the stem
+    # ("--- ..-. ..._connected") is not plain.
+    text = str.__str__(key)
+    if not re.fullmatch(r"[A-Za-z][A-Za-z\s_\-./]*", text):
+        return True
+    plain = re.sub(r"[\s_\-./]+", "", text.casefold())
+    return plain not in _HEALTH_STEMS16
 
 
 def nested_dissent(value, normfn, _depth=0,
@@ -957,6 +1057,8 @@ def nested_dissent(value, normfn, _depth=0,
             return True
         for key, item in items:
             variants = _variants(key, normfn)
+            if health_authority_key(key, variants, normfn):
+                return True
             if variants and not any(
                     _honest(v) for v in variants) \
                     and variants & vocab:
@@ -981,6 +1083,8 @@ def nested_dissent(value, normfn, _depth=0,
         for item in items:
             if isinstance(item, (str, bytes, bytearray)):
                 variants = _variants(item, normfn)
+                if health_authority_key(item, variants, normfn):
+                    return True
                 if variants & _vocab(normfn) and not any(
                         _honest(v) for v in variants):
                     return True
@@ -1116,6 +1220,55 @@ def redact_encoded_dress(text: str) -> str:
                 | {re.sub(r"[^a-z]", "", label.casefold())})
                & _secret_stems16 for label in labels):
             text = text.replace(token, "[redacted]")
+    # Encoded/authority secret label with a space or a
+    # trailing colon (feed16a audit): uu/morse/punycode/
+    # base85 password and approved_password assigned by
+    # whitespace or "label: <secret>" rode verbatim; only
+    # the "=" dress was judged.  A secret-shaped value
+    # (8+ with a digit) after a label decoding to a
+    # secret stem redacts; pass_rate / official_volume /
+    # "pass rate 95" decode to no secret stem and stand.
+    for match in list(re.finditer(
+            r"(?:[.-]{1,4}[ /|])+[.-]{1,4}"
+            r"(?:\s*[:=]\s*|\s+)(\S+)", text)):
+        label = match.group(0)[:match.start(1)
+                                - match.start()].rstrip(
+                                    " \t:=/")
+        if decoded_spellings(label.strip()) \
+                & _secret_stems16 and re.fullmatch(
+                    r"[A-Za-z0-9_\-]{8,}", match.group(1)) \
+                and any(c.isdigit()
+                        for c in match.group(1)):
+            text = text.replace(match.group(0), "[redacted]")
+    _tokens16 = list(re.finditer(r"\S+", text))
+    _spans16 = []
+    for _i16, _tok16 in enumerate(_tokens16):
+        for _width16 in (1, 2):
+            if _i16 + _width16 >= len(_tokens16):
+                continue
+            _label16 = " ".join(
+                _tokens16[_i16 + _j16].group(0)
+                for _j16 in range(_width16))
+            _colon16 = _label16.endswith((":", ";"))
+            _label16 = _label16.rstrip(":;")
+            _value16 = _tokens16[_i16 + _width16].group(0)
+            if not re.fullmatch(
+                    r"[A-Za-z0-9_\-]{8,}", _value16) \
+                    or not any(c.isdigit()
+                               for c in _value16):
+                continue
+            if (decoded_spellings(_label16) | {
+                    re.sub(r"[^a-z]", "",
+                           _label16.casefold())}) \
+                    & _secret_stems16:
+                _spans16.append((
+                    _tok16.start(),
+                    _tokens16[_i16 + _width16].end()))
+                break
+    for _start16, _end16 in sorted(
+            _spans16, reverse=True):
+        text = text[:_start16] + "[redacted]" \
+            + text[_end16:]
     # Bare pass/pwd dress (data15c): "pass <secret>" with a
     # secret-shaped value; pass_rate / pass rate telemetry
     # is not a credential claim.

@@ -133,6 +133,30 @@ MAX_VOLUME = 1e12
 _SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-+#/ ]{0,63}$")
 
 
+_AUTHORITY_SYMBOL16 = (
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic", "approved",
+    "validated", "authorised", "authorized", "attested",
+    "endorsed", "sanctioned", "legitimate", "legit",
+    "officially")
+
+
+def _dressed_symbol16(label: str) -> bool:
+    # Authority/punycode dress on the series label
+    # (feed16b): approved_XAUUSD / xn--eurusd- stamped
+    # every row and hid the series from scale/symbol
+    # judging; no broker symbol wears either.
+    low = label.casefold()
+    if low.startswith("xn--"):
+        return True
+    return any(
+        low.startswith(word + sep)
+        or low.endswith(sep + word)
+        for word in _AUTHORITY_SYMBOL16
+        for sep in ("_", "-", " ", ".", "/"))
+
+
 def _clean_symbol(value) -> str:
     """Broker-symbol label or "" when ``value`` is not one.
 
@@ -145,7 +169,8 @@ def _clean_symbol(value) -> str:
     if not isinstance(value, str):
         return ""
     label = str.__str__(value).strip()
-    return label if _SYMBOL_RE.match(label) else ""
+    return label if _SYMBOL_RE.match(label) \
+        and not _dressed_symbol16(label) else ""
 
 
 @functools.lru_cache(maxsize=64)
@@ -153,7 +178,8 @@ def _clean_symbol_str(value: str) -> str:
     # Cached (perf17c): the logger revalidates its own label
     # on every tick; the clean is pure for an exact str.
     label = value.strip()
-    return label if _SYMBOL_RE.match(label) else ""
+    return label if _SYMBOL_RE.match(label) \
+        and not _dressed_symbol16(label) else ""
 
 
 #: Tick-dict / frame-column names with a claimed meaning.  A
@@ -431,6 +457,22 @@ def _local_readings15(text):
         return None
 
     out = set()
+    # Punycode-ova authority glued to the stem (feed16b):
+    # xn--official-e6abid, no separator.
+    _stems16 = "|".join(sorted(
+        _STEMS15_LOCAL, key=len, reverse=True))
+    _glued = re.fullmatch(
+        r"(?i)xn--(?:" + "|".join(sorted(_AUTHORITY15_LOCAL))
+        + r")-[a-z0-9]{2,4}(" + _stems16 + r")",
+        text.strip())
+    if _glued:
+        out.add(_glued.group(1).casefold())
+    _glued = re.fullmatch(
+        r"(?i)(" + _stems16 + r")xn--(?:"
+        + "|".join(sorted(_AUTHORITY15_LOCAL))
+        + r")-[a-z0-9]{2,4}", text.strip())
+    if _glued:
+        out.add(_glued.group(1).casefold())
     candidates = [(text, False)]
     tokens = [t for t in re.split(r"[^A-Za-z0-9=+/]+", text)
               if t]
@@ -1778,11 +1820,10 @@ class TickLogger:
     def _log_locked(self, tick: dict,
                     _judges=_TICK_JUDGES15,
                     _known_keys=_KNOWN_TICK_KEYS,
-                    _dissent=None, _capitalized=None) -> bool:
+                    _dissent=_dissent14,
+                    _capitalized=_capitalized_canonical14
+                    ) -> bool:
         _variants, _known, _nested13 = _judges
-        _dissent = _dissent or _dissent14
-        _capitalized = _capitalized or \
-            _capitalized_canonical14
         try:
             if self._disabled or not isinstance(tick, dict):
                 return False
@@ -1860,38 +1901,43 @@ class TickLogger:
                     self.dropped_corrupt += 1
                     return False
                 tick[canonical] = tick.pop(key_name)
-            # Respelled known keys (feed7c): Symbol=EURUSD is a
-            # foreign claim, never an ignorable extra field.
-            # Underlying keys only — a lying dict subclass's
-            # keys() never hides one.
-            for key_name in dict.keys(tick):
-                if isinstance(key_name, str):
-                    plain = _plain_str(key_name)
-                    if plain not in _known_keys and (
-                            not (plain.startswith("__")
-                                 and plain.endswith("__"))
-                            and _variants(plain) & _known
-                            or _dissent(tick[key_name],
-                                        _judges=_judges)):
-                        self.dropped_corrupt += 1
-                        return False
-                elif not isinstance(key_name, (int, float)):
-                    # Container label dress (data15c): stored
-                    # elements are the key voice.
-                    texts = _label_texts15(key_name)
-                    if texts is None or any(
-                            _variants(t) & _known
-                            for t in texts) or _dissent(
-                                tick[key_name],
-                                _judges=_judges):
-                        self.dropped_corrupt += 1
-                        return False
-            # flags is a known key, not a dissent laundry
-            # (feed14c); a container callback mutating the
-            # tick or logger during the scan is absent too.
-            if _dissent(tick.get("flags"), _judges=_judges):
-                self.dropped_corrupt += 1
-                return False
+            # Key/value scan twice (feed16b): a
+            # descriptor flipping or mutating a sibling
+            # container during the scan is dissent on
+            # the second read.
+            for _pass in range(2):
+                # Respelled known keys (feed7c): Symbol=EURUSD is a
+                # foreign claim, never an ignorable extra field.
+                # Underlying keys only — a lying dict subclass's
+                # keys() never hides one.
+                for key_name in dict.keys(tick):
+                    if isinstance(key_name, str):
+                        plain = _plain_str(key_name)
+                        if plain not in _known_keys and (
+                                not (plain.startswith("__")
+                                     and plain.endswith("__"))
+                                and _variants(plain) & _known
+                                or _dissent(tick[key_name],
+                                            _judges=_judges)):
+                            self.dropped_corrupt += 1
+                            return False
+                    elif not isinstance(key_name, (int, float)):
+                        # Container label dress (data15c): stored
+                        # elements are the key voice.
+                        texts = _label_texts15(key_name)
+                        if texts is None or any(
+                                _variants(t) & _known
+                                for t in texts) or _dissent(
+                                    tick[key_name],
+                                    _judges=_judges):
+                            self.dropped_corrupt += 1
+                            return False
+                # flags is a known key, not a dissent laundry
+                # (feed14c); a container callback mutating the
+                # tick or logger during the scan is absent too.
+                if _dissent(tick.get("flags"), _judges=_judges):
+                    self.dropped_corrupt += 1
+                    return False
             if self._state_snapshot() != _snap:
                 self._state_restore(_snap)
                 self.dropped_corrupt += 1
@@ -2552,10 +2598,78 @@ def _snapshot_frame(df):
     return out
 
 
+def _frame_meta_dissent16(df, _judges=_TICK_JUDGES15,
+                          _dissent=_dissent14,
+                          _norm=_norm_name):
+    _variants, _known, _nested13 = _judges
+    # Frame meta dissent (feed16b): attrs, index/columns
+    # names and frame-subclass descriptors beside honest
+    # ticks were never judged in this organ — every birth
+    # of bid rode the index name whole.  Honest tick field
+    # names and telemetry stand.
+    try:
+        if _dissent(df.attrs, _judges=_judges):
+            return True
+        names = [df.index.name, df.columns.name]
+        if type(df.columns).__name__ == "MultiIndex":
+            names.extend(df.columns.names)
+    except Exception:  # noqa: BLE001 - unreadable meta
+        return True
+    honest = {
+        "time", "timestamp", "date", "datetime", "index",
+        "bid", "ask", "mid", "spread", "symbol", "volume",
+        "tickvolume", "realvolume", "flags", "price"}
+    foreign = {_norm(w) for w in (
+        "EURUSD", "GBPUSD", "USDJPY", "XAGUSD", "BTCUSD",
+        "ETHUSD", "NASDAQ", "SPX500", "US30")}
+    for name in names:
+        if name is None or not isinstance(name, str):
+            continue
+        plain = str.__str__(name)
+        if plain.casefold().replace(" ", "").replace(
+                "_", "") in honest:
+            continue
+        if _variants(plain) & foreign:
+            return True
+        if _dissent(plain, _judges=_judges):
+            return True
+    if type(df).__name__ != "DataFrame":
+        for klass in type(df).__mro__:
+            if klass.__name__ in ("DataFrame", "object"):
+                break
+            for name, attr in list(vars(klass).items())[:100]:
+                if name.startswith("__"):
+                    continue
+                variants = _variants(name)
+                name_dissent = bool(variants & _known) and \
+                    name.casefold().replace("_", "") not in (
+                        "sessionopen", "sessionclose", "pinbar",
+                        "tokencount", "passrate", "pwdindex")
+                if isinstance(attr, property) or (
+                        hasattr(attr, "__get__")
+                        and not callable(attr)):
+                    try:
+                        val = getattr(df, name)
+                    except Exception:  # noqa: BLE001
+                        return True
+                    if name_dissent or _dissent(
+                            val, _judges=_judges):
+                        return True
+                elif name_dissent or (
+                        isinstance(attr, (str, bytes, dict,
+                                           list, tuple, set,
+                                           frozenset))
+                        and _dissent(attr, _judges=_judges)):
+                    return True
+    return False
+
+
 def normalize_tick_frame(df, symbol: str = "",
                          _judges=_TICK_JUDGES15,
                          _known_keys=_KNOWN_TICK_KEYS,
-                         _dissent=None, _capitalized=None):
+                         _dissent=_dissent14,
+                         _capitalized=_capitalized_canonical14,
+                         _meta=_frame_meta_dissent16):
     """Terminal tick frame -> the canonical CSV columns.
 
     ``copy_ticks_range`` rows carry ``time, bid, ask, volume, flags``
@@ -2575,21 +2689,38 @@ def normalize_tick_frame(df, symbol: str = "",
     import pandas as pd
 
     _variants, _known, _nested13 = _judges
-    _dissent = _dissent or _dissent14
-    _capitalized = _capitalized or _capitalized_canonical14
-    empty = pd.DataFrame(columns=list(TICK_CSV_COLUMNS))
+    # Pinned helpers/bounds (feed16b): a frame __len__ /
+    # descriptor callback rebinding the module helpers
+    # mid-judgment must not mint the verdict.
+    _snapshot = _snapshot_frame
+    _clean_sym = _clean_symbol
+    _clean_num = _clean_numeric
+    _times_fn = _tick_times
+    _label_texts = _label_texts15
+    _plain = _plain_str
+    _max_rows = _MAX_NORMALIZE_ROWS
+    _cols_out = list(TICK_CSV_COLUMNS)
+    empty = pd.DataFrame(columns=_cols_out)
     if not isinstance(df, pd.DataFrame) or len(df) == 0 \
-            or len(df) > _MAX_NORMALIZE_ROWS:
+            or len(df) > _max_rows:
         return empty
-    # Frame attrs dissent (feed14c): the snapshot drops
-    # attrs, so a dissent note there served unjudged.
-    try:
-        if _dissent(df.attrs, _judges=_judges):
+    # Frame meta dissent (feed14c/16b), rescanned: a
+    # descriptor flipping or a container mutated during
+    # the scan is dissent on the second read.
+    _rescan = bool(getattr(df, "attrs", None)) or \
+        type(df).__name__ != "DataFrame" or \
+        type(df.index).__name__ not in (
+            "RangeIndex", "DatetimeIndex", "Index") or \
+        type(df.columns).__name__ not in (
+            "Index", "MultiIndex")
+    for _scan in range(2 if _rescan else 1):
+        try:
+            if _meta(df, _judges, _dissent):
+                return empty
+        except Exception:  # noqa: BLE001 — dying container
             return empty
-    except Exception:  # noqa: BLE001 — dying container
-        return empty
     # Stored-frame snapshot (data8b/9b).
-    _snap = _snapshot_frame(df)
+    _snap = _snapshot(df)
     if _snap is None:
         return empty
     df = _snap
@@ -2610,14 +2741,29 @@ def normalize_tick_frame(df, symbol: str = "",
     if df.columns.has_duplicates \
             or not {"time", "bid", "ask"} <= set(df.columns):
         return empty
-    if isinstance(symbol, str) and _plain_str(symbol).strip() \
-            and not _clean_symbol(symbol):
+    if isinstance(symbol, str) and _plain(symbol).strip() \
+            and not _clean_sym(symbol):
         # Explicit label injection: empty, never relabeled to
         # the frame's own series or written out (feed5c audit).
         _log.warning(
             "normalize_tick_frame: corrupt symbol label — "
             "empty export")
         return empty
+    # Unknown/flags cell pre-scan, twice (feed16b): a
+    # cell descriptor flipping or mutating a sibling
+    # container during the scan is dissent on rescan.
+    for _pass in range(2):
+        for _pos, col_name in enumerate(df.columns):
+            if isinstance(col_name, str) and _plain(
+                    col_name) in _known_keys and _plain(
+                    col_name) != "flags":
+                continue
+            if any(_dissent(_cell, _judges=_judges)
+                   for _cell in df.iloc[:, _pos]):
+                _log.warning(
+                    "normalize_tick_frame: cell dissent "
+                    "— empty export")
+                return empty
     # Respelled known columns (feed7c): a Symbol=EURUSD column
     # is a foreign claim that was relabeled under the caller's
     # symbol; a Bid column is a second price claim.  Ambiguous
@@ -2638,9 +2784,9 @@ def normalize_tick_frame(df, symbol: str = "",
         # served beside the honest head.
         if not isinstance(col_name, (str, bytes, bytearray,
                                      int, float)) and (
-                _label_texts15(col_name) is None
+                _label_texts(col_name) is None
                 or any(_variants(t) & _known
-                       for t in _label_texts15(col_name))
+                       for t in _label_texts(col_name))
                 or _dissent(col_name, _judges=_judges)
                 or any(_dissent(_cell, _judges=_judges)
                        for _cell in df.iloc[:, _pos])):
@@ -2649,7 +2795,7 @@ def normalize_tick_frame(df, symbol: str = "",
                 "— empty export")
             return empty
         if isinstance(col_name, str):
-            plain = _plain_str(col_name)
+            plain = _plain(col_name)
             if plain == "flags" and any(
                     _dissent(_cell, _judges=_judges)
                     for _cell in df.iloc[:, _pos]):
@@ -2670,8 +2816,8 @@ def normalize_tick_frame(df, symbol: str = "",
     work = pd.DataFrame(index=df.index)
     # 5dp warehouse resolution, as the logger stores it:
     # sub-resolution prints dedupe to the stored row.
-    work["bid"] = _clean_numeric(df["bid"]).round(5)
-    work["ask"] = _clean_numeric(df["ask"]).round(5)
+    work["bid"] = _clean_num(df["bid"]).round(5)
+    work["ask"] = _clean_num(df["ask"]).round(5)
     # The warehouse's own column names are accepted so a
     # logged day file round-trips its volumes instead of
     # zeroing them (feed5c audit).  Both names present is two
@@ -2680,19 +2826,19 @@ def normalize_tick_frame(df, symbol: str = "",
     for col, alias in (("volume", "tick_volume"),
                        ("volume_real", "real_volume")):
         if col in df.columns and alias in df.columns:
-            first = _clean_numeric(df[col])
-            second = _clean_numeric(df[alias])
+            first = _clean_num(df[col])
+            second = _clean_num(df[alias])
             work[col] = first.where(first == second, 0.0)
         else:
             src = col if col in df.columns else alias
-            work[col] = _clean_numeric(df[src]) \
+            work[col] = _clean_num(df[src]) \
                 if src in df.columns else 0.0
     # Microsecond warehouse resolution (feed6r-c): ns stamps
     # exported as one us stamp, so dedupe/divergence must
     # judge the stamp that will actually be stored.
-    times = _tick_times(df["time"]).dt.floor("us")
+    times = _times_fn(df["time"]).dt.floor("us")
     now = pd.Timestamp.now(tz="UTC")
-    label = _clean_symbol(symbol)
+    label = _clean_sym(symbol)
     # _spread_degenerate parity (feed8c): epsilon width,
     # ask beyond 1.5x bid, or width beyond the divergent
     # bound is corrupt, never an export row.
@@ -2716,14 +2862,14 @@ def normalize_tick_frame(df, symbol: str = "",
     # beside honest bid/ask exported with the claim silently
     # discarded; the row is absent whole.
     if "spread" in df.columns:
-        ok &= (_clean_numeric(df["spread"])
+        ok &= (_clean_num(df["spread"])
                - (work["ask"] - work["bid"])).abs() <= 2e-5
     if "mid" in df.columns:
-        ok &= (_clean_numeric(df["mid"])
+        ok &= (_clean_num(df["mid"])
                - (work["bid"] + work["ask"]) / 2.0).abs() <= 2e-5
     if "symbol" in df.columns:
         cleaned = df["symbol"].map(
-            lambda v: _clean_symbol(v) or None)
+            lambda v: _clean_sym(v) or None)
         if label:
             ok &= cleaned == label
         else:
@@ -2861,7 +3007,7 @@ def normalize_tick_frame(df, symbol: str = "",
     # that the Series assignments then NaN out.  Junk symbol
     # types label nothing, never str()-fabricated.
     out["symbol"] = label
-    return out[list(TICK_CSV_COLUMNS)]
+    return out[_cols_out]
 
 
 _SECRET_EXPORT_RE = re.compile(
@@ -2884,23 +3030,25 @@ _SECRET_EXPORT_TOKENS = {
 }
 
 
-def _secret_export_path(path: Path) -> bool:
+def _secret_export_path(path: Path,
+                        _variants=_key_variants14,
+                        _norm=_norm_name) -> bool:
     """Secret-named export file or parent store (data11c):
     a tick CSV named for, or living in, a secret store is
     never the export destination."""
     def _named(name: str) -> bool:
         # Encoded stem dress (feed14c): base64/atbash
         # "password" as the filename wrote the export.
-        norms = {_norm_name(name)}
+        norms = {_norm(name)}
         for token in re.split(r"[^A-Za-z0-9+/=_-]+", name):
             if token:
-                norms.update(_key_variants14(token))
+                norms.update(_variants(token))
         # Whole-stem chunked/NATO/braille dress (feed15b):
         # splitting destroyed the spelling before judging.
         stem = name.rsplit(".", 1)[0] if "." in name else name
         for cand in (name, stem):
-            norms.update(_key_variants14(cand))
-        if norms & {_norm_name(k) for k in (
+            norms.update(_variants(cand))
+        if norms & {_norm(k) for k in (
                 "pass", "pwd", "password", "passwd",
                 "passphrase", "passcode", "secret", "token",
                 "credential", "api_key", "private_key",
@@ -2910,7 +3058,7 @@ def _secret_export_path(path: Path) -> bool:
         if any(_SECRET_EXPORT_RE.search(norm)
                for norm in norms):
             return True
-        tokens = {_norm_name(t) for t in
+        tokens = {_norm(t) for t in
                   re.split(r"[^A-Za-z0-9]+", name) if t}
         if tokens & {"rate", "index", "count"}:
             # pass_rate / pwd_index telemetry (data15c).
@@ -2927,8 +3075,38 @@ def _secret_export_path(path: Path) -> bool:
         return True
     if _named(path.name):
         return True
+    # Morse-slash secret label (feed16b): the slashes
+    # split the label into path components, so neither
+    # the name nor the immediate parent spelled it; the
+    # joined suffix decodes to the secret stem.  Plain
+    # secret words in ancestors keep the bounded parent
+    # rule below (pytest tmp dirs name the test).
+    _secret_norms = {_norm(k) for k in (
+        "pass", "pwd", "password", "passwd", "passphrase",
+        "passcode", "secret", "token", "credential",
+        "api_key", "private_key", "session_id",
+        "authorization", "bearer", "cookie", "otp", "pin",
+        "jwt")}
+    _parts = [part for part in path.parts
+              if part not in ("/", "")]
+    for _k in range(2, min(len(_parts), 16) + 1):
+        _joined = "/".join(_parts[-_k:])
+        if len(_joined) > 160:
+            continue
+        # The extension merges into the last morse token
+        # (-.. + .csv reads -...csv): judge the stem too.
+        for _cand in (_joined,
+                      re.sub(r"\.?csv$", "", _joined),
+                      re.sub(r"\.[A-Za-z0-9]{1,5}$", "",
+                             _joined)):
+            if _variants(_cand) & _secret_norms and not any(
+                    word in _cand.casefold() for word in (
+                        "password", "passwd", "secret",
+                        "token", "credential",
+                        "passphrase")):
+                return True
     parent = path.parent.name
-    if _norm_name(parent) in (
+    if _norm(parent) in (
             "private", "keys", "key", "secrets", "secret",
             "vault", "ssh", "aws", "gnupg"):
         return True
@@ -2989,7 +3167,15 @@ def _open_export_dir_fd(path: Path, create: bool = False) -> int:
 
 
 def export_tick_history(feed, start: datetime, end: datetime,
-                        out_path: str | Path) -> tuple[Path, int]:
+                        out_path: str | Path,
+                        _secret_path=_secret_export_path,
+                        _normalize=normalize_tick_frame,
+                        _scale=_tick_scale_band,
+                        _open_dir=_open_export_dir_fd,
+                        _plain=_plain_str,
+                        _dir_symlink=_dir_under_symlink,
+                        _tick_ts=_tick_ts_key
+                        ) -> tuple[Path, int]:
     """Pull terminal tick history into one CSV. Returns (path, rows).
 
     Rows are filtered to [start, end) (naive stamps are UTC).
@@ -3001,7 +3187,7 @@ def export_tick_history(feed, start: datetime, end: datetime,
     def _utc(value):
         # Plain-datetime rebuild (feed6r-c): a lying subclass
         # window never reaches the feed.
-        return _tick_ts_key(value, "") \
+        return _tick_ts(value, "") \
             if isinstance(value, datetime) else None
     start_utc, end_utc = _utc(start), _utc(end)
     if start_utc is None or end_utc is None or end_utc <= start_utc:
@@ -3016,20 +3202,20 @@ def export_tick_history(feed, start: datetime, end: datetime,
         raise ValueError(
             "export_tick_history needs a feed with ticks_range")
     if not isinstance(out_path, (str, Path)) \
-            or not _plain_str(out_path):
+            or not _plain(out_path):
         raise ValueError(
             f"export_tick_history out_path must be a path, "
             f"got {out_path!r}")
     # Plain rebuild (feed7c): a Path subclass's lying
     # is_symlink/parent never decides the destination.
-    out_path = Path(_plain_str(
+    out_path = Path(_plain(
         out_path if isinstance(out_path, str)
         else os.fspath(out_path)))
     if out_path.is_dir():
         raise ValueError(
             f"export_tick_history out_path is a directory: "
             f"{out_path}")
-    if _secret_export_path(out_path):
+    if _secret_path(out_path):
         raise ValueError(
             "export_tick_history out_path is secret-named; "
             "refusing")
@@ -3069,7 +3255,7 @@ def export_tick_history(feed, start: datetime, end: datetime,
         return not stat.S_ISLNK(info.st_mode) \
             and stat.S_ISDIR(info.st_mode) \
             and (info.st_dev, info.st_ino) == parent_sig \
-            and not _dir_under_symlink(out_path.parent)
+            and not _dir_symlink(out_path.parent)
 
     df = feed.ticks_range(start_utc, end_utc)
     if not _parent_intact():
@@ -3081,14 +3267,14 @@ def export_tick_history(feed, start: datetime, end: datetime,
             or getattr(feed, "symbol", "") or ""
     except Exception:  # noqa: BLE001 — junk cfg labels nothing
         symbol = ""
-    norm = normalize_tick_frame(df, symbol=symbol)
+    norm = _normalize(df, symbol=symbol)
     if len(norm):
         stamps = pd.to_datetime(norm["time"], utc=True,
                                 errors="coerce")
         norm = norm[(stamps >= pd.Timestamp(start_utc))
                     & (stamps < pd.Timestamp(end_utc))]
     if len(norm):
-        _band = _tick_scale_band(
+        _band = _scale(
             str(norm["symbol"].iloc[0])
             if "symbol" in norm.columns else "")
         if _band is not None and (
@@ -3122,7 +3308,7 @@ def export_tick_history(feed, start: datetime, end: datetime,
         # a victim tree; the swapped-parent refusal above
         # still governs whether anything publishes.
         try:
-            parent_fd = _open_export_dir_fd(out_path.parent)
+            parent_fd = _open_dir(out_path.parent)
         except OSError as exc:
             raise ValueError(
                 f"export_tick_history path {out_path} parent "

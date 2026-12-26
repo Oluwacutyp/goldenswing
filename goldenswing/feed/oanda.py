@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import hashlib
 import html
 import json
 import logging
@@ -48,6 +49,7 @@ from datetime import datetime, timezone
 from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType as _MappingProxy
 
 import pandas as pd
 
@@ -55,7 +57,16 @@ from ._dissent import (
     CONFUSABLE13 as _CONFUSABLE13,
 )
 from ._dissent import (
+    _phrase_hit as _phrase_hit16,
+)
+from ._dissent import (
+    _phrase_plain as _phrase_plain16,
+)
+from ._dissent import (
     fold_key_text as _fold_key_text13,
+)
+from ._dissent import (
+    health_authority_key as _health_authority16,
 )
 from ._dissent import (
     honest_norm as _honest_norm13,
@@ -74,6 +85,22 @@ from ._dissent import (
 )
 
 _log = logging.getLogger(__name__)
+
+# Callback pin/restore (feed16a audit): a descriptor
+# getter rebinding the judge/vocab globals mid-judgment
+# minted the verdict and persisted for later judges.
+# Originals captured once at module load (below
+# sanity_gate) and restored on judge entry and after
+# every getter.
+_JUDGES16 = None
+
+
+def _restore_judges16():
+    if _JUDGES16:
+        _g = globals()
+        for _name, _value in _JUDGES16:
+            if _g.get(_name) is not _value:
+                _g[_name] = _value
 
 # Fresh round14 dress (feed14b audit), local to this organ
 # because _dissent.py is slice A's file this round: atbash /
@@ -134,17 +161,19 @@ _CONFUSABLE14.update({
 _CONFUSABLE14.update({
     k.upper(): v for k, v in list(_CONFUSABLE14.items())
     if len(k.upper()) == 1 and k.upper() != k})
-_CONFUSABLE14_TABLE = str.maketrans(_CONFUSABLE14)
+_CONFUSABLE14_TABLE = _MappingProxy(
+    str.maketrans(_CONFUSABLE14))
+_CONFUSABLE14 = _MappingProxy(_CONFUSABLE14)
 _INVISIBLE14 = frozenset(
     "\u3164\u2800\ufffc\uffa0\u115f\u1160")
-_LEET14 = str.maketrans({
+_LEET14 = _MappingProxy(str.maketrans({
     "0": "o", "1": "i", "2": "z", "3": "e", "4": "a",
     "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
-    "@": "a", "$": "s", "!": "i", "|": "i", "+": "t"})
-_LEET14_L = str.maketrans({
+    "@": "a", "$": "s", "!": "i", "|": "i", "+": "t"}))
+_LEET14_L = _MappingProxy(str.maketrans({
     "0": "o", "1": "l", "2": "z", "3": "e", "4": "a",
     "5": "s", "6": "g", "7": "t", "8": "b", "9": "g",
-    "@": "a", "$": "s", "!": "i", "|": "l", "+": "t"})
+    "@": "a", "$": "s", "!": "i", "|": "l", "+": "t"}))
 _BRAILLE14 = {
     chr(0x2800 + v): k for k, v in {
         "a": 1, "b": 3, "c": 9, "d": 25, "e": 17,
@@ -154,6 +183,7 @@ _BRAILLE14 = {
         "u": 37, "v": 39, "w": 58, "x": 45, "y": 61,
         "z": 53, " ": 0, "=": 54, "-": 36, "_": 56,
     }.items()}
+_BRAILLE14 = _MappingProxy(_BRAILLE14)
 _MORSE14 = {
     ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
     ".": "e", "..-.": "f", "--.": "g", "....": "h",
@@ -162,6 +192,7 @@ _MORSE14 = {
     "--.-": "q", ".-.": "r", "...": "s", "-": "t",
     "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
     "-.--": "y", "--..": "z"}
+_MORSE14 = _MappingProxy(_MORSE14)
 _SECRET_NORMS14 = frozenset({
     "password", "passwd", "pwd", "passphrase",
     "passcode", "secret", "token", "apikey",
@@ -200,11 +231,26 @@ _NESTED_VOCAB14_CACHE: dict = {}
 
 
 def _nested_vocab14(normfn):
-    vocab = _NESTED_VOCAB14_CACHE.get(id(normfn))
-    if vocab is None:
-        vocab = frozenset(
-            normfn(w) for w in _NESTED_WORDS14)
-        _NESTED_VOCAB14_CACHE[id(normfn)] = vocab
+    entry = _NESTED_VOCAB14_CACHE.get(id(normfn))
+    # Key-bound checksum (feed16a audit): a callback
+    # poisoning/clearing the vocab cache must not widen
+    # the judge; an unchecksummed entry recomputes.
+    if type(entry) is tuple and len(entry) == 3 \
+            and entry[0] is normfn \
+            and type(entry[1]) is frozenset \
+            and entry[2] == hashlib.blake2b(
+                repr(sorted(entry[1])).encode()
+                + repr(_NESTED_WORDS14).encode(),
+                digest_size=16).digest():
+        return entry[1]
+    vocab = frozenset(normfn(w) for w in _NESTED_WORDS14)
+    if len(_NESTED_VOCAB14_CACHE) >= 64:
+        _NESTED_VOCAB14_CACHE.clear()
+    _NESTED_VOCAB14_CACHE[id(normfn)] = (
+        normfn, vocab, hashlib.blake2b(
+            repr(sorted(vocab)).encode()
+            + repr(_NESTED_WORDS14).encode(),
+            digest_size=16).digest())
     return vocab
 
 
@@ -323,12 +369,18 @@ def _decoded14(plain):
 _VARIANTS14_CACHE: dict = {}
 
 
-def _key_variants14(name, normfn):
+def _key_variants14(name, normfn,
+                    _shared=_key_norm_variants13):
     if isinstance(name, str):
         cached = _VARIANTS14_CACHE.get(str.__str__(name))
-        if cached is not None:
-            return set(cached)
-    variants = _key_norm_variants13(name, normfn)
+        if type(cached) is tuple and len(cached) == 2 \
+                and type(cached[0]) is frozenset \
+                and cached[1] == hashlib.blake2b(
+                    str.__str__(name).encode()
+                    + repr(sorted(cached[0])).encode(),
+                    digest_size=16).digest():
+            return set(cached[0])
+    variants = _shared(name, normfn)
     if isinstance(name, (bytes, bytearray)):
         try:
             name = bytes(name).decode("utf-8", "strict")
@@ -345,7 +397,11 @@ def _key_variants14(name, normfn):
     variants = {v for v in variants if v}
     if len(_VARIANTS14_CACHE) > 8192:
         _VARIANTS14_CACHE.clear()
-    _VARIANTS14_CACHE[plain] = frozenset(variants)
+    _VARIANTS14_CACHE[plain] = (
+        frozenset(variants), hashlib.blake2b(
+            plain.encode()
+            + repr(sorted(variants)).encode(),
+            digest_size=16).digest())
     return variants
 
 
@@ -365,7 +421,10 @@ def _phrase14(value):
     if re.search(
             r"(?i)\b(?:official|verified|canonical|"
             r"trusted|genuine|certified|authoritative|"
-            r"actual|real|true|definitive|authentic)\s+"
+            r"actual|real|true|definitive|authentic|"
+            r"approved|validated|authorised|authorized|"
+            r"attested|endorsed|sanctioned|legitimate|"
+            r"legit|officially)\s+"
             r"(?:close|bid|ask|mid|price|symbol|"
             r"instrument|complete|connected|healthy|demo|"
             r"password|pass|pwd|token)\b", plain):
@@ -375,11 +434,18 @@ def _phrase14(value):
 
 @lru_cache(maxsize=4096)
 def _phrase14_text(plain):
+    # Transform forms (atbash/reverse/rot13/caesar) are
+    # judged by phrase hit only (feed16a audit): feeding
+    # a caesar shift of the plain note "healthy" to the
+    # shared stem decoder minted dissent from the honest
+    # note itself, since the shift decodes back to the
+    # stem.  Encoded/braille forms keep the full judge.
+    transforms = {_atbash14(plain), plain[::-1]}
     forms = {plain, _fold14(plain),
              plain.translate(_LEET14),
-             plain.translate(_LEET14_L), _atbash14(plain),
-             plain[::-1]}
+             plain.translate(_LEET14_L)} | transforms
     try:
+        transforms.add(codecs.encode(plain, "rot_13"))
         forms.add(codecs.encode(plain, "rot_13"))
     except Exception:  # noqa: BLE001,S110 - not rot13
         pass
@@ -388,6 +454,7 @@ def _phrase14_text(plain):
     if len(plain) <= 64 and re.fullmatch(
             r"[A-Za-z][A-Za-z ]*", plain):
         for n in range(1, 26):
+            transforms.add(_caesar14(plain, n))
             forms.add(_caesar14(plain, n))
     # Whole-token encoded phrase (base64/base32/hex/qp and
     # the fresh base32hex/base85 dress).
@@ -423,6 +490,12 @@ def _phrase14_text(plain):
                 forms.add(word)
     for form in forms:
         separated = re.sub(r"[\s_\-./]+", " ", form)
+        if form in transforms and form != plain:
+            if _phrase_hit16(_phrase_plain16(form)) \
+                    or _phrase_hit16(
+                        _phrase_plain16(separated)):
+                return True
+            continue
         if _phrase_dissent13(form) \
                 or _phrase_dissent13(separated):
             return True
@@ -441,6 +514,8 @@ def _object_dissent14(value, normfn, depth):
     if isinstance(stored, dict):
         for key, item in list(dict.items(stored))[:50]:
             variants = _key_variants14(key, normfn)
+            if _health_authority16(key, variants, normfn):
+                return True
             if variants & vocab and not any(
                     _honest_norm13(v) for v in variants):
                 return True
@@ -455,7 +530,10 @@ def _object_dissent14(value, normfn, depth):
             if name.startswith("__"):
                 continue
             variants = _key_variants14(name, normfn)
-            name_dissent = bool(variants & vocab) and not any(
+            name_dissent = (
+                bool(variants & vocab)
+                or _health_authority16(name, variants, normfn)
+            ) and not any(
                 _honest_norm13(v) for v in variants)
             if isinstance(attr, property) or (
                     hasattr(attr, "__get__")
@@ -463,9 +541,11 @@ def _object_dissent14(value, normfn, depth):
                 try:
                     val = getattr(value, name)
                 except Exception:  # noqa: BLE001
+                    _restore_judges16()
                     if name_dissent:
                         return True
                     continue
+                _restore_judges16()
                 if name_dissent or _nested14(
                         val, normfn, depth + 1):
                     return True
@@ -486,6 +566,8 @@ def _nested_item14(item, normfn, depth):
     # itself, not an ignorable string (feed14b audit).
     if isinstance(item, (str, bytes, bytearray)):
         variants = _key_variants14(item, normfn)
+        if _health_authority16(item, variants, normfn):
+            return True
         if variants & _nested_vocab14(normfn) and not any(
                 _honest_norm13(v) for v in variants):
             return True
@@ -509,6 +591,8 @@ def _nested14(value, normfn, depth=0):
         vocab = _nested_vocab14(normfn)
         for key, item in items:
             variants = _key_variants14(key, normfn)
+            if _health_authority16(key, variants, normfn):
+                return True
             if variants & vocab and not any(
                     _honest_norm13(v) for v in variants):
                 return True
@@ -580,7 +664,10 @@ def _descriptor_dissent14(obj, normfn):
             if name.startswith("__"):
                 continue
             variants = _key_variants14(name, normfn)
-            name_dissent = bool(variants & vocab) and not any(
+            name_dissent = (
+                bool(variants & vocab)
+                or _health_authority16(name, variants, normfn)
+            ) and not any(
                 _honest_norm13(v) for v in variants)
             if isinstance(attr, property) or (
                     hasattr(attr, "__get__")
@@ -588,7 +675,9 @@ def _descriptor_dissent14(obj, normfn):
                 try:
                     val = getattr(obj, name)
                 except Exception:  # noqa: BLE001
+                    _restore_judges16()
                     return True
+                _restore_judges16()
                 if name_dissent or _nested14(val, normfn):
                     return True
             elif name_dissent or (
@@ -724,6 +813,7 @@ def _frame_meta_dissent14(df, normfn):
     descriptor dissent beside honest bars (feed14b audit):
     df.attrs note="feed disconnected", an EURUSD index
     name, or a token attr rode normalize/gate/replay."""
+    _restore_judges16()
     attrs = getattr(df, "attrs", None)
     if attrs and (not isinstance(attrs, dict)
                   or _nested14(attrs, normfn)):
@@ -755,6 +845,8 @@ def _frame_meta_dissent14(df, normfn):
         if _phrase14(plain):
             return True
         variants = _key_variants14(plain, normfn)
+        if _health_authority16(plain, variants, normfn):
+            return True
         if variants & foreign:
             return True
         if variants & vocab and not any(
@@ -780,6 +872,8 @@ def _frame_meta_dissent14(df, normfn):
                 "_", "").replace("-", "") in _canon_cols:
             continue
         _variants = _key_variants14(_col, normfn)
+        if _health_authority16(_col, _variants, normfn):
+            return True
         if any(_honest_norm13(_v) for _v in _variants) \
                 and all(_honest_norm13(_v)
                         for _v in _variants & vocab):
@@ -794,8 +888,10 @@ def _frame_meta_dissent14(df, normfn):
                 if name.startswith("__"):
                     continue
                 variants = _key_variants14(name, normfn)
-                name_dissent = bool(
-                    variants & vocab) and not any(
+                name_dissent = (
+                    bool(variants & vocab)
+                    or _health_authority16(name, variants, normfn)
+                ) and not any(
                     _honest_norm13(v) for v in variants)
                 if isinstance(attr, property) or (
                         hasattr(attr, "__get__")
@@ -803,7 +899,9 @@ def _frame_meta_dissent14(df, normfn):
                     try:
                         val = getattr(df, name)
                     except Exception:  # noqa: BLE001
+                        _restore_judges16()
                         return True
+                    _restore_judges16()
                     if name_dissent or _nested14(
                             val, normfn):
                         return True
@@ -867,10 +965,13 @@ def _redact(text) -> str:
     """Error text safe for poll_status/logs (feed9b, poll
     parity): a fetch exception / HTTP body / mutated status
     note carrying a token flowed verbatim into status."""
+    _restore_judges16()
     try:
         plain = str(text)
     except Exception:  # noqa: BLE001
+        _restore_judges16()
         return "unreadable error"
+    _restore_judges16()
     if type(plain) is not str:
         plain = str.__str__(plain)
     plain = "".join(
@@ -1049,13 +1150,14 @@ _HOMOGLYPHS = str.maketrans({
 })
 
 _HOMOGLYPHS.update(str.maketrans(_CONFUSABLE13))
+_HOMOGLYPHS = _MappingProxy(_HOMOGLYPHS)
 
-_LEET = str.maketrans({
+_LEET = _MappingProxy(str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
     "7": "t", "8": "b", "@": "a", "$": "s", "!": "i",
     "|": "i", "+": "t", "l": "i", "6": "g",
     "9": "g", "2": "z",
-})
+}))
 
 
 def _norm_key(name) -> str:
@@ -1180,9 +1282,12 @@ _ALIAS_RAW = {
               "mid_price", "px", "rate", "quote", "spot",
               "mark_price"},
 }
-_ALIAS_NORM = {
-    _norm_key(_k): {_norm_key(_a) for _a in _v}
-    for _k, _v in _ALIAS_RAW.items()}
+_ALIAS_NORM = _MappingProxy({
+    _norm_key(_k): frozenset(
+        _norm_key(_a) for _a in _v)
+    for _k, _v in _ALIAS_RAW.items()})
+_ALIAS_RAW = _MappingProxy({
+    _k: frozenset(_v) for _k, _v in _ALIAS_RAW.items()})
 
 
 def _respelled_keys(mapping, names) -> bool:
@@ -1191,6 +1296,7 @@ def _respelled_keys(mapping, names) -> bool:
     halted/foreign value was ignored and the print served.
     Unicode respellings (zero-width/fullwidth/homoglyph,
     feed8b audit) are the same near miss."""
+    _restore_judges16()
     _normed = {_norm_key(_n) for _n in names}
     for _n in names:
         _normed |= _ALIAS_NORM.get(_norm_key(_n), set())
@@ -1226,12 +1332,19 @@ def _respelled_keys(mapping, names) -> bool:
         "official_connected", "verified_connected",
         "canonical_connected", "trusted_connected",
         "official_healthy", "verified_healthy",
-        "canonical_healthy", "trusted_healthy")}
+        "canonical_healthy", "trusted_healthy",
+        # Round16 synonyms (feed16a audit).
+        "approved_connected", "validated_connected",
+        "attested_connected", "endorsed_connected",
+        "sanctioned_connected", "legitimate_connected",
+        "legit_connected", "officially_connected",
+        "approved_healthy", "validated_healthy",
+        "approved_ok", "validated_ok", "legit_ok")}
     _normed |= {affix + _n for _n in list(_normed)
                 for affix in ("usd", "xauusd", "gold")}
     _normed |= {_n + affix for _n in list(_normed)
                 for affix in ("usd", "xauusd")}
-    for k, _v in mapping.items():
+    for k, _v in dict.items(mapping):
         # Nested/container/phrase dissent in an extra value
         # (feed13a audit): {"meta": {"complete": false}} /
         # {"notes": {"feed disconnected"}} beside the honest
@@ -1253,6 +1366,8 @@ def _respelled_keys(mapping, names) -> bool:
         if isinstance(k, str) and (
                 _was_bytes or str.__str__(k) not in names):
             _variants = _key_variants14(k, _norm_key)
+            if _health_authority16(k, _variants, _norm_key):
+                return True
             # Honest telemetry survives (feed12a/13a):
             # session_* / pin_bar / token_count /
             # fencing_token / margin_* / currency_*.
@@ -2636,6 +2751,33 @@ def market_closed_now(now: datetime | None = None) -> bool:
 
 
 # ------------------------------------------------------------- live feed
+# Captured judge/vocab originals for pin/restore
+# (feed16a audit); see _restore_judges16.
+_JUDGES16 = tuple(
+    (_name, globals()[_name]) for _name in (
+        "_CONFUSABLE13", "_fold_key_text13",
+        "_health_authority16", "_honest_norm13",
+        "_key_norm_variants13", "_phrase_dissent13",
+        "_phrase_hit16", "_phrase_plain16",
+        "_redact_encoded13", "_untag13",
+        "_CONFUSABLE14", "_CONFUSABLE14_TABLE",
+        "_INVISIBLE14", "_LEET14", "_LEET14_L",
+        "_BRAILLE14", "_MORSE14", "_SECRET_NORMS14",
+        "_NESTED_WORDS14", "_NESTED_VOCAB14_CACHE",
+        "_VARIANTS14_CACHE", "_nested_vocab14",
+        "_fold14", "_atbash14", "_caesar14",
+        "_encoded_forms14", "_decoded14",
+        "_key_variants14", "_phrase14", "_phrase14_text",
+        "_object_dissent14", "_nested_item14",
+        "_nested14", "_descriptor_dissent14",
+        "_label_secret14", "_redact_dress14",
+        "_frame_meta_dissent14", "_redact",
+        "_exact_dict", "_HOMOGLYPHS", "_LEET",
+        "_norm_key", "_norm_key_plain", "_ALIAS_RAW",
+        "_ALIAS_NORM", "_respelled_keys",
+        "normalize_oanda_candles", "sanity_gate"))
+
+
 class OandaFeed:
     """Live H1 XAU/USD feed over the OANDA v20 practice API.
 

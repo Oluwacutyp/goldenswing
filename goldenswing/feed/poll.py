@@ -16,6 +16,7 @@ OHLCV columns, UTC DatetimeIndex, sorted, deduplicated.
 from __future__ import annotations
 
 import base64
+import binascii
 import codecs
 import hashlib
 import html
@@ -307,14 +308,12 @@ _DECODED14_CACHE: dict = {}
 
 def _decoded14(plain, _braille=_BRAILLE14, _morse=_MORSE14,
                _leet=_LEET14, _cache=_DECODED14_CACHE,
-               _atbash=None, _caesar=None, _encoded=None):
+               _atbash=_atbash14, _caesar=_caesar14,
+               _encoded=_encoded_forms14):
     """Every fresh spelling one key can wear (feed14b)."""
     cached = _cache_get16(_cache, plain)
     if cached is not None:
         return cached
-    _atbash = _atbash or _atbash14
-    _caesar = _caesar or _caesar14
-    _encoded = _encoded or _encoded_forms14
     out = set()
     if not plain or len(plain) > 128:
         return frozenset()
@@ -439,6 +438,24 @@ def _nato_reading15(text, _nato=_NATO15_LOCAL):
 
 def _local_readings15(text):
     out = set()
+    # Punycode-ova authority glued to the stem (feed16b):
+    # xn--official-e6aclose is officialü+close with no
+    # separator; the shared glued-prefix cut stops short
+    # of the 16-char spelling.
+    _stems16 = "|".join(sorted(
+        _STEMS15_LOCAL, key=len, reverse=True))
+    _glued = re.fullmatch(
+        r"(?i)xn--(?:" + "|".join(sorted(_AUTHORITY15_LOCAL))
+        + r")-[a-z0-9]{2,4}(" + _stems16 + r")",
+        text.strip())
+    if _glued:
+        out.add(_glued.group(1).casefold())
+    _glued = re.fullmatch(
+        r"(?i)(" + _stems16 + r")xn--(?:"
+        + "|".join(sorted(_AUTHORITY15_LOCAL))
+        + r")-[a-z0-9]{2,4}", text.strip())
+    if _glued:
+        out.add(_glued.group(1).casefold())
     candidates = [(text, False)]
     tokens = [t for t in re.split(r"[^A-Za-z0-9=+/]+", text)
               if t]
@@ -479,12 +496,8 @@ _VARIANTS14_CACHE: dict = {}
 
 def _key_variants14(name, normfn,
                     _variants13=_key_norm_variants13,
-                    _decoded=None, _fold=None,
-                    _cache=None):
-    _decoded = _decoded or _decoded14
-    _fold = _fold or _fold14
-    _cache = _cache if _cache is not None \
-        else _VARIANTS14_CACHE
+                    _decoded=_decoded14, _fold=_fold14,
+                    _cache=_VARIANTS14_CACHE):
     if isinstance(name, str):
         cached = _cache_get16(
             _cache, (str.__str__(name), id(normfn)))
@@ -533,17 +546,13 @@ _PHRASE14_CACHE: dict = {}
 
 def _phrase14_text(plain, _braille=_BRAILLE14,
                    _leet=_LEET14, _leet_l=_LEET14_L,
-                   _cache=_PHRASE14_CACHE, _fold=None,
-                   _atbash=None, _caesar=None,
-                   _encoded=None, _dissent=None):
+                   _cache=_PHRASE14_CACHE, _fold=_fold14,
+                   _atbash=_atbash14, _caesar=_caesar14,
+                   _encoded=_encoded_forms14,
+                   _dissent=_phrase_dissent13):
     cached = _cache_get16(_cache, plain)
     if cached is not None:
         return cached
-    _fold = _fold or _fold14
-    _atbash = _atbash or _atbash14
-    _caesar = _caesar or _caesar14
-    _encoded = _encoded or _encoded_forms14
-    _dissent = _dissent or _phrase_dissent13
     forms = {plain, _fold(plain),
              plain.translate(_leet),
              plain.translate(_leet_l), _atbash(plain),
@@ -600,6 +609,25 @@ def _phrase14_text(plain, _braille=_BRAILLE14,
         _cache.clear()
     _cache[plain] = _cache_entry16(plain, result)
     return result
+
+
+# Judge-cache pin/restore (feed16b): a descriptor callback
+# poisoning a cache with a correctly checksummed widened
+# verdict minted the column/cell judgment that followed.
+# Pin before any callback zone, restore before the next
+# judgment; entries the callback planted never decide.
+_CACHES16 = (_DECODED14_CACHE, _VARIANTS14_CACHE,
+             _PHRASE14_CACHE, _NESTED_VOCAB14_CACHE)
+
+
+def _pin_caches16(_caches=_CACHES16):
+    return tuple(dict(c) for c in _caches)
+
+
+def _restore_caches16(pin, _caches=_CACHES16):
+    for cache, saved in zip(_caches, pin):
+        cache.clear()
+        cache.update(saved)
 
 
 def _object_dissent14(value, normfn, depth, _judges=None):
@@ -805,11 +833,12 @@ def _descriptor_dissent14(obj, normfn, _judges=None):
     return False
 
 
-def _label_secret14(label, normfn, _variants=None,
-                    _secret=_SECRET_NORMS14, _honest=None):
-    variants = (_variants or _key_variants14)(label, normfn)
+def _label_secret14(label, normfn, _variants=_key_variants14,
+                    _secret=_SECRET_NORMS14,
+                    _honest=_honest_norm13):
+    variants = _variants(label, normfn)
     return bool(variants & _secret) and not (
-        any((_honest or _honest_norm13)(v) for v in variants)
+        any(_honest(v) for v in variants)
         and not (variants & _secret))
 
 
@@ -889,14 +918,13 @@ def _chunk_spans15(text):
                 break
 
 
-def _redact_dress14(text, normfn, _label=None,
-                    _atbash=None, _encoded=None):
+def _redact_dress14(text, normfn, _label=_label_secret14,
+                    _atbash=_atbash14,
+                    _encoded=_encoded_forms14,
+                    _caesar=_caesar14):
     """Leet/atbash/reversed/Caesar/braille secret labels,
     encoded-label tails, whole encoded assignments and
     encoded secret tails never ride a status line."""
-    _label = _label or _label_secret14
-    _atbash = _atbash or _atbash14
-    _encoded = _encoded or _encoded_forms14
     # Multi-token encoded-label tails (feed15b): the
     # chunked/NATO value after "pass (chunked)" rode past
     # the one-token label redactor.
@@ -911,6 +939,27 @@ def _redact_dress14(text, normfn, _label=None,
         r"|[\u2800-\u28ff]+)",
         "[redacted]", text)
     text = _ENCODED_LABEL14_RE.sub("[redacted]", text)
+    # Encoded secret label beside a bare/assigned value
+    # (feed16b): cnffjbeq <secret>, a uu label with a
+    # colon, and a unicode-morse label assignment rode
+    # verbatim; only the plain label had a bare form.
+    _label_spans = []
+    _dress_values = []
+    for _pat in (
+            re.compile(
+                r"([.\-−–—·•]+(?:[\s/|]+[.\-−–—·•]+)+)"
+                r"\s*(?:[:=]\s*|\s+)"
+                r"(?=(?=[A-Za-z0-9_\-]{6,}\b)(?=\S*\d)(\S+))"),
+            re.compile(
+                r"(\S{2,64})(?:\s*[:=]\s*|\s+)"
+                r"(?=(?=[A-Za-z0-9_\-]{8,}\b)(?=\S*\d)(\S+))")):
+        for _m in _pat.finditer(text):
+            if _label(_m.group(1).strip(":=,;"), normfn):
+                _label_spans.append(
+                    (_m.start(), _m.end() + len(_m.group(2))))
+                _dress_values.append(_m.group(2).strip("\"'"))
+    for _start, _end in sorted(_label_spans, reverse=True):
+        text = text[:_start] + "[redacted]" + text[_end:]
     # NATO/braille secret label assignments (feed15b).
     for pattern in (
             re.compile(
@@ -935,7 +984,7 @@ def _redact_dress14(text, normfn, _label=None,
         r"(?i)(\b(?:pass|pwd)\s+(?:rate|index|count)\s+)"
         r"(?=[A-Za-z0-9_\-]{8,}\b)(?=\S*\d)\S+",
         r"\1[redacted]", text)
-    values = []
+    values = list(_dress_values)
     spans = []
     for pattern in (_ASSIGN14_RE, _LABEL_IS14_RE):
         for match in pattern.finditer(text):
@@ -981,6 +1030,10 @@ def _redact_dress14(text, normfn, _label=None,
         copies.add(base64.b64encode(raw).decode())
         copies.add(base64.b32encode(raw).decode())
         copies.add(base64.b85encode(raw).decode())
+        copies.add(base64.a85encode(raw).decode())
+        copies.add(binascii.b2a_uu(raw).decode().strip())
+        for _shift in range(1, 26):
+            copies.add(_caesar(value, _shift))
         copies.add(raw.hex())
         for copy in copies:
             if len(copy) >= 6:
@@ -1117,6 +1170,14 @@ def _frame_meta_dissent14(df, normfn, _judges=None):
 _POLL_JUDGES15 = (_key_variants14, _phrase14,
                   _nested_vocab14, _honest_norm13,
                   _nested14)
+# Captured judge defaults (feed16b): a callback rebinding
+# the module judge names mid-scan must not widen the
+# judgment already in flight.
+_phrase14.__defaults__ = (_phrase14_text,)
+for _fn16 in (_object_dissent14, _nested_item14, _nested14,
+              _descriptor_dissent14, _frame_meta_dissent14):
+    _fn16.__defaults__ = (_POLL_JUDGES15,)
+del _fn16
 
 _SECRET_TEXT = re.compile(
     # Compound keys, scheme-after-key, quoted multi-word and
@@ -1168,16 +1229,20 @@ _SECRET_TEXT = re.compile(
     r"|(^|[\s\"'])(/home/|/Users/)[^\s\"']*")
 
 
-def _redact(text, _dress=None, _encoded=None,
-            _secret_text=_SECRET_TEXT, _fold=None,
-            _fold13=None, _norm=None) -> str:
+def _redact(text, _dress=_redact_dress14,
+            _encoded=_redact_encoded13,
+            _secret_text=_SECRET_TEXT, _fold=_fold14,
+            _fold13=_fold_key_text13, _norm=None,
+            _homoglyphs=None) -> str:
     """Error text safe for poll_status/logs (data9b): a fetch
     exception carrying a token/URL-credential/home path
     flowed verbatim into status output."""
+    _pin = _pin_caches16()
     try:
         plain = str(text)
     except Exception:  # noqa: BLE001
         return "unreadable error"
+    _restore_caches16(_pin)
     if type(plain) is not str:
         plain = str.__str__(plain)
     plain = "".join(
@@ -1197,12 +1262,10 @@ def _redact(text, _dress=None, _encoded=None,
         if decoded == plain:
             break
         plain = decoded
-    plain = (_fold13 or _fold_key_text13)(
-        plain.translate(_HOMOGLYPHS))
-    plain = (_fold or _fold14)(plain)
-    plain = (_dress or _redact_dress14)(
-        plain, _norm or _norm_name)
-    plain = (_encoded or _redact_encoded13)(plain)
+    plain = _fold13(plain.translate(_homoglyphs))
+    plain = _fold(plain)
+    plain = _dress(plain, _norm)
+    plain = _encoded(plain)
     return _secret_text.sub("[redacted]", plain)[:300]
 
 
@@ -1244,6 +1307,14 @@ def _norm_name(name) -> str:
     if isinstance(name, str):
         return _norm_name_plain(str.__str__(name))
     return _norm_name_plain(str(name))
+
+
+# Captured redaction judges (feed16b): a str-subclass
+# callback rebinding the dress/norm globals during
+# str(text) must not widen the redaction that follows.
+_redact.__defaults__ = (
+    _redact_dress14, _redact_encoded13, _SECRET_TEXT,
+    _fold14, _fold_key_text13, _norm_name, _HOMOGLYPHS)
 
 
 @lru_cache(maxsize=4096)
@@ -1737,8 +1808,10 @@ def normalize_bars(raw: pd.DataFrame,
                    _continuity: bool = True,
                    _drop_secret_extras: bool = False,
                    _judges=_POLL_JUDGES15,
-                   _norm=None, _meta=None,
-                   _snapshot=None, _honest=None
+                   _norm=_norm_name,
+                   _meta=_frame_meta_dissent14,
+                   _snapshot=_snapshot_frame,
+                   _honest=_honest_norm13
                    ) -> pd.DataFrame:
     """yfinance -> load_gold_h1 conventions (shared by warm start and
     every poll so the two can never disagree on format).
@@ -1750,21 +1823,40 @@ def normalize_bars(raw: pd.DataFrame,
     crash into the loop."""
     _variants_j, _phrase_j, _vocab_j, _honest_j, _nested_j \
         = _judges
-    _norm = _norm or _norm_name
-    _meta = _meta or _frame_meta_dissent14
-    _snapshot = _snapshot or _snapshot_frame
-    _honest = _honest or _honest_j
-    empty = _empty_bars()
+    # Pinned helpers/bounds (feed16b): a frame __len__ /
+    # descriptor callback rebinding the module helpers
+    # mid-judgment must not mint the verdict.
+    _empty_fn = _empty_bars
+    _max_rows = _MAX_NORMALIZE_ROWS
+    _tz_ok = _index_tz_ok14
+    _label_texts = _label_texts15
+    _stored = _stored_labels
+    _level_vals = _level_plain_values
+    _numeric = _numeric_series
+    _continuity_fn = _continuity_keep
+    _pin = _pin_caches16()
+    empty = _empty_fn()
     if not isinstance(raw, pd.DataFrame) or len(raw) == 0 \
-            or len(raw) > _MAX_NORMALIZE_ROWS:
+            or len(raw) > _max_rows:
         return empty
-    if _meta(raw, _norm, _judges) or (
-            isinstance(raw.index, pd.DatetimeIndex)
-            and not _index_tz_ok14(raw.index)):
-        # Attrs/name/descriptor dissent or an evil-tz
-        # DatetimeIndex beside honest bars (feed14b).
-        return empty
+    _restore_caches16(_pin)
+    # Meta rescan (feed16b): a descriptor flipping after
+    # the first read, or a container mutated during the
+    # scan, is dissent on the second read.
+    _rescan = bool(getattr(raw, "attrs", None)) or \
+        type(raw) is not pd.DataFrame or \
+        type(raw.index) not in (pd.DatetimeIndex,) or \
+        type(raw.columns) not in (pd.Index, pd.MultiIndex)
+    for _scan in range(2 if _rescan else 1):
+        if _meta(raw, _norm, _judges) or (
+                isinstance(raw.index, pd.DatetimeIndex)
+                and not _tz_ok(raw.index)):
+            # Attrs/name/descriptor dissent or an evil-tz
+            # DatetimeIndex beside honest bars (feed14b).
+            return empty
+        _restore_caches16(_pin)
     df = _snapshot(raw)
+    _restore_caches16(_pin)
     if df is None:
         return empty
     if isinstance(df.columns, pd.MultiIndex):
@@ -1776,7 +1868,7 @@ def normalize_bars(raw: pd.DataFrame,
                         "volume", "adj close"}
         _price_lvl = None
         for _lvl in range(df.columns.nlevels):
-            _vals = _level_plain_values(df.columns, _lvl)
+            _vals = _level_vals(df.columns, _lvl)
             if {v.lower() for v in _vals
                     if isinstance(v, str)} & _price_names:
                 if _price_lvl is not None:
@@ -1791,7 +1883,7 @@ def normalize_bars(raw: pd.DataFrame,
         # never assumed to be level 0.
         df.columns = df.columns.get_level_values(_price_lvl)
     labels = [str.__str__(c) if isinstance(c, str) else c
-              for c in _stored_labels(df.columns)]
+              for c in _stored(df.columns)]
     # Synonym/plural columns (feed11a audit): closes /
     # close_price / bid / symbol=EURUSD beside the canonical
     # OHLC was dropped and the canonical print served whole.
@@ -1852,13 +1944,37 @@ def normalize_bars(raw: pd.DataFrame,
                       for affix in ("usd", "xauusd")}
     _canonical_norms = {_norm(_c) for _c in (
         "open", "high", "low", "close", "volume")}
+    # Extra-cell pre-scan, twice (feed16b): a cell
+    # descriptor flipping, mutating a sibling container,
+    # or poisoning a judge cache during the scan is
+    # dissent/restored before any column verdict.
+    for _pass in range(2):
+        for _pos, _c in enumerate(labels):
+            if isinstance(_c, str) and _c.casefold() in (
+                    "open", "high", "low", "close", "volume",
+                    "adj close", "dividends", "stock splits"):
+                continue
+            for _cell in list(df.iloc[:, _pos])[:200]:
+                if _phrase_j(_cell) or _nested_j(
+                        _cell, _norm, 0, _judges):
+                    return empty
+                if isinstance(_cell, (str, bytes, bytearray)):
+                    _ctext = _cell if isinstance(_cell, str) \
+                        else bytes(_cell).decode(
+                            "utf-8", "ignore")
+                    _cv = _variants_j(_ctext, _norm)
+                    if _cv & (_synonym_norms
+                              | _canonical_norms) and not any(
+                                  _honest(_v) for _v in _cv):
+                        return empty
+            _restore_caches16(_pin)
     _drop_pos = []
     for _pos, _c in enumerate(labels):
         if not isinstance(_c, (str, bytes, bytearray,
                                int, float)):
             # Container/lying-label dress (data15c): stored
             # elements are the label voice beside honest bars.
-            _texts = _label_texts15(_c)
+            _texts = _label_texts(_c)
             if _texts is None:
                 return empty
             for _text in _texts:
@@ -1963,7 +2079,7 @@ def normalize_bars(raw: pd.DataFrame,
         if len(_pos) < 2 or _key not in (
                 "open", "high", "iow", "ciose", "voiume"):
             continue
-        _cols = [_numeric_series(df.iloc[:, _i]).to_numpy(
+        _cols = [_numeric(df.iloc[:, _i]).to_numpy(
             copy=True) for _i in _pos]
         for _other in _cols[1:]:
             _diff = [abs(float(_a) - float(_b))
@@ -1995,7 +2111,7 @@ def normalize_bars(raw: pd.DataFrame,
         df.index = df.index.tz_convert("UTC")
     df = df[_EMPTY_BARS]
     for col in _EMPTY_BARS:
-        df[col] = _numeric_series(df[col])
+        df[col] = _numeric(df[col])
     ohlc = df[["open", "high", "low", "close"]]
     now = pd.Timestamp.now(tz="UTC")
     ok = pd.Series(df.index.notna(), index=df.index) \
@@ -2043,14 +2159,18 @@ def normalize_bars(raw: pd.DataFrame,
     # Continuity (feed5b): a single-print 10x jump / first-bar
     # poison was served as an H1 bar and read healthy.
     if len(df) and _continuity:
-        keep = _continuity_keep(
+        keep = _continuity_fn(
             [float(v) for v in df["close"]])
         df = df[keep]
     return df
 
 
 def fetch_recent(symbol: str, days: int = 5,
-                interval: str = "1h") -> pd.DataFrame:
+                interval: str = "1h",
+                _normalize=normalize_bars,
+                _level_vals=_level_plain_values,
+                _tz_ok=_index_tz_ok14,
+                _plain_idx=_plain_index) -> pd.DataFrame:
     """Latest closed hourly bars from yfinance.
 
     The last returned bar is the currently-forming one — callers drop
@@ -2083,7 +2203,7 @@ def fetch_recent(symbol: str, days: int = 5,
         _price_names = {"open", "high", "low", "close",
                         "volume", "adj close"}
         for _lvl in range(raw.columns.nlevels):
-            _vals = _level_plain_values(raw.columns, _lvl)
+            _vals = _level_vals(raw.columns, _lvl)
             if _vals and not ({v.lower() for v in _vals
                                if isinstance(v, str)}
                               & _price_names) \
@@ -2093,11 +2213,11 @@ def fetch_recent(symbol: str, days: int = 5,
                     "not the requested symbol")
     if isinstance(raw, pd.DataFrame) and isinstance(
             raw.index, pd.DatetimeIndex) \
-            and not _index_tz_ok14(raw.index):
+            and not _tz_ok(raw.index):
         raise ValueError(
             "yfinance bar clock is not a real timezone "
             "— wrong series")
-    _raw_index = _plain_index(raw.index) \
+    _raw_index = _plain_idx(raw.index) \
         if isinstance(raw, pd.DataFrame) else None
     if interval.lower() in ("1h", "60m") \
             and isinstance(_raw_index, pd.DatetimeIndex) \
@@ -2123,7 +2243,7 @@ def fetch_recent(symbol: str, days: int = 5,
                 "yfinance spacing is not 1h (median "
                 f"{float(_raw_diffs.median()):.0f}s) "
                 "— wrong series")
-    df = normalize_bars(raw)
+    df = _normalize(raw)
     if interval.lower() in ("1h", "60m") and len(df) >= 3:
         # Spacing identity (feed5b): M5/daily bars wearing the
         # H1 request were served as the H1 series.
@@ -2143,7 +2263,9 @@ def fetch_recent(symbol: str, days: int = 5,
     return df
 
 
-def drop_forming_bar(df: pd.DataFrame) -> pd.DataFrame:
+def drop_forming_bar(df: pd.DataFrame,
+                     _normalize=normalize_bars,
+                     _empty=_empty_bars) -> pd.DataFrame:
     """Remove the last row: the bar still forming at fetch time.
 
     At the top of the hour the "forming" bar may have just closed; it
@@ -2151,16 +2273,16 @@ def drop_forming_bar(df: pd.DataFrame) -> pd.DataFrame:
     trading an incomplete bar.
     """
     if not isinstance(df, pd.DataFrame) or len(df) == 0:
-        return _empty_bars()
+        return _empty()
     # The same gate as every poll (data9b): divergent
     # duplicate stamps keep-last served the poison print
     # and extra/secret columns rode along verbatim.
     # Continuity stays the poll gate's job: this seam only
     # removes the forming bar from a judged frame.
-    df = normalize_bars(df, _continuity=False,
+    df = _normalize(df, _continuity=False,
                         _drop_secret_extras=True)
     if len(df) == 0:
-        return _empty_bars()
+        return _empty()
     # Time-based closed filter: "all but last" delivered
     # future-stamped bars as closed under clock skew.  H1
     # interval of this feed: open + 1h <= now.
