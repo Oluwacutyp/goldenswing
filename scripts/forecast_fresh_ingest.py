@@ -3,8 +3,8 @@
 Default audits the committed repo OANDA data (honest result
 today: blocked, zero fresh rows — the data ends before
 FRESH_START). Point --export at an MT5 export directory to audit
-a fresh export before remeasuring it; source files are hashed
-into the manifest either way.
+a fresh export before remeasuring it; source hashes are bound
+to the exact bytes the loader parsed either way.
 
 Usage:
   python scripts/forecast_fresh_ingest.py [--out PATH]
@@ -19,13 +19,38 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from goldenswing.forecast.ingest import audit_frames, source_manifest
+from goldenswing.forecast.ingest import audit_frames
+from goldenswing.forecast.mtf import MTF_TFS
 from goldenswing.forecast.remeasure import REPO_SOURCES, load_repo_frames
+
+
+def _write_out(out: Path, text: str, inputs) -> None:
+    """Refuse --out aliasing an input/code path; atomic write."""
+    if out.suffix.lower() in (
+            ".py", ".csv", ".jsonl", ".joblib", ".pkl", ".pickle") \
+            or ".git" in out.parts or out.is_dir() \
+            or out.is_symlink() \
+            or any(a.is_symlink() for a in out.absolute().parents) \
+            or (out.exists() and not out.is_file()):
+        raise ValueError("--out must not overwrite code/evidence")
+    resolved = {Path(p).resolve() for p in inputs}
+    if out.resolve() in resolved:
+        raise ValueError("--out aliases an input file")
+    if out.exists() and (out.stat().st_nlink > 1 or any(
+            Path(p).exists() and os.path.samefile(out, p)
+            for p in inputs)):
+        raise ValueError("--out is a hardlink alias of an input")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if any(a.is_symlink() for a in out.absolute().parents):
+        raise ValueError("--out under a symlinked directory")
+    from goldenswing.forecast._guard import atomic_write_text
+    atomic_write_text(out, text, refuse_parent_symlink=True)
 
 
 def main(argv=None) -> int:
@@ -43,29 +68,26 @@ def main(argv=None) -> int:
                 root / "scripts" / "forecast_fresh_pipeline.py")
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
-            frames = module.load_frames(args.export)
-            paths = {}
-            for tf in frames:
-                matches = sorted(args.export.glob(f"mt5-{tf}-*.csv"))
-                if len(matches) != 1:
-                    raise ValueError(f"ambiguous {tf} export")
-                paths[tf] = matches[0]
-            sources = source_manifest(paths)
+            frames, loaded = module.load_frames_with_sources(
+                args.export)
+            sources = [s for s in loaded
+                       if s["timeframe"] in MTF_TFS]
+            inputs = sorted(args.export.glob("mt5-*.csv"))
         else:
-            frames, _ = load_repo_frames(root)
-            sources = source_manifest(
-                {tf: root / rel for tf, rel in REPO_SOURCES.items()})
-            for s in sources:
-                s["path"] = REPO_SOURCES[s["timeframe"]]
+            frames, loaded = load_repo_frames(root)
+            sources = [{
+                "timeframe": s["timeframe"], "path": s["path"],
+                "sha256": s["sha256"], "bytes": s["bytes"],
+            } for s in loaded]
+            inputs = [root / rel for rel in REPO_SOURCES.values()]
         manifest = audit_frames(frames, sources)
-    except (OSError, ValueError, KeyError) as exc:
+        text = json.dumps(manifest, indent=2, allow_nan=False) + "\n"
+        if args.out is not None:
+            _write_out(args.out, text, inputs)
+            print(f"wrote {args.out}")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"cannot ingest: {exc}", file=sys.stderr)
         return 2
-    text = json.dumps(manifest, indent=2, allow_nan=False) + "\n"
-    if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(text, encoding="utf-8")
-        print(f"wrote {args.out}")
     print(f"ready={manifest['ready_for_remeasure']} "
           f"fresh_h1={manifest['fresh_h1_rows']} "
           f"potential_blocks={manifest['potential_complete_blocks']} "
