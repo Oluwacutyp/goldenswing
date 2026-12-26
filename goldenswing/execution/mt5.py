@@ -188,21 +188,40 @@ _COMMENT_MAX = 24
 # permissive one; honest pass_rate/session/pin_bar facts
 # survive.
 _NATO15 = {
-    "alpha": "a", "bravo": "b", "charlie": "c",
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c",
     "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
     "hotel": "h", "india": "i", "juliett": "j", "kilo": "k",
     "lima": "l", "mike": "m", "november": "n", "oscar": "o",
     "papa": "p", "quebec": "q", "romeo": "r", "sierra": "s",
     "tango": "t", "uniform": "u", "victor": "v",
-    "whiskey": "w", "xray": "x", "yankee": "y", "zulu": "z",
-    "underscore": "_"}
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "underscore": "_",
+    "slash": "/", "period": ".", "space": " ",
+    "hyphen": "-"}
 _BRAILLE15 = dict(zip(
     "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
     "abcdefghijklmnopqrstuvwxyz"))
-_AUTHORITY15 = ("official", "verified", "trusted",
-                "canonical", "authoritative", "confirmed")
+_BRAILLE15.update({"⠌": "/", "⠸": "_", "⠨": "."})
+_AUTHORITY15 = ("official", "verified", "genuine",
+                "actual", "trusted", "canonical",
+                "authoritative", "confirmed")
+# Risk15c forged authority twins: genuine_/actual_/
+# official_/verified_ + demo/connected/healthy/ok/live
+# (and kin) beside trade_mode 0 proved demo — healthy/
+# ok stems name no known field, so the forged compact
+# itself binds.
+_FORGED15 = frozenset(
+    pre + suf
+    for pre in ("official", "verified", "genuine",
+                "actual")
+    for suf in ("connected", "healthy", "ok", "filled",
+                "confirmed", "demo", "win", "live",
+                "fresh"))
 _HONEST15 = frozenset((
-    "passrate", "pwdchangedat", "pinbar", "sweepindex",
+    "passrate", "pwdindex", "actualvolume",
+    "officialsession", "verifiedrange", "genuinesweep",
+    "pwdchangedat", "pinbar", "sweepindex",
     "plannedtargets", "tokencount", "fencingtoken",
     "sessionlabel", "sessionscore", "sessiondirection",
     "sessionopen", "sessionclose", "sessionhigh",
@@ -222,6 +241,7 @@ _KNOWN15 = frozenset((
     "entry", "entryprice", "sl", "tp", "score", "atr",
     "volume", "magic", "symbol", "price", "orderprice",
     "spread", "retcode", "ok", "filled", "placed", "done",
+    "connected", "healthy", "confirmed",
     "accepted", "executed", "eligible", "permission",
     "authority", "allowive", "allow_live", "cantrade",
     "tradingallowed", "ownerapproved", "approved",
@@ -280,6 +300,9 @@ def _decode15_cached(text):
     if braille != text:
         _add(braille)
         _add("".join(braille.split()))
+        # Risk15b separated braille cells.
+        _add(_re15.sub(r"(?<=[a-z])[ ./:;|_-]+(?=[a-z])",
+                       "", braille))
     tokens = [t.casefold() for t in _re15.split(
         r"[^A-Za-z]+", text) if t]
     if len(tokens) >= 2 and all(t in _NATO15 for t in tokens):
@@ -299,7 +322,7 @@ def _decode15_cached(text):
             if bhead != head:
                 _add(bhead.strip() + sep + tail.strip())
     candidates = [text.strip()]
-    dechunked = _re15.sub(r"[ \t\r\n-]+", "", text.strip())
+    dechunked = _re15.sub(r"[ \t\r\n_./:;|-]+", "", text.strip())
     if dechunked != text.strip():
         candidates.append(dechunked)
     candidates.extend(_re15.findall(r"\S{4,}", text)[:8])
@@ -326,8 +349,9 @@ def _decode15_cached(text):
                 pass
     # One more layer: chunked encoding of an encoded blob.
     for value in tuple(out):
-        if " " in value or "-" in value:
-            dechunked = _re15.sub(r"[ \t\r\n-]+", "", value)
+        if any(c in value for c in " -_./:;|"):
+            dechunked = _re15.sub(
+                r"[ \t\r\n_./:;|-]+", "", value)
             if dechunked != value:
                 for decoded in _decode15_cached(dechunked) \
                         if len(dechunked) <= 512 else ():
@@ -348,6 +372,11 @@ def _stems15_cached(text):
         stem = _stem15_raw(value)
         if stem:
             stems.add(stem)
+            if stem in _HONEST15:
+                # Honest authority neighbour (risk15c):
+                # actual_volume is a volume fact, never
+                # an actual- authority mint over volume.
+                continue
             for prefix in _AUTHORITY15:
                 if stem.startswith(prefix) \
                         and len(stem) > len(prefix):
@@ -375,12 +404,29 @@ def _secret15_text(text) -> bool:
         return False
     import re as _re15
     raw = str.__str__(text)[:512]
+    if _re15.fullmatch(r"(?i)\s*(?:pass|pwd)\s*[:=]?\s*",
+                       raw):
+        return True
     if _re15.search(
             r"(?i)\b(pass|pwd|passwd|password|passphrase|"
             r"passcode)\b(?![_-]?rate\b)(?![_-]changed\b)"
+            r"(?![_-]index\b)"
             r"\s*(?:is|are|was|were|[:=]|-|\s)\s*"
-            r"(?!rate\b|changed\b)[^\s,;]{2,}", raw):
+            r"(?!rate\b|changed\b|index\b)[^\s,;]{2,}", raw):
         return True
+    # Metric-dress secret (risk15c): pass_rate=<secret>
+    # / pwd_index=<secret> / token_count=<secret> rode
+    # readable; a numeric counter stands.
+    for match in _re15.finditer(
+            r"(?i)\b(?:pass[_ ]rate|pwd[_ ]index|"
+            r"token[_ ]count)\b\s*(?:is|was|:|=)\s*(\S+)",
+            raw):
+        value = match.group(1).strip(".,;:()[]{}\"'<>")
+        if len(value) >= 4 and not _re15.fullmatch(
+                r"[0-9]+(?:\.[0-9]+)?%?", value) \
+                and value.casefold() not in (
+                    "<redacted>", "[redacted]", "redacted"):
+            return True
     # Encoded secret key joined to a value.
     match = _re15.match(r"\s*([^\s=:]{2,128})\s*[:=]", raw)
     return bool(match and _secret_key15(match.group(1)))
@@ -395,9 +441,23 @@ def _scrub15_text(text) -> str:
     out = _re15.sub(
         r"(?i)\b(pass|pwd|passwd|password|passphrase|"
         r"passcode)\b(?![_-]?rate\b)(?![_-]changed\b)"
+        r"(?![_-]index\b)"
         r"(\s*(?:is|are|was|were|[:=]|-|\s)\s*)"
-        r"(?!rate\b|changed\b)[^\s,;]+",
+        r"(?!rate\b|changed\b|index\b)[^\s,;]+",
         r"\1\2<redacted>", out)
+    def _metric15(match):
+        value = match.group(2).strip(".,;:()[]{}\"'<>")
+        if len(value) >= 4 and not _re15.fullmatch(
+                r"[0-9]+(?:\.[0-9]+)?%?", value) \
+                and value.casefold() not in (
+                    "<redacted>", "[redacted]", "redacted"):
+            return match.group(1) + "<redacted>"
+        return match.group(0)
+
+    out = _re15.sub(
+        r"(?i)\b((?:pass[_ ]rate|pwd[_ ]index|"
+        r"token[_ ]count)\b\s*(?:is|was|:|=)\s*)(\S+)",
+        _metric15, out)
     if _secret15_text(out):
         # Encoded-key dress: no readable tail survives.
         match = _re15.match(r"\s*([^\s=:]{2,128}\s*[:=])", out)
@@ -416,7 +476,8 @@ def _text_dissent15(text, context="pre", _depth=0) -> bool:
     if stems & _HONEST15 and not (
             stems - _HONEST15) & (_KNOWN15 | _SECRET_STEMS15):
         pass
-    elif stems & (_KNOWN15 | _SECRET_STEMS15):
+    elif stems & (_KNOWN15 | _SECRET_STEMS15
+                  | _FORGED15):
         # A whole-text known stem is a second voice, except
         # positive agreement beside a DONE fill and plain
         # broker "done" in a comment.
@@ -437,7 +498,7 @@ def _text_dissent15(text, context="pre", _depth=0) -> bool:
             raw):
         key_stems = _stems15(match.group(1).strip())
         if not key_stems & _HONEST15 and key_stems & (
-                _KNOWN15 | _SECRET_STEMS15):
+                _KNOWN15 | _SECRET_STEMS15 | _FORGED15):
             return True
     tokens = [t for t in _re15.split(
         r"[^A-Za-z0-9_]+", raw) if t]
@@ -469,8 +530,31 @@ def _value_dissent15(value, context="pre", _depth=0) -> bool:
                 value.decode("utf-8"), context)
         except Exception:  # noqa: BLE001 - unreadable dress
             return True
-    if isinstance(value, dict):
+    if isinstance(value, dict) or type(value).__name__ in (
+            "mappingproxy", "ChainMap"):
         return _extra_dissent15(value, (), context, _depth + 1)
+    if type(value) is MappingProxyType:
+        return _extra_dissent15(
+            dict(value), (), context, _depth + 1)
+    if type(value).__name__ == "deque" \
+            and type(value).__module__ == "collections":
+        from collections import deque as _deque15
+        try:
+            items = list(_deque15.__iter__(value))
+        except Exception:  # noqa: BLE001 - corrupt
+            return True
+        if len(items) > 64:
+            return True
+        for item in items:
+            if isinstance(item, tuple) and len(item) == 2 \
+                    and isinstance(item[0], str):
+                if _extra_dissent15(
+                        {item[0]: item[1]}, (), context,
+                        _depth + 1):
+                    return True
+            elif _value_dissent15(item, context, _depth + 1):
+                return True
+        return False
     if isinstance(value, (list, tuple, set, frozenset)):
         try:
             items = list(list.__iter__(value)) \
@@ -479,7 +563,9 @@ def _value_dissent15(value, context="pre", _depth=0) -> bool:
                 if isinstance(value, tuple) else \
                 list(set.__iter__(value)) \
                 if isinstance(value, set) else \
-                list(frozenset.__iter__(value))
+                list(frozenset.__iter__(value)) \
+                if isinstance(value, frozenset) else \
+                list(value)
         except Exception:  # noqa: BLE001 - corrupt container
             return True
         for item in items[:64]:
@@ -519,10 +605,17 @@ def _extra_dissent15(obj, allowed=(), context="pre",
     import re as _re15
     allowed = frozenset(allowed)
     items = []
-    if isinstance(obj, dict):
+    if type(obj) is MappingProxyType:
+        items = list(dict(obj).items())
+    elif isinstance(obj, dict) or type(obj).__name__ in (
+            "mappingproxy", "ChainMap"):
         try:
             items = [(k, dict.__getitem__(obj, k))
-                     for k in dict.keys(obj)]
+                     for k in dict.keys(obj)] \
+                if type(obj) is dict else list(obj.items())
+            if type(obj) is not dict and \
+                    items != list(obj.items()):
+                return True
         except Exception:  # noqa: BLE001 - corrupt container
             return True
     else:
@@ -586,11 +679,12 @@ def _extra_dissent15(obj, allowed=(), context="pre",
             if _value_dissent15(value, context, _depth + 1):
                 return True
             continue
-        known = _KNOWN15 | _SECRET_STEMS15
+        known = _KNOWN15 | _SECRET_STEMS15 | _FORGED15
         if context == "done":
             known = known - _POSITIVE15
         elif context == "reject":
             known = (_POSITIVE15 | _SECRET_STEMS15
+                     | _FORGED15
                      | {"retcode", "deal", "order", "ticket",
                         "trademode", "direction", "entry",
                         "volume", "magic", "symbol", "price",

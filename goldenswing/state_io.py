@@ -1077,7 +1077,10 @@ _NATO14 = {
     "november": "n", "oscar": "o", "papa": "p",
     "quebec": "q", "romeo": "r", "sierra": "s",
     "tango": "t", "uniform": "u", "victor": "v",
-    "whiskey": "w", "xray": "x", "yankee": "y", "zulu": "z"}
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "underscore": "_",
+    "slash": "/", "period": ".", "space": " ",
+    "hyphen": "-"}
 _BRAILLE14 = {}
 for _b14_word, _b14_dots in (
         ("a", 1), ("b", 3), ("c", 9), ("d", 25), ("e", 17),
@@ -1264,6 +1267,109 @@ def _dress14_variants(text: str) -> tuple:
     return tuple(out)
 
 
+# Risk15c: chunked encoded key twins (b64/hex/b32/b32hex
+# seamed by _ . / : ; |), NATO alfa/whisky spellings and
+# separated braille key twins loaded beside the honest
+# halted/allow_live/trade_mode spelling at both JSON
+# loaders — round14 judged the unchunked token only.
+# Readings bind only where a caller judges them against
+# critical/secret/authority vocabulary, so honest keys
+# decoding to gibberish stand.
+_BRAILLE15_EXTRA = {"\u280c": "/", "\u2838": "_",
+                    "\u2828": "."}
+_FORGED15 = frozenset(
+    pre + suf
+    for pre in ("official", "verified", "genuine",
+                "actual")
+    for suf in ("connected", "healthy", "ok", "filled",
+                "confirmed", "demo", "win", "live",
+                "fresh"))
+_PASS15_GUARDS = frozenset((
+    "rate", "index", "count", "is", "was", "the", "only",
+    "mode", "gate", "required", "redacted", "none",
+    "null", "true", "false", "word", "code", "threshold",
+    "criteria", "requirement", "requirements", "condition",
+    "conditions", "check", "checks", "status", "result",
+    "verdict", "value", "failed", "passed", "open",
+    "closed", "demo", "live"))
+
+
+def _dress15_key_readings(key) -> tuple:
+    """Plain readings of a chunked/NATO/braille key."""
+    if type(key) is not str or not key or len(key) > 512:
+        return ()
+    out: list = []
+
+    def add(candidate):
+        if candidate and candidate != key \
+                and candidate not in out and len(out) < 16 \
+                and all(c.isprintable() or c.isspace()
+                        for c in candidate):
+            out.append(candidate)
+
+    if any("\u2800" <= c <= "\u28ff" for c in key):
+        add("".join(_BRAILLE14.get(
+            c, _BRAILLE15_EXTRA.get(
+                c, " " if c in ".|;:" else c))
+            for c in key))
+    tokens = re.findall(r"[A-Za-z]+", key)
+    if len(tokens) >= 3 and all(
+            t.casefold() in _NATO14 for t in tokens):
+        add("".join(_NATO14[t.casefold()] for t in tokens))
+    joined = re.sub(
+        r"(?<=[A-Za-z0-9+/=])[./:;|_]"
+        r"(?=[A-Za-z0-9+/=])", "", key.strip())
+    if joined != key.strip() and 4 <= len(joined) <= 512:
+        if len(joined) % 2 == 0 and re.fullmatch(
+                r"[0-9A-Fa-f]+", joined):
+            try:
+                add(bytes.fromhex(joined).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        stripped = joined.rstrip("=")
+        for decoder, pad, upper in (
+                (base64.b64decode, 4, False),
+                (base64.urlsafe_b64decode, 4, False),
+                (base64.b32decode, 8, True),
+                (base64.b32hexdecode, 8, True)):
+            try:
+                body = stripped.upper() if upper else stripped
+                body += "=" * (-len(body) % pad)
+                add(decoder(body).decode("utf-8"))
+            except (binascii.Error, ValueError,
+                    UnicodeDecodeError):
+                pass
+    return tuple(out)
+
+
+def _pass15_secret(text) -> bool:
+    """Bare pass/pwd and metric-dress secret clause
+    (risk15c): ``pass <value>`` / ``pass_rate=<secret>`` /
+    ``pwd_index=<secret>`` / ``token_count=<secret>``
+    persisted and exported verbatim while password/pwd=
+    refused; a numeric counter (pwd_index=3) stands."""
+    if not isinstance(text, str) or not text:
+        return False
+    plain = str.__str__(text)[:4096]
+    for match in re.finditer(
+            r"(?i)(?<![A-Za-z0-9])(?:pass|pwd)"
+            r"(?:[_ ](rate|index|count))?\b"
+            r"\s*(?:is|was|are|were|:|=)?\s*(\S+)"
+            r"|(?i:(?<![A-Za-z0-9])token[_ ]count\b"
+            r"\s*(?:is|was|:|=)\s*(\S+))", plain):
+        raw = match.group(2) or match.group(3) or ""
+        value = raw.strip(".,;:()[]{}\"'<>")
+        if value.casefold() in _PASS15_GUARDS \
+                or re.fullmatch(
+                    r"[0-9]+(?:\.[0-9]+)?%?", value) \
+                or value.casefold() in (
+                    "<redacted>", "[redacted]"):
+            continue
+        if len(value) >= 4:
+            return True
+    return False
+
+
 def _dress14_label_secret(text: str) -> bool:
     """Caesar/keyboard/pig-latin secret label before a
     separator or ``is`` (census14c)."""
@@ -1321,6 +1427,8 @@ def _dress14_secret(text) -> bool:
                    for c in candidates):
                 return True
     if _SECRET_PHRASE14_RE.search(plain):
+        return True
+    if _pass15_secret(plain):
         return True
     if _dress14_label_secret(plain):
         return True
@@ -1683,15 +1791,19 @@ def _authority14_key(key) -> bool:
     # wears no dress this judge reads.
     if re.fullmatch(r"[A-Za-z0-9_]+", key) \
             and _compact14(key) not in _AUTHORITY14 \
+            and _compact14(key) not in _FORGED15 \
             and not any(
                 word in _CAESAR_FORMS14
                 for word in re.findall(
                     r"[a-z]+", key.casefold())) \
             and key not in _ROT47_FORMS14:
         return False
-    candidates = [key, *_dress14_readings(key)]
+    candidates = [key, *_dress14_readings(key),
+                  *_dress15_key_readings(key)]
     for candidate in candidates:
         compact = _compact14(candidate)
+        if compact in _FORGED15:
+            return True
         for prefix in ("is", "has", "can"):
             if compact.startswith(prefix) \
                     and len(compact) > len(prefix):
@@ -1716,7 +1828,17 @@ def _mint14_value(value) -> bool:
 
 
 def _authority14_mint(key, value) -> bool:
-    return _authority14_key(key) and _mint14_value(value)
+    if not _authority14_key(key):
+        return False
+    if _mint14_value(value):
+        return True
+    # Forged authority twin (risk15c): official_demo /
+    # genuine_live minting beside the honest claim wrote
+    # through atomic_write_json; the suffix word itself
+    # as value is the same mint.  A denial stands.
+    return type(value) is str and _compact14(value) in (
+        "demo", "live", "ok", "healthy", "connected",
+        "fresh", "filled", "confirmed", "win")
 
 
 def _authority14_bearing(value) -> bool:
@@ -1909,6 +2031,7 @@ def _key_dress_criticals_cached(key: str) -> frozenset:
     # caesar/UTF-7/punycode/uu/QP key dress collides
     # with the critical field it spells.
     candidates.extend(_dress14_readings(key))
+    candidates.extend(_dress15_key_readings(key))
     for candidate in candidates:
         identity = _key_identity(candidate)
         # Digit 1 / pipe / bang dress both l and i
@@ -2205,6 +2328,7 @@ def _decode_key_alias(text: str) -> str | None:
     # rot47/caesar/UTF-7/punycode/uu/QP spelling of a key
     # is that key.
     candidates = list(_dress14_readings(text))
+    candidates.extend(_dress15_key_readings(text))
     # Repeated decoding (journal13c): double-encoded and
     # tag-char key spellings name the decoded key.
     decoded = _decode_key_dress(text)
@@ -2257,11 +2381,22 @@ def _decode_key_alias(text: str) -> str | None:
         except (binascii.Error, ValueError,
                 UnicodeDecodeError):
             pass
-    for cand in candidates:
-        if cand and cand != text and cand.isprintable() \
-                and re.fullmatch(r"[A-Za-z0-9_ .\-/]+", cand):
+    usable = [cand for cand in candidates
+              if cand and cand != text and cand.isprintable()
+              and re.fullmatch(r"[A-Za-z0-9_ .\-/]+", cand)]
+    # A reading naming a secret/critical field is the
+    # alias (risk15c): chunked dress decodes beside a
+    # gibberish b64 reading of the seamed spelling, and
+    # first-usable returned the gibberish.
+    for cand in usable:
+        compact = re.sub(r"[^a-z0-9]", "",
+                         cand.casefold())
+        if compact in _SECRET_TOKENS \
+                or compact in _CRITICAL_KEYS \
+                or any(compound in compact
+                       for compound in _SECRET_COMPOUNDS):
             return cand
-    return None
+    return usable[0] if usable else None
 
 
 @functools.lru_cache(maxsize=4096)
@@ -2303,12 +2438,38 @@ def _secret_key_name(key: str, _seen: frozenset = frozenset()) -> bool:
     # credential itself (token_count / secret_usage).
     metric_dress = bool(strong) and tokens[-1] in (
         "count", "usage", "limit", "budget", "total",
-        "rate") and len(strong) == 1
+        "rate", "index") and len(strong) == 1
     if strong and not metric_dress:
         return True
     alias = _decode_key_alias(key)
     return alias is not None and alias not in _seen \
         and _secret_key_name(alias, _seen | {key})
+
+
+def _metric15_secret_value(key, value) -> bool:
+    """Metric-dress key carrying a secret value
+    (risk15c): pass_rate/pwd_index/token_count with a
+    numeric counter stands, with a secret string it is
+    the credential wearing a counter's name."""
+    if type(key) is not str:
+        return False
+    compact = re.sub(r"[^a-z0-9]", "",
+                     str.__str__(key).casefold())
+    if compact not in ("passrate", "pwdindex",
+                       "tokencount"):
+        return False
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return True
+    if type(value) is not str:
+        return False
+    text = str.__str__(value).strip()
+    return len(text) >= 4 and not re.fullmatch(
+        r"[0-9]+(?:\.[0-9]+)?%?", text) \
+        and text.casefold() not in (
+            "<redacted>", "[redacted]", "redacted")
 
 
 def secret_bearing(value) -> bool:
@@ -2356,6 +2517,9 @@ def secret_bearing(value) -> bool:
                 placeholder = type(sub) is str \
                     and sub.strip().casefold() in (
                         "<redacted>", "[redacted]", "redacted")
+                if type(key) is str and _metric15_secret_value(
+                        key, sub):
+                    return True
                 if type(key) is str and _secret_text_hit(key):
                     return True
                 if type(key) is str and _secret_key_name(key) \
@@ -2397,6 +2561,10 @@ def secret_bearing(value) -> bool:
                         node, slice(100000)))
             # Pair-tuple dress (journal14c): ("password", v)
             # in a set/list is the assignment it spells.
+            if len(items) == 2 and type(items[0]) is str \
+                    and _metric15_secret_value(
+                        items[0], items[1]):
+                return True
             if len(items) == 2 and type(items[0]) is str \
                     and _secret_key_name(items[0]) \
                     and not (type(items[1]) is str
@@ -2442,7 +2610,9 @@ def secret_bearing(value) -> bool:
                 (k, key_path) for k, _sub in items
                 if isinstance(k, str))
             if any(isinstance(k, str)
-                   and _secret_key_name(str.__str__(k))
+                   and (_secret_key_name(str.__str__(k))
+                        or _metric15_secret_value(
+                            str.__str__(k), _sub))
                    for k, _sub in items):
                 return True
         elif isinstance(node, collections.deque):

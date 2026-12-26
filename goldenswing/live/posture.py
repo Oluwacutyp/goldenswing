@@ -188,9 +188,23 @@ def _record_is_loss(item):
             return False
         return None
     fields = {}
-    if isinstance(item, dict):
-        fields = {str(k).lower(): v
-                  for k, v in dict.items(item)}
+    if type(item) is dict or type(item).__name__ in (
+            "mappingproxy", "ChainMap"):
+        try:
+            _pairs = list(dict.items(item)) \
+                if type(item) is dict else list(item.items())
+        except Exception:  # noqa: BLE001
+            return None
+        for _k, _v in _pairs:
+            if not isinstance(_k, str):
+                continue
+            _folded = str.__str__(_k).strip().lower()
+            for _prefix in ("official_", "verified_",
+                            "genuine_", "actual_"):
+                if _folded.startswith(_prefix):
+                    _folded = _folded[len(_prefix):]
+                    break
+            fields.setdefault(_folded, _v)
     elif hasattr(item, "__dict__"):
         try:
             stored = object.__getattribute__(item, "__dict__")
@@ -221,19 +235,51 @@ def _streak_count(value) -> int:
         word = str.__str__(value).strip().lower()
         if word in _WORD_COUNTS:
             return _WORD_COUNTS[word]
-    if isinstance(value, dict):
-        fields = {str(k).lower(): v
-                  for k, v in dict.items(value)}
+    # Risk15b: mappingproxy/ChainMap stored counts and
+    # forged official_/verified_/genuine_/actual_ count
+    # twins read as the count they claim, never zero;
+    # container-nested (deque/mapping) counts bind too.
+    _items = None
+    if type(value) is dict:
+        _items = list(dict.items(value))
+    elif type(value).__name__ in ("mappingproxy", "ChainMap"):
+        try:
+            _items = list(value.items())
+            if _items != list(value.items()):
+                return 6
+        except Exception:  # noqa: BLE001 - unreadable book
+            return 6
+    if _items is not None:
+        fields = {}
+        for _k, _v in _items[:64]:
+            if not isinstance(_k, str):
+                continue
+            _folded = str.__str__(_k).strip().lower() \
+                .replace("-", "_").replace(" ", "_")
+            for _prefix in ("official_", "verified_",
+                            "genuine_", "actual_",
+                            "trusted_", "certified_"):
+                if _folded.startswith(_prefix):
+                    _folded = _folded[len(_prefix):]
+                    break
+            fields.setdefault(_folded, _v)
+            if _folded in _LOSS_KEYS:
+                fields[_folded] = _v
         for key in _LOSS_KEYS:
             if key in fields:
                 return _streak_count(fields[key])
         for nested in fields.values():
-            if isinstance(nested, dict):
+            if isinstance(nested, dict) or type(
+                    nested).__name__ in (
+                    "mappingproxy", "ChainMap", "deque",
+                    "list", "tuple"):
                 got = _streak_count(nested)
                 if got:
                     return got
         # A single loss/win record is a streak of 1/0.
-        is_loss = _record_is_loss(value)
+        is_loss = _record_is_loss(
+            {str(k).lower(): v for k, v in _items
+             if isinstance(k, str)})
         return 1 if is_loss else 0
     if isinstance(value, (list, tuple, set, frozenset)) \
             or hasattr(value, "__next__") \
@@ -247,6 +293,23 @@ def _streak_count(value) -> int:
             # No order in a set: every loss record counts.
             return sum(1 for item in items
                        if _record_is_loss(item) is True)
+        # Risk15b: a container carrying a count record
+        # (deque([{"loss_streak": 6}])) binds that count.
+        _count_claim = 0
+        for item in items:
+            if type(item) is dict or type(item).__name__ \
+                    in ("mappingproxy", "ChainMap"):
+                _keys = {str(k).lower().split("_", 1)[-1]
+                         if str(k).lower().startswith((
+                             "official_", "verified_",
+                             "genuine_", "actual_"))
+                         else str(k).lower()
+                         for k in item}
+                if _keys & set(_LOSS_KEYS):
+                    _count_claim = max(
+                        _count_claim, _streak_count(item))
+        if _count_claim:
+            return _count_claim
         streak = 0
         for item in reversed(items):
             is_loss = _record_is_loss(item)

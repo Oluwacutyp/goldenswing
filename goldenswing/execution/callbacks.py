@@ -419,7 +419,7 @@ def _exec15c_variants(text):
         "november": "n", "oscar": "o", "papa": "p",
         "quebec": "q", "romeo": "r", "sierra": "s",
         "tango": "t", "uniform": "u", "victor": "v",
-        "whiskey": "w", "xray": "x", "yankee": "y",
+        "whiskey": "w", "whisky": "w", "xray": "x", "yankee": "y",
         "zulu": "z"}
     _run = []
     for _w in _re.findall(r"[a-z]+", text.lower()) + [""]:
@@ -687,6 +687,23 @@ def _acct_phrase_dissent(fields, depth=0, _orig=None,
         # Exec15c forged authority beside proven demo.
         _folded15 = _fold_name(key) if isinstance(
             key, (str, bytes)) else ""
+        # Risk15b: forged official_/verified_/genuine_/
+        # actual_ + connected/healthy/ok/filled/confirmed/
+        # demo and bare pass/pwd never mint a pass;
+        # honest pass_rate/pwd_index stand.
+        if _folded15 in ("pass", "pwd", "passwd",
+                         "password", "passphrase",
+                         "passcode"):
+            return True
+        for _pre15 in ("official", "verified", "genuine",
+                       "actual", "trusted", "certified"):
+            _pre15 = _fold_name(_pre15)
+            if _folded15.startswith(_pre15) and \
+                    _folded15[len(_pre15):] in {
+                    _fold_name(_w) for _w in (
+                    "connected", "healthy", "ok", "filled",
+                    "confirmed", "demo")}:
+                return True
         if _folded15 in (
                 "authority", "permission", "consent",
                 "mandate", "ownerapproved",
@@ -735,12 +752,21 @@ def _acct_phrase_dissent(fields, depth=0, _orig=None,
         if isinstance(value, str):
             if (_phrase_fn or _ACCT15_HELPERS[0])(value):
                 return True
-        elif isinstance(value, dict):
+        elif isinstance(value, dict) or type(
+                value).__name__ in ("mappingproxy",
+                                    "ChainMap"):
+            try:
+                _map15 = dict(dict.items(value)) \
+                    if type(value) is dict else \
+                    dict(value.items())
+            except Exception:  # noqa: BLE001
+                return True
             if (_orig or _ACCT15_ORIG[0])(
-                    dict(dict.items(value)), depth + 1):
+                    _map15, depth + 1):
                 return True
         elif isinstance(value, (list, tuple, set,
-                                frozenset)) or (
+                                frozenset)) or type(
+                value).__name__ == "deque" or (
                 hasattr(value, "__next__")
                 and hasattr(value, "__iter__")):
             seen = 0
@@ -756,6 +782,8 @@ def _acct_phrase_dissent(fields, depth=0, _orig=None,
                 elif isinstance(value, frozenset):
                     _rows15 = list(
                         frozenset.__iter__(value))
+                elif type(value).__name__ == "deque":
+                    _rows15 = list(value)
                 else:
                     _rows15 = value
                 for item in _rows15:
@@ -765,9 +793,18 @@ def _acct_phrase_dissent(fields, depth=0, _orig=None,
                     if isinstance(item, str) and \
                             (_phrase_fn or _ACCT15_HELPERS[0])(item):
                         return True
-                    if isinstance(item, dict) and \
+                    if (isinstance(item, dict) or type(
+                            item).__name__ in (
+                            "mappingproxy", "ChainMap")) \
+                            and (_orig or _ACCT15_ORIG[0])(
+                                dict(dict.items(item))
+                                if type(item) is dict else
+                                dict(item.items()),
+                                depth + 1):
+                        return True
+                    if type(item).__name__ == "deque" and \
                             (_orig or _ACCT15_ORIG[0])(
-                                dict(dict.items(item)),
+                                {"_deque": list(item)},
                                 depth + 1):
                         return True
             except Exception:  # noqa: BLE001 - unreadable
@@ -1175,7 +1212,7 @@ def _redact_secret_dress(text: str) -> str:
     def _label_sub(m):
         label, sep, value = m.group(1), m.group(2), m.group(3)
         core = re.sub(r"[^a-z]", "", label.lower())
-        if core in ("passrate", "pwdchangedat"):
+        if core in ("passrate", "pwdchangedat", "pwdindex"):
             return m.group(0)
         strong = core in ("pass", "pwd") or any(
             word in core for word in (
@@ -1282,11 +1319,46 @@ def _alert_dissent15(alert, factors) -> bool:
             if callable(value):
                 continue
             extras[key] = value
-    if isinstance(factors, dict):
-        for key, value in list(
-                dict.items(factors))[:64]:
+    if isinstance(factors, dict) or type(
+            factors).__name__ in ("mappingproxy",
+                                  "ChainMap"):
+        try:
+            _fitems = list(dict.items(factors)) \
+                if type(factors) is dict else \
+                list(factors.items())
+        except Exception:  # noqa: BLE001
+            return True
+        for key, value in _fitems[:64]:
             if type(key) is str:
                 extras.setdefault(key, value)
+    elif isinstance(factors, (list, tuple, set, frozenset)) \
+            or type(factors).__name__ == "deque":
+        # Risk15b: an empty factors container is honest
+        # (exec15c refused every factors=[] alert); stored
+        # dissent inside a container still binds.
+        try:
+            _felements = list(factors)[:64]
+        except Exception:  # noqa: BLE001
+            return True
+        for _element in _felements:
+            if isinstance(_element, dict) or type(
+                    _element).__name__ in (
+                    "mappingproxy", "ChainMap"):
+                try:
+                    _eitems = list(dict.items(_element)) \
+                        if type(_element) is dict else \
+                        list(_element.items())
+                except Exception:  # noqa: BLE001
+                    return True
+                for key, value in _eitems[:64]:
+                    if type(key) is str:
+                        extras.setdefault(key, value)
+            elif isinstance(_element, tuple) \
+                    and len(_element) == 2 \
+                    and type(_element[0]) is str:
+                extras.setdefault(_element[0], _element[1])
+            elif _element is not None:
+                extras.setdefault("_factor", _element)
     elif factors is not None and factors != {}:
         return True
     if not extras:
@@ -1998,6 +2070,12 @@ class ExecutionCallbackHandler:
                 elif isinstance(raw_positions, tuple):
                     pos_rows = tuple.__getitem__(
                         raw_positions, slice(None))
+                elif type(raw_positions).__name__ == "deque":
+                    # Risk15b: a deque book counts its
+                    # stored rows (honest or at cap).
+                    pos_rows = list(raw_positions)
+                    if pos_rows != list(raw_positions):
+                        return None
                 else:
                     return None
                 tickets = set()
@@ -2051,35 +2129,144 @@ class ExecutionCallbackHandler:
                            for k in keys
                            if isinstance(k, (str, bytes))):
                         return 0.0, 1
+                    # Risk15b: forged official_/verified_/
+                    # genuine_/actual_ twins, authority/
+                    # secret extras, chunked/NATO/braille
+                    # encoded row keys and descriptor
+                    # tamper on a canonical field are
+                    # ambiguous exposure; honest
+                    # pass_rate/pwd_index stand.
+                    for _klass15 in type(row).__mro__:
+                        for _fname15 in fields:
+                            _cval15 = vars(_klass15).get(
+                                _fname15)
+                            if _cval15 is not None and \
+                                    hasattr(_cval15, "__get__") \
+                                    and not isinstance(
+                                        _cval15, type):
+                                return 0.0, 1
+                    for _k15 in keys:
+                        if not isinstance(_k15, (str, bytes)) \
+                                or _k15 in fields or (
+                                isinstance(_k15, str)
+                                and _k15.startswith("__")):
+                            continue
+                        _forms15 = {_fold_name(_k15)}
+                        if isinstance(_k15, str) and \
+                                len(_k15) <= 512:
+                            try:
+                                from .friction_gate import (  # noqa: I001
+                                    _spelled_readings15)
+                                for _cand15 in \
+                                        _spelled_readings15(
+                                            str.__str__(_k15)):
+                                    _forms15.add(
+                                        _fold_name(_cand15))
+                            except Exception:  # noqa: BLE001,S110
+                                pass
+                        for _form15 in tuple(_forms15):
+                            for _pre15 in (
+                                    "official", "verified",
+                                    "genuine", "actual",
+                                    "trusted", "certified"):
+                                _pre15 = _fold_name(_pre15)
+                                if _form15.startswith(
+                                        _pre15) and len(
+                                        _form15) > len(_pre15):
+                                    _forms15.add(
+                                        _form15[len(_pre15):])
+                        if _forms15 & (
+                                canon | _synonyms | {
+                                    _fold_name(_w) for _w in (
+                                    "pass", "pwd", "passwd",
+                                    "password", "connected",
+                                    "healthy", "ok", "filled",
+                                    "confirmed", "demo",
+                                    "refused", "halted")}):
+                            # Authority words bind only in
+                            # forged dress; a plain honest
+                            # extra named e.g. demo stands
+                            # only when unprefixed and not
+                            # a twin/secret stem.
+                            _plain15 = _fold_name(_k15)
+                            if _plain15 in {
+                                    _fold_name(_w) for _w in (
+                                    "connected", "healthy",
+                                    "ok", "filled",
+                                    "confirmed", "demo")} and \
+                                    _forms15 <= {_plain15}:
+                                continue
+                            return 0.0, 1
                     if type(stored) is dict:
+                        _nested15 = []
                         for _nk, _nv in dict.items(stored):
                             if _fold_name(_nk) not in (
                                     "meta", "detail", "details",
                                     "row", "order", "position",
-                                    "data", "info") \
-                                    or not isinstance(_nv, dict):
+                                    "data", "info"):
                                 continue
-                            for _ik, _iv in dict.items(_nv):
-                                _folded = _fold_name(_ik)
-                                if _folded in _synonyms:
-                                    return 0.0, 1
-                                if _folded in canon:
-                                    _canon_name = next(
-                                        f for f in fields
-                                        if _fold_name(f)
-                                        == _folded)
-                                    _row_val = getattr(
-                                        row, _canon_name, None)
-                                    _a = _sizing_float(_row_val)
-                                    _b = _sizing_float(_iv)
-                                    if _a is not None \
-                                            or _b is not None:
-                                        if _a is None \
-                                                or _b is None \
-                                                or _a != _b:
-                                            return 0.0, 1
-                                    elif str(_row_val) != str(_iv):
+                            # Risk15b container stored
+                            # dissent: deque/mappingproxy/
+                            # ChainMap meta binds like dict.
+                            _stack15 = [_nv]
+                            while _stack15:
+                                _cur15 = _stack15.pop()
+                                if type(_cur15) is dict:
+                                    _nested15.extend(
+                                        dict.items(_cur15))
+                                elif type(_cur15).__name__ \
+                                        in ("mappingproxy",
+                                            "ChainMap"):
+                                    try:
+                                        _nested15.extend(
+                                            _cur15.items())
+                                    except Exception:  # noqa
                                         return 0.0, 1
+                                elif isinstance(_cur15, (
+                                        list, tuple, set,
+                                        frozenset)) or type(
+                                        _cur15).__name__ \
+                                        == "deque":
+                                    _stack15.extend(
+                                        list(_cur15)[:64])
+                                elif isinstance(_cur15, str):  # noqa: SIM102
+                                    if _phrase_dissent_text(
+                                            _cur15) or \
+                                            _fold_name(
+                                                _cur15) in (
+                                                "refused",
+                                                "halted"):
+                                        return 0.0, 1
+                        for _ik, _iv in _nested15[:128]:
+                            _folded = _fold_name(_ik)
+                            for _pre15 in (
+                                    "official", "verified",
+                                    "genuine", "actual"):
+                                _pre15 = _fold_name(_pre15)
+                                if _folded.startswith(
+                                        _pre15):
+                                    _folded = _folded[
+                                        len(_pre15):]
+                                    break
+                            if _folded in _synonyms:
+                                return 0.0, 1
+                            if _folded in canon:
+                                _canon_name = next(
+                                    f for f in fields
+                                    if _fold_name(f)
+                                    == _folded)
+                                _row_val = getattr(
+                                    row, _canon_name, None)
+                                _a = _sizing_float(_row_val)
+                                _b = _sizing_float(_iv)
+                                if _a is not None \
+                                        or _b is not None:
+                                    if _a is None \
+                                            or _b is None \
+                                            or _a != _b:
+                                        return 0.0, 1
+                                elif str(_row_val) != str(_iv):
+                                    return 0.0, 1
                     symbol = getattr(row, "symbol", None)
                     symbol = str.__str__(symbol) \
                         if isinstance(symbol, str) else None
@@ -2192,6 +2379,12 @@ class ExecutionCallbackHandler:
                 elif isinstance(raw_pendings, tuple):
                     pend_rows = tuple.__getitem__(
                         raw_pendings, slice(None))
+                elif type(raw_pendings).__name__ == "deque":
+                    # Risk15b: a deque book counts its
+                    # stored rows (honest or at cap).
+                    pend_rows = list(raw_pendings)
+                    if pend_rows != list(raw_pendings):
+                        return None
                 else:
                     return None
                 pend_risk = 0.0

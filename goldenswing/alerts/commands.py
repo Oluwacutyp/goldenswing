@@ -3814,12 +3814,119 @@ _SECRET_SEGMENTS = {
 }
 
 
+# Risk15c: chunked encoded key twins (b64/hex/b32/
+# b32hex seamed by _ . / : ; |), NATO alfa/whisky and
+# separated braille key twins loaded beside the honest
+# halted/allow_live/trade_mode spelling through the
+# export strict parse while state_io refused them.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "underscore": "_",
+    "slash": "/", "period": ".", "space": " ",
+    "hyphen": "-"}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_BRAILLE15.update({"⠌": "/", "⠸": "_", "⠨": "."})
+
+
+def _dress15_key_readings(key) -> tuple:
+    """Plain readings of a chunked/NATO/braille key."""
+    if type(key) is not str or not key or len(key) > 512:
+        return ()
+    out: list = []
+
+    def add(candidate):
+        if candidate and candidate != key \
+                and candidate not in out and len(out) < 16 \
+                and all(c.isprintable() or c.isspace()
+                        for c in candidate):
+            out.append(candidate)
+
+    if any(c in _BRAILLE15 for c in key):
+        add("".join(_BRAILLE15.get(
+            c, " " if c in ".|;:" else c) for c in key))
+    tokens = re.findall(r"[A-Za-z]+", key)
+    if len(tokens) >= 3 and all(
+            t.casefold() in _NATO15 for t in tokens):
+        add("".join(_NATO15[t.casefold()] for t in tokens))
+    joined = re.sub(
+        r"(?<=[A-Za-z0-9+/=])[./:;|_]"
+        r"(?=[A-Za-z0-9+/=])", "", key.strip())
+    if joined != key.strip() and 4 <= len(joined) <= 512:
+        if len(joined) % 2 == 0 and re.fullmatch(
+                r"[0-9A-Fa-f]+", joined):
+            try:
+                add(bytes.fromhex(joined).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        stripped = joined.rstrip("=")
+        for decoder, pad, upper in (
+                (base64.b64decode, 4, False),
+                (base64.urlsafe_b64decode, 4, False),
+                (base64.b32decode, 8, True),
+                (base64.b32hexdecode, 8, True)):
+            try:
+                body = stripped.upper() if upper else stripped
+                body += "=" * (-len(body) % pad)
+                add(decoder(body).decode("utf-8"))
+            except (binascii.Error, ValueError,
+                    UnicodeDecodeError):
+                pass
+    return tuple(out)
+
+
+_PASS15_GUARDS = frozenset((
+    "rate", "index", "count", "is", "was", "the", "only",
+    "mode", "gate", "required", "redacted", "none",
+    "null", "true", "false", "word", "code", "threshold",
+    "criteria", "requirement", "requirements", "condition",
+    "conditions", "check", "checks", "status", "result",
+    "verdict", "value", "failed", "passed", "open",
+    "closed", "demo", "live"))
+
+
+def _redact_pass15(text: str) -> str:
+    """Bare pass/pwd and metric-dress secret clause
+    (risk15c): ``pass <value>`` / ``pass_rate=<secret>``
+    leaked the export surface verbatim; a numeric
+    counter (pwd_index=3) stands."""
+    def _sub(match):
+        raw = match.group(3) or match.group(5) or ""
+        value = raw.strip(".,;:()[]{}\"'<>")
+        if value.casefold() in _PASS15_GUARDS \
+                or re.fullmatch(
+                    r"[0-9]+(?:\.[0-9]+)?%?", value) \
+                or value.casefold() in (
+                    "<redacted>", "[redacted]") \
+                or len(value) < 4:
+            return match.group(0)
+        head = match.group(0)[:len(match.group(0))
+                               - len(raw)]
+        return head + "<redacted>"
+
+    return re.sub(
+        r"(?i)(?<![A-Za-z0-9])((?:pass|pwd)"
+        r"(?:[_ ](rate|index|count))?\b"
+        r"\s*(?:is|was|are|were|:|=)?\s*)(\S+)"
+        r"|(?i:(?<![A-Za-z0-9])(token[_ ]count\b"
+        r"\s*(?:is|was|:|=)\s*)(\S+))", _sub, text)
+
+
 def _decode_alias(text: str) -> str | None:
     """Whole-key encoded alias (data11c): percent/entity/
     unicode-escape/quoted-printable/base64/hex spellings of a
     key or filename segment are that key/segment."""
     token = text.strip()
-    candidates = []
+    candidates = list(_dress15_key_readings(token))
     decoded = re.sub(
         r"\\u([0-9a-fA-F]{4})",
         lambda m: chr(int(m.group(1), 16))
@@ -3856,11 +3963,31 @@ def _decode_alias(text: str) -> str | None:
             ).decode("utf-8"))
         except (binascii.Error, ValueError, UnicodeDecodeError):
             pass
-    for cand in candidates:
-        if cand and cand != token and cand.isprintable() \
-                and re.fullmatch(r"[A-Za-z0-9_ .\-/]+", cand):
+    if re.fullmatch(r"[A-Z0-9]+={0,6}", token) \
+            and len(token) >= 8:
+        try:
+            candidates.append(base64.b32hexdecode(
+                token.rstrip("=")
+                + "=" * (-len(token.rstrip("=")) % 8),
+            ).decode("utf-8"))
+        except (binascii.Error, ValueError,
+                UnicodeDecodeError):
+            pass
+    usable = [cand for cand in candidates
+              if cand and cand != token and cand.isprintable()
+              and re.fullmatch(r"[A-Za-z0-9_ .\-/]+", cand)]
+    # A reading naming a critical/secret field is the
+    # alias (risk15c), never a gibberish decode beside it.
+    for cand in usable:
+        compact = re.sub(r"[^a-z0-9]", "",
+                         cand.casefold())
+        if compact in ("halted", "allowlive", "trademode",
+                       "password", "passwd", "secret",
+                       "token", "pwd", "passphrase",
+                       "passcode", "credential",
+                       "credentials"):
             return cand
-    return None
+    return usable[0] if usable else None
 
 
 def _canon_key(key: str) -> str:
@@ -4000,6 +4127,7 @@ def _export_redact(text: str) -> str:
         r"(?!(?:is|was)\b)(?!:?\s*<redacted>)\S+",
         r"\1\2<redacted>", text)
     text = _EXPORT_SECRET_KV_RE.sub(r"\1\2<redacted>", text)
+    text = _redact_pass15(text)
     text = _SECRET_SHAPE_RE.sub("<redacted>", text)
     return re.sub(
         r"[A-Za-z0-9+/=_-]{12,}",

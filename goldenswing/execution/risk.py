@@ -92,7 +92,16 @@ class _callback_mark:
     decimal context precision mid-check governed the
     verdict that followed.  The mark snapshots all three
     and restores them on exit — a callback's mutations
-    never outlive the segment that ran it."""
+    never outlive the segment that ran it.
+
+    Class/mutable tamper (risk15a): the same callback
+    rebinding RiskGuards.halted / RiskConfig.sanitized,
+    clearing the mutable homoglyph/word dicts in place,
+    or poisoning RiskConfig.__init__.__defaults__ was
+    NOT restored by the globals snapshot — the weakened
+    class governed every later check.  Module class
+    dicts, mutable global containers, function defaults
+    and dataclass field defaults snapshot/restore too."""
 
     def __enter__(self):
         self._depth = getattr(_CALLBACK_TLS, "depth", 0)
@@ -100,6 +109,47 @@ class _callback_mark:
         self._globals = dict(globals())
         self._locks = dict(_PATH_LOCKS)
         self._ctx = getcontext().copy()
+        self._mutables = [
+            (value, dict(value) if type(value) is dict
+             else list(value) if type(value) is list
+             else set(value))
+            for value in self._globals.values()
+            if type(value) in (dict, list, set)]
+        self._classes = []
+        self._defaults = []
+        self._fields = []
+        seen = set()
+
+        def _collect(fn):
+            if type(fn).__name__ == "function" \
+                    and id(fn) not in seen:
+                seen.add(id(fn))
+                if fn.__defaults__ is not None \
+                        or fn.__kwdefaults__:
+                    self._defaults.append((
+                        fn, fn.__defaults__,
+                        dict(fn.__kwdefaults__)
+                        if fn.__kwdefaults__ else None))
+
+        for value in self._globals.values():
+            _collect(value)
+            if type(value) is type \
+                    and value.__module__ == __name__ \
+                    and id(value) not in seen:
+                seen.add(id(value))
+                members = dict(vars(value))
+                self._classes.append((value, members))
+                for member in members.values():
+                    _collect(member)
+                    _collect(getattr(member, "__func__", None))
+                    _collect(getattr(member, "fget", None))
+                fields = members.get("__dataclass_fields__")
+                if isinstance(fields, dict):
+                    for fld in fields.values():
+                        self._fields.append((
+                            fld, getattr(fld, "default", None),
+                            getattr(fld, "default_factory",
+                                    None)))
         return self
 
     def __exit__(self, *exc):
@@ -111,6 +161,40 @@ class _callback_mark:
         for key, value in self._globals.items():
             if current.get(key) is not value:
                 current[key] = value
+        for value, snap in self._mutables:
+            try:
+                if value != snap:
+                    value.clear()
+                    if type(value) is dict:
+                        value.update(snap)
+                    elif type(value) is list:
+                        value.extend(snap)
+                    else:
+                        value.update(snap)
+            except Exception:  # noqa: BLE001,S110 - best effort
+                pass
+        for cls, snap in self._classes:
+            try:
+                for name in list(vars(cls)):
+                    if name not in snap:
+                        delattr(cls, name)
+                for name, value in snap.items():
+                    if vars(cls).get(name) is not value:
+                        setattr(cls, name, value)
+            except Exception:  # noqa: BLE001,S110 - best effort
+                pass
+        for fn, defaults, kwdefaults in self._defaults:
+            try:
+                fn.__defaults__ = defaults
+                fn.__kwdefaults__ = kwdefaults
+            except Exception:  # noqa: BLE001,S110 - best effort
+                pass
+        for fld, default, factory in self._fields:
+            try:
+                fld.default = default
+                fld.default_factory = factory
+            except Exception:  # noqa: BLE001,S110 - best effort
+                pass
         if _PATH_LOCKS != self._locks:
             _PATH_LOCKS.clear()
             _PATH_LOCKS.update(self._locks)
@@ -851,7 +935,25 @@ def _preconsume_money(v):
     halt.  The replacement is the exact Decimal dress (or
     None) — dress still never allows, anchors or clears."""
     if _operator_container(v):
-        unwrapped = _unwrap_container(v)
+        # Multi-value/conflicting container dissent
+        # (risk15a): deque([9500, 8000]) / a ChainMap or
+        # mappingproxy stating both a recovered and a
+        # breached equity unwrapped to unreadable and the
+        # breach never latched.  Every stated value is a
+        # candidate; the strictest (smallest) exact value
+        # governs as dress — dress still never allows,
+        # anchors or clears, so the min can only latch /
+        # count a loss, never mint a recovery.
+        candidates = _config_candidates(v)
+        if len(candidates) > 1:
+            exacts = [_exact_dressed_value(c)
+                      for c in candidates]
+            exacts = [e for e in exacts if e is not None]
+            if exacts:
+                return min(exacts)
+        unwrapped = _unwrap_container(
+            candidates[0] if candidates
+            and candidates[0] is not v else v)
         if type(unwrapped) in (str, bytes, Decimal, Fraction):
             return unwrapped
         if type(unwrapped).__module__ == "numpy" \
@@ -926,6 +1028,29 @@ def _config_candidates(v, _depth=0):
         for m in list(maps)[:16]:
             out.extend(_config_candidates(m, _depth + 1))
         return out or [v]
+    if isinstance(v, (list, tuple, set, frozenset,
+                      _Deque, _Array)):
+        # Multi-value sequence dissent (risk15a):
+        # deque([0.99, 0.05]) stated a tighter limit that
+        # governed at the looser calibrated default — the
+        # multi-value container was unreadable whole.
+        # Stored entries only (no lying iteration); every
+        # stated value is judged, the tighter binds.
+        base = next(b for b in (list, tuple, set, frozenset,
+                                _Deque, _Array)
+                    if isinstance(v, b))
+        items = []
+        for item in base.__iter__(v):
+            items.append(item)
+            if len(items) > 16:
+                break
+        if len(items) > 1:
+            out = []
+            for item in items[:16]:
+                out.extend(
+                    _config_candidates(item, _depth + 1))
+            return out
+        return [v]
     if type(v).__name__ == "mappingproxy" or callable(v) \
             or isinstance(v, dict):
         unwrapped = _unwrap_container(v)
@@ -1301,6 +1426,16 @@ _SECRET_PATTERNS = (
     # pass_rate / pwd_index are shielded before the pass.
     (re.compile(r"(?i)\b(pass|pwd)(\s*[:=]\s*).+"),
      r"\1\2<redacted>"),
+    # Separator pass/pwd dress (risk15a): "pass.<secret>"
+    # / "pwd|<secret>" / "pass;<secret>" / "pass/<secret>"
+    # persisted verbatim — only [:=] and bare space were
+    # separators.  A secret-shaped value (8+ chars, letter
+    # and digit) redacts; honest "pass/fail" survives.
+    (re.compile(
+        r"(?i)\b(pass|pwd)([.|;/])"
+        r"(?=[A-Za-z0-9_\-]*[A-Za-z])"
+        r"(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{8,}"),
+     r"\1\2<redacted>"),
     (re.compile(
         r"-----BEGIN[^-]*PRIVATE KEY-----.*"),
      "<redacted>"),
@@ -1568,6 +1703,19 @@ def _clean_display(text, cap: int = 2000,
                 variants.append(base64.b32decode(
                     upper + "=" * (-len(upper) % 8)
                 ).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        # Base32hex secret dress (risk15a): the 0-9A-V
+        # alphabet decoded under neither base32 nor hex.
+        if len(upper) >= 8 and all(
+                c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
+                for c in upper):
+            try:
+                raw_b32h = base64.b32hexdecode(
+                    upper + "=" * (-len(upper) % 8))
+                if base64.b32hexencode(raw_b32h).decode(
+                ).rstrip("=") == upper.rstrip("="):
+                    variants.append(raw_b32h.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 pass
         if 8 <= len(compact) <= 256 and all(
@@ -1977,6 +2125,26 @@ def _key_text_variants(
                     decoded = None
                 if decoded:
                     candidates.append(decoded)
+            # Base32hex dress (risk15a): plain and chunked
+            # (via the joined candidate) base32hex keys /
+            # phrases / halt causes decoded under neither
+            # base32 (A-Z2-7) nor hex and loaded open.
+            # Canonical re-encode guards honest words that
+            # merely fit the 0-9A-V alphabet.
+            if len(upper) >= 8 and all(
+                    c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
+                    for c in upper):
+                padded = upper + "=" * (-len(upper) % 8)
+                try:
+                    raw_b32h = base64.b32hexdecode(padded)
+                except ValueError:
+                    raw_b32h = None
+                if raw_b32h is not None and \
+                        base64.b32hexencode(raw_b32h).decode(
+                        ).rstrip("=") == upper.rstrip("="):
+                    decoded = _decoded_key_text(raw_b32h)
+                    if decoded:
+                        candidates.append(decoded)
             # Base85 alphabet runs past 'u' (sizing14b): the
             # shared 33..117 range skipped every base85 key
             # containing { | } ~ (consecutive_losses among
@@ -2229,6 +2397,24 @@ def _key_contradiction(key, value,
                         "connected", "healthy", "ok",
                         "offline", "disconnected")}:
                 return True
+            # Authority fill/confirm/recovery twins
+            # (risk15a): official_filled / verified_
+            # confirmed / genuine_recovered / actual_clear
+            # beside halted=false minted the fill/recovery
+            # fact and loaded open.  The stem alone (plus
+            # filler) is the forged claim; honest telemetry
+            # naming a count (official_filled_count) or a
+            # session/volume stays open.
+            _forged = {_norm_vocab(w) for w in (
+                "filled", "confirmed", "recovered", "clear",
+                "cleared", "recovery", "resumed", "open")}
+            _filler = {_norm_vocab(w) for w in (
+                "trading", "risk", "account", "is", "flag",
+                "active", "status", "state", "mode", "only",
+                "system", "guard", "engine", "bot", "entries",
+                "new", "to", "trade")}
+            if rest & _forged and rest - _forged <= _filler:
+                return True
             tokens = rest
         if _phrase_matches(tokens, _halt):
             return claims is not False
@@ -2342,6 +2528,24 @@ def _phrase_dissent(
         norm = _phrase_norm(variant)
         if not norm:
             continue
+        # Authority recovery/confirm phrase (risk15a):
+        # "officially recovered" / "verified clear to
+        # trade" as a value claimed the recovery the
+        # honest-phrase skip then waved through.  An
+        # authority word beside a mint stem is dissent,
+        # judged before the honest skip; the internal
+        # recovery note names no authority and stays
+        # honest.
+        _words = set(norm.split())
+        if _words & {_norm_vocab(w) for w in (
+                "official", "officially", "verified",
+                "genuine", "actual", "authoritative",
+                "certified", "trusted")} and _words & {
+                _norm_vocab(w) for w in (
+                    "connected", "healthy", "ok", "filled",
+                    "confirmed", "demo", "recovered",
+                    "clear", "cleared", "recovery")}:
+            return True
         if any(h in norm for h in _honest):
             continue
         if any(f" {d} " in f" {norm} " for d in _dissent):
@@ -3181,6 +3385,13 @@ class RiskGuards:
         local_obj = self.__dict__.get("_local")
         local_copy = dict(local_obj.__dict__) \
             if local_obj is not None else None
+        # Class tamper (risk15a): a callback swapping
+        # __class__ on the guard / cfg / state dict left a
+        # lying type governing later reads although the
+        # instance dict was restored.
+        _classes = [(obj, type(obj)) for obj in
+                    (self, cfg_obj, state_obj, active_cfg)
+                    if obj is not None]
         entry_halted = bool(state_copy and state_copy.get("halted"))
         entry_fingerprint = self._file_fingerprint() \
             if state_obj is not None else None
@@ -3192,6 +3403,12 @@ class RiskGuards:
             with _callback_mark():
                 yield
         finally:
+            for _obj, _cls in _classes:
+                try:
+                    if type(_obj) is not _cls:
+                        _obj.__class__ = _cls
+                except Exception:  # noqa: BLE001,S110
+                    pass
             self.__dict__.clear()
             self.__dict__.update(instance)
             if isinstance(state_obj, dict) \
@@ -3926,14 +4143,22 @@ class RiskGuards:
                                "halt_cleared_note",
                                "anchor_corrected_note")):
                 critical.append("halt_note_dissent")
-            _peak = _plain_num(state.get("peak_drawdown_pct"))
-            _realized = _plain_num(state.get("day_realized"))
+            # Dressed breach facts (risk15a): a string /
+            # percent / container peak_drawdown_pct
+            # ("0.20", "20%", [0.20]) or day_realized
+            # ("-2000") beside halted=false reset as an
+            # invalid field and loaded open — the exact
+            # dressed value states the same breach fact.
+            _peak = _exact_dressed_value(
+                raw.get("peak_drawdown_pct"))
+            _realized = _exact_dressed_value(
+                raw.get("day_realized"))
             _breached_fact = (
-                (_peak is not None and _peak >= 0.15)
+                (_peak is not None and _peak >= Decimal("0.15"))
                 or (anchor_plain is not None
                     and anchor_plain > 0
                     and _realized is not None
-                    and Decimal(str(_realized))
+                    and _realized
                     <= -Decimal("0.15")
                     * Decimal(str(anchor_plain))))
             if _breached_fact:

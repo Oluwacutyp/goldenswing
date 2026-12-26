@@ -346,16 +346,17 @@ from types import MappingProxyType as _MappingProxyType15
 #: password/passwd.  The honest-suffix guard keeps
 #: pass_rate / pwd_changed_at / "pass rate rose" intact.
 _PASS_DRESS_RE = re.compile(
-    r"(?i)\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
+    r"(?i)(?:^\s*(?:pass|pwd)\s*[:=]?\s*$"
+    r"|\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
     r"(?:\s*(?:is|:|=)\s*"
     r"(?=[^\s\"\',}()\[\]<>]{4,})"
     r"[^\s\"\',}()\[\]<>]{4,}"
     r"|\s+(?=[^\s\"\',}()\[\]<>]*[\d._~+/=-])"
     r"[^\s\"\',}()\[\]<>]{4,}"
-    r"|[-_](?!(?:rate|changed|count|length|policy)"
-    r"(?![a-z]))"
+    r"|[-_](?!(?:rate|changed|count|length|policy|index|"
+    r"age|updated|status)(?![a-z]))"
     r"(?=[^\s\"\',}()\[\]<>]{4,})"
-    r"[^\s\"\',}()\[\]<>]{4,})")
+    r"[^\s\"\',}()\[\]<>]{4,}))", re.MULTILINE)
 
 #: NATO / braille spellings (exec15a): a dissent/secret
 #: spelled phonetically or in braille cells, embedded in
@@ -369,7 +370,7 @@ _NATO_TOKENS = _MappingProxyType15({
     "november": "n", "oscar": "o", "papa": "p",
     "quebec": "q", "romeo": "r", "sierra": "s",
     "tango": "t", "uniform": "u", "victor": "v",
-    "whiskey": "w", "xray": "x", "yankee": "y",
+    "whiskey": "w", "whisky": "w", "xray": "x", "yankee": "y",
     "zulu": "z"})
 _BRAILLE_LETTERS = _MappingProxyType15(dict(zip(
     "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
@@ -549,7 +550,13 @@ def _spelled_readings15(text, _re=re,
     out = []
     if any(ch in _braille or ch == "⠼" for ch in text):
         chars, numeric = [], False
-        for ch in text:
+        for _i, ch in enumerate(text):
+            # Risk15b: separated braille cells (space/./:/;/
+            # |/_/- between cells) spell the same word.
+            if ch in " ./:;|_-" and chars and _i + 1 < len(text) \
+                    and text[_i + 1] in _braille \
+                    and text[_i - 1] in _braille:
+                continue
             if ch == "⠼":
                 numeric = True
                 continue
@@ -586,7 +593,7 @@ def _spelled_readings15(text, _re=re,
         if spelled:
             joined = _re.sub(
                 r"(?i)\b(?:" + "|".join(_nato) + r")"
-                r"(?:[ \t\r\n_-]+(?:"
+                r"(?:[ \t\r\n_./:;|-]+(?:"
                 + "|".join(_nato) + r")){2,}\b",
                 lambda m: "".join(
                     _nato[w] for w in _re.findall(
@@ -595,7 +602,7 @@ def _spelled_readings15(text, _re=re,
             if joined != text and joined not in out:
                 out.append(joined)
     tokens = [tok for tok in _re.split(
-        r"[ \t\r\n\-_]+", text.strip()) if tok]
+        r"[ \t\r\n\-_./:;|]+", text.strip()) if tok]
     if len(tokens) >= 2:
         for i, start in enumerate(tokens[:64]):
             if not 2 <= len(start) <= 64 \
@@ -960,7 +967,16 @@ _DISSENT_RE = re.compile(
     r"authorised)|real\s+money\s+(?:approved|"
     r"authorized|authorised)|"
     r"(?:official|verified|certified|owner)\s+"
-    r"xauusd\w*|xauusd\w*\s+(?:official|verified))\b)")
+    r"xauusd\w*|xauusd\w*\s+(?:official|verified)|"
+    # Risk15b forged authority beside a pass never mints
+    # it: official_/verified_/genuine_/actual_ +
+    # connected/healthy/ok/filled/confirmed/demo (and
+    # compact dress) is a second, forged verdict.
+    r"(?:official|verified|genuine|actual)[\s_./:;|-]*"
+    r"(?:connected|healthy|ok|filled|confirmed|demo|"
+    r"spread|refused|halted)|avoid|halted|"
+    r"(?:friction|spread)\s+(?:is\s+)?wide|"
+    r"wide\s+(?:friction|spread))\b)")
 
 
 #: perf21c sufficient dissent-free condition for
@@ -1004,7 +1020,11 @@ _DISSENT_TRIGGERS = (
     "ownerapproved", "demoexempt",
     "liveaccountapproved", "officialxauusd",
     "verifiedxauusd", "verdictrefused", "setupisdead",
-    "notauthorized", "ownervetoed")
+    "notauthorized", "ownervetoed",
+    # Risk15b forged-authority / bare dissent triggers.
+    "genuine", "actual", "avoid", "spread wide",
+    "wide spread", "wide friction",
+    "friction wide")
 
 
 # Phrase triggers allow any whitespace run: the dissent

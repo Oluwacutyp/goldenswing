@@ -676,6 +676,127 @@ def _command_worker_sem(runner) -> threading.BoundedSemaphore:
 #: authority (GS_RISK_PCT=5 is 500%, GS_LADDER_ENABLED=false
 #: used to turn the ladder ON).  Invalid values fall back to
 #: the field default and are named in the log.
+# Risk15c: chunked encoded trade_mode twins (b64/hex/
+# b32/b32hex seamed by _ . / : ; |), NATO alfa/whisky
+# and separated braille twins, and forged genuine_/
+# actual_/official_/verified_ + demo/connected/healthy/
+# ok/live extras beside trade_mode=0 still proved demo
+# at startup.  Honest deque/mappingproxy extras read as
+# their contents and stand.
+_NATO15C = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "underscore": "_",
+    "slash": "/", "period": ".", "space": " ",
+    "hyphen": "-"}
+_BRAILLE15C = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_BRAILLE15C.update({"⠌": "/", "⠸": "_", "⠨": "."})
+_FORGED15C = frozenset(
+    pre + suf
+    for pre in ("official", "verified", "genuine",
+                "actual")
+    for suf in ("connected", "healthy", "ok", "filled",
+                "confirmed", "demo", "win", "live",
+                "fresh"))
+
+
+def _key_compacts15c(key) -> set:
+    """Compact readings of one account key, dress incl."""
+    if not isinstance(key, str):
+        return set()
+    text = str.__str__(key)[:512]
+    readings = [text]
+    if any(c in _BRAILLE15C for c in text):
+        readings.append("".join(
+            _BRAILLE15C.get(c, c) for c in text))
+    tokens = re.findall(r"[A-Za-z]+", text)
+    if len(tokens) >= 3 and all(
+            t.casefold() in _NATO15C for t in tokens):
+        readings.append("".join(
+            _NATO15C[t.casefold()] for t in tokens))
+    joined = re.sub(
+        r"(?<=[A-Za-z0-9+/=])[./:;|_]"
+        r"(?=[A-Za-z0-9+/=])", "", text.strip())
+    if joined != text.strip() and 4 <= len(joined) <= 512:
+        if len(joined) % 2 == 0 and re.fullmatch(
+                r"[0-9A-Fa-f]+", joined):
+            try:
+                readings.append(
+                    bytes.fromhex(joined).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        stripped = joined.rstrip("=")
+        for decoder, pad, upper in (
+                (base64.b64decode, 4, False),
+                (base64.urlsafe_b64decode, 4, False),
+                (base64.b32decode, 8, True),
+                (base64.b32hexdecode, 8, True)):
+            try:
+                body = stripped.upper() if upper else stripped
+                body += "=" * (-len(body) % pad)
+                readings.append(decoder(body).decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110 - not encoded
+                pass
+    return {re.sub(r"[^a-z0-9]", "", r.casefold())
+            for r in readings
+            if all(c.isprintable() or c.isspace()
+                   for c in r)}
+
+
+def _risk15c_acct_dissent(acct, _depth=0) -> bool:
+    """Dressed trade_mode twin / forged authority extra
+    anywhere in the stored account rows (risk15c)."""
+    if _depth > 4:
+        return True
+    if isinstance(acct, dict):
+        items = list(dict.items(acct))
+    elif type(acct).__name__ == "mappingproxy" \
+            and type(acct).__module__ == "builtins":
+        items = list(dict(acct).items())
+    elif isinstance(acct, (list, tuple, set, frozenset,
+                           deque)):
+        if isinstance(acct, deque):
+            rows = list(deque.__iter__(acct))
+        elif isinstance(acct, list):
+            rows = list(list.__iter__(acct))
+        elif isinstance(acct, tuple):
+            rows = list(tuple.__iter__(acct))
+        elif isinstance(acct, frozenset):
+            rows = list(frozenset.__iter__(acct))
+        else:
+            rows = list(set.__iter__(acct))
+        if len(rows) > 256:
+            return True
+        return any(_risk15c_acct_dissent(row, _depth + 1)
+                   for row in rows)
+    else:
+        return False
+    if len(items) > 10000:
+        return True
+    for key, value in items:
+        if type(key) is str and key != "trade_mode":
+            compacts = _key_compacts15c(key)
+            if "trademode" in compacts \
+                    or compacts & _FORGED15C:
+                return True
+        if (isinstance(value, (dict, list, tuple, set,
+                               frozenset, deque)) or (
+                type(value).__name__ == "mappingproxy"
+                and type(value).__module__ == "builtins")) \
+                and _risk15c_acct_dissent(value, _depth + 1):
+            return True
+    return False
+
+
 def _is_proven_demo(acct) -> bool:
     """Demo gate type-strict (config lane 3): trade_mode False
     and 0.0 both == 0 in Python and used to pass as proven
@@ -690,6 +811,8 @@ def _is_proven_demo(acct) -> bool:
     if _respelled_acct_keys(
             acct, ("trade_mode", "login", "connected")
             + _ACCT_SYNONYM_FIELDS):
+        return False
+    if _risk15c_acct_dissent(acct):
         return False
     # Risk11b synonyms bind: is_demo=False / can_trade=False
     # / online=False / real=True beside trade_mode 0 is not
@@ -32238,7 +32361,21 @@ class MT5Runner:
         for _twin in ("max_position", "position_cap",
                       "max_open_positions",
                       "open_position_cap", "positions_max",
-                      "max_positions_allowed"):
+                      "max_positions_allowed",
+                      # Risk15b forged-authority cap twins
+                      # bind tighter, never loosen.
+                      "official_max_positions",
+                      "verified_max_positions",
+                      "genuine_max_positions",
+                      "actual_max_positions",
+                      "official_max_position",
+                      "verified_max_position",
+                      "genuine_max_position",
+                      "actual_max_position",
+                      "official_position_cap",
+                      "verified_position_cap",
+                      "genuine_position_cap",
+                      "actual_position_cap"):
             try:
                 _twin_raw = getattr(_cfg_obj, _twin, None)
             except Exception:  # noqa: BLE001
@@ -34250,6 +34387,8 @@ class MT5Runner:
                 else:
                     open_risk += money
         foreign = getattr(self, "_foreign_positions", [])
+        if type(foreign).__name__ == "deque":
+            foreign = list(foreign)
         if type(foreign) not in (list, tuple, set, frozenset):
             return open_risk, unstopped + 999
         for pos in foreign:
@@ -34322,6 +34461,26 @@ class MT5Runner:
             return 999
         pendings = getattr(self, "_pending_orders", None)
         foreign = getattr(self, "_foreign_positions", [])
+        # Risk15b container stored book: deque foreign/
+        # tickets and mappingproxy/ChainMap pendings count
+        # their stored rows (snapshot read twice), never
+        # zero and never a phantom full book.
+        try:
+            if type(tickets).__name__ == "deque":
+                tickets = list(tickets)
+            if type(foreign).__name__ == "deque":
+                _foreign_list = list(foreign)
+                if _foreign_list != list(foreign):
+                    return 999
+                foreign = _foreign_list
+            if type(pendings).__name__ in (
+                    "mappingproxy", "ChainMap"):
+                _pend_items = list(pendings.items())
+                if _pend_items != list(pendings.items()):
+                    return 999
+                pendings = dict(_pend_items)
+        except Exception:  # noqa: BLE001 - unreadable book
+            return 999
         # Order6a: exact container types only — a list/dict
         # subclass whose len/iter/values lie counted a full
         # book as room and dispatched a base order over cap.
@@ -34340,6 +34499,24 @@ class MT5Runner:
         # exposure and refused at a phantom cap; rows with no
         # exact ticket identity still count in full.
         _held = set(tickets)
+
+        def _extras15(row):
+            try:
+                _stored = object.__getattribute__(
+                    row, "__dict__")
+            except Exception:  # noqa: BLE001
+                return ("unreadable",)
+            if type(_stored) is not dict:
+                return ("unreadable",)
+            _canon = {"ticket", "symbol", "direction",
+                      "volume", "entry_price", "price",
+                      "sl", "tp", "magic", "kind",
+                      "alert_id", "open_time", "risk_money",
+                      "pass_rate", "pwd_index"}
+            return tuple(sorted(
+                (str(_k), repr(_v)[:128])
+                for _k, _v in dict.items(_stored)
+                if _k not in _canon))[:32]
         try:
             # Risk9b: snapshot is_layer ONCE per pending — a
             # flipping getter (False on the layer sum, True on
@@ -34389,7 +34566,11 @@ class MT5Runner:
                                 row, "price", None)),
                             _layer_num(getattr(row, "sl", None)),
                             _layer_num(getattr(
-                                row, "magic", None)))
+                                row, "magic", None)),
+                            # Risk15b: a forged/extra twin
+                            # on one duplicate row makes
+                            # the rows disagree.
+                            _extras15(row))
                     _fp = _fp14()
                     if _fp14() != _fp:
                         return 999

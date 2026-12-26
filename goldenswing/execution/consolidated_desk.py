@@ -896,9 +896,29 @@ def _twin_count_claims(proposal):
     count twins riding a proposal (risk14b): loss_streak=6
     or meta={open_positions: 3} beside proven zeros
     classified LOW.  A present twin binds at its dressed
-    value; an unreadable twin is junk evidence."""
+    value; an unreadable twin is junk evidence.
+
+    Risk15b: forged official_/verified_/genuine_/actual_
+    twins (count or connected/healthy/ok/filled/confirmed/
+    demo authority), chunked/NATO/braille encoded twin
+    keys, container stored dissent (deque/mappingproxy/
+    ChainMap) and bare pass/pwd extras never mint LOW;
+    honest pass_rate/pwd_index stand."""
     loss = pos = None
     junk = False
+    _canon_fields = frozenset((
+        "playbook", "direction", "entry", "stop", "tp1",
+        "tp2", "tp3", "score", "asym_score", "htf_agrees",
+        "is_first_test", "opposing_zone", "attainable_r",
+        "in_killzone", "invalidation", "invalidation_level",
+        "session", "regime", "confluence_pieces",
+        "lower_tf_confirmed", "lower_tf_measured",
+        "first_touch_declared", "spread", "_geo14_exact"))
+    _authority = frozenset((
+        "connected", "healthy", "ok", "filled", "confirmed",
+        "demo", "spread", "result", "outcome", "pnl"))
+    _prefixes = ("official", "verified", "genuine",
+                 "actual", "trusted", "certified")
 
     def fold(key):
         if not isinstance(key, str):
@@ -907,34 +927,100 @@ def _twin_count_claims(proposal):
         return text.translate(str.maketrans(
             {"0": "o", "1": "i", "3": "e", "5": "s", "7": "t"}))
 
+    def forms(key):
+        out = {fold(key)}
+        if isinstance(key, str) and key not in _canon_fields \
+                and len(key) <= 512:
+            try:
+                from .friction_gate import _spelled_readings15
+                for cand in _spelled_readings15(
+                        str.__str__(key)):
+                    out.add(fold(cand))
+            except Exception:  # noqa: BLE001,S110 - unreadable key
+                pass
+        # Forged-authority prefix strips to the twin it
+        # impersonates (official_loss_streak binds 6).
+        for form in tuple(out):
+            for prefix in _prefixes:
+                if form.startswith(prefix) \
+                        and len(form) > len(prefix):
+                    out.add(form[len(prefix):])
+                    out.add("@" + form[len(prefix):])
+        return out
+
+    def scan_value(value, depth):
+        nonlocal junk
+        if depth > 3 or value is None:
+            return
+        if isinstance(value, str):
+            try:
+                from .friction_gate import _dissent_text
+                if _dissent_text(str.__str__(value)):
+                    junk = True
+            except Exception:  # noqa: BLE001
+                junk = True
+            return
+        items = _container_items15(value)
+        if items is not None:
+            scan(items, depth + 1)
+            return
+        if isinstance(value, (list, tuple, set, frozenset)) \
+                or type(value).__name__ == "deque":
+            try:
+                elements = list(value)[:64]
+            except Exception:  # noqa: BLE001
+                junk = True
+                return
+            for element in elements:
+                if isinstance(element, tuple) \
+                        and len(element) == 2 \
+                        and isinstance(element[0], str):
+                    scan([element], depth + 1)
+                else:
+                    scan_value(element, depth + 1)
+            return
+        if hasattr(value, "__dict__") and not isinstance(
+                value, (bytes, int, float, bool)):
+            try:
+                nested = object.__getattribute__(
+                    value, "__dict__")
+            except Exception:  # noqa: BLE001
+                nested = None
+            if isinstance(nested, dict):
+                scan(list(dict.items(nested))[:64],
+                     depth + 1)
+
     def scan(items, depth):
         nonlocal loss, pos, junk
-        for key, value in items:
-            folded = fold(key)
-            if folded in _LOSS_TWIN_KEYS \
-                    or folded in _POS_TWIN_KEYS:
+        for key, value in items[:128]:
+            if key in _canon_fields and depth == 0:
+                continue
+            key_forms = forms(key)
+            plain = {f for f in key_forms
+                     if not f.startswith("@")}
+            forged = {f[1:] for f in key_forms
+                      if f.startswith("@")}
+            if plain & {"pass", "pwd", "passwd", "password",
+                        "passphrase", "passcode"}:
+                junk = True
+                continue
+            if forged & _authority:
+                junk = True
+                continue
+            bound = plain & (_LOSS_TWIN_KEYS | _POS_TWIN_KEYS)
+            if bound:
                 claim = _count_dressed(value)
                 if claim is None:
                     junk = True
-                elif folded in _LOSS_TWIN_KEYS:
+                elif bound & _LOSS_TWIN_KEYS:
                     loss = claim if loss is None \
                         else max(loss, claim)
                 else:
                     pos = claim if pos is None \
                         else max(pos, claim)
-            elif depth < 2 and isinstance(value, dict):
-                scan(list(dict.items(value))[:64], depth + 1)
-            elif depth < 2 and hasattr(value, "__dict__") \
-                    and not isinstance(
-                        value, (str, bytes, list, tuple)):
-                try:
-                    nested = object.__getattribute__(
-                        value, "__dict__")
-                except Exception:  # noqa: BLE001
-                    nested = None
-                if isinstance(nested, dict):
-                    scan(list(dict.items(nested))[:64],
-                         depth + 1)
+                continue
+            if depth < 3:
+                scan_value(value, depth)
 
     try:
         stored = object.__getattribute__(proposal, "__dict__")
@@ -945,6 +1031,24 @@ def _twin_count_claims(proposal):
               if k not in ("consecutive_losses",
                            "open_positions")][:128], 0)
     return loss, pos, junk
+
+
+def _container_items15(value):
+    """Stored items of a mapping dress (risk15b): dict,
+    mappingproxy and ChainMap all carry the same stored
+    dissent; a lying/unreadable mapping is junk (None
+    with the caller treating dict-like failure closed
+    only where a mapping was claimed)."""
+    if type(value) is dict:
+        return list(dict.items(value))[:64]
+    if type(value).__name__ in ("mappingproxy", "ChainMap"):
+        try:
+            items = list(value.items())[:64]
+            again = list(value.items())[:64]
+        except Exception:  # noqa: BLE001
+            return []
+        return items if items == again else []
+    return None
 
 
 def _snapshot_proposal(proposal: DeskProposal) -> DeskProposal:
@@ -1389,6 +1493,107 @@ def _no_dup_keys(pairs):
     return obj
 
 
+
+def _outcome_extra_dissent15(rec, r, result) -> bool:
+    """Forged/container/secret extras beside an outcome
+    record (risk15b).  Honest pass_rate/pwd_index and the
+    ledger's own vocabulary abstain; a pnl/result/outcome
+    twin in any dress that dissents (or an authority/
+    secret claim at all) is two outcomes at once."""
+    _known = _LEDGER_KNOWN_KEYS | {
+        "pnl", "profit", "profit_loss", "outcome",
+        "pass_rate", "pwd_index", "pwd_changed_at"}
+    _prefixes = ("official", "verified", "genuine",
+                 "actual", "trusted", "certified")
+    _authority = {"connected", "healthy", "ok", "filled",
+                  "confirmed", "demo"}
+
+    def fold(key):
+        if not isinstance(key, str):
+            return ""
+        return _canon_label(str.__str__(key)).replace("_", "")
+
+    def key_dissent(key, value, depth):
+        forms = {fold(key)}
+        if isinstance(key, str) and len(key) <= 512:
+            try:
+                from .friction_gate import _spelled_readings15
+                for cand in _spelled_readings15(
+                        str.__str__(key)):
+                    forms.add(fold(cand))
+            except Exception:  # noqa: BLE001,S110
+                pass
+        for form in tuple(forms):
+            for prefix in _prefixes:
+                if form.startswith(prefix) \
+                        and len(form) > len(prefix):
+                    forms.add(form[len(prefix):])
+                    if form[len(prefix):] in _authority:
+                        return True
+        if forms & {"pass", "pwd", "passwd", "password",
+                    "passphrase", "passcode"}:
+            return True
+        if depth > 0 and forms & {
+                "pnl", "profit", "profitloss"}:
+            twin = _r_dressed(value)
+            return twin is None or r is None or (
+                (twin > 0) != (r > 0)
+                or (twin < 0) != (r < 0))
+        if forms & {"result", "outcome"} and depth > 0:
+            word = {"win": "win", "won": "win",
+                    "loss": "loss", "lost": "loss"}.get(
+                        str.__str__(value).strip().lower()
+                        if isinstance(value, str) else "")
+            return word is not None and result is not None \
+                and word != result
+        # A forged result/pnl/outcome twin at top level
+        # dissents whatever it claims (second voice).
+        if depth == 0 and key not in _known and forms & {
+                "result", "outcome", "pnl", "profit",
+                "profitloss"}:
+            return True
+        return value_dissent(value, depth)
+
+    def value_dissent(value, depth):
+        if depth > 3 or value is None:
+            return False
+        items = _container_items15(value)
+        if items is not None:
+            return any(key_dissent(k, v, depth + 1)
+                       for k, v in items)
+        if isinstance(value, (list, tuple, set, frozenset)) \
+                or type(value).__name__ == "deque":
+            try:
+                elements = list(value)[:64]
+            except Exception:  # noqa: BLE001
+                return True
+            for element in elements:
+                if isinstance(element, tuple) \
+                        and len(element) == 2 \
+                        and isinstance(element[0], str):
+                    if key_dissent(element[0], element[1],
+                                   depth + 1):
+                        return True
+                elif value_dissent(element, depth + 1):
+                    return True
+            return False
+        if isinstance(value, str):
+            try:
+                from .friction_gate import _dissent_text
+                return _dissent_text(str.__str__(value))
+            except Exception:  # noqa: BLE001
+                return True
+        return False
+
+    try:
+        items = list(dict.items(rec))[:64] \
+            if type(rec) is dict else []
+    except Exception:  # noqa: BLE001
+        return True
+    return any(key not in _known
+               and key_dissent(key, value, 0)
+               for key, value in items)
+
 class OpportunityLedger:
     """Every opportunity the desk evaluates, recorded — proposed,
     rejected, absorbed, held, conflict-lost, closed.  The ledger
@@ -1709,6 +1914,13 @@ class OpportunityLedger:
                             or (_twin_r < 0) != (r < 0)):
                         raise ValueError(
                             "outcome pnl twin dissents")
+            # Risk15b: forged/container outcome twins
+            # (official_result, verified_pnl, meta deque/
+            # mappingproxy/ChainMap pnl, bare pass/pwd,
+            # authority claims) never book a win.
+            if _outcome_extra_dissent15(rec, r, result):
+                raise ValueError(
+                    "outcome forged/container twin dissents")
             _outcome_twin = rec.get("outcome")
             if isinstance(_outcome_twin, str) and result \
                     is not None:
