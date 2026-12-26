@@ -46,6 +46,7 @@ import numbers
 import os
 import re
 import stat
+import sys
 import unicodedata
 import urllib.parse
 from decimal import Decimal
@@ -53,6 +54,12 @@ from fractions import Fraction
 from pathlib import Path
 
 from ..state_io import _NATO14, atomic_write_json
+from ..state_io import (
+    _callback_restore14 as _CALLBACK_RESTORE15,
+)
+from ..state_io import (
+    _callback_snapshot14 as _CALLBACK_SNAP15,
+)
 from ..state_io import _dress14_dissent as _DISSENT15_JUDGE
 from ..state_io import (
     _dress14_readings as _state_readings14,
@@ -61,6 +68,7 @@ from ..state_io import (
     _dress15_text_readings as _READINGS15_JUDGE,
 )
 from ..state_io import _forged15_text as _FORGED15_JUDGE
+from ..state_io import _pass15_secret as _PASS15_JUDGE
 from ..state_io import _restore_dress15 as _RESTORE15
 
 #: FUNNEL PATCH §3: these lists are DERIVED from the one playbook
@@ -432,6 +440,25 @@ del _cp14, _m14
 # symbol, digit or capital, while honest keys and all 139
 # registry names match and never pay (or trip) the sweep.
 _HONEST_ID14_RE = re.compile(r"[a-z][a-z0-9_]*")
+
+
+def _callback_tampered15(snap) -> bool:
+    """True when a callback left builtins/sys.modules/a
+    pinned seam global rebound (config15a): the snapshot
+    values themselves are compared, so a callback that
+    merely imports a pinned module does not bind."""
+    import builtins as _builtins15
+    for _name, _value in snap[0]:
+        if _builtins15.__dict__.get(_name) is not _value:
+            return True
+    for _name, _module in snap[1]:
+        if sys.modules.get(_name) is not _module:
+            return True
+    if len(snap) > 2:
+        for _module, _attr, _value in snap[2]:
+            if _module.__dict__.get(_attr) is not _value:
+                return True
+    return False
 
 
 def _plain_str(value):
@@ -1598,6 +1625,15 @@ def _secret_shaped(text: str) -> bool:
     if _BARE_SECRET14_RE.search(text[:2048]) \
             or _FRESH_SECRET14_RE.search(text[:2048]):
         return True
+    # Bare pass/pwd dress (config15a): pass.<value> /
+    # pwd|<value> / pass_rate=<secret> echoed whole;
+    # honest pass_rate=0.87 / pwd_index=3 stand.
+    _RESTORE15()
+    if _PASS15_JUDGE(text[:2048]) or any(
+            _PASS15_JUDGE(_reading15)
+            for _reading15 in _READINGS15_JUDGE(
+                text[:2048])):
+        return True
     # config13a: confusable/encoded secret label dress
     # (Coptic/Canadian password, base64/base32/atbash
     # "password" label before the separator) leaked the
@@ -1621,7 +1657,10 @@ def _secret_shaped(text: str) -> bool:
         for _cand in (_label[0],
                       *_encoded_variants(_label[0]),
                       *_encoded_variants(
-                          _label[0].upper())):
+                          _label[0].upper()),
+                      # Chunked/NATO/braille label
+                      # (config15a) beside its value.
+                      *_READINGS15_JUDGE(_label[0])):
             if _squash(_cand) in _strong:
                 return True
     # New-alphabet secret dress (config14a): morse/binary/
@@ -2375,6 +2414,8 @@ def _phrase_in_value(value, *, demo_only=False,
         return False
     if kind == "iterator":
         seen = 0
+        _snap15 = _CALLBACK_SNAP15()
+        _tampered15 = False
         try:
             for item in value:
                 seen += 1
@@ -2385,6 +2426,14 @@ def _phrase_in_value(value, *, demo_only=False,
                         _depth=_depth + 1):
                     return True
         except Exception:  # noqa: BLE001 - unreadable
+            return True
+        finally:
+            _tampered15 = _callback_tampered15(_snap15)
+            _CALLBACK_RESTORE15(_snap15)
+            _restore_pin13(full=True)
+        # Callback tamper beside the grant is dissent,
+        # and the tamper itself never survives the gate.
+        if _tampered15:
             return True
     return False
 
@@ -2548,8 +2597,11 @@ def _bad_keys(values) -> list[str]:
         # braille key twins (census15c): official_ok and
         # its dress loaded beside the honest schema.
         _RESTORE15()
-        if _FORGED15_JUDGE(text) \
-                and _bool_word13(value) is not False:
+        # Forged twin either polarity (config15a):
+        # official_demo=false / official_ok=false in
+        # the file is a second authority voice, not a
+        # denial that stands.
+        if _FORGED15_JUDGE(text):
             return True
         if canon not in _KNOWN_FROZEN:
             _safe15 = False
@@ -2729,6 +2781,7 @@ def _bad_keys(values) -> list[str]:
                     # bounded and walk it as the container it
                     # spells; unreadable/overflow pauses.
                     _items = []
+                    _snap15 = _CALLBACK_SNAP15()
                     try:
                         for _item in value:
                             _items.append(_item)
@@ -2737,11 +2790,17 @@ def _bad_keys(values) -> list[str]:
                     except Exception:  # noqa: BLE001
                         _items = None
                     # Callback clearing tables mid-generator
-                    # (census14c) must not disarm later keys.
+                    # (census14c) must not disarm later keys;
+                    # builtins/modules tamper is restored
+                    # and itself pauses (config15a).
+                    _tampered15 = _callback_tampered15(
+                        _snap15)
+                    _CALLBACK_RESTORE15(_snap15)
                     _restore_pin13(full=True)
                     if full is None:
                         full = _full()
-                    if _items is None or len(_items) > 256 \
+                    if _tampered15 or _items is None \
+                            or len(_items) > 256 \
                             or depth >= 16:
                         add(full)
                     else:
@@ -3861,16 +3920,20 @@ def _twin_dissent13(key, value, *, demo_only=False):
     if hasattr(value, "__next__") and hasattr(
             value, "__iter__"):
         _seen = []
+        _snap15 = _CALLBACK_SNAP15()
         try:
             for _item in value:
                 _seen.append(_item)
                 if len(_seen) > 256:
                     break
         except Exception:  # noqa: BLE001 - unreadable
+            _CALLBACK_RESTORE15(_snap15)
             _restore_pin13(full=True)
             return (True, True, None, None)
+        _tampered15 = _callback_tampered15(_snap15)
+        _CALLBACK_RESTORE15(_snap15)
         _restore_pin13(full=True)
-        if len(_seen) > 256:
+        if _tampered15 or len(_seen) > 256:
             return (True, True, None, None)
         value = _seen
     if _phrase_in_value(value, demo_only=demo_only):
@@ -3901,10 +3964,11 @@ def _twin_dissent13(key, value, *, demo_only=False):
     if _phrase_countermand(text, demo_only=demo_only):
         return (True, False, None, None)
     # Forged authority twin (census15c) is dissent beside
-    # the grant, never agreement; a denial stands.
+    # the grant, never agreement; either polarity binds
+    # (config15a: official_demo=false beside auto-execute
+    # and official_ok=false beside allow-live stood).
     _RESTORE15()
-    if _FORGED15_JUDGE(text) \
-            and _bool_word13(value) is not False:
+    if _FORGED15_JUDGE(text):
         return (True, False, None, None)
     halt = {"standdown", "manualonly", "donottrade",
             "handsoff", "emergency", "ordersoff", "paused",
@@ -3989,11 +4053,12 @@ _GATE_PROBE14 = (
     for _pre in ("official", "verified", "genuine",
                  "actual")
     for _suf in ("connected", "healthy", "ok", "filled",
-                 "confirmed", "demo"))
+                 "confirmed", "demo", "allow_live",
+                 "auto_execute"))
 
 
 def _gate_twins14(obj, field_names=(), base=None,
-                  include_instance=False):
+                  include_instance=False, demo_only=True):
     """Class/property/__getattr__ gate twins (census14c).
 
     Validate judged only ``__dict__`` and snapshot_from
@@ -4011,7 +4076,8 @@ def _gate_twins14(obj, field_names=(), base=None,
 
     def judge(name, value):
         nonlocal disarm, pause, risk_cap, pos_cap
-        result = _twin_dissent13(name, value, demo_only=True)
+        result = _twin_dissent13(
+            name, value, demo_only=demo_only)
         if result[0]:
             disarm = True
             pause = pause or result[1]
@@ -4051,14 +4117,36 @@ def _gate_twins14(obj, field_names=(), base=None,
                     or type(attr).__name__ == "function":
                 continue
             if hasattr(type(attr), "__get__"):
+                # Descriptor extras/second reads
+                # (config15a): a descriptor answering
+                # "ok" first and dissent second, or
+                # flipping builtins/modules mid-read,
+                # is dissent; tamper is restored.
+                _snap15 = _CALLBACK_SNAP15()
                 try:
                     value = getattr(obj, name)
+                    _second15 = getattr(obj, name)
                 except AttributeError:
+                    _CALLBACK_RESTORE15(_snap15)
                     continue
                 except Exception:  # noqa: BLE001 - forged
+                    _CALLBACK_RESTORE15(_snap15)
                     if name in _GATE_PROBE14:
                         disarm = pause = True
                     continue
+                _tampered15 = _callback_tampered15(_snap15)
+                _CALLBACK_RESTORE15(_snap15)
+                _restore_pin13(full=True)
+                if _tampered15:
+                    disarm = pause = True
+                try:
+                    _same15 = type(value) is type(
+                        _second15) and value == _second15
+                except Exception:  # noqa: BLE001
+                    _same15 = False
+                if not _same15:
+                    disarm = pause = True
+                    judge(name, _second15)
                 judge(name, value)
             elif not callable(attr):
                 judge(name, attr)
@@ -4071,13 +4159,30 @@ def _gate_twins14(obj, field_names=(), base=None,
         if not any("__getattr__" in vars(k)
                    for k in type(obj).__mro__):
             break
+        _snap15 = _CALLBACK_SNAP15()
         try:
             value = getattr(obj, name)
+            _second15 = getattr(obj, name)
         except AttributeError:
+            _CALLBACK_RESTORE15(_snap15)
             continue
         except Exception:  # noqa: BLE001 - forged gate
+            _CALLBACK_RESTORE15(_snap15)
             disarm = pause = True
             continue
+        _tampered15 = _callback_tampered15(_snap15)
+        _CALLBACK_RESTORE15(_snap15)
+        _restore_pin13(full=True)
+        if _tampered15:
+            disarm = pause = True
+        try:
+            _same15 = type(value) is type(
+                _second15) and value == _second15
+        except Exception:  # noqa: BLE001
+            _same15 = False
+        if not _same15:
+            disarm = pause = True
+            judge(name, _second15)
         judge(name, value)
     _restore_pin13(full=True)
     return (disarm, pause, risk_cap, pos_cap)
@@ -4162,6 +4267,61 @@ def _redact_encoded_label13(text: str) -> str:
     _restore_pin13()
     if not isinstance(text, str):
         return text
+    # Bare pass/pwd dress (config15a): pass.<value> /
+    # pwd|<value> / pass_rate=<secret> leaked whole;
+    # honest numeric counters stand.
+    _RESTORE15()
+    if _PASS15_JUDGE(text[:16384]):
+        def _pass15_sub(_m):
+            _val = _m.group(4).strip(
+                ".,;:()[]{}\"'<>")
+            if _val.casefold() in (
+                    "<redacted>", "[redacted]") or \
+                    re.fullmatch(
+                        r"[0-9]+(?:\.[0-9]+)?%?", _val) or \
+                    _val.casefold() in (
+                        "rate", "index", "count", "is",
+                        "was", "the", "only", "mode",
+                        "gate", "required", "none",
+                        "null", "true", "false", "word",
+                        "code", "threshold", "check",
+                        "status", "result", "value",
+                        "failed", "passed", "open",
+                        "closed", "demo", "live"):
+                return _m.group(0)
+            return _m.group(1) + _m.group(3) \
+                + "<redacted>"
+        text = re.sub(
+            r"(?i)(?<![A-Za-z0-9])"
+            r"((?:pass|pwd)(?:[_ ](rate|index|count))?)"
+            r"(\s*(?:is|was|are|were|[:=]|[.|/;])?\s*)"
+            r"(\S+)",
+            _pass15_sub, text)
+    # NATO/braille secret label (config15a): a spaced
+    # phonetic label ("papa alfa ... delta=<value>")
+    # leaked whole; the label judge saw only its last
+    # word.  A dressed head spelling a strong label
+    # redacts its value, honest heads stand.
+    for _sep15 in ("=", ":"):
+        if _sep15 not in text:
+            continue
+        _head15, _tail15 = text.split(_sep15, 1)
+        if len(_head15) > 512:
+            continue
+        if any(_compact14a(_r15) in (
+                "password", "passwd", "passphrase",
+                "secret", "token", "apikey", "privatekey",
+                "credential", "credentials", "otp",
+                "totp", "pin", "passcode", "iban", "cvv",
+                "cvc", "seedphrase", "mnemonic",
+                "recoveryphrase", "walletseed", "pwd")
+                for _r15 in _READINGS15_JUDGE(_head15)):
+            _rest15 = _tail15.lstrip()
+            _parts15 = _rest15.split(None, 1)
+            _suffix15 = (" " + _parts15[1]) \
+                if len(_parts15) > 1 else ""
+            return _head15 + _sep15 + "<redacted>" \
+                + _suffix15
     # New-alphabet secret dress (config14a): the whole
     # encoded assignment, or a dressed label before its
     # separator, redacts — the dress decodes straight
@@ -4205,8 +4365,16 @@ def _redact_encoded_label13(text: str) -> str:
               "pincode", "iban", "cookie")
 
     def _strong(label: str) -> bool:
+        # Chunked/NATO/braille label (config15a):
+        # cGFz_c3dv_cmQ==<value> leaked whole.
+        _dressed15 = _READINGS15_JUDGE(label) if (
+            any(c in label for c in "_./:;|")
+            or any("\u2800" <= c <= "\u28ff"
+                   for c in label)
+            or " " in label or "-" in label) else ()
         for cand in (label, *_variant_strings14(label),
-                     *_variant_strings14(label.upper())):
+                     *_variant_strings14(label.upper()),
+                     *_dressed15):
             squashed = _squash(cand)
             if squashed in strong \
                     or squashed.endswith(suffix):
@@ -4287,7 +4455,9 @@ def _make_restore14():
         "_squash", "_vocab_key", "defaults",
         "_clean_bool", "_clean_int", "LiveConfigStore",
         "_DISSENT15_JUDGE", "_READINGS15_JUDGE",
-        "_FORGED15_JUDGE", "_RESTORE15")
+        "_FORGED15_JUDGE", "_RESTORE15", "_PASS15_JUDGE",
+        "_CALLBACK_SNAP15", "_CALLBACK_RESTORE15",
+        "_callback_tampered15")
     funcs = tuple(
         (name, globals()[name],
          getattr(globals()[name], "__defaults__", None),

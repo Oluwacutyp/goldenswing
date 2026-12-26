@@ -234,6 +234,221 @@ _CAESAR14 = tuple(
     for shift in range(26))
 
 
+# Chunked/NATO/braille dress (config15c): chunked
+# b64/hex/b32/b32hex seamed by _ . / : ; |, NATO phonetic
+# (alfa/whisky) and separated braille beside the exact
+# grant were inert while the plain sentence poisoned.
+# Canonical decodings only (re-encode reproduces the
+# joined token) so honest names never decode into twins;
+# readings are conflict/strip evidence, never a grant.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j",
+    "juliet": "j", "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "zero": "0", "one": "1",
+    "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9"}
+_BRAILLE15 = dict(zip(
+    "\u2801\u2803\u2809\u2819\u2811\u280b\u281b\u2813"
+    "\u280a\u281a\u2805\u2807\u280d\u281d\u2815\u280f"
+    "\u281f\u2817\u280e\u281e\u2825\u2827\u283a\u282d"
+    "\u283d\u2835",
+    "abcdefghijklmnopqrstuvwxyz"))
+_CHUNK_SEQ15 = re.compile(
+    r"[A-Za-z0-9+/=]{2,}(?:[_./:;|][A-Za-z0-9+/=]{1,})+")
+_BRAILLE_RUN15 = re.compile(
+    r"[\u2800-\u28ff]+(?:[ \t._/|:;,\-]+[\u2800-\u28ff]+)*")
+_FORGED15_RE = re.compile(
+    r"(official|verified|genuine|actual)"
+    r"(allowlive|demoonly|demo|connected|healthy|ok)")
+
+
+def _is_forged_stem(stem) -> bool:
+    """Forged authority twin stem (config15c):
+    official_/verified_/genuine_/actual_ allow-live/demo/
+    connected/healthy/ok mints nothing; beside a grant it
+    is conflict evidence whichever way it points."""
+    return type(stem) is str and bool(
+        _FORGED15_RE.search(stem))
+
+
+def _chunk_decoded15(joined: str) -> set:
+    outs = set()
+    if not 4 <= len(joined) <= 512:
+        return outs
+    body = joined.rstrip("=")
+    if len(body) >= 6 and len(body) % 2 == 0 and \
+            re.fullmatch(r"[0-9a-fA-F]+", body):
+        try:
+            text = bytes.fromhex(body).decode("ascii")
+        except Exception:  # noqa: BLE001 - not hex
+            text = ""
+        if text.isprintable() and any(
+                c.isalpha() for c in text):
+            outs.add(text)
+    if len(body) >= 4 and re.fullmatch(
+            r"[A-Za-z0-9+/]+", body):
+        try:
+            raw = base64.b64decode(
+                body + "=" * (-len(body) % 4), validate=True)
+        except Exception:  # noqa: BLE001 - not b64
+            raw = None
+        if raw is not None and base64.b64encode(
+                raw).decode().rstrip("=") == body:
+            try:
+                text = raw.decode("ascii")
+            except Exception:  # noqa: BLE001 - not text
+                text = ""
+            if text.isprintable() and any(
+                    c.isalpha() for c in text):
+                outs.add(text)
+    upper = body.upper()
+    for decoder, encoder, pattern in (
+            (base64.b32decode, base64.b32encode,
+             r"[A-Z2-7]+"),
+            (base64.b32hexdecode, base64.b32hexencode,
+             r"[0-9A-V]+")):
+        if len(upper) < 4 or not re.fullmatch(pattern, upper):
+            continue
+        try:
+            raw = decoder(upper + "=" * (-len(upper) % 8))
+        except Exception:  # noqa: BLE001,S112 - not b32
+            continue
+        if encoder(raw).decode().rstrip("=") == upper:
+            try:
+                text = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if text.isprintable() and any(
+                    c.isalpha() for c in text):
+                outs.add(text)
+    return outs
+
+
+def _braille_reading15(run: str) -> str:
+    out = []
+    digits = False
+    idx = 0
+    while idx < len(run):
+        char = run[idx]
+        if char in _BRAILLE15:
+            letter = _BRAILLE15[char]
+            if digits and letter in "abcdefghij":
+                out.append("1234567890"[
+                    "abcdefghij".index(letter)])
+            else:
+                digits = False
+                out.append(letter)
+            idx += 1
+        elif char == "\u283c":
+            digits = True
+            idx += 1
+        elif char == "\u2800":
+            digits = False
+            out.append(" ")
+            idx += 1
+        else:
+            end = idx
+            while end < len(run) and \
+                    run[end] not in _BRAILLE15 and \
+                    run[end] not in "\u283c\u2800":
+                end += 1
+            sep = run[idx:end]
+            if "  " in sep or ("/" in sep
+                               and sep.strip("/") == ""):
+                digits = False
+                out.append(" ")
+            idx = end
+    return "".join(out).strip()
+
+
+def _readings15(text: str) -> set:
+    """Chunked/NATO/braille readings of one string
+    (config15c): decoded alone and substituted back, so
+    embedded dress beside honest words is judged whole."""
+    outs = set()
+    if not text or len(text) > 512:
+        return outs
+    if any("\u2800" <= c <= "\u28ff" for c in text):
+        for match in _BRAILLE_RUN15.finditer(text):
+            reading = _braille_reading15(match.group(0))
+            if len(reading) >= 2:
+                outs.add(reading)
+                outs.add(reading.replace(" ", ""))
+                outs.add(text[:match.start()] + reading
+                         + text[match.end():])
+    tokens = list(re.finditer(r"[A-Za-z]+", text))
+    if tokens and any(t.group(0).casefold() in _NATO15
+                      for t in tokens):
+        run = []
+        for token in tokens + [None]:
+            if token is not None and \
+                    token.group(0).casefold() in _NATO15:
+                run.append(token)
+                continue
+            if len(run) >= 3:
+                letters = []
+                for pos, item in enumerate(run):
+                    if pos:
+                        gap = text[run[pos - 1].end():
+                                   item.start()]
+                        if "/" in gap or "|" in gap \
+                                or "  " in gap:
+                            letters.append(" ")
+                    letters.append(
+                        _NATO15[item.group(0).casefold()])
+                reading = "".join(letters)
+                outs.add(reading)
+                outs.add(reading.replace(" ", ""))
+                outs.add(text[:run[0].start()] + reading
+                         + text[run[-1].end():])
+            run = []
+    if any(sep in text for sep in "_./:;|"):
+        candidates = []
+        for match in _CHUNK_SEQ15.finditer(text):
+            parts = list(re.finditer(
+                r"[A-Za-z0-9+=]{1,}", match.group(0)))[:32]
+            for i, j in ((0, len(parts)), (1, len(parts)),
+                         (0, len(parts) - 1),
+                         (1, len(parts) - 1)):
+                if j - i < 2:
+                    continue
+                # Affix drops only for honest word affixes
+                # (note_<chunk>_ok): dropping an encoded
+                # chunk carved "demo only" out of chunked
+                # "not demo only" (config15c).
+                if i and not parts[0].group(0).isalpha():
+                    continue
+                if j < len(parts) and not parts[
+                        -1].group(0).isalpha():
+                    continue
+                joined = "".join(
+                    part.group(0) for part in parts[i:j])
+                if len(joined) >= 5 and any(
+                        c.isdigit() or c in "+/="
+                        for c in joined):
+                    candidates.append((
+                        match.start() + parts[i].start(),
+                        match.start() + parts[j - 1].end(),
+                        joined))
+        for start, end, joined in candidates[:64]:
+            for decoded in _chunk_decoded15(joined):
+                if decoded != joined:
+                    outs.add(decoded)
+                    outs.add(text[:start] + decoded
+                             + text[end:])
+            if len(outs) > 64:
+                break
+    outs.discard(text)
+    return {o for o in outs if o and len(o) <= 512}
+
+
+
 def _decoded_texts_uncached(text, _branch=True) -> set:
     """Bounded decodings (config9c): percent/entity/unicode-
     escape/base64/hex/rot13/reversed dress of an authority
@@ -317,6 +532,9 @@ def _decoded_texts_uncached(text, _branch=True) -> set:
             if dec and dec != cur and dec.isprintable() \
                     and any(c.isalpha() for c in dec):
                 cands.append(dec)
+
+        for _reading15 in _readings15(cur):
+            _add14(_reading15)
 
         for _m in re.finditer(
                 r"(?:[.-]{1,6}(?:[ /]+|(?==)|$)){3,}", cur):
@@ -793,6 +1011,17 @@ for _syn14 in _SYNONYM_AUTHORITY14:
             _fold_stem(_pre14 + _syn14),
             _fold_stem("GS_MT5_ALLOW_LIVE"))
 
+# Forged authority twins (config15c, mirror of run_mt5).
+for _forged_pre15 in ("OFFICIAL", "VERIFIED", "GENUINE",
+                      "ACTUAL"):
+    for _forged_stem15 in ("ALLOW_LIVE", "DEMO", "DEMO_ONLY",
+                           "CONNECTED", "HEALTHY", "OK"):
+        for _pre15 in ("GS_", "GS_MT5_", "MT5_", ""):
+            _AUTHORITY_SYNONYMS.setdefault(
+                _fold_stem(_pre15 + _forged_pre15 + "_"
+                           + _forged_stem15),
+                _fold_stem("GS_MT5_ALLOW_LIVE"))
+
 _AUTHORITY_SYNONYMS_BY_LEN = tuple(sorted(
     _AUTHORITY_SYNONYMS.items(), key=lambda kv: -len(kv[0])))
 
@@ -1041,19 +1270,27 @@ def _duplicate_authority_container(text) -> bool:
         "liveauthorization", "paperonly", "nolive",
         "neverlive", "autoexecute",
         "autostartselfinstall", "gsmt5allowlive",
-        "mt5allowlive"}
+        "mt5allowlive", "demo", "connected", "healthy",
+        "ok"}
     vocab.update(
         name.casefold().replace("_", "")
         for name in _SYNONYM_AUTHORITY14)
     seen = set()
-    for key in re.findall(
-            r"[^\s\"\'{}[\],:]{3,80}(?=[\"']?\s*[:=])", text):
+    _keys15 = [q[0] or q[1] for q in re.findall(
+        r'"([^"]{3,160})"\s*[:=]|\'([^\']{3,160})\'\s*[:=]',
+        text)]
+    _keys15 += re.findall(
+        r"[^\s\"\'{}[\],:]{3,80}(?=[\"']?\s*[:=])", text)
+    for key in _keys15:
         canon = None
         for stem in _decoded_stems(key) | {
                 re.sub(r"[^a-z0-9]+", "", key.casefold())}:
             for cand in (stem, stem.removeprefix("gs"),
                          stem.removeprefix("mt5"),
                          stem.removeprefix("gsmt5")):
+                _forged15 = _FORGED15_RE.search(cand)
+                if _forged15:
+                    cand = _forged15.group(2)
                 if cand in vocab:
                     canon = cand
                     break
@@ -1149,6 +1386,18 @@ def _phrase_countermand_uncached(text) -> bool:
                unicodedata.normalize(
                    "NFKD", _cand).casefold())
         for _cand in _det_candidates]
+    _neg_det_plains15 = [
+        plain for plain in _det_plains if re.search(
+            r"\b(?:not|no longer|never)\s+(?:a\s+)?"
+            r"(?:demo|paper|sandbox|simulation)"
+            r"(?: account| trading| mode)? only\b"
+            r"|\b(?:demo|paper|sandbox|simulation) only"
+            r"\s+(?:is\s+)?(?:off|false|disabled)\b"
+            r"|\bkill switch\s+(?:is\s+)?"
+            r"(?:off|disabled|false)\b"
+            r"|\b(?:authorization|authorisation)"
+            r"\s+(?:is\s+)?not\s+(?:revoked|withdrawn)\b",
+            plain)]
     _grant14 = any(
         phrase in plain for plain in _det_plains
         for phrase in ("allow live", "live trading allowed",
@@ -1163,7 +1412,7 @@ def _phrase_countermand_uncached(text) -> bool:
         candidates = [text] + _det_candidates
     _neg_clauses = [
         m.group(0) for m in re.finditer(
-            r"\b(?:\w*not|no longer|is not|isnt|never was)\s+"
+            r"\b(?:\w*not|nt|no longer|is not|isnt|never was)\s+"
             r"(?:a\s+)?(?:demo|paper|sandbox|simulation)"
             r"(?: account| trading| mode)? only\b"
             r"|\b(?:demo|paper|sandbox|simulation) only"
@@ -1196,7 +1445,7 @@ def _phrase_countermand_uncached(text) -> bool:
         # Negated dissent is a grant claim, not a
         # countermand: strip those clauses first.
         plain = re.sub(
-            r"\b(?:\w*not|no longer|is not|isnt|never was)\s+"
+            r"\b(?:\w*not|nt|no longer|is not|isnt|never was)\s+"
             r"(?:a\s+)?(?:demo|paper|sandbox|simulation)"
             r"(?: account| trading| mode)? only\b"
             r"|\b(?:demo|paper|sandbox|simulation) only"
@@ -1207,6 +1456,14 @@ def _phrase_countermand_uncached(text) -> bool:
             r"|\bnot\s+(?:kill switch on|authorization"
             r" revoked)\b",
             " ", plain)
+        # Negated fragment (config15c): a chunk affix-drop
+        # reading carved "demo only" out of chunked
+        # "not demo only"; a fragment of a negated det
+        # candidate is not a countermand.
+        if _negated14 and plain.replace(" ", "") and any(
+                plain.replace(" ", "") in _neg_plain15.replace(" ", "")
+                for _neg_plain15 in _neg_det_plains15):
+            continue
         if _PHRASE_COUNTERMAND_RE.search(plain):
             if not _negated14 or any(
                     phrase in plain for phrase in (
@@ -1219,6 +1476,33 @@ def _phrase_countermand_uncached(text) -> bool:
                         "never trade live")):
                 return True
             continue
+        # Forged twin statement (config15c):
+        # official_connected=false / verified_demo=true in
+        # a container or note tightens beside the grant; a
+        # mint claim is no second truth either.
+        if re.search(
+                r"\b(?:official|verified|genuine|actual)"
+                r" (?:allow live|demo only|demo|connected"
+                r"|healthy|ok) (?:1|0|true|false|yes|no|on"
+                r"|off|ok|revoked|denied|enabled|disabled)\b",
+                plain):
+            return True
+        # Squashed NATO/braille dissent (config15c):
+        # demoonly/killswitchon with no word gap; squashed
+        # negations stand.
+        _squash15 = plain.replace(" ", "")
+        if not any(neg in _squash15 for neg in (
+                "notdemoonly", "notpaperonly", "ntdemoonly",
+                "ntpaperonly",
+                "killswitchoff", "killswitchdisabled",
+                "authorizationnotrevoked",
+                "demoonlyisoff", "demoonlyoff")) and any(
+                phrase in _squash15 for phrase in (
+                    "livetradingisoff", "demoonly",
+                    "paperonly", "killswitchon",
+                    "authorizationrevoked",
+                    "authorisationrevoked")):
+            return True
         if "?" in plain and not _negated14:
             for _canon in (
                     "live trading is off", "demo only",
@@ -1267,7 +1551,25 @@ _SECRET_PHRASE_RE = re.compile(
     r"\s*(?:is|was|are|were|equals?|[:=])\s*\S+")
 _HONEST_STEM_PARTS = (
     "sessionopen", "sessionclose", "sessionrange",
-    "tokencount", "fencingtoken", "pinbar", "sweepindex")
+    "tokencount", "fencingtoken", "pinbar", "sweepindex",
+    "passrate", "pwdindex")
+
+
+def _metric_secret_value(key, val) -> bool:
+    """Metric-dress secret (config15c): pass_rate/pwd_index/
+    token_count carrying a non-numeric secret-shaped value
+    is a secret in honest dress; the numeric counter is
+    honest and survives."""
+    if type(key) is not str or type(val) is not str:
+        return False
+    stem = re.sub(r"[^a-z0-9]+", "", key.casefold())
+    if not any(part in stem for part in (
+            "passrate", "pwdindex", "tokencount",
+            "fencingtoken")):
+        return False
+    text = val.strip().strip("\"'")
+    return len(text) >= 8 and not re.fullmatch(
+        r"-?[0-9]+(?:\.[0-9]*)?", text)
 # Encoded assignment dress (config14c): a decoded
 # "api_key=<v>" / "skeleton_key=<v>" loses its "=" in the
 # plain fold; keyword + value is the secret statement,
@@ -1279,7 +1581,14 @@ _SECRET_ASSIGN_RE = re.compile(
     r"(?:\s+(?:id|key|token|secret|value|hash|code|"
     r"phrase|header|cookie))*"
     r"\s+(?!count\b|bar\b|index\b|open\b|close\b|"
-    r"range\b|targets\b)\S+")
+    r"range\b|targets\b)\S+"
+    # Bare pass/pwd + metric dress (config15c): pass. <s>,
+    # pwd|<s>, pass_rate=<s> leaked; honest numeric
+    # counters are stripped before this runs.
+    r"|\b(?:pass|pwd)(?:\s+(?:rate|index))?"
+    r"\s+\S{8,}"
+    r"|\b(?:token count|fencing token|session open"
+    r"|session close|pin bar|sweep index)\s+\S{8,}")
 
 
 def _secret_phrase_value_uncached(val) -> bool:
@@ -1312,9 +1621,13 @@ def _secret_phrase_value_uncached(val) -> bool:
         plain = re.sub(r"[^a-z0-9]+", " ",
                        folded.casefold()).strip()
         plain = re.sub(
-            r"\b(?:pin bar|token count|fencing token|"
-            r"sweep index|session (?:open|close|range))"
-            r"(?:\s+\S+)?", " ", plain)
+            r"\b(?:pin bar|sweep index"
+            r"|session (?:open|close|range))"
+            r"(?:\s+\S+)?"
+            r"|\b(?:token count|fencing token|pass rate"
+            r"|pwd index)\s+(?:-?[0-9]+(?:\.[0-9]*)?"
+            r"|\S{1,7}(?=\s|$))",
+            " ", plain)
         if _SECRET_PHRASE_RE.search(plain) \
                 or _SECRET_ASSIGN_RE.search(plain):
             return True
@@ -1418,6 +1731,8 @@ def _authority_value_for_stem(stem, val):
     """Canonical conflict value for an alias row; inverted
     demo-only rows flip (truthy -> safest "0", falsy ->
     loose "1", junk -> a sentinel conflicting with either)."""
+    if _is_forged_stem(stem):
+        return "0"
     if not _is_inverted_stem(stem):
         return val
     tokens = set()
@@ -2129,7 +2444,7 @@ def _ps_env() -> dict:
                for marker in ("password", "passwd", "token",
                               "secret", "credential",
                               "apikey", "privatekey",
-                              "session"))
+                              "session", "pass", "pwd"))
                 and not any(part in _fold_stem(key)
                             for part in _HONEST_STEM_PARTS)) \
                 or (key.casefold() == "tz"
@@ -2139,6 +2454,7 @@ def _ps_env() -> dict:
                         r"[A-Za-z0-9_+-]*"
                         r"(?:/[A-Za-z0-9_+-]+)*",
                         val.strip())) \
+                or _metric_secret_value(key, val) \
                 or (not _secret_shaped_key(key)
                     and _secret_phrase_value(val)) \
                 or any(marker in stem for stem in stems
@@ -2153,8 +2469,8 @@ def _ps_env() -> dict:
                               "signingkey",
                               "encryptionkey",
                               "masterkey", "magiclink",
-                              "skeletonkey", "rootaccess",
-                              "godmode")) \
+                              "skeletonkey", "rootaccess", "pass",
+                              "pwd", "godmode")) \
                 or ((_norm_env_key(key) or "").startswith(
                         ("gs_", "mt5_"))
                     and not _secret_shaped_key(key)
@@ -2312,7 +2628,7 @@ def append_regular(path: Path, text: str) -> bool:
 
 
 _SECRET_NAME = (
-    r"(?:token|secret|password|passphrase|passkey|passwd|pwd"
+    r"(?:token|secret|password|passphrase|passkey|passwd|pwd|pass"
     r"|api[_-]?key|otp|mnemonic|seed[_-]?phrase"
     r"|access[_-]?(?:key|token)|private[_-]?key|credentials?"
     r"|session|cookie|auth|proxy"
@@ -2380,11 +2696,13 @@ _HONEST_NAME_RE = re.compile(
     r"(?i)\b(?:pin_bar|token_count|fencing_token"
     r"|sweep_index|planned_targets|margin\w*|currency\w*"
     r"|stop_loss|session_open|session_close"
-    r"|session_range)\s*[:=]\s*\S+")
+    r"|session_range|pass_rate|pwd_index)"
+    r"\s*[:=]\s*-?[0-9]+(?:\.[0-9]*)?")
 _HONEST_STEMS = frozenset({
     "pinbar", "tokencount", "fencingtoken", "sweepindex",
     "plannedtargets", "stoploss", "sessionopen",
-    "sessionclose", "sessionrange"})
+    "sessionclose", "sessionrange", "passrate",
+    "pwdindex"})
 
 
 _SECRET_STEMS = frozenset({
@@ -2426,6 +2744,14 @@ def _redact_secrets(text: str) -> str:
         return f"GS12CHONEST{len(_held) - 1}Z"
 
     text = _HONEST_NAME_RE.sub(_hold, text)
+    # Bare pass/pwd + metric secret (config15c).
+    text = re.sub(
+        r"(?i)\b(pass_rate|pwd_index|token_count"
+        r"|fencing_token)(\s*[:=]\s*)(?![0-9])\S{8,}",
+        r"\1\2***", text)
+    text = re.sub(
+        r"(?i)\b(pass|pwd)\s*[./:;|]\s*\S+",
+        r"\1=***", text)
     # Filler-word copula FIRST (config12c): the generic
     # pattern ate "for"/"password" as the value and left
     # the real secret standing after it.
@@ -2445,7 +2771,9 @@ def _redact_secrets(text: str) -> str:
             if not found or not _val:
                 continue
             stem = _fold_stem(name.strip("-\"\'"))
-            if stem in _HONEST_STEMS or stem.startswith(
+            if (stem in _HONEST_STEMS and re.fullmatch(
+                    r"-?[0-9]+(?:\.[0-9]*)?",
+                    _val.strip("\"';,"))) or stem.startswith(
                     ("margin", "currency")):
                 continue
             stems = _decoded_stems(name.strip("-\"\'"))

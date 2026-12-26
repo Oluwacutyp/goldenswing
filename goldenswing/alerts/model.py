@@ -1042,12 +1042,12 @@ def _redact_alert_secrets_inner(text: str, _labels=_SECRET_LABELS,
             text.strip()):
         return text
     text = re.sub(
-        r"(?i)\b(pass_rate|pwd_index|token_count)"
+        r"(?i)\b((?:[a-z]+_)?(?:pass_rate|pwd_index|token_count))"
         r"(\s*[:=]\s*)(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
         r"[^\s\"',}()\[\]<>]{4,}",
         r"\1\2<redacted>", text)
     text = re.sub(
-        r"(?i)\b(pass|pwd)(\s*[.|/:;]\s*)"
+        r"(?i)\b((?:[a-z]+_)?(?:pass|pwd))(\s*[.|/:;]\s*)"
         r"(?=[^\s\"',}()\[\]<>]*\d)"
         r"[^\s\"',}()\[\]<>]{6,}",
         r"\1\2<redacted>", text)

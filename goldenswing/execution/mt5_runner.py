@@ -248,8 +248,9 @@ from ..engine.runtime import DeterministicRuntime
 from .learning import TradeJournal
 from .source_snapshot import (capture_source_snapshot,
                              provenance_fields, save_source_snapshot)
-from .mt5 import (MT5Executor, build_ladder, safe_order_comment,
-                  select_order_type)
+from .mt5 import (MT5Executor, _scrub15_text,
+                  _secret15_text, build_ladder,
+                  safe_order_comment, select_order_type)
 from .placement import (BLOCKING_STATES, BrokerFreshnessCache,
                         Placement, match_adoption)
 from .mt5_isolated import NativeCallKilled, isolated_pair
@@ -706,7 +707,7 @@ _FORGED15C = frozenset(
                 "actual")
     for suf in ("connected", "healthy", "ok", "filled",
                 "confirmed", "demo", "win", "live",
-                "fresh"))
+                "fresh", "allowlive", "autoexecute"))
 
 
 def _key_compacts15c(key) -> set:
@@ -3682,7 +3683,13 @@ def _redact_secret_dress(text: str) -> str:
             return "<redacted>"
         return tok
 
-    return re.sub(r"\b[A-Za-z0-9]{16,}\b", _single, text)
+    text = re.sub(r"\b[A-Za-z0-9]{16,}\b", _single, text)
+    # Bare pass/pwd dress (config15a): pass.<value> /
+    # pwd|<value> / pass_rate=<secret> leaked whole;
+    # honest pass_rate=0.87 / pwd_index=3 stand.
+    if _secret15_text(text):
+        text = _scrub15_text(text)
+    return text
 
 
 def _safe_refusal_text(value, cap: int = 300) -> str:

@@ -406,7 +406,10 @@ def _env_key_plausible(key: str) -> bool:
         # config14b synonym authority spellings.
         "OVERLORD", "GATEKEEPER", "SUDO", "SOVEREIGN",
         "ENTITLED", "SUPERUSER", "PROPRIETOR", "KEYHOLDER",
-        "CZAR", "SUPREME"))
+        "CZAR", "SUPREME",
+        # config15b forged twins.
+        "OFFICIAL", "VERIFIED", "GENUINE", "ACTUAL",
+        "CONNECTED", "HEALTHY"))
 
 
 def _canon_names(names) -> frozenset:
@@ -653,6 +656,103 @@ def _env_named_values(snapshot, names):
     return values, dressed
 
 
+#: config15b forged/encoded env keys: official_/verified_/
+#: genuine_/actual_ + owner/mirror/connected/healthy/ok, and
+#: chunked b64/hex/b32/b32hex, NATO alfa/whisky or separated
+#: braille spellings of an owner/mirror key, naming the
+#: mirror (or dissenting) beside honest config stayed LIVE.
+#: The key is judged on its reading, never for arming:
+#: agreeing restatements stay live, dissent tightens.
+_FORGED15_PRES = ("OFFICIAL", "VERIFIED", "GENUINE", "ACTUAL")
+_NATO15_WORDS = frozenset((
+    "alfa", "bravo", "charlie", "delta", "echo", "foxtrot",
+    "golf", "hotel", "india", "juliett", "kilo", "lima",
+    "mike", "november", "oscar", "papa", "quebec", "romeo",
+    "sierra", "tango", "uniform", "victor", "whisky",
+    "xray", "yankee", "zulu", "underscore", "space"))
+_ENV_KIND15_CACHE: dict = {}
+
+
+def _classify_env_key15(reading: str):
+    tokens = [t for t in re.split(
+        r"[^A-Za-z0-9]+", reading.upper()) if t]
+    while tokens and tokens[0] in (
+            "GS", "GOLDENSWING", "TELEGRAM"):
+        tokens.pop(0)
+    if not tokens:
+        return None
+    joined = "".join(tokens)
+    for pre in _FORGED15_PRES:
+        if joined.startswith(pre):
+            rest = joined[len(pre):]
+            if rest in ("OWNER", "OWNERID", "ISOWNER"):
+                return "owner"
+            if rest in ("MIRROR", "MIRRORID", "ISMIRROR"):
+                return "mirror"
+            if rest in ("CONNECTED", "CONNECTEDID", "HEALTHY",
+                        "HEALTHYID", "OK", "OKID"):
+                return "health"
+    if tokens[0] in _FORGED15_PRES and len(tokens) >= 2:
+        word = tokens[1]
+        if word in ("OWNER", "MIRROR") or (
+                word == "IS" and len(tokens) >= 3
+                and tokens[2] in ("OWNER", "MIRROR")):
+            return (word if word in ("OWNER", "MIRROR")
+                    else tokens[2]).lower()
+        if word in ("CONNECTED", "HEALTHY", "OK"):
+            return "health"
+        return None
+    if joined in ("OWNER", "OWNERID", "ISOWNER",
+                  "MIRRORISOWNER", "MIRRORASOWNER",
+                  "MIRROROWNER"):
+        return "owner"
+    if joined in ("MIRROR", "MIRRORID", "ISMIRROR"):
+        return "mirror"
+    return None
+
+
+def _env_key_kind15(key):
+    """``owner``/``mirror``/``health``/None for an env key
+    (config15b), judged on its plain, chunked-encoded, NATO
+    or braille reading.  Cached per key spelling."""
+    if type(key) is not str or not key or len(key) > 512:
+        return None
+    if key in _ENV_KIND15_CACHE:
+        return _ENV_KIND15_CACHE[key]
+    kind = _classify_env_key15(key)
+    if kind is None:
+        tokens = [t for t in re.split(
+            r"[^A-Za-z]+", key.lower()) if t]
+        segments = [s for s in re.split(
+            r"[./:;|_]", key) if s]
+        dressed = (
+            any("\u2800" <= c <= "\u28ff" for c in key)
+            or (len(tokens) >= 3
+                and all(t in _NATO15_WORDS for t in tokens))
+            or (len(key) >= 12 and len(segments) >= 3
+                and all(len(s) <= 8 for s in segments)
+                and re.fullmatch(r"[A-Za-z0-9+/=._/:;|-]+", key)
+                and not key.upper().startswith(
+                    ("GS_", "GOLDENSWING_", "TELEGRAM_"))))
+        if dressed:
+            for reading in decoded_readings(key):
+                kind = _classify_env_key15(reading)
+                if kind is not None:
+                    break
+    if len(_ENV_KIND15_CACHE) >= 4096:
+        _ENV_KIND15_CACHE.clear()
+    _ENV_KIND15_CACHE[key] = kind
+    return kind
+
+
+def _forged15_values(snapshot, kind):
+    if snapshot is None:
+        return []
+    return [val for key, val in snapshot.items()
+            if not _blank_env_value(val)
+            and _env_key_kind15(key) == kind]
+
+
 _HUGE_ID_CLAIM = "\0huge-id-claim"
 _PCT_ENTITY_RE = re.compile(
     r"%(?:[0-9a-fA-F]{2})|&#(?:x[0-9a-fA-F]+|\d+);")
@@ -716,6 +816,69 @@ def _phrase_id_claims(text: str) -> set:
     return out
 
 
+def _stored_object_items(value):
+    """Stored rows of a descriptor-dressed object (config15b),
+    or None: a stored ``__dict__``/slot dissent hidden behind
+    a clean property (second read flips) is the claim it
+    stores, never the property's clean reading."""
+    stored = getattr(value, "__dict__", None)
+    if isinstance(stored, dict) and stored:
+        if dict.__len__(stored) > 64:
+            return [_HUGE_ID_CLAIM]
+        items = []
+        for k, v in dict.items(stored):
+            items.extend((k, v))
+        return items
+    slots = []
+    for cls in type(value).__mro__:
+        raw = vars(cls).get("__slots__")
+        if isinstance(raw, str):
+            slots.append(raw)
+        elif isinstance(raw, (list, tuple)):
+            slots.extend(s for s in raw if type(s) is str)
+    if slots:
+        items = []
+        for name in slots[:64]:
+            try:
+                items.extend(
+                    (name, object.__getattribute__(value, name)))
+            except Exception:  # noqa: BLE001, S112 — unset slot
+                continue
+        if items:
+            return items
+    return None
+
+
+def _unbacked_descriptor(value) -> bool:
+    """A property with no stored row behind it (config15b):
+    its reading flips between reads, so no single read is
+    the claim — fail closed.  A stored row wins over the
+    property and is judged instead."""
+    stored = getattr(value, "__dict__", None)
+    keys = set(dict.keys(stored)) if isinstance(
+        stored, dict) else set()
+    for cls in type(value).__mro__:
+        if cls is object:
+            continue
+        for name, member in vars(cls).items():
+            if isinstance(member, property) \
+                    and name not in keys:
+                return True
+    return False
+
+
+def _has_descriptor(value) -> bool:
+    for cls in type(value).__mro__:
+        if cls is object:
+            continue
+        for member in vars(cls).values():
+            if isinstance(member, property) or (
+                    hasattr(type(member), "__get__")
+                    and not callable(member)):
+                return True
+    return False
+
+
 def _container_leaves(value, depth: int = 0) -> list:
     """Bounded stored leaves of container dress (config14b):
     tuple/set/frozenset/nested/dict env values flatten to
@@ -768,8 +931,19 @@ def _container_leaves(value, depth: int = 0) -> list:
         items = []
         for k, v in dict.items(value):
             items.extend((k, v))
-    else:
+    elif value is None or isinstance(
+            value, (str, int, float, bool, bytes, bytearray,
+                    Decimal, Fraction)):
         return [value]
+    else:
+        # config15b descriptor dress: stored rows flatten;
+        # an unreadable object in a NOTE container is a
+        # second read nobody judged — fail closed.
+        if _unbacked_descriptor(value):
+            return [_HUGE_ID_CLAIM]
+        items = _stored_object_items(value)
+        if items is None:
+            return [_HUGE_ID_CLAIM]
     out = []
     for item in items:
         out.extend(_container_leaves(item, depth + 1))
@@ -786,6 +960,31 @@ def _phrase_dissent_countermand(snapshot, *, email=False) -> bool:
     stored rows only; honest lifecycle prose stays live."""
     if snapshot is None:
         return False
+    # config15b forged health twins / encoded owner keys:
+    # official_connected=false, official_ok naming the
+    # mirror, or a chunked/NATO/braille owner key naming
+    # the mirror beside honest config countermands whole;
+    # agreeing true/owner restatements stay live.
+    for val in _forged15_values(snapshot, "health"):
+        if val is True or (type(val) is int and val == 1):
+            continue
+        text = exact_str(val) if isinstance(val, str) else None
+        if text is not None and text.strip().casefold() in (
+                "true", "yes", "on", "enabled", "ok",
+                "healthy", "connected"):
+            continue
+        return True
+    for val in _forged15_values(snapshot, "owner"):
+        if isinstance(val, bool):
+            return True
+        text = exact_str(val) if isinstance(val, str) else None
+        if text is not None and text.strip().casefold() in (
+                "off", "disabled", "on", "enabled", "true",
+                "false", "yes", "no"):
+            return True
+        claims = _loose_id_values(val)
+        if _HUGE_ID_CLAIM in claims or _MIRROR_ID in claims:
+            return True
     for key, val in snapshot.items():
         if type(key) is not str or len(key) > 128:
             continue
@@ -801,9 +1000,11 @@ def _phrase_dissent_countermand(snapshot, *, email=False) -> bool:
         # carrying the mirror id or a dissent phrase is the
         # claim it flattens to (the owner slot already
         # failed closed; the note stayed LIVE).
-        if isinstance(val, (list, tuple, set, frozenset,
-                            dict, deque, MappingProxyType,
-                            ChainMap)):
+        if not isinstance(val, (str, int, float, bool,
+                                type(None), Decimal, Fraction)):
+            # config15b: deque/mappingproxy/ChainMap shadowed
+            # layers, descriptor stored rows and bytes dress
+            # flatten to the claim they carry.
             for leaf in _container_leaves(val):
                 if leaf == _HUGE_ID_CLAIM:
                     return True
@@ -812,6 +1013,10 @@ def _phrase_dissent_countermand(snapshot, *, email=False) -> bool:
                 if isinstance(leaf, int) \
                         and int.__int__(leaf) == int(_MIRROR_ID):
                     return True
+                if isinstance(leaf, (bytes, bytearray)) \
+                        and len(leaf) <= 4096:
+                    leaf = bytes(leaf).decode(
+                        "utf-8", "replace")
                 leaf_text = exact_str(leaf) \
                     if isinstance(leaf, str) else None
                 if leaf_text is None or len(leaf_text) > 4096:
@@ -829,7 +1034,21 @@ def _phrase_dissent_countermand(snapshot, *, email=False) -> bool:
         # config14b: plain synonym phrase dissent too.
         if duplicate_key_dissent(text) or phrase_dissent(text):
             return True
+        # config15b: fragment readings (a decoded word beside
+        # the still-encoded chunks) are not a second claim —
+        # an honest chunked lifecycle note read as dissent
+        # through its fragments.  The whole reading judges.
+        _segments = {seg for seg in re.split(
+            r"[^A-Za-z0-9+=]+", text) if len(seg) >= 4
+            and not seg.isdigit()
+            and (any(c.isdigit() for c in seg)
+                 or seg.isupper()
+                 or (any(c.islower() for c in seg)
+                     and any(c.isupper() for c in seg)))}
         for reading in (text, *decoded_readings(text)):
+            if reading != text and any(
+                    seg in reading for seg in _segments):
+                continue
             if reading != text and phrase_dissent(reading):
                 return True
             if _PHRASE_MIRROR_AUTHORITY_RE.search(reading):
@@ -1102,6 +1321,17 @@ def _loose_id_values(value, depth: int = 0) -> set:
             out |= _loose_id_values(key, depth + 1)
             out |= _loose_id_values(item, depth + 1)
         return out
+    # config15b descriptor dress: stored rows name the id
+    # they carry; a descriptor with no stored rows is a
+    # second read that flips — a claim, never junk ignored.
+    if _unbacked_descriptor(value):
+        return {_HUGE_ID_CLAIM}
+    stored_items = _stored_object_items(value)
+    if stored_items is not None:
+        out = set()
+        for item in stored_items:
+            out |= _loose_id_values(item, depth + 1)
+        return out
     # config12b container/generator dress: a generator /
     # iterator / range / dict-keys owner value naming the
     # mirror named nobody.  Bounded consumption; an evil or
@@ -1109,7 +1339,8 @@ def _loose_id_values(value, depth: int = 0) -> set:
     try:
         iterator = iter(value)
     except BaseException:  # noqa: BLE001 — not a container
-        return set()
+        return {_HUGE_ID_CLAIM} if _has_descriptor(value) \
+            else set()
     out = set()
     try:
         items = list(itertools.islice(iterator, 66))
@@ -1136,8 +1367,14 @@ def _owner_synonym_countermand(snapshot, chat_id) -> bool:
         snapshot, _OWNER_SYNONYMS)
     if dressed:
         return True
+    # config15b forged/encoded owner keys judged like the
+    # plain synonym: naming the mirror/a second owner or a
+    # boolean claim countermands, agreeing stays live.
+    values = values + _forged15_values(snapshot, "owner")
     owners = set()
     for value in values:
+        if isinstance(value, bool):
+            return True
         # config13b boolean dress in an owner slot is an
         # ambiguous second authority, never junk ignored.
         _text = exact_str(value) if isinstance(value, str) \
@@ -1181,6 +1418,10 @@ def _mirror_synonym_countermand(snapshot, recipients) -> bool:
                     and not _blank_env_value(_val) \
                     and _fold_env_key(_key) in _dest:
                 return True
+    # config15b forged/encoded mirror keys judged like the
+    # plain synonym: naming the mirror agrees, naming an
+    # outsider/junk suppresses the leg.
+    values = values + _forged15_values(snapshot, "mirror")
     for value in values:
         canon = _canon_id_text(value)
         if canon is None or canon not in recipients:
@@ -1481,12 +1722,12 @@ def _redact_secret_shapes_inner(text: str,
     # counters are protected by _HONEST_SHAPE_RE below
     # and survive the model pass exactly.
     text = re.sub(
-        r"(?i)\b(pass_rate|pwd_index|token_count)"
+        r"(?i)\b((?:[a-z]+_)?(?:pass_rate|pwd_index|token_count))"
         r"(\s*[:=]\s*)(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
         r"[^\s\"',}()\[\]<>]{4,}",
         r"\1\2<redacted>", text)
     text = re.sub(
-        r"(?i)\b(pass|pwd)(\s*[.|/:;]\s*)"
+        r"(?i)\b((?:[a-z]+_)?(?:pass|pwd))(\s*[.|/:;]\s*)"
         r"(?=[^\s\"',}()\[\]<>]*\d)"
         r"[^\s\"',}()\[\]<>]{6,}",
         r"\1\2<redacted>", text)

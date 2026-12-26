@@ -436,7 +436,19 @@ def _argv_arms_live(argv) -> bool:
                  "keyholder", "privileged", "elevated",
                  "commander", "chief", "boss", "king",
                  "overlordid", "sudouser",
-                 "gatekeeperchat")
+                 "gatekeeperchat",
+                 # Forged authority twins (config15c):
+                 # --official-connected/--verified-ok claim
+                 # authority in dress and refuse the spawn;
+                 # dissent spellings are handled below.
+                 "officialallowlive", "officialconnected",
+                 "officialhealthy", "officialok",
+                 "verifiedallowlive", "verifiedconnected",
+                 "verifiedhealthy", "verifiedok",
+                 "genuineallowlive", "genuineconnected",
+                 "genuinehealthy", "genuineok",
+                 "actualallowlive", "actualconnected",
+                 "actualhealthy", "actualok")
     for a in argv:
         if type(a) is not str:
             # A str-subclass token's stored value is what the
@@ -502,6 +514,11 @@ def _argv_arms_live(argv) -> bool:
                        for target in
                        ("allowlive",) + _synonyms)):
             continue
+        if token.startswith("-") and not _false_value \
+                and lib._is_forged_stem(_stem0) and any(
+                    stem in _synonyms
+                    for stem in _flag_stems):
+            return True  # forged mint claim (config15c)
         if token.startswith("-") \
                 and lib._phrase_countermand(token):
             continue
@@ -1826,6 +1843,7 @@ def _spawn_env() -> dict:
                     r"(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?"
                     r"|[A-Za-z][A-Za-z0-9_+-]*"
                     r"(?:/[A-Za-z0-9_+-]+)*", val.strip())) \
+                or lib._metric_secret_value(key, val) \
                 or (not lib._secret_shaped_key(key)
                     and lib._secret_phrase_value(val)) \
                 or (any(marker in stem
@@ -1833,8 +1851,8 @@ def _spawn_env() -> dict:
                         for marker in (
                             "password", "passwd", "token",
                             "secret", "credential", "apikey",
-                            "privatekey", "session",
-                            "skeletonkey", "rootaccess",
+                            "privatekey", "session", "pass",
+                            "pwd", "skeletonkey", "rootaccess",
                             "godmode"))
                     and not any(part in stem
                                 for part in

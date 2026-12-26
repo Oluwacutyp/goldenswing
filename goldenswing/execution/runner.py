@@ -67,8 +67,9 @@ from .manager import ExitStepper
 from .mt5 import MT5Executor, MT5Unavailable
 from .paper import CloseRecord, PaperExecutor
 from .mt5_config import (_encoded_scalar, _encoded_variants,
-                         _phrase_in_value, _restore_pin13,
-                         _secret_shaped, _twin_dissent13)
+                         _gate_twins14, _phrase_in_value,
+                         _restore_pin13, _secret_shaped,
+                         _twin_dissent13)
 from .risk import RiskConfig, RiskGuards, gold_spec
 from ..state_io import validate_state_path
 
@@ -2792,16 +2793,10 @@ class RunnerConfig:
                 # a contradictory lot/risk/account claim
                 # disarms like a halt twin, never stays
                 # armed beside fixed_lots/risk_pct.
-                _is_size, _size_bad = _sizing_extra14(
-                    _key, self.__dict__[_key],
-                    _entry.get("fixed_lots"),
-                    _entry.get("risk_pct"))
-                if _is_size:
-                    if _size_bad:
-                        _twin_halt = True
-                    del self.__dict__[_key]
-                    _entry.pop(_key, None)
-                    continue
+                # Twin judge first (config15a): a forged
+                # official_demo/official_connected extra
+                # read as an agreeing sizing extra and was
+                # stripped unjudged beside auto_execute.
                 _dis, _pause, _rcap, _pcap = _twin_dissent13(
                     _key, self.__dict__[_key])
                 if _dis or _rcap is not None:
@@ -2811,6 +2806,16 @@ class RunnerConfig:
                         _twin_risk_cap = _rcap \
                             if _twin_risk_cap is None \
                             else min(_twin_risk_cap, _rcap)
+                    del self.__dict__[_key]
+                    _entry.pop(_key, None)
+                    continue
+                _is_size, _size_bad = _sizing_extra14(
+                    _key, self.__dict__[_key],
+                    _entry.get("fixed_lots"),
+                    _entry.get("risk_pct"))
+                if _is_size:
+                    if _size_bad:
+                        _twin_halt = True
                     del self.__dict__[_key]
                     _entry.pop(_key, None)
                     continue
@@ -2844,6 +2849,25 @@ class RunnerConfig:
                     _twin_halt = True
                 del self.__dict__[_key]
                 _entry.pop(_key, None)
+        # Descriptor/__getattr__ gate twins (config15a):
+        # a subclass official_healthy/official_ok/
+        # official_allow_live descriptor or __getattr__
+        # mint beside auto_execute stayed armed because
+        # validate scanned only instance extras and
+        # sizing descriptors.  demo_only=False: a demo
+        # twin agrees with paper auto-execute.
+        _g_dis, _g_pause, _g_rcap, _g_pcap = \
+            _gate_twins14(
+                self,
+                field_names=tuple(
+                    self.__dataclass_fields__),
+                base=RunnerConfig, demo_only=False)
+        if _g_dis or _g_pause:
+            _twin_halt = True
+        if _g_rcap is not None:
+            _twin_risk_cap = _g_rcap \
+                if _twin_risk_cap is None \
+                else min(_twin_risk_cap, _g_rcap)
         # Class-descriptor sizing dissent (sizing15c): a
         # subclass lot_size / official_lots property beside
         # fixed_lots stayed armed because validate only

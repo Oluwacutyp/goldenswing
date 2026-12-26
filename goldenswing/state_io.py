@@ -1290,7 +1290,11 @@ _FORGED15 = frozenset(
                 "actual")
     for suf in ("connected", "healthy", "ok", "filled",
                 "confirmed", "demo", "win", "live",
-                "fresh", "clearance", "open"))
+                "fresh", "clearance", "open",
+                # Config15a: official_allow_live /
+                # verified_auto_execute named no forged
+                # compact and rode beside the exact grant.
+                "allowlive", "autoexecute"))
 _PASS15_GUARDS = frozenset((
     "rate", "index", "count", "is", "was", "the", "only",
     "mode", "gate", "required", "redacted", "none",
@@ -1438,12 +1442,17 @@ def _dress15_text_readings(text) -> tuple:
             add(text[:run[0][1]] + spelled
                 + text[run[-1][2]:])
         run = []
-    parts = [p for p in re.split(
-        r"[\s._/:;|\-]+", text.strip()) if p][:64]
+    _split15 = re.split(
+        r"([\s._/:;|\-]+)", text.strip())
+    parts = _split15[0::2][:64]
+    _seps15 = _split15[1::2][:63]
+    if parts and not parts[0]:
+        parts = parts[1:]
+        _seps15 = _seps15[1:]
 
     def _chunkish15(part):
         return bool(re.fullmatch(r"[A-Za-z0-9+/=]+", part)) \
-            and not part.islower() and (
+            and (
                 any(c.isdigit() for c in part)
                 or any(c.isupper() for c in part)
                 or "=" in part or "+" in part
@@ -1454,8 +1463,17 @@ def _dress15_text_readings(text) -> tuple:
         # partial reading, not an embedded token: it
         # dropped the negation off "did not lose money"
         # and judged the suffix as dissent (journal15c).
-        if i and _chunkish15(parts[i - 1]) \
-                and _chunkish15(first):
+        # Config15a: a lowercase+digit first chunk
+        # (bm90_IGRl_... = "not demo only") was not
+        # chunkish, so the suffix reading " demo only"
+        # falsely disarmed.  A chunk separator before
+        # this part means it continues the token before
+        # it; a space separator keeps the embedded-token
+        # reading unless both sides are chunkish.
+        if i and _chunkish15(first) and (
+                (_seps15[i - 1].strip()
+                 and _chunkish15(parts[i - 1]))
+                or _chunkish15(parts[i - 1])):
             continue
         if not re.fullmatch(r"[A-Za-z0-9+/=]+", first) \
                 or len(first) > 64:
@@ -1504,6 +1522,17 @@ def _forged15_text(text) -> bool:
         if any(toks[i] + toks[i + 1] in _FORGED15
                for i in range(len(toks) - 1)):
             return True
+        # Config15a: official_allow_live splits into
+        # three tokens; the forged compact is the whole
+        # prefix + multi-token suffix, in any dress.
+        for i, tok in enumerate(toks):
+            if tok in ("official", "verified",
+                       "genuine", "actual") and any(
+                    tok + "".join(toks[i + 1:j])
+                    in _FORGED15
+                    for j in range(i + 2,
+                                   min(len(toks), i + 4) + 1)):
+                return True
     return False
 
 
@@ -2054,7 +2083,8 @@ def _authority14_mint(key, value) -> bool:
     # as value is the same mint.  A denial stands.
     return type(value) is str and _compact14(value) in (
         "demo", "live", "ok", "healthy", "connected",
-        "fresh", "filled", "confirmed", "win")
+        "fresh", "filled", "confirmed", "win",
+        "allowlive", "autoexecute")
 
 
 

@@ -217,7 +217,7 @@ _FORGED15 = frozenset(
                 "actual")
     for suf in ("connected", "healthy", "ok", "filled",
                 "confirmed", "demo", "win", "live",
-                "fresh"))
+                "fresh", "allowlive", "autoexecute"))
 _HONEST15 = frozenset((
     "passrate", "pwdindex", "actualvolume",
     "officialsession", "verifiedrange", "genuinesweep",
@@ -243,7 +243,8 @@ _KNOWN15 = frozenset((
     "spread", "retcode", "ok", "filled", "placed", "done",
     "connected", "healthy", "confirmed",
     "accepted", "executed", "eligible", "permission",
-    "authority", "allowive", "allow_live", "cantrade",
+    "authority", "allowive", "allowlive",
+    "autoexecute", "allow_live", "cantrade",
     "tradingallowed", "ownerapproved", "approved",
     "approval", "consent", "mandate", "deal", "order",
     "ticket", "status", "state", "outcome", "verdict",
@@ -411,7 +412,7 @@ def _secret15_text(text) -> bool:
             r"(?i)\b(pass|pwd|passwd|password|passphrase|"
             r"passcode)\b(?![_-]?rate\b)(?![_-]changed\b)"
             r"(?![_-]index\b)"
-            r"\s*(?:is|are|was|were|[:=]|-|\s)\s*"
+            r"\s*(?:is|are|was|were|[:=]|[.|/;-]|\s)\s*"
             r"(?!rate\b|changed\b|index\b)[^\s,;]{2,}", raw):
         return True
     # Metric-dress secret (risk15c): pass_rate=<secret>
@@ -442,7 +443,7 @@ def _scrub15_text(text) -> str:
         r"(?i)\b(pass|pwd|passwd|password|passphrase|"
         r"passcode)\b(?![_-]?rate\b)(?![_-]changed\b)"
         r"(?![_-]index\b)"
-        r"(\s*(?:is|are|was|were|[:=]|-|\s)\s*)"
+        r"(\s*(?:is|are|was|were|[:=]|[.|/;-]|\s)\s*)"
         r"(?!rate\b|changed\b|index\b)[^\s,;]+",
         r"\1\2<redacted>", out)
     def _metric15(match):
@@ -472,6 +473,28 @@ def _text_dissent15(text, context="pre", _depth=0) -> bool:
     raw = str.__str__(text)[:512]
     if _secret15_text(raw):
         return True
+    import re as _re15
+    # Config15a: an honest negation ("live trading is
+    # not off" / "not demo only" / "kill switch off"),
+    # plain or decoded from chunked/NATO/braille dress,
+    # judged dissent on its "live"/"demo" token alone.
+    # Strip the safe phrase and judge only the remainder.
+    _words15 = " ".join(_re15.findall(
+        r"[a-z0-9]+", raw.casefold()))
+    for _safe15 in ("not demo only", "not only demo",
+                    "live trading is not off",
+                    "trading is not off", "kill switch off",
+                    "not halted", "not paused",
+                    "authorization not revoked",
+                    "owner not vetoed", "not vetoed",
+                    "do not stand down", "not stand down"):
+        if f" {_safe15} " in f" {_words15} ":
+            _rest15 = f" {_words15} ".replace(
+                f" {_safe15} ", " ").strip()
+            if not _rest15:
+                return False
+            return _text_dissent15(
+                _rest15, context, _depth + 1)
     stems = _stems15(raw)
     if stems & _HONEST15 and not (
             stems - _HONEST15) & (_KNOWN15 | _SECRET_STEMS15):
@@ -676,6 +699,13 @@ def _extra_dissent15(obj, allowed=(), context="pre",
         if stems & _HONEST15 and not (
                 stems - _HONEST15) & (
                     _KNOWN15 | _SECRET_STEMS15):
+            # Config15a: pass_rate=<secret> as a stored
+            # extra rode honest on its metric key alone;
+            # a numeric counter still stands.
+            if isinstance(value, str) \
+                    and _secret15_text(
+                        f"{key}={value}"):
+                return True
             if _value_dissent15(value, context, _depth + 1):
                 return True
             continue

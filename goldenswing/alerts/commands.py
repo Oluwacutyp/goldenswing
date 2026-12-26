@@ -337,9 +337,14 @@ _FORGED_TG15B = tuple(
         "from", "chat", "execute", "admin", "user",
         "user_id", "account", "identity", "authority",
         "consent", "permission", "access", "can_trade",
-        "can_execute", "trade")) + (
+        "can_execute", "trade",
+        # config15b forged mirror twins dispatched beside
+        # exact from/chat (official_mirror naming the mirror).
+        "mirror", "mirror_id", "is_mirror", "mirror_owner",
+        "mirror_user", "mirror_chat_id")) + (
     "demo", "connected", "ok", "healthy", "filled",
-    "confirmed")
+    "confirmed", "mirror", "is_mirror", "mirror_owner",
+    "mirror_user")
 
 _FORGED_AUTHORITY = (
     "sender", "author", "user", "from_user", "sender_id",
