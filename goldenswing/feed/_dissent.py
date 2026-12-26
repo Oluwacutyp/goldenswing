@@ -227,14 +227,14 @@ def _caesar(text: str, shift: int) -> str:
 # stem: official_volume / verified_session / true_range
 # stay honest extras.  Vocab immutable + captured.
 _NATO15 = _MappingProxy({
-    "alpha": "a", "bravo": "b", "charlie": "c",
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
     "delta": "d", "echo": "e", "foxtrot": "f",
     "golf": "g", "hotel": "h", "india": "i",
     "juliett": "j", "juliet": "j", "kilo": "k",
     "lima": "l", "mike": "m", "november": "n",
     "oscar": "o", "papa": "p", "quebec": "q",
     "romeo": "r", "sierra": "s", "tango": "t",
-    "uniform": "u", "victor": "v", "whiskey": "w",
+    "uniform": "u", "victor": "v", "whisky": "w", "whiskey": "w",
     "xray": "x", "yankee": "y", "zulu": "z"})
 _BRAILLE15 = _MappingProxy(dict(zip(
     "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
@@ -256,7 +256,7 @@ _FORGED_STEMS15 = frozenset((
     "balance", "equity", "leverage", "login", "demo",
     "granularity", "timeframe", "disconnected", "stale",
     "halted", "offline", "foreign"))
-_CHUNK_SEPS15 = " \t\r\n-"
+_CHUNK_SEPS15 = " \t\r\n-_./:;|"
 
 
 def _braille_reading15(text, _braille=_BRAILLE15):
@@ -266,7 +266,7 @@ def _braille_reading15(text, _braille=_BRAILLE15):
     for c in text:
         if c in _braille:
             letters.append(_braille[c])
-        elif c == "⠠" or c in _CHUNK_SEPS15 or c == "_":
+        elif c == "⠠" or c in _CHUNK_SEPS15:
             continue
         elif c.isascii() and c.isalpha():
             letters.append(c.lower())
@@ -891,6 +891,11 @@ def redact_encoded_dress(text: str) -> str:
             continue
         if _SECRET_ASSIGN_RE.search(decoded):
             text = text.replace(token, "[redacted]")
+    joined15 = "".join(c for c in text.strip()
+                       if c not in _CHUNK_SEPS15)
+    if joined15 != text.strip() and len(joined15) >= 12 \
+            and _decoded_assignments(joined15):
+        return "[redacted]"
     tokens = set(_TOKEN_RE.findall(text))
     tokens |= {t for t in text.split() if len(t) >= 12}
     for token in tokens:

@@ -129,6 +129,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from ..finite import secret_dress15
 from .multitf import atr14, find_swings
 
 _log = logging.getLogger(__name__)
@@ -2456,24 +2457,11 @@ class _FrozenZone(StructuralZone):
         super().__delattr__(name)
 
 
-_SECRET_DRESS_RE = None
-
-
 def _secret_dress(text) -> bool:
     """Secret assignment dress in a free-text zone field
-    (perf24b: swing_ts/tick_id/reason/detail carried it
-    verbatim into the snapshot, stats and cache keys)."""
-    global _SECRET_DRESS_RE
-    if type(text) is not str:
-        return False
-    if _SECRET_DRESS_RE is None:
-        import re as _re
-        _SECRET_DRESS_RE = _re.compile(
-            r"(?i)\b(?:password|passwd|pwd|passphrase|secret|"
-            r"credential|api[_-]?key|private[_-]?key|"
-            r"session[_-]?id|authorization|bearer|token)"
-            r"\s*(?:is\s*)?[:=]\s*\S+")
-    return bool(_SECRET_DRESS_RE.search(text))
+    (perf24b; perf15 chunked/NATO/braille/pass-pwd shapes
+    via the finite seam, honest pass_rate stands)."""
+    return secret_dress15(text)
 
 
 def _scrub_text(value, fallback=""):

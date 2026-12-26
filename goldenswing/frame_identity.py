@@ -132,14 +132,14 @@ _MORSE = {
 # twins composed with them, mint no identity.  Authority
 # only over a dissent stem (official_volume stays honest).
 _NATO15 = _MappingProxy({
-    "alpha": "a", "bravo": "b", "charlie": "c",
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
     "delta": "d", "echo": "e", "foxtrot": "f",
     "golf": "g", "hotel": "h", "india": "i",
     "juliett": "j", "juliet": "j", "kilo": "k",
     "lima": "l", "mike": "m", "november": "n",
     "oscar": "o", "papa": "p", "quebec": "q",
     "romeo": "r", "sierra": "s", "tango": "t",
-    "uniform": "u", "victor": "v", "whiskey": "w",
+    "uniform": "u", "victor": "v", "whisky": "w", "whiskey": "w",
     "xray": "x", "yankee": "y", "zulu": "z"})
 _BRAILLE15 = _MappingProxy(dict(zip(
     "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
@@ -159,7 +159,7 @@ _FORGED_STEMS15 = frozenset((
     "secret", "credential", "credentials", "apikey",
     "sessionid", "authorization", "bearer", "cookie",
     "otp", "pin", "jwt", "time", "timestamp", "spread"))
-_CHUNK_SEPS15 = " \t\r\n-"
+_CHUNK_SEPS15 = " \t\r\n-_./:;|"
 
 
 def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
@@ -170,7 +170,7 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
         for c in text:
             if c in _braille:
                 letters.append(_braille[c])
-            elif c == "⠠" or c in _CHUNK_SEPS15 or c == "_":
+            elif c == "⠠" or c in _CHUNK_SEPS15:
                 continue
             elif c.isascii() and c.isalpha():
                 letters.append(c.lower())
@@ -353,16 +353,20 @@ def _decoded_folded(name: str) -> list:
     if 3 <= len(compact) <= 128:
         for decoder, pad in ((base64.b85decode, "s"),
                              (base64.a85decode, "u")):
-            try:
-                add(decoder(compact.encode()))
-            except (ValueError, UnicodeDecodeError):
-                # Short encodings (h1 -> 3 chars) need the
-                # canonical pad char to decode at all.
+            # Raw too (perf15): "-" is a85 data, compact
+            # stripping it mangled "@r-()AH" (close) past
+            # every decoder and the twin minted a key.
+            for cand in (compact, raw):
                 try:
-                    add(decoder((compact + pad * (
-                        -len(compact) % 5)).encode()))
+                    add(decoder(cand.encode()))
                 except (ValueError, UnicodeDecodeError):
-                    pass
+                    # Short encodings need the canonical
+                    # pad char to decode at all.
+                    try:
+                        add(decoder((cand + pad * (
+                            -len(cand) % 5)).encode()))
+                    except (ValueError, UnicodeDecodeError):
+                        pass
     if "&#" in raw:
         add(html.unescape(raw))
     if "%" in raw:

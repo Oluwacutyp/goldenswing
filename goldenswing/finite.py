@@ -8,6 +8,7 @@ default, never an extreme.
 """
 from __future__ import annotations
 
+import base64
 import math
 import re
 import sys
@@ -19,6 +20,134 @@ _SECRET_ASSIGN_RE = re.compile(
     r"(?i)\b(?:password|passwd|pwd|passphrase|secret|"
     r"credential|api[_-]?key|private[_-]?key|session[_-]?id|"
     r"authorization|bearer|token)\s*(?:is\s*)?[:=]\s*\S+")
+
+# Round15 dress (perf15 audit): chunked encodings, NATO /
+# braille spellings and bare pass/pwd separators carried a
+# secret assignment past the plain regex into journal /
+# learning / risk persistence.  Compact local core: finite
+# is cold-import and hot-path sensitive, so no feed import;
+# heavy decodings run only on bounded encoded-shaped text.
+_PASS15_RE = re.compile(
+    r"(?i)(?<![a-z])(?:pass|pwd)\s*[./:;|]\s*\S"
+    r"|(?<![a-z])(?:pass|pwd)\s+(?:is\s+)?"
+    r"(?!(?:rate|index|count)\b)[a-z0-9]*\d[a-z0-9]*\b")
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_SECRET_STEMS15 = (
+    "password", "passwd", "passphrase", "passcode",
+    "secret", "credential", "apikey", "privatekey",
+    "sessionid", "authorization", "bearer", "token",
+    "cookie", "jwt")
+_SECRET_KEYS15 = frozenset(_SECRET_STEMS15 + (
+    "pwd", "pass", "otp", "pin"))
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "genuine", "actual", "trusted",
+    "definitive", "authentic"))
+_FORGED_STEMS15 = frozenset((
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo", "live", "halted", "complete", "tradeable",
+    "tradable", "close", "bid", "ask", "balance",
+    "equity", "leverage", "login", "stale", "offline"))
+_CHUNK_SEPS15 = " \t\r\n-_./:;|"
+
+
+def _decoded_secret15(text: str) -> bool:
+    joined = "".join(c for c in text.strip()
+                     if c not in _CHUNK_SEPS15)
+    if not 8 <= len(joined) <= 512:
+        return False
+    raws = []
+    if len(joined) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", joined):
+        raws.append(bytes.fromhex(joined))
+    body = joined.rstrip("=")
+    for decoder, encoder, cand, pad in (
+            (base64.b64decode, base64.b64encode, body, 4),
+            (base64.b32decode, base64.b32encode,
+             body.upper(), 8),
+            (base64.b32hexdecode, base64.b32hexencode,
+             body.upper(), 8)):
+        if len(cand) < 8:
+            continue
+        try:
+            raw = decoder(cand + "=" * (-len(cand) % pad),
+                          validate=decoder is base64.b64decode)
+        except Exception:  # noqa: BLE001,S112 - not encoded
+            continue
+        if encoder(raw).decode().rstrip("=") == cand:
+            raws.append(raw)
+    for raw in raws:
+        try:
+            word = raw.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+        if _SECRET_ASSIGN_RE.search(word) \
+                or _PASS15_RE.search(word):
+            return True
+    return False
+
+
+def secret_dress15(text) -> bool:
+    """Secret assignment in plain or round15 dress.
+    Honest pass_rate=0.87 / pwd_index=3 telemetry stands:
+    the pass/pwd shapes require a separator or a
+    digit-bearing value, never a bare metric name."""
+    if type(text) is not str:
+        return False
+    if _SECRET_ASSIGN_RE.search(text) \
+            or _PASS15_RE.search(text):
+        return True
+    if any(c in _BRAILLE15 for c in text):
+        letters = "".join(
+            _BRAILLE15.get(c, c if c.isascii() and c.isalpha()
+                           else " ")
+            for c in text).replace(" ", "")
+        if any(stem in letters.casefold()
+               for stem in _SECRET_STEMS15):
+            return True
+    tokens = [t.casefold() for t in
+              re.split(r"[^A-Za-z]+", text) if t]
+    nato = [t for t in tokens if t in _NATO15]
+    if len(nato) >= 3:
+        joined = "".join(_NATO15[t] for t in nato)
+        if "word" in tokens:
+            joined += "word"
+        if any(stem in joined for stem in _SECRET_STEMS15):
+            return True
+    return _decoded_secret15(text)
+
+
+def _forged_twin15(key: str, siblings) -> bool:
+    """official_/verified_ twin of a sibling field or a
+    claim stem: agreeing mints nothing, dissenting is a
+    second voice — either way the twin drops, exact field
+    stands.  official_volume with no volume sibling is an
+    honest extra."""
+    parts = [p for p in re.split(r"[_ -]+", key.casefold())
+             if p]
+    if len(parts) < 2:
+        return False
+    if parts[0] in _AUTHORITY15:
+        rest = "_".join(parts[1:])
+    elif parts[-1] in _AUTHORITY15:
+        rest = "_".join(parts[:-1])
+    else:
+        return False
+    return rest in siblings or rest in _FORGED_STEMS15 \
+        or rest in _SECRET_KEYS15
 
 
 def _is_numpy_scalar(x) -> bool:
@@ -137,8 +266,9 @@ def sanitize_finite(obj, _depth: int = 0, _seen: frozenset = frozenset()):
     # isinstance chain with identical verdicts.
     kind = type(obj)
     if kind is str:
-        # Secret assignment dress never persists (perf24c).
-        if _SECRET_ASSIGN_RE.search(obj):
+        # Secret assignment dress never persists (perf24c,
+        # round15 chunked/NATO/braille/pass-pwd shapes).
+        if secret_dress15(obj):
             return "[redacted]"
         return _clean_str(obj)
     if kind is float:
@@ -149,7 +279,7 @@ def sanitize_finite(obj, _depth: int = 0, _seen: frozenset = frozenset()):
         return bool(obj)
     if isinstance(obj, str):
         plain = str.__str__(obj)
-        if _SECRET_ASSIGN_RE.search(plain):
+        if secret_dress15(plain):
             return "[redacted]"
         return _clean_str(plain)
     if isinstance(obj, int):
@@ -165,11 +295,22 @@ def sanitize_finite(obj, _depth: int = 0, _seen: frozenset = frozenset()):
         seen = _seen | {id(obj)}
         # Underlying items (perf24c): a dict subclass whose
         # items() hides stored secret/dissent was believed.
-        return {_clean_str(
-                    k if type(k) is str else str.__str__(k)
-                    if isinstance(k, str) else repr(type(k))):
-                sanitize_finite(v, _depth + 1, seen)
-                for k, v in dict.items(obj)}
+        items = list(dict.items(obj))
+        siblings = {k.casefold() for k, _v in items
+                    if type(k) is str}
+        out = {}
+        for k, v in items:
+            key = _clean_str(
+                k if type(k) is str else str.__str__(k)
+                if isinstance(k, str) else repr(type(k)))
+            if secret_dress15(key):
+                key = "[redacted]"
+            elif _forged_twin15(key, siblings):
+                continue
+            norm = re.sub(r"[^a-z]", "", key.casefold())
+            out[key] = "[redacted]" if norm in _SECRET_KEYS15 \
+                else sanitize_finite(v, _depth + 1, seen)
+        return out
     if isinstance(obj, (list, tuple, set, frozenset)):
         if id(obj) in _seen:
             return None
