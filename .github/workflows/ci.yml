@@ -48,6 +48,7 @@ jobs:
           tests/test_rehearse_lifecycle.py
           tests/test_placement_risk_evidence.py
           tests/test_book_risk_evidence.py
+          tests/test_correlation_stress_evidence.py
           --junitxml=ci-evidence-junit.xml
       - name: Upload junit evidence
         if: always()
