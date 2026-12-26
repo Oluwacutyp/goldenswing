@@ -22,15 +22,18 @@ defence between steps.
 """
 from __future__ import annotations
 
+import base64
 import html
 import math
 import numbers
 import re
 import unicodedata
 import urllib.parse
+from collections import ChainMap, deque
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
+from types import MappingProxyType
 
 from ..backtest.harness import ExitConfig
 from .executor import OrderRequest
@@ -279,6 +282,240 @@ def _variant_canons14(key) -> tuple[str, ...]:
                  for variant in _variant_strings14(key))
 
 
+
+# Round15 dress (order15b): chunked encoded (_ . / : ; |),
+# NATO alfa/whisky and braille respellings, and forged
+# authority prefixes (official_/verified_/genuine_/actual_)
+# dressed dissent past the exact stop/TP/volume claim — a
+# position booked "protected" beside a second truth.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m", "november": "n",
+    "oscar": "o", "papa": "p", "quebec": "q", "romeo": "r",
+    "sierra": "s", "tango": "t", "uniform": "u",
+    "victor": "v", "whiskey": "w", "whisky": "w",
+    "xray": "x", "yankee": "y", "zulu": "z"}
+_BRAILLE15 = dict(zip(
+    "\u2801\u2803\u2809\u2819\u2811\u280b\u281b\u2813"
+    "\u280a\u281a\u2805\u2807\u280d\u281d\u2815\u280f"
+    "\u281f\u2817\u280e\u281e\u2825\u2827\u283a\u282d"
+    "\u283d\u2835\u2800",
+    "abcdefghijklmnopqrstuvwxyz "))
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_NATO_SEQ15 = re.compile(
+    r"(?i)\b(?:" + "|".join(sorted(_NATO15, key=len,
+                                     reverse=True))
+    + r")(?:[^A-Za-z]+(?:"
+    + "|".join(sorted(_NATO15, key=len, reverse=True))
+    + r")){1,}\b")
+_CHUNK_SEQ15 = re.compile(
+    r"[A-Za-z0-9+/=]{2,}(?:[ _.\-/:;|][A-Za-z0-9+/=]{2,})+")
+_PHRASE15 = (
+    "still open", "not protected", "unprotected",
+    "not filled", "unfilled", "not adopted", "unadopted",
+    "not connected", "disconnected", "not healthy",
+    "needs review", "review required", "do not trade",
+    "not authorized", "not authorised", "not approved",
+    "not cleared", "unresolved", "broker rejected")
+_SECRET15_RE = re.compile(
+    r"(?i)\b(?:official_|verified_|genuine_|actual_)?"
+    r"(?:pass|pwd)(?:\s*[:=]\s*|\s+is\s+|\s+)"
+    r"(?!(?:rate|index|changed)\b)\S{4,}")
+_HONEST15 = frozenset((
+    "pin_bar", "token_count", "fencing_token", "sweep_index",
+    "planned_targets", "pass_rate", "pwd_index",
+    "pwd_changed_at", "session_label"))
+
+
+def _nato_glued15(word):
+    low = word.casefold()
+    if len(low) < 9 or not low.isalpha():
+        return None
+    states = {0: ""}
+    for pos in range(len(low)):
+        letters = states.get(pos)
+        if letters is None:
+            continue
+        for name, letter in _NATO15.items():
+            if low.startswith(name, pos):
+                states[pos + len(name)] = letters + letter
+    joined = states.get(len(low))
+    return joined if joined and len(joined) >= 3 else None
+
+
+def _chunk_decoded15(seq):
+    joined = "".join(c for c in seq if c not in " _.-/:;|")
+    if not 4 <= len(joined) <= 512:
+        return None
+    body = joined.rstrip("=")
+    for decoder, encoder, pad, pattern in (
+            (base64.b64decode, base64.b64encode, 4,
+             r"[A-Za-z0-9+/]+"),
+            (base64.b32decode, base64.b32encode, 8,
+             r"[A-Z2-7]+")):
+        cand = body.upper() if pad == 8 else body
+        if len(cand) < 4 or not re.fullmatch(pattern, cand):
+            continue
+        try:
+            raw = decoder(cand + "=" * (-len(cand) % pad))
+            dec = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not encoded
+            continue
+        if encoder(raw).decode().rstrip("=") == cand \
+                and dec.isprintable() and re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*", dec):
+            return dec
+    if len(joined) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", joined):
+        try:
+            dec = bytes.fromhex(joined).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if dec.isprintable() and re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*", dec):
+            return dec
+    return None
+
+
+def _readings15(text):
+    """Braille / NATO / chunked-encoded readings (order15b),
+    whole-text and substituted back into the phrase."""
+    if not isinstance(text, str):
+        return []
+    text = str.__str__(text)
+    if len(text) > 4096:
+        return []
+    out = []
+    if any(c in _BRAILLE15 for c in text):
+        out.append("".join(_BRAILLE15.get(c, c) for c in text))
+    for match in _NATO_SEQ15.finditer(text):
+        tokens = [t for t in re.split(
+            r"[^A-Za-z]+", match.group(0)) if t]
+        reading = "".join(
+            _NATO15[t.casefold()] for t in tokens)
+        out.append(text[:match.start()] + reading
+                   + text[match.end():])
+        out.append(reading)
+    glued = _nato_glued15(text.strip())
+    if glued:
+        out.append(glued)
+    plain = _chunk_decoded15(text.strip())
+    if plain and plain != text.strip():
+        out.append(plain)
+    for match in _CHUNK_SEQ15.finditer(text):
+        tokens = list(re.finditer(
+            r"[A-Za-z0-9+/=]{2,}", match.group(0)))
+        for i in range(len(tokens)):
+            start = match.start() + tokens[i].start()
+            dec = _chunk_decoded15(text[start:match.end()])
+            if dec:
+                out.append(text[:start] + dec
+                           + text[match.end():])
+                out.append(dec)
+                break
+    return out
+
+
+def _parts15(key):
+    if not isinstance(key, str):
+        return []
+    text = str.__str__(key)
+    readings = [*_readings15(text), text]
+    try:
+        from .mt5_config import _variant_strings14
+        readings.extend(_variant_strings14(text))
+    except Exception:  # noqa: BLE001,S110 - dress only tightens
+        pass
+    best = []
+    for reading in readings:
+        humps = re.sub(
+            r"(?<=[a-z0-9])(?=[A-Z])|"
+            r"(?<=[A-Z])(?=[A-Z][a-z])", "_", reading)
+        parts = [part.rstrip("0123456789") for part in
+                 re.split(r"[^a-z0-9]+", humps.casefold())
+                 if part]
+        while parts and parts[0] in _AUTHORITY15:
+            parts = parts[1:]
+        while parts and parts[-1] in _AUTHORITY15:
+            parts = parts[:-1]
+        if parts and (not best or len(parts) < len(best)):
+            best = parts
+    return best
+
+
+def _phrase15(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = str.__str__(value)
+    if _SECRET15_RE.search(text):
+        return True
+    for reading in [text, *_readings15(text)]:
+        low = " " + re.sub(
+            r"[^a-z]+", " ", reading.casefold()) + " "
+        if any(f" {phrase} " in low for phrase in _PHRASE15):
+            return True
+        squashed = low.replace(" ", "")
+        if any(phrase.replace(" ", "") == squashed
+               for phrase in _PHRASE15):
+            return True
+    return False
+
+
+def _stored_items15(value):
+    """(kind, items) stored container read (order15b):
+    deque/mappingproxy/ChainMap/nested wrappers carry the
+    same dissent a dict/list does; an iterator cannot be
+    inspected without consuming it, so it is unreadable."""
+    if isinstance(value, dict):
+        if dict.__len__(value) > 256:
+            return ("unreadable", None)
+        return ("map", list(dict.items(value)))
+    if type(value) is MappingProxyType:
+        if len(value) > 256:
+            return ("unreadable", None)
+        return ("map", list(MappingProxyType.items(value)))
+    if isinstance(value, ChainMap):
+        items = []
+        for layer in value.maps:
+            kind, layer_items = _stored_items15(layer)
+            if kind != "map":
+                return ("unreadable", None)
+            items.extend(layer_items)
+        return ("map", items) if len(items) <= 256 \
+            else ("unreadable", None)
+    if isinstance(value, (list, tuple, set, frozenset, deque)):
+        cls = type(value)
+        try:
+            size = cls.__len__(value)
+        except Exception:  # noqa: BLE001
+            return ("unreadable", None)
+        if size > 256:
+            return ("unreadable", None)
+        if isinstance(value, list):
+            return ("seq", list(list.__iter__(value)))
+        if isinstance(value, tuple):
+            return ("seq", list(tuple.__iter__(value)))
+        if isinstance(value, deque):
+            return ("seq", list(deque.__iter__(value)))
+        base = frozenset if isinstance(value, frozenset) else set
+        return ("seq", list(base.__iter__(value)))
+    data = getattr(value, "data", None)
+    if isinstance(data, dict) and not isinstance(
+            value, (str, bytes)):
+        return ("map", list(dict.items(data)))
+    if hasattr(value, "__next__"):
+        return ("unreadable", None)
+    if hasattr(value, "__iter__") and not isinstance(
+            value, (str, bytes, bytearray)):
+        return ("unreadable", None)
+    return (None, None)
+
+
 def _container_dissent(value, price_keys, _depth=0) -> bool:
     """Container-wrapped dissent (exec13c): a list/tuple/set
     wrapper, a deeper nest, or a generator naming a price
@@ -295,8 +532,14 @@ def _container_dissent(value, price_keys, _depth=0) -> bool:
     if value is None or isinstance(
             value, (bool, int, float, str)):
         return False
-    from .mt5_config import _container_items14
-    kind, items = _container_items14(value, cap=64)
+    # Order15b: deque/ChainMap stored layers (a ChainMap
+    # nested under an honest key hid its dissent whole).
+    if isinstance(value, (deque, ChainMap)) \
+            or type(value) is MappingProxyType:
+        kind, items = _stored_items15(value)
+    else:
+        from .mt5_config import _container_items14
+        kind, items = _container_items14(value, cap=64)
     if kind == "unreadable" or kind == "iterator":
         return True
     if kind == "map":
@@ -304,7 +547,10 @@ def _container_dissent(value, price_keys, _depth=0) -> bool:
             canon = _affix_base(_bar_key(key))
             if canon in price_keys or any(
                     variant in price_keys
-                    for variant in _variant_canons14(key)):
+                    for variant in _variant_canons14(key)) \
+                    or _affix_base(_bar_key(
+                        "_".join(_parts15(key)))) in price_keys \
+                    or _phrase15(item):
                 return True
             if _container_dissent(item, price_keys, _depth + 1):
                 return True
@@ -315,7 +561,10 @@ def _container_dissent(value, price_keys, _depth=0) -> bool:
                     _affix_base(_bar_key(item)) in price_keys
                     or any(variant in price_keys
                            for variant in
-                           _variant_canons14(item))):
+                           _variant_canons14(item))
+                    or _affix_base(_bar_key(
+                        "_".join(_parts15(item))))
+                    in price_keys or _phrase15(item)):
                 return True
             if isinstance(item, tuple) and len(item) == 2 \
                     and isinstance(item[0], str) and (
@@ -330,6 +579,126 @@ def _container_dissent(value, price_keys, _depth=0) -> bool:
         return False
     return False
 
+
+
+
+# Exact producer fields (order15b): anything else naming a
+# stop/TP/volume/flag stem in any dress is a second truth.
+_EXACT15 = frozenset((
+    "symbol", "direction", "volume", "stop_loss",
+    "entry_ref", "take_profit", "targets", "atr",
+    "risk_money", "alert_id", "bar_index", "magic",
+    "comment", "order_kind", "order_price", "is_scalp",
+    "structural_stop",
+    "is_layer", "kind", "reason", "level", "wicked_inv",
+    "session_label", "pin_bar", "sweep_index",
+    "planned_targets", "pass_rate", "pwd_index",
+    "pwd_changed_at", "token_count", "fencing_token"))
+_FLAG_STEMS15 = frozenset((
+    "demo", "connected", "healthy", "ok", "filled",
+    "protected", "adopted", "live", "halted", "vetoed",
+    "eligible", "approved", "authorized", "authorised",
+    "cleared", "verdict", "outcome", "decision"))
+_LEG_STEMS15 = {
+    "stoploss": "stop_loss", "stop": "stop_loss",
+    "sl": "stop_loss", "takeprofit": "take_profit",
+    "tp": "take_profit", "target": "take_profit",
+    "volume": "volume", "filledvolume": "volume",
+    "remainingvolume": "volume", "executedvolume": "volume"}
+
+
+def _flag_dissent15(value) -> bool:
+    if value is True:
+        return False
+    if isinstance(value, str):
+        return str.__str__(value).strip().casefold() not in (
+            "true", "yes", "demo", "connected", "healthy",
+            "ok", "filled", "protected", "adopted")
+    return True
+
+
+def _value_dissent15(value, exact, _depth=0) -> bool:
+    if _depth > 6:
+        return True
+    if isinstance(value, str):
+        return _phrase15(value)
+    kind, items = _stored_items15(value)
+    if kind == "unreadable":
+        return True
+    if kind == "map":
+        for key, item in items:
+            if _key_dissent15(key, item, exact, _depth + 1):
+                return True
+        return False
+    if kind == "seq":
+        return any(_value_dissent15(
+            item, exact, _depth + 1) for item in items)
+    return False
+
+
+def _key_dissent15(key, value, exact, _depth=0) -> bool:
+    if isinstance(key, str) and str.__str__(key) in _HONEST15:
+        return False
+    parts = _parts15(key)
+    joined = "".join(parts)
+    leg_name = _LEG_STEMS15.get(joined)
+    if leg_name is None and parts:
+        if parts[0] in ("stop", "sl", "protective",
+                        "invalidation", "guard", "hard",
+                        "initial", "exit", "owner"):
+            leg_name = "stop_loss"
+        elif parts[0] in ("tp", "target", "profit",
+                          "takeprofit"):
+            leg_name = "take_profit"
+        elif parts[0] in ("volume", "filled", "remaining",
+                          "executed"):
+            leg_name = "volume"
+    if leg_name is not None:
+        leg = _pos_fin(value)
+        exact_leg = _pos_fin(exact.get(leg_name))
+        if leg_name == "volume" and value == 0:
+            return exact_leg not in (None, 0)
+        return leg is None or exact_leg is None \
+            or leg != exact_leg
+    if set(parts) & _FLAG_STEMS15 or joined in _FLAG_STEMS15:
+        return _flag_dissent15(value)
+    return _value_dissent15(value, exact, _depth)
+
+
+def _object_dissent15(obj, exact) -> bool:
+    """Extra-attr / descriptor dissent beside the exact
+    claim (order15b).  Stored attrs only for values; a
+    descriptor naming a dissent stem is a twin slot whether
+    or not invoking it would agree this time."""
+    try:
+        stored = vars(obj)
+    except Exception:  # noqa: BLE001 - no stored book
+        stored = {}
+    if isinstance(stored, dict):
+        for key, value in list(dict.items(stored))[:256]:
+            if isinstance(key, str) and str.__str__(key) \
+                    in _EXACT15:
+                if isinstance(value, str) and _phrase15(value) \
+                        and key not in ("alert_id", "comment"):
+                    return True
+                continue
+            if _key_dissent15(key, value, exact):
+                return True
+    for cls in type(obj).__mro__:
+        for name, member in list(
+                vars(cls).items())[:512]:
+            if name in _EXACT15 or name.startswith("__"):
+                continue
+            if hasattr(member, "__get__") and not isinstance(
+                    member, (classmethod, staticmethod)):
+                parts = _parts15(name)
+                if "".join(parts) in _LEG_STEMS15 or (
+                        parts and parts[0] in (
+                            "stop", "sl", "tp", "target",
+                            "volume", "filled")) or (
+                        set(parts) & _FLAG_STEMS15):
+                    return True
+    return False
 
 
 _CLOSE_REASON_SYNONYMS = {
@@ -611,6 +980,22 @@ class ExitStepper:
         _closed_vol = _fin(getattr(request, "closed_volume", None))
         if _closed_vol is not None and _closed_vol != 0:
             _vol_dissent = True
+        # Order15b: encoded/forged/container/descriptor
+        # dissent beside the exact claim, and a descriptor
+        # flipping an exact leg between reads, refuse the
+        # open — never book "protected" on a second truth.
+        _exact15 = {"stop_loss": stop_loss,
+                    "take_profit": _tp_exact,
+                    "volume": volume}
+        _flip15 = False
+        for _name in ("direction", "symbol", "volume",
+                      "stop_loss", "take_profit"):
+            _first = getattr(request, _name, None)
+            _second = getattr(request, _name, None)
+            if _second is not _first and _second != _first:
+                _flip15 = True
+        if _flip15 or _object_dissent15(request, _exact15):
+            _leg_dissent = True
         if _targets_dissent or _leg_dissent or _vol_dissent \
                 or _gold_foreign \
                 or tkt is None or tkt <= 0 \
@@ -678,7 +1063,9 @@ class ExitStepper:
         _scalp_raw = getattr(request, "is_scalp", False)
         return TrackedPosition(
             ticket=tkt, symbol=symbol, direction=d,
-            alert_id=str.__str__(alert_id)[:255]
+            alert_id=("[redacted]" if _SECRET15_RE.search(
+                str.__str__(alert_id))
+                else str.__str__(alert_id)[:255])
             if isinstance(alert_id, str) else "",
             volume=volume, orig_volume=volume,
             entry_price=fill, signal_bar=signal_bar,
@@ -779,6 +1166,17 @@ class ExitStepper:
                     and isinstance(
                         _v, (list, tuple, set, frozenset))):
                 _respelled = True
+            elif _phrase15(_v) or (
+                    _parts15(_k) and _affix_base(_bar_key(
+                        "_".join(_parts15(_k))))
+                    in _price_keys and _k not in (
+                        "open", "high", "low", "close")):
+                # Order15b encoded/forged bar twin
+                # (official_high / chunked / NATO / braille):
+                # protective adverse still reads exact.
+                _twins.append((
+                    _affix_base(_bar_key(
+                        "_".join(_parts15(_k)))), _v))
             elif _canon in _price_keys and _k not in (
                     "open", "high", "low", "close"):
                 # Affix/single-letter/synonym price twin
@@ -993,6 +1391,13 @@ class ExitStepper:
             # Exec6c: a lying-__eq__ kind object equalled both
             # "partial" and "close" and drained the book.
             return
+        # Order15b: forged/encoded dissent beside the exact
+        # close claim never drains the book.
+        if _object_dissent15(event, {
+                "volume": getattr(event, "volume", None),
+                "stop_loss": getattr(pos, "stop0", None),
+                "take_profit": None}):
+            return
         # Union idempotency (exec5 + size5c + battery36): hold
         # the event OBJECTS, never id(event) — a discarded
         # event's id is reused by the next event, which silently
@@ -1087,6 +1492,9 @@ def _restore_pin14() -> None:
 
 for _pin14_name in ("_bar_key", "_affix_base",
                     "_container_dissent", "_variant_canons14",
-                    "_marker_decode14", "_close_reason"):
+                    "_marker_decode14", "_close_reason",
+                    "_readings15", "_parts15", "_phrase15",
+                    "_object_dissent15", "_value_dissent15",
+                    "_key_dissent15", "_stored_items15"):
     _PIN14_FUNCS[_pin14_name] = globals()[_pin14_name]
 del _pin14_name

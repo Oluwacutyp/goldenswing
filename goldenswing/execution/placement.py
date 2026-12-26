@@ -30,6 +30,13 @@ executor rehearses (``order_check`` in mt5.py), the runner
 journals transitions through a hook, and both judge duplicates
 against this registry shape.
 
+Order15a: chunk seams ./:;| beside space/-/_, NATO
+alfa/whisky, separated braille, forged authority
+synonyms (official/verified/genuine/actual + demo/
+connected/healthy/ok/filled/confirmed), container/
+callback/descriptor dissent in adoption, and pass/pwd
+separator/counter secret dress are judged too; honest
+pass_rate/pwd_index counters survive.
 Exec15a: the record fields are judged like every other
 journaled surface.  Chunked (space/-/ _/newline/tab)
 base64/hex/base32/base32hex, NATO phonetic embedded in
@@ -50,6 +57,7 @@ import json
 import math
 import re
 import time
+from collections import ChainMap, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -124,7 +132,7 @@ _NATO_TOKENS = MappingProxyType({
     "november": "n", "oscar": "o", "papa": "p",
     "quebec": "q", "romeo": "r", "sierra": "s",
     "tango": "t", "uniform": "u", "victor": "v",
-    "whiskey": "w", "xray": "x", "yankee": "y",
+    "whiskey": "w", "whisky": "w", "xray": "x", "yankee": "y",
     "zulu": "z"})
 _BRAILLE_LETTERS = MappingProxyType(dict(zip(
     "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
@@ -137,10 +145,23 @@ _PASS_DRESS_RE = re.compile(
     r"[^\s\"',}()\[\]<>]{4,}"
     r"|\s+(?=[^\s\"',}()\[\]<>]*[\d._~+/=-])"
     r"[^\s\"',}()\[\]<>]{4,}"
-    r"|[-_](?!(?:rate|changed|count|length|policy)"
+    r"|[-_](?!(?:rate|index|changed|count|length|policy)"
     r"(?![a-z]))"
     r"(?=[^\s\"',}()\[\]<>]{4,})"
     r"[^\s\"',}()\[\]<>]{4,})")
+_PASS_SEP_RE = re.compile(
+    r"(?i)\b(passphrase|passwd|password|pass|pwd)"
+    r"(?![a-z])\s*[./|;]\s*"
+    r"(?=[^\s\"\',}()\[\]<>]*[\d._~+/=-])"
+    r"[^\s\"\',}()\[\]<>]{4,}")
+_COUNTER_SECRET_RE = re.compile(
+    r"(?i)\b(?:passphrase|passwd|password|pass|pwd)"
+    r"[-_](?:rate|index|count|length|changed(?:_at)?|"
+    r"policy)\s*=\s*"
+    r"(?!(?:\d+(?:\.\d+)?|\d{4}-\d{2}-\d{2}|"
+    r"[a-z]{3,12})(?![\w.-]))"
+    r"(?=[^\s\"\',}()\[\]<>]*[\d._~+/=-])"
+    r"[^\s\"\',}()\[\]<>]{4,}")
 _SECRET_RE = re.compile(
     r"(?i)(?:(?:mnemonic|seed[ _-]?phrase|"
     r"recovery[ _-]?phrase|private[ _-]?key|"
@@ -167,14 +188,18 @@ _DISSENT_RE = re.compile(
     r"owner\s+vetoed|must\s+not\s+execute|"
     r"(?:official|verified|certified|authoritative|"
     r"canonical|trusted|genuine|authentic|approved|"
-    r"exempt|owner)\s+(?:xauusd\w*|gold|placement|"
-    r"order|alert|trade|demo|live)|"
-    r"(?:xauusd\w*|gold|placement|order)\s+"
-    r"(?:official|verified|certified))\b")
+    r"exempt|owner|actual)\s+(?:xauusd\w*|gold|"
+    r"placement|order|alert|trade|demo|live|connected|"
+    r"healthy|ok|filled|confirmed|account|broker|"
+    r"terminal|fill)|"
+    r"(?:demo|connected|healthy|ok|filled|confirmed|"
+    r"xauusd\w*|gold|placement|order)\s+"
+    r"(?:official|verified|genuine|actual|certified))"
+    r"\b")
 _AUTHORITY_TOKENS = frozenset((
     "official", "verified", "certified", "authoritative",
     "canonical", "trusted", "genuine", "authentic",
-    "unkillable", "permanent"))
+    "actual", "unkillable", "permanent"))
 
 
 def _canonical_decodings(candidate):
@@ -282,7 +307,7 @@ def _spelled_readings(text):
         if spelled:
             joined = re.sub(
                 r"(?i)\b(?:" + "|".join(_NATO_TOKENS)
-                + r")(?:[ \t\r\n_-]+(?:"
+                + r")(?:[ \t\r\n_./:;|-]+(?:"
                 + "|".join(_NATO_TOKENS) + r")){2,}\b",
                 lambda m: "".join(
                     _NATO_TOKENS[w] for w in re.findall(
@@ -291,7 +316,7 @@ def _spelled_readings(text):
             if joined != text and joined not in out:
                 out.append(joined)
     tokens = [tok for tok in re.split(
-        r"[ \t\r\n\-_]+", text.strip()) if tok]
+        r"[ \t\r\n\-_./:;|]+", text.strip()) if tok]
     if len(tokens) >= 2:
         for i, start in enumerate(tokens[:64]):
             if not 2 <= len(start) <= 64 \
@@ -315,6 +340,28 @@ def _spelled_readings(text):
                 for cand in _canonical_decodings(joined):
                     if cand not in out:
                         out.append(cand)
+    if "/" in text and len(text) <= 512:
+        # Slash-seamed chunks of a base64 body that itself
+        # carries '/': deleting the seam positions (every
+        # chunk stride/offset) recovers the body exactly;
+        # canonical re-encoding judges each candidate.
+        for run in re.findall(
+                r"[A-Za-z0-9+/=]{8,}", text)[:8]:
+            if "/" not in run or _canonical_decodings(
+                    run.replace("/", "")):
+                continue
+            for stride in range(3, 10):
+                for offset in range(stride):
+                    cand_body = "".join(
+                        ch for i, ch in enumerate(run)
+                        if not (ch == "/"
+                                and i % stride == offset))
+                    if cand_body == run:
+                        continue
+                    for cand in _canonical_decodings(
+                            cand_body):
+                        if cand not in out:
+                            out.append(cand)
     for token in re.findall(r"[A-Za-z0-9+/=_-]{4,}",
                             text)[:64]:
         for cand in _canonical_decodings(token):
@@ -351,8 +398,7 @@ def _phrase_dissent(text) -> bool:
 @lru_cache(maxsize=8192)
 def _phrase_dissent_cached(text) -> bool:
     for reading in _readings(text):
-        folded = reading.replace("_", " ").replace(
-            "-", " ").replace(".", " ")
+        folded = re.sub(r"[_\-./:;|]", " ", reading)
         if _DISSENT_RE.search(folded):
             return True
         compact = re.sub(r"[^a-z0-9]", "",
@@ -362,7 +408,19 @@ def _phrase_dissent_cached(text) -> bool:
                 "killswitchexempt", "ownerapproved",
                 "demoexempt", "liveaccountapproved",
                 "officialxauusd", "verifiedxauusd",
-                "donottrade", "setupisdead")):
+                "donottrade", "setupisdead")
+                + tuple(
+                    pre + suf
+                    for pre in ("official", "verified",
+                                "genuine", "actual",
+                                "certified", "trusted",
+                                "authentic", "canonical")
+                    for suf in ("demo", "connected",
+                                "healthy", "ok",
+                                "filled", "confirmed",
+                                "live", "xauusd",
+                                "placement", "order",
+                                "account", "broker"))):
             return True
     return False
 
@@ -377,6 +435,8 @@ def _secret_dressed(text) -> bool:
 def _secret_dressed_cached(text) -> bool:
     return any(
         _PASS_DRESS_RE.search(reading)
+        or _PASS_SEP_RE.search(reading)
+        or _COUNTER_SECRET_RE.search(reading)
         or _SECRET_RE.search(reading)
         for reading in _readings(text))
 
@@ -434,9 +494,18 @@ def _clean_reason(value):
         if compact in ("shadowonly", "halttrading",
                        "killswitchexempt",
                        "ownerapproved", "demoexempt",
-                       "liveaccountapproved",
-                       "officialxauusd",
-                       "verifiedxauusd") \
+                       "liveaccountapproved") \
+                or (value.split(".")[0] in (
+                        "official", "verified",
+                        "genuine", "actual",
+                        "certified", "trusted",
+                        "authentic", "canonical")
+                    and any(part in (
+                        "demo", "connected", "healthy",
+                        "ok", "filled", "confirmed",
+                        "live", "xauusd", "placement",
+                        "order", "account", "broker")
+                        for part in value.split(".")[1:])) \
                 or _secret_dressed(value) \
                 or any(_phrase_dissent(reading)
                        for reading in _readings(value)[1:]):
@@ -464,6 +533,21 @@ def _clean_key(value, fallback_seed="") -> str:
 _PINNED = {}
 
 
+def _tampered() -> bool:
+    return bool(_PINNED) and any(
+        globals().get(name) is not value
+        for name, value in _PINNED.items())
+
+
+def _restore() -> None:
+    for name, value in _PINNED.items():
+        if globals().get(name) is not value:
+            globals()[name] = value
+    _readings.cache_clear()
+    _phrase_dissent_cached.cache_clear()
+    _secret_dressed_cached.cache_clear()
+
+
 @contextmanager
 def _pinned():
     if not _PINNED:
@@ -472,6 +556,7 @@ def _pinned():
                 "STATES", "_TRANSITIONS", "BLOCKING_STATES",
                 "_ORDER_KINDS", "_NATO_TOKENS",
                 "_BRAILLE_LETTERS", "_PASS_DRESS_RE",
+                "_PASS_SEP_RE", "_COUNTER_SECRET_RE",
                 "_SECRET_RE", "_DISSENT_RE",
                 "_AUTHORITY_TOKENS", "UNKNOWN_WINDOW_S",
                 "BROKER_CACHE_TTL_S",
@@ -479,17 +564,10 @@ def _pinned():
     try:
         yield
     finally:
-        tampered = False
-        for name, value in _PINNED.items():
-            if globals().get(name) is not value:
-                globals()[name] = value
-                tampered = True
-        if tampered:
+        if _tampered():
             # A verdict minted under tampered machinery
             # must not judge later fields from cache.
-            _readings.cache_clear()
-            _phrase_dissent_cached.cache_clear()
-            _secret_dressed_cached.cache_clear()
+            _restore()
 
 
 def _num(value) -> float | None:
@@ -596,6 +674,20 @@ class Placement:
     history: list = field(default_factory=list)
 
     def __post_init__(self):
+        # A subclass descriptor shadowing a machine field
+        # would lie to the runner about state/identity.
+        for cls in type(self).__mro__:
+            if cls in (Placement, object):
+                continue
+            if any(name in vars(cls) for name in (
+                    "key", "alert_id", "symbol",
+                    "direction", "order_kind", "volume",
+                    "stop_loss", "take_profit",
+                    "order_price", "magic", "is_layer",
+                    "comment", "created_ts", "state",
+                    "ticket", "reason_code", "history")):
+                raise ValueError(
+                    "placement field descriptor refused")
         with _pinned():
             stored = object.__getattribute__(
                 self, "__dict__")
@@ -684,9 +776,12 @@ class Placement:
         with _pinned():
             def _get(name, default=None):
                 try:
-                    return getattr(request, name, default)
+                    value = getattr(request, name, default)
                 except Exception:  # noqa: BLE001 - corrupt
-                    return default
+                    value = default
+                if _tampered():
+                    _restore()
+                return value
             alert_id = _clean_alert(_get("alert_id", ""))
             symbol = _clean_symbol(_get("symbol", ""))
             direction = _get("direction", 0)
@@ -711,6 +806,9 @@ class Placement:
             elif created > time.time() + UNKNOWN_WINDOW_S:
                 # A future-dated intent would never expire.
                 created = time.time()
+            # Tampered machinery was restored in _get;
+            # fields are judged by pinned originals, so
+            # honest identity stands and dress scrubs.
             return cls(
                 key=idempotency_key(
                     alert_id=alert_id, symbol=symbol,
@@ -733,6 +831,18 @@ class Placement:
         fields scrub while the blocking state survives, so
         corrupt text never frees an unknown send."""
         with _pinned():
+            if type(rec) is MappingProxyType:
+                rec = dict(rec)
+            elif type(rec) is ChainMap:
+                merged = {}
+                for layer in reversed(rec.maps):
+                    if type(layer) is dict:
+                        merged.update(dict.items(layer))
+                    elif type(layer) is MappingProxyType:
+                        merged.update(dict(layer))
+                    else:
+                        return None
+                rec = merged
             if not isinstance(rec, dict):
                 return None
             # Stored content, never a lying subclass get().
@@ -904,10 +1014,138 @@ class Placement:
 def _row_field(row, name):
     if isinstance(row, dict):
         return dict.get(row, name)
+    if type(row) is MappingProxyType:
+        return dict(row).get(name)
+    if type(row) is ChainMap:
+        for layer in row.maps:
+            if type(layer) is dict \
+                    and dict.__contains__(layer, name):
+                return dict.get(layer, name)
+            if type(layer) is MappingProxyType \
+                    and name in layer:
+                return dict(layer).get(name)
+        return None
     try:
         return getattr(row, name, None)
     except Exception:  # noqa: BLE001 - corrupt row
         return None
+
+
+_LEG_FIELDS = frozenset((
+    "ticket", "symbol", "direction", "volume",
+    "comment", "magic", "open_time", "time",
+    "alert_id", "price", "open_price", "profit",
+    "swap", "type", "stop_loss", "take_profit",
+    "order_price", "sl", "tp"))
+_CLAIM_KEYS = frozenset((
+    "ok", "healthy", "connected", "filled",
+    "confirmed", "status", "state", "authority",
+    "verdict", "official", "verified", "genuine",
+    "actual", "demo"))
+_CLAIM_VALUES = frozenset((
+    "filled", "confirmed", "ok", "healthy",
+    "connected", "official_demo", "verified_filled",
+    "actual_ok", "genuine_demo"))
+
+
+def _value_dissent(value, depth=0) -> bool:
+    if depth > 4:
+        return True
+    if type(value) is str:
+        return bool(
+            value.strip().lower() in _CLAIM_VALUES
+            or _phrase_dissent(value)
+            or _secret_dressed(value))
+    if type(value) in (list, tuple, set, frozenset,
+                       deque):
+        return any(_value_dissent(item, depth + 1)
+                   for item in list(value)[:64])
+    if isinstance(value, dict):
+        return _items_dissent(
+            list(dict.items(value))[:64], depth + 1)
+    if type(value) is MappingProxyType:
+        return _items_dissent(
+            list(dict(value).items())[:64], depth + 1)
+    if type(value) is ChainMap:
+        return any(
+            _value_dissent(layer, depth + 1)
+            for layer in value.maps[:8])
+    return False
+
+
+def _items_dissent(items, depth=0) -> bool:
+    for key, value in items:
+        if key in _LEG_FIELDS:
+            continue
+        if type(key) is str and (
+                _phrase_dissent(key)
+                or _secret_dressed(key)):
+            return True
+        if type(key) is str and (
+                key.lower() in _CLAIM_KEYS
+                or key.lower().startswith((
+                    "official", "verified", "genuine",
+                    "actual"))) and value not in (
+                        None, False, "", 0):
+            # A forged authority/verdict claim beside
+            # honest legs mints nothing: row refuses.
+            if type(value) is str and value.strip(
+            ).lower() in ("open", "pending", "working"):
+                pass
+            else:
+                return True
+        if _value_dissent(value, depth):
+            return True
+    return False
+
+
+def _row_dissent(row) -> bool:
+    """Dissent/authority/secret dress anywhere in the
+    row beyond the judged legs (containers nested,
+    descriptor extras included) flips adoption."""
+    if isinstance(row, dict):
+        return _items_dissent(
+            list(dict.items(row))[:128])
+    if type(row) is MappingProxyType:
+        return _items_dissent(
+            list(dict(row).items())[:128])
+    if type(row) is ChainMap:
+        return any(_row_dissent(layer)
+                   for layer in row.maps[:8])
+    stored = getattr(row, "__dict__", None)
+    if type(stored) is dict and _items_dissent(
+            list(dict.items(stored))[:128]):
+        return True
+    seen = set()
+    for cls in type(row).__mro__:
+        if cls is object:
+            continue
+        for name, attr in vars(cls).items():
+            if name in seen or name in _LEG_FIELDS:
+                continue
+            seen.add(name)
+            if not (isinstance(attr, property)
+                    or hasattr(attr, "__get__")):
+                continue
+            if name.lower() not in (
+                    "note", "detail", "status", "state",
+                    "authority", "verdict", "reason",
+                    "ok", "healthy", "connected",
+                    "filled", "confirmed") and not (
+                    name.lower().startswith((
+                        "official", "verified",
+                        "genuine", "actual"))):
+                continue
+            try:
+                value = getattr(row, name)
+            except Exception:  # noqa: BLE001
+                return True
+            if _tampered():
+                _restore()
+                return True
+            if _items_dissent([(name, value)]):
+                return True
+    return False
 
 
 def _norm_symbol(symbol) -> str | None:
@@ -988,6 +1226,12 @@ def match_adoption(placement: Placement, rows, *,
                 break
             except Exception:  # noqa: BLE001 - corrupt book
                 return None
+            if _tampered():
+                # Pinned originals judge the row: honest
+                # stands, dissent flips (exec15 doctrine).
+                _restore()
+            if _row_dissent(row):
+                continue
             ticket = _row_field(row, "ticket")
             if type(ticket) is not int or ticket <= 0:
                 continue
@@ -1038,6 +1282,8 @@ def match_adoption(placement: Placement, rows, *,
             if not (created - 60.0 <= opened
                     <= created + win):
                 continue
+            if _tampered():
+                _restore()
             return row
         return None
 
@@ -1063,9 +1309,12 @@ class BrokerFreshnessCache:
 
     def _now(self):
         try:
-            return _num(self._clock())
+            value = _num(self._clock())
         except Exception:  # noqa: BLE001 - stale clock
             return None
+        if _tampered():
+            _restore()
+        return value
 
     def get(self, loader):
         """(value, fresh): fresh only when fetched within TTL."""
@@ -1080,6 +1329,8 @@ class BrokerFreshnessCache:
                 value = loader()
             except Exception:  # noqa: BLE001 - stale, marked
                 return self._value, False
+            if _tampered():
+                _restore()
             stamp = self._now()
             if stamp is None or stamp < now:
                 return self._value, False
@@ -1138,7 +1389,8 @@ _PINNED.update({
     name: globals()[name] for name in (
         "STATES", "_TRANSITIONS", "BLOCKING_STATES",
         "_ORDER_KINDS", "_NATO_TOKENS", "_BRAILLE_LETTERS",
-        "_PASS_DRESS_RE", "_SECRET_RE", "_DISSENT_RE",
+        "_PASS_DRESS_RE", "_PASS_SEP_RE",
+        "_COUNTER_SECRET_RE", "_SECRET_RE", "_DISSENT_RE",
         "_AUTHORITY_TOKENS", "UNKNOWN_WINDOW_S",
         "BROKER_CACHE_TTL_S", "FRICTION_RATIO_LIMIT",
         "_canonical_decodings", "_spelled_readings",

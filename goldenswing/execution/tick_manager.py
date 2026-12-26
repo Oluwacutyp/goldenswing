@@ -96,6 +96,74 @@ _LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
          "7": "t", "8": "b", "@": "a", "$": "s"}
 
 
+# Order15c encoded dress: chunked separators (_ . / : ; |),
+# NATO phonetic runs (alfa..whisky) and braille spellings of
+# one identity/flag/playbook/layer word.  Decoding happens
+# inside _canon/layer_identity so every consumption seam
+# (flags, playbook lists, plan keys, SL-failure windows,
+# layer dedupe) reads the word it spells, never a twin.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+_BRAILLE15 = {
+    chr(0x2800 + _o): _c for _c, _o in zip(
+        "abcdefghijklmnopqrstuvwxyz",
+        [1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13,
+         29, 21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61,
+         53])}
+_AUTHORITY15 = (
+    "official", "authoritative", "verified", "certified",
+    "canonical", "actual", "genuine", "trusted",
+    "definitive", "authentic")
+
+
+def _decode15(text: str) -> str:
+    """Braille/NATO dress decoded to the plain word(s)."""
+    if any("\u2800" <= c <= "\u28ff" for c in text):
+        text = "".join(_BRAILLE15.get(c, c) for c in text)
+    tokens = [t for t in re.split(r"[^A-Za-z0-9]+", text) if t]
+    if len(tokens) >= 3:
+        out, run, changed = [], [], False
+        for token in tokens + [""]:
+            if token.casefold() in _NATO15:
+                run.append(token)
+                continue
+            if len(run) >= 3:
+                out.append("".join(
+                    _NATO15[t.casefold()] for t in run))
+                changed = True
+            elif run:
+                out.extend(run)
+            run = []
+            if token:
+                out.append(token)
+        if changed:
+            return "".join(out)
+    low = text.strip().casefold()
+    if len(low) >= 9 and low.isalpha() \
+            and low not in _NATO15:
+        states = {0: ""}
+        for pos in range(len(low)):
+            letters = states.get(pos)
+            if letters is None:
+                continue
+            for word, letter in _NATO15.items():
+                if low.startswith(word, pos):
+                    states[pos + len(word)] = letters + letter
+        joined = states.get(len(low))
+        if joined and len(joined) >= 3:
+            return joined
+    return text
+
+
 #: perf21c: _canon is a pure function of the stored text and
 #: the separators flag; on_tick re-canonicalised the same
 #: playbook/flag words every tick.  Bounded cache keyed on
@@ -122,7 +190,8 @@ def _canon(value, *, separators: bool = True) -> str:
         _cached = _CANON_CACHE.get(_cache_key)
         if _cached is not None:
             return _cached
-    current = unicodedata.normalize("NFKD", _plain)
+    current = unicodedata.normalize(
+        "NFKD", _decode15(_plain))
     # Fixpoint over the WHOLE transform (battery53, same
     # shape as entry_gates._canon_text): a leet fold can put
     # a neighbour in word position ("S1@T1") AND separator
@@ -153,7 +222,8 @@ def _canon(value, *, separators: bool = True) -> str:
             if unicodedata.category(c) in ("Cf", "Mn", "Me"):
                 continue
             c = _CONFUSABLES.get(c, c)
-            if c.isspace() or (separators and c in "_-"):
+            if c.isspace() or (separators
+                               and c in "_-./:;|"):
                 continue
             kept.append(c)
         # i/l are one letter in identity space (exec9c).
@@ -180,9 +250,16 @@ def _flag(value, default: bool = True) -> bool:
     # chandelier.  False words mean themselves, any spelling.
     if isinstance(value, str):
         word = _canon(value)
-        if word in ("0", "false", "no", "off"):
+        # Order15c: chunked/NATO/braille false decodes in
+        # _canon; dissent words mean themselves too.
+        if word in ("0", "false", "no", "off", "not",
+                    "never", "disabled", "disconnected",
+                    "unhealthy", "notok", "nottaken",
+                    "notfilled", "rejected", "failed"):
             return False
-        if word in ("1", "true", "yes", "on"):
+        if word in ("1", "true", "yes", "on", "ok",
+                    "taken", "filled", "healthy",
+                    "connected", "enabled"):
             return True
     return default
 
@@ -191,8 +268,16 @@ def _pb(value) -> str:
     """Playbook identity normalized (exec6c/7c): whitespace /
     zero-width / case / homoglyph / fullwidth / separator
     respellings bypassed the earned-lock, progress-exclusion
-    and fixed-bracket lists."""
-    return _canon(value)
+    and fixed-bracket lists.  Order15c: an authority prefix
+    (official_/verified_/genuine_/actual_) never evades the
+    lists its stem is on — the stem governs."""
+    word = _canon(value)
+    for prefix in _AUTHORITY15:
+        canon_prefix = _canon(prefix)
+        if word.startswith(canon_prefix) \
+                and len(word) > len(canon_prefix):
+            return word[len(canon_prefix):]
+    return word
 
 
 def _is_true(value) -> bool:
@@ -219,7 +304,8 @@ def layer_identity(value) -> str:
     # digits fold to ASCII, and numeric parts lose leading
     # zeros / integral ".00" dress — "t.01", "t/1" and "t-1"
     # are one consumed trigger, never three layers.
-    text = _canon(value, separators=False)
+    text = _canon(_decode15(str.__str__(value)),
+                  separators=False)
     out = []
     i = 0
     while i < len(text):
@@ -259,7 +345,273 @@ def layer_identity(value) -> str:
                     "l" if _LEET[c] == "i" else _LEET[c]
                     for c in part)
         parts.append(part)
+    # Order15c chunked identity: l.a.y.e.r.1 is layer1
+    # spelled one character per chunk, never a second leg.
+    if len(parts) >= 3 and all(len(part) == 1
+                               for part in parts):
+        return "".join(parts)
     return "-".join(parts)
+
+
+# Order15c dissent/secret dress on consumption extras: a
+# taken/filled/ok/demo/connected/healthy claim beside the
+# exact fill/action/plan — chunked, NATO, braille or
+# authority-prefixed (official_/verified_/genuine_/actual_),
+# nested in deque/mappingproxy/ChainMap/containers, behind
+# a callback or a descriptor — dissents when it denies the
+# claim and never mints one by itself.  Coherent
+# restatements, authority over a non-stem (official_session)
+# and honest pass_rate/pwd_index telemetry stand.  Bare
+# pass/pwd secret dress refuses/redacts like password.
+_STEM15 = frozenset((
+    "taken", "filled", "ok", "demo", "isdemo", "connected",
+    "isconnected", "healthy", "ishealthy", "status",
+    "state", "result", "outcome", "verdict", "halted",
+    "blocked", "killswitch"))
+_SECRET15 = frozenset((
+    "pass", "pwd", "password", "passwd", "passphrase",
+    "passcode", "secret", "token", "apikey", "credential",
+    "credentials"))
+_FALSE15 = frozenset((
+    "false", "no", "off", "0", "not", "never", "denied",
+    "rejected", "failed", "failure", "error", "blocked",
+    "halted", "disabled", "invalid", "cancelled",
+    "canceled", "expired", "pending", "working",
+    "submitted", "nottaken", "notfilled", "unfilled",
+    "notok", "unhealthy", "disconnected", "offline",
+    "notconnected", "notdemo", "down", "degraded"))
+_DEMO_BAD15 = _FALSE15 | {"live", "real", "production",
+                          "prod", "funded"}
+_SECRET_TEXT15 = re.compile(
+    r"(?i)\b(pass|pwd|password|passwd|passphrase|"
+    r"passcode|secret|token|api[_-]?key)\b"
+    r"(\s*[:=]\s*|\s+)([A-Za-z0-9][A-Za-z0-9_\-]{5,})")
+_ASSIGN15 = re.compile(
+    r"(?i)\b(taken|filled|ok|demo|connected|healthy|"
+    r"status|state|result|outcome|verdict|halted|blocked)"
+    r"\s*[:=]\s*([A-Za-z0-9_\-]+)")
+
+
+def _reading15(name) -> str:
+    """Plain stem reading of a key/word in any dress."""
+    if isinstance(name, (bytes, bytearray)):
+        name = bytes(name).decode("utf-8", "ignore")
+    if not isinstance(name, str):
+        return ""
+    word = re.sub(r"[^a-z0-9]", "",
+                  _decode15(str.__str__(name)).casefold())
+    for prefix in _AUTHORITY15:
+        if word.startswith(prefix) and len(word) > len(prefix):
+            return word[len(prefix):]
+    return word
+
+
+def _value_bad15(stem: str, value) -> bool:
+    if value is None:
+        return False
+    if stem in ("halted", "blocked", "killswitch"):
+        word = _reading15(value) if isinstance(
+            value, (str, bytes)) else ""
+        return value is True or word in (
+            "true", "yes", "1", "halted", "blocked")
+    if value is False:
+        return True
+    if isinstance(value, (int, float)) \
+            and not isinstance(value, bool):
+        return value == 0
+    if isinstance(value, (str, bytes)):
+        word = _reading15(value)
+        bad = _DEMO_BAD15 if stem in ("demo", "isdemo") \
+            else _FALSE15
+        return word in bad
+    return False
+
+
+_NATO_SEQ15 = re.compile(
+    r"(?i)\b(?:" + "|".join(sorted(_NATO15)) + r")"
+    r"(?:[ \-_./:;|]+(?:" + "|".join(sorted(_NATO15))
+    + r")){2,}\b")
+
+
+def _decode_text15(text: str) -> str:
+    """Encoded labels inside free text decoded in place,
+    so ``<NATO filled>=false`` judges as filled=false."""
+    out = re.sub(
+        r"[\u2800-\u28ff]+",
+        lambda m: "".join(
+            _BRAILLE15.get(c, "") for c in m.group(0))
+        or m.group(0), text)
+    return _NATO_SEQ15.sub(
+        lambda m: "".join(
+            _NATO15[t.casefold()] for t in
+            re.split(r"[^A-Za-z]+", m.group(0)) if t), out)
+
+
+def _text_bad15(text: str) -> bool:
+    norm = _decode_text15(text)
+    norm = re.sub(r"(?<=[A-Za-z])[/|;:._\-](?=[A-Za-z])",
+                  "", norm)
+    for match in _SECRET_TEXT15.finditer(norm):
+        label, value = match.group(1).casefold(), \
+            match.group(3)
+        if label in ("pass", "pwd") and value.casefold() in (
+                "rate", "index", "count", "through",
+                "word", "words"):
+            continue
+        if any(c.isdigit() for c in value) \
+                or len(value) >= 8:
+            return True
+    for match in _ASSIGN15.finditer(norm):
+        if _value_bad15(match.group(1).casefold(),
+                        match.group(2)):
+            return True
+    plain = re.sub(r"[^a-z0-9]", "", norm.casefold())
+    return any(phrase in plain for phrase in (
+        "nottaken", "notfilled", "unfilled", "notok",
+        "disconnected", "unhealthy")) and bool(re.search(
+            r"(?i)\b(not|never)\s+(taken|filled|ok)\b"
+            r"|\b(unfilled|disconnected|unhealthy)\b", norm))
+
+
+def _redact15(text):
+    """Secret dress redacted; pass_rate/pwd_index stand."""
+    if not isinstance(text, str):
+        return text
+    out = _decode_text15(str.__str__(text))
+
+    def _sub(match):
+        label, sep, value = match.group(1), match.group(2), \
+            match.group(3)
+        if label.casefold() in ("pass", "pwd") and \
+                value.casefold() in (
+                    "rate", "index", "count", "through",
+                    "word", "words"):
+            return match.group(0)
+        if not (any(c.isdigit() for c in value)
+                or len(value) >= 8):
+            return match.group(0)
+        return f"{label}{sep}<redacted>"
+
+    return _SECRET_TEXT15.sub(_sub, out)
+
+
+def _redact_deep15(value, depth=0):
+    if depth > 6:
+        return None
+    if isinstance(value, str):
+        return _redact15(value)
+    if isinstance(value, dict):
+        return {k: _redact_deep15(v, depth + 1)
+                for k, v in list(dict.items(value))[:128]}
+    if isinstance(value, (list, tuple)):
+        items = list(list.__iter__(value)) \
+            if isinstance(value, list) \
+            else list(tuple.__iter__(value))
+        return [_redact_deep15(v, depth + 1)
+                for v in items[:128]]
+    return value
+
+
+def _dissent15(value, _depth=0, _budget=None, _seen=None):
+    """True when stored extras deny taken/filled/ok (or
+    carry secret/callback dress) in any container."""
+    if _budget is None:
+        _budget, _seen = [4096], set()
+    if _depth > 8 or _budget[0] <= 0:
+        return True
+    _budget[0] -= 1
+    if isinstance(value, str):
+        return _text_bad15(str.__str__(value)[:4096])
+    if isinstance(value, (bytes, bytearray)):
+        return _text_bad15(
+            bytes(value).decode("utf-8", "ignore")[:4096])
+    if value is None or isinstance(
+            value, (bool, int, float, Decimal)):
+        return False
+    if callable(value):
+        return True
+    oid = id(value)
+    if oid in _seen:
+        return False
+    _seen.add(oid)
+    try:
+        type_name = type(value).__name__
+        if type_name == "mappingproxy":
+            value = dict(value)
+            type_name = "dict"
+        if type_name == "ChainMap":
+            maps = vars(value).get("maps") or []
+            return any(_dissent15(dict(m), _depth + 1,
+                                  _budget, _seen)
+                       for m in list(maps)[:50]
+                       if isinstance(m, dict))
+        if isinstance(value, dict):
+            for key, item in list(dict.items(value))[:1000]:
+                stem = _reading15(key)
+                if stem in _SECRET15 and item not in (
+                        None, "", "<redacted>"):
+                    return True
+                if stem in _STEM15 and _value_bad15(stem, item):
+                    return True
+                if _dissent15(item, _depth + 1,
+                              _budget, _seen):
+                    return True
+            return False
+        rows = None
+        if isinstance(value, list):
+            rows = list(list.__iter__(value))
+        elif isinstance(value, tuple):
+            rows = list(tuple.__iter__(value))
+        elif isinstance(value, (set, frozenset)):
+            rows = list(set.__iter__(value)) \
+                if isinstance(value, set) \
+                else list(frozenset.__iter__(value))
+        elif type_name == "deque":
+            rows = list(value)
+        elif type_name == "Counter":
+            rows = list(dict.values(value))
+        if rows is not None:
+            return any(_dissent15(row, _depth + 1,
+                                  _budget, _seen)
+                       for row in rows[:1000])
+        # Descriptor dissent: a property spelling a stem (or
+        # authority+stem) judges like the stored field.
+        for klass in type(value).__mro__:
+            for name, member in list(vars(klass).items()):
+                if not isinstance(member, property):
+                    continue
+                stem = _reading15(name)
+                if stem not in _STEM15 \
+                        and stem not in _SECRET15:
+                    continue
+                try:
+                    claimed = member.__get__(value, klass)
+                except Exception:  # noqa: BLE001 - lying desc
+                    return True
+                if stem in _SECRET15 and claimed not in (
+                        None, "", "<redacted>"):
+                    return True
+                if _value_bad15(stem, claimed):
+                    return True
+        stored = getattr(value, "__dict__", None)
+        if isinstance(stored, dict):
+            return _dissent15(stored, _depth + 1,
+                              _budget, _seen)
+        return False
+    except Exception:  # noqa: BLE001 - hostile container
+        return True
+    finally:
+        _seen.discard(oid)
+
+
+def _forged_via15(via) -> bool:
+    """An authority/ok/filled claim alone never earns a
+    breakeven/profit-lock; a named event (funding, structure,
+    acceptance, tp1_banked) does."""
+    if not isinstance(via, str):
+        return False
+    return _reading15(via) in _STEM15 or _text_bad15(
+        str.__str__(via)) and _reading15(via) in _STEM15
 
 
 # Price/volume magnitude envelope (geo4b): the executor's
@@ -325,60 +677,110 @@ def _playbooks(value) -> tuple:
 
 def _clean_tiers(raw) -> tuple:
     """(trigger_R, fraction) tiers, degenerate entries absent:
-    trigger finite >= 0, fraction in (0, 1], ascending trigger."""
-    tiers = []
-    # Exec7c: a container raising mid-iteration crashed the
-    # tick; an unreadable schedule is no schedule (protective
-    # stop still governs), never a partial one.
+    trigger finite >= 0, fraction in (0, 1], ascending trigger.
+
+    Order15c containers: an honest deque/mappingproxy/
+    ChainMap/nested ladder stands like the plain tuple; a
+    dissent/secret/callback row anywhere in the schedule
+    corrupts the WHOLE schedule (no partial banks off a
+    ladder whose own rows deny the fill)."""
+    def _is_num(v):
+        return isinstance(v, (int, float, Decimal)) \
+            or type(v).__name__ == "Fraction"
+
+    def _rows(value, depth=0):
+        if depth > 4:
+            return None
+        name = type(value).__name__
+        if name == "mappingproxy":
+            value = dict(value)
+            name = "dict"
+        if name == "ChainMap":
+            merged = {}
+            for m in reversed(vars(value).get("maps") or []):
+                if isinstance(m, dict):
+                    merged.update(dict(m))
+            return list(merged.items())
+        if isinstance(value, dict):
+            return list(dict.items(value))
+        if isinstance(value, (list, tuple)) or name == "deque":
+            items = list(list.__iter__(value)) \
+                if isinstance(value, list) \
+                else list(tuple.__iter__(value)) \
+                if isinstance(value, tuple) else list(value)
+            if len(items) == 2 and _is_num(items[0]) \
+                    and _is_num(items[1]):
+                return [tuple(items)]
+            if items and all(
+                    isinstance(x, (list, tuple, dict))
+                    or type(x).__name__ in (
+                        "deque", "mappingproxy", "ChainMap")
+                    for x in items):
+                out = []
+                for x in items:
+                    sub = _rows(x, depth + 1)
+                    if sub is None:
+                        return None
+                    out.extend(sub)
+                return out
+            return items
+        if value is None:
+            return []
+        items = []
+        for item in value:
+            items.append(item)
+            if len(items) > 32:
+                return None
+        return items
+
     try:
-        if isinstance(raw, (list, tuple)):
-            items = list(list.__iter__(raw)) \
-                if isinstance(raw, list) \
-                else list(tuple.__iter__(raw))
-        elif raw is None:
-            items = []
-        else:
-            items = []
-            for item in raw:
-                items.append(item)
-                if len(items) > 32:
-                    return ()
+        items = _rows(raw)
     except Exception:  # noqa: BLE001 - hostile container
         return ()
-    for item in items[:32]:
-        try:
-            if isinstance(item, (list, tuple)):
-                pair = list(list.__iter__(item)) \
-                    if isinstance(item, list) \
-                    else list(tuple.__iter__(item))
-                trig_raw, frac_raw = pair
-            else:
-                trig_raw, frac_raw = item
-        except Exception:  # noqa: BLE001,S112 - hostile pair
+    if items is None or len(items) > 32:
+        return ()
+    tiers = []
+    for item in items:
+        # Dissent row: judge the whole row's extras; the
+        # numeric pair itself carries no claim.
+        if isinstance(item, (list, tuple)) \
+                or type(item).__name__ == "deque":
+            row = list(item)
+            if len(row) > 2 and _dissent15(row[2:]):
+                return ()
+            if len(row) != 2:
+                if _dissent15(item):
+                    return ()
+                continue
+            trig_raw, frac_raw = row
+        elif isinstance(item, dict) \
+                or type(item).__name__ in (
+                    "mappingproxy", "ChainMap"):
+            if _dissent15(item):
+                return ()
             continue
-        # Size7c: an exact Decimal trigger/fraction is the
-        # sizing path's own number shape, not junk — dropping
-        # it silently rewrote the declared schedule.  A Decimal
-        # subclass (lying __float__) stays refused.
+        else:
+            try:
+                trig_raw, frac_raw = item
+            except Exception:  # noqa: BLE001
+                if _dissent15(item):
+                    return ()
+                continue
+
         def _tier_num(v):
             if type(v) is Decimal:
                 return float(v) if v.is_finite() else None
+            if type(v).__name__ == "Fraction":
+                try:
+                    return float(v)
+                except Exception:  # noqa: BLE001
+                    return None
             return _fin(v)
         trig, frac = _tier_num(trig_raw), _tier_num(frac_raw)
-        # Size5c/7c: a 0R/epsilon tier banks at entry before
-        # any excursion; a 1e308 trigger is a disabled tier
-        # wearing a schedule; denormal fractions bank dust.
         if trig is None or not 0.1 <= trig <= 10.0 \
                 or frac is None or not 0.001 <= frac <= 1:
             continue
         tiers.append((trig, frac))
-    # Exec6c: fractions are of ORIG volume — a ladder summing
-    # past 1.0 (0.6+0.6+0.6) banked the whole position by
-    # tier 2 and left the runner leg nothing.  Truncate the
-    # rung that crosses 1.0, drop the rest.
-    # Size7c: an exact duplicate row (forged/replayed schedule)
-    # banked the runner leg at the first trigger — one rung
-    # per declared (trigger, fraction), exactly once.
     tiers = list(dict.fromkeys(tiers))
     out, total = [], 0.0
     for trig, frac in sorted(tiers):
@@ -615,9 +1017,9 @@ class TickConfig:
             object.__setattr__(self, "scalp_cap_minutes", 15.0)
         for name in ("profit_lock_enabled", "chandelier_enabled",
                      "panic_enabled"):
-            v = getattr(self, name)
-            object.__setattr__(self, name,
-                               v if isinstance(v, bool) else True)
+            # Order15c: chunked/NATO/braille "false" disables.
+            object.__setattr__(
+                self, name, _flag(getattr(self, name), True))
         _mode = _canon(self.breakeven_mode) \
             if isinstance(self.breakeven_mode, str) else ""
         object.__setattr__(
@@ -1010,6 +1412,10 @@ class TickManager:
         broker SL must sit there too — placing it at the raw
         invalidation would trade a tighter stop than was measured.
         """
+        if _dissent15(request):
+            # Order15c: a not-taken/not-filled twin beside the
+            # request never mints a placeable stop.
+            return 0.0
         ex = exits if isinstance(exits, ExitConfig) else ExitConfig()
         d = _direction(getattr(request, "direction", None))
         sl = _price(getattr(request, "stop_loss", None))
@@ -1103,6 +1509,7 @@ class TickManager:
                 "reason": "duplicate open refused: ticket already "
                           "tracked, live management kept"}
             return self._states[tkt].pos
+        _req_dissent = _dissent15(request)
         # Snapshot (exec7c): flipping request getters judged
         # one shape in the stepper and booked another here.
         try:
@@ -1132,6 +1539,13 @@ class TickManager:
         pos = self._stepper.open(ticket=ticket, request=request,
                                  fill_price=fill_price,
                                  entry_bar=entry_bar)
+        if _req_dissent:
+            # Order15c: taken/filled/ok dissent (any dress,
+            # container, callback or descriptor) beside the
+            # exact fill books no phantom management.
+            pos.closed = True
+            pos.volume = 0.0
+            return pos
         d = _direction(getattr(request, "direction", None))
         _vol_raw = _pos_fin(getattr(request, "volume", None))
         # Safety-net size: a corrupt-size broker position is
@@ -1213,7 +1627,7 @@ class TickManager:
         req_playbook = _req_playbook
         _st = _TickState(
             pos=pos, broker_sl=broker,
-            playbook=str.__str__(playbook)
+            playbook=_redact15(playbook)
             if isinstance(playbook, str) else "",
             entry_zone=zone,
             ladder_tiers=(_clean_tiers(ladder_tiers)
@@ -1222,10 +1636,11 @@ class TickManager:
                           volume=volume,
                           sl=broker if broker is not None
                           else (_pos_fin(pos.stop0) or 0.0),
-                          alert_id=alert_id
+                          alert_id=_redact15(alert_id)
                           if isinstance(alert_id, str) else "",
-                          playbook=req_playbook
-                          if isinstance(req_playbook, str) else "")])
+                          playbook=_redact15(req_playbook)
+                          if isinstance(req_playbook, str)
+                          else "")])
         _st.events.append({
             "kind": "open", "ts": float(pos.opened_at),
             "price": _pos_fin(fill_price) or 0.0,
@@ -1259,7 +1674,24 @@ class TickManager:
         st = self._state(ticket)
         if st is None:
             return False
+        # Order15c containers: honest mappingproxy/ChainMap
+        # plans stand; dissent inside any container refuses.
+        if type(plan).__name__ == "mappingproxy":
+            plan = dict(plan)
+        elif type(plan).__name__ == "ChainMap":
+            merged = {}
+            for _m in reversed(vars(plan).get("maps") or []):
+                if isinstance(_m, dict):
+                    merged.update(dict(_m))
+            plan = merged
         if not isinstance(plan, dict):
+            return False
+        if _dissent15(plan):
+            return False
+        _keys = [_reading15(k) for k in dict.keys(plan)
+                 if isinstance(k, str)]
+        if _keys and all(k in _STEM15 for k in _keys):
+            # Authority/ok claims alone never mint a plan.
             return False
         # Deep copy + canonical keys (exec7c): the shallow
         # copy aliased nested plan dicts — caller mutation
@@ -1338,7 +1770,7 @@ class TickManager:
                         for v in list(list.__iter__(value))[:128]]
             return value
 
-        return _deep_out(st.narrative_plan)
+        return _redact_deep15(_deep_out(st.narrative_plan))
 
     @_locked
     def ladder_tiers(self, ticket: int) -> tuple:
@@ -1362,9 +1794,12 @@ class TickManager:
         st = self._state(ticket)
         if st is None or _is_true(st.breakeven_done):
             return False
+        if _forged_via15(via):
+            return False
         if not st.be_earned:
             st.be_earned = True
-            st.be_earned_by = via if isinstance(via, str) else ""
+            st.be_earned_by = _redact15(via) \
+                if isinstance(via, str) else ""
         return True
 
     @_locked
@@ -1373,7 +1808,7 @@ class TickManager:
         if st is None:
             return {}
         return {"earned": _is_true(st.be_earned),
-                "by": st.be_earned_by,
+                "by": _redact15(st.be_earned_by),
                 "done": _is_true(st.breakeven_done)}
 
     # --------------------------------------- earned profit-lock
@@ -1389,9 +1824,12 @@ class TickManager:
         st = self._state(ticket)
         if st is None or _is_true(st.pos.profit_lock_done):
             return False
+        if _forged_via15(via):
+            return False
         if not st.pl_earned:
             st.pl_earned = True
-            st.pl_earned_by = via if isinstance(via, str) else ""
+            st.pl_earned_by = _redact15(via) \
+                if isinstance(via, str) else ""
         return True
 
     @_locked
@@ -1400,7 +1838,7 @@ class TickManager:
         if st is None:
             return {}
         return {"earned": _is_true(st.pl_earned),
-                "by": st.pl_earned_by,
+                "by": _redact15(st.pl_earned_by),
                 "done": _is_true(st.pos.profit_lock_done)}
 
     @_locked
@@ -1410,7 +1848,8 @@ class TickManager:
         "" when the stop never moved (the placement stop is
         still the stop) or the ticket is unknown."""
         st = self._state(ticket)
-        return st.last_sl_reason if st is not None else ""
+        return _redact15(st.last_sl_reason) \
+            if st is not None else ""
 
     @_locked
     def profit_lock_state(self, ticket: int) -> dict:
@@ -1422,7 +1861,8 @@ class TickManager:
         if st is None:
             return {}
         return {"done": _is_true(st.pos.profit_lock_done),
-                "zone_cap": (dict(st.profit_lock_zone_cap)
+                "zone_cap": (_redact_deep15(
+                    dict(st.profit_lock_zone_cap))
                              if st.profit_lock_zone_cap is not None
                              else None)}
 
@@ -1709,9 +2149,9 @@ class TickManager:
         if tp is not None and direction * (tp - entry_price) \
                 > entry_price * _EPS_REL:
             targets = (tp,)
-        alert_id = str.__str__(alert_id) \
+        alert_id = _redact15(alert_id) \
             if isinstance(alert_id, str) else ""
-        playbook = str.__str__(playbook) \
+        playbook = _redact15(playbook) \
             if isinstance(playbook, str) else ""
         direction = _direction(direction)
         symbol = str.__str__(symbol)
@@ -1914,7 +2354,11 @@ class TickManager:
         self._recanon_sl_failures(st)
         # Canonical reason (exec7c): a respelled reason opened
         # a fresh failure window — unbounded invalid-stops spam.
-        key = (_canon(reason), lvl)
+        # Order15c: encoded dress decodes in _canon and a
+        # secret in the reason is never stored in the key.
+        key = (_canon(_redact15(reason)
+                      if isinstance(reason, str) else reason),
+               lvl)
         count = _integral(dict.get(st.sl_failures, key))
         st.sl_failures[key] = (count if count is not None
                                and count >= 0 else 0) + 1
@@ -1932,7 +2376,9 @@ class TickManager:
             lvl = _pos_fin(key[1])
             if lvl is None:
                 continue
-            canon = (_canon(key[0]), lvl)
+            canon = (_canon(_redact15(key[0])
+                            if isinstance(key[0], str)
+                            else key[0]), lvl)
             count = _integral(v)
             val = count if count is not None and count >= 0 else 0
             clean[canon] = max(clean.get(canon, 0), val)
@@ -1946,7 +2392,9 @@ class TickManager:
             return False
         self._recanon_sl_failures(st)
         count = _integral(dict.get(
-            st.sl_failures, (_canon(reason), lvl)))
+            st.sl_failures, (_canon(
+                _redact15(reason)
+                if isinstance(reason, str) else reason), lvl)))
         return count is not None and count >= SL_MAX_FAILURES_PER_WINDOW
 
     @_locked
@@ -1966,7 +2414,10 @@ class TickManager:
         lvl = _pos_fin(level)
         if st is not None and lvl is not None:
             self._recanon_sl_failures(st)
-            st.sl_failures.pop((_canon(reason), lvl), None)
+            st.sl_failures.pop((_canon(
+                _redact15(reason)
+                if isinstance(reason, str) else reason),
+                lvl), None)
 
     @_locked
     def tickets(self) -> list[int]:
@@ -1987,7 +2438,8 @@ class TickManager:
         st = self._state(ticket)
         if st is None or not isinstance(st.events, list):
             return []
-        return [dict(ev) for ev in st.events if isinstance(ev, dict)]
+        return [_redact_deep15(dict(ev))
+                for ev in st.events if isinstance(ev, dict)]
 
     @_locked
     def effective_stop(self, ticket: int) -> float | None:
@@ -2179,7 +2631,7 @@ class TickManager:
             # tracked volume buried the disagreement under new
             # risk.
             return None
-        alert = str.__str__(alert_id).strip() \
+        alert = _redact15(alert_id).strip() \
             if isinstance(alert_id, str) else ""
         if alert and layer_identity(alert):
             # Dedupe by alert id (order4c): re-booking the same
@@ -2203,7 +2655,7 @@ class TickManager:
                                  playbook=existing.playbook)
         layer = Layer(entry=ent, volume=vol, sl=stop,
                       alert_id=alert,
-                      playbook=str.__str__(playbook)
+                      playbook=_redact15(playbook)
                       if isinstance(playbook, str) else "")
         st.layers.append(layer)
         st.pos.volume = current + vol
@@ -2546,6 +2998,15 @@ class TickManager:
                         ticket, layer)))
         if actions:
             return actions
+
+        # Order15c: mutated config/plan dissent (healthy/
+        # filled/ok denied, secret dress) stands management
+        # down — the broker/layer stop nets above already
+        # governed; no partial or SL move banks off it.
+        if _dissent15(self.tick_cfg) or (
+                isinstance(st.narrative_plan, dict)
+                and _dissent15(st.narrative_plan)):
+            return []
 
         # 3. Best excursion from THIS tick (not the next bar) —
         #    evaluated BEFORE partials/SL moves so a tier, the
@@ -2925,6 +3386,10 @@ class TickManager:
         st = self._state(ticket)
         if st is None:
             return
+        if _dissent15(action):
+            # Order15c: dissent/secret/callback dress on the
+            # action never commits a bank/close/modify.
+            return
         pos = st.pos
         if _is_true(pos.closed) or _is_true(st.sl_gone):
             # Size5c: broker-gone is stood down — a stale action
@@ -2933,10 +3398,22 @@ class TickManager:
         kind = getattr(action, "kind", None)
         if not isinstance(kind, str):
             return  # lying-__eq__ kind (exec6c)
-        kind = str.__str__(kind)
+        # Order15c encoded kind/reason reads as the plain
+        # mechanism it spells (chunked/NATO/braille).
+        kind = _reading15(kind)
+        kind = {"modifysl": "modify_sl",
+                "layerstop": "layer_stop",
+                "scalpcap": "scalp_cap",
+                "stophit": "stop_hit"}.get(kind, kind)
         reason = getattr(action, "reason", "")
-        reason = str.__str__(reason) \
+        reason = _reading15(reason) \
             if isinstance(reason, str) else ""
+        reason = {"profitlock": "profit_lock",
+                  "narrativetrail": "narrative_trail",
+                  "layerstop": "layer_stop",
+                  "scalpcap": "scalp_cap"}.get(reason, reason)
+        if reason.startswith("partialtier"):
+            reason = "partial_tier_" + reason[len("partialtier"):]
         if kind == "modify_sl":
             # Known mechanisms only (exec7c): a junk/respelled
             # reason booked a fabricated 140 stop past every

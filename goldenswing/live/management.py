@@ -55,8 +55,14 @@ else stay conservative.
 
 from __future__ import annotations
 
+import base64
 import math
+import re
+from collections import ChainMap, deque
 from dataclasses import dataclass, field
+from decimal import Decimal
+from fractions import Fraction
+from types import MappingProxyType
 
 UPGRADE_MIN_R = 1.0
 UPGRADE_MAX_BARS_M15 = 2
@@ -66,12 +72,33 @@ UPGRADE_VOLUME_MIN = 1.5
 def _fin(value) -> float | None:
     """Finite float or None — bool/str/bytes/NaN/inf are absent,
     never coerced into geometry (book4b audit: float(True) built
-    a ladder off entry 1.0, float("100") off a corrupt shape)."""
-    if isinstance(value, (bool, str, bytes)):
+    a ladder off entry 1.0, float("100") off a corrupt shape).
+    Order15b: judged on the STORED value — a float subclass
+    claiming 2000 while storing 100 built a ladder on fiction;
+    exact Decimal/Fraction hairs stand."""
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    if type(value) is int:
+        try:
+            out = float(value)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
+    if type(value) is Decimal:
+        return float(value) if value.is_finite() else None
+    if type(value) is Fraction:
+        out = Fraction.__float__(value)
+        return out if math.isfinite(out) else None
+    if isinstance(value, bool):
         return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError, OverflowError):
+    if isinstance(value, float):
+        out = float.__float__(value)
+    elif isinstance(value, int):
+        try:
+            out = float(int.__int__(value))
+        except OverflowError:
+            return None
+    else:
         return None
     return out if math.isfinite(out) else None
 
@@ -99,20 +126,367 @@ def _risk_ok(entry, stop, direction) -> float | None:
 
 
 def _direction(value) -> int | None:
+    # Stored int only (order15b): a lying-__eq__ subclass
+    # storing 2 equalled +1 and rode into arithmetic as 2.
     if isinstance(value, bool) or not isinstance(value, int):
         return None
-    return value if value in (1, -1) else None
+    stored = int.__int__(value)
+    return stored if stored in (1, -1) else None
 
 
 def _integral(value) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value
+        return int.__int__(value)
     out = _fin(value)
     if out is None or out != int(out) or abs(out) > 2**53:
         return None
     return int(out)
+
+
+# Round15 dress (order15b): chunked encoded (_ . / : ; |),
+# NATO alfa/whisky and braille respellings, and forged
+# authority prefixes (official_/verified_/genuine_/actual_)
+# dressed dissent past the exact stop/TP/volume claim — a
+# plan banked beside a second truth.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m", "november": "n",
+    "oscar": "o", "papa": "p", "quebec": "q", "romeo": "r",
+    "sierra": "s", "tango": "t", "uniform": "u",
+    "victor": "v", "whiskey": "w", "whisky": "w",
+    "xray": "x", "yankee": "y", "zulu": "z"}
+_BRAILLE15 = dict(zip(
+    "\u2801\u2803\u2809\u2819\u2811\u280b\u281b\u2813"
+    "\u280a\u281a\u2805\u2807\u280d\u281d\u2815\u280f"
+    "\u281f\u2817\u280e\u281e\u2825\u2827\u283a\u282d"
+    "\u283d\u2835\u2800",
+    "abcdefghijklmnopqrstuvwxyz "))
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_NATO_SEQ15 = re.compile(
+    r"(?i)\b(?:" + "|".join(sorted(_NATO15, key=len,
+                                     reverse=True))
+    + r")(?:[^A-Za-z]+(?:"
+    + "|".join(sorted(_NATO15, key=len, reverse=True))
+    + r")){1,}\b")
+_CHUNK_SEQ15 = re.compile(
+    r"[A-Za-z0-9+/=]{2,}(?:[ _.\-/:;|][A-Za-z0-9+/=]{2,})+")
+_PHRASE15 = (
+    "still open", "not protected", "unprotected",
+    "not filled", "unfilled", "not adopted", "unadopted",
+    "not connected", "disconnected", "not healthy",
+    "needs review", "review required", "do not trade",
+    "not authorized", "not authorised", "not approved",
+    "not cleared", "unresolved", "broker rejected")
+_SECRET15_RE = re.compile(
+    r"(?i)\b(?:official_|verified_|genuine_|actual_)?"
+    r"(?:pass|pwd)(?:\s*[:=]\s*|\s+is\s+|\s+)"
+    r"(?!(?:rate|index|changed)\b)\S{4,}")
+_HONEST15 = frozenset((
+    "pin_bar", "token_count", "fencing_token", "sweep_index",
+    "planned_targets", "pass_rate", "pwd_index",
+    "pwd_changed_at", "session_label"))
+
+
+def _nato_glued15(word):
+    low = word.casefold()
+    if len(low) < 9 or not low.isalpha():
+        return None
+    states = {0: ""}
+    for pos in range(len(low)):
+        letters = states.get(pos)
+        if letters is None:
+            continue
+        for name, letter in _NATO15.items():
+            if low.startswith(name, pos):
+                states[pos + len(name)] = letters + letter
+    joined = states.get(len(low))
+    return joined if joined and len(joined) >= 3 else None
+
+
+def _chunk_decoded15(seq):
+    joined = "".join(c for c in seq if c not in " _.-/:;|")
+    if not 4 <= len(joined) <= 512:
+        return None
+    body = joined.rstrip("=")
+    for decoder, encoder, pad, pattern in (
+            (base64.b64decode, base64.b64encode, 4,
+             r"[A-Za-z0-9+/]+"),
+            (base64.b32decode, base64.b32encode, 8,
+             r"[A-Z2-7]+")):
+        cand = body.upper() if pad == 8 else body
+        if len(cand) < 4 or not re.fullmatch(pattern, cand):
+            continue
+        try:
+            raw = decoder(cand + "=" * (-len(cand) % pad))
+            dec = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not encoded
+            continue
+        if encoder(raw).decode().rstrip("=") == cand \
+                and dec.isprintable() and re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*", dec):
+            return dec
+    if len(joined) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", joined):
+        try:
+            dec = bytes.fromhex(joined).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if dec.isprintable() and re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*", dec):
+            return dec
+    return None
+
+
+def _readings15(text):
+    """Braille / NATO / chunked-encoded readings (order15b),
+    whole-text and substituted back into the phrase."""
+    if not isinstance(text, str):
+        return []
+    text = str.__str__(text)
+    if len(text) > 4096:
+        return []
+    out = []
+    if any(c in _BRAILLE15 for c in text):
+        out.append("".join(_BRAILLE15.get(c, c) for c in text))
+    for match in _NATO_SEQ15.finditer(text):
+        tokens = [t for t in re.split(
+            r"[^A-Za-z]+", match.group(0)) if t]
+        reading = "".join(
+            _NATO15[t.casefold()] for t in tokens)
+        out.append(text[:match.start()] + reading
+                   + text[match.end():])
+        out.append(reading)
+    glued = _nato_glued15(text.strip())
+    if glued:
+        out.append(glued)
+    plain = _chunk_decoded15(text.strip())
+    if plain and plain != text.strip():
+        out.append(plain)
+    for match in _CHUNK_SEQ15.finditer(text):
+        tokens = list(re.finditer(
+            r"[A-Za-z0-9+/=]{2,}", match.group(0)))
+        for i in range(len(tokens)):
+            start = match.start() + tokens[i].start()
+            dec = _chunk_decoded15(text[start:match.end()])
+            if dec:
+                out.append(text[:start] + dec
+                           + text[match.end():])
+                out.append(dec)
+                break
+    return out
+
+
+def _parts15(key):
+    if not isinstance(key, str):
+        return []
+    text = str.__str__(key)
+    readings = [*_readings15(text), text]
+    try:
+        from .mt5_config import _variant_strings14
+        readings.extend(_variant_strings14(text))
+    except Exception:  # noqa: BLE001,S110 - dress only tightens
+        pass
+    best = []
+    for reading in readings:
+        humps = re.sub(
+            r"(?<=[a-z0-9])(?=[A-Z])|"
+            r"(?<=[A-Z])(?=[A-Z][a-z])", "_", reading)
+        parts = [part.rstrip("0123456789") for part in
+                 re.split(r"[^a-z0-9]+", humps.casefold())
+                 if part]
+        while parts and parts[0] in _AUTHORITY15:
+            parts = parts[1:]
+        while parts and parts[-1] in _AUTHORITY15:
+            parts = parts[:-1]
+        if parts and (not best or len(parts) < len(best)):
+            best = parts
+    return best
+
+
+def _phrase15(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = str.__str__(value)
+    if _SECRET15_RE.search(text):
+        return True
+    for reading in [text, *_readings15(text)]:
+        low = " " + re.sub(
+            r"[^a-z]+", " ", reading.casefold()) + " "
+        if any(f" {phrase} " in low for phrase in _PHRASE15):
+            return True
+        squashed = low.replace(" ", "")
+        if any(phrase.replace(" ", "") == squashed
+               for phrase in _PHRASE15):
+            return True
+    return False
+
+
+def _stored_items15(value):
+    """(kind, items) stored container read (order15b):
+    deque/mappingproxy/ChainMap/nested wrappers carry the
+    same dissent a dict/list does; an iterator cannot be
+    inspected without consuming it, so it is unreadable."""
+    if isinstance(value, dict):
+        if dict.__len__(value) > 256:
+            return ("unreadable", None)
+        return ("map", list(dict.items(value)))
+    if type(value) is MappingProxyType:
+        if len(value) > 256:
+            return ("unreadable", None)
+        return ("map", list(MappingProxyType.items(value)))
+    if isinstance(value, ChainMap):
+        items = []
+        for layer in value.maps:
+            kind, layer_items = _stored_items15(layer)
+            if kind != "map":
+                return ("unreadable", None)
+            items.extend(layer_items)
+        return ("map", items) if len(items) <= 256 \
+            else ("unreadable", None)
+    if isinstance(value, (list, tuple, set, frozenset, deque)):
+        cls = type(value)
+        try:
+            size = cls.__len__(value)
+        except Exception:  # noqa: BLE001
+            return ("unreadable", None)
+        if size > 256:
+            return ("unreadable", None)
+        if isinstance(value, list):
+            return ("seq", list(list.__iter__(value)))
+        if isinstance(value, tuple):
+            return ("seq", list(tuple.__iter__(value)))
+        if isinstance(value, deque):
+            return ("seq", list(deque.__iter__(value)))
+        base = frozenset if isinstance(value, frozenset) else set
+        return ("seq", list(base.__iter__(value)))
+    data = getattr(value, "data", None)
+    if isinstance(data, dict) and not isinstance(
+            value, (str, bytes)):
+        return ("map", list(dict.items(data)))
+    if hasattr(value, "__next__"):
+        return ("unreadable", None)
+    if hasattr(value, "__iter__") and not isinstance(
+            value, (str, bytes, bytearray)):
+        return ("unreadable", None)
+    return (None, None)
+
+
+
+_EXACT_PLAN15 = frozenset((
+    "confirm_kind", "size_mult", "tp1_r", "tp1_pct",
+    "tp2_r", "tp2_pct", "tp3_r", "tp3_pct", "tp1", "tp2",
+    "tp3", "breakeven_at_r", "trail_tf", "trail_step_atr",
+    "time_stop_h1", "allow_scale_in", "allow_runner",
+    "max_r", "tp3_exit_all_if_high_vol", "invalidation",
+    "upgraded", "log", "be_mode", "be_backstop_r",
+    "trail_cap_price", "session_label", "pin_bar",
+    "sweep_index", "planned_targets", "pass_rate",
+    "pwd_index", "pwd_changed_at", "token_count",
+    "fencing_token"))
+_FLAG_STEMS15 = frozenset((
+    "demo", "connected", "healthy", "ok", "filled",
+    "protected", "adopted", "live", "halted", "vetoed",
+    "eligible", "approved", "authorized", "authorised",
+    "cleared", "verdict", "outcome", "decision"))
+_LEG_STEMS15 = {
+    "tp1": "tp1", "tp2": "tp2", "tp3": "tp3", "tp": "tp1",
+    "target": "tp1", "takeprofit": "tp1",
+    "breakevenatr": "breakeven_at_r",
+    "trailstepatr": "trail_step_atr",
+    "timestoph1": "time_stop_h1", "maxr": "max_r",
+    "stoploss": "stop", "stop": "stop", "sl": "stop"}
+
+
+def _plan_snapshot15(plan):
+    """Stored plan items as a plain dict (order15b):
+    dict/mappingproxy/ChainMap read stored, so a lying
+    get()/descriptor or a callback mutating the plan
+    mid-check cannot flip the decision.  None = unreadable."""
+    kind, items = _stored_items15(plan)
+    if kind != "map":
+        return None
+    snap = {}
+    for key, value in items:
+        if isinstance(key, str):
+            snap.setdefault(str.__str__(key), value)
+        else:
+            snap[key] = value
+    return snap
+
+
+def _flag_dissent15(value) -> bool:
+    if value is True:
+        return False
+    if isinstance(value, str):
+        return str.__str__(value).strip().casefold() not in (
+            "true", "yes", "demo", "connected", "healthy",
+            "ok", "filled", "protected", "adopted")
+    return True
+
+
+def _value_dissent15(value, exact, _depth=0) -> bool:
+    if _depth > 6:
+        return True
+    if isinstance(value, str):
+        return _phrase15(value)
+    kind, items = _stored_items15(value)
+    if kind == "unreadable":
+        return True
+    if kind == "map":
+        return any(_key_dissent15(k, v, exact, _depth + 1)
+                   for k, v in items)
+    if kind == "seq":
+        return any(_value_dissent15(v, exact, _depth + 1)
+                   for v in items)
+    return False
+
+
+def _key_dissent15(key, value, exact, _depth=0) -> bool:
+    if isinstance(key, str) and str.__str__(key) in _HONEST15:
+        return False
+    parts = _parts15(key)
+    joined = "".join(parts)
+    leg_name = _LEG_STEMS15.get(joined)
+    if leg_name is not None:
+        leg, exact_leg = _fin(value), _fin(exact.get(leg_name))
+        return leg is None or exact_leg is None \
+            or leg != exact_leg
+    if set(parts) & _FLAG_STEMS15 or joined in _FLAG_STEMS15:
+        return _flag_dissent15(value)
+    return _value_dissent15(value, exact, _depth)
+
+
+def _plan_dissent15(snap) -> bool:
+    if snap is None:
+        return True
+    for key, value in snap.items():
+        if isinstance(key, str) and str.__str__(key) \
+                in _EXACT_PLAN15:
+            continue
+        if _key_dissent15(key, value, snap):
+            return True
+    return False
+
+
+def _redact15(value, _depth=0):
+    if isinstance(value, str) and _SECRET15_RE.search(
+            str.__str__(value)):
+        return "[redacted]"
+    if _depth > 4:
+        return value
+    kind, items = _stored_items15(value)
+    if kind == "map":
+        return {k: _redact15(v, _depth + 1) for k, v in items}
+    if kind == "seq":
+        return [_redact15(v, _depth + 1) for v in items]
+    return value
 
 
 @dataclass
@@ -242,6 +616,24 @@ def upgrade_plan(plan: ManagementPlan, *, entry_price: float,
     ladder and the runner change."""
     if not isinstance(plan, ManagementPlan):
         return plan
+    # Order15b: forged/encoded extra-attr dissent, or a
+    # descriptor flipping confirm_kind/upgraded between
+    # reads, never extends the ladder.
+    _kind1, _up1 = plan.confirm_kind, plan.upgraded
+    if plan.confirm_kind != _kind1 or plan.upgraded != _up1:
+        return plan
+    _exact15 = {"tp1": plan.tp1, "tp2": plan.tp2,
+                "tp3": plan.tp3, "stop": stop}
+    try:
+        _stored15 = vars(plan)
+    except Exception:  # noqa: BLE001
+        _stored15 = {}
+    if isinstance(_stored15, dict) and any(
+            _key_dissent15(k, v, _exact15)
+            for k, v in list(dict.items(_stored15))[:256]
+            if not (isinstance(k, str)
+                    and str.__str__(k) in _EXACT_PLAN15)):
+        return plan
     if plan.confirm_kind != "late" or plan.upgraded:
         return plan
     d = _direction(direction)
@@ -307,8 +699,10 @@ def breakeven_threshold_r(plan: dict, atr_ratio: float) -> float:
     """Effective breakeven trigger: the plan's own threshold,
     pulled early to +0.5R when ATR is HIGH (ratio > 1.5).
     Late plans already carry 0.0 (breakeven immediately)."""
-    base = _fin(plan.get("breakeven_at_r", 1.0)) \
-        if isinstance(plan, dict) else None
+    snap = _plan_snapshot15(plan)
+    if snap is None or _plan_dissent15(snap):
+        return float("inf")
+    base = _fin(snap.get("breakeven_at_r", 1.0))
     if base is None or base < 0:
         # Corrupt threshold: breakeven never arms off a plan
         # nobody can read (missing key keeps the standing 1.0).
@@ -332,15 +726,16 @@ def partials_hit(plan: dict, current_r: float) -> list:
     """TPs reached at current R.  TP3 None (opposing GREEN,
     exit all at TP2) is skipped — never a phantom TP."""
     r = _fin(current_r)
-    if r is None or not isinstance(plan, dict):
+    snap = _plan_snapshot15(plan)
+    if r is None or snap is None or _plan_dissent15(snap):
         return []
     hit = []
     for key in ("tp1", "tp2", "tp3"):
         # A TP needs an honest price AND an explicit positive R
         # rung: a missing tp_r defaulted to 0 and banked at once.
-        if _pos(plan.get(key)) is None:
+        if _pos(snap.get(key)) is None:
             continue
-        rung = _fin(plan.get(f"{key}_r"))
+        rung = _fin(snap.get(f"{key}_r"))
         if rung is not None and rung > 0 and r >= rung:
             hit.append(key)
     return hit
@@ -349,8 +744,18 @@ def partials_hit(plan: dict, current_r: float) -> list:
 def remaining_after_partials(plan: dict, taken: list) -> float:
     """Position fraction left after the taken TPs (0.0 when
     TP2 was exit-all: its pct already includes the runner)."""
-    if not isinstance(plan, dict) \
-            or not isinstance(taken, (list, tuple)):
+    snap = _plan_snapshot15(plan)
+    if snap is None or _plan_dissent15(snap):
+        return 1.0
+    # Stored taken-book (order15b): deque/set/mappingproxy/
+    # ChainMap keys are the same record a list is; an
+    # unreadable book assumes nothing banked.
+    _kind15, _items15 = _stored_items15(taken)
+    if _kind15 == "map":
+        taken = [k for k, _v in _items15]
+    elif _kind15 == "seq":
+        taken = _items15
+    else:
         return 1.0
     left = 1.0
     seen = set()
@@ -361,7 +766,7 @@ def remaining_after_partials(plan: dict, taken: list) -> float:
             if key in seen:
                 continue
             seen.add(key)
-        pct = _fin(plan.get(f"{key}_pct")) \
+        pct = _fin(snap.get(f"{key}_pct")) \
             if isinstance(key, str) else None
         if pct is not None and 0.0 < pct <= 1.0:
             left -= pct
@@ -472,9 +877,14 @@ def evaluate_management(*, plan: dict, direction: int,
     # it), junk current_sl (new_sl=nan, or a widen of an owner
     # stop nobody could read) and a structure read through
     # price (trail above the market) all read as no action.
-    if not isinstance(plan, dict):
-        plan = {}
-    action = ManagementAction(plan=dict(plan))
+    # Stored snapshot first (order15b): a callback/profile
+    # mutating the plan mid-evaluation, or a lying get(),
+    # cannot flip the decision; dissent suppresses every
+    # favourable action while protective exits stand.
+    snap = _plan_snapshot15(plan)
+    dissent15 = snap is None or _plan_dissent15(snap)
+    plan = snap if snap is not None else {}
+    action = ManagementAction(plan=_redact15(dict(plan)))
     d = _direction(direction)
     entry_price, stop, current_price = (
         _pos(entry_price), _pos(stop), _pos(current_price))
@@ -493,9 +903,12 @@ def evaluate_management(*, plan: dict, direction: int,
         action.log.append(
             "STATE 6: unreadable excursion — no action")
         return action
-    taken_known = isinstance(already_taken, (list, tuple))
-    taken = tuple(t for t in already_taken if isinstance(t, str)) \
-        if taken_known else ()
+    _tk15, _ti15 = _stored_items15(already_taken)
+    taken_known = _tk15 in ("seq", "map")
+    _taken_items = [k for k, _v in _ti15] \
+        if _tk15 == "map" else (_ti15 or [])
+    taken = tuple(t for t in _taken_items
+                  if isinstance(t, str)) if taken_known else ()
     if profile is not None:
         from .management_profiles import structural_verdicts
         verdicts = structural_verdicts(
@@ -552,7 +965,7 @@ def evaluate_management(*, plan: dict, direction: int,
     # Upgrade (late confirm only): +1R within <= 2 M15 bars
     # + volume >= 1.5x extends TP2/TP3 to +2R/+3R.  Size
     # stays 0.5x (never add).
-    if plan.get("confirm_kind") == "late" \
+    if not dissent15 and plan.get("confirm_kind") == "late" \
             and plan.get("upgraded") is not True:
         tp2 = entry_price + direction * r * 2.0
         tp3 = entry_price + direction * r * 3.0
@@ -575,7 +988,7 @@ def evaluate_management(*, plan: dict, direction: int,
 
     # Breakeven: clean +1R (or +0.5R early when ATR HIGH),
     # late immediate.
-    action.breakeven = should_breakeven(
+    action.breakeven = not dissent15 and should_breakeven(
         action.plan, current_r, atr_ratio)
     if action.breakeven:
         action.log.append(
@@ -584,7 +997,8 @@ def evaluate_management(*, plan: dict, direction: int,
     # Partials: newly hit TPs only (caller tracks taken).  An
     # unreadable taken-book suppresses partials rather than
     # re-banking a leg it cannot prove is fresh.
-    hit = partials_hit(action.plan, current_r)
+    hit = [] if dissent15 else partials_hit(
+        action.plan, current_r)
     action.partials = [t for t in hit if t not in taken] \
         if taken_known else []
     if action.partials:
@@ -602,6 +1016,10 @@ def evaluate_management(*, plan: dict, direction: int,
     # be read is never "improved" — the move could widen the
     # owner's real stop.  A candidate through the current
     # price is a corrupt structure read, not a trail.
+    if dissent15:
+        action.log.append(
+            "STATE 6: plan dissent — no favourable action")
+        return action
     cur_sl = stop if current_sl is None else _pos(current_sl)
     if cur_sl is None:
         action.log.append(

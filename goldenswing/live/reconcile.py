@@ -34,8 +34,10 @@ import os
 import quopri
 import re
 import sys
+from collections import ChainMap, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
 
 from goldenswing.live.monitor import (
     JOURNAL_RECORD_VERSION,
@@ -159,6 +161,9 @@ _SECRET_DRESS_RE = re.compile(
     r"|(?i:\b(?:recovery|seed|backup|mnemonic)"
     r"(?:[ _-]?phrase|[ _-]?words)\s*(?:[:=]|is)\s*\S+"
     r"|\bpass(?:phrase|code)\b\s*(?:[:=]|is)\s*\S+"
+    r"|(?i:\b(?:official_|verified_|genuine_|actual_)?"
+    r"(?:pass|pwd)(?:\s*[:=]\s*|\s+is\s+|\s+)"
+    r"(?!(?:rate|index|changed)\b)\S{4,})"
     r"|\b(?:cvv|cvc)\b\s*(?:[:=]|is)?\s*\d{3,4}\b"
     r"|\biban\b\s*(?:[:=]|is)?\s*[A-Za-z]{2}\d{2}"
     r"(?:[ ]?[A-Za-z0-9]{4}){2,})")
@@ -433,6 +438,10 @@ def _dress_variants(text: str, _depth: int = 0) -> set:
     seeds = {text, base, text.replace("_", " "),
              base.replace("_", " ")}
     variants = set(seeds)
+    # Order15b chunked/NATO/braille readings judge beside
+    # every older alphabet.
+    for seed in seeds:
+        variants.update(_readings15(seed))
     for seed in seeds:
         variants.add(seed.translate(_ROT13_TABLE))
         variants.add(seed.translate(_ATBASH_TABLE))
@@ -489,6 +498,236 @@ def _secret_dress_hit(text) -> bool:
 
 def _clean_note(note: str) -> str:
     return "[redacted]" if _secret_dress_hit(note) else note
+
+
+# Round15 dress (order15b): chunked encoded (_ . / : ; |),
+# NATO alfa/whisky and braille respellings, and forged
+# authority prefixes (official_/verified_/genuine_/actual_)
+# dressed dissent past the exact stop/TP/volume claim — a
+# clearance/broker claim beside a second truth.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m", "november": "n",
+    "oscar": "o", "papa": "p", "quebec": "q", "romeo": "r",
+    "sierra": "s", "tango": "t", "uniform": "u",
+    "victor": "v", "whiskey": "w", "whisky": "w",
+    "xray": "x", "yankee": "y", "zulu": "z"}
+_BRAILLE15 = dict(zip(
+    "\u2801\u2803\u2809\u2819\u2811\u280b\u281b\u2813"
+    "\u280a\u281a\u2805\u2807\u280d\u281d\u2815\u280f"
+    "\u281f\u2817\u280e\u281e\u2825\u2827\u283a\u282d"
+    "\u283d\u2835\u2800",
+    "abcdefghijklmnopqrstuvwxyz "))
+_AUTHORITY15 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic"))
+_NATO_SEQ15 = re.compile(
+    r"(?i)\b(?:" + "|".join(sorted(_NATO15, key=len,
+                                     reverse=True))
+    + r")(?:[^A-Za-z]+(?:"
+    + "|".join(sorted(_NATO15, key=len, reverse=True))
+    + r")){1,}\b")
+_CHUNK_SEQ15 = re.compile(
+    r"[A-Za-z0-9+/=]{2,}(?:[ _.\-/:;|][A-Za-z0-9+/=]{2,})+")
+_PHRASE15 = (
+    "still open", "not protected", "unprotected",
+    "not filled", "unfilled", "not adopted", "unadopted",
+    "not connected", "disconnected", "not healthy",
+    "needs review", "review required", "do not trade",
+    "not authorized", "not authorised", "not approved",
+    "not cleared", "unresolved", "broker rejected")
+_SECRET15_RE = re.compile(
+    r"(?i)\b(?:official_|verified_|genuine_|actual_)?"
+    r"(?:pass|pwd)(?:\s*[:=]\s*|\s+is\s+|\s+)"
+    r"(?!(?:rate|index|changed)\b)\S{4,}")
+_HONEST15 = frozenset((
+    "pin_bar", "token_count", "fencing_token", "sweep_index",
+    "planned_targets", "pass_rate", "pwd_index",
+    "pwd_changed_at", "session_label"))
+
+
+def _nato_glued15(word):
+    low = word.casefold()
+    if len(low) < 9 or not low.isalpha():
+        return None
+    states = {0: ""}
+    for pos in range(len(low)):
+        letters = states.get(pos)
+        if letters is None:
+            continue
+        for name, letter in _NATO15.items():
+            if low.startswith(name, pos):
+                states[pos + len(name)] = letters + letter
+    joined = states.get(len(low))
+    return joined if joined and len(joined) >= 3 else None
+
+
+def _chunk_decoded15(seq):
+    joined = "".join(c for c in seq if c not in " _.-/:;|")
+    if not 4 <= len(joined) <= 512:
+        return None
+    body = joined.rstrip("=")
+    for decoder, encoder, pad, pattern in (
+            (base64.b64decode, base64.b64encode, 4,
+             r"[A-Za-z0-9+/]+"),
+            (base64.b32decode, base64.b32encode, 8,
+             r"[A-Z2-7]+")):
+        cand = body.upper() if pad == 8 else body
+        if len(cand) < 4 or not re.fullmatch(pattern, cand):
+            continue
+        try:
+            raw = decoder(cand + "=" * (-len(cand) % pad))
+            dec = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not encoded
+            continue
+        if encoder(raw).decode().rstrip("=") == cand \
+                and dec.isprintable() and re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*", dec):
+            return dec
+    if len(joined) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", joined):
+        try:
+            dec = bytes.fromhex(joined).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if dec.isprintable() and re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*", dec):
+            return dec
+    return None
+
+
+def _readings15(text):
+    """Braille / NATO / chunked-encoded readings (order15b),
+    whole-text and substituted back into the phrase."""
+    if not isinstance(text, str):
+        return []
+    text = str.__str__(text)
+    if len(text) > 4096:
+        return []
+    out = []
+    if any(c in _BRAILLE15 for c in text):
+        out.append("".join(_BRAILLE15.get(c, c) for c in text))
+    for match in _NATO_SEQ15.finditer(text):
+        tokens = [t for t in re.split(
+            r"[^A-Za-z]+", match.group(0)) if t]
+        reading = "".join(
+            _NATO15[t.casefold()] for t in tokens)
+        out.append(text[:match.start()] + reading
+                   + text[match.end():])
+        out.append(reading)
+    glued = _nato_glued15(text.strip())
+    if glued:
+        out.append(glued)
+    plain = _chunk_decoded15(text.strip())
+    if plain and plain != text.strip():
+        out.append(plain)
+    for match in _CHUNK_SEQ15.finditer(text):
+        tokens = list(re.finditer(
+            r"[A-Za-z0-9+/=]{2,}", match.group(0)))
+        for i in range(len(tokens)):
+            start = match.start() + tokens[i].start()
+            dec = _chunk_decoded15(text[start:match.end()])
+            if dec:
+                out.append(text[:start] + dec
+                           + text[match.end():])
+                out.append(dec)
+                break
+    return out
+
+
+def _parts15(key):
+    if not isinstance(key, str):
+        return []
+    text = str.__str__(key)
+    readings = [*_readings15(text), text]
+    readings.extend(_decoded_spellings14(text))
+    best = []
+    for reading in readings:
+        humps = re.sub(
+            r"(?<=[a-z0-9])(?=[A-Z])|"
+            r"(?<=[A-Z])(?=[A-Z][a-z])", "_", reading)
+        parts = [part.rstrip("0123456789") for part in
+                 re.split(r"[^a-z0-9]+", humps.casefold())
+                 if part]
+        while parts and parts[0] in _AUTHORITY15:
+            parts = parts[1:]
+        while parts and parts[-1] in _AUTHORITY15:
+            parts = parts[:-1]
+        if parts and (not best or len(parts) < len(best)):
+            best = parts
+    return best
+
+
+def _phrase15(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = str.__str__(value)
+    if _SECRET15_RE.search(text):
+        return True
+    for reading in [text, *_readings15(text)]:
+        low = " " + re.sub(
+            r"[^a-z]+", " ", reading.casefold()) + " "
+        if any(f" {phrase} " in low for phrase in _PHRASE15):
+            return True
+        squashed = low.replace(" ", "")
+        if any(phrase.replace(" ", "") == squashed
+               for phrase in _PHRASE15):
+            return True
+    return False
+
+
+def _stored_items15(value):
+    """(kind, items) stored container read (order15b):
+    deque/mappingproxy/ChainMap/nested wrappers carry the
+    same dissent a dict/list does; an iterator cannot be
+    inspected without consuming it, so it is unreadable."""
+    if isinstance(value, dict):
+        if dict.__len__(value) > 256:
+            return ("unreadable", None)
+        return ("map", list(dict.items(value)))
+    if type(value) is MappingProxyType:
+        if len(value) > 256:
+            return ("unreadable", None)
+        return ("map", list(MappingProxyType.items(value)))
+    if isinstance(value, ChainMap):
+        items = []
+        for layer in value.maps:
+            kind, layer_items = _stored_items15(layer)
+            if kind != "map":
+                return ("unreadable", None)
+            items.extend(layer_items)
+        return ("map", items) if len(items) <= 256 \
+            else ("unreadable", None)
+    if isinstance(value, (list, tuple, set, frozenset, deque)):
+        cls = type(value)
+        try:
+            size = cls.__len__(value)
+        except Exception:  # noqa: BLE001
+            return ("unreadable", None)
+        if size > 256:
+            return ("unreadable", None)
+        if isinstance(value, list):
+            return ("seq", list(list.__iter__(value)))
+        if isinstance(value, tuple):
+            return ("seq", list(tuple.__iter__(value)))
+        if isinstance(value, deque):
+            return ("seq", list(deque.__iter__(value)))
+        base = frozenset if isinstance(value, frozenset) else set
+        return ("seq", list(base.__iter__(value)))
+    data = getattr(value, "data", None)
+    if isinstance(data, dict) and not isinstance(
+            value, (str, bytes)):
+        return ("map", list(dict.items(data)))
+    if hasattr(value, "__next__"):
+        return ("unreadable", None)
+    if hasattr(value, "__iter__") and not isinstance(
+            value, (str, bytes, bytearray)):
+        return ("unreadable", None)
+    return (None, None)
+
 
 
 def _now_iso(now) -> str:
@@ -615,7 +854,11 @@ _RECONCILE_VOCAB_NAMES = (
     "_UTF7_SHIFT_RE", "_PUNY_TOKEN_RE", "_QP_ESCAPE_RE",
     "_CAESAR_SECRET_LABELS", "_BUILTIN_NAMES",
     "_MODULE_NAMES",
-    "_SECRET_DRESS_RE")
+    "_SECRET_DRESS_RE", "_NATO15", "_BRAILLE15",
+    "_AUTHORITY15", "_NATO_SEQ15",
+    "_CHUNK_SEQ15", "_PHRASE15", "_SECRET15_RE",
+    "_HONEST15", "_EXACT_BROKER15",
+    "_BROKER_LEGS15")
 
 
 _BUILTIN_NAMES = (
@@ -897,6 +1140,75 @@ def _open_trade_ids(journal_path: str) -> dict:
     return {tid: e for tid, e in opens.items()
             if tid not in closed}
 
+
+_EXACT_BROKER15 = frozenset((
+    "trade_id", "qty", "risk_pct", "close_price",
+    "close_qty", "close_time", "reason", "r_multiple",
+    "session_label", "pin_bar", "sweep_index",
+    "planned_targets", "pass_rate", "pwd_index",
+    "pwd_changed_at", "token_count", "fencing_token",
+    "symbol", "stop_loss"))
+_BROKER_LEGS15 = {
+    "qty": "qty", "quantity": "qty", "riskpct": "risk_pct",
+    "closeprice": "close_price", "closeqty": "close_qty",
+    "rmultiple": "r_multiple", "tradeid": "trade_id"}
+
+
+def _entry_dissent15(entry) -> bool:
+    """Encoded/forged/container dissent in a broker row
+    (order15b): the row is never silently adopted/closed
+    beside a second truth.  Agreeing twins and honest
+    telemetry stand."""
+    for key, value in list(dict.items(entry))[:256]:
+        if isinstance(key, str) and str.__str__(key) \
+                in _EXACT_BROKER15:
+            continue
+        parts = _parts15(key)
+        joined = "".join(parts)
+        leg_name = _BROKER_LEGS15.get(joined)
+        if leg_name is not None:
+            leg, exact = _finite(value), _finite(
+                entry.get(leg_name))
+            if leg is None or exact is None or leg != exact:
+                return True
+            continue
+        if _claim_key(key) or _phrase_dissent(
+                value if type(value) is str else ""):
+            return True
+        if _entry_value_dissent15(value, entry):
+            return True
+    return False
+
+
+def _entry_value_dissent15(value, entry, _depth=0) -> bool:
+    if _depth > 6:
+        return True
+    if type(value) is str:
+        return _phrase_dissent(value)
+    kind, items = _stored_items15(value)
+    if kind == "unreadable":
+        return True
+    if kind == "map":
+        for key, item in items:
+            leg_name = _BROKER_LEGS15.get(
+                "".join(_parts15(key)))
+            if leg_name is not None:
+                leg, exact = _finite(item), _finite(
+                    entry.get(leg_name))
+                if leg is None or exact is None \
+                        or leg != exact:
+                    return True
+                continue
+            if _claim_key(key) or _entry_value_dissent15(
+                    item, entry, _depth + 1):
+                return True
+        return False
+    if kind == "seq":
+        return any(_entry_value_dissent15(
+            item, entry, _depth + 1) for item in items)
+    return _value_dissent(value)
+
+
 def _validate_broker_payload(broker_open, broker_closed,
                              gap_start, gap_end,
                              last_observed_price) -> None:
@@ -920,6 +1232,8 @@ def _validate_broker_payload(broker_open, broker_closed,
                 "close_qty", "close_time", "reason",
                 "r_multiple")):
             raise TypeError("broker entry is not a mapping")
+        if _entry_dissent15(entry):
+            raise ValueError("broker entry dissent corrupt")
         tid = _clean_id(entry.get("trade_id"))
         if tid is None:
             raise ValueError("broker entry trade_id corrupt")
@@ -1409,7 +1723,8 @@ _CURRENCY_PARTS = frozenset({"usd", "eur", "gbp", "jpy", "xau"})
 _HONEST_KEYS = frozenset({
     "pin_bar", "token_count", "fencing_token", "sweep_index",
     "planned_targets", "stop_loss", "expected_path",
-    "session_levels", "session_range"})
+    "session_levels", "session_range", "pass_rate",
+    "pwd_index", "pwd_changed_at"})
 _HONEST_PREFIXES = ("session_", "margin_", "currency_")
 
 
@@ -1435,6 +1750,12 @@ def _phrase_dissent(text) -> bool:
         low = variant.casefold().replace("\u2019", "'")
         low = low.replace("_", " ")
         if any(pat.search(low) for pat in _DISSENT_RES):
+            return True
+        # Order15b NATO/braille glued reading ("stillopen")
+        # is the phrase it spells.
+        compact = re.sub(r"[^a-z]", "", low)
+        if any(phrase.replace(" ", "") in compact
+               for phrase in _PHRASE15):
             return True
         # Caesar dress (journal14a), bounded: shifted
         # readings judged against the same dissent regexes.
@@ -1474,6 +1795,25 @@ def _claim_key(key) -> bool:
             and key.strip().lower() != "status"
     if set(parts) & _CLAIM_KEY_PARTS:
         return True
+    # Order15b forged authority: official_demo /
+    # verified_connected / genuine_healthy / actual_ok /
+    # official_filled / verified_protected beside the exact
+    # clearance is a second authority truth, in any dress.
+    _flag15 = {"demo", "connected", "healthy", "ok",
+               "filled", "protected", "adopted"}
+    _stripped15 = [part for part in parts
+                   if part not in _AUTHORITY15]
+    if set(_stripped15) & _flag15 and (
+            set(parts) & _AUTHORITY15
+            or _stripped15 != parts):
+        return True
+    if type(key) is str and len(key) <= 512:
+        for reading in _readings15(key):
+            read_parts = [part for part in _key_parts(reading)
+                          if part not in _CURRENCY_PARTS]
+            if set(read_parts) & _CLAIM_KEY_PARTS or (
+                    set(read_parts) & _flag15):
+                return True
     # Encoded claim keys (journal14a): caesar/morse/
     # base85/UTF-7 spellings of verdict/overlord beside
     # the exact clearance are the same claim slot.
@@ -1516,6 +1856,20 @@ def _value_dissent(value, _depth=0, _budget=None) -> bool:
         items = list(value)[:10001]
         if len(items) > 10000:
             return True
+        return any(_value_dissent(v, _depth + 1, _budget)
+                   for v in items)
+    # Order15b stored containers: deque/mappingproxy/
+    # ChainMap/nested wrappers hid the same dissent.
+    kind, items = _stored_items15(value)
+    if kind == "unreadable":
+        return True
+    if kind == "map":
+        return any(
+            _claim_key(k)
+            or (type(k) is str and _phrase_dissent(k))
+            or _value_dissent(v, _depth + 1, _budget)
+            for k, v in items)
+    if kind == "seq":
         return any(_value_dissent(v, _depth + 1, _budget)
                    for v in items)
     return hasattr(value, "__next__")
@@ -1750,7 +2104,8 @@ def compute_heat(broker_open: list[dict]) -> float:
         if type(entry) is not dict:
             raise TypeError("broker entry is not a mapping")
         if _respelled_keys(entry, ("trade_id", "qty",
-                                   "risk_pct")):
+                                   "risk_pct")) \
+                or _entry_dissent15(entry):
             raise ValueError("risk_pct is corrupt")
         if entry.get("risk_pct") is None:
             continue
