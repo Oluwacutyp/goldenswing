@@ -41,6 +41,8 @@ jobs:
           tests/test_forecast_causal_audit.py
           tests/test_forecast_fresh_pipeline.py
           tests/test_ci_full_suite_shard.py
+          tests/test_route_census_141.py
+          tests/test_rehearse_live_shapes.py
           --junitxml=ci-evidence-junit.xml
       - name: Upload junit evidence
         if: always()
