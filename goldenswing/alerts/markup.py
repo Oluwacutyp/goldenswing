@@ -46,7 +46,10 @@ from typing import NamedTuple
 from urllib.parse import unquote as _unquote
 
 from .model import (
+    _forged15,
+    _hair15,
     _protect_registry_names,
+    _readings15,
     _restore_registry_names,
     phrase_dissent,
     redact_alert_secrets,
@@ -284,6 +287,8 @@ _CLAIM_COMPOUNDS_FOLDED = frozenset(
 
 
 def _is_claim_line(text: str, _phrase=phrase_dissent,
+                   _forged=_forged15, _hair=_hair15,
+                   _readings=_readings15,
                    _heads=_CLAIM_HEADS_FOLDED,
                    _comps=_CLAIM_COMPLEMENTS_FOLDED,
                    _pairs=_CLAIM_PAIRS_FOLDED,
@@ -303,6 +308,24 @@ def _is_claim_line(text: str, _phrase=phrase_dissent,
     # Plain-English phrase dissent (tg12c) is a claim line:
     # never header bold, never collapsed into detail.
     if _phrase(text):
+        return True
+    # tg15c forged authority / sub-floor hair / encoded
+    # PASS-TAKE dress is a claim line: never header
+    # bold, never collapsed into detail.  Honest
+    # counters (pass_rate=0.87) carry no such reading.
+    if _forged(text) or _hair(text):
+        return True
+    _claim_words = {
+        "pass", "passed", "take", "approved",
+        "cleared", "filled", "confirmed"}
+    if not set(re.findall(r"[a-z0-9]+", text.casefold())) \
+            & _claim_words and any(
+            set(re.findall(r"[a-z0-9]+", r.casefold()))
+            & _claim_words for r in _readings(text)):
+        # Encoded claim dress only: a plain honest
+        # count ("12h: pass 40/44") is detail, and a
+        # decoding beside it must not mint a claim
+        # from the plain word it merely carries.
         return True
     tokens = _claim_tokens(text)
     if not tokens:

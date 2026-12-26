@@ -22,7 +22,8 @@ import itertools
 import re
 import threading
 import weakref
-from types import SimpleNamespace
+from collections import ChainMap, deque
+from types import MappingProxyType, SimpleNamespace
 
 from .. import charts
 from ..live.preflight import _canon
@@ -137,6 +138,44 @@ def _clean_detail(detail, _redact=redact_alert_secrets,
         return blob
 
     out = re.sub(r"\S{20,}", _blob_redact, out)
+    # tg15a chunked encoded token (b64/hex/b32/b32hex
+    # with _ . / : ; | separators, plain b32hex too):
+    # stripping the separators restores the blob a
+    # journal reader decodes.
+    def _chunked_token(match):
+        stripped = re.sub(r"[_./:;|]", "", match.group())
+        core = stripped.rstrip("=")
+        for _decoder in (
+                lambda v: _b64.b64decode(
+                    v + "=" * (-len(v) % 4), validate=False),
+                lambda v: _b64.b32decode(
+                    v.upper() + "=" * (-len(v) % 8)),
+                lambda v: _b64.b32hexdecode(
+                    v.upper() + "=" * (-len(v) % 8))):
+            try:
+                _text = _decoder(core).decode(
+                    "utf-8", "replace")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if re.search(r"\d{5,}:[A-Za-z0-9_\-]{8,}",
+                         _text):
+                return "<redacted>"
+        if len(core) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", core):
+            try:
+                _text = bytes.fromhex(core).decode(
+                    "utf-8", "replace")
+            except ValueError:
+                _text = ""
+            if re.search(r"\d{5,}:[A-Za-z0-9_\-]{8,}",
+                         _text):
+                return "<redacted>"
+        return match.group()
+
+    out = re.sub(
+        r"[A-Za-z0-9+/=]{4,}(?:[_./:;|]"
+        r"[A-Za-z0-9+/=]{2,})+|[A-Za-z0-9+/=]{20,}",
+        _chunked_token, out)
     # tg10b: reversed / rot13 / percent / entity /
     # separator-threaded token shapes are the token to a
     # journal reader; redact the chunk carrying one (and
@@ -181,7 +220,21 @@ def _clean_detail(detail, _redact=redact_alert_secrets,
     # completed by a later detail).
     out = re.sub(r"\b\d{5,}:[A-Za-z0-9_\-]{4,}",
                  "<redacted>", out)
+    # tg15a honest telemetry stands: pass_rate=0.87 /
+    # pwd_index=3 are numbers, not credentials; a
+    # secret-shaped value under the same label redacts.
+    _honest = []
+
+    def _protect(match):
+        _honest.append(match.group())
+        return f"honestvocab{len(_honest) - 1}zz"
+
+    out = re.sub(
+        r"\b(?:pass_rate|pwd_index)\s*=\s*"
+        r"[0-9]+(?:\.[0-9]+)?%?", _protect, out)
     out = _redact(_shape_fn(out))
+    for _i, _original in enumerate(_honest):
+        out = out.replace(f"honestvocab{_i}zz", _original)
     return out[:_DETAIL_CAP]
 
 
@@ -270,6 +323,132 @@ def _snapshot_signal(signal):
     return snap
 
 
+_TWIN_FALSE_STEMS = frozenset({
+    "filled", "taken", "placed", "executed", "valid",
+    "alive", "active", "connected", "healthy", "ok",
+    "confirmed", "demo", "send", "mirror", "shouldsend",
+    "shouldmirror", "isfilled", "isconnected",
+    "ishealthy", "isok", "isconfirmed", "isdemo"})
+_TWIN_FALSE_VALUES = frozenset({
+    "false", "no", "0", "off", "disabled", "none",
+    "offline", "disconnected", "down", "unhealthy"})
+_TWIN_AUTHORITY = (
+    "official", "verified", "genuine", "actual",
+    "authoritative", "certified", "canonical",
+    "trusted", "definitive", "authentic")
+
+
+def _twin_stem(name):
+    squashed = re.sub(r"[^a-z0-9]", "", name.casefold())
+    changed = True
+    while changed:
+        changed = False
+        for auth in _TWIN_AUTHORITY:
+            if squashed.startswith(auth) \
+                    and len(squashed) > len(auth):
+                squashed = squashed[len(auth):]
+                changed = True
+    return squashed
+
+
+def _twin_dissent(name, value) -> bool:
+    """Forged-authority twin denying the claim (tg15a):
+    official_filled=False / verified_connected=False /
+    genuine_demo='live' beside exact signal fields."""
+    if not isinstance(name, str):
+        return False
+    stem = _twin_stem(name)
+    if stem not in _TWIN_FALSE_STEMS:
+        return False
+    if value is False:
+        return True
+    if isinstance(value, (int, float)) \
+            and not isinstance(value, bool):
+        return value == 0
+    word = exact_str(value)
+    if word is None:
+        return False
+    word = word.strip().casefold()
+    if word in _TWIN_FALSE_VALUES:
+        return True
+    return stem in ("demo", "isdemo") and word in (
+        "live", "real", "production", "prod", "funded")
+
+
+_BRAILLE15_SVC = {
+    chr(0x2800 + _o): _c for _c, _o in zip(
+        "abcdefghijklmnopqrstuvwxyz",
+        [1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13,
+         29, 21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61,
+         53])}
+
+
+def _round15_text_dissent(text, _phrase) -> bool:
+    """Chunked-encoded / separated-braille / twin-field
+    dissent in one signal string (tg15a)."""
+    for match in re.finditer(
+            r"(?i)\b(?:official|verified|genuine|actual|"
+            r"authoritative|certified|canonical|trusted|"
+            r"definitive|authentic)?[._/|:;\- ]?"
+            r"(filled|connected|healthy|ok|confirmed|"
+            r"demo)\s*[:=]\s*([a-z0-9]+)", text[:8192]):
+        if _twin_dissent(match.group(1), match.group(2)):
+            return True
+    if any("\u2800" <= ch <= "\u28ff"
+           for ch in text[:8192]):
+        for match in re.finditer(
+                r"(?:[\u2800-\u28ff][ ._/|:;\-]?){4,}",
+                text[:8192]):
+            reading = "".join(
+                _BRAILLE15_SVC.get(ch, "")
+                for ch in match.group())
+            if len(reading) >= 4 and _phrase(reading):
+                return True
+    import base64 as _b64
+    candidates = []
+    for match in itertools.islice(re.finditer(
+            r"[A-Za-z0-9+/=]{4,}(?:[_./:;|]"
+            r"[A-Za-z0-9+/=]{2,})+", text[:65536]), 64):
+        stripped = re.sub(r"[_./:;|]", "", match.group())
+        if len(stripped) >= 16:
+            candidates.append(stripped)
+    for match in itertools.islice(re.finditer(
+            r"[A-Za-z0-9+/=]{16,}", text[:65536]), 64):
+        candidates.append(match.group())
+    for blob in dict.fromkeys(candidates):
+        if len(blob) > 4096:
+            continue
+        core = blob.rstrip("=")
+        raws = []
+        if len(core) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", core):
+            try:
+                raws.append(bytes.fromhex(core))
+            except ValueError:
+                pass
+        for decoder in (
+                lambda v: _b64.b64decode(
+                    v + "=" * (-len(v) % 4), validate=False),
+                lambda v: _b64.b32decode(
+                    v.upper() + "=" * (-len(v) % 8)),
+                lambda v: _b64.b32hexdecode(
+                    v.upper() + "=" * (-len(v) % 8))):
+            try:
+                raws.append(decoder(core))
+            except Exception:  # noqa: BLE001,S110 -- junk blob
+                pass
+        for raw in raws:
+            if not raw or len(raw) > 4096:
+                continue
+            reading = raw.decode("utf-8", "ignore")
+            if len(reading) >= 4 and all(
+                    ch in "\t\n\r" or " " <= ch <= "~"
+                    for ch in reading) \
+                    and _phrase(reading):
+                return True
+    return False
+
+
 def _signal_dissent(signal, forecast_line,
                     _phrase=phrase_dissent) -> str | None:
     """Phrase/authority dissent beside the exact signal
@@ -305,8 +484,36 @@ def _signal_dissent(signal, forecast_line,
                             "refused") and value not in (
                     None, False, 0, ""):
                 return key_text.replace("_", " ")
+            if _twin_dissent(key_text, value):
+                return key_text.replace("_", " ")
             stack.append(key_text)
         stack.append(value)
+    # tg15a descriptor/property second read on the
+    # signal itself (extra fields only; exact signal
+    # fields were snapshotted by the caller).
+    for _klass in type(signal).__mro__:
+        for _name, _value in list(
+                vars(_klass).items())[:256]:
+            if not isinstance(_name, str) \
+                    or _name.startswith("_") \
+                    or _name in _SIGNAL_FIELDS:
+                continue
+            if isinstance(_value, property) or (
+                    hasattr(_value, "__get__")
+                    and not callable(_value)
+                    and type(_value).__module__ != "builtins"
+                    and not isinstance(
+                        _value, (classmethod,
+                                 staticmethod, type))):
+                _read = _safe_attr(signal, _name)
+                if _twin_dissent(_name, _read):
+                    return _name.replace("_", " ")
+                if isinstance(_read, (
+                        str, bytes, bytearray, bool, int,
+                        float, dict, list, tuple, set,
+                        frozenset, deque, MappingProxyType,
+                        ChainMap)) or _read is None:
+                    stack.append(_read)
     seen = 0
     while stack:
         seen += 1
@@ -315,7 +522,8 @@ def _signal_dissent(signal, forecast_line,
         current = stack.pop()
         if isinstance(current, str):
             text = exact_str(current) or ""
-            if _phrase(text):
+            if _phrase(text) \
+                    or _round15_text_dissent(text, _phrase):
                 return text
         elif isinstance(current, (bytes, bytearray,
                                   memoryview)):
@@ -327,18 +535,50 @@ def _signal_dissent(signal, forecast_line,
             text = raw.decode("utf-8", "ignore")
             if _phrase(text):
                 return text
-        elif isinstance(current, dict):
+        elif isinstance(current, (dict, MappingProxyType,
+                                  ChainMap)):
             # tg14c: a dissent dict KEY is the claim,
-            # exactly like a dissent value.
+            # exactly like a dissent value.  tg15a:
+            # mappingproxy/ChainMap stored items decide --
+            # iterating them yields keys only, so the
+            # dissent value never reached the judge.
             try:
-                items = list(dict.items(current))[:1025]
+                if isinstance(current, ChainMap):
+                    items = []
+                    for _map in list(current.maps)[:64]:
+                        if isinstance(_map, dict):
+                            items.extend(dict.items(_map))
+                        elif isinstance(_map,
+                                        MappingProxyType):
+                            items.extend(_map.items())
+                        else:
+                            return "unreadable dissent shape"
+                    items = items[:1025]
+                elif isinstance(current, MappingProxyType):
+                    items = list(current.items())[:1025]
+                else:
+                    items = list(dict.items(current))[:1025]
             except BaseException:  # noqa: BLE001
                 return "unreadable dissent shape"
             if len(items) > 1024:
                 return "unreadable dissent shape"
             for key, value in items:
+                if isinstance(key, str) \
+                        and _twin_dissent(key, value):
+                    return key.replace("_", " ")
                 stack.append(key)
                 stack.append(value)
+        elif isinstance(current, deque):
+            # tg15a stored deque items, not a lying
+            # subclass __iter__.
+            try:
+                items = list(itertools.islice(
+                    deque.__iter__(current), 1025))
+            except BaseException:  # noqa: BLE001
+                return "unreadable dissent shape"
+            if len(items) > 1024:
+                return "unreadable dissent shape"
+            stack.extend(items)
         elif isinstance(current, (list, tuple, set,
                                   frozenset)):
             if isinstance(current, list):
@@ -374,9 +614,26 @@ def _signal_dissent(signal, forecast_line,
                         stack.append(
                             _safe_attr(current, name))
                 for name, value in class_vars.items():
-                    if isinstance(value, property):
-                        stack.append(
-                            _safe_attr(current, name))
+                    if isinstance(value, property) or (
+                            hasattr(value, "__get__")
+                            and not callable(value)
+                            and type(value).__module__ != "builtins"
+                            and not isinstance(
+                                value, (classmethod,
+                                        staticmethod, type))):
+                        # tg15a descriptor second read,
+                        # judged with its field name.
+                        _read = _safe_attr(current, name)
+                        if isinstance(name, str) \
+                                and _twin_dissent(name, _read):
+                            return name.replace("_", " ")
+                        if isinstance(_read, (
+                                str, bytes, bytearray, bool,
+                                int, float, dict, list,
+                                tuple, set, frozenset, deque,
+                                MappingProxyType, ChainMap)) \
+                                or _read is None:
+                            stack.append(_read)
                     elif isinstance(value, (
                             str, bytes, bytearray, dict,
                             list, tuple, set, frozenset)):

@@ -205,7 +205,9 @@ def _redact_password(text: str, password: str) -> str:
                         for c in password)}
     for blob in (base64.b64encode(raw),
                  base64.urlsafe_b64encode(raw),
-                 base64.b32encode(raw), base64.b85encode(raw),
+                 base64.b32encode(raw),
+                 base64.b32hexencode(raw),
+                 base64.b85encode(raw),
                  base64.a85encode(raw)):
         encoded = blob.decode("ascii")
         variants.add(encoded)
@@ -257,6 +259,23 @@ def _redact_password(text: str, password: str) -> str:
     for variant in variants:
         if len(variant) >= 4:
             out = out.replace(variant, "<redacted>")
+    # tg15a chunked encoded password: separators
+    # _ . / : ; | threaded through b64/hex/b32/b32hex
+    # strip back to the encoded credential.
+    _cores = {v.rstrip("=") for v in variants
+              if len(v) >= 8}
+    _upper = {v.upper() for v in _cores}
+
+    def _chunked(match):
+        core = re.sub(r"[_./:;|]", "",
+                      match.group()).rstrip("=")
+        if core in _cores or core.upper() in _upper:
+            return "<redacted>"
+        return match.group()
+
+    out = re.sub(
+        r"[A-Za-z0-9+/=]{4,}(?:[_./:;|]"
+        r"[A-Za-z0-9+/=]{2,})+", _chunked, out)
     if len(password) >= 8:
         # Split-secret completion (tg12c): a >=8-char
         # contiguous fragment of the password in one message
@@ -464,9 +483,28 @@ class EmailSender:
                     "<redacted>")
         out = re.sub(r"/bot[^/\s\"']+", "/bot<redacted>", out)
         out = re.sub(r"\bbot\d+:[A-Za-z0-9_\-]+", "bot<redacted>", out)
+        # tg15a bare pass./pwd| secret dress; honest
+        # pass_rate=0.87 / pwd_index=3 telemetry stands.
+        out = re.sub(
+            r"(?i)\b(?:pass|pwd)\s*[.|/;:]\s*"
+            r"(?!(?:rate|index|count|through|word|words)\b)"
+            r"[A-Za-z0-9][A-Za-z0-9_\-]{5,}",
+            "<redacted>", out)
+        _honest = []
+
+        def _protect(match):
+            _honest.append(match.group())
+            return f"honestvocab{len(_honest) - 1}zz"
+
+        out = re.sub(
+            r"\b(?:pass_rate|pwd_index)\s*=\s*"
+            r"[0-9]+(?:\.[0-9]+)?%?", _protect, out)
         # config10b: generic secret dress (compound labels,
         # session/cookie/Basic blobs) never rides detail.
         out = _redact_secret_shapes(out)
+        for _i, _original in enumerate(_honest):
+            out = out.replace(
+                f"honestvocab{_i}zz", _original)
         return out[:_DETAIL_CAP]
 
     def _config(self):

@@ -111,15 +111,44 @@ def exact_dict(value) -> dict | None:
     ones; duplicate keys after exact extraction (a str-subclass
     key stored as the same name) are a second contradictory
     read and refuse the whole mapping."""
-    if not isinstance(value, dict):
+    # tg15c container dress: mappingproxy stored items
+    # and every ChainMap map are the record they carry;
+    # a conflicting duplicate key across maps is two
+    # truths and refuses the whole mapping.
+    if isinstance(value, MappingProxyType):
+        try:
+            rows = list(dict.items(dict(value)))
+        except Exception:  # noqa: BLE001 - junk container
+            return None
+    elif isinstance(value, ChainMap):
+        stored = getattr(value, "__dict__", None)
+        maps = stored.get("maps") if isinstance(
+            stored, dict) else None
+        if not isinstance(maps, (list, tuple)):
+            return None
+        rows = []
+        for one in list(maps)[:20]:
+            if isinstance(one, dict):
+                rows.extend(dict.items(one))
+            elif isinstance(one, MappingProxyType):
+                rows.extend(dict.items(dict(one)))
+            else:
+                return None
+    elif isinstance(value, dict):
+        rows = None
+    else:
         return None
     out: dict = {}
     try:
-        for key, item in dict.items(value):
+        for key, item in rows if rows is not None \
+                else dict.items(value):
             exact_key = exact_str(key) \
                 if isinstance(key, str) else key
             if exact_key in out:
-                return None
+                if out[exact_key] is not item and \
+                        out[exact_key] != item:
+                    return None
+                continue
             out[exact_key] = item
     except Exception:  # noqa: BLE001 — evil key hash/eq (tg7c:
         return None     # a raising __hash__ crashed the summary)
@@ -1376,12 +1405,15 @@ def neutralise_verdict_line(text: str,
             r"|actual_volume\s+[+-]?\d+(?:\.\d+)?",
             text.strip()):
         return text
-    if _forged15(text) or _hair15(text) or any(
-            set(re.findall(r"[a-z0-9]+",
-                           r.casefold())) & {
-                "pass", "passed", "take", "approved",
+    _claim15 = {"pass", "passed", "take", "approved",
                 "cleared"}
-            for r in _readings15(text)):
+    if _forged15(text) or _hair15(text) or (
+            not set(re.findall(r"[a-z0-9]+",
+                               text.casefold()))
+            & _claim15 and any(
+                set(re.findall(r"[a-z0-9]+",
+                               r.casefold())) & _claim15
+                for r in _readings15(text))):
         return f"note: {text}"
     # Plain-English phrase dissent (tg12c) demotes like a
     # verdict head: it is a note about a refused/mirror-only
@@ -1782,13 +1814,19 @@ def build_alert_text(a: Alert,
     label = {1: "LONG", -1: "SHORT"}.get(side, "UNKNOWN")
     icon = {"LONG": "🟢", "SHORT": "🔴"}.get(label, "⚪")
     arrow = {"LONG": "▲", "SHORT": "▼"}.get(label, "•")
-    instrument = _redact(single_line_text(
-        _stored_field(a, "instrument", None), "unknown", 64)) \
-        or "unknown"
-    mode = _redact(single_line_text(
-        _stored_field(a, "mode", None), "unknown", 32)) or "unknown"
-    kind = _redact(single_line_text(
-        _stored_field(a, "kind", None), "unknown", 64)) or "unknown"
+    def _identity(name, limit):
+        # tg15c: a dissent/forged identity field is a
+        # second truth in the header, never the claim
+        # it spells beside a golden score.
+        raw = single_line_text(
+            _stored_field(a, name, None), "unknown", limit)
+        if phrase_dissent(raw):
+            return "unknown"
+        return _redact(raw) or "unknown"
+
+    instrument = _identity("instrument", 64)
+    mode = _identity("mode", 32)
+    kind = _identity("kind", 64)
     score = score_number(_stored_field(a, "score", None))
     star = " ★ GOLDEN SWING" if score is not None \
         and score >= GOLDEN_SCORE else ""
@@ -1959,6 +1997,19 @@ def build_alert_text(a: Alert,
 
 
 def _require(signal, name):
+    # tg15c descriptor/container dress: a stored field
+    # wins over a property claiming clean evidence, and
+    # a mappingproxy/ChainMap signal reads its stored
+    # rows (conflicting duplicates refuse).
+    if isinstance(signal, (dict, MappingProxyType,
+                           ChainMap)):
+        exact = exact_dict(signal)
+        if exact is None or name not in exact:
+            raise TypeError(f"signal has no {name}")
+        return exact[name]
+    stored = getattr(signal, "__dict__", None)
+    if isinstance(stored, dict) and name in stored:
+        return dict.get(stored, name)
     sentinel = object()
     value = getattr(signal, name, sentinel)
     if value is sentinel:

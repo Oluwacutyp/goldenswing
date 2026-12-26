@@ -451,6 +451,46 @@ def _dress_sub(match):
 
 _COOKIE_COUNT_RE = re.compile(
     r"(?i)\bcookies?\s*=\s*\d{1,6}(?![0-9A-Za-z])")
+#: Bare pass/pwd + metric dress (tg15b): ``pass. <secret>`` /
+#: ``pwd|<secret>`` / ``pass_rate=<secret>`` rode the callback
+#: reply whole — the KV grammar needs ``pass=`` and the dress
+#: grammar never carried bare pass.  A numeric counter
+#: (pass_rate=0.87, pwd_index=3) and honest prose
+#: (``pass. done``) stand; forged official_/verified_/
+#: genuine_/actual_ prefixes are the same clause.
+_PASS_TG15_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"((?:(?:official|verified|genuine|actual)[_-])?"
+    r"(?:pass|pwd)(?:[_ ](rate|index|count))?\b"
+    r"\s*(?:is|was|are|were|:|=|\.|\||/|;|,)?\s*)(\S+)")
+_PASS_TG15_GUARDS = frozenset((
+    "rate", "index", "count", "is", "was", "the", "only",
+    "mode", "gate", "required", "redacted", "none",
+    "null", "true", "false", "word", "code", "threshold",
+    "criteria", "requirement", "requirements", "condition",
+    "conditions", "check", "checks", "status", "result",
+    "verdict", "value", "failed", "passed", "open",
+    "closed", "demo", "live", "done", "fail", "failure",
+    "a", "an", "to", "for", "with", "and", "or", "in",
+    "on", "at", "by"))
+
+
+def _redact_pass_tg15(text: str) -> str:
+    def _sub(match):
+        raw = match.group(3) or ""
+        value = raw.strip(".,;:()[]{}\"'<>|")
+        if value.casefold() in _PASS_TG15_GUARDS \
+                or re.fullmatch(
+                    r"[0-9]+(?:\.[0-9]+)?%?", value) \
+                or value.casefold() in (
+                    "<redacted>", "[redacted]") \
+                or len(value) < 4:
+            return match.group(0)
+        head = match.group(0)[:len(match.group(0))
+                               - len(raw)]
+        return head + "<redacted>"
+
+    return _PASS_TG15_RE.sub(_sub, text)
 
 
 def _redact_raw(text: str) -> str:
@@ -483,6 +523,7 @@ def _redact_raw(text: str) -> str:
     text = _SECRET_PLURAL_RE.sub(r"\1\2<redacted>", text)
     text = _SECRET_CAMEL_RE.sub(r"\1\2<redacted>", text)
     text = _SECRET_DRESS_RE.sub(_dress_sub, text)
+    text = _redact_pass_tg15(text)
     text = _redact_encoded_blobs(text)
     # config14b encoded-span dress (base85/rot47/caesar/QP/
     # uu/morse/double): the reading is the secret.
@@ -769,6 +810,21 @@ _CLAIM_LEDGER: _weakref.WeakKeyDictionary = \
 #: clean-refusal release deletes from it like the rest.
 _CLAIM_VAULT: _weakref.WeakKeyDictionary = \
     _weakref.WeakKeyDictionary()
+#: tg15b claim seal + inflight guard: a handler clearing
+#: EVERY named store (visible, shadow, ledger AND vault)
+#: mid-tap, rebinding every store helper, or rebinding
+#: _claim_store itself, then re-entering dispatch,
+#: duplicated Execute before any restore ran.  The seal is
+#: consulted/merged like the vault; the inflight guard is
+#: held by dispatch itself (not a claim store a handler
+#: clears) from claim to finish, so a re-entrant or
+#: concurrent tap for the same alert/action refuses
+#: whatever the stores say.  A clean-refusal release
+#: deletes from the seal like the rest.
+_CLAIM_SEAL: _weakref.WeakKeyDictionary = \
+    _weakref.WeakKeyDictionary()
+_INFLIGHT_TG15: dict = {}
+_INFLIGHT_TG15_LOCK = threading.Lock()
 #: Redaction/ambiguity vocabularies a handler must not clear
 #: or rebind mid-tap (tg12b): clearing _SECRET_KV_RE or
 #: poisoning _REDACT_CACHE inside the handler leaked the
@@ -796,9 +852,16 @@ _VOCAB_NAMES = (
     # ledger/vault objects poisoned the next tap.
     "_CLAIM_LEDGER", "_CLAIM_VAULT", "_ledger_for",
     "_vault_for", "CallbackRegistry",
+    # tg15b seal/inflight/pass/tg15-reading vocabularies.
+    "_CLAIM_SEAL", "_seal_for", "_INFLIGHT_TG15",
+    "_INFLIGHT_TG15_LOCK", "_PASS_TG15_RE",
+    "_PASS_TG15_GUARDS", "_redact_pass_tg15",
+    "_tg15_reply_readings", "_NATO_TG15", "_BRAILLE_TG15",
+    "_FORGED_TG15_RE",
 )
 _VOCAB_MUTABLE = ("_HOMOGLYPHS", "_SMALLCAPS", "_ROT13",
-                  "_BLOB_CACHE", "_REDACT_CACHE")
+                  "_BLOB_CACHE", "_REDACT_CACHE",
+                  "_INFLIGHT_TG15")
 
 
 def _vocab_snapshot():
@@ -874,6 +937,104 @@ def _vault_for(registry):
             return vault
     except BaseException:  # noqa: BLE001
         return None
+
+
+def _seal_for(registry):
+    try:
+        with _CLAIM_SHADOW_LOCK:
+            seal = _CLAIM_SEAL.get(registry)
+            if seal is None:
+                seal = {}
+                _CLAIM_SEAL[registry] = seal
+            return seal
+    except BaseException:  # noqa: BLE001
+        return None
+
+
+#: tg15b reply dress: chunked b64/hex/b32/b32hex seamed by
+#: _ . / : ; |, NATO alfa/whisky runs and separated braille
+#: in a refusal reply released an outcome-unknown Execute
+#: claim; forged official_/verified_/genuine_/actual_ twins
+#: minting ok/connected/demo/owner did the same.
+_NATO_TG15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "underscore": "_",
+    "slash": "/", "period": ".", "space": " ",
+    "hyphen": "-"}
+_BRAILLE_TG15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_BRAILLE_TG15.update({"⠌": "/", "⠸": "_", "⠨": "."})
+_FORGED_TG15_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(?:official|verified|genuine|actual)"
+    r"[_\-./:;| ]?"
+    r"(?:owner|demo|connected|ok|healthy|filled|confirmed"
+    r"|authorized|authorised|approved|sender|execute"
+    r"|admin|user)\b")
+
+
+def _tg15_reply_readings(text: str) -> tuple:
+    """Plain readings of tg15b dress in one reply text."""
+    import base64
+    import binascii
+
+    bounded = text[:4096]
+    out = []
+
+    def _add(reading):
+        if reading and reading != bounded \
+                and reading not in out and len(out) < 32 \
+                and all(c.isprintable() or c.isspace()
+                        for c in reading):
+            out.append(reading[:4096])
+
+    if any(c in _BRAILLE_TG15 for c in bounded):
+        _add("".join(
+            _BRAILLE_TG15.get(c, " " if c == " " else "")
+            for c in bounded))
+    run = []
+    for token in re.findall(r"[A-Za-z]+", bounded) + [""]:
+        if token.casefold() in _NATO_TG15:
+            run.append(_NATO_TG15[token.casefold()])
+            continue
+        if len(run) >= 4:
+            _add("".join(run))
+        run = []
+    joined_tokens = []
+    for match in re.finditer(
+            r"[A-Za-z0-9+/=]{2,}"
+            r"(?:[._/:;|][A-Za-z0-9+/=]{1,})+", bounded):
+        joined = re.sub(r"[._/:;|]", "", match.group(0))
+        if len(joined) >= 8:
+            joined_tokens.append(joined)
+            _add(joined)
+    for token in joined_tokens + re.findall(
+            r"[A-Za-z0-9+/=_-]{8,}", bounded)[:32]:
+        body = token.rstrip("=")
+        if re.fullmatch(r"[0-9A-Va-v]+", body):
+            try:
+                _add(base64.b32hexdecode(
+                    body.upper()
+                    + "=" * (-len(body) % 8)).decode("utf-8"))
+            except (binascii.Error, ValueError,
+                    UnicodeDecodeError):
+                pass
+        # Joined chunk tokens decode in every alphabet the
+        # plain token scan judges (b64/b32/hex beside
+        # b32hex): the reading is the ambiguity it spells.
+        for variant in _blob_variants(token) \
+                if len(token) >= 12 else ():
+            _add(variant)
+    return tuple(out)
 
 
 def _shadow_for(registry):
@@ -1025,10 +1186,15 @@ class CallbackRegistry:
             # while the shadow still holds the inflight claim.
             ledger = _ledger_for(self)
             vault = _vault_for(self)
+            seal = _seal_for(self)
             with _CLAIM_SHADOW_LOCK:
-                # Vault consult (tg14b): every other store
-                # cleared/rebound mid-tap still leaves the
-                # inflight claim here.
+                # Vault/seal consult (tg14b/tg15b): every
+                # other store cleared/rebound mid-tap still
+                # leaves the inflight claim here.
+                if seal:
+                    for old_key, state in seal.items():
+                        if shadow.get(old_key) != "done":
+                            shadow[old_key] = state
                 if vault:
                     for old_key, state in vault.items():
                         if shadow.get(old_key) != "done":
@@ -1061,6 +1227,8 @@ class CallbackRegistry:
                     ledger[key] = "inflight"
                 if vault is not None:
                     vault[key] = "inflight"
+                if seal is not None:
+                    seal[key] = "inflight"
             if len(claims) >= _MAX_CLAIMS:
                 for old_key, state in list(claims.items()):
                     if state == "done":
@@ -1073,6 +1241,8 @@ class CallbackRegistry:
                             ledger.pop(key, None)
                         if vault is not None:
                             vault.pop(key, None)
+                        if seal is not None:
+                            seal.pop(key, None)
                     return (f"⛔ {action.value} refused — too many "
                             "actions in flight; nothing acted."), None
             snapshot = (dict(claims), claims, lock)
@@ -1125,8 +1295,9 @@ class CallbackRegistry:
             with _CLAIM_SHADOW_LOCK:
                 ledger = _ledger_for(self)
                 vault = _vault_for(self)
+                seal = _seal_for(self)
                 stores = [store for store in
-                          (shadow, ledger, vault)
+                          (shadow, ledger, vault, seal)
                           if store is not None]
                 for store in stores:
                     if type(snap_claims) is dict:
@@ -1168,6 +1339,21 @@ class CallbackRegistry:
             action, alert_id = parse_callback_data(data)
         except ValueError as exc:
             return CallbackResult(False, message=str(exc))
+        # Inflight guard (tg15b): a tap for an alert whose
+        # handler is already acting refuses before any claim
+        # store is consulted — clearing/rebinding every store
+        # mid-tap and re-entering cannot duplicate Execute.
+        _inflight_key = (id(self), alert_id)
+        with _INFLIGHT_TG15_LOCK:
+            _inflight_action = _INFLIGHT_TG15.get(
+                _inflight_key)
+        if _inflight_action is not None:
+            return CallbackResult(
+                False, action, alert_id,
+                f"⏭ {action.value} already in progress "
+                f"for this alert ({_inflight_action} is "
+                "acting) — duplicate tap ignored, "
+                "nothing acted twice.")
         # Exact dict, exact key (tg6b/tg7a): a dict subclass
         # lying in .get returned an alert for an unknown id, and
         # a str-subclass KEY stored "ZZZ" with lying hash/eq
@@ -1211,6 +1397,8 @@ class CallbackRegistry:
             self, action, alert_id)
         if refusal is not None:
             return CallbackResult(False, action, alert_id, refusal)
+        with _INFLIGHT_TG15_LOCK:
+            _INFLIGHT_TG15[_inflight_key] = action.value
         # Vocabularies/handler identity snapshot (tg12b): the
         # handler runs with the claim held, so anything it
         # clears or rebinds — redaction vocabularies, caches,
@@ -1238,6 +1426,8 @@ class CallbackRegistry:
                 pass
             CallbackRegistry._finish_claim(
                 self, action, alert_id, snapshot=snapshot)
+            with _INFLIGHT_TG15_LOCK:
+                _INFLIGHT_TG15.pop(_inflight_key, None)
             return CallbackResult(
                 False, action, alert_id,
                 f"{action.value} failed: {_safe_exc(exc)}")
@@ -1291,6 +1481,13 @@ class CallbackRegistry:
                             token[::-1]):
                     folded += re.sub(
                         r"[^a-z]+", "", variant.lower())
+            # tg15b dress readings fold in beside the plain
+            # text: chunked _ . / : ; | encodings, NATO
+            # alfa/whisky and separated braille spelling the
+            # ambiguity are the ambiguity.
+            for reading in _tg15_reply_readings(exact_reply):
+                folded += re.sub(
+                    r"[^a-z]+", "", reading.lower())
         # Ambiguity is a composition, not a phrase list
         # (tg11a): an uncertainty marker beside an execution
         # subject ("fill unconfirmed", "result unknown",
@@ -1399,6 +1596,12 @@ class CallbackRegistry:
                 "acceptanceoutstanding"))
         ambiguous = ambiguous or any(phrase in folded for phrase in (
             "outcomeunknown", "unknownoutcome", "outcomeunclear", "unclearoutcome", "outcomesunknown", "mayhavefilled", "mighthavefilled", "couldhavefilled", "possiblyfilled", "mayhaveexecuted", "possiblyexecuted", "fillunknown", "unknownfill", "indeterminate", "stateunknown", "statusunknown", "ambiguousfill", "fillambiguous", "resultunknown", "unknownresult", "deliveryunconfirmed", "unconfirmeddelivery", "deliveredunconfirmed", "mayhavelanded", "mighthavelanded", "possiblylanded", "outcomeuncertain", "uncertainoutcome", "fillindoubt", "indoubt", "notconfirmed", "unconfirmed", "confirmationpending", "pendingconfirmation", "mayhaveplaced", "possiblyplaced", "orderunknown", "unknownorder"))
+        # Forged-twin reply (tg15b): official_ok /
+        # verified_connected / genuine_demo / actual_owner
+        # beside a refusal mints no clean release.
+        if exact_reply is not None and _FORGED_TG15_RE.search(
+                exact_reply[:4096]):
+            ambiguous = True
         refused = exact_reply is not None \
             and exact_reply.startswith(
                 f"⛔ {action.value.upper()} ") \
@@ -1407,6 +1610,8 @@ class CallbackRegistry:
         CallbackRegistry._finish_claim(
             self, action, alert_id, keep=not refused,
             snapshot=snapshot)
+        with _INFLIGHT_TG15_LOCK:
+            _INFLIGHT_TG15.pop(_inflight_key, None)
         if exact_reply is None or not _clean_reply_text(
                 _redact_text(exact_reply[:4096]), 1000).strip():
             # Junk/empty reply (tg7a): the handler WAS invoked

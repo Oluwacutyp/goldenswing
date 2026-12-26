@@ -13,7 +13,9 @@ import html as _html
 import math
 import re
 import unicodedata
+from collections import ChainMap, deque
 from datetime import date, datetime, timedelta, timezone
+from types import MappingProxyType
 from urllib.parse import unquote as _unquote
 
 from ..live.market_hours import trading_day
@@ -39,6 +41,7 @@ from .model import (
     redact_alert_secrets,
     single_line_text,
 )
+from .narrator import decoded_readings
 
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -223,7 +226,8 @@ def _pair_squash(word: str) -> str:
 
 
 _HONEST_COMPOUND_RE = re.compile(
-    r"(?i)(?:token_count|pin_bar|fencing_token|"
+    r"(?i)(?:token_count|pass_rate|pwd_index|pin_bar|"
+    r"fencing_token|"
     r"sweep_index|planned_targets|session_(?:open|close|"
     r"opening|closing|range|high|low|id_count|state|"
     r"start|end)|"
@@ -231,7 +235,9 @@ _HONEST_COMPOUND_RE = re.compile(
 
 
 _HONEST_SUMMARY_RE = re.compile(
-    r"\b(?:token_count|fencing_token|pin_bar|sweep_index|"
+    r"\b(?:token_count|pass_rate|pwd_index)"
+    r"(?:\s*[:=]\s*[+-]?\d+(?:\.\d+)?%?)"
+    r"|\b(?:fencing_token|pin_bar|sweep_index|"
     r"planned_targets|stop_loss|session_(?:open|close|"
     r"opening|closing|range|high|low|id_count|volume|"
     r"score|label|name|state|start|end)|"
@@ -676,6 +682,11 @@ def _local_phrase_dissent(value) -> bool:
         r"(?<=[a-z0-9])(?=[A-Z])", " ", stored)]
     readings.extend(_encoded_variants(stored.strip()))
     readings.extend(_encoded14_variants(stored.strip()))
+    # tg15c chunked/NATO/braille/forged dress reads as
+    # the dissent it spells.
+    readings.extend(decoded_readings(stored))
+    if phrase_dissent(stored):
+        return True
     for tok in stored.split():
         readings.extend(_encoded_variants(tok))
     # Camel dress inside encoded dress (reader14b):
@@ -796,10 +807,37 @@ def _claim_false_value(value) -> bool:
     return False
 
 
+_FORGED15_SQ = frozenset(
+    pre + suf
+    for pre in ("official", "verified", "genuine",
+                "actual")
+    for suf in ("connected", "healthy", "ok", "filled",
+                "confirmed", "demo"))
+
+
 def _claim_dissent(key, value) -> bool:
     """One key/value execution-claim dissent (reader14b)."""
     if _authority14_dissent(key, value):
         return True
+    # tg15c forged authority twin: official_filled /
+    # verified_ok beside a booked close is a second
+    # voice, whatever value it claims; encoded dress
+    # of the twin (or of filled=False) is the same key.
+    if isinstance(key, str):
+        _key_text = str.__str__(key)
+        _key_variants = [_key_text,
+                         *decoded_readings(_key_text)]
+        for _variant in _key_variants:
+            if re.sub(r"[^a-z0-9]", "",
+                      _variant.casefold()) in _FORGED15_SQ:
+                return True
+            if phrase_dissent(_variant):
+                return True
+            if _claim_squash(_variant) in (
+                    _CLAIM_FALSE_SQ | _CLAIM_LABEL_KEYS) \
+                    and _variant != _key_text \
+                    and _claim_dissent(_variant, value):
+                return True
     if isinstance(key, str):
         for _variant in _encoded14_variants(
                 str.__str__(key)):
@@ -870,7 +908,14 @@ def _record_dissent(rec: dict, _phrase=phrase_dissent) -> bool:
                 and isinstance(current[0], str) \
                 and _claim_dissent(current[0], current[1]):
             return True
-        if isinstance(current, dict):
+        if isinstance(current, deque):
+            stack.extend(list(deque.__iter__(current))[:1002])
+        elif isinstance(current, (MappingProxyType, ChainMap)):
+            _exact = exact_dict(current)
+            if _exact is None:
+                return True
+            stack.append(_exact)
+        elif isinstance(current, dict):
             for key, value in dict.items(current):
                 key_text = exact_str(key) \
                     if isinstance(key, str) else None
@@ -1089,23 +1134,32 @@ def _unbooked_close(rec: dict, _claim=_claim_bad,
         and abs(_pnl_main) >= 0.005 else None
     if _claim(rec, _sign):
         return True
+    _containers = (dict, list, tuple, deque,
+                   MappingProxyType, ChainMap)
     _stack = [v for v in rec.values()
-              if isinstance(v, (dict, list, tuple))]
+              if isinstance(v, _containers)]
     _seen = 0
     while _stack:
         _seen += 1
         if _seen > 10000:
             return True
         _cur = _stack.pop()
+        if isinstance(_cur, (MappingProxyType, ChainMap)):
+            _cur = exact_dict(_cur)
+            if _cur is None:
+                return True
         if isinstance(_cur, dict):
             if _claim(dict(_cur), _sign):
                 return True
             _stack.extend(v for v in dict(_cur).values()
-                          if isinstance(
-                              v, (dict, list, tuple)))
+                          if isinstance(v, _containers))
+        elif isinstance(_cur, deque):
+            _stack.extend(
+                v for v in list(deque.__iter__(_cur))[:1002]
+                if isinstance(v, _containers))
         else:
             _stack.extend(v for v in _cur if isinstance(
-                v, (dict, list, tuple)))
+                v, _containers))
     outcome = exact_str(rec.get("outcome"))
     pnl = _fin(rec.get("pnl_money"))
     if pnl is not None and abs(pnl) >= 0.005:
@@ -1179,7 +1233,8 @@ def build_daily_summary(*, day: str | None = None,
         # a generator mutating an already-yielded close before
         # the snapshot phase rewrote the day's net.
         nonlocal records_known
-        if not isinstance(rec, dict):
+        if not isinstance(rec, (dict, MappingProxyType,
+                                ChainMap)):
             # Junk rows are unknown counts (tg7c: ["junk", 42]
             # rendered a fabricated zero day with a win-rate
             # slot), never silently dropped evidence.
@@ -1202,12 +1257,16 @@ def build_daily_summary(*, day: str | None = None,
             # rewrote the first close's dissent.
             if depth > 8:
                 return [{"needs_review": True}]
-            if isinstance(value, dict):
+            if isinstance(value, (dict, MappingProxyType,
+                                  ChainMap)):
+                _exact = exact_dict(value)
+                if _exact is None:
+                    return {"needs_review": True}
                 return {exact_str(k) if isinstance(k, str)
                         else k: _deep(v, depth + 1)
-                        for k, v in dict.items(value)}
+                        for k, v in _exact.items()}
             if isinstance(value, (list, tuple, set,
-                                  frozenset)) or \
+                                  frozenset, deque)) or \
                     type(value).__name__ == "generator":
                 try:
                     # Stored items (jrnl13b): a lying list
@@ -1218,6 +1277,9 @@ def build_daily_summary(*, day: str | None = None,
                     elif isinstance(value, tuple):
                         items = list(tuple.__getitem__(
                             value, slice(None)))[:1002]
+                    elif isinstance(value, deque):
+                        items = list(
+                            deque.__iter__(value))[:1002]
                     elif isinstance(
                             value, (set, frozenset)):
                         items = list(
@@ -1243,7 +1305,10 @@ def build_daily_summary(*, day: str | None = None,
 
         return {k: _deep(v) for k, v in exact_rec.items()}
 
-    if records is None or isinstance(records, (str, bytes, dict)):
+    if records is None or isinstance(
+            records, (str, bytes, dict, MappingProxyType,
+                      ChainMap)) and not isinstance(
+            records, (MappingProxyType, ChainMap)):
         record_list = []
         records_known = False
     else:
@@ -1259,7 +1324,8 @@ def build_daily_summary(*, day: str | None = None,
             # second id-less trade (jrnl8b).
             _seen_obj, _uniq = set(), []
             for _r in stored:
-                if isinstance(_r, dict):
+                if isinstance(_r, (dict, MappingProxyType,
+                                   ChainMap)):
                     if id(_r) in _seen_obj:
                         continue
                     _seen_obj.add(id(_r))
@@ -1277,7 +1343,9 @@ def build_daily_summary(*, day: str | None = None,
                 record_list = []
                 _seen_obj = set()
                 for rec in records:
-                    if isinstance(rec, dict):
+                    if isinstance(rec, (dict,
+                                        MappingProxyType,
+                                        ChainMap)):
                         if id(rec) in _seen_obj:
                             continue
                         _seen_obj.add(id(rec))

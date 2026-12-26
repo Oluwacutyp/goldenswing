@@ -247,13 +247,19 @@ def _count(value) -> str:
 def _r_text(r: float) -> str:
     """Signed R that never rounds across an integer
     (tg13c: 0.996R wore +1.00R on a close, the trail
-    shape of tg11c in the close formatter)."""
+    shape of tg11c in the close formatter) or across
+    the 1.50R floor (tg15c: 1.4999R wore +1.50R, the
+    pass it did not earn)."""
     if abs(r) < 0.005:
         return "0.00R"
     shown = f"{r:+.2f}"
-    for prec in (3, 4, 5, 6):
-        if int(float(shown)) == int(r) and (
-                abs(float(shown)) >= 1.0) == (abs(r) >= 1.0):
+    for prec in (3, 4, 5, 6, 8, 10):
+        parsed = float(shown)
+        if int(parsed) == int(r) and all(
+                (abs(parsed) >= floor) == (abs(r) >= floor)
+                and not (abs(parsed) == floor
+                         and abs(r) != floor)
+                for floor in (1.0, 1.5)):
             break
         shown = f"{r:+.{prec}f}"
     return shown + "R"
@@ -388,12 +394,10 @@ class PositionNotifier:
             and price_number(new_stop) is not None \
             and not _label_dissent(instrument)
         head = "🔒 TRAIL" if proven else "⚠️ UNPROVEN STOP MOVE"
-        # Never round across 1R (tg11c: 0.996R wore 1.00R).
+        # Never round across 1R/1.50R (tg11c/tg15c).
         _lr_txt = "unknown R"
         if _lr is not None:
-            _lr_txt = f"{_lr:.2f}R"
-            if (float(_lr_txt[:-1]) >= 1.0) != (_lr >= 1.0):
-                _lr_txt = f"{_lr:.3f}R"
+            _lr_txt = _r_text(_lr).lstrip("+")
         text = (f"{head} {arrow} {_label(instrument)} "
                 f"(ticket {_ticket(ticket)})\n"
                 f"stop → {_fmt(new_stop)} · locking "

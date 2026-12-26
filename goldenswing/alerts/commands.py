@@ -173,15 +173,56 @@ def _shape_ok(container, known) -> bool:
     if any(hasattr(value, "__next__")
            for value in container.values()):
         return False
+    # Container dress (tg15b): real getUpdates JSON carries
+    # exact dict/list/scalar shapes only — a deque /
+    # mappingproxy / ChainMap / OrderedDict / tuple / set /
+    # unknown-object value in ANY field (genuine included,
+    # nested included) is stored dissent in a shape Telegram
+    # never sends, junk whole unread.  Str/int/float
+    # subclasses keep their stored-value judging downstream.
+    stack = list(container.values())
+    nodes = 0
+    while stack:
+        value = stack.pop()
+        nodes += 1
+        if nodes > 4096:
+            return False
+        if value is None or type(value) in (bool, int, float) \
+                or isinstance(value, (str, int, float)) \
+                and not isinstance(value, bool):
+            continue
+        if type(value) is list:
+            if len(value) > 4096:
+                return False
+            stack.extend(value)
+            continue
+        if type(value) is dict:
+            if len(value) > 512 or not all(
+                    type(k) is str and len(k) <= 512
+                    for k in value):
+                return False
+            stack.extend(value.values())
+            continue
+        return False
     if _respelled_keys(container, known):
         return False
     # Affix/currency/number twins (tg12b): a non-exact key
     # canonicalizing to a known field is a second read.
+    # Encoded/NATO/braille key twins (tg15b): a chunked
+    # b64/hex/b32/b32hex, NATO alfa/whisky or separated
+    # braille key reading as a known/forged field is the
+    # same second read wearing dress.
     canons = _known_canons(tuple(known))
     known_set = frozenset(known)
-    return not any(
-        key not in known_set and _twin_canon(key) in canons
-        for key in container)
+    for key in container:
+        if key in known_set:
+            continue
+        if _twin_canon(key) in canons:
+            return False
+        if any(_twin_canon(reading) in canons
+               for reading in _tg15_readings(key)):
+            return False
+    return True
 
 
 #: Update payload keys: exactly one may ride an update.  A
@@ -274,6 +315,32 @@ _FORGED_TG14B = (
     "authorization", "authorisation", "verified_owner",
     "execute")
 
+#: tg15b forged-authority twins: official_/verified_/
+#: genuine_/actual_ beside owner/demo/connected/ok (and
+#: healthy/filled/confirmed/authorized/approved/sender/
+#: execute/admin/user/account/identity/authority/consent/
+#: permission/access/can_trade/can_execute) minted owner,
+#: demo, connected and ok verdicts beside the exact
+#: from/chat fields at message, subdict and callback level
+#: alike; bare demo/connected/ok/healthy/filled/confirmed
+#: verdict fields are the same second read.  Genuine Bot
+#: API fields (connected_website, sender_boost_count,
+#: username/title/is_premium) are NOT here — their canon
+#: names no twin and they keep dispatching.
+_FORGED_TG15B = tuple(
+    f"{pre}_{word}"
+    for pre in ("official", "verified", "genuine", "actual")
+    for word in (
+        "owner", "owner_id", "is_owner", "demo", "connected",
+        "ok", "healthy", "filled", "confirmed", "authorized",
+        "authorised", "approved", "sender", "sender_id",
+        "from", "chat", "execute", "admin", "user",
+        "user_id", "account", "identity", "authority",
+        "consent", "permission", "access", "can_trade",
+        "can_execute", "trade")) + (
+    "demo", "connected", "ok", "healthy", "filled",
+    "confirmed")
+
 _FORGED_AUTHORITY = (
     "sender", "author", "user", "from_user", "sender_id",
     "user_id", "chat_id", "owner_id", "owner", "is_owner",
@@ -355,7 +422,7 @@ _FORGED_AUTHORITY = (
     "broadcast_to", "share_with", "visibility",
     "audience_id", "commanding_user", "issuing_user",
     "requesting_user", "operator_user", "approver_id",
-    "grantor_id") + _FORGED_TG14B
+    "grantor_id") + _FORGED_TG14B + _FORGED_TG15B
 
 #: Forged fields inside a from/chat subdict (tg10a): a User/Chat
 #: carries id/is_bot/type plus profile fields, never a second
@@ -403,7 +470,7 @@ _FORGED_SUB = (
     "execute_permission", "trading_authority",
     "full_control", "unrestricted", "send_to",
     "visibility", "share_with", "main_user",
-    "primary_user", "senior_admin", "system_admin") + _FORGED_TG14B
+    "primary_user", "senior_admin", "system_admin") + _FORGED_TG14B + _FORGED_TG15B
 
 #: Forged update-payload vocabulary (tg10a): plural/reversed
 #: payload twins beside the real payload are a second read of
@@ -485,7 +552,16 @@ _PHRASE_AUTHORITY = (
     ("consent", "true"), ("permission", "true"),
     ("authority", "true"), ("execute", "true"),
     ("approved",), ("authorized",), ("authorised",),
-)
+) + tuple(
+    # tg15b forged-twin phrases: "official owner" /
+    # "verified demo" / "genuine connected" / "actual ok"
+    # in an extra field minted the verdict they name.
+    (pre, word)
+    for pre in ("official", "verified", "genuine", "actual")
+    for word in ("owner", "demo", "connected", "ok",
+                 "healthy", "filled", "confirmed",
+                 "authorized", "authorised", "approved",
+                 "sender", "execute", "admin", "user"))
 _PHRASE_DISSENT = (
     ("not", "authorized"), ("not", "authorised"),
     ("unauthorized",), ("unauthorised",),
@@ -718,12 +794,125 @@ _REVERSED_TRIGGERS = frozenset(
     for word in phrase if len(word) >= 3)
 
 
+#: tg15b NATO alfa/whisky (alpha/whiskey beside them) and
+#: braille alphabets for the readings below.
+_NATO_TG15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "underscore": "_",
+    "slash": "/", "period": ".", "space": " ",
+    "hyphen": "-"}
+_BRAILLE_TG15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_BRAILLE_TG15.update({"⠌": "/", "⠸": "_", "⠨": "."})
+
+
+def _tg15_readings(text) -> tuple:
+    """tg15b dress readings of one text/key: chunked
+    b64/hex/b32/b32hex seamed by _ . / : ; | (joined token
+    judged on its decode), plain b32hex decode, NATO
+    alfa/whisky runs and separated braille cells.  Bounded
+    and shape-gated; a reading decoding to gibberish or
+    naming no known field is honest noise."""
+    exact = _exact_text(text)
+    if exact is None or not exact:
+        return ()
+    bounded = exact[:4096]
+    out = []
+
+    def _add(reading):
+        if reading and reading != bounded \
+                and reading not in out and len(out) < 32 \
+                and all(c.isprintable() or c.isspace()
+                        for c in reading):
+            out.append(reading[:4096])
+
+    if any(c in _BRAILLE_TG15 for c in bounded):
+        _add("".join(
+            _BRAILLE_TG15.get(
+                c, " " if c == " " else "")
+            for c in bounded))
+    tokens = re.findall(r"[A-Za-z]+", bounded)
+    run = []
+    for token in tokens + [""]:
+        if token.casefold() in _NATO_TG15:
+            run.append(_NATO_TG15[token.casefold()])
+            continue
+        if len(run) >= 4:
+            _add("".join(run))
+        run = []
+    def _decode(token):
+        # Plain reading first (tg15b): judging only the
+        # joined token let the shared recursion budget burn
+        # on rot13/atbash variants before the decode that
+        # spells the dissent was reached.
+        body = token.rstrip("=")
+        raws = []
+        if len(body) >= 8 and len(body) % 2 == 0 \
+                and re.fullmatch(r"[0-9A-Fa-f]+", body):
+            try:
+                raws.append(bytes.fromhex(body))
+            except ValueError:
+                pass
+        padded = body + "=" * (-len(body) % 4)
+        try:
+            raws.append(base64.b64decode(
+                padded, altchars=b"-_", validate=False))
+        except (binascii.Error, ValueError):
+            pass
+        if re.fullmatch(r"[A-Za-z2-7]+", body):
+            try:
+                raws.append(base64.b32decode(
+                    body.upper()
+                    + "=" * (-len(body) % 8)))
+            except (binascii.Error, ValueError):
+                pass
+        if re.fullmatch(r"[0-9A-Va-v]+", body):
+            try:
+                raws.append(base64.b32hexdecode(
+                    body.upper()
+                    + "=" * (-len(body) % 8)))
+            except (binascii.Error, ValueError):
+                pass
+        for raw in raws:
+            try:
+                _add(raw.decode("utf-8"))
+            except UnicodeDecodeError:
+                continue
+
+    for match in re.finditer(
+            r"[A-Za-z0-9+/=]{2,}"
+            r"(?:[._/:;|][A-Za-z0-9+/=]{1,})+", bounded):
+        joined = re.sub(r"[._/:;|]", "", match.group(0))
+        if len(joined) >= 8:
+            _decode(joined)
+            _add(joined)
+    for token in re.findall(
+            r"[A-Za-z0-9+/=_-]{8,}", bounded)[:32]:
+        if any(c.isdigit() or c == "=" for c in token) \
+                or token.isupper() \
+                or (any(c.isupper() for c in token)
+                    and any(c.islower() for c in token)):
+            _decode(token)
+    return tuple(out)
+
+
 def _encoded_readings(exact: str) -> tuple:
     """tg14b encoded dress beside decoded_readings:
     reversed, chunked (space-split base64/hex), hex-byte
     separated (space/colon/dot/dash) and quoted-printable
-    readings of one text.  Shape-gated and bounded; a
-    reading decoding to gibberish is honest noise."""
+    readings of one text; tg15b chunked _ . / : ; |,
+    NATO alfa/whisky, separated braille and b32hex
+    readings ride beside them.  Shape-gated and bounded;
+    a reading decoding to gibberish is honest noise."""
     out = []
 
     def _add(reading):
@@ -742,8 +931,11 @@ def _encoded_readings(exact: str) -> tuple:
             r"=([0-9A-Fa-f]{2})",
             lambda m: chr(int(m.group(1), 16)),
             re.sub(r"=\r?\n", "", bounded)))
+    for reading in _tg15_readings(bounded):
+        _add(reading)
     for match in re.finditer(
-            r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[ :.\-]){5,}"
+            r"(?<![0-9A-Fa-f])"
+            r"(?:[0-9A-Fa-f]{2}[ :.\-;|/_]){5,}"
             r"[0-9A-Fa-f]{2}(?![0-9A-Fa-f])", bounded):
         try:
             raw = bytes.fromhex(
@@ -783,10 +975,13 @@ def _phrase_junk_text(text, _depth: int = 0,
     words = _phrase_words(exact)
     if not words:
         # tg14a: Morse/Braille dress carries no plain words;
-        # its decoded reading is still the phrase.
+        # its decoded reading is still the phrase.  tg15b:
+        # separated braille reads through _encoded_readings
+        # beside the narrator decodings.
         return _depth == 0 and any(
             _phrase_junk_text(reading, _depth + 1)
-            for reading in decoded_readings(exact))
+            for reading in _encoded_readings(exact)
+            + decoded_readings(exact))
     # Spaced-letter dress (tg13a): "n o t authorized" reads
     # as the phrase; collapse single-letter runs and judge
     # that reading beside the plain one.
@@ -837,8 +1032,11 @@ def _phrase_junk_text(text, _depth: int = 0,
         # bypass the second layer walked through.  Bounded
         # by depth, a shared node budget and a seen set, so
         # honest prose pays a capped scan, never a blow-up.
-        for reading in decoded_readings(exact) \
-                + _encoded_readings(exact):
+        # tg15b readings first: the plain decode spells the
+        # dissent directly; narrator variants must not burn
+        # the shared budget before it is judged.
+        for reading in _encoded_readings(exact) \
+                + decoded_readings(exact):
             if _budget[0] <= 0:
                 break
             _budget[0] -= 1
@@ -917,7 +1115,16 @@ def _extra_value_junk(value, depth: int = 0,
                     or _twin_canon(exact_key) in _known_canons(
                         tuple(_FORGED_AUTHORITY
                               + _FORGED_SUB
-                              + _INDIRECT_AUTHORSHIP))):
+                              + _INDIRECT_AUTHORSHIP))
+                    # tg15b encoded/NATO/braille key twin
+                    # nested in an extra dict.
+                    or any(
+                        _twin_canon(reading) in _known_canons(
+                            tuple(_FORGED_AUTHORITY
+                                  + _FORGED_SUB
+                                  + _INDIRECT_AUTHORSHIP))
+                        for reading in _tg15_readings(
+                            exact_key))):
                 return True
             if _extra_value_junk(item, depth + 1, budget):
                 return True
@@ -968,6 +1175,12 @@ def _phrase_junk(container, genuine) -> bool:
         if type(key) is not str or key in genuine:
             continue
         if _phrase_junk_text(key.replace("_", " ")) \
+                or any(
+                    _twin_canon(reading) in _known_canons(
+                        tuple(_FORGED_AUTHORITY
+                              + _FORGED_SUB
+                              + _INDIRECT_AUTHORSHIP))
+                    for reading in _tg15_readings(key)) \
                 or _extra_value_junk(value):
             return True
     return False
@@ -2321,6 +2534,9 @@ _DISPATCH_VOCAB = (
     # dissent read clean.  The gate's own helpers and
     # mutable vocabularies snapshot/restore like the rest.
     "_FORGED_TG14B", "_exact_text", "_known_canons",
+    # tg15b: forged twins + dress readings snapshot too.
+    "_FORGED_TG15B", "_tg15_readings", "_NATO_TG15",
+    "_BRAILLE_TG15",
     "_normalize_command_name", "_valid_tg_id", "_owner_id",
     "_parse_recipient_ids", "_alert_recipient_ids",
     "_msg_of", "_norm_bot_username", "_sub_snapshot",
@@ -3891,14 +4107,19 @@ _PASS15_GUARDS = frozenset((
     "criteria", "requirement", "requirements", "condition",
     "conditions", "check", "checks", "status", "result",
     "verdict", "value", "failed", "passed", "open",
-    "closed", "demo", "live"))
+    "closed", "demo", "live", "done", "fail", "failure",
+    "a", "an", "to", "for", "with", "and", "or", "in",
+    "on", "at", "by"))
 
 
 def _redact_pass15(text: str) -> str:
     """Bare pass/pwd and metric-dress secret clause
     (risk15c): ``pass <value>`` / ``pass_rate=<secret>``
     leaked the export surface verbatim; a numeric
-    counter (pwd_index=3) stands."""
+    counter (pwd_index=3) stands.  tg15b: bare ``pass.`` /
+    ``pwd|`` separators and forged official_/verified_/
+    genuine_/actual_ prefixes are the same clause; honest
+    ``pass. done`` / ``pass_rate=0.87`` stand."""
     def _sub(match):
         raw = match.group(3) or match.group(5) or ""
         value = raw.strip(".,;:()[]{}\"'<>")
@@ -3914,9 +4135,11 @@ def _redact_pass15(text: str) -> str:
         return head + "<redacted>"
 
     return re.sub(
-        r"(?i)(?<![A-Za-z0-9])((?:pass|pwd)"
+        r"(?i)(?<![A-Za-z0-9])"
+        r"((?:(?:official|verified|genuine|actual)[_-])?"
+        r"(?:pass|pwd)"
         r"(?:[_ ](rate|index|count))?\b"
-        r"\s*(?:is|was|are|were|:|=)?\s*)(\S+)"
+        r"\s*(?:is|was|are|were|:|=|\.|\||/|;|,)?\s*)(\S+)"
         r"|(?i:(?<![A-Za-z0-9])(token[_ ]count\b"
         r"\s*(?:is|was|:|=)\s*)(\S+))", _sub, text)
 

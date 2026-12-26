@@ -31,13 +31,17 @@ import tempfile
 import uuid
 import zipfile
 import zlib
+from collections import ChainMap
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PosixPath, WindowsPath
+from types import MappingProxyType
 
 from ..live.preflight import _respelled_keys
 from ..state_io import replace_with_retry
 from .bundle import BUNDLE_MANIFEST_NAME, bundle_manifest_bytes, bytes_member
 from .model import (
+    _forged15,
+    _hair15,
     clean_multiline_text,
     exact_dict,
     exact_str,
@@ -479,7 +483,12 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
         # on a public draft queue, never desk copy.
         raise ValueError(
             "desk bundle caption carries a path/credential")
-    if stats is not None and not isinstance(stats, dict):
+    # tg15c container stats: mappingproxy/ChainMap
+    # stored rows are the stats they carry (honest
+    # rides, stored dissent binds below); a conflicting
+    # duplicate refuses via exact_dict.
+    if stats is not None and not isinstance(
+            stats, (dict, MappingProxyType, ChainMap)):
         raise TypeError("desk bundle stats is not a dict")
     # Exact path only (tg6a Path-subclass stored/claimed split).
     if type(out_dir) in (Path, PosixPath, WindowsPath):
@@ -601,7 +610,10 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     # filled beside a claimed win, nulls the numbers --
     # never a public card claiming what its own record
     # refuses.
-    _twin_bad = _phrase(caption)
+    # tg15c forged/hair caption beside claimed numbers
+    # is a second voice: numbers null, never public.
+    _twin_bad = _phrase(caption) or _forged15(caption) \
+        or _hair15(caption)
     for _key, _value in _raw_stats.items():
         if _key in _known or not isinstance(_key, str):
             continue
@@ -613,6 +625,7 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                 or any(word in _squashed for word in (
                 "pnl", "profit", "currency", "amount",
                 "cash", "gain", "earnings", "winrate")) \
+                or _phrase(_key) \
                 or (isinstance(_value, str)
                     and _phrase(_value)):
             _twin_bad = True

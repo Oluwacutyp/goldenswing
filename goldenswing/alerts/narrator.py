@@ -22,7 +22,9 @@ import quopri
 import re
 import unicodedata
 import urllib.parse
+from collections import ChainMap, deque
 from fractions import Fraction
+from types import MappingProxyType
 
 # ---------------------------------------------------------------------------
 # Factor-string parsing.
@@ -197,6 +199,37 @@ def _exact_sequence(value):
         return list.__getitem__(value, slice(None))
     if isinstance(value, tuple):
         return list(tuple.__getitem__(value, slice(None)))
+    # tg15c stored containers: deque members and
+    # mappingproxy/ChainMap stored values are the
+    # evidence they carry (honest factors ride, stored
+    # dissent binds); every ChainMap map judges.
+    if isinstance(value, deque):
+        try:
+            return list(deque.__iter__(value))[:10000]
+        except Exception:  # noqa: BLE001 - junk container
+            return None
+    if isinstance(value, MappingProxyType):
+        try:
+            return [item for _k, item in
+                    dict.items(dict(value))][:10000]
+        except Exception:  # noqa: BLE001 - junk container
+            return None
+    if isinstance(value, ChainMap):
+        stored = getattr(value, "__dict__", None)
+        maps = stored.get("maps") if isinstance(
+            stored, dict) else None
+        if not isinstance(maps, (list, tuple)):
+            return None
+        out = []
+        for one in list(maps)[:20]:
+            if isinstance(one, dict):
+                out.extend(
+                    item for _k, item in dict.items(one))
+            elif isinstance(one, MappingProxyType):
+                out.extend(
+                    item for _k, item in
+                    dict.items(dict(one)))
+        return out[:10000]
     return None
 
 
@@ -444,7 +477,7 @@ _PHRASE_REFUSALS = frozenset({
     "declined", "bounced", "voided", "aborted"})
 _PHRASE_UNFILLED = frozenset({
     "unfilled", "notfilled", "untaken", "nontaken",
-    "unexecuted", "unbooked"})
+    "unexecuted", "unbooked", "withheld"})
 #: tg13b fresh dissent phrases: routing withheld, stale /
 #: closed setup, zero fill, owner-only eyes.  Descriptive
 #: negations ("stop was not hit", "setup not dead") carry
@@ -497,6 +530,7 @@ _PHRASE_DISSENT_PHRASES = frozenset({
     ("withheld", "from", "the", "mirror"),
     ("not", "for", "sharing"), ("sharing", "is", "off"),
     ("mirror", "disabled"), ("mirror", "is", "disabled"),
+    ("mirror", "off"),
     ("mirror", "is", "off"), ("mirror", "leg", "is", "off"),
     ("expired", "without", "a", "fill"),
     ("expired", "without", "fill"),
@@ -835,8 +869,8 @@ _NATO_DECODE = {
     "juliet": "j", "kilo": "k", "lima": "l", "mike": "m",
     "november": "n", "oscar": "o", "papa": "p",
     "quebec": "q", "romeo": "r", "sierra": "s",
-    "tango": "t", "uniform": "u", "victor": "v",
-    "whiskey": "w", "xray": "x", "yankee": "y",
+    "tango": "t", "uniform": "u", "victor": "v", "whisky": "w",
+    "whiskey": "w", "underscore": "_", "xray": "x", "yankee": "y",
     "zulu": "z", "space": " ", "blank": " ",
     "zero": "0", "one": "1", "two": "2", "three": "3",
     "four": "4", "five": "5", "six": "6", "seven": "7",
@@ -847,7 +881,7 @@ _BRAILLE_DECODE = {
     "⠅": "k", "⠇": "l", "⠍": "m", "⠝": "n", "⠕": "o",
     "⠏": "p", "⠟": "q", "⠗": "r", "⠎": "s", "⠞": "t",
     "⠥": "u", "⠧": "v", "⠺": "w", "⠭": "x", "⠽": "y",
-    "⠵": "z", "⠀": " "}
+    "⠵": "z", "⠀": " ", "⠸": "_"}
 _B58_ALPHABET = (
     "123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
     "abcdefghijkmnopqrstuvwxyz")
@@ -877,9 +911,9 @@ def _morse_readings(text: str) -> tuple:
     return tuple(out)
 
 
-def _nato_readings(text: str) -> tuple:
+def _nato_readings(text: str, _decode=_NATO_DECODE) -> tuple:
     words = re.findall(r"[a-z]+", text.casefold())
-    if not any(word in _NATO_DECODE for word in words):
+    if not any(word in _decode for word in words):
         return ()
     # x-ray tokenises as x + ray.
     merged, i = [], 0
@@ -893,25 +927,38 @@ def _nato_readings(text: str) -> tuple:
             i += 1
     out, run = [], []
     for word in merged + [""]:
-        if word in _NATO_DECODE:
+        if word in _decode:
             run.append(word)
             continue
         letters = [w for w in run
-                   if _NATO_DECODE[w] != " "]
+                   if _decode[w] != " "]
         if len(letters) >= 4:
             out.append("".join(
-                _NATO_DECODE[w] for w in run).strip())
+                _decode[w] for w in run).strip())
         run = []
     return tuple(out)
 
 
-def _braille_readings(text: str) -> tuple:
+def _braille_readings(text: str,
+                      _decode=_BRAILLE_DECODE) -> tuple:
     if not re.search(r"[⠀-⣿]", text):
         return ()
+    # tg15c separated braille: a separator between two
+    # braille cells is dress, not a word break
+    # (⠝.⠕.⠞ / ⠝|⠕|⠞ spell the claim they thread).
+    chars = []
+    for i, ch in enumerate(text):
+        if ch in " ./:;|_-" and chars \
+                and i + 1 < len(text) \
+                and text[i + 1] in _decode \
+                and text[i - 1] in _decode:
+            continue
+        chars.append(ch)
+    text = "".join(chars)
     out = []
     for run in re.findall(r"[⠀-⣿]{4,}", text):
         reading = "".join(
-            _BRAILLE_DECODE.get(ch, "") for ch in run).strip()
+            _decode.get(ch, "") for ch in run).strip()
         if len(reading.replace(" ", "")) >= 4:
             out.append(reading)
     return tuple(out)
@@ -1078,6 +1125,120 @@ def _base58_reading(token: str):
     return None
 
 
+def _canonical15(candidate):
+    """Canonical b64/hex/b32/b32hex readings only
+    (tg15c): re-encoding must reproduce the candidate,
+    so honest prose never decodes into a twin."""
+    out = []
+    if not 4 <= len(candidate) <= 512:
+        return out
+    raws = []
+    if len(candidate) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", candidate):
+        raw = bytes.fromhex(candidate)
+        if raw.hex() == candidate.lower():
+            raws.append(raw)
+    body = candidate.rstrip("=")
+    if len(body) >= 4 and len(body) % 4 != 1 \
+            and re.fullmatch(r"[A-Za-z0-9+/=_-]+",
+                             candidate):
+        try:
+            raw = base64.b64decode(
+                body.translate(str.maketrans("-_", "+/"))
+                + "=" * (-len(body) % 4), validate=True)
+        except Exception:  # noqa: BLE001 - not encoded
+            raw = None
+        if raw is not None and candidate in {
+                base64.b64encode(raw).decode(),
+                base64.b64encode(raw).decode().rstrip("="),
+                base64.urlsafe_b64encode(raw).decode(),
+                base64.urlsafe_b64encode(raw).decode()
+                .rstrip("=")}:
+            raws.append(raw)
+    upper = candidate.upper().rstrip("=")
+    if len(upper) >= 5 and len(upper) % 8 in (0, 2, 4, 5, 7):
+        padded = upper + "=" * (-len(upper) % 8)
+        for decode, encode, alphabet in (
+                (base64.b32decode, base64.b32encode,
+                 r"[A-Z2-7]+"),
+                (base64.b32hexdecode,
+                 base64.b32hexencode, r"[0-9A-V]+")):
+            if not re.fullmatch(alphabet, upper):
+                continue
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if candidate.upper() in {
+                    encode(raw).decode(),
+                    encode(raw).decode().rstrip("=")}:
+                raws.append(raw)
+    for raw in raws:
+        reading = _printable_reading(raw)
+        if reading and reading not in out:
+            out.append(reading)
+    return out
+
+
+def _chunked15_readings(text: str) -> tuple:
+    """Chunked encoded dress (tg15c): b64/hex/b32/
+    b32hex split by _ . / : ; | separators is the text
+    it decodes to, canonical forms only.  Separator
+    sequences only, so honest prose pays no scan."""
+    if not isinstance(text, str) or not text \
+            or len(text) > 8192:
+        return ()
+    out = []
+
+    def _add(cand):
+        if cand and cand != text and cand not in out:
+            out.append(cand)
+
+    sequences = re.findall(
+        r"[A-Za-z0-9+/=]{2,64}"
+        r"(?:[_./:;|][A-Za-z0-9+/=]{2,64})+", text)[:32]
+    for seq in re.findall(
+            r"(?:[A-Za-z0-9+/=]{3,8} ){2,}"
+            r"[A-Za-z0-9+/=]{3,8}", text)[:32]:
+        pieces = seq.split()
+        dressed = sum(
+            1 for piece in pieces
+            if any(c.isdigit() or c.isupper()
+                   for c in piece))
+        if dressed * 2 >= len(pieces):
+            sequences.append(seq)
+    for seq in sequences:
+        tokens = [tok for tok in re.split(
+            r"[_./:;| ]+", seq) if tok]
+        rest_words = [w for w in text.split() if w != seq]
+        for i in range(min(len(tokens), 64)):
+            joined = ""
+            for j in range(i, min(len(tokens), i + 24)):
+                joined += tokens[j]
+                if len(joined) > 512:
+                    break
+                if j == i or (joined.isalpha()
+                              and joined.islower()):
+                    continue
+                for cand in _canonical15(joined):
+                    _add(cand)
+                    rest = tokens[:i] + tokens[j + 1:] \
+                        + rest_words
+                    if rest:
+                        _add(cand + " " + " ".join(rest))
+                        _add(" ".join(rest) + " " + cand)
+    for token in re.findall(r"[A-Za-z0-9+/=_-]{4,}",
+                            text)[:64]:
+        if not any(c.isdigit() or c.isupper()
+                   for c in token) and not (
+                len(token) % 2 == 0
+                and set(token) <= set("abcdef")):
+            continue
+        for cand in _canonical15(token):
+            _add(cand)
+    return tuple(out)
+
+
 def decoded_token_readings(token: str) -> tuple:
     """Plain readings of one encoded token (config13b):
     base64/base32/hex/url/entity/rot13/atbash dress is the
@@ -1176,11 +1337,22 @@ _SECRET_READING_RE = re.compile(
 
 
 _HONEST_READING_RE = re.compile(
-    r"\b(?:token_count|fencing_token|pin_bar|sweep_index|"
+    r"\b(?:token_count|pass_rate|pwd_index)"
+    r"(?:\s*[:=]\s*[+-]?\d+(?:\.\d+)?%?)"
+    r"|\b(?:fencing_token|pin_bar|sweep_index|"
     r"planned_targets|stop_loss|session_(?:open|close|"
     r"opening|closing|range|high|low|volume|score|label|"
     r"name|state|start|end)|margin_[A-Za-z0-9_]+|"
     r"currency_[A-Za-z0-9_]+)(?:\s*[:=]\s*[^\s,;]+)?",
+    re.IGNORECASE)
+# tg15c bare pass./pwd| dress and a counter label
+# assigned a secret (pass_rate=<secret>) are the
+# credential they dress; honest numeric counters are
+# stripped by _HONEST_READING_RE before this judges.
+_PASS15_SECRET_RE = re.compile(
+    r"\b(?:pass|pwd)\s*[.|/:;]\s*\S{6,}"
+    r"|\b(?:pass_rate|pwd_index|token_count)\s*[:=]\s*"
+    r"(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))\S{4,}",
     re.IGNORECASE)
 
 
@@ -1189,14 +1361,16 @@ def _secret_reading(reading: str) -> bool:
     # cycle back to the plain compound is not a secret.
     reading = _HONEST_READING_RE.sub(" ", reading)
     if _ENCODED_SECRET_RE.search(reading) \
-            or _SECRET_READING_RE.search(reading):
+            or _SECRET_READING_RE.search(reading) \
+            or _PASS15_SECRET_RE.search(reading):
         return True
     # Confusable dress inside the label (punycode reading
     # "pаssword ...") folds to the label it respells.
     folded = _fold_phrase(reading)
     return folded != reading and bool(
         _ENCODED_SECRET_RE.search(folded)
-        or _SECRET_READING_RE.search(folded))
+        or _SECRET_READING_RE.search(folded)
+        or _PASS15_SECRET_RE.search(folded))
 
 
 def encoded_secret_token(token: str, _depth: int = 0) -> bool:
@@ -1274,7 +1448,8 @@ def decoded_readings(text: str) -> tuple:
     for decoder in (_morse_readings, _nato_readings,
                     _braille_readings, _bacon_readings,
                     _byte_code_readings, _uu_readings,
-                    _punycode_readings, _utf7_readings):
+                    _punycode_readings, _utf7_readings,
+                    _chunked15_readings):
         for reading in decoder(text[:8192]):
             _add(reading)
     # config14b whole-text dress: rot47/caesar beside a
@@ -1382,13 +1557,42 @@ def duplicate_key_dissent(text) -> bool:
     return False
 
 
+_FORGED15_PRE = ("official", "verified", "genuine",
+                 "actual")
+_FORGED15_SUF = ("connected", "healthy", "ok", "filled",
+                 "confirmed", "demo")
+
+
+def _forged15(text, _pre=_FORGED15_PRE,
+              _suf=_FORGED15_SUF) -> bool:
+    """Forged authority twin (tg15c): official_/
+    verified_/genuine_/actual_ + connected/healthy/ok/
+    filled/confirmed/demo is a second voice claiming
+    authority, never authority itself.  Honest
+    official_session/actual_volume name no such claim."""
+    if not isinstance(text, str) or not text:
+        return False
+    toks = re.findall(r"[a-z0-9]+", text.casefold())
+    compact = "".join(toks)
+    if any(compact == pre + suf
+           for pre in _pre for suf in _suf):
+        return True
+    return any(toks[i] in _pre and toks[i + 1] in _suf
+               for i in range(len(toks) - 1))
+
+
 def phrase_dissent(text, _verbs=_PHRASE_VERBS,
                    _actions=_PHRASE_ACTIONS,
                    _subjects=_PHRASE_SUBJECTS,
                    _refusals=_PHRASE_REFUSALS,
                    _unfilled=_PHRASE_UNFILLED,
                    _phrases=_PHRASE_BY_FIRST,
-                   _depth=0) -> bool:
+                   _depth=0,
+                   _concat_vocab=_PHRASE_CONCAT,
+                   _zero=_ZERO_QTY_RE,
+                   _decoded=decoded_readings,
+                   _dup=duplicate_key_dissent,
+                   _forged=_forged15) -> bool:
     """Plain-English refusal/authority dissent in one text.
 
     Vocabularies are captured defaults (tg12c): a callback
@@ -1397,27 +1601,33 @@ def phrase_dissent(text, _verbs=_PHRASE_VERBS,
     text = _exact_str(text)
     if text is None:
         return False
+    if _forged(text):
+        return True
     if _depth < 2:
         # config13b encoded dress + duplicate-key JSON: the
         # reading is the claim, two truths refuse.
         # config14b: double-encoded dress judged at the
         # inner layer too, bounded depth.
-        if duplicate_key_dissent(text):
+        if _dup(text):
             return True
-        for reading in decoded_readings(text):
+        for reading in _decoded(text):
             if phrase_dissent(
                     reading, _verbs, _actions, _subjects,
-                    _refusals, _unfilled, _phrases, _depth + 1):
+                    _refusals, _unfilled, _phrases, _depth + 1,
+                    _concat_vocab, _zero, _decoded, _dup,
+                    _forged):
                 return True
         # tg14c reversed dress: the whole denial spelled
         # backwards is the denial a reader decodes; honest
         # prose reversed forms no dissent phrase.
         if len(text) <= 8192 and phrase_dissent(
                 text[::-1], _verbs, _actions, _subjects,
-                _refusals, _unfilled, _phrases, _depth + 1):
+                _refusals, _unfilled, _phrases, _depth + 1,
+                _concat_vocab, _zero, _decoded, _dup,
+                _forged):
             return True
     folded = _fold_phrase(text)
-    if _ZERO_QTY_RE.search(folded):
+    if _zero.search(folded):
         return True     # lots=0 / volume 0.00 beside a claim
     words = re.findall(r"[a-z0-9]+", folded)
     # config13b spaced/concatenated dress: "k e e p off
@@ -1437,12 +1647,13 @@ def phrase_dissent(text, _verbs=_PHRASE_VERBS,
             collapsed.append(word)
     if collapsed != words and phrase_dissent(
             " ".join(collapsed), _verbs, _actions, _subjects,
-            _refusals, _unfilled, _phrases, _depth + 1):
+            _refusals, _unfilled, _phrases, _depth + 1,
+            _concat_vocab, _zero, _decoded, _dup, _forged):
         return True
     # tg14a spaceless encoders (Bacon/NATO/Braille without a
     # space sign) glue the core dissent into one token.
-    _concat = _PHRASE_CONCAT if _phrases is _PHRASE_BY_FIRST \
-        else {
+    _concat = _concat_vocab \
+        if _phrases is _PHRASE_BY_FIRST else {
             "".join(phrase)
             for phrases in _phrases.values()
             for phrase in phrases
@@ -1773,19 +1984,51 @@ def _get(ctx, *names, default=None):
     dict.  Dict ctx is snapshotted to stored items first
     (tg6a lying get/__contains__); duplicate exact keys read
     as absent."""
-    if isinstance(ctx, dict):
+    if isinstance(ctx, (dict, MappingProxyType, ChainMap)):
+        # tg15c container ctx: every stored map judges;
+        # a conflicting duplicate key is two truths and
+        # reads absent, never first/last-wins.
+        if isinstance(ctx, ChainMap):
+            stored = getattr(ctx, "__dict__", None)
+            maps = stored.get("maps") if isinstance(
+                stored, dict) else None
+            rows = []
+            for one in list(maps or [])[:20]:
+                if isinstance(one, dict):
+                    rows.extend(dict.items(one))
+                elif isinstance(one, MappingProxyType):
+                    rows.extend(dict.items(dict(one)))
+        elif isinstance(ctx, MappingProxyType):
+            rows = list(dict.items(dict(ctx)))
+        else:
+            rows = list(dict.items(ctx))
         exact = {}
-        for key, item in dict.items(ctx):
+        conflicted = set()
+        for key, item in rows:
             exact_key = _exact_str(key) \
                 if isinstance(key, str) else key
             if exact_key in exact:
-                return default
+                if exact[exact_key] is not item and \
+                        exact[exact_key] != item:
+                    conflicted.add(exact_key)
+                continue
             exact[exact_key] = item
         for n in names:
+            if n in conflicted:
+                # Conflicting stored evidence is dissent,
+                # never the clean first/last read.
+                return ["order was not filled"] \
+                    if n == "factors" else default
             if n in exact:
                 return exact[n]
         return default
+    # tg15c descriptor tamper: a stored field wins over
+    # a property claiming clean evidence over stored
+    # dissent; descriptor-only ducks still read through.
+    stored = getattr(ctx, "__dict__", None)
     for n in names:
+        if isinstance(stored, dict) and n in stored:
+            return dict.get(stored, n)
         v = getattr(ctx, n, None)
         if v is not None:
             return v

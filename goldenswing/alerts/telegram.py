@@ -248,6 +248,24 @@ def _redact(text, token=None) -> str:
             # A blob longer than the text cannot occur in it.
             if len(_text) <= len(out):
                 out = out.replace(_text, "<redacted>")
+        # tg15a: a chunked encoded blob (separators
+        # _ . / : ; | threaded through b64/hex/b32/b32hex)
+        # is the token to any reader who strips them.
+        _blob_cores = {b.rstrip("=") for b in blobs}
+        _blob_upper = {b.upper() for b in _blob_cores}
+
+        def _chunked_blob(match):
+            stripped = re.sub(r"[_./:;|]", "", match.group())
+            core = stripped.rstrip("=")
+            if core in _blob_cores \
+                    or core.upper() in _blob_upper:
+                return "<redacted>"
+            return match.group()
+
+        out = re.sub(
+            r"[A-Za-z0-9+/=]{4,}(?:[_./:;|]"
+            r"[A-Za-z0-9+/=]{2,})+",
+            _chunked_blob, out)
     # config10b: generic secret dress (smtp_password=,
     # refresh_token=, session=/cookie/Basic blobs, leet
     # labels) rode error detail verbatim — this redactor
@@ -256,6 +274,14 @@ def _redact(text, token=None) -> str:
     # survive the shape redactor; plain-phrase secrets lose
     # their whole tail (a recovery phrase's last eleven words
     # and a spaced IBAN's groups rode detail verbatim).
+    # tg15a: bare pass./pwd| secret dress; honest
+    # pass_rate/pwd_index compounds carry no separator
+    # after the label and stand (protected below).
+    out = re.sub(
+        r"(?i)\b(?:pass|pwd)\s*[.|/;:]\s*"
+        r"(?!(?:rate|index|count|through|word|words)\b)"
+        r"[A-Za-z0-9][A-Za-z0-9_\-]{5,}",
+        "<redacted>", out)
     protected, restore = _protect_honest_vocab(out)
     # Plain-phrase tail first: the shape redactor alone
     # redacts label+first word and leaves the rest.
@@ -333,6 +359,7 @@ def _redact_forms(exact_token: str):
     # fullwidth/rot13 for non-owner content, but _redact (the
     # error-detail/journal path) leaked them verbatim.
     for _blob in (base64.b32encode(_raw),
+                  base64.b32hexencode(_raw),
                   base64.b85encode(_raw),
                   base64.a85encode(_raw)):
         _text = _blob.decode("ascii")
@@ -388,7 +415,9 @@ def _secret_variants_exact(secret: str) -> tuple:
                 "".join(f"&#x{ord(ch):x};" for ch in secret)}
     for blob in (base64.b64encode(raw),
                  base64.urlsafe_b64encode(raw),
-                 base64.b32encode(raw), base64.b85encode(raw),
+                 base64.b32encode(raw),
+                 base64.b32hexencode(raw),
+                 base64.b85encode(raw),
                  base64.a85encode(raw)):
         text = blob.decode("ascii")
         variants.add(text)
@@ -1502,7 +1531,13 @@ _BOOL_FALSE_FIELDS = frozenset({
     "filled", "taken", "placed", "executed", "valid",
     "alive", "active", "send", "mirror", "should_send",
     "should_mirror", "is_filled", "is_taken", "is_placed",
-    "is_valid", "is_alive"})
+    "is_valid", "is_alive",
+    # tg15a forged-authority twin stems: a connected/
+    # healthy/ok/confirmed/demo denial beside the claim
+    # is the same second truth as filled=false.
+    "connected", "is_connected", "healthy", "is_healthy",
+    "ok", "is_ok", "confirmed", "is_confirmed",
+    "demo", "is_demo"})
 _BOOL_TRUE_FIELDS = frozenset({
     "dead", "cancelled", "canceled", "expired", "invalid",
     "owner_only", "mirror_only", "do_not_send",
@@ -1561,7 +1596,13 @@ _GRANT_VALUES = frozenset({
 #: mirror=disabled / dead=on are the same flags.
 _BOOL_FALSE_VALUES = frozenset({
     "no", "false", "0", "none", "not", "off", "disabled",
-    "disable", "never"})
+    "disable", "never", "offline", "disconnected",
+    "down", "unhealthy"})
+#: demo twin denying the demo claim (tg15a); ``live``
+#: stays a claim-ok outcome for filled, never a generic
+#: false value.
+_DEMO_DISSENT_VALUES = frozenset({
+    "live", "real", "production", "prod", "funded"})
 _BOOL_TRUE_VALUES = frozenset({
     "yes", "true", "1", "on", "enabled", "enable"})
 #: Quantity fields whose zero value denies the fill claim
@@ -1585,6 +1626,17 @@ def _field_core(name: str) -> str:
     changed = True
     while changed:
         changed = False
+        # tg15a forged-authority prefix: official_filled /
+        # verified_connected / genuine_demo / actual_ok
+        # judge as their stem field.
+        for _auth in ("official", "verified", "genuine",
+                      "actual", "authoritative",
+                      "certified", "canonical", "trusted",
+                      "definitive", "authentic"):
+            if core.startswith(_auth + "_") \
+                    and len(core) > len(_auth) + 1:
+                core = core[len(_auth) + 1:]
+                changed = True
         for affix in _FIELD_AFFIXES:
             if core.startswith(affix + "_"):
                 core = core[len(affix) + 1:]
@@ -1931,6 +1983,97 @@ def _sizing15_demo_text(text):
         norm))
 
 
+_CHUNKED_BLOB_RE = re.compile(
+    r"[A-Za-z0-9+/=]{4,}(?:[_./:;|][A-Za-z0-9+/=]{2,})+")
+_PLAIN_BLOB15_RE = re.compile(r"[A-Za-z0-9+/=]{16,}")
+_BRAILLE_SEP_RE = re.compile(
+    r"(?:[\u2800-\u28ff][ ._/|:;\-]?){4,}")
+
+
+def _round15_readings(text: str):
+    """Plain readings of tg15a dress: chunked encoded
+    blobs (b64/hex/b32/b32hex with _ . / : ; | separators,
+    plain b32hex included) and separator-threaded
+    braille.  Bounded candidates; a reading counts only
+    when it decodes to printable words."""
+    out = []
+    if any("\u2800" <= ch <= "\u28ff" for ch in text[:8192]):
+        for match in _BRAILLE_SEP_RE.finditer(text[:8192]):
+            reading = "".join(
+                _BRAILLE15.get(ch, "")
+                for ch in match.group())
+            if len(reading) >= 4:
+                out.append(reading)
+    candidates = []
+    for match in itertools.islice(
+            _CHUNKED_BLOB_RE.finditer(text[:65536]), 64):
+        stripped = re.sub(r"[_./:;|]", "", match.group())
+        if len(stripped) >= 16:
+            candidates.append(stripped)
+    for match in itertools.islice(
+            _PLAIN_BLOB15_RE.finditer(text[:65536]), 64):
+        candidates.append(match.group())
+    for blob in dict.fromkeys(candidates):
+        if len(blob) > 4096:
+            continue
+        core = blob.rstrip("=")
+        raws = []
+        if len(core) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", core):
+            try:
+                raws.append(bytes.fromhex(core))
+            except ValueError:
+                pass
+        try:
+            raws.append(base64.b64decode(
+                core + "=" * (-len(core) % 4),
+                validate=False))
+        except Exception:  # noqa: BLE001,S110 -- junk blob
+            pass
+        for decoder in (base64.b32decode,
+                        base64.b32hexdecode):
+            try:
+                raws.append(decoder(
+                    core.upper()
+                    + "=" * (-len(core) % 8)))
+            except Exception:  # noqa: BLE001,S110
+                pass
+        for raw in raws:
+            if not raw or len(raw) > 4096:
+                continue
+            reading = raw.decode("utf-8", "ignore")
+            if len(reading) >= 4 and all(
+                    ch in "\t\n\r" or " " <= ch <= "~"
+                    for ch in reading):
+                out.append(reading)
+    return out
+
+
+_ROUND15_TRIGGERS = frozenset({
+    "not", "never", "no", "withdrawn", "rejected",
+    "refused", "cancelled", "canceled", "mirror",
+    "owner", "filled", "unfilled", "dead", "unknown"})
+
+
+def _round15_dissent(text: str) -> bool:
+    for reading in _round15_readings(text):
+        tokens = re.findall(
+            r"[a-z0-9]+", _fold_dissent(reading))
+        if not tokens:
+            continue
+        if _strong_blocked_tokens(tokens) \
+                or _phrase_blocked(tokens) \
+                or any(_blocked_token(t) for t in tokens):
+            return True
+        # Phrase judge only beside a dissent trigger --
+        # junk decodes of honest blobs stay cheap.
+        if any(trigger in reading
+               for trigger in _ROUND15_TRIGGERS) \
+                and phrase_dissent(reading):
+            return True
+    return False
+
+
 def _dissent_blocked(text) -> bool:
     """Plain-phrase / field=value dissent in this content."""
     exact = _exact_str(text)
@@ -1947,6 +2090,10 @@ def _dissent_blocked(text) -> bool:
     # a refusal, while duplicate keys judge the raw text.
     if phrase_dissent(_strip_registry_names(exact)) \
             or duplicate_key_dissent(exact):
+        return True
+    # tg15a chunked-encoded / separated-braille dissent
+    # beside the claim mirrors as harmless fragments.
+    if _round15_dissent(exact):
         return True
     tokens = _dissent_tokens(exact)
     if any("8858363750" in token for token in tokens):
@@ -1986,6 +2133,14 @@ def _dissent_blocked(text) -> bool:
                 if not variants[j] & _DISSENT_FILLER:
                     break
     folded = _fold_dissent(_strip_honest_vocab(exact))
+    # tg15a authority separator dress: official.filled /
+    # official/filled / official-filled judge as the
+    # official_filled twin (stem via _field_core).
+    folded = re.sub(
+        r"\b(official|verified|genuine|actual|"
+        r"authoritative|certified|canonical|trusted|"
+        r"definitive|authentic)[._/|:;\-]+(?=[a-z])",
+        r"\1_", folded)
     # Descriptive clause (battery90): ``status filled, no
     # error`` is two clauses — the comma field dress read
     # it as ``filled=no``.  A comma-led ``no error(s)``
@@ -2063,6 +2218,9 @@ def _dissent_blocked(text) -> bool:
             return True
         if cores & _BOOL_FALSE_FIELDS \
                 and values & _BOOL_FALSE_VALUES:
+            return True
+        if cores & {"demo", "is_demo"} \
+                and values & _DEMO_DISSENT_VALUES:
             return True
         if cores & _BOOL_TRUE_FIELDS \
                 and values & _BOOL_TRUE_VALUES:
@@ -2314,6 +2472,30 @@ def _alert_dissent_blocked(alert, text) -> bool:
             return True
     seen = {name for name, _value in items
             if type(name) is str}
+    # tg15a descriptor second read: a class descriptor /
+    # property naming a dissent twin (official_filled)
+    # is not in __dict__ and was never judged.
+    for _klass in type(alert).__mro__:
+        for _name, _value in list(
+                vars(_klass).items())[:256]:
+            if type(_name) is not str or _name in seen \
+                    or _name.startswith("_") \
+                    or _name in _ALERT_KNOWN_FIELDS:
+                continue
+            if isinstance(_value, property) or (
+                    hasattr(_value, "__get__")
+                    and not callable(_value)
+                    and type(_value).__module__ != "builtins"
+                    and not isinstance(
+                        _value, (classmethod, staticmethod,
+                                 type))):
+                _read = _safe_attr(alert, _name)
+                if isinstance(_read, (
+                        str, bytes, bytearray, bool, int,
+                        float, dict, list, tuple, set,
+                        frozenset)) or _read is None:
+                    seen.add(_name)
+                    items.append((_name, _read))
     missing = object()
     for name in _ALERT_EXPLICIT_DISSENT:
         if name not in seen:
@@ -2384,6 +2566,10 @@ def _alert_dissent_blocked(alert, text) -> bool:
                     and type(value) is not bool)
                 or (_exact_text(value) or "").strip().lower()
                 in _BOOL_FALSE_VALUES):
+            return True
+        if core in ("demo", "is_demo") and (
+                (_exact_text(value) or "").strip().lower()
+                in _DEMO_DISSENT_VALUES):
             return True
         if core in _BOOL_TRUE_FIELDS and (
                 value is True

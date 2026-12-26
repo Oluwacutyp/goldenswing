@@ -46,6 +46,7 @@ from .model import (
     exact_sequence,
     exact_str,
     finite_number,
+    phrase_dissent,
     redact_alert_secrets,
     snapshot_bytes,
 )
@@ -100,7 +101,8 @@ _NAME_CONFUSABLES = str.maketrans({
 
 
 def _validate_member_name(name, is_dir: bool = False,
-                          _redact=redact_alert_secrets) -> str:
+                          _redact=redact_alert_secrets,
+                          _phrase=phrase_dissent) -> str:
     """A confined archive member name or a clean refusal: no
     traversal, absolute paths, backslashes, empty/dot components,
     controls/surrogates, or the reserved contract manifest name."""
@@ -132,10 +134,24 @@ def _validate_member_name(name, is_dir: bool = False,
     # listing (tg10c: "token-<secret>.txt" rode the
     # manifest): label+value dress across -/_ separators.
     _spaced = name.replace("-", " ").replace("_", " ")
-    if _redact(_spaced) != _spaced or \
-            _redact(name) != name:
+    # tg15c honest counter names ride exactly
+    # (pass_rate=0.87.txt / pwd_index=3.txt); the same
+    # label assigned a secret still refuses below.
+    _honest_name = re.sub(
+        r"(?i)\b(?:pass_rate|pwd_index|token_count)"
+        r"=[+-]?\d+(?:\.\d+)?%?",
+        "counter", name)
+    _honest_spaced = _honest_name.replace(
+        "-", " ").replace("_", " ")
+    if _redact(_honest_spaced) != _honest_spaced or \
+            _redact(_honest_name) != _honest_name:
         raise ValueError(
             f"bundle member name {name!r} carries a credential")
+    # tg15c dissent/forged/encoded member names are a
+    # second voice in every listing, never a member.
+    if _phrase(name) or _phrase(_spaced):
+        raise ValueError(
+            f"bundle member name {name!r} carries dissent")
     for _segment in name.rstrip("/").split("/"):
         if _segment.casefold() in _SECRET_SEGMENTS or \
                 _SECRET_NAME_RE.match(_segment):
@@ -203,7 +219,8 @@ _SECRET_TEXT_RE = re.compile(
 
 def _validate_text(value, field: str,
                    _redact=redact_alert_secrets,
-                   _regex=_SECRET_TEXT_RE) -> str:
+                   _regex=_SECRET_TEXT_RE,
+                   _phrase=phrase_dissent) -> str:
     value = exact_str(value)
     if value is None or not value.strip():
         raise TypeError(f"bundle {field} is not a non-empty string")
@@ -214,7 +231,7 @@ def _validate_text(value, field: str,
     # Manifest metadata crosses hosts (tg8c): a credential
     # or filesystem path in created_by/kind is disclosure
     # packed into every bundle, never a family label.
-    if _regex.search(value) or \
+    if _regex.search(value) or _phrase(value) or \
             _redact(value) != value:
         # tg10c dress: provider prefixes, encoded/space
         # separators, session/chat/cookie/authorization and
@@ -378,6 +395,7 @@ def bundle_manifest(members, *, created_by: str, kind: str = "",
     if kind is None or len(kind) > _MAX_TEXT_LEN or any(
             not ch.isprintable() for ch in kind) \
             or _regex.search(kind) \
+            or phrase_dissent(kind) \
             or _redact(kind) != kind:
         raise TypeError("bundle kind is not clean text")
     if created_at is None:

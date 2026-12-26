@@ -25,9 +25,11 @@ import os
 import re
 import threading
 import unicodedata
+from collections import ChainMap, deque
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path, PosixPath, WindowsPath
+from types import MappingProxyType
 
 from ..state_io import replace_with_retry
 from .model import (
@@ -72,7 +74,14 @@ _WRITE_LOCK = threading.Lock()
 
 
 def _safe(obj, name, default=None):
-    """getattr surviving a raising property on a duck-typed alert."""
+    """getattr surviving a raising property on a duck-typed alert.
+
+    tg15c descriptor dress: a stored field wins over a
+    property claiming a clean instrument over stored
+    dissent beside is_golden=true."""
+    stored = getattr(obj, "__dict__", None)
+    if isinstance(stored, dict) and name in stored:
+        return dict.get(stored, name)
     try:
         return getattr(obj, name, default)
     except Exception:  # noqa: BLE001 — raising property = missing
@@ -713,7 +722,37 @@ def _container_leaves(value, depth: int = 0) -> list:
     the claims they carry; junk shapes name nobody."""
     if depth > 4:
         return []
-    if isinstance(value, (list, tuple)):
+    # tg15c stored containers: deque members and
+    # mappingproxy/ChainMap stored rows flatten to the
+    # claims they carry; every ChainMap map judges.
+    if isinstance(value, deque):
+        items = list(deque.__iter__(value))[:65]
+        if len(items) > 64:
+            return [_HUGE_ID_CLAIM]
+    elif isinstance(value, (MappingProxyType, ChainMap)):
+        if isinstance(value, ChainMap):
+            stored = getattr(value, "__dict__", None)
+            maps = stored.get("maps") if isinstance(
+                stored, dict) else None
+            if not isinstance(maps, (list, tuple)):
+                return [_HUGE_ID_CLAIM]
+            items = []
+            for one in list(maps)[:20]:
+                if isinstance(one, dict):
+                    for k, v in dict.items(one):
+                        items.extend((k, v))
+                elif isinstance(one, MappingProxyType):
+                    for k, v in dict.items(dict(one)):
+                        items.extend((k, v))
+                else:
+                    return [_HUGE_ID_CLAIM]
+        else:
+            items = []
+            for k, v in dict.items(dict(value)):
+                items.extend((k, v))
+        if len(items) > 128:
+            return [_HUGE_ID_CLAIM]
+    elif isinstance(value, (list, tuple)):
         items = list(list.__getitem__(value, slice(None, 65))) \
             if isinstance(value, list) else list(
                 tuple.__getitem__(value, slice(None, 65)))
@@ -762,7 +801,9 @@ def _phrase_dissent_countermand(snapshot, *, email=False) -> bool:
         # carrying the mirror id or a dissent phrase is the
         # claim it flattens to (the owner slot already
         # failed closed; the note stayed LIVE).
-        if isinstance(val, (list, tuple, set, frozenset, dict)):
+        if isinstance(val, (list, tuple, set, frozenset,
+                            dict, deque, MappingProxyType,
+                            ChainMap)):
             for leaf in _container_leaves(val):
                 if leaf == _HUGE_ID_CLAIM:
                     return True
@@ -1021,11 +1062,43 @@ def _loose_id_values(value, depth: int = 0) -> set:
         for item in items:
             out |= _loose_id_values(item, depth + 1)
         return out
-    if isinstance(value, dict):
-        if dict.__len__(value) > 64:
+    if isinstance(value, (dict, MappingProxyType, ChainMap,
+                          deque)):
+        # tg15c: stored rows/members name the id they
+        # carry (mappingproxy/ChainMap iteration alone
+        # names only keys, hiding the mirror value).
+        if isinstance(value, deque):
+            items = list(deque.__iter__(value))[:65]
+            if len(items) > 64:
+                return {_HUGE_ID_CLAIM}
+            out = set()
+            for item in items:
+                out |= _loose_id_values(item, depth + 1)
+            return out
+        if isinstance(value, ChainMap):
+            stored = getattr(value, "__dict__", None)
+            maps = stored.get("maps") if isinstance(
+                stored, dict) else None
+            if not isinstance(maps, (list, tuple)):
+                return {_HUGE_ID_CLAIM}
+            rows = []
+            for one in list(maps)[:20]:
+                if isinstance(one, dict):
+                    rows.extend(dict.items(one))
+                elif isinstance(one, MappingProxyType):
+                    rows.extend(dict.items(dict(one)))
+                else:
+                    return {_HUGE_ID_CLAIM}
+        elif isinstance(value, MappingProxyType):
+            rows = list(dict.items(dict(value)))
+        else:
+            if dict.__len__(value) > 64:
+                return {_HUGE_ID_CLAIM}
+            rows = list(dict.items(value))
+        if len(rows) > 64:
             return {_HUGE_ID_CLAIM}
         out = set()
-        for key, item in dict.items(value):
+        for key, item in rows:
             out |= _loose_id_values(key, depth + 1)
             out |= _loose_id_values(item, depth + 1)
         return out
@@ -1221,7 +1294,9 @@ _DIGIT_COLON_RE = re.compile(r"\d{5,}:")
 #: shape regex ate them whole while passcode/iban/cvv
 #: phrases rode verbatim (overreach both ways).
 _HONEST_SHAPE_RE = re.compile(
-    r"\b(?:token_count|fencing_token|pin_bar|sweep_index|"
+    r"\b(?:token_count|pass_rate|pwd_index)"
+    r"(?:\s*[:=]\s*[+-]?\d+(?:\.\d+)?%?)"
+    r"|\b(?:fencing_token|pin_bar|sweep_index|"
     r"planned_targets|stop_loss|session_(?:open|close|"
     r"opening|closing|range|high|low|id_count|volume|"
     r"score|label|name|state|start|end)|margin_[A-Za-z0-9_]+|"
@@ -1401,6 +1476,20 @@ def _redact_secret_shapes_inner(text: str,
                                 _honest=_HONEST_SHAPE_RE,
                                 _affix=_AFFIX_SECRET_RE,
                                 _phrase=_PHRASE_SECRET_RE) -> str:
+    # tg15c bare pass./pwd| and counter-secret dress
+    # redact via the model reading; honest numeric
+    # counters are protected by _HONEST_SHAPE_RE below
+    # and survive the model pass exactly.
+    text = re.sub(
+        r"(?i)\b(pass_rate|pwd_index|token_count)"
+        r"(\s*[:=]\s*)(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
+        r"[^\s\"',}()\[\]<>]{4,}",
+        r"\1\2<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(pass|pwd)(\s*[.|/:;]\s*)"
+        r"(?=[^\s\"',}()\[\]<>]*\d)"
+        r"[^\s\"',}()\[\]<>]{6,}",
+        r"\1\2<redacted>", text)
     # tg14c spaced-label dress ("p a s s w o r d is X")
     # carries no trigger substring for the shape pass;
     # the model redactor owns that reading.
@@ -1522,6 +1611,31 @@ def _bounded_sequence(value, cap):
         snap = list.__getitem__(value, slice(None, cap + 1))
     elif isinstance(value, tuple):
         snap = list(tuple.__getitem__(value, slice(None, cap + 1)))
+    elif isinstance(value, deque):
+        # tg15c stored containers ride bounded, stored
+        # dissent binds in the golden judge below.
+        snap = list(deque.__iter__(value))[:cap + 1]
+    elif isinstance(value, MappingProxyType):
+        snap = [item for _k, item in
+                dict.items(dict(value))][:cap + 1]
+    elif isinstance(value, ChainMap):
+        stored = getattr(value, "__dict__", None)
+        maps = stored.get("maps") if isinstance(
+            stored, dict) else None
+        if not isinstance(maps, (list, tuple)):
+            return None
+        snap = []
+        for one in list(maps)[:20]:
+            if isinstance(one, dict):
+                snap.extend(
+                    item for _k, item in dict.items(one))
+            elif isinstance(one, MappingProxyType):
+                snap.extend(
+                    item for _k, item in
+                    dict.items(dict(one)))
+            else:
+                return None
+        snap = snap[:cap + 1]
     else:
         return None
     return snap if len(snap) <= cap else None
