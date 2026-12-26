@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import hashlib
 import html
 import logging
 import math
@@ -57,6 +58,26 @@ from ._dissent import (
 )
 
 _log = logging.getLogger(__name__)
+
+
+def _cache_entry16(key, value):
+    """Key-bound checksummed cache entry (data16c): a
+    callback poisoning a judge cache with a widened
+    verdict fails validation and recomputes."""
+    return (value, hashlib.blake2b(
+        repr(key).encode() + repr(value).encode(),
+        digest_size=16).digest())
+
+
+def _cache_get16(cache, key):
+    entry = cache.get(key)
+    if type(entry) is tuple and len(entry) == 2 and entry[1] \
+            == hashlib.blake2b(
+                repr(key).encode()
+                + repr(entry[0]).encode(),
+                digest_size=16).digest():
+        return entry[0]
+    return None
 
 # Fresh round14 dress (feed14b audit), local to this organ
 # because _dissent.py is slice A's file this round: atbash /
@@ -175,13 +196,23 @@ _NESTED_VOCAB14_CACHE: dict = {}
 def _nested_vocab14(normfn, _words=_NESTED_WORDS14,
                     _cache=_NESTED_VOCAB14_CACHE):
     entry = _cache.get(id(normfn))
-    if entry is None or entry[0] is not normfn:
-        vocab = frozenset(normfn(w) for w in _words)
-        if len(_cache) >= 64:
-            _cache.clear()
-        _cache[id(normfn)] = (normfn, vocab)
-        return vocab
-    return entry[1]
+    # Checksummed entry (data16c): cache poisoning by a
+    # callback recomputes instead of widening the judge.
+    if type(entry) is tuple and len(entry) == 3 \
+            and entry[0] is normfn \
+            and type(entry[1]) is frozenset \
+            and entry[2] == hashlib.blake2b(
+                repr(sorted(entry[1])).encode()
+                + repr(_words).encode(),
+                digest_size=16).digest():
+        return entry[1]
+    vocab = frozenset(normfn(w) for w in _words)
+    if len(_cache) >= 64:
+        _cache.clear()
+    _cache[id(normfn)] = (normfn, vocab, hashlib.blake2b(
+        repr(sorted(vocab)).encode()
+        + repr(_words).encode(), digest_size=16).digest())
+    return vocab
 
 
 def _fold14(text):
@@ -278,7 +309,7 @@ def _decoded14(plain, _braille=_BRAILLE14, _morse=_MORSE14,
                _leet=_LEET14, _cache=_DECODED14_CACHE,
                _atbash=None, _caesar=None, _encoded=None):
     """Every fresh spelling one key can wear (feed14b)."""
-    cached = _cache.get(plain)
+    cached = _cache_get16(_cache, plain)
     if cached is not None:
         return cached
     _atbash = _atbash or _atbash14
@@ -306,7 +337,7 @@ def _decoded14(plain, _braille=_BRAILLE14, _morse=_MORSE14,
     result = frozenset(out)
     if len(_cache) > 4096:
         _cache.clear()
-    _cache[plain] = result
+    _cache[plain] = _cache_entry16(plain, result)
     return result
 
 
@@ -330,7 +361,12 @@ _NATO15_LOCAL = _MappingProxy({
 _AUTHORITY15_LOCAL = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "real", "actual", "genuine",
-    "trusted", "definitive", "authentic"))
+    "trusted", "definitive", "authentic",
+    # Round16 synonyms (data16c); uu/punycode/morse-run
+    # and transformed authority ride the shared core.
+    "approved", "validated", "authorised", "authorized",
+    "attested", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially"))
 _STEMS15_LOCAL = frozenset((
     "open", "high", "low", "close", "opening", "closing",
     "highest", "lowest", "bid", "ask", "mid", "price",
@@ -450,7 +486,8 @@ def _key_variants14(name, normfn,
     _cache = _cache if _cache is not None \
         else _VARIANTS14_CACHE
     if isinstance(name, str):
-        cached = _cache.get(str.__str__(name))
+        cached = _cache_get16(
+            _cache, (str.__str__(name), id(normfn)))
         if cached is not None:
             return set(cached)
     variants = _variants13(name, normfn)
@@ -473,7 +510,8 @@ def _key_variants14(name, normfn,
     variants = {v for v in variants if v}
     if len(_cache) > 8192:
         _cache.clear()
-    _cache[plain] = frozenset(variants)
+    _cache[(plain, id(normfn))] = _cache_entry16(
+        (plain, id(normfn)), frozenset(variants))
     return variants
 
 
@@ -498,7 +536,7 @@ def _phrase14_text(plain, _braille=_BRAILLE14,
                    _cache=_PHRASE14_CACHE, _fold=None,
                    _atbash=None, _caesar=None,
                    _encoded=None, _dissent=None):
-    cached = _cache.get(plain)
+    cached = _cache_get16(_cache, plain)
     if cached is not None:
         return cached
     _fold = _fold or _fold14
@@ -560,7 +598,7 @@ def _phrase14_text(plain, _braille=_BRAILLE14,
             break
     if len(_cache) > 4096:
         _cache.clear()
-    _cache[plain] = result
+    _cache[plain] = _cache_entry16(plain, result)
     return result
 
 

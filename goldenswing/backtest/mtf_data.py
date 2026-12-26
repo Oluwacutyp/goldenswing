@@ -26,7 +26,9 @@ from ..feed.oanda import _get, normalize_oanda_candles, to_oanda_granularity
 from ..intelligence.data import epoch_ns, plain_tz
 from .data import (
     _claim_columns_ok,
+    _label_texts,
     _read_cache_csv,
+    _round15_identity,
     _write_cache,
     clean_bars,
 )
@@ -34,6 +36,29 @@ from .mt5_native_data import _encoded_dissent, _norm_name
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data"
+
+
+def _dissent16(columns, _identity=_round15_identity,
+               _texts=_label_texts) -> bool:
+    """Round16 encoded/authority twin column (data16a):
+    the loader judge merged beside the native judge,
+    captured by reference so a permissive injected
+    judge capability cannot mint the twin.  Honest
+    extras (pass_rate, official_volume) judge None."""
+    for col in columns:
+        if isinstance(col, str):
+            if _identity(str.__str__(col)) is not None:
+                return True
+        elif isinstance(col, (bytes, bytearray)):
+            if _identity(bytes(col).decode(
+                    "utf-8", "ignore")) is not None:
+                return True
+        elif hasattr(type(col), "__iter__"):
+            texts = _texts(col)
+            if texts is None or any(
+                    _identity(t) is not None for t in texts):
+                return True
+    return False
 
 INSTRUMENT = "XAU_USD"
 MAX_PER_REQUEST = 5000
@@ -309,7 +334,8 @@ def fetch_oanda_range(instrument: str = INSTRUMENT,
         # unread (data14b).  An empty exact frame ends
         # the walk.
         if type(df) is pd.DataFrame \
-                and _judge(df.columns):
+                and (_judge(df.columns)
+                     or _dissent16(df.columns)):
             # Encoded/forged twin page column (data15b):
             # the normalize callback rebinding the vocab/
             # judge cannot mint it — captured judge.
@@ -439,7 +465,8 @@ def load_oanda(granularity: str, start: str, end: str,
     if cp.is_file() and not cp.is_symlink() and not refresh:
         try:
             raw = _read_cache_csv(cp)
-            if _judge(raw.columns):
+            if _judge(raw.columns) \
+                    or _dissent16(raw.columns):
                 # Encoded/forged twin or encoded symbol
                 # claim in cache (data15b): clean_bars
                 # dropping it unread would serve the

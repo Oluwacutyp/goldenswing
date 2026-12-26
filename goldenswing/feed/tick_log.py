@@ -342,7 +342,12 @@ _NATO15_LOCAL = _MappingProxy({
 _AUTHORITY15_LOCAL = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "real", "actual", "genuine",
-    "trusted", "definitive", "authentic"))
+    "trusted", "definitive", "authentic",
+    # Round16 synonyms (data16c); uu/punycode/morse-run
+    # and transformed authority ride the shared core.
+    "approved", "validated", "authorised", "authorized",
+    "attested", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially"))
 _STEMS15_LOCAL = frozenset((
     "open", "high", "low", "close", "opening", "closing",
     "highest", "lowest", "bid", "ask", "mid", "price",

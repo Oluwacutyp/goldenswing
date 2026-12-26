@@ -14,6 +14,7 @@ be mislabelled as futures.
 from __future__ import annotations
 
 import base64 as _b64
+import binascii as _binascii
 import codecs as _codecs
 import csv as _csv
 import datetime as _dt
@@ -229,8 +230,59 @@ _BRAILLE_LETTERS = _MappingProxy(dict(zip(
 _AUTHORITY_WORDS = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "genuine", "trusted",
-    "definitive", "authentic"))
-_CHUNK_SEPS = " \t\r\n-"
+    "definitive", "authentic",
+    # Synonym claims (data16a): a real/actual/approved/
+    # validated/accredited/confirmed/recognized/vetted/
+    # proven close beside the honest one claims the same
+    # forged authority in plain English.  Volume/spread/
+    # bid/ask stay excluded from authority stems, so
+    # real_volume / approved_volume stay honest extras.
+    "real", "actual", "approved", "validated",
+    "authorised", "authorized", "attested", "endorsed",
+    "sanctioned", "legitimate", "legit", "officially",
+    "accredited", "confirmed", "recognized",
+    "recognised", "vetted", "proven"))
+_CHUNK_SEPS = " \t\r\n-_./:;|,"
+# Morse dress (data16a): dot/dash tokens (unicode dash
+# and dot variants included) spelling a stem or an
+# authority claim are the same second voice.
+_MORSE_LETTERS = _MappingProxy({
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"})
+
+
+def _transformed(words, caesar_min):
+    """Reversed/rot13/atbash spellings (caesar shifts for
+    longer words only: a shifted "open" is the honest
+    word "stir", atbash "low" is "old" — short words
+    stay plain, data16a)."""
+    out = {}
+    for word, stem in words.items():
+        if len(word) < 4:
+            continue
+        forms = [word[::-1],
+                 "".join(chr(219 - ord(c)) for c in word)]
+        shifts = range(1, 26) if len(word) >= caesar_min \
+            else (13,)
+        forms += ["".join(
+            chr((ord(c) - 97 + k) % 26 + 97) for c in word)
+            for k in shifts]
+        for form in forms:
+            if form not in words:
+                out.setdefault(form, stem)
+    return _MappingProxy(out)
+
+
+_TRANSFORMED_STEMS = _transformed(_DISSENT_STEMS, 5)
+_TRANSFORMED_AUTHORITY = _transformed(
+    {w: w for w in _AUTHORITY_WORDS}, 6)
+_AUTHORITY_VOCAB = _MappingProxy(
+    {w: w for w in _AUTHORITY_WORDS})
 _SECRET_DRESS_RE = re.compile(
     r"(?i)\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
     r"(?:\s*(?:is|:|=)\s*|\s+"
@@ -301,21 +353,74 @@ def _decoded_stem(s, _stems=_DISSENT_STEMS):
                 _b64.urlsafe_b64encode(raw).decode().rstrip("=")):
             return hit
     upper = s.upper()
-    if len(upper) >= 5 and all(
-            c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
-            for c in upper):
+    if len(upper) >= 5:
         padded = upper.rstrip("=")
         padded += "=" * (-len(padded) % 8)
+        for decoder, encoder, alphabet in (
+                (_b64.b32hexdecode, _b64.b32hexencode,
+                 "0123456789ABCDEFGHIJKLMNOPQRSTUV="),
+                (_b64.b32decode, _b64.b32encode,
+                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567=")):
+            if not all(c in alphabet for c in upper):
+                continue
+            try:
+                raw = decoder(padded)
+            except Exception:  # noqa: BLE001,S112 - not base32
+                continue
+            hit = _stems.get(
+                raw.decode("ascii", "ignore").lower())
+            if hit is not None and upper in (
+                    encoder(raw).decode(),
+                    encoder(raw).decode().rstrip("=")):
+                return hit
+    # Base85 / ascii85 (framed too) and uu (data16a):
+    # canonical re-encode of a stem only, so an honest
+    # label is never mangled into a twin it is not.
+    body85 = s[2:-2] if s.startswith("<~") \
+        and s.endswith("~>") else s
+    if 4 <= len(body85) <= 64 and " " not in body85:
+        for decoder, encoder in (
+                (_b64.b85decode, _b64.b85encode),
+                (_b64.a85decode, _b64.a85encode)):
+            try:
+                raw = decoder(body85.encode())
+            except Exception:  # noqa: BLE001,S112 - not b85/a85
+                continue
+            hit = _stems.get(
+                raw.decode("ascii", "ignore").lower())
+            if hit is not None \
+                    and encoder(raw).decode() == body85:
+                return hit
+    if 5 <= len(s) <= 64 and 33 <= ord(s[0]) <= 64:
         try:
-            raw = _b64.b32hexdecode(padded)
-        except Exception:  # noqa: BLE001 - not an encoding
+            raw = _binascii.a2b_uu(s)
+        except Exception:  # noqa: BLE001 - not uu
             raw = b""
-        hit = _stems.get(raw.decode("ascii", "ignore").lower())
-        if hit is not None and upper in (
-                _b64.b32hexencode(raw).decode(),
-                _b64.b32hexencode(raw).decode().rstrip("=")):
+        hit = _stems.get(
+            raw.decode("ascii", "ignore").lower())
+        if hit is not None and _binascii.b2a_uu(
+                raw).decode().strip() == s:
             return hit
     return None
+
+
+def _fold_label(text, _homoglyphs=_HOMOGLYPHS,
+                _leet=_MappingProxy({
+                    "0": "o", "1": "i", "3": "e", "4": "a",
+                    "5": "s", "7": "t", "@": "a", "$": "s",
+                    "!": "i"})):
+    """Obfuscated-claim fold (data16a): invisible,
+    diacritic, homoglyph, leet and symbol-leet dress of
+    a word reads as the word ("offi<zwsp>cial",
+    "0fficial", "(lose")."""
+    s = unicodedata.normalize("NFKD", text)
+    s = "".join(c for c in s
+                if unicodedata.category(c)
+                not in ("Cf", "Cc", "Mn", "Me"))
+    s = s.translate(_homoglyphs).casefold()
+    s = "".join(
+        _leet.get(c, c) if c in _leet else c for c in s)
+    return s.replace("(", "c")
 
 
 def _round15_identity(text, _stems=_DISSENT_STEMS,
@@ -323,11 +428,57 @@ def _round15_identity(text, _stems=_DISSENT_STEMS,
                       _nato=_NATO_WORDS,
                       _braille=_BRAILLE_LETTERS,
                       _authority=_AUTHORITY_WORDS,
-                      _decode=_decoded_stem):
+                      _decode=_decoded_stem,
+                      _morse=_MORSE_LETTERS,
+                      _tstems=_TRANSFORMED_STEMS,
+                      _tauthority=_TRANSFORMED_AUTHORITY,
+                      _avocab=_AUTHORITY_VOCAB,
+                      _fold=_fold_label):
     """One stored label text is an encoded/authority twin:
     the plain stem it dissents from, else None."""
     if not text or len(text) > 256:
         return None
+    # Punycode homoglyph twin (data16a): xn--lose-k6d is
+    # the Cyrillic-dressed close wearing an ASCII label.
+    for puny in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+        try:
+            decoded = puny[4:].encode().decode("punycode")
+        except Exception:  # noqa: BLE001,S112 - not punycode
+            continue
+        folded = _fold(decoded)
+        hit = _stems.get(folded)
+        if hit is not None:
+            return hit
+        for word in _authority:
+            if folded.startswith(word):
+                hit = _authority_stems.get(
+                    folded[len(word):])
+                if hit is not None:
+                    return hit
+    # Morse twin (data16a), unicode dash/dot dress too.
+    morse_text = text.translate(str.maketrans(
+        {"\u2212": "-", "\u2013": "-", "\u2014": "-",
+         "\u00b7": ".", "\u2022": "."})).strip()
+    if re.fullmatch(r"[.\-]+(?:[\s/|;:,]+[.\-]+)+",
+                    morse_text):
+        letters = [_morse.get(tok) for tok in
+                   re.split(r"[\s/|;:,]+", morse_text)]
+        if all(letters):
+            joined = "".join(letters)
+            hit = _stems.get(joined)
+            if hit is not None:
+                return hit
+            for word in _authority:
+                if joined.startswith(word):
+                    hit = _authority_stems.get(
+                        joined[len(word):])
+                    if hit is not None:
+                        return hit
+                if joined.endswith(word):
+                    hit = _authority_stems.get(
+                        joined[:-len(word)])
+                    if hit is not None:
+                        return hit
     if not text.isascii():
         letters = []
         seen_braille = False
@@ -340,26 +491,87 @@ def _round15_identity(text, _stems=_DISSENT_STEMS,
             elif c.isascii() and c.isalpha():
                 letters.append(c.lower())
             else:
-                return None
-        if not seen_braille:
+                seen_braille = False
+                break
+        if seen_braille:
+            joined = "".join(letters)
+            hit = _stems.get(joined)
+            if hit is not None:
+                return hit
+            for word in _authority:
+                if joined.startswith(word):
+                    hit = _authority_stems.get(
+                        joined[len(word):])
+                    if hit is not None:
+                        return hit
+                if joined.endswith(word):
+                    hit = _authority_stems.get(
+                        joined[:-len(word)])
+                    if hit is not None:
+                        return hit
             return None
-        joined = "".join(letters)
-        hit = _stems.get(joined)
-        if hit is not None:
-            return hit
-        for word in _authority:
-            if joined.startswith(word):
-                hit = _authority_stems.get(joined[len(word):])
-                if hit is not None:
-                    return hit
-            if joined.endswith(word):
-                hit = _authority_stems.get(joined[:-len(word)])
-                if hit is not None:
-                    return hit
+        # Obfuscated claim/stem (data16a): invisible,
+        # diacritic or homoglyph dress folds to the word
+        # it claims; the folded form is judged whole.
+        folded = _fold(text)
+        if folded.isascii() and folded != text.lower():
+            hit = _stems.get(
+                re.sub(r"[^a-z]", "", folded))
+            if hit is not None:
+                return hit
+            return _round15_identity(folded)
         return None
     low = text.lower()
     tokens = re.findall(r"[a-z]+", low)
     token_set = set(tokens)
+    # Obfuscated claim (data16a): leet/symbol-leet dress
+    # folds to the authority word or stem it claims.
+    folded = _fold(text)
+    if folded != low:
+        ftokens = re.findall(r"[a-z]+", folded)
+        if set(ftokens) & _authority:
+            for tok in ftokens:
+                hit = _authority_stems.get(tok)
+                if hit is not None:
+                    return hit
+        if len(ftokens) == 1:
+            hit = _stems.get(ftokens[0])
+            if hit is not None and ftokens[0] not in tokens:
+                return hit
+    # Transformed stem (data16a): reversed/rot13/atbash/
+    # caesar synonym, alone, price-dressed, or beside an
+    # authority claim.
+    for tok in tokens:
+        hit = _tstems.get(tok)
+        if hit is not None and (
+                len(tokens) == 1
+                or token_set & _authority
+                or token_set <= {tok, "price", "value"}):
+            return hit
+    if len(tokens) == 1 and low.isalpha():
+        for suffix in ("price", "value"):
+            if low.endswith(suffix):
+                hit = _tstems.get(low[:-len(suffix)])
+                if hit is not None:
+                    return hit
+    # Encoded/transformed/spelled authority beside a
+    # plain stem (data16a).
+    parts = [p for p in re.split(
+        r"[\s_\-./:;|,]+", text.strip()) if p]
+    stem_parts = [p.lower() for p in parts
+                  if p.lower() in _authority_stems]
+    if stem_parts:
+        for part in parts:
+            if part.lower() in _tauthority \
+                    or _decode(part, _avocab) is not None:
+                return _authority_stems[stem_parts[0]]
+        if len(tokens) >= 2 and all(
+                tok in _nato for tok in tokens[:-1]) \
+                and tokens[-1] in _authority_stems:
+            spelled = "".join(
+                _nato[tok] for tok in tokens[:-1])
+            if spelled in _authority:
+                return _authority_stems[tokens[-1]]
     if token_set & _authority:
         for tok in tokens:
             hit = _authority_stems.get(tok)
@@ -377,18 +589,36 @@ def _round15_identity(text, _stems=_DISSENT_STEMS,
             r"(?i)(?<![a-z])(?:"
             + "|".join(sorted(_authority)) + r")(?![a-z])",
             "", text)
-        joined = "".join(
-            c for c in stripped
-            if c not in _CHUNK_SEPS and c != "_")
-        if joined:
-            hit = _decode(joined, _authority_stems)
-            if hit is not None:
+        for joined in (
+                "".join(c for c in stripped.strip()
+                        if c not in " \t\r\n_"),
+                "".join(c for c in stripped
+                        if c not in _CHUNK_SEPS
+                        and c != "_")):
+            if joined:
+                hit = _decode(joined, _authority_stems)
+                if hit is not None:
+                    return hit
+        # Authority + transformed/morse/puny remainder
+        # (data16a): the remainder is judged whole.
+        remainder = stripped.strip(" \t\r\n_")
+        if remainder and remainder != text:
+            hit = _round15_identity(remainder)
+            if hit is not None and hit in set(
+                    _authority_stems.values()):
                 return hit
     if len(tokens) >= 2 and all(tok in _nato for tok in tokens):
-        hit = _stems.get("".join(_nato[tok] for tok in tokens))
+        spelled = "".join(_nato[tok] for tok in tokens)
+        hit = _stems.get(spelled)
         if hit is not None:
             return hit
-    if len(tokens) == 1 and low.isalpha() and len(low) >= 9:
+        for word in _authority:
+            if spelled.startswith(word):
+                hit = _authority_stems.get(
+                    spelled[len(word):])
+                if hit is not None:
+                    return hit
+    if len(tokens) == 1 and low.isalpha() and len(low) >= 7:
         stem = low
         for suffix in ("price", "value"):
             if stem.endswith(suffix):
@@ -399,9 +629,17 @@ def _round15_identity(text, _stems=_DISSENT_STEMS,
                 hit = _authority_stems.get(stem[len(word):])
                 if hit is not None:
                     return hit
+                hit = _tstems.get(stem[len(word):])
+                if hit is not None and hit in set(
+                        _authority_stems.values()):
+                    return hit
             if stem.endswith(word):
                 hit = _authority_stems.get(stem[:-len(word)])
                 if hit is not None:
+                    return hit
+                hit = _tstems.get(stem[:-len(word)])
+                if hit is not None and hit in set(
+                        _authority_stems.values()):
                     return hit
         if any(low.startswith(word) for word in _nato):
             states = {0: ""}
@@ -424,23 +662,41 @@ def _round15_identity(text, _stems=_DISSENT_STEMS,
             elif low.endswith(word):
                 rest = text[:-len(word)]
             if rest:
-                joined = "".join(
-                    c for c in rest
-                    if c not in _CHUNK_SEPS and c != "_")
-                if joined:
-                    hit = _decode(joined, _authority_stems)
-                    if hit is not None:
-                        return hit
+                for joined in (
+                        "".join(c for c in rest.strip()
+                                if c not in " \t\r\n_"),
+                        "".join(c for c in rest
+                                if c not in _CHUNK_SEPS
+                                and c != "_")):
+                    if joined:
+                        hit = _decode(
+                            joined, _authority_stems)
+                        if hit is not None:
+                            return hit
+                hit = _round15_identity(
+                    rest.strip(" \t\r\n_"))
+                if hit is not None and hit in set(
+                        _authority_stems.values()):
+                    return hit
     if any(c in text for c in _CHUNK_SEPS + "_"):
-        joined = "".join(
-            c for c in text.strip()
-            if c not in _CHUNK_SEPS and c != "_")
-        if joined:
-            return _decode(joined, _stems)
-    if len(text) >= 5 and (any(c.isdigit() for c in text)
-                           or "=" in text) and all(
-            c.isalnum() or c == "=" for c in text):
-        return _decode(text, _stems)
+        # Whitespace-joined first: a hyphen inside an
+        # ascii85 body is encoding, not a chunk separator
+        # ("@r-( )AH"); separator-joined second for
+        # chunked hex/base64 ("63:6c:...", data16a).
+        for joined in (
+                "".join(c for c in text.strip()
+                        if c not in " \t\r\n"),
+                "".join(c for c in text.strip()
+                        if c not in _CHUNK_SEPS
+                        and c != "_")):
+            if joined:
+                hit = _decode(joined, _stems)
+                if hit is not None:
+                    return hit
+    if len(text.strip()) >= 4:
+        # Canonical encoding of a stem only (data16a:
+        # base85/ascii85/uu carry symbols, not digits).
+        return _decode(text.strip(), _stems)
     return None
 
 
@@ -787,6 +1043,18 @@ def _claim_columns_ok(df, symbol) -> bool:
             continue
         plain = str.__str__(col) if isinstance(col, str) \
             else None
+        # Encoded/authority claim twin (data16a):
+        # approved_symbol / base85(symbol) / punycode /
+        # morse symbol beside the exact claim is dissent
+        # in a second voice, never an honest extra.
+        if plain is not None and _round15_identity(
+                plain) in {
+                "symbol", "instrument", "ticker",
+                "currency", "units", "unit", "timezone",
+                "tz", "pair", "asset", "underlying",
+                "contract", "base_currency",
+                "quote_currency", "utc_offset"}:
+            return False
         folded = _norm_name(col)
         if folded in _CLAIM_FOLDED:
             # Only the exact name (any capitalization) may
@@ -1245,6 +1513,18 @@ def _read_cache_csv(cache_path: Path) -> pd.DataFrame:
 
 
 def clean_bars(df) -> pd.DataFrame:
+    # A value/container callback rebinding the dissent
+    # vocab mid-clean must not widen this clean or the
+    # next (data16a); entry state is pinned, so a
+    # caller's own monkeypatch before the call stands.
+    pin = _pin_machinery()
+    try:
+        return _clean_bars_inner(df)
+    finally:
+        _restore_machinery(pin)
+
+
+def _clean_bars_inner(df) -> pd.DataFrame:
     """One loader gate for every bar source in this module family.
 
     Corrupt bar = absent: non-datetime/NaT stamps dropped, sorted,
@@ -1311,6 +1591,14 @@ def clean_bars(df) -> pd.DataFrame:
 
 
 def _clean_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
+    pin = _pin_machinery()
+    try:
+        return _clean_ohlcv_inner(df)
+    finally:
+        _restore_machinery(pin)
+
+
+def _clean_ohlcv_inner(df: pd.DataFrame) -> pd.DataFrame:
     """Loader seam: only geometrically possible bars on a real clock.
 
     The cache path used to return the CSV verbatim — unsorted,

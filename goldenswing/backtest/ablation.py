@@ -42,6 +42,7 @@ from .data import (
     DEFAULT_CACHE,
     REPO_ROOT,
     _respelled_dup,
+    _round15_identity,
     load_gold_h1,
     load_peers,
 )
@@ -264,7 +265,8 @@ def _canonical_peer(frame, name,
                     _canon=canonical_identity_name,
                     _plain=plain_object_elements,
                     _peer_claims=_PEER_CLAIMS,
-                    _claim_values=_CLAIM_VALUES):
+                    _claim_values=_CLAIM_VALUES,
+                    _identity=_round15_identity):
     """Plain snapshot of a peer frame with honest capitalized
     OHLC normalized to lowercase, or None when unsound:
     respelled-duplicate bar columns, secret columns, or
@@ -290,6 +292,13 @@ def _canonical_peer(frame, name,
     bar_seen = set()
     rename = {}
     for col in out.columns:
+        # Round16 encoded/authority twin (data16a): the
+        # loader judge merged in, captured by reference
+        # so a permissive injected canon cannot mint it.
+        # Honest extras (pass_rate, official_volume,
+        # real_volume) judge None and stay.
+        if _identity(col) is not None:
+            return None
         if _canon(col, _secret):
             return None
         bar = _canon(col, _bar)

@@ -43,7 +43,9 @@ way — the provenance never hides which TFs were tick-built.
 from __future__ import annotations
 
 import base64 as _base64
+import binascii as _binascii
 import datetime as _dt
+import functools as _functools
 import html
 import math
 import os
@@ -121,6 +123,80 @@ def _validate_symbol(symbol: str) -> str:
             or ".." in symbol:
         raise ValueError("not a plain broker symbol")
     return symbol
+
+
+def _pin_machinery():
+    """Snapshot module vocab/code/defaults before an
+    external callback (container label, frame copy
+    probe, __fspath__): a callback rebinding
+    _respelled_dup / _norm_name / _CLAIM_NORMS mid-load
+    must not change the gates the bars are judged by,
+    or the next load (data16b; fx_ingest parity).
+    Entry state is pinned, so a caller's own
+    monkeypatch before the call still stands."""
+    pinned = {}
+    for name, value in list(globals().items()):
+        if name.startswith("__"):
+            continue
+        if type(value) in (dict, list, set):
+            pinned[name] = (value, type(value)(value))
+        else:
+            pinned[name] = value
+    fns = {}
+    for value in pinned.values():
+        if type(value) is tuple:
+            value = value[0]
+        if callable(value) \
+                and getattr(value, "__module__", None) == __name__ \
+                and hasattr(value, "__code__"):
+            fns[id(value)] = (value, value.__code__,
+                              value.__defaults__,
+                              value.__kwdefaults__)
+    return pinned, fns
+
+
+def _restore_machinery(pin) -> None:
+    pinned, fns = pin
+    g = globals()
+    for name in list(g):
+        if name not in pinned and not name.startswith("__"):
+            del g[name]
+    for name, value in pinned.items():
+        if type(value) is tuple and len(value) == 2 \
+                and type(value[1]) in (dict, list, set) \
+                and type(value[0]) is type(value[1]):
+            original, snapshot = value
+            # Unmutated container keeps its identity;
+            # a rebound/mutated one is restored from
+            # the pinned snapshot.
+            if g.get(name) is not original \
+                    or original != snapshot:
+                g[name] = type(snapshot)(snapshot)
+        else:
+            g[name] = value
+    for fn, code, defaults, kwdefaults in fns.values():
+        fn.__code__ = code
+        fn.__defaults__ = defaults
+        fn.__kwdefaults__ = kwdefaults
+
+
+def _judge_gated(fn):
+    """Entry gate (data16b): a permissive injected
+    _judge capability cannot mint a twin — the pinned
+    entry judge always judges — and machinery a
+    callback rebinds mid-load is restored before the
+    next load."""
+    @_functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        pin = _pin_machinery()
+        try:
+            if "_judge" in fn.__code__.co_varnames:
+                kwargs["_judge"] = globals()[
+                    "_encoded_dissent"]
+            return fn(*args, **kwargs)
+        finally:
+            _restore_machinery(pin)
+    return wrapper
 
 _HOMOGLYPHS = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
@@ -315,10 +391,13 @@ def _snapshot_frame(df):
         # that MUTATES the caller's stored frame (data9b)
         # is likewise absent, and the caller is restored
         # byte-identical from the snapshot.
+        pin = _pin_machinery()
         try:
             df.copy(deep=True)
         except Exception:  # noqa: BLE001
             return None
+        finally:
+            _restore_machinery(pin)
         try:
             recheck = pd.DataFrame(
                 vars(df)["_mgr"].copy(deep=True))
@@ -388,9 +467,75 @@ _BRAILLE_LETTERS = _MappingProxy(
     {cell: letter for letter, cell in _BRAILLE_CELLS.items()})
 _AUTHORITY_WORDS = frozenset((
     "official", "authoritative", "verified", "certified",
-    "canonical", "true", "genuine", "trusted"))
+    "canonical", "true", "genuine", "trusted",
+    "definitive", "authentic",
+    # Synonym claims (data16b): real/actual/approved/
+    # validated/authorised/attested/endorsed/sanctioned/
+    # legitimate/legit/officially/accredited/confirmed/
+    # recognized/recognised/vetted/proven + stem claims
+    # the same forged authority.  Authority+volume is a
+    # second voice on this surface (data15b), while
+    # real_volume itself is the canonical column and
+    # true_range / canonical_form stay honest.
+    "real", "actual", "approved", "validated",
+    "authorised", "authorized", "attested", "endorsed",
+    "sanctioned", "legitimate", "legit", "officially",
+    "accredited", "confirmed", "recognized",
+    "recognised", "vetted", "proven"))
 _CHUNK_SEPS = " \t\r\n-"
 _ALPHA_RE = re.compile(r"[a-z]+")
+# Round16 dress (data16b) merged into the same judge:
+# base85/ascii85/uu/morse/punycode-homoglyph twins,
+# reversed/rot13/atbash/caesar synonyms, chunk
+# separators past round15, standard base32, and an
+# authority claim itself obfuscated/transformed/
+# encoded/spelled.  Only a decoding/transform landing
+# exactly on a stem dissents.
+_MORSE_LETTERS = _MappingProxy({
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"})
+_MORSE_RE = re.compile(
+    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+_TOKEN_RE = re.compile(r"[^\s_\-./:;|,\t]+")
+_CHUNK_SEPS16 = " \t\r\n-_./:;|,~*#@!?\\'\"()[]{}<>`^&+="
+
+
+def _transformed16(mapping, caesar_min):
+    """Reversed/rot13/atbash spellings (caesar shifts
+    for longer words only: a shifted "open" is the
+    honest word "stir", atbash "low" is "old")."""
+    out = {}
+    plain = set(mapping)
+    for word, canonical in mapping.items():
+        if len(word) < 4 or not word.isalpha():
+            continue
+        forms = [word[::-1],
+                 "".join(chr(219 - ord(c)) for c in word)]
+        shifts = range(1, 26) if len(word) >= caesar_min \
+            else (13,)
+        forms += ["".join(
+            chr((ord(c) - 97 + k) % 26 + 97) for c in word)
+            for k in shifts]
+        for form in forms:
+            if form not in plain:
+                out.setdefault(form, canonical)
+    return _MappingProxy(out)
+
+
+_TRANSFORMED_STEMS = _transformed16(
+    {**{s: s for s in _DISSENT_STEMS},
+     **{s.replace("_", ""): s for s in _DISSENT_STEMS}}, 5)
+_TRANSFORMED_AUTHORITY = _transformed16(
+    {w: w for w in _AUTHORITY_WORDS}, 6)
+_FOLDED_STEMS = _MappingProxy(
+    {_norm_name(s): s for s in _DISSENT_STEMS})
+_FOLDED_AUTHORITY = _MappingProxy(
+    {_norm_name(w): w for w in _AUTHORITY_WORDS})
 #: Plain canonical/claim label norms are judged by their
 #: own seams (canonical rename, respelled dup, symbol
 #: claim), never as encoded dissent: ``Close``/``Symbol``
@@ -399,15 +544,20 @@ _KNOWN_NORMS = frozenset(_CANONICAL_COLS) | frozenset(
     _CLAIM_NORMS)
 
 
-def _decoded_stem(s, _stems=_DISSENT_STEMS, _b64=_base64):
-    """Chunk-joined candidate decoding exactly to a stem."""
+def _decoded_word(s, vocab, _b64=_base64,
+                  _binascii=_binascii):
+    """Candidate decoding exactly (canonical re-encode)
+    to a vocab word: hex, base64, base32/base32hex,
+    base85/ascii85 and uu (data16b)."""
+    if not s or len(s) > 64:
+        return False
     if len(s) >= 6 and len(s) % 2 == 0 and all(
             c in "0123456789abcdefABCDEF" for c in s):
         try:
             raw = bytes.fromhex(s)
         except ValueError:
             raw = b""
-        if raw.decode("ascii", "ignore").lower() in _stems \
+        if raw.decode("ascii", "ignore").lower() in vocab \
                 and len(raw) == len(s) // 2:
             return True
     body = s.rstrip("=")
@@ -420,7 +570,7 @@ def _decoded_stem(s, _stems=_DISSENT_STEMS, _b64=_base64):
         except Exception:  # noqa: BLE001
             raw = b""
         if raw and raw.decode("ascii", "ignore").lower() \
-                in _stems and s in (
+                in vocab and s in (
                     _b64.b64encode(raw).decode(),
                     _b64.b64encode(raw).decode().rstrip("="),
                     _b64.urlsafe_b64encode(raw).decode(),
@@ -428,21 +578,210 @@ def _decoded_stem(s, _stems=_DISSENT_STEMS, _b64=_base64):
                     .rstrip("=")):
             return True
     upper = s.upper()
-    if len(upper) >= 5 and all(
-            c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
-            for c in upper):
-        padded = upper.rstrip("=")
-        padded += "=" * (-len(padded) % 8)
+    if len(upper) >= 5:
+        for decode, encode, alphabet in (
+                (_b64.b32hexdecode, _b64.b32hexencode,
+                 "0123456789ABCDEFGHIJKLMNOPQRSTUV="),
+                (_b64.b32decode, _b64.b32encode,
+                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567=")):
+            if not all(c in alphabet for c in upper):
+                continue
+            padded = upper.rstrip("=")
+            padded += "=" * (-len(padded) % 8)
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112 - not base32
+                continue
+            if raw and raw.decode(
+                    "ascii", "ignore").lower() in vocab \
+                    and upper in (
+                        encode(raw).decode(),
+                        encode(raw).decode().rstrip("=")):
+                return True
+    inner = s[2:-2] if s.startswith("<~") \
+        and s.endswith("~>") else s
+    if len(inner) >= 4 and len(inner) % 5 != 1:
+        for decode, encode in ((_b64.b85decode,
+                                _b64.b85encode),
+                               (_b64.a85decode,
+                                _b64.a85encode)):
+            try:
+                raw = decode(inner)
+            except Exception:  # noqa: BLE001,S112 - not base85
+                continue
+            if raw and raw.decode(
+                    "ascii", "ignore").lower() in vocab \
+                    and encode(raw).decode() == inner:
+                return True
+    if len(s) >= 5 and 33 <= ord(s[0]) <= 64:
         try:
-            raw = _b64.b32hexdecode(padded)
-        except Exception:  # noqa: BLE001
+            raw = _binascii.a2b_uu(s)
+        except Exception:  # noqa: BLE001 - not uu
             raw = b""
         if raw and raw.decode("ascii", "ignore").lower() \
-                in _stems and upper in (
-                    _b64.b32hexencode(raw).decode(),
-                    _b64.b32hexencode(raw).decode()
-                    .rstrip("=")):
+                in vocab and _binascii.b2a_uu(
+                    raw).decode().strip() == s:
             return True
+    return False
+
+
+def _decoded_stem(s, _stems=_DISSENT_STEMS, _b64=_base64,
+                  _decode=_decoded_word):
+    """Chunk-joined candidate decoding exactly to a stem."""
+    return _decode(s, _stems)
+
+
+def _canon_token16(word, _norm=_norm_name):
+    """Folded token spelling: symbol-leet "(lose" is
+    "close", an invisible/homoglyph/leet authority
+    claim folds like the plain claim (data16b)."""
+    return _norm(word.replace("()", "o").replace("(", "c"))
+
+
+def _word_kinds16(word, _stems=_DISSENT_STEMS,
+                  _authority=_AUTHORITY_WORDS,
+                  _tstems=_TRANSFORMED_STEMS,
+                  _tauthority=_TRANSFORMED_AUTHORITY,
+                  _fstems=_FOLDED_STEMS,
+                  _fauthority=_FOLDED_AUTHORITY,
+                  _canon=_canon_token16,
+                  _decode=_decoded_word):
+    """Evidence in one token: stem (plain), tstem
+    (dressed) and/or authority."""
+    kinds = set()
+    low = word.lower()
+    if low in _stems and word.isascii() and word.isalpha():
+        kinds.add("stem")
+    canon = _canon(word)
+    if canon in _fauthority or low in _tauthority \
+            or _decode(word, _authority):
+        kinds.add("authority")
+    if low in _tstems or _decode(word, _stems) \
+            or (canon in _fstems and "stem" not in kinds):
+        kinds.add("tstem")
+    if low.startswith("xn--"):
+        # Punycode homoglyph dress: xn--lose-k6d is the
+        # Cyrillic-с "close" a human reads as the stem.
+        # Plain-ascii xn--volume- never round-trips idna
+        # and stays an honest extra.
+        try:
+            plain = low.encode("ascii").decode("idna")
+        except Exception:  # noqa: BLE001 - not punycode
+            plain = ""
+        if plain:
+            got = _canon(plain)
+            if got in _fauthority:
+                kinds.add("authority")
+            if got in _fstems:
+                kinds.add("tstem")
+    return kinds
+
+
+def _spelled_kinds16(word, _stems=_DISSENT_STEMS,
+                     _authority=_AUTHORITY_WORDS):
+    """Evidence in a spelled-out word (NATO/morse
+    letters): a stem, an authority claim, or both."""
+    kinds = set()
+    if word in _stems:
+        kinds.add("tstem")
+    if word in _authority:
+        kinds.add("authority")
+    for claim in _authority:
+        if word.startswith(claim) \
+                and word[len(claim):] in _stems:
+            kinds.update(("authority", "tstem"))
+        if word.endswith(claim) \
+                and word[:-len(claim)] in _stems:
+            kinds.update(("authority", "tstem"))
+    return kinds
+
+
+def _dissent16(text, _stems=_DISSENT_STEMS,
+               _nato=_NATO_WORDS,
+               _morse=_MORSE_LETTERS,
+               _morse_re=_MORSE_RE,
+               _token_re=_TOKEN_RE,
+               _seps=_CHUNK_SEPS16,
+               _decode=_decoded_word,
+               _kinds=_word_kinds16,
+               _spelled=_spelled_kinds16,
+               _canon=_canon_token16,
+               _fauthority=_FOLDED_AUTHORITY,
+               _tauthority=_TRANSFORMED_AUTHORITY):
+    """Round16 shapes merged into the dissent judge:
+    new chunk separators, base32/base85/ascii85/uu/
+    morse/punycode twins, transformed synonyms, and an
+    authority claim itself obfuscated, transformed,
+    encoded or spelled beside a stem in any dress."""
+    stripped = text.strip()
+    if _decode(stripped, _stems):
+        return True
+    for candidate in (
+            "".join(c for c in stripped if not c.isspace()),
+            "".join(c for c in stripped if c not in _seps),
+            "".join(c for c in stripped
+                    if c not in _CHUNK_SEPS and c != "_")):
+        if candidate != stripped and _decode(candidate,
+                                             _stems):
+            return True
+    evidence = set()
+    for match in _morse_re.findall(text):
+        tokens = [tok.translate(str.maketrans(
+            "−–—·•", "---.."))
+            for tok in re.split(r"[\s/|;:,]+", match) if tok]
+        if len(tokens) >= 3 and all(
+                tok in _morse for tok in tokens):
+            evidence.update(_spelled(
+                "".join(_morse[tok] for tok in tokens)))
+    tokens = _token_re.findall(text)
+    token_kinds = [_kinds(tok) for tok in tokens]
+    for kinds in token_kinds:
+        evidence.update(kinds)
+    for puny in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+        kinds = _kinds(puny)
+        if "tstem" in kinds \
+                and stripped.lower() == puny.lower():
+            return True
+        evidence.update(kinds)
+    run = []
+    for tok in tokens + [""]:
+        low = tok.lower()
+        if low in _nato:
+            run.append(_nato[low])
+            continue
+        if len(run) >= 3:
+            evidence.update(_spelled("".join(run)))
+        run = []
+    if "authority" in evidence \
+            and evidence & {"stem", "tstem"}:
+        return True
+    if "tstem" in evidence and all(
+            kinds or tok.lower() in ("price", "value", "the")
+            or tok.lower() in _nato
+            or all(c in ".-−–—·•" for c in tok)
+            for tok, kinds in zip(tokens, token_kinds)):
+        return True
+    compact = "".join(c for c in stripped if c not in _seps)
+    if 7 <= len(compact) <= 64:
+        for suffix in ("price", "value"):
+            if compact.lower().endswith(suffix) and "tstem" \
+                    in _kinds(compact[:-len(suffix)]):
+                return True
+        folded = _canon(compact)
+        if not (any(w in folded for w in _fauthority)
+                or any(w in compact.lower()
+                       for w in _tauthority)
+                or any(c.isdigit() or c == "="
+                       for c in compact)):
+            return False
+        for cut in range(3, len(compact) - 2):
+            left = _kinds(compact[:cut])
+            right = _kinds(compact[cut:])
+            if ("authority" in left
+                    and right & {"stem", "tstem"}) or (
+                    "authority" in right
+                    and left & {"stem", "tstem"}):
+                return True
     return False
 
 
@@ -451,10 +790,13 @@ def _text_dissent(text, _stems=_DISSENT_STEMS,
                   _braille=_BRAILLE_LETTERS,
                   _authority=_AUTHORITY_WORDS,
                   _alpha_re=_ALPHA_RE,
-                  _decode=_decoded_stem):
+                  _decode=_decoded_stem,
+                  _extra=_dissent16):
     """One stored label text is an encoded/authority twin."""
     if not text or len(text) > 256:
         return False
+    if _extra(text):
+        return True
     if not text.isascii():
         # Braille cells (mixed with plain letters/separators
         # or a capital sign) spelling a stem.
@@ -613,8 +955,14 @@ def _label_dissent(label, _texts=_dissent_texts,
     Container/bytes dress: a stored plain stem inside is
     the twin voice (``(b"close",)`` beside ``close``);
     a plain str stem is the honest column itself, judged
-    by the canonical/claim seams."""
-    texts = _texts(label)
+    by the canonical/claim seams.  Container extraction
+    is a callback surface: machinery it rebinds is
+    restored before judging (data16b)."""
+    pin = _pin_machinery()
+    try:
+        texts = _texts(label)
+    finally:
+        _restore_machinery(pin)
     if texts is None:
         return True
     if not isinstance(label, str) and any(
@@ -631,17 +979,23 @@ def _encoded_dissent(columns, _stored=_stored_labels,
     Plain canonical/claim labels (any capitalization or
     respelling) are exempt — their own seams judge them;
     every other label is judged on its stored text."""
+    pin = _pin_machinery()
     try:
-        labels = _stored(columns)
-    except Exception:  # noqa: BLE001 — unproven header
-        return True
-    for label in labels:
-        if isinstance(label, str) \
-                and _norm(label) in _known:
-            continue
-        if _label(label):
+        try:
+            labels = _stored(columns)
+        except Exception:  # noqa: BLE001 — unproven header
             return True
-    return False
+        finally:
+            _restore_machinery(pin)
+        for label in labels:
+            if isinstance(label, str) \
+                    and _norm(label) in _known:
+                continue
+            if _label(label):
+                return True
+        return False
+    finally:
+        _restore_machinery(pin)
 
 
 def _read_csv_bytes(path: Path, what: str, cap: int) -> bytes:
@@ -706,10 +1060,13 @@ def _read_csv_bytes(path: Path, what: str, cap: int) -> bytes:
 
 
 def _plain_path(path) -> Path:
+    pin = _pin_machinery()
     try:
         return Path(os.fsdecode(os.fspath(path)))
     except (TypeError, ValueError) as exc:
         raise ValueError("path must be a path") from exc
+    finally:
+        _restore_machinery(pin)
 
 
 def _symlink_ancestor(path: Path) -> bool:
@@ -946,6 +1303,7 @@ def _bucket_times(times: pd.Series, tf: str,
     return bucket - pd.Timedelta(hours=float(offset_hours))
 
 
+@_judge_gated
 def dedupe_ticks(ticks_df: pd.DataFrame,
                  _judge=_encoded_dissent) -> pd.DataFrame:
     """Drop only EXACT duplicate tick rows, never same-second ticks.
@@ -1027,6 +1385,7 @@ def dedupe_ticks(ticks_df: pd.DataFrame,
     return df.reset_index(drop=True)
 
 
+@_judge_gated
 def build_bars_from_ticks(ticks_df: pd.DataFrame, tf: str,
                           server_utc_offset_hours: float = 0.0,
                           _judge=_encoded_dissent
@@ -1349,6 +1708,7 @@ def _scale_ok_frame(frame: pd.DataFrame,
     return True
 
 
+@_judge_gated
 def _symbol_claim_ok(df: pd.DataFrame, symbol: str,
                      _judge=_encoded_dissent) -> bool:
     """Identity claim columns judged by respelled name
@@ -1422,6 +1782,7 @@ def _symbol_claim_ok(df: pd.DataFrame, symbol: str,
     return True
 
 
+@_judge_gated
 def _normalize_bars(df: pd.DataFrame, source: str,
                     _judge=_encoded_dissent) -> pd.DataFrame:
     """Normalize one vendor file to timestamp-indexed OHLCV.
@@ -1689,6 +2050,7 @@ def _spacing_proves_tf(index: pd.DatetimeIndex, tf: str) -> bool:
                 < 1.1 * minutes)
 
 
+@_judge_gated
 def coverage_report(data_dir: Path | None = None,
                     symbol: str = DEFAULT_SYMBOL,
                     _judge=_encoded_dissent) -> dict[str, TFCoverage]:
@@ -1947,6 +2309,7 @@ def _select_run_segment(frames: dict[str, pd.DataFrame],
     return sliced, chosen
 
 
+@_judge_gated
 def load_native_frames(data_dir: Path | None = None,
                        symbol: str = DEFAULT_SYMBOL,
                        ) -> tuple[dict[str, pd.DataFrame], dict]:
@@ -2111,6 +2474,7 @@ def load_native_frames(data_dir: Path | None = None,
     return frames, provenance
 
 
+@_judge_gated
 def load_native_ticks(data_dir: Path | None = None,
                       symbol: str = DEFAULT_SYMBOL,
                       _judge=_encoded_dissent) -> list[dict]:
@@ -2219,6 +2583,7 @@ def load_native_ticks(data_dir: Path | None = None,
     raise MissingNativeData([f"ticks (MT5_{symbol}_ticks_*.csv)"])
 
 
+@_judge_gated
 def ticks_from_m1(m1: pd.DataFrame,
                   _judge=_encoded_dissent) -> list[dict]:
     """M1-OHLC -> 4-tick APPROXIMATION. Smoke runs only, never ticks.

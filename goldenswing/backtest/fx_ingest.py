@@ -26,6 +26,7 @@ Each loader states its conversion; nothing guesses.
 from __future__ import annotations
 
 import base64 as _b64
+import binascii as _binascii
 import codecs as _codecs
 import datetime as _dt
 import html
@@ -231,7 +232,7 @@ _AUTHORITY_STEMS = _MappingProxy({
              "base_currency", "quote_currency", "units",
              "unit", "timezone", "tz", "utc_offset",
              "symbols", "broker_symbol", "point", "digits",
-             "time")})
+             "time", "bid", "ask", "spread")})
 
 # Encoded/forged dissent (data15a): chunked (space/newline/
 # tab/hyphen) base64/hex, NATO phonetic, braille and
@@ -260,8 +261,71 @@ _BRAILLE_LETTERS = _MappingProxy(dict(zip(
 _AUTHORITY_WORDS = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "genuine", "trusted",
-    "definitive", "authentic"))
+    "definitive", "authentic",
+    # Synonym claims (data16b): a real/actual/approved/
+    # validated/authorised/attested/endorsed/sanctioned/
+    # legitimate/legit/officially/accredited/confirmed/
+    # recognized/recognised/vetted/proven close beside
+    # the honest one claims the same forged authority.
+    "real", "actual", "approved", "validated",
+    "authorised", "authorized", "attested", "endorsed",
+    "sanctioned", "legitimate", "legit", "officially",
+    "accredited", "confirmed", "recognized",
+    "recognised", "vetted", "proven"))
 _CHUNK_SEPS = " \t\r\n-"
+# Round16 dress (data16b) merged into the same judge:
+# base85/ascii85/uu/morse/punycode-homoglyph twins,
+# reversed/rot13/atbash/caesar synonyms, chunk
+# separators past round15, standard base32, and an
+# authority claim itself obfuscated/transformed/
+# encoded/spelled.  Only a decoding/transform landing
+# exactly on a stem dissents; official_volume (volume
+# is no authority stem here), true_range, near misses
+# and the 139 registry names stay honest.
+_MORSE_LETTERS = _MappingProxy({
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"})
+_MORSE_RE = re.compile(
+    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+_TOKEN_RE = re.compile(r"[^\s_\-./:;|,\t]+")
+_CHUNK_SEPS16 = " \t\r\n-_./:;|,~*#@!?\\'\"()[]{}<>`^&+="
+
+
+def _transformed16(words, caesar_min):
+    """Reversed/rot13/atbash spellings (caesar shifts
+    for longer words only: a shifted "open" is the
+    honest word "stir", atbash "low" is "old")."""
+    out = {}
+    plain = set(words)
+    for word in words:
+        if len(word) < 4 or not word.isalpha():
+            continue
+        forms = [word[::-1],
+                 "".join(chr(219 - ord(c)) for c in word)]
+        shifts = range(1, 26) if len(word) >= caesar_min \
+            else (13,)
+        forms += ["".join(
+            chr((ord(c) - 97 + k) % 26 + 97) for c in word)
+            for k in shifts]
+        for form in forms:
+            if form not in plain:
+                out.setdefault(form, word)
+    return _MappingProxy(out)
+
+
+_TRANSFORMED_STEMS = _transformed16(_DISSENT_STEMS, 5)
+_TRANSFORMED_AUTHORITY = _transformed16(_AUTHORITY_WORDS, 6)
+_FOLDED_STEMS = _MappingProxy(
+    {_fold_name(k): v for k, v in _DISSENT_STEMS.items()})
+_FOLDED_AUTHORITY = _MappingProxy(
+    {_fold_name(w): w for w in _AUTHORITY_WORDS})
+_AUTHORITY_VOCAB = _MappingProxy(
+    {w: w for w in _AUTHORITY_WORDS})
 _SECRET_DRESS_RE = re.compile(
     r"(?i)\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
     r"(?:\s*(?:is|:|=)\s*|\s+"
@@ -274,45 +338,65 @@ _HONEST_DRESS_RE = re.compile(
     r"|pass_count|pwd_count)\s*[:=]\s*[^\s\"\',}]+")
 
 
-def _redact(text, _base=redact_secrets,
-            _dress=_SECRET_DRESS_RE,
-            _honest=_HONEST_DRESS_RE) -> str:
+def _redact(text, _base=None, _dress=None,
+            _honest=None) -> str:
     """redact_secrets plus pass/pwd/passwd dress (data15a):
     "pass is <v>" / "pwd: <v>" / "pass=<v>.zip" leaked
     through the shared redactor, whose key list stops at
     password/passwd with [:=].  The value floor (length or
     a digit) keeps "pass rate rose" honest prose intact,
     and honest pass_rate / pwd_changed_at assignments are
-    sheltered from both redactors."""
-    def _sub(m):
-        return m.group(0)[:len(m.group(1))] + "=[redacted]"
-    text = str(text)
-    sentinel = next(
-        (chr(c) for c in range(0xE000, 0xE100)
-         if chr(c) not in text), None)
-    sheltered = []
-    if sentinel is not None:
-        def _shelter(m):
-            sheltered.append(m.group(0))
-            return f"{sentinel}{len(sheltered) - 1}{sentinel}"
-        text = _honest.sub(_shelter, text)
-    out = _dress.sub(_sub, _base(_dress.sub(_sub, text)))
-    if sentinel is not None:
-        for i, kept in enumerate(sheltered):
-            out = out.replace(f"{sentinel}{i}{sentinel}", kept)
-    return out
+    sheltered from both redactors.  Injected redactor
+    capabilities are ignored (data16b): a permissive
+    _base/_dress cannot wave a secret through; entry
+    machinery is pinned and restored."""
+    pin = _pin_machinery()
+    try:
+        _base = globals().get("redact_secrets",
+                              redact_secrets)
+        _dress = globals().get("_SECRET_DRESS_RE",
+                               _SECRET_DRESS_RE)
+        _honest = globals().get("_HONEST_DRESS_RE",
+                                _HONEST_DRESS_RE)
+
+        def _sub(m):
+            return m.group(0)[:len(m.group(1))] \
+                + "=[redacted]"
+        text = str(text)
+        sentinel = next(
+            (chr(c) for c in range(0xE000, 0xE100)
+             if chr(c) not in text), None)
+        sheltered = []
+        if sentinel is not None:
+            def _shelter(m):
+                sheltered.append(m.group(0))
+                return f"{sentinel}{len(sheltered) - 1}" \
+                    f"{sentinel}"
+            text = _honest.sub(_shelter, text)
+        out = _dress.sub(
+            _sub, _base(_dress.sub(_sub, text)))
+        if sentinel is not None:
+            for i, kept in enumerate(sheltered):
+                out = out.replace(
+                    f"{sentinel}{i}{sentinel}", kept)
+        return out
+    finally:
+        _restore_machinery(pin)
 
 
-def _decoded_stem(s, _stems=_DISSENT_STEMS):
-    """Chunk-joined candidate decoding exactly (canonical
-    re-encode) to a stem, else None."""
+def _decoded_word(s, vocab):
+    """Candidate decoding exactly (canonical re-encode)
+    to a vocab word: hex, base64, base32/base32hex,
+    base85/ascii85 and uu (data16b), else None."""
+    if not s or len(s) > 64:
+        return None
     if len(s) >= 4 and len(s) % 2 == 0 and all(
             c in "0123456789abcdefABCDEF" for c in s):
         try:
             raw = bytes.fromhex(s)
         except ValueError:
             raw = b""
-        hit = _stems.get(raw.decode("ascii", "ignore").lower())
+        hit = vocab.get(raw.decode("ascii", "ignore").lower())
         if hit is not None and raw.hex() == s.lower():
             return hit
     body = s.rstrip("=")
@@ -324,28 +408,263 @@ def _decoded_stem(s, _stems=_DISSENT_STEMS):
                 altchars=b"-_", validate=False)
         except Exception:  # noqa: BLE001 - not an encoding
             raw = b""
-        hit = _stems.get(raw.decode("ascii", "ignore").lower())
+        hit = vocab.get(raw.decode("ascii", "ignore").lower())
         if hit is not None and s in (
                 _b64.b64encode(raw).decode(),
                 _b64.b64encode(raw).decode().rstrip("="),
                 _b64.urlsafe_b64encode(raw).decode(),
-                _b64.urlsafe_b64encode(raw).decode().rstrip("=")):
+                _b64.urlsafe_b64encode(raw).decode()
+                .rstrip("=")):
             return hit
     upper = s.upper()
-    if len(upper) >= 5 and all(
-            c in "0123456789ABCDEFGHIJKLMNOPQRSTUV="
-            for c in upper):
-        padded = upper.rstrip("=")
-        padded += "=" * (-len(padded) % 8)
+    if len(upper) >= 5:
+        for decode, encode, alphabet in (
+                (_b64.b32hexdecode, _b64.b32hexencode,
+                 "0123456789ABCDEFGHIJKLMNOPQRSTUV="),
+                (_b64.b32decode, _b64.b32encode,
+                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567=")):
+            if not all(c in alphabet for c in upper):
+                continue
+            padded = upper.rstrip("=")
+            padded += "=" * (-len(padded) % 8)
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112 - not base32
+                continue
+            hit = vocab.get(
+                raw.decode("ascii", "ignore").lower())
+            if hit is not None and upper in (
+                    encode(raw).decode(),
+                    encode(raw).decode().rstrip("=")):
+                return hit
+    inner = s[2:-2] if s.startswith("<~") \
+        and s.endswith("~>") else s
+    if len(inner) >= 4 and len(inner) % 5 != 1:
+        for decode, encode in ((_b64.b85decode,
+                                _b64.b85encode),
+                               (_b64.a85decode,
+                                _b64.a85encode)):
+            try:
+                raw = decode(inner)
+            except Exception:  # noqa: BLE001,S112 - not base85
+                continue
+            hit = vocab.get(
+                raw.decode("ascii", "ignore").lower())
+            if hit is not None \
+                    and encode(raw).decode() == inner:
+                return hit
+    if len(s) >= 5 and 33 <= ord(s[0]) <= 64:
         try:
-            raw = _b64.b32hexdecode(padded)
-        except Exception:  # noqa: BLE001 - not an encoding
+            raw = _binascii.a2b_uu(s)
+        except Exception:  # noqa: BLE001 - not uu
             raw = b""
-        hit = _stems.get(raw.decode("ascii", "ignore").lower())
-        if hit is not None and upper in (
-                _b64.b32hexencode(raw).decode(),
-                _b64.b32hexencode(raw).decode().rstrip("=")):
+        hit = vocab.get(raw.decode("ascii", "ignore").lower())
+        if hit is not None and _binascii.b2a_uu(
+                raw).decode().strip() == s:
             return hit
+    return None
+
+
+def _decoded_stem(s, _stems=_DISSENT_STEMS,
+                  _decode=_decoded_word):
+    """Chunk-joined candidate decoding exactly to a stem."""
+    return _decode(s, _stems)
+
+
+def _canon_token16(word, _fold=_fold_name):
+    """Folded token spelling: symbol-leet "(lose" is
+    "close", an invisible/homoglyph/leet authority
+    claim folds like the plain claim (data16b)."""
+    return _fold(word.replace("()", "o").replace("(", "c"))
+
+
+def _word_kinds16(word, _stems=_DISSENT_STEMS,
+                  _authority=_AUTHORITY_WORDS,
+                  _tstems=_TRANSFORMED_STEMS,
+                  _tauthority=_TRANSFORMED_AUTHORITY,
+                  _fstems=_FOLDED_STEMS,
+                  _fauthority=_FOLDED_AUTHORITY,
+                  _avocab=_AUTHORITY_VOCAB,
+                  _canon=_canon_token16,
+                  _decode=_decoded_word):
+    """Evidence in one token: (kinds, stem) with kinds
+    among stem (plain), tstem (dressed) and authority."""
+    kinds = set()
+    stem = None
+    low = word.lower()
+    if low in _stems and word.isascii() and word.isalpha():
+        kinds.add("stem")
+        stem = _stems[low]
+    canon = _canon(word)
+    if canon in _fauthority or low in _tauthority \
+            or _decode(word, _avocab) is not None:
+        kinds.add("authority")
+    hit = _tstems.get(low)
+    if hit is not None:
+        kinds.add("tstem")
+        stem = _stems[hit]
+    elif canon in _fstems and "stem" not in kinds:
+        kinds.add("tstem")
+        stem = _fstems[canon]
+    hit = _decode(word, _stems)
+    if hit is not None:
+        kinds.add("tstem")
+        stem = hit
+    if low.startswith("xn--"):
+        # Punycode homoglyph dress: xn--lose-k6d is the
+        # Cyrillic-с "close" a human reads as the stem.
+        # Plain-ascii xn--volume- never round-trips idna
+        # and stays an honest extra.
+        try:
+            plain = low.encode("ascii").decode("idna")
+        except Exception:  # noqa: BLE001 - not punycode
+            plain = ""
+        if plain:
+            got = _canon(plain)
+            if got in _fauthority:
+                kinds.add("authority")
+            if got in _fstems:
+                kinds.add("tstem")
+                stem = _fstems[got]
+    return kinds, stem
+
+
+def _spelled_kinds16(word, _stems=_DISSENT_STEMS,
+                     _authority=_AUTHORITY_WORDS,
+                     _authority_stems=_AUTHORITY_STEMS):
+    """Evidence in a spelled-out word (NATO/morse
+    letters): (kinds, stem), authority+stem joined too."""
+    kinds = set()
+    stem = None
+    if word in _stems:
+        kinds.add("tstem")
+        stem = _stems[word]
+    if word in _authority:
+        kinds.add("authority")
+    for claim in _authority:
+        for rest in (word[len(claim):]
+                     if word.startswith(claim) else None,
+                     word[:-len(claim)]
+                     if word.endswith(claim) else None):
+            if rest in _authority_stems:
+                kinds.update(("authority", "tstem"))
+                stem = _authority_stems[rest]
+    return kinds, stem
+
+
+def _round16_identity(text, _stems=_DISSENT_STEMS,
+                      _authority_stems=_AUTHORITY_STEMS,
+                      _nato=_NATO_WORDS,
+                      _morse=_MORSE_LETTERS,
+                      _morse_re=_MORSE_RE,
+                      _token_re=_TOKEN_RE,
+                      _seps=_CHUNK_SEPS16,
+                      _decode=_decoded_word,
+                      _kinds=_word_kinds16,
+                      _spelled=_spelled_kinds16,
+                      _canon=_canon_token16,
+                      _fauthority=_FOLDED_AUTHORITY,
+                      _tauthority=_TRANSFORMED_AUTHORITY):
+    """Round16 shapes merged into the identity judge:
+    the stem dissented from, else None.  Authority
+    evidence only dissents over an authority stem
+    (official_volume stays honest here); a dressed
+    stem alone (or with a price/value affix) dissents;
+    a plain stem with one (close_price, session_close)
+    stays honest."""
+    stripped = text.strip()
+    hit = _decode(stripped, _stems)
+    if hit is not None:
+        return hit
+    for candidate in (
+            "".join(c for c in stripped if not c.isspace()),
+            "".join(c for c in stripped if c not in _seps),
+            "".join(c for c in stripped
+                    if c not in _CHUNK_SEPS and c != "_")):
+        if candidate != stripped:
+            hit = _decode(candidate, _stems)
+            if hit is not None:
+                return hit
+    evidence = set()
+    stems_seen = []
+    # Morse runs anywhere in the label.
+    for match in _morse_re.findall(text):
+        tokens = [tok.translate(str.maketrans(
+            "−–—·•", "---.."))
+            for tok in re.split(r"[\s/|;:,]+", match) if tok]
+        if len(tokens) >= 3 and all(
+                tok in _morse for tok in tokens):
+            kinds, stem = _spelled(
+                "".join(_morse[tok] for tok in tokens))
+            evidence.update(kinds)
+            if stem is not None:
+                stems_seen.append(stem)
+    tokens = _token_re.findall(text)
+    token_kinds = [_kinds(tok) for tok in tokens]
+    for kinds, stem in token_kinds:
+        evidence.update(kinds)
+        if stem is not None:
+            stems_seen.append(stem)
+    for puny in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+        kinds, stem = _kinds(puny)
+        if "tstem" in kinds and stem is not None \
+                and stripped.lower() == puny.lower():
+            return stem
+        evidence.update(kinds)
+        if stem is not None:
+            stems_seen.append(stem)
+    # NATO runs among the tokens.
+    run = []
+    for tok in tokens + [""]:
+        low = tok.lower()
+        if low in _nato:
+            run.append(_nato[low])
+            continue
+        if len(run) >= 3:
+            kinds, stem = _spelled("".join(run))
+            evidence.update(kinds)
+            if stem is not None:
+                stems_seen.append(stem)
+        run = []
+    eligible = [s for s in stems_seen
+                if s in _authority_stems.values()]
+    if "authority" in evidence and eligible \
+            and evidence & {"stem", "tstem"}:
+        return eligible[0]
+    if "tstem" in evidence and stems_seen and all(
+            kinds or tok.lower() in ("price", "value", "the")
+            or tok.lower() in _nato
+            or all(c in ".-−–—·•" for c in tok)
+            for tok, (kinds, _s) in zip(tokens, token_kinds)):
+        return stems_seen[0]
+    # Glued claim+stem in any dress: split the compact
+    # label and judge each half on its own.
+    compact = "".join(c for c in stripped if c not in _seps)
+    if 7 <= len(compact) <= 64:
+        for suffix in ("price", "value"):
+            if compact.lower().endswith(suffix):
+                kinds, stem = _kinds(compact[:-len(suffix)])
+                if "tstem" in kinds and stem is not None:
+                    return stem
+        # Split scan only where a claim could hide:
+        # plain/obfuscated/transformed authority as a
+        # substring, or encoding dress (digit/=).
+        folded = _canon(compact)
+        if not (any(w in folded for w in _fauthority)
+                or any(w in compact.lower()
+                       for w in _tauthority)
+                or any(c.isdigit() or c == "="
+                       for c in compact)):
+            return None
+        for cut in range(3, len(compact) - 2):
+            lk, ls = _kinds(compact[:cut])
+            rk, rs = _kinds(compact[cut:])
+            for kinds_a, kinds_b, stem in (
+                    (lk, rk, rs), (rk, lk, ls)):
+                if "authority" in kinds_a and stem is not None \
+                        and stem in _authority_stems.values() \
+                        and kinds_b & {"stem", "tstem"}:
+                    return stem
     return None
 
 
@@ -354,11 +673,15 @@ def _round15_identity(text, _stems=_DISSENT_STEMS,
                       _nato=_NATO_WORDS,
                       _braille=_BRAILLE_LETTERS,
                       _authority=_AUTHORITY_WORDS,
-                      _decode=_decoded_stem):
+                      _decode=_decoded_stem,
+                      _extra=_round16_identity):
     """One stored label text is an encoded/authority twin:
     the plain stem it dissents from, else None."""
     if not text or len(text) > 256:
         return None
+    hit = _extra(text)
+    if hit is not None:
+        return hit
     if not text.isascii():
         letters = []
         seen_braille = False
@@ -571,13 +894,16 @@ def _norm_name(name) -> str:
     return folded
 
 
-def _respelled_dup(columns, _norm=_norm_name,
-                   _texts=_label_texts) -> bool:
+def _respelled_dup(columns, _norm=None,
+                   _texts=None) -> bool:
     """True iff two DISTINCT plain names collide after respelling
     normalization (``open`` beside ``open\u200b``/``OPEN``), or a
     container/lying-iterable label's stored texts collide with
     a plain name (data15a).  A callback rebinding vocab/judge
     during extraction is restored before the next label.
+    Injected judge capabilities are ignored (data16b): a
+    permissive _norm/_texts cannot wave a twin through;
+    the pinned entry machinery judges.
 
     An exact duplicate name is not respelled: in-memory ingest
     dedupes it first-wins (_dedupe_columns, the feed3 contract),
@@ -586,6 +912,8 @@ def _respelled_dup(columns, _norm=_norm_name,
     made every exact duplicate refuse/empty despite the dedupe
     sitting right after this check (battery45)."""
     pin = _pin_machinery()
+    _norm = globals()["_norm_name"]
+    _texts = globals()["_label_texts"]
     seen: dict[str, object] = {}
     try:
         for c in columns:
@@ -1704,14 +2032,26 @@ def load_export_fx(path: str | Path) -> tuple[dict, dict]:
             f"export_fx {_label(path)}: symlinked ancestor refused")
     zf = None
 
+    _schema_exact = frozenset((
+        "kind", "symbols", "broker_symbol", "point",
+        "digits", "bars", "count", "file", "first",
+        "last"))
+    _schema_folded = frozenset(
+        _norm_name(w) for w in _schema_exact)
+
     def _no_dup_keys(pairs):
         obj = {}
         seen = set()
         for key, value in pairs:
             # Exact AND respelled duplicates (point vs
-            # point\u200b) are one ambiguous key.
+            # point\u200b) are one ambiguous key.  A schema
+            # field in dressed form alone (approved_point,
+            # base85 point, Point) is the same unjudged
+            # claim riding the record (data16b).
             norm = _norm_name(key)
-            if key in obj or norm in seen:
+            if key in obj or norm in seen or (
+                    norm in _schema_folded
+                    and key not in _schema_exact):
                 raise ValueError(
                     f"export_fx {_label(path)}: duplicate manifest key")
             seen.add(norm)

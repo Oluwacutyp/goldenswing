@@ -13,7 +13,9 @@ supplies the spellings and the bounded scanners.
 from __future__ import annotations
 
 import base64
+import binascii
 import codecs
+import hashlib
 import quopri
 import re
 import unicodedata
@@ -242,7 +244,12 @@ _BRAILLE15 = _MappingProxy(dict(zip(
 _AUTHORITY15 = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "real", "actual", "genuine",
-    "trusted", "definitive", "authentic"))
+    "trusted", "definitive", "authentic",
+    # Round16 synonyms (data16c): an approved/validated/
+    # attested close claims the same forged authority.
+    "approved", "validated", "authorised", "authorized",
+    "attested", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially"))
 _FORGED_STEMS15 = frozenset((
     "open", "high", "low", "close", "opening", "closing",
     "highest", "lowest", "opens", "closes", "highs",
@@ -257,6 +264,163 @@ _FORGED_STEMS15 = frozenset((
     "granularity", "timeframe", "disconnected", "stale",
     "halted", "offline", "foreign"))
 _CHUNK_SEPS15 = " \t\r\n-_./:;|"
+
+
+# Round16 dress (data16c audit): uu and punycode twins,
+# morse with slash/pipe/unicode separators, and authority
+# claims that are themselves transformed, encoded or
+# spelled (rot13/base64/uu/punycode/morse/NATO official)
+# beside a stem.  Canonical re-encode only, so honest
+# names (xn--mnchen-3ya, pass_rate) never decode into a
+# twin they are not.
+_CONF16 = _MappingProxy({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    "\u0432": "b", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x", "\u03c9": "w"})
+_MORSE16_RE = re.compile(
+    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+_MORSE16_TRANS = str.maketrans("−–—·•", "---..")
+
+
+def _uu_reading16(text):
+    """Canonical uu decoding of the whole text or one
+    separator-delimited segment ("%8VQO<V4" is close)."""
+    out = set()
+    if not re.search(r"(?:^|[\s_])[\"#$%&'()*+,\-./0-9:;<=>?@]",
+                     text):
+        return out
+    candidates = [text.strip()]
+    candidates += [seg for seg in re.split(r"[\s_]+", text)
+                   if seg]
+    for cand in candidates:
+        cand = cand.strip(_CHUNK_SEPS15)
+        if not 4 <= len(cand) <= 128 \
+                or not 34 <= ord(cand[0]) <= 64:
+            continue
+        try:
+            raw = binascii.a2b_uu(cand)
+        except Exception:  # noqa: BLE001,S112 - not uu
+            continue
+        if raw and binascii.b2a_uu(raw).decode().strip() \
+                == cand:
+            word = _printable_word(raw)
+            if word:
+                out.add(word)
+    return out
+
+
+def _puny_readings16(text, _conf=_CONF16):
+    """Punycode label readings: xn--close- is close,
+    xn--lose-k6d is Cyrillic-с close, xn--close-ova is
+    closeü; the ASCII/confusable skeleton is the claim.
+    Honest IDN (xn--mnchen-3ya) skeletons to mnchen."""
+    out = set()
+    if "xn--" not in text.casefold():
+        return out
+    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+        body = label[4:].casefold()
+        try:
+            decoded = body.encode().decode("punycode")
+            canonical = decoded.encode(
+                "punycode").decode()
+        except Exception:  # noqa: BLE001,S112 - not puny
+            continue
+        if canonical != body or not decoded:
+            continue
+        out.add(decoded)
+        folded = unicodedata.normalize("NFKD", decoded)
+        folded = "".join(
+            c for c in folded if not unicodedata.combining(c))
+        out.add("".join(_conf.get(c, c) for c in folded
+                        if ord(c) < 128 or c in _conf))
+        out.add("".join(c for c in decoded if ord(c) < 128))
+    return {w for w in out if w}
+
+
+def _morse_runs16(text, _morse=_MORSE):
+    """(reading, start, end) for each morse run anywhere
+    in the text, any separator dress."""
+    runs = []
+    if not any(c in text for c in ".-−–—·•"):
+        return runs
+    for match in _MORSE16_RE.finditer(text):
+        tokens = [tok.translate(_MORSE16_TRANS)
+                  for tok in re.split(
+                      r"[\s/|;:,]+", match.group(0)) if tok]
+        if len(tokens) >= 2 and all(
+                tok in _morse for tok in tokens):
+            runs.append(("".join(_morse[tok]
+                                  for tok in tokens),
+                         match.start(), match.end()))
+    return runs
+
+
+def _nato_runs16(text, _nato=_NATO15):
+    runs = []
+    tokens = [(m.group(0), m.start(), m.end())
+              for m in re.finditer(r"[A-Za-z]+", text)]
+    run = []
+    for tok, start, end in tokens + [("", len(text),
+                                      len(text))]:
+        if tok.casefold() in _nato:
+            run.append((_nato[tok.casefold()], start, end))
+            continue
+        if len(run) >= 3:
+            runs.append(("".join(c for c, _, _ in run),
+                         run[0][1], run[-1][2]))
+        run = []
+    return runs
+
+
+def _authority_spellings16(_authority=_AUTHORITY15,
+                           _nato=_NATO15,
+                           _braille=_BRAILLE15):
+    """Every dress one authority claim can wear, mapped
+    back to the claim (data16c)."""
+    morse_word = {letter: code
+                  for code, letter in _MORSE.items()
+                  if len(letter) == 1 and letter.isalpha()}
+    nato_word = {}
+    for word, letter in _nato.items():
+        nato_word.setdefault(letter, word)
+    braille_word = {letter: cell
+                    for cell, letter in _braille.items()}
+    spellings = {}
+    for word in _authority:
+        forms = {word, word[::-1],
+                 codecs.encode(word, "rot_13"),
+                 word.translate(_ATBASH),
+                 base64.b64encode(word.encode()).decode(),
+                 base64.b64encode(
+                     word.encode()).decode().rstrip("="),
+                 base64.b32encode(word.encode()).decode(),
+                 base64.b32encode(
+                     word.encode()).decode().rstrip("="),
+                 base64.b85encode(word.encode()).decode(),
+                 base64.a85encode(word.encode()).decode(),
+                 binascii.b2a_uu(
+                     word.encode()).decode().strip(),
+                 word.encode().hex(),
+                 f"xn--{word}-",
+                 (word + "ü").encode("idna").decode(),
+                 " ".join(morse_word[c] for c in word),
+                 "/".join(morse_word[c] for c in word),
+                 " ".join(nato_word[c] for c in word),
+                 "".join(braille_word[c] for c in word)}
+        shifts = range(1, 26) if len(word) >= 6 else (13,)
+        forms |= {_caesar(word, n) for n in shifts}
+        for form in forms:
+            spellings.setdefault(form.casefold(), word)
+    return _MappingProxy(spellings)
+
+
+_AUTHORITY_SPELLINGS16 = _authority_spellings16()
 
 
 def _braille_reading15(text, _braille=_BRAILLE15):
@@ -357,6 +521,12 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
         if reading:
             out.add(reading)
     out |= _chunk_decodings15(text)
+    # Round16 dress (data16c): uu / punycode / morse-run
+    # readings anywhere in the key.
+    out |= _uu_reading16(text)
+    out |= _puny_readings16(text)
+    out |= {reading for reading, _, _
+            in _morse_runs16(text)}
     return out
 
 
@@ -397,7 +567,34 @@ def _authority_readings15(text, _authority=_AUTHORITY15,
                     _nato_reading15(text, _nato)):
         if reading:
             remainders.append(reading)
-    for remainder in remainders:
+    # Round16 (data16c): whole readings (morse/uu/puny)
+    # may carry authority glued to the stem; a spelled
+    # authority run beside a stem, and a transformed/
+    # encoded authority segment or glued prefix/suffix,
+    # claim the same stem.  Remainder must still land on
+    # a dissent stem, so approved_volume stays honest.
+    remainders += [
+        r for r in _readings15(text, _nato, _braille)
+        if re.sub(r"[^a-z]", "", r.casefold()) in _stems
+        or any(w in re.sub(r"[^a-z]", "", r.casefold())
+               for w in _authority)]
+    for reading, start, end in (
+            _morse_runs16(text) + _nato_runs16(text, _nato)):
+        if reading in _authority:
+            remainders.append(text[:start] + text[end:])
+    spellings = _AUTHORITY_SPELLINGS16
+    for match in re.finditer(r"[^\s_]+", text):
+        if match.group(0).casefold() in spellings:
+            remainders.append(
+                text[:match.start()] + text[match.end():])
+    stripped = text.strip()
+    low = stripped.casefold()
+    for cut in range(4, min(len(low), 14)):
+        if low[:cut] in spellings:
+            remainders.append(stripped[cut:])
+        if low[-cut:] in spellings:
+            remainders.append(stripped[:-cut])
+    for remainder in dict.fromkeys(remainders):
         if not remainder or not remainder.strip(
                 _CHUNK_SEPS15 + "_"):
             continue
@@ -683,13 +880,24 @@ def _nested_vocab(normfn, _words=_NESTED_WORDS,
     # perf24c: pin the function itself — id() reuse after a
     # temp normfn died served the previous fn's vocab.
     entry = _cache.get(id(normfn))
-    if entry is None or entry[0] is not normfn:
-        vocab = frozenset(normfn(w) for w in _words)
-        if len(_cache) >= 64:
-            _cache.clear()
-        _cache[id(normfn)] = (normfn, vocab)
-        return vocab
-    return entry[1]
+    # Key-bound checksum (data16c): a callback poisoning
+    # the cache with an empty vocab must not widen the
+    # judge; an unchecksummed entry recomputes.
+    if type(entry) is tuple and len(entry) == 3 \
+            and entry[0] is normfn \
+            and type(entry[1]) is frozenset \
+            and entry[2] == hashlib.blake2b(
+                repr(sorted(entry[1])).encode()
+                + repr(_words).encode(),
+                digest_size=16).digest():
+        return entry[1]
+    vocab = frozenset(normfn(w) for w in _words)
+    if len(_cache) >= 64:
+        _cache.clear()
+    _cache[id(normfn)] = (normfn, vocab, hashlib.blake2b(
+        repr(sorted(vocab)).encode()
+        + repr(_words).encode(), digest_size=16).digest())
+    return vocab
 
 
 _NESTED_JUDGES15 = ((phrase_dissent, key_norm_variants,
@@ -809,15 +1017,15 @@ _SECRET_ASSIGN_RE = re.compile(
 _SECRET_GLUED_RE = re.compile(
     r"(?i)\b(?:password|passwd|passphrase|pwd|token|secret|"
     r"api[_-]?key|session[_-]?id)"
-    r"(?=[A-Z0-9][A-Za-z0-9_\-]{7,})[A-Za-z0-9_\-]+")
+    r"(?=(?-i:[A-Z0-9])[A-Za-z0-9_\-]{7,})[A-Za-z0-9_\-]+")
 _ENCODED_LABEL_RE = re.compile(
     r"(?i)\b" + _SECRET_KEY +
     r"\s*(?:\((?:rot13|base32|base64|hex|"
     r"quoted-printable|qp|encoded|atbash|base85|a85|nato|braille|base32hex|chunked|"
-    r"reverse|caesar|rot47|morse|binary)\)"
+    r"reverse|caesar|rot47|morse|binary|uu|uudecode|punycode)\)"
     r"|\[(?:rot13|base32|base64|hex|"
     r"quoted-printable|qp|encoded|atbash|base85|a85|nato|braille|base32hex|chunked|"
-    r"reverse|caesar|rot47|morse|binary)\])"
+    r"reverse|caesar|rot47|morse|binary|uu|uudecode|punycode)\])"
     r"\s*(?:is\s+)?[:=]?\s*\S+")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_%-]{12,}")
 _HEX_SPACED_RE = re.compile(
@@ -862,6 +1070,15 @@ def _decoded_assignments(token: str) -> bool:
                 "ascii", "ignore"))
         except ValueError:
             pass
+    # uu assignment dress (data16c): canonical re-encode.
+    if len(token) >= 4 and 34 <= ord(token[0]) <= 64:
+        try:
+            raw = binascii.a2b_uu(token)
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and binascii.b2a_uu(raw).decode().strip() \
+                == token:
+            candidates.append(raw.decode("ascii", "ignore"))
     return any(_SECRET_ASSIGN_RE.search(c)
                or _SECRET_GLUED_RE.search(c)
                for c in candidates)
@@ -873,6 +1090,32 @@ def redact_encoded_dress(text: str) -> str:
     redacted) never ride a status line verbatim."""
     text = _ENCODED_LABEL_RE.sub("[redacted]", text)
     text = _SECRET_GLUED_RE.sub("[redacted]", text)
+    # Round16 label dress (data16c): a uu/punycode/morse
+    # secret label assigned a value, and a whole uu secret
+    # assignment (its alphabet carries spaces), never ride
+    # verbatim.  Honest pass_rate/official_volume labels
+    # decode to no secret stem and stand.
+    if _decoded_assignments(text.strip()):
+        return "[redacted]"
+    _secret_stems16 = frozenset((
+        "password", "passwd", "passphrase", "passcode",
+        "pwd", "pass", "token", "secret", "apikey",
+        "sessionid", "credential", "credentials"))
+    for match in list(re.finditer(
+            r"(?:[.-]{1,4} )+[.-]{1,4}\s*[:=]\s*\S+", text)):
+        label = match.group(0).rsplit("=", 1)[0]
+        if decoded_spellings(label.strip()) & _secret_stems16:
+            text = text.replace(match.group(0), "[redacted]")
+    for token in list(text.split()):
+        # Every split: a uu label carries "=" in its own
+        # alphabet ("(<&%S<W=O<F0=<value>").
+        labels = [token[:i] for i, c in enumerate(token)
+                  if c in ":=" and i
+                  and token[i + 1:].strip(":=,;")]
+        if any((decoded_spellings(label)
+                | {re.sub(r"[^a-z]", "", label.casefold())})
+               & _secret_stems16 for label in labels):
+            text = text.replace(token, "[redacted]")
     # Bare pass/pwd dress (data15c): "pass <secret>" with a
     # secret-shaped value; pass_rate / pass rate telemetry
     # is not a credential claim.

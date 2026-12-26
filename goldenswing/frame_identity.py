@@ -26,6 +26,7 @@ path; never id() alone.
 from __future__ import annotations
 
 import base64
+import binascii
 import codecs
 import hashlib
 import html
@@ -147,7 +148,11 @@ _BRAILLE15 = _MappingProxy(dict(zip(
 _AUTHORITY15 = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "real", "actual", "genuine",
-    "trusted", "definitive", "authentic"))
+    "trusted", "definitive", "authentic",
+    # Round16 synonyms (data16c).
+    "approved", "validated", "authorised", "authorized",
+    "attested", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially"))
 _FORGED_STEMS15 = frozenset((
     "open", "high", "low", "close", "opening", "closing",
     "highest", "lowest", "opens", "closes", "highs",
@@ -160,6 +165,139 @@ _FORGED_STEMS15 = frozenset((
     "sessionid", "authorization", "bearer", "cookie",
     "otp", "pin", "jwt", "time", "timestamp", "spread"))
 _CHUNK_SEPS15 = " \t\r\n-_./:;|"
+
+
+# Round16 dress (data16c): uu/punycode twins, morse runs
+# with any separator, transformed/encoded/spelled
+# authority.  Canonical re-encode only; honest IDN names
+# (xn--mnchen-3ya) skeleton to no identity.
+_MORSE16_RE = re.compile(
+    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+_MORSE16_TRANS = str.maketrans("−–—·•", "---..")
+_ATBASH16 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "zyxwvutsrqponmlkjihgfedcba")
+
+
+def _uu_readings16(text):
+    out = set()
+    if not re.search(r"(?:^|[\s_])[\"#$%&'()*+,\-./0-9:;<=>?@]",
+                     text):
+        return out
+    for cand in [text.strip()] + [
+            seg for seg in re.split(r"[\s_]+", text) if seg]:
+        cand = cand.strip(_CHUNK_SEPS15)
+        if not 4 <= len(cand) <= 128 \
+                or not 34 <= ord(cand[0]) <= 64:
+            continue
+        try:
+            raw = binascii.a2b_uu(cand)
+        except Exception:  # noqa: BLE001,S112 - not uu
+            continue
+        if raw and binascii.b2a_uu(raw).decode().strip() \
+                == cand:
+            try:
+                out.add(raw.decode("ascii"))
+            except UnicodeDecodeError:
+                pass
+    return out
+
+
+def _puny_readings16(text):
+    out = set()
+    if "xn--" not in text.casefold():
+        return out
+    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+        body = label[4:].casefold()
+        try:
+            decoded = body.encode().decode("punycode")
+            canonical = decoded.encode(
+                "punycode").decode()
+        except Exception:  # noqa: BLE001,S112 - not puny
+            continue
+        if canonical == body and decoded:
+            out.add(decoded)
+            out.add("".join(
+                c for c in decoded if ord(c) < 128))
+    return {w for w in out if w}
+
+
+def _morse_runs16(text, _morse=_MORSE):
+    runs = []
+    if not any(c in text for c in ".-−–—·•"):
+        return runs
+    for match in _MORSE16_RE.finditer(text):
+        tokens = [tok.translate(_MORSE16_TRANS)
+                  for tok in re.split(
+                      r"[\s/|;:,]+", match.group(0)) if tok]
+        if len(tokens) >= 2 and all(
+                tok in _morse for tok in tokens):
+            runs.append(("".join(_morse[tok]
+                                  for tok in tokens),
+                         match.start(), match.end()))
+    return runs
+
+
+def _nato_runs16(text, _nato=_NATO15):
+    runs = []
+    run = []
+    tokens = [(m.group(0), m.start(), m.end())
+              for m in re.finditer(r"[A-Za-z]+", text)]
+    for tok, start, end in tokens + [("", len(text),
+                                      len(text))]:
+        if tok.casefold() in _nato:
+            run.append((_nato[tok.casefold()], start, end))
+            continue
+        if len(run) >= 3:
+            runs.append(("".join(c for c, _, _ in run),
+                         run[0][1], run[-1][2]))
+        run = []
+    return runs
+
+
+def _authority_spellings16(_authority=_AUTHORITY15,
+                           _nato=_NATO15,
+                           _braille=_BRAILLE15):
+    morse_word = {letter: code
+                  for code, letter in _MORSE.items()
+                  if len(letter) == 1 and letter.isalpha()}
+    nato_word = {}
+    for word, letter in _nato.items():
+        nato_word.setdefault(letter, word)
+    braille_word = {letter: cell
+                    for cell, letter in _braille.items()}
+    spellings = {}
+    for word in _authority:
+        forms = {word, word[::-1],
+                 codecs.encode(word, "rot_13"),
+                 word.translate(_ATBASH16),
+                 base64.b64encode(word.encode()).decode(),
+                 base64.b64encode(
+                     word.encode()).decode().rstrip("="),
+                 base64.b32encode(word.encode()).decode(),
+                 base64.b32encode(
+                     word.encode()).decode().rstrip("="),
+                 base64.b85encode(word.encode()).decode(),
+                 base64.a85encode(word.encode()).decode(),
+                 binascii.b2a_uu(
+                     word.encode()).decode().strip(),
+                 word.encode().hex(),
+                 f"xn--{word}-",
+                 (word + "ü").encode("idna").decode(),
+                 " ".join(morse_word[c] for c in word),
+                 "/".join(morse_word[c] for c in word),
+                 " ".join(nato_word[c] for c in word),
+                 "".join(braille_word[c] for c in word)}
+        shifts = range(1, 26) if len(word) >= 6 else (13,)
+        forms |= {"".join(
+            chr((ord(c) - 97 + n) % 26 + 97) for c in word)
+            for n in shifts}
+        for form in forms:
+            spellings.setdefault(form.casefold(), word)
+    return _MappingProxy(spellings)
+
+
+_AUTHORITY_SPELLINGS16 = _authority_spellings16()
 
 
 def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
@@ -224,6 +362,11 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
                     out.add(raw.decode("ascii"))
                 except UnicodeDecodeError:
                     pass
+    # Round16 dress (data16c).
+    out |= _uu_readings16(text)
+    out |= _puny_readings16(text)
+    out |= {reading for reading, _, _
+            in _morse_runs16(text)}
     return out
 
 
@@ -251,7 +394,26 @@ def _authority_readings15(text, _authority=_AUTHORITY15,
         if low.endswith(word) and len(low) > len(word):
             remainders.append(text.strip()[:-len(word)])
     remainders += list(_readings15(text))
-    for remainder in remainders:
+    # Round16 (data16c): spelled authority run beside a
+    # stem; transformed/encoded authority segment or
+    # glued prefix/suffix.  Remainder must land on a stem.
+    for reading, start, end in (
+            _morse_runs16(text) + _nato_runs16(text)):
+        if reading in _authority:
+            remainders.append(text[:start] + text[end:])
+    spellings = _AUTHORITY_SPELLINGS16
+    for match in re.finditer(r"[^\s_]+", text):
+        if match.group(0).casefold() in spellings:
+            remainders.append(
+                text[:match.start()] + text[match.end():])
+    stripped = text.strip()
+    low = stripped.casefold()
+    for cut in range(4, min(len(low), 14)):
+        if low[:cut] in spellings:
+            remainders.append(stripped[cut:])
+        if low[-cut:] in spellings:
+            remainders.append(stripped[:-cut])
+    for remainder in dict.fromkeys(remainders):
         if not remainder:
             continue
         for reading in _readings15(remainder) | {remainder}:
@@ -335,6 +497,15 @@ def _decoded_folded(name: str) -> list:
         letters = [_MORSE.get(c) for c in raw.split()]
         if all(letters):
             add("".join(letters))
+    # Round16 dress (data16c): morse runs any separator,
+    # uu and punycode (xn--close- fails IDNA round-trip;
+    # the punycode body is the claim) twins.
+    for reading, _, _ in _morse_runs16(raw):
+        add(reading)
+    for reading in _uu_readings16(raw):
+        add(reading)
+    for reading in _puny_readings16(raw):
+        add(reading)
     if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", compact) \
             and len(compact) >= 4:
         try:
@@ -536,7 +707,8 @@ def frame_content_key(frame, columns=None,
                       _secret=SECRET_IDENTITY,
                       _claim=CLAIM_IDENTITY,
                       _canon=canonical_identity_name,
-                      _plain=plain_object_elements
+                      _plain=plain_object_elements,
+                      _fold=fold_identity_name
                       ) -> str | None:
     """Exact content hash of a frame (index + selected columns),
     or None when the frame cannot be hashed — the caller then
@@ -592,6 +764,16 @@ def frame_content_key(frame, columns=None,
             return None
         for akey in attrs:
             if _canon(akey, _secret):
+                return None
+            # Round16 (data16c): a bar twin or dressed
+            # claim in attrs is a second voice in the
+            # metadata; a plain claim attr (symbol) is
+            # hashed content and stands.
+            if _canon(akey, _bar):
+                return None
+            if _canon(akey, _claim) and isinstance(
+                    akey, str) and _fold(
+                        akey) not in _claim:
                 return None
         # Evil object elements mutate mid-hash (data14c).
         index = frame.index
