@@ -1,0 +1,422 @@
+"""Terminal health alert delivery/ack audit: audit / verify, never sends.
+
+    set GS_TERMINAL_IDENTITY_KEY=<same secret as capture>
+    python scripts/terminal_health_alert_delivery.py audit \
+        --alert-receipt terminal-archive/alert.json \
+        --health-receipt terminal-archive/health-2.json \
+        --current-dir terminal-archive \
+        --index terminal-archive/index.json \
+        --delivery-record terminal-archive/delivery-1.json \
+        --ack terminal-archive/ack.json \
+        --out terminal-archive/delivery-audit.json
+
+    python scripts/terminal_health_alert_delivery.py verify \
+        --receipt terminal-archive/delivery-audit.json \
+        --alert-receipt terminal-archive/alert.json \
+        --health-receipt terminal-archive/health-2.json \
+        --current-dir terminal-archive \
+        --index terminal-archive/index.json \
+        --delivery-record terminal-archive/delivery-1.json
+
+The alert decision is recomputation-verified against the
+bundles; delivery records and acknowledgements are declared
+hash-bound inputs audited against it.  Fixture delivery is
+not live delivery, an acknowledgement is not a fix, and
+there is no send, notify, page, ack, delete, rotate, or
+rewrite mode and no such flag: dispatch exists only as an
+owner-injected sender callable in library code, never in
+this CLI (sent/external_send always False).  The identity
+key is read from the named environment variable, never argv.
+Exit 0 = delivery evidence complete (delivered as required,
+or none required; verified likewise); exit 3 = blocked or
+inconsistent (undelivered, fixture-only, failed, unacked
+page, tampered evidence); exit 2 = usage/unreadable input.
+Inputs are size-capped, regular-file, no-follow where
+supported; duplicate JSON keys and NaN/Infinity are refused.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from goldenswing.execution.terminal_health_alert_delivery import (
+    audit_health_alert_delivery,
+    verify_health_alert_delivery)
+from goldenswing.execution.terminal_snapshot_archive import (
+    MAX_ARCHIVE_BUNDLES)
+
+MAX_INPUT_BYTES = 5_000_000
+
+
+class InputRefused(Exception):
+    pass
+
+
+def _read_json(path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise InputRefused(
+            f"cannot_open:{path}:{type(exc).__name__}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise InputRefused(f"not_regular_file:{path}")
+        if info.st_size > MAX_INPUT_BYTES:
+            raise InputRefused(
+                f"input_too_large:{path}:{info.st_size}"
+                f">{MAX_INPUT_BYTES}")
+        chunks = []
+        remaining = MAX_INPUT_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_INPUT_BYTES:
+        raise InputRefused(f"input_too_large:{path}")
+
+    def no_duplicates(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise InputRefused(f"duplicate_json_key:{path}:{key}")
+            obj[key] = value
+        return obj
+
+    def no_constants(name):
+        raise InputRefused(f"nonfinite_json_constant:{path}:{name}")
+
+    try:
+        return json.loads(raw.decode("utf-8"),
+                          object_pairs_hook=no_duplicates,
+                          parse_constant=no_constants)
+    except InputRefused:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InputRefused(
+            f"malformed_json:{path}:{type(exc).__name__}") from exc
+
+
+def _load_bundles(bundle_paths, archive_dir, excluded, label):
+    paths = [Path(p) for p in bundle_paths]
+    if archive_dir:
+        directory = Path(archive_dir)
+        if directory.is_symlink() or not directory.is_dir():
+            raise InputRefused(
+                f"{label}_archive_dir_not_directory:{directory}")
+        for child in sorted(directory.iterdir(),
+                            key=lambda p: p.name):
+            if child.resolve() in excluded:
+                continue
+            if child.is_dir() and not child.is_symlink():
+                print(f"note: skipped subdirectory {child}",
+                      file=sys.stderr)
+                continue
+            if child.suffix != ".json":
+                print(f"note: skipped non-json file {child}",
+                      file=sys.stderr)
+                continue
+            paths.append(child)
+    if not paths:
+        raise InputRefused(
+            f"no {label} bundles: --{label}-dir or "
+            f"--{label}-bundle required")
+    if len(paths) > MAX_ARCHIVE_BUNDLES:
+        raise InputRefused(
+            f"{label}_archive_too_large:"
+            f"{len(paths)}>{MAX_ARCHIVE_BUNDLES}")
+    bundles = []
+    for path in paths:
+        bundle = _read_json(path)
+        if not isinstance(bundle, dict):
+            raise InputRefused(f"bundle_not_object:{path}")
+        bundles.append(bundle)
+    return bundles
+
+
+def _write_atomic(path, payload):
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True)
+                   + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _emit(args, payload):
+    if args.out:
+        _write_atomic(args.out, payload)
+    else:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+
+
+def _read_optional(path, label):
+    if not path:
+        return None
+    value = _read_json(path)
+    if not isinstance(value, dict):
+        raise InputRefused(f"{label}_not_object:{path}")
+    return value
+
+
+
+
+def _health_policy_from_args(args):
+    policy = {}
+    for name in ("expected_cadence_seconds", "max_gap_seconds",
+                 "stale_after_seconds", "expected_symbol"):
+        value = getattr(args, name)
+        if value is not None:
+            policy[name] = value
+    for name in ("require_live_demo", "require_retention_chain",
+                 "allow_symbol_variant_change",
+                 "require_continuity_receipt",
+                 "require_archive_verdict"):
+        if getattr(args, name):
+            policy[name] = True
+    if args.no_require_index:
+        policy["require_index"] = False
+    return policy or None
+
+
+def _alert_policy_from_args(args):
+    policy = {}
+    for name in ("degraded_escalate_after",
+                 "critical_escalate_after",
+                 "unknown_escalate_after",
+                 "score_drop_escalate_bps",
+                 "renotify_after_seconds",
+                 "max_current_receipt_age_seconds",
+                 "ack_max_seconds"):
+        value = getattr(args, name)
+        if value is not None:
+            policy[name] = value
+    if args.ack_can_suppress_page:
+        policy["ack_can_suppress_page"] = True
+    if args.require_history:
+        policy["require_history"] = True
+    return policy or None
+
+
+def _delivery_policy_from_args(args):
+    policy = {}
+    for name in ("max_delivery_delay_seconds",
+                 "page_ack_sla_seconds",
+                 "escalate_ack_sla_seconds",
+                 "delivery_ack_max_seconds"):
+        value = getattr(args, name)
+        if value is not None:
+            key = "ack_max_seconds" if name == \
+                "delivery_ack_max_seconds" else name
+            policy[key] = value
+    if args.require_ack_for_escalate:
+        policy["require_ack_for_escalate"] = True
+    if args.allow_accepted_as_delivered:
+        policy["allow_accepted_as_delivered"] = True
+    return policy or None
+
+
+def _add_common(parser):
+    parser.add_argument("--alert-receipt", required=True,
+                        help="alert decision JSON, "
+                             "recomputation-verified")
+    parser.add_argument("--health-receipt", action="append",
+                        default=[], required=True,
+                        help="health receipt JSON, oldest to "
+                             "latest (repeatable)")
+    parser.add_argument("--current-dir", default=None)
+    parser.add_argument("--current-bundle", action="append",
+                        default=[])
+    parser.add_argument("--index", default=None)
+    parser.add_argument("--plan", default=None)
+    parser.add_argument("--audit-receipt", default=None)
+    parser.add_argument("--before-dir", default=None)
+    parser.add_argument("--before-bundle", action="append",
+                        default=[])
+    parser.add_argument("--before-index", default=None)
+    parser.add_argument("--audit-index", default=None)
+    parser.add_argument("--continuity-receipt", default=None)
+    parser.add_argument("--archive-verdict", default=None)
+    parser.add_argument("--prior-alert", default=None,
+                        help="prior alert decision JSON the "
+                             "decision was made with")
+    parser.add_argument("--alert-ack", action="append",
+                        default=[],
+                        help="ack JSON the decision was made "
+                             "with (repeatable)")
+    parser.add_argument("--delivery-record", action="append",
+                        default=[],
+                        help="declared delivery record JSON "
+                             "(repeatable), hash-bound")
+    parser.add_argument("--ack", action="append", default=[],
+                        help="post-delivery acknowledgement "
+                             "JSON (repeatable), digest-only")
+    parser.add_argument("--expected-cadence-seconds", type=int,
+                        default=None)
+    parser.add_argument("--max-gap-seconds", type=int,
+                        default=None)
+    parser.add_argument("--stale-after-seconds", type=int,
+                        default=None)
+    parser.add_argument("--expected-symbol", default=None)
+    parser.add_argument("--require-live-demo",
+                        action="store_true")
+    parser.add_argument("--require-retention-chain",
+                        action="store_true")
+    parser.add_argument("--require-continuity-receipt",
+                        action="store_true")
+    parser.add_argument("--require-archive-verdict",
+                        action="store_true")
+    parser.add_argument("--allow-symbol-variant-change",
+                        action="store_true")
+    parser.add_argument("--no-require-index",
+                        action="store_true")
+    parser.add_argument("--degraded-escalate-after", type=int,
+                        default=None)
+    parser.add_argument("--critical-escalate-after", type=int,
+                        default=None)
+    parser.add_argument("--unknown-escalate-after", type=int,
+                        default=None)
+    parser.add_argument("--score-drop-escalate-bps", type=int,
+                        default=None)
+    parser.add_argument("--renotify-after-seconds", type=int,
+                        default=None)
+    parser.add_argument("--max-current-receipt-age-seconds",
+                        type=int, default=None)
+    parser.add_argument("--ack-max-seconds", type=int,
+                        default=None,
+                        help="ack bound the decision used")
+    parser.add_argument("--ack-can-suppress-page",
+                        action="store_true")
+    parser.add_argument("--require-history",
+                        action="store_true")
+    parser.add_argument("--max-delivery-delay-seconds",
+                        type=int, default=None)
+    parser.add_argument("--page-ack-sla-seconds", type=int,
+                        default=None)
+    parser.add_argument("--escalate-ack-sla-seconds",
+                        type=int, default=None)
+    parser.add_argument("--delivery-ack-max-seconds",
+                        type=int, default=None,
+                        help="ack bound this audit applies")
+    parser.add_argument("--require-ack-for-escalate",
+                        action="store_true")
+    parser.add_argument("--allow-accepted-as-delivered",
+                        action="store_true")
+    parser.add_argument("--identity-key-env",
+                        default="GS_TERMINAL_IDENTITY_KEY")
+    parser.add_argument("--out", default=None,
+                        help="output JSON path (default stdout)")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, allow_abbrev=False)
+    subparsers = parser.add_subparsers(dest="mode", required=True)
+    audit_parser = subparsers.add_parser(
+        "audit", allow_abbrev=False,
+        help="audit declared delivery/ack; never sends")
+    _add_common(audit_parser)
+    verify_parser = subparsers.add_parser(
+        "verify", allow_abbrev=False,
+        help="recompute a delivery audit, compare exact")
+    _add_common(verify_parser)
+    verify_parser.add_argument("--receipt", required=True,
+                               help="delivery audit JSON")
+    args = parser.parse_args(argv)
+    excluded = {Path(p).resolve() for p in (
+        args.index, args.plan, args.audit_receipt,
+        args.before_index, args.audit_index,
+        args.continuity_receipt, args.archive_verdict,
+        args.prior_alert, args.out, args.alert_receipt,
+        getattr(args, "receipt", None),
+        *args.health_receipt, *args.ack, *args.alert_ack,
+        *args.delivery_record) if p}
+    try:
+        current = _load_bundles(args.current_bundle,
+                                args.current_dir, excluded,
+                                "current")
+        before = None
+        if args.before_dir or args.before_bundle:
+            before = _load_bundles(args.before_bundle,
+                                   args.before_dir, excluded,
+                                   "before")
+        health_receipts = [
+            _read_optional(p, "health_receipt")
+            for p in args.health_receipt]
+        acknowledgements = [
+            _read_optional(p, "ack") for p in args.ack]
+        alert_acks = [
+            _read_optional(p, "alert_ack")
+            for p in args.alert_ack]
+        delivery_records = [
+            _read_optional(p, "delivery_record")
+            for p in args.delivery_record]
+        alert_receipt = _read_optional(
+            args.alert_receipt, "alert_receipt")
+        common = dict(
+            index=_read_optional(args.index, "index"),
+            retention_plan=_read_optional(args.plan, "plan"),
+            retention_audit=_read_optional(
+                args.audit_receipt, "audit_receipt"),
+            before_bundles=before,
+            before_index=_read_optional(
+                args.before_index, "before_index"),
+            audit_index=_read_optional(
+                args.audit_index, "audit_index"),
+            continuity_receipt=_read_optional(
+                args.continuity_receipt, "continuity_receipt"),
+            archive_verdict=_read_optional(
+                args.archive_verdict, "archive_verdict"),
+            prior_alert=_read_optional(
+                args.prior_alert, "prior_alert"),
+            alert_acknowledgements=alert_acks or None,
+            policy=_delivery_policy_from_args(args),
+            alert_policy=_alert_policy_from_args(args),
+            health_policy=_health_policy_from_args(args),
+            identity_key=os.environ.get(
+                args.identity_key_env) or None)
+        receipt = None
+        if args.mode == "verify":
+            receipt = _read_optional(args.receipt, "receipt")
+    except InputRefused as exc:
+        print(f"usage: {exc}", file=sys.stderr)
+        return 2
+    try:
+        if args.mode == "audit":
+            result = audit_health_alert_delivery(
+                alert_receipt, health_receipts, current,
+                delivery_records, acknowledgements or None,
+                **common)
+        else:
+            result = verify_health_alert_delivery(
+                receipt, alert_receipt, health_receipts,
+                current, delivery_records,
+                acknowledgements or None, **common)
+    except ValueError as exc:
+        print(f"usage: {exc}", file=sys.stderr)
+        return 2
+    _emit(args, result)
+    state = result.get("delivery_state") or \
+        result["delivery"]["state"]
+    print(f"status={result['status']} ok={result['ok']} "
+          f"delivery_state={state} "
+          f"action={result.get('action') or result['alert']['action']} "
+          f"sent={result['sent']} "
+          f"external_send={result['external_send']} "
+          f"findings={result['findings']}", file=sys.stderr)
+    return 0 if result["ok"] else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
