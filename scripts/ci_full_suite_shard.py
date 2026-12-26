@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Deterministic full-suite CI sharding.
+
+Every ``tests/**/test_*.py`` file is assigned to exactly one shard by
+SHA-256 of its repository-relative POSIX path.  There is no exclusion
+list: a file that cannot collect or pass must fail its shard loudly
+instead of disappearing from CI evidence.
+
+The manifest is deterministic (no timestamps) so two runs over the
+same tree produce byte-identical shard assignments and an assignment
+hash reviewers can compare across heads.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+SCHEMA = "goldenswing-full-suite-shard/v1"
+
+
+def discover_test_files(root: Path) -> list[str]:
+    tests = root / "tests"
+    if not tests.is_dir():
+        raise ValueError(f"tests directory not found under {root}")
+    return sorted(
+        path.relative_to(root).as_posix()
+        for path in tests.rglob("test_*.py")
+        if path.is_file()
+    )
+
+
+def shard_index(path: str, shards: int) -> int:
+    if shards < 1:
+        raise ValueError("shards must be >= 1")
+    digest = hashlib.sha256(path.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % shards
+
+
+def partition(files: list[str], shards: int) -> list[list[str]]:
+    if shards < 1:
+        raise ValueError("shards must be >= 1")
+    buckets: list[list[str]] = [[] for _ in range(shards)]
+    for path in files:
+        buckets[shard_index(path, shards)].append(path)
+    return buckets
+
+
+def assignment_hash(buckets: list[list[str]]) -> str:
+    lines = [
+        f"{index}:{path}"
+        for index, bucket in enumerate(buckets)
+        for path in bucket
+    ]
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def build_manifest(root: Path, shards: int, shard: int) -> dict:
+    if not 0 <= shard < shards:
+        raise ValueError(f"shard must be in [0, {shards}), got {shard}")
+    files = discover_test_files(root)
+    if not files:
+        raise ValueError("no tests/**/test_*.py files discovered")
+    buckets = partition(files, shards)
+    selected = buckets[shard]
+    if not selected:
+        raise ValueError(f"shard {shard}/{shards} selected no test files")
+    return {
+        "schema": SCHEMA,
+        "shards": shards,
+        "shard": shard,
+        "total_test_files": len(files),
+        "shard_test_files": len(selected),
+        "all_shard_counts": [len(bucket) for bucket in buckets],
+        "assignment_sha256": assignment_hash(buckets),
+        "files": selected,
+        "exclusions": [],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument("--shards", type=int, default=8)
+    parser.add_argument("--shard", type=int, required=True)
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--junit", type=Path)
+    parser.add_argument("--run", action="store_true",
+                        help="run pytest on this shard after writing manifest")
+    parser.add_argument("--pytest-arg", action="append", default=[],
+                        help="extra pytest argument (repeatable)")
+    args = parser.parse_args(argv)
+
+    try:
+        manifest = build_manifest(args.root.resolve(), args.shards, args.shard)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if args.manifest:
+        args.manifest.parent.mkdir(parents=True, exist_ok=True)
+        args.manifest.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    print(
+        f"full-suite shard {args.shard}/{args.shards}: "
+        f"{manifest['shard_test_files']}/{manifest['total_test_files']} files, "
+        f"assignment {manifest['assignment_sha256']}"
+    )
+    if not args.run:
+        for path in manifest["files"]:
+            print(path)
+        return 0
+
+    command = [
+        sys.executable, "-m", "pytest", "-q",
+        "--durations=25",
+        *args.pytest_arg,
+        *manifest["files"],
+    ]
+    if args.junit:
+        args.junit.parent.mkdir(parents=True, exist_ok=True)
+        command.append(f"--junitxml={args.junit}")
+    print("+", " ".join(command), flush=True)
+    return subprocess.run(command, cwd=args.root).returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
