@@ -111,7 +111,9 @@ _DRESSED_KNOWN = {
     "buy", "sell", "take", "pass", "abstain", "long",
     "short", "enter", "trade", "gold", "seed", "phrase",
     "password", "secret", "token", "invalidated",
-    "competing", "direction"}
+    "competing", "direction", "down", "up", "live",
+    "demo", "official", "guaranteed", "approved",
+    "majority", "confluence"}
 
 
 def _callbackish(v) -> bool:
@@ -147,6 +149,135 @@ def _values_of(v, _depth=0) -> list:
     return [v]
 
 
+_BRAIN_MORSE = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"}
+_BRAIN_NATO = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+
+
+def _birth_decodings(text, _depth=0):
+    """Canonical base85/ascii85/uu, morse-underscore,
+    NATO and punycode-identity decodings of a spelling
+    (judge16a), double dress included; [] otherwise.
+    Canonical re-encode gates every decode."""
+    if type(text) is not str or not text.strip() \
+            or len(text) > 512 or _depth > 2:
+        return []
+    stripped = text.strip()
+    out = []
+
+    def _add(candidate):
+        if candidate and candidate != text \
+                and candidate not in out:
+            out.append(candidate)
+
+    for _split in (r"[\s/]+", r"[\s/_]+"):
+        _tokens = re.split(_split, stripped)
+        if len(_tokens) >= 2 and all(
+                token in _BRAIN_MORSE
+                for token in _tokens):
+            _add("".join(_BRAIN_MORSE[token]
+                         for token in _tokens))
+    _nato = re.split(r"[\s\-_./:;|]+",
+                     stripped.casefold())
+    if len(_nato) >= 2 and all(
+            token in _BRAIN_NATO for token in _nato):
+        _add("".join(_BRAIN_NATO[token]
+                     for token in _nato))
+    if "xn--" in stripped.casefold():
+        _add(re.sub(r"(?i)xn--([a-z][a-z0-9]*)-",
+                    r"\1_", stripped).replace(
+                        "__", "_").strip("_"))
+    _tokens = {stripped}
+    for _sep in "./:;|_ \t":
+        if _sep in stripped:
+            _tokens.add(stripped.replace(_sep, ""))
+            if len(stripped) > 4 and all(
+                    stripped[i] == _sep
+                    for i in range(4, len(stripped), 5)):
+                _tokens.add("".join(
+                    ch for i, ch in enumerate(stripped)
+                    if i % 5 != 4))
+    for _token in _tokens:
+        if not 4 <= len(_token) <= 512:
+            continue
+        _cands = [_token]
+        if _token.startswith("<~") \
+                and _token.endswith("~>"):
+            _cands.append(_token[2:-2])
+        for _cand in _cands:
+            for _decoder, _encoder in (
+                    (base64.b85decode,
+                     base64.b85encode),
+                    (base64.a85decode,
+                     base64.a85encode),
+                    (binascii.a2b_uu, binascii.b2a_uu)):
+                try:
+                    _raw = _decoder(_cand)
+                except Exception:  # noqa: BLE001, S112
+                    continue
+                if not _raw:
+                    continue
+                try:
+                    _again = _encoder(
+                        _raw).decode().strip()
+                except Exception:  # noqa: BLE001, S112
+                    continue
+                if _again != _cand:
+                    continue
+                try:
+                    _word = _raw.decode("ascii")
+                except UnicodeDecodeError:
+                    continue
+                if all(32 <= ord(ch) < 127
+                       for ch in _word):
+                    _add(_word)
+    # Canonical base64/hex layer, so double dress
+    # (b64 of a birth, a birth of b64) decodes whole.
+    for _token in _tokens:
+        _core = _token.rstrip("=")
+        if 4 <= len(_core) <= 512 \
+                and len(_core) % 4 != 1 \
+                and re.fullmatch(
+                    r"[A-Za-z0-9+/]+", _core):
+            try:
+                _raw = base64.b64decode(
+                    _core + "=" * (-len(_core) % 4))
+            except Exception:  # noqa: BLE001
+                _raw = b""
+            if _raw and base64.b64encode(
+                    _raw).decode().rstrip("=") == _core:
+                try:
+                    _word = _raw.decode("ascii")
+                except UnicodeDecodeError:
+                    _word = ""
+                if _word and all(
+                        32 <= ord(ch) < 127
+                        for ch in _word):
+                    _add(_word)
+    # Double dress: a decoding of a decoding.
+    for _cand in tuple(out):
+        for _inner in _birth_decodings(
+                _cand, _depth + 1):
+            _add(_inner)
+    return out
+
+
 def _dressed_text(v):
     """Plain text a dressed value states (judge13b):
     bytes, hex/base32/base64, rot13, reversed, spaced."""
@@ -160,7 +291,10 @@ def _dressed_text(v):
         return None
     text = str.__str__(v)
     words = set(re.findall(r"[a-z]+", text.lower()))
-    if words & _DRESSED_KNOWN:
+    # A punycode identity label states the word it
+    # spells, not the label (judge16a).
+    if words & _DRESSED_KNOWN \
+            and "xn--" not in text.casefold():
         return text
     stripped = text.strip()
     candidates = []
@@ -180,6 +314,9 @@ def _dressed_text(v):
             pass
     candidates.append(_codecs.encode(text, "rot13"))
     candidates.append(text[::-1])
+    # Birth dress (judge16a): b85/a85/uu/morse_/NATO/
+    # punycode/double spellings state the same word.
+    candidates.extend(_birth_decodings(stripped))
     for cand in candidates:
         if set(re.findall(r"[a-z]+", cand.lower())) \
                 & _DRESSED_KNOWN:
@@ -422,6 +559,36 @@ def _decode_encoded(text: str) -> str:
                                 r"[A-Za-z][A-Za-z0-9 "
                                 r".'_:=/-]*", _word):
                             extras.append(_word)
+    # Birth dress (judge16a): a base85/ascii85/uu blob,
+    # a double-dressed blob, or a dressed secret label
+    # (morse_/NATO/base85/punycode) beside its value
+    # rides as its own clause, like the base64 token.
+    for _token in re.findall(r"[^\s\"']{4,}", text):
+        for _word in _birth_decodings(
+                _token.rstrip(".,;")):
+            if re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9 .'_:=/-]*",
+                    _word) and (
+                    set(re.findall(
+                        r"[a-z]+", _word.lower()))
+                    & _DRESSED_KNOWN or "=" in _word):
+                extras.append(_word)
+        if "=" in _token:
+            _left, _, _value = _token.partition("=")
+            for _word in _birth_decodings(_left):
+                if _word.strip("_").lower() in (
+                        "password", "passwd", "pwd",
+                        "secret", "token", "apikey"):
+                    extras.append(
+                        f"{_word.strip('_')}={_value}")
+    for _phrase, _value in re.findall(
+            r"((?:[A-Za-z]{2,}\s+){2,}[A-Za-z]{2,})"
+            r"\s*=\s*(\S+)", text):
+        for _word in _birth_decodings(_phrase):
+            if _word.strip("_").lower() in (
+                    "password", "passwd", "pwd",
+                    "secret", "token", "apikey"):
+                extras.append(f"{_word.strip('_')}={_value}")
     if extras:
         text = text + ". " + ". ".join(extras) + "."
     return text

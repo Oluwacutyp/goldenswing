@@ -2419,7 +2419,25 @@ def _exec16_secret_bearing(value, _depth=0) -> bool:
         return True
     if isinstance(value, dict):
         for _k16, _v16 in dict.items(value):
-            if type(_k16) is str and _secret_key_name(_k16):
+            # Honest market-session telemetry is not a
+            # credential session: session/session_bucket
+            # carrying a known session enum (or a nested
+            # record, judged recursively) stands; a
+            # session carrying anything else still refuses.
+            _honest_session16 = (
+                type(_k16) is str
+                and _exec16_compact(_k16) in (
+                    "session", "sessionbucket")
+                and (_v16 is None
+                     or isinstance(_v16, (dict, list, tuple))
+                     or (type(_v16) is str
+                         and _exec16_compact(_v16) in (
+                             "london", "asia", "asian",
+                             "overlap", "newyork", "ny",
+                             "off", "unknown", "any"))))
+            if type(_k16) is str \
+                    and not _honest_session16 \
+                    and _secret_key_name(_k16):
                 return True
             if _exec16_secret_bearing(_v16, _depth + 1):
                 return True

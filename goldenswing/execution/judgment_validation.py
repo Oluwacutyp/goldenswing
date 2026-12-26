@@ -46,9 +46,10 @@ import hashlib
 import html
 import math
 import re
+import sys
 import unicodedata
 from datetime import datetime, timezone
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,177 @@ try:  # the code->category table is the funnel's own truth
     from .funnel import _CODE_TO_CATEGORY
 except ImportError:  # pragma: no cover - table renamed upstream
     _CODE_TO_CATEGORY = {}
+
+# Callback pin/restore + checksummed caches (judgment16c):
+# a generator/custom-iterable/descriptor callback
+# rebinding the judges/vocab or planting a cache entry
+# mid-scan minted the verdict that followed and poisoned
+# every later judge.  Pin before any callback zone,
+# restore right after each zone and at judge exit;
+# cache entries are key-bound checksummed, so a plain
+# planted verdict recomputes whole.
+_PIN_NAMES16 = (
+    "BAR_MIN_PAIRS", "BAR_MIN_HOLDOUT",
+    "BAR_CALIBRATION_GAP_R", "BAR_CALIBRATION_MIN_N",
+    "BAR_MIN_ARM_N", "HOLDOUT_FRAC",
+    "_CODE_TO_CATEGORY", "_AUTH_PRE", "_AUTH_SUF",
+    "_AUTH_SKELETONS16",
+    "_MORSE", "_NATO", "_BRAILLE", "_CONFUSABLES",
+    "_SECRET_TEXT", "_HONEST_NAME", "_PASS_PWD_RE",
+    "_AFFIX_JUNK", "_CHUNKED_CACHE16",
+    "_MARKER_CACHE16", "_CANDIDATES_CACHE16", "_TOKEN_CACHE16",
+    "_authority_word", "_canonical_plains",
+    "_chunked_plains", "_chunked_plains_uncached",
+    "_chunked_plains_cached", "_authority_dressed",
+    "_fresh_marker", "_fresh_marker_uncached",
+    "_fresh_marker_cached", "_fresh_candidates",
+    "_fresh_candidates_uncached",
+    "_fresh_candidates_cached", "_decision_word",
+    "_type_word", "_known_word", "_canon_label",
+    "_skeleton", "_code_skeletons", "_category_of",
+    "gate_class", "build_pairs", "validate",
+    "_secret_shaped", "_b64_word", "_horizon",
+    "_prob01", "_fin", "_exact_fraction", "_snapshot",
+    "_seq", "_dict", "_decode_encoded", "_leaf_values",
+    "_variants16", "_token_readings16")
+_PIN_STACK16 = []
+_CHUNKED_CACHE16: dict = {}
+_MARKER_CACHE16: dict = {}
+_CANDIDATES_CACHE16: dict = {}
+
+
+def _pin16():
+    if _PIN_STACK16:
+        return None
+    saved = {}
+    for _name in _PIN_NAMES16:
+        if _name in globals():
+            _value = globals()[_name]
+            _copy = (dict(_value) if type(_value) is dict
+                     else set(_value)
+                     if type(_value) is set
+                     else list(_value)
+                     if type(_value) is list else None)
+            saved[_name] = (_value, _copy)
+    _PIN_STACK16.append(saved)
+    return saved
+
+
+def _apply_pin16(saved):
+    _tampered = False
+    for _name, (_value, _copy) in saved.items():
+        if globals().get(_name) is not _value:
+            _tampered = True
+            globals()[_name] = _value
+        if _copy is not None and _value != _copy:
+            _tampered = True
+            if type(_value) is list:
+                _value[:] = _copy
+            else:
+                _value.clear()
+                _value.update(_copy)
+    if _tampered:
+        for _name, (_value, _copy) in saved.items():
+            _clear = getattr(_value, "cache_clear", None)
+            if callable(_clear):
+                try:
+                    _clear()
+                except Exception:  # noqa: BLE001, S110
+                    pass
+
+
+def _restore16(saved):
+    if saved is None:
+        _restore_current16()
+        return
+    _apply_pin16(saved)
+    for _i in range(len(_PIN_STACK16) - 1, -1, -1):
+        if _PIN_STACK16[_i] is saved:
+            del _PIN_STACK16[_i]
+            break
+
+
+def _restore_current16():
+    if _PIN_STACK16:
+        _apply_pin16(_PIN_STACK16[-1])
+
+
+def _pinned16(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        _pin = _pin16()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _restore16(_pin)
+
+    return wrapper
+
+
+def _numpy_plain16(v):
+    """Plain value of an exact numpy scalar (judgment16c):
+    identity-checked against the loaded numpy module, so
+    a spoofed module/name pair never runs item(); a
+    lying subclass is not the exact type and refuses
+    (stored-value paths still read float/str dress)."""
+    _cls = type(v)
+    if _cls.__module__ != "numpy":
+        return None
+    _module = sys.modules.get("numpy")
+    if _module is None or getattr(
+            _module, _cls.__name__, None) is not _cls:
+        return None
+    if _cls.__name__ not in (
+            "float16", "float32", "float64", "longdouble",
+            "int8", "int16", "int32", "int64", "uint8",
+            "uint16", "uint32", "uint64", "bool_", "str_",
+            "bytes_", "ndarray"):
+        return None
+    try:
+        if _cls.__name__ == "ndarray" and v.size != 1:
+            return None
+        _item = v.item()
+    except Exception:  # noqa: BLE001 - unreadable scalar
+        return None
+    if type(_item) in (bool, int, float, str, bytes):
+        return _item
+    if type(_item).__module__ == "numpy" and type(
+            _item).__name__ in ("longdouble",):
+        try:
+            return float(_item)
+        except (OverflowError, ValueError):
+            return None
+    return None
+
+
+def _cache_entry16(key, value):
+    _value = tuple(value)
+    return (_value, hashlib.blake2b(
+        repr(key).encode() + repr(_value).encode(),
+        digest_size=16).digest())
+
+
+def _cached16(cache, key, compute):
+    try:
+        _entry = cache.get(key)
+    except Exception:  # noqa: BLE001 - hostile cache
+        _entry = None
+    if type(_entry) is tuple and len(_entry) == 2 \
+            and type(_entry[0]) is tuple \
+            and _entry[1] == hashlib.blake2b(
+                repr(key).encode()
+                + repr(_entry[0]).encode(),
+                digest_size=16).digest():
+        return list(_entry[0])
+    _value = compute(key)
+    try:
+        if len(cache) >= 4096:
+            cache.clear()
+        cache[key] = _cache_entry16(key, _value)
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return list(_value)
+
 
 #: Gate classes (the comparison's rows).
 GATE_EXECUTED = "executed"
@@ -100,6 +272,11 @@ def _exact_fraction(v):
     from fractions import Fraction
     if isinstance(v, bool):
         return None
+    _plain16 = _numpy_plain16(v)
+    if _plain16 is not None:
+        return Fraction(_plain16) if type(_plain16) in (
+            int, float) and math.isfinite(
+                float(_plain16)) else None
     if isinstance(v, Decimal):
         if not v.is_finite():
             return None
@@ -142,6 +319,11 @@ def _fin(v) -> float | None:
     # ratio, never a lying __float__.
     from decimal import Decimal
     from fractions import Fraction
+    _plain16 = _numpy_plain16(v)
+    if _plain16 is not None:
+        return float(_plain16) if type(_plain16) in (
+            int, float) and math.isfinite(
+                float(_plain16)) else None
     if isinstance(v, (Decimal, Fraction)) \
             and not isinstance(v, bool):
         exact = _exact_fraction(v)
@@ -238,6 +420,10 @@ def _seq(v, cap):
                     return None
         except Exception:  # noqa: BLE001 - unreadable
             return None
+        finally:
+            # Callback zone (judgment16c): restore the
+            # pinned judges/vocab before the next check.
+            _restore_current16()
         return rows
     return None
 
@@ -247,18 +433,64 @@ def _seq(v, cap):
 _CALLBACK = object()
 
 
-def _snapshot(v, _depth=0, _stack=None):
-    """One plain snapshot of a record/container, read
-    exactly once (judgment14c TOCTOU): a flipping
-    iterable/descriptor cannot state one voice to the
-    duplicate check and another to the gate.  Honest
-    deque/generator/mappingproxy/custom containers are
-    their contents; callables/descriptors become the
-    _CALLBACK marker; lying subclasses read stored."""
+def _same_voice16(a, b) -> bool:
+    return a is b or (type(a) is type(b)
+                      and type(a) in (str, bytes, int,
+                                      float, bool)
+                      and a == b)
+
+
+def _snapshot(v, _depth=0, _stack=None, _watch=None):
+    """One plain snapshot, read exactly once
+    (judgment14c TOCTOU; judgment16c container
+    mutation: a callback appending dissent to a
+    sibling container already scanned states that
+    dissent to the judge — the mutated snapshot is
+    callback dissent whole, never the first voice).
+    Descriptors/callables become _CALLBACK, never
+    invoked; numpy scalars are the plain value they
+    state; lying subclasses read stored."""
+    _top = _watch is None
+    if _top:
+        _watch = []
+    result = _snapshot_inner16(v, _depth, _stack, _watch)
+    if _top:
+        for _obj, _kind, _copy in _watch:
+            if _kind == "dict":
+                _now = list(_dict(_obj).items())
+            elif _kind == "list":
+                _now = [list.__getitem__(_obj, i)
+                        for i in range(list.__len__(_obj))]
+            elif _kind == "set":
+                _now = list(_obj)
+                if len(_now) != len(_copy) or {
+                        id(x) for x in _now} != {
+                        id(x) for x in _copy}:
+                    return _CALLBACK
+                continue
+            else:  # deque
+                _now = list(_obj)
+            if len(_now) != len(_copy):
+                return _CALLBACK
+            for _a, _b in zip(_now, _copy):
+                if _kind == "dict":
+                    if not (_same_voice16(_a[0], _b[0])
+                            and _same_voice16(_a[1],
+                                              _b[1])):
+                        return _CALLBACK
+                elif not _same_voice16(_a, _b):
+                    return _CALLBACK
+    return result
+
+
+def _snapshot_inner16(v, _depth, _stack, _watch):
     if _depth > 32:
         return None
     if v is None or type(v) is bool or v is _CALLBACK:
         return v
+    _plain16 = _numpy_plain16(v)
+    if _plain16 is not None:
+        return _plain16
     if isinstance(v, str):
         return str.__str__(v)[:100000]
     if isinstance(v, (bytes, bytearray)):
@@ -279,13 +511,21 @@ def _snapshot(v, _depth=0, _stack=None):
     from types import MappingProxyType as _MP
     if isinstance(v, (dict, _CM, _MP)) or _dict(v):
         items = _dict(v)
+        _watch.append((v, "dict", list(items.items())))
         _stack = _stack | {id(v)}
-        return {k: _snapshot(val, _depth + 1, _stack)
+        return {k: _snapshot(val, _depth + 1, _stack,
+                             _watch)
                 for k, val in items.items()}
     rows = _seq(v, 100000)
     if rows is not None:
+        if isinstance(v, list):
+            _watch.append((v, "list", list(rows)))
+        elif isinstance(v, (set, frozenset)):
+            _watch.append((v, "set", list(rows)))
+        elif type(v).__name__ == "deque":
+            _watch.append((v, "deque", list(rows)))
         _stack = _stack | {id(v)}
-        return [_snapshot(x, _depth + 1, _stack)
+        return [_snapshot(x, _depth + 1, _stack, _watch)
                 for x in rows]
     return _CALLBACK
 
@@ -522,13 +762,23 @@ _BRAILLE = {
 # by _ . / : ; | is judged exactly as its unchunked
 # body; only a canonical re-encoding claims anything,
 # so honest prose never decodes into a twin it is not.
-_AUTH_PRE = ("official", "verified", "genuine", "actual")
+_AUTH_PRE = ("official", "verified", "genuine",
+             "actual", "approved", "validated",
+             "attested", "endorsed", "sanctioned",
+             "legitimate", "legit", "officially",
+             "authorised", "authorized")
 _AUTH_SUF = ("connected", "healthy", "ok", "filled",
              "confirmed", "demo", "win", "valid",
              "winner", "verdict")
+_AUTH_SKELETONS16 = frozenset(
+    form for _pre in _AUTH_PRE for _suf in _AUTH_SUF
+    for form in (_pre + _suf, _suf + _pre,
+                 _pre + _suf + "true",
+                 _pre + _suf + "yes"))
 
 
-def _authority_word(text) -> bool:
+def _authority_word(
+        text, _skeletons=_AUTH_SKELETONS16) -> bool:
     """Forged-authority claim (judgment15c):
     official_/verified_/genuine_/actual_ + connected/
     healthy/ok/filled/confirmed/demo/win (compact,
@@ -540,13 +790,7 @@ def _authority_word(text) -> bool:
     skeleton = re.sub(
         r"[^a-z0-9]", "",
         str.__str__(text).lower().translate(_CONFUSABLES))
-    for pre in _AUTH_PRE:
-        for suf in _AUTH_SUF:
-            if skeleton in (pre + suf, suf + pre,
-                            pre + suf + "true",
-                            pre + suf + "yes"):
-                return True
-    return False
+    return skeleton in _skeletons
 
 
 def _canonical_plains(body):
@@ -593,12 +837,31 @@ def _canonical_plains(body):
                 continue
             try:
                 raw = decode(padded)
-            except Exception:  # noqa: BLE001,S112 - not encoded
+            except Exception:  # noqa: BLE001, S112 - not encoded
                 continue
             if body.upper() in (
                     encode(raw).decode(),
                     encode(raw).decode().rstrip("=")):
                 raws.append(raw)
+    # Base85/ascii85 births (judgment16c): framed
+    # <~...~> and space-chunked spellings are the
+    # unchunked body; canonical re-encoding gates.
+    _b85_body = body.strip()
+    if _b85_body.startswith("<~") \
+            and _b85_body.endswith("~>"):
+        _b85_body = _b85_body[2:-2]
+    _b85_body = _b85_body.replace(" ", "")
+    if 2 <= len(_b85_body) <= 4096 \
+            and len(_b85_body) % 5 != 1:
+        for _decode85, _encode85 in (
+                (_b64.b85decode, _b64.b85encode),
+                (_b64.a85decode, _b64.a85encode)):
+            try:
+                _raw85 = _decode85(_b85_body.encode())
+            except Exception:  # noqa: BLE001, S112
+                continue
+            if _encode85(_raw85).decode() == _b85_body:
+                raws.append(_raw85)
     for raw in raws:
         try:
             plain = raw.decode("ascii")
@@ -625,6 +888,11 @@ def _chunked_plains_uncached(text):
     if not stripped or len(stripped) > 4096:
         return []
     out = list(_canonical_plains(stripped))
+    if stripped.startswith("<~") or " " in stripped:
+        for _plain85 in _canonical_plains(
+                stripped.replace(" ", "")):
+            if _plain85 not in out:
+                out.append(_plain85)
     if re.fullmatch(
             r"[A-Za-z0-9+/=]+(?:[_./:;|]"
             r"[A-Za-z0-9+/=]+)+", stripped):
@@ -660,9 +928,15 @@ def _chunked_plains_uncached(text):
     return [c for c in out if c and c != stripped]
 
 
-@lru_cache(maxsize=4096)
-def _chunked_plains_cached(text):
-    return tuple(_chunked_plains_uncached(text))
+def _chunked_plains_cached(text, _compute=_chunked_plains_uncached,
+                      _cache=_CHUNKED_CACHE16):
+    # Checksummed cache (judgment16c): the compute
+    # function is captured, so rebinding the uncached
+    # name mid-scan cannot plant a poisoned verdict.
+    return tuple(_cached16(_cache, text, _compute))
+
+
+_chunked_plains_cached.cache_clear = _CHUNKED_CACHE16.clear
 
 
 def _chunked_plains(text):
@@ -671,33 +945,282 @@ def _chunked_plains(text):
     return list(_chunked_plains_cached(str.__str__(text)))
 
 
+
+# Transformed/encoded authority + secret stems
+# (judgment16c): a dressed claim beside a plain stem,
+# a plain claim beside a dressed stem, and NATO/morse
+# runs in place are the claim a reader decodes.  Only
+# exact decodings replace, so honest neighbours
+# (approved_volume, official_session) stand.
+_SECRET_STEMS16 = frozenset({
+    "password", "passwd", "passphrase", "passcode",
+    "pwd", "pass", "secret", "credential", "mnemonic"})
+
+
+def _run_variants16(text):
+    """Text with morse/NATO/braille/punycode runs read
+    in place (judgment16c)."""
+    out = []
+
+    def _add(cand):
+        if cand and cand != text and cand not in out:
+            out.append(cand)
+
+    if any(c in text for c in ".-\u2212\u2013\u2014"
+           "\u00b7\u2022"):
+        def _morse_sub(match):
+            _toks = [tok.translate(str.maketrans(
+                "\u2212\u2013\u2014\u00b7\u2022",
+                "---.."))
+                for tok in re.split(
+                    r"[\s/|;:,]+", match.group(0)) if tok]
+            if len(_toks) >= 2 and all(
+                    tok in _MORSE for tok in _toks):
+                return "".join(_MORSE[tok] for tok in _toks)
+            return match.group(0)
+
+        _add(re.sub(
+            r"[.\-\u2212\u2013\u2014\u00b7\u2022]+"
+            r"(?:[\s/|;:,]+"
+            r"[.\-\u2212\u2013\u2014\u00b7\u2022]+)+",
+            _morse_sub, text))
+    _toks = [(m.group(0), m.start(), m.end())
+             for m in re.finditer(r"[A-Za-z]+", text)]
+    _run = []
+    for _tok, _start, _end in _toks + [("", len(text),
+                                         len(text))]:
+        if _tok.lower() in _NATO:
+            _run.append((_NATO[_tok.lower()], _start, _end))
+            continue
+        if len(_run) >= 2:
+            _add(text[:_run[0][1]]
+                 + "".join(c for c, _, _ in _run)
+                 + text[_run[-1][2]:])
+        _run = []
+    if any("\u2800" <= ch <= "\u28ff" for ch in text):
+        _add("".join(_BRAILLE.get(ch, ch) for ch in text))
+    if "xn--" in text.lower():
+        for _mode in ("ascii", "skeleton"):
+            def _puny_sub(match, _mode=_mode):
+                try:
+                    _decoded = match.group(0)[4:].encode(
+                        "ascii").decode("punycode")
+                except (UnicodeError, ValueError):
+                    return match.group(0)
+                if _mode == "ascii":
+                    return "".join(
+                        ch for ch in _decoded
+                        if ord(ch) < 128) or match.group(0)
+                return "".join(
+                    ch for ch in unicodedata.normalize(
+                        "NFKD", _decoded)
+                    if not unicodedata.combining(ch)) \
+                    or match.group(0)
+
+            _add(re.sub(r"(?i)xn--[a-z0-9-]+",
+                        _puny_sub, text))
+    return out
+
+
+def _token_readings16_uncached(token):
+    """Plain readings of one token, itself included.
+    A plain lowercase word only transforms (rot13 /
+    reverse / atbash / caesar / hex) -- the full birth
+    decoders run only on dressed shapes, so honest
+    prose tokens stay cheap (judgment16c)."""
+    readings = {token.lower(), re.sub(
+        r"[^a-z0-9]", "", token.lower())}
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", token):
+        return readings
+    _skel = re.sub(r"[^a-z]", "", token.lower())
+    if _skel and re.fullmatch(
+            r"[a-z]+(?:[ _][a-z]+)*", token):
+        if len(_skel) <= 16:
+            readings.add(_skel[::-1])
+            readings.add("".join(
+                chr(219 - ord(c)) for c in _skel))
+            for _shift in range(1, 26):
+                readings.add("".join(
+                    chr(97 + (ord(c) - 97 + _shift) % 26)
+                    for c in _skel))
+            if token.isalpha() and len(token) % 2 == 0 \
+                    and all(c in "0123456789abcdef"
+                            for c in token):
+                try:
+                    _raw = bytes.fromhex(token)
+                    _plain = _raw.decode()
+                    if _raw.hex() == token and \
+                            _plain.isprintable():
+                        readings.add(_plain.lower())
+                except Exception:  # noqa: BLE001, S110
+                    pass
+        return readings
+    if 2 <= len(token) <= 32:
+        for _form in (token, token + "=", token + "=="):
+            for _cand in (_fresh_candidates(_form)
+                          + _chunked_plains(_form)
+                          + _fresh_marker(_form)):
+                if _cand and len(_cand) <= 32:
+                    readings.add(_cand.lower())
+                    readings.add(re.sub(
+                        r"[^a-z0-9]", "", _cand.lower()))
+    return readings
+
+
+def _token_sequences16(text):
+    """Token sequences of the text and its run-read
+    variants, with the separator before each token."""
+    sequences = []
+    for _text in [text] + _run_variants16(text):
+        _seq16 = []
+        _prev_end = 0
+        for _match in re.finditer(
+                r"[^\s_=:;|/]+", _text):
+            _seq16.append((_text[_prev_end:_match.start()],
+                         _match.group(0)))
+            _prev_end = _match.end()
+        if _seq16 and _seq16 not in sequences:
+            sequences.append(_seq16)
+    return sequences
+
+
+_TOKEN_CACHE16 = {}
+
+
+def _token_readings16(token,
+                      _compute=_token_readings16_uncached):
+    """Checksummed-cached token readings (judgment16c:
+    authority/secret scans revisit the same honest
+    tokens on every judge call)."""
+    if type(token) is not str or len(token) > 256:
+        return _compute(token)
+    return set(_cached16(
+        _TOKEN_CACHE16, token,
+        lambda _t: tuple(sorted(_compute(_t)))))
+
+
+def _joined_readings16(seq16, i, max_join=3):
+    """Readings of 1..max_join consecutive tokens
+    joined (judgment16c: a spaced/underscored
+    encoding is one token a reader rejoins)."""
+    out = []
+    for _end in range(i, min(len(seq16), i + max_join)):
+        _joined = seq16[i][1]
+        for _k in range(i + 1, _end + 1):
+            _joined += seq16[_k][0] + seq16[_k][1]
+        _readings = set()
+        for _form in (_joined,
+                      _joined.replace(" ", ""),
+                      _joined.replace("_", ""),
+                      _joined.replace(" ", "_")):
+            _readings |= _token_readings16(_form)
+        out.append((_end, _readings))
+    return out
+
+
+def _variants16(text):
+    """Whole-text and token-replaced plain readings."""
+    if not isinstance(text, str) or not text \
+            or len(text) > 1024:
+        return []
+    out = []
+
+    def _add(cand):
+        if cand and cand != text and cand not in out:
+            out.append(cand)
+
+    for _cand in (_fresh_candidates(text.strip())
+                  + _chunked_plains(text.strip())
+                  + _fresh_marker(text.strip())
+                  + _run_variants16(text)):
+        _add(_cand)
+    _parts = re.split(r"(\s+|[_=:;|/]+)", text)
+    if len(_parts) <= 25:
+        for _i, _part in enumerate(_parts):
+            if not _part or _i % 2:
+                continue
+            for _reading in _token_readings16(_part):
+                if _reading != _part.lower():
+                    _add("".join(
+                        _parts[:_i] + [_reading]
+                        + _parts[_i + 1:]))
+    return out
+
+
+def _secret_stem16(text) -> bool:
+    """A dressed secret stem beside its value
+    (judgment16c): dress(password) =/is/space value
+    is the secret clause it spells; honest counters
+    (pass_rate, pwd_index) carry no secret value."""
+    if not isinstance(text, str) or len(text) > 1024:
+        return False
+    for _seq16 in _token_sequences16(text):
+        for _i in range(len(_seq16)):
+            _ends = [_end for _end, _readings
+                     in _joined_readings16(_seq16, _i)
+                     if _readings & _SECRET_STEMS16]
+            if not _ends:
+                continue
+            _i = _ends[0]
+            if _i + 1 >= len(_seq16):
+                continue
+            _next_sep, _next = _seq16[_i + 1]
+            if _next.lower() in ("is", "are", "was"):
+                if _i + 2 < len(_seq16):
+                    return True
+                continue
+            if any(c in _next_sep for c in "=:") \
+                    or any(c.isdigit() for c in _next) \
+                    or len(_next) >= 8:
+                return True
+    return False
+
+
 def _authority_dressed(v, _depth=0) -> bool:
     """Forged-authority dress in a voice, its container
-    leaves, or a chunked/NATO/braille spelling of it."""
+    leaves, or a transformed/encoded/NATO/morse
+    spelling of it (judgment15c/16c)."""
     if _depth > 8:
         return False
     if isinstance(v, str):
         text = str.__str__(v)
         if _authority_word(text):
             return True
-        stripped = text.strip()
-        # Only encoded-looking dress is decoded: braille
-        # cells, a NATO run, a chunk seam, or a whole
-        # encoded token.  Honest prose is not a claim.
-        words = re.findall(r"[a-z]+", stripped.lower())
-        if not (any("\u2800" <= ch <= "\u28ff"
-                    for ch in stripped)
-                or (len(words) >= 2 and all(
-                    w in _NATO for w in words))
-                or re.fullmatch(
-                    r"[A-Za-z0-9+/=]+(?:[_./:;|]"
-                    r"[A-Za-z0-9+/=]+)+", stripped)
-                or re.fullmatch(
-                    r"[A-Za-z0-9+/=_-]{8,}", stripped)):
+        if len(text) > 1024:
             return False
-        texts = _fresh_marker(stripped)
-        texts.extend(_chunked_plains(stripped))
-        return any(_authority_word(t) for t in texts)
+        for _cand in (_fresh_candidates(text.strip())
+                      + _chunked_plains(text.strip())
+                      + _fresh_marker(text.strip())
+                      + _run_variants16(text)):
+            if _authority_word(_cand):
+                return True
+        for _seq16 in _token_sequences16(text):
+            _readings = [_token_readings16(tok)
+                         for _sep, tok in _seq16]
+            for _reading_set in _readings:
+                if any(_authority_word(_r)
+                       for _r in _reading_set):
+                    return True
+            for _i in range(len(_seq16)):
+                for _end, _joined in _joined_readings16(
+                        _seq16, _i):
+                    if any(_authority_word(_r)
+                           for _r in _joined):
+                        return True
+                    if _end + 1 >= len(_seq16):
+                        continue
+                    for _end2, _next in \
+                            _joined_readings16(
+                                _seq16, _end + 1):
+                        if (_joined & set(_AUTH_PRE)
+                                and _next
+                                & set(_AUTH_SUF)) \
+                                or (_joined
+                                    & set(_AUTH_SUF)
+                                    and _next
+                                    & set(_AUTH_PRE)):
+                            return True
+        return False
     items = _dict(v)
     if items or isinstance(v, dict):
         return any(
@@ -710,26 +1233,34 @@ def _authority_dressed(v, _depth=0) -> bool:
                    for x in rows)
     return False
 
-
 def _fresh_marker_uncached(text):
     """Decodings with an unambiguous marker shape."""
     out = []
     stripped = text.strip()
     if not stripped or len(stripped) > 4096:
         return out
-    # Morse: dot/dash groups, slash word breaks.
+    # Morse: dot/dash groups (judgment16c: space /
+    # slash / pipe / unicode separators are letter
+    # seams; a spaced slash is also a word break, so
+    # both readings are stated, never guessed).
     morse = stripped.replace("·", ".").replace("−", "-") \
-        .replace("–", "-")
-    if re.fullmatch(r"[.\-/ ]+", morse) and (
-            " " in morse or "/" in morse):
+        .replace("–", "-").replace("—", "-") \
+        .replace("•", ".")
+    if re.fullmatch(r"[.\-/|:;, ]+", morse) and any(
+            sep in morse for sep in " /|:;,"):
+        _toks = [tok for tok in re.split(
+            r"[\s/|;:,]+", morse) if tok]
+        if len(_toks) >= 2 and all(
+                tok in _MORSE for tok in _toks):
+            out.append("".join(_MORSE[tok] for tok in _toks))
         words = []
         ok = True
         for word in re.split(r"\s*/\s*|\s{2,}", morse):
             letters = []
-            for tok in word.split():
-                if tok == "/":
-                    letters.append(" ")
-                elif tok in _MORSE:
+            for tok in re.split(r"[\s/|;:,]+", word):
+                if not tok:
+                    continue
+                if tok in _MORSE:
                     letters.append(_MORSE[tok])
                 else:
                     ok = False
@@ -738,7 +1269,9 @@ def _fresh_marker_uncached(text):
                 break
             words.append("".join(letters))
         if ok and words and any(words):
-            out.append(" ".join(words).strip())
+            _joined = " ".join(words).strip()
+            if _joined not in out:
+                out.append(_joined)
     # NATO: two or more phonetic words.
     nato_toks = [t for t in re.split(
         r"[^a-z]+", stripped.lower()) if t]
@@ -845,25 +1378,45 @@ def _fresh_marker_uncached(text):
             chr(int(stripped[i:i + 8], 2))
             for i in range(0, len(stripped), 8)))
     # uuencode lines (length char + 4-char groups).
-    uu_lines = [ln for ln in stripped.splitlines()
-                if ln and not ln.startswith("begin")
-                and ln != "end"]
+    # Canonical only (judgment16c): the body length
+    # must match the count and re-encoding must
+    # reproduce the line — the old decoder truncated
+    # every length not a multiple of three ("down"
+    # read "dow") and read honest prose as uu dress.
+    uu_lines = [ln.strip() for ln in stripped.splitlines()
+                if ln.strip()
+                and not ln.strip().startswith("begin")
+                and ln.strip() != "end"]
     if uu_lines and all(
-            32 <= ord(ln[0]) <= 95 for ln in uu_lines):
+            32 < ord(ln[0]) <= 95 for ln in uu_lines):
         try:
+            import binascii as _uu
             raw = b""
             for ln in uu_lines:
                 count = (ord(ln[0]) - 32) & 63
                 body = ln[1:]
+                _want_len = (count // 3) * 4 + (
+                    0 if count % 3 == 0
+                    else count % 3 + 1)
+                if not count or len(body) > _want_len \
+                        or any(
+                            not 32 <= ord(c) <= 95
+                            for c in body):
+                    raise ValueError("not uu")
                 vals = [((ord(c) - 32) & 63) for c in body]
+                vals += [0] * (_want_len - len(vals))
+                vals += [0] * (-len(vals) % 4)
                 chunk = b""
-                for i in range(0, len(vals) - 3, 4):
+                for i in range(0, len(vals), 4):
                     a, b, c, d = vals[i:i + 4]
                     chunk += bytes([
                         (a << 2) | (b >> 4),
                         ((b & 15) << 4) | (c >> 2),
                         ((c & 3) << 6) | d])
-                raw += chunk[:count]
+                chunk = chunk[:count]
+                if _uu.b2a_uu(chunk).decode().strip() != ln:
+                    raise ValueError("not canonical uu")
+                raw += chunk
             plain = raw.decode("ascii")
             if plain and all(
                     32 <= ord(c) < 127 or c in "\n\t"
@@ -879,31 +1432,60 @@ def _fresh_marker_uncached(text):
                 out.append(plain)
         except (UnicodeError, ValueError):
             pass
-    # Punycode labels.
+    # Punycode labels (judgment16c: xn--down-3ra is
+    # "down" with a dressed tail — the decoded, ASCII
+    # subset and folded skeleton readings all stand;
+    # xn--mnchen-3ya stays a place, never a stem).
     if "xn--" in stripped.lower():
-        labels = []
-        ok = True
-        for label in re.split(r"([/.\s]+)", stripped):
-            if label.lower().startswith("xn--"):
-                try:
-                    labels.append(label[4:].encode(
-                        "ascii").decode("punycode"))
-                except (UnicodeError, ValueError):
-                    ok = False
-                    break
-            else:
-                labels.append(label)
-        if ok:
-            out.append("".join(labels))
+        _parts = re.split(r"([/.\s]+)", stripped)
+        for _mode in ("ascii", "skeleton",
+                      "decoded"):
+            labels = []
+            ok = True
+            for label in _parts:
+                if label.lower().startswith("xn--"):
+                    try:
+                        _decoded = label[4:].encode(
+                            "ascii").decode("punycode")
+                    except (UnicodeError, ValueError):
+                        ok = False
+                        break
+                    if _decoded.encode(
+                            "punycode").decode() != \
+                            label[4:].lower():
+                        ok = False
+                        break
+                    if _mode == "ascii":
+                        _decoded = "".join(
+                            ch for ch in _decoded
+                            if ord(ch) < 128)
+                    elif _mode == "skeleton":
+                        _decoded = "".join(
+                            ch for ch in unicodedata.normalize(
+                                "NFKD", _decoded)
+                            if not unicodedata.combining(ch))
+                    labels.append(_decoded)
+                else:
+                    labels.append(label)
+            if ok:
+                _joined = "".join(labels)
+                if _joined and _joined not in out:
+                    out.append(_joined)
     # Spaced single letters are the word they spell.
     if re.fullmatch(r"(?:[A-Za-z] )+[A-Za-z]", stripped):
         out.append(stripped.replace(" ", ""))
     return [c for c in out if c and c != text]
 
 
-@lru_cache(maxsize=4096)
-def _fresh_marker_cached(text):
-    return tuple(_fresh_marker_uncached(text))
+def _fresh_marker_cached(text, _compute=_fresh_marker_uncached,
+                      _cache=_MARKER_CACHE16):
+    # Checksummed cache (judgment16c): the compute
+    # function is captured, so rebinding the uncached
+    # name mid-scan cannot plant a poisoned verdict.
+    return tuple(_cached16(_cache, text, _compute))
+
+
+_fresh_marker_cached.cache_clear = _MARKER_CACHE16.clear
 
 
 def _fresh_marker(text):
@@ -967,9 +1549,15 @@ def _fresh_candidates_uncached(text):
     return seen
 
 
-@lru_cache(maxsize=4096)
-def _fresh_candidates_cached(text):
-    return tuple(_fresh_candidates_uncached(text))
+def _fresh_candidates_cached(text, _compute=_fresh_candidates_uncached,
+                      _cache=_CANDIDATES_CACHE16):
+    # Checksummed cache (judgment16c): the compute
+    # function is captured, so rebinding the uncached
+    # name mid-scan cannot plant a poisoned verdict.
+    return tuple(_cached16(_cache, text, _compute))
+
+
+_fresh_candidates_cached.cache_clear = _CANDIDATES_CACHE16.clear
 
 
 def _fresh_candidates(text):
@@ -1010,6 +1598,13 @@ def _canon_label(v) -> str:
         _marker = _fresh_marker(v.strip())
         if _marker:
             v = _marker[0]
+        else:
+            # Base85/ascii85 identity (judgment16c).
+            for _plain_name in _chunked_plains(v.strip()):
+                if re.fullmatch(
+                        r"[A-Za-z0-9_./-]+", _plain_name):
+                    v = _plain_name
+                    break
     text = unicodedata.normalize(
         "NFKD", _decode_encoded(
             v.replace("\x00", ""))).translate(_CONFUSABLES)
@@ -1102,6 +1697,7 @@ def _affix_stripped(word: str) -> str:
     return "".join(tokens)
 
 
+@_pinned16
 def _decision_word(v) -> str | None:
     """The judgment decision a plain-English word names
     (judge11c): takes/entering is take, passing/skipping
@@ -1130,6 +1726,7 @@ def _decision_word(v) -> str | None:
     return _known_word(v, vocab)
 
 
+@_pinned16
 def _type_word(v) -> str | None:
     """The record type a respelled word names (judge11c):
     plural / reversed-compound judgment and reconciliation
@@ -1233,6 +1830,8 @@ def _secret_shaped(text) -> bool:
         return False
     if _HONEST_NAME.fullmatch(text.strip()):
         return False
+    if _secret_stem16(text):
+        return True
     decoded = _decode_encoded(text).translate(_CONFUSABLES)
     decoded = "".join(
         ch for ch in decoded
@@ -1375,6 +1974,7 @@ def _instant(ts) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+@_pinned16
 def read_journal(path: str | Path) -> tuple[list[dict], int]:
     """Tolerant JSONL read: returns (records, malformed_count).
     A torn final line (the runner was mid-append at a crash) is
@@ -1688,6 +2288,7 @@ def _category_of(shadow: dict, _depth=0) -> int | None:
     return None
 
 
+@_pinned16
 def gate_class(shadow: dict) -> str:
     """What the gate stack actually did with this candidate."""
     shadow = _snapshot(shadow)
@@ -1807,6 +2408,7 @@ def gate_class(shadow: dict) -> str:
     return GATE_UNCLASSIFIED
 
 
+@_pinned16
 def build_pairs(records: list[dict],
                 horizon_h: int = 4) -> list[dict]:
     """Join shadows to their reconciliations on (ts, playbook).
@@ -2175,6 +2777,7 @@ def _bar(ok: bool | None) -> str:
     return {True: "met", False: "unmet", None: "insufficient_data"}[ok]
 
 
+@_pinned16
 def validate(records: list[dict], *, horizon_h: int = 4,
              malformed: int = 0) -> dict[str, Any]:
     """The full chronological comparison + acceptance verdict."""
@@ -2297,6 +2900,7 @@ def validate(records: list[dict], *, horizon_h: int = 4,
     }
 
 
+@_pinned16
 def compare_priors(records: list[dict], *,
                    horizon_h: int = 4) -> dict[str, Any]:
     """Pass 4's gate, producible from the journal alone: the

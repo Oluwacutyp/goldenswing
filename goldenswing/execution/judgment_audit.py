@@ -19,10 +19,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import html
 import math
 import re
+import sys
 import unicodedata
+from functools import wraps
 
 #: Forward horizons (hours) at which a shadow judgment is reconciled.
 HORIZONS_H: tuple[int, ...] = (1, 4)
@@ -56,6 +59,165 @@ CONFIDENCE_BANDS: tuple[tuple[float, float], ...] = (
 MIN_STOP_DIST_PRICE_FRAC = 0.0001
 MIN_STOP_DIST_ATR_FRAC = 0.02
 
+# Callback pin/restore + checksummed caches (judgment16c):
+# a generator/custom-iterable/descriptor callback
+# rebinding the judges/vocab or planting a cache entry
+# mid-scan minted the verdict that followed and poisoned
+# every later judge.  Pin before any callback zone,
+# restore right after each zone and at judge exit;
+# cache entries are key-bound checksummed, so a plain
+# planted verdict recomputes whole.
+_PIN_NAMES16 = (
+    "_TOKEN_CACHE16",
+    "HORIZONS_H", "MISSED_MOVE_ATR",
+    "CONFIDENCE_BANDS", "MIN_STOP_DIST_PRICE_FRAC",
+    "MIN_STOP_DIST_ATR_FRAC", "_R_MAX", "_PRICE_MAX",
+    "_CONFUSABLES", "_SLOT_SYNONYMS", "_AUTH16",
+    "_exact_f", "_exact_count", "_canon_key",
+    "_slot_fields", "_clean_slot", "_slot_ok",
+    "degenerate_stop", "forward_outcome", "band_for",
+    "calibration_add", "calibration_view",
+    "missed_opportunity", "_readings16", "_variants16",
+    "_token_readings16", "_unwrap_slot_value", "_dict")
+_PIN_STACK16 = []
+_CHUNKED_CACHE16: dict = {}
+_MARKER_CACHE16: dict = {}
+_CANDIDATES_CACHE16: dict = {}
+
+
+def _pin16():
+    if _PIN_STACK16:
+        return None
+    saved = {}
+    for _name in _PIN_NAMES16:
+        if _name in globals():
+            _value = globals()[_name]
+            _copy = (dict(_value) if type(_value) is dict
+                     else set(_value)
+                     if type(_value) is set
+                     else list(_value)
+                     if type(_value) is list else None)
+            saved[_name] = (_value, _copy)
+    _PIN_STACK16.append(saved)
+    return saved
+
+
+def _apply_pin16(saved):
+    _tampered = False
+    for _name, (_value, _copy) in saved.items():
+        if globals().get(_name) is not _value:
+            _tampered = True
+            globals()[_name] = _value
+        if _copy is not None and _value != _copy:
+            _tampered = True
+            if type(_value) is list:
+                _value[:] = _copy
+            else:
+                _value.clear()
+                _value.update(_copy)
+    if _tampered:
+        for _name, (_value, _copy) in saved.items():
+            _clear = getattr(_value, "cache_clear", None)
+            if callable(_clear):
+                try:
+                    _clear()
+                except Exception:  # noqa: BLE001, S110
+                    pass
+
+
+def _restore16(saved):
+    if saved is None:
+        _restore_current16()
+        return
+    _apply_pin16(saved)
+    for _i in range(len(_PIN_STACK16) - 1, -1, -1):
+        if _PIN_STACK16[_i] is saved:
+            del _PIN_STACK16[_i]
+            break
+
+
+def _restore_current16():
+    if _PIN_STACK16:
+        _apply_pin16(_PIN_STACK16[-1])
+
+
+def _pinned16(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        _pin = _pin16()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _restore16(_pin)
+
+    return wrapper
+
+
+def _numpy_plain16(v):
+    """Plain value of an exact numpy scalar (judgment16c):
+    identity-checked against the loaded numpy module, so
+    a spoofed module/name pair never runs item(); a
+    lying subclass is not the exact type and refuses
+    (stored-value paths still read float/str dress)."""
+    _cls = type(v)
+    if _cls.__module__ != "numpy":
+        return None
+    _module = sys.modules.get("numpy")
+    if _module is None or getattr(
+            _module, _cls.__name__, None) is not _cls:
+        return None
+    if _cls.__name__ not in (
+            "float16", "float32", "float64", "longdouble",
+            "int8", "int16", "int32", "int64", "uint8",
+            "uint16", "uint32", "uint64", "bool_", "str_",
+            "bytes_", "ndarray"):
+        return None
+    try:
+        if _cls.__name__ == "ndarray" and v.size != 1:
+            return None
+        _item = v.item()
+    except Exception:  # noqa: BLE001 - unreadable scalar
+        return None
+    if type(_item) in (bool, int, float, str, bytes):
+        return _item
+    if type(_item).__module__ == "numpy" and type(
+            _item).__name__ in ("longdouble",):
+        try:
+            return float(_item)
+        except (OverflowError, ValueError):
+            return None
+    return None
+
+
+def _cache_entry16(key, value):
+    _value = tuple(value)
+    return (_value, hashlib.blake2b(
+        repr(key).encode() + repr(_value).encode(),
+        digest_size=16).digest())
+
+
+def _cached16(cache, key, compute):
+    try:
+        _entry = cache.get(key)
+    except Exception:  # noqa: BLE001 - hostile cache
+        _entry = None
+    if type(_entry) is tuple and len(_entry) == 2 \
+            and type(_entry[0]) is tuple \
+            and _entry[1] == hashlib.blake2b(
+                repr(key).encode()
+                + repr(_entry[0]).encode(),
+                digest_size=16).digest():
+        return list(_entry[0])
+    _value = compute(key)
+    try:
+        if len(cache) >= 4096:
+            cache.clear()
+        cache[key] = _cache_entry16(key, _value)
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return list(_value)
+
+
 
 def _exact_f(value):
     """A real measured number: exact int/float/Decimal,
@@ -76,6 +238,11 @@ def _exact_f(value):
             return float(value)
         except OverflowError:
             return None
+    _plain16 = _numpy_plain16(value)
+    if _plain16 is not None:
+        return float(_plain16) if type(_plain16) in (
+            int, float) and math.isfinite(
+                float(_plain16)) else None
     if isinstance(value, bool) \
             or not isinstance(value, (int, float)):
         return None
@@ -183,6 +350,488 @@ _CONFUSABLES = str.maketrans({
 })
 
 
+
+# Births readings (judgment16c): uu/morse/punycode/
+# reversed/atbash/caesar/base85/ascii85/rot13 dress is
+# the word a reader decodes.  Marker encodings fold
+# anywhere; ambiguous transforms are read only
+# against known vocabulary by callers.
+_AUTH16 = ("official", "verified", "genuine", "actual",
+           "approved", "validated", "attested",
+           "endorsed", "sanctioned", "legitimate",
+           "legit", "officially", "authorised",
+           "authorized")
+_MORSE16 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "-----": "0",
+    ".----": "1", "..---": "2", "...--": "3",
+    "....-": "4", ".....": "5", "-....": "6",
+    "--...": "7", "---..": "8", "----.": "9",
+    "-..-.": "/", "..--.-": "_", ".-.-.-": "."}
+_NATO16 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "slash": "/",
+    "underscore": "_", "period": ".", "dot": ".",
+    "hyphen": "-", "space": " "}
+_BRAILLE16 = {
+    "\u2801": "a", "\u2803": "b", "\u2809": "c",
+    "\u2819": "d", "\u2811": "e", "\u280b": "f",
+    "\u281b": "g", "\u2813": "h", "\u280a": "i",
+    "\u281a": "j", "\u2805": "k", "\u2807": "l",
+    "\u280d": "m", "\u281d": "n", "\u2815": "o",
+    "\u280f": "p", "\u281f": "q", "\u2817": "r",
+    "\u280e": "s", "\u281e": "t", "\u2825": "u",
+    "\u2827": "v", "\u283a": "w", "\u282d": "x",
+    "\u283d": "y", "\u2835": "z", "\u280c": "/",
+    "\u2838": "_", "\u2828": "."}
+_SECRET_STEMS16 = frozenset({
+    "password", "passwd", "passphrase", "passcode",
+    "pwd", "pass", "secret", "credential", "mnemonic"})
+
+
+def _readings16(text):
+    """Plain readings of one dressed token/text."""
+    if not isinstance(text, str):
+        return []
+    stripped = str.__str__(text).strip()
+    if not stripped or len(stripped) > 4096:
+        return []
+    out = []
+
+    def _add(cand):
+        if cand and cand != stripped and cand not in out \
+                and all(32 <= ord(c) < 127 or c in "\n\t"
+                        for c in cand):
+            out.append(cand)
+
+    # Canonical encodings: hex/b64/b32/b32hex/b85/a85,
+    # framed and space/seam chunked.
+    _bodies = {stripped, stripped.replace(" ", ""),
+               re.sub(r"[_./:;|]", "", stripped)}
+    if stripped.startswith("<~") \
+            and stripped.endswith("~>"):
+        _bodies.add(stripped[2:-2].replace(" ", ""))
+    for _body in _bodies:
+        if not 2 <= len(_body) <= 4096:
+            continue
+        _raws = []
+        if len(_body) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", _body):
+            _raw = bytes.fromhex(_body)
+            if _raw.hex() == _body.lower():
+                _raws.append(_raw)
+        _core = _body.rstrip("=")
+        if len(_core) >= 4 and len(_core) % 4 != 1 \
+                and re.fullmatch(r"[A-Za-z0-9+/=_-]+",
+                                 _body):
+            try:
+                _raw = base64.b64decode(
+                    _core.translate(str.maketrans(
+                        "-_", "+/"))
+                    + "=" * (-len(_core) % 4),
+                    validate=True)
+            except Exception:  # noqa: BLE001
+                _raw = None
+            if _raw is not None and _body in (
+                    base64.b64encode(_raw).decode(),
+                    base64.b64encode(_raw).decode()
+                    .rstrip("="),
+                    base64.urlsafe_b64encode(_raw).decode(),
+                    base64.urlsafe_b64encode(_raw).decode()
+                    .rstrip("=")):
+                _raws.append(_raw)
+        _upper = _body.upper().rstrip("=")
+        if len(_upper) >= 5 and len(_upper) % 8 in (
+                0, 2, 4, 5, 7):
+            for _dec, _enc, _alpha in (
+                    (base64.b32decode, base64.b32encode,
+                     r"[A-Z2-7]+"),
+                    (base64.b32hexdecode,
+                     base64.b32hexencode, r"[0-9A-V]+")):
+                if not re.fullmatch(_alpha, _upper):
+                    continue
+                try:
+                    _raw = _dec(_upper + "=" * (
+                        -len(_upper) % 8))
+                except Exception:  # noqa: BLE001, S112
+                    continue
+                if _body.upper() in (
+                        _enc(_raw).decode(),
+                        _enc(_raw).decode().rstrip("=")):
+                    _raws.append(_raw)
+        if len(_body) % 5 != 1:
+            for _dec, _enc in (
+                    (base64.b85decode, base64.b85encode),
+                    (base64.a85decode, base64.a85encode)):
+                try:
+                    _raw = _dec(_body.encode())
+                except Exception:  # noqa: BLE001, S112
+                    continue
+                if _enc(_raw).decode() == _body:
+                    _raws.append(_raw)
+        for _raw in _raws:
+            try:
+                _add(_raw.decode("ascii"))
+            except UnicodeDecodeError:
+                pass
+    # uuencode, canonical lines only.
+    _lines = [ln.strip() for ln in stripped.splitlines()
+              if ln.strip()
+              and not ln.strip().startswith("begin")
+              and ln.strip() != "end"]
+    if _lines and all(32 < ord(ln[0]) <= 95
+                      for ln in _lines):
+        try:
+            _raw = b""
+            for _ln in _lines:
+                _count = (ord(_ln[0]) - 32) & 63
+                _body = _ln[1:]
+                _want_len = (_count // 3) * 4 + (
+                    0 if _count % 3 == 0
+                    else _count % 3 + 1)
+                if not _count or len(_body) > _want_len \
+                        or any(
+                            not 32 <= ord(c) <= 95
+                            for c in _body):
+                    raise ValueError("not uu")
+                _vals = [(ord(c) - 32) & 63 for c in _body]
+                _vals += [0] * (_want_len - len(_vals))
+                _vals += [0] * (-len(_vals) % 4)
+                _chunk = b""
+                for _i in range(0, len(_vals), 4):
+                    _a, _b, _c, _d = _vals[_i:_i + 4]
+                    _chunk += bytes([
+                        (_a << 2) | (_b >> 4),
+                        ((_b & 15) << 4) | (_c >> 2),
+                        ((_c & 3) << 6) | _d])
+                _chunk = _chunk[:_count]
+                if binascii.b2a_uu(_chunk).decode(
+                        ).strip() != _ln:
+                    raise ValueError("not canonical uu")
+                _raw += _chunk
+            _add(_raw.decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    # Morse, any separator dress; both letter-seam and
+    # word-break readings.
+    _morse = stripped.translate(str.maketrans(
+        "\u2212\u2013\u2014\u00b7\u2022", "---.."))
+    if re.fullmatch(r"[.\-/|:;, ]+", _morse) and any(
+            sep in _morse for sep in " /|:;,"):
+        _toks = [tok for tok in re.split(
+            r"[\s/|;:,]+", _morse) if tok]
+        if len(_toks) >= 2 and all(
+                tok in _MORSE16 for tok in _toks):
+            _add("".join(_MORSE16[tok] for tok in _toks))
+        _words = []
+        _ok = True
+        for _word in re.split(r"\s*/\s*|\s{2,}", _morse):
+            _letters = []
+            for _tok in re.split(r"[\s/|;:,]+", _word):
+                if not _tok:
+                    continue
+                if _tok in _MORSE16:
+                    _letters.append(_MORSE16[_tok])
+                else:
+                    _ok = False
+                    break
+            if not _ok:
+                break
+            _words.append("".join(_letters))
+        if _ok and _words and any(_words):
+            _add(" ".join(_words).strip())
+    # NATO / braille / punycode.
+    _toks = [tok for tok in re.split(
+        r"[^a-z]+", stripped.lower()) if tok]
+    if len(_toks) >= 2 and all(
+            tok in _NATO16 for tok in _toks):
+        _add("".join(_NATO16[tok] for tok in _toks))
+    if any("\u2800" <= ch <= "\u28ff" for ch in stripped):
+        _add("".join(_BRAILLE16.get(ch, ch)
+                     for ch in stripped
+                     if ch in _BRAILLE16 or ch == " "))
+    if "xn--" in stripped.lower():
+        _parts = re.split(r"([/.\s]+)", stripped)
+        for _mode in ("ascii", "skeleton",
+                      "decoded"):
+            _labels = []
+            _ok = True
+            for _label in _parts:
+                if _label.lower().startswith("xn--"):
+                    try:
+                        _decoded = _label[4:].encode(
+                            "ascii").decode("punycode")
+                    except (UnicodeError, ValueError):
+                        _ok = False
+                        break
+                    if _decoded.encode(
+                            "punycode").decode() != \
+                            _label[4:].lower():
+                        _ok = False
+                        break
+                    if _mode == "ascii":
+                        _decoded = "".join(
+                            ch for ch in _decoded
+                            if ord(ch) < 128)
+                    elif _mode == "skeleton":
+                        _decoded = "".join(
+                            ch for ch in
+                            unicodedata.normalize(
+                                "NFKD", _decoded)
+                            if not unicodedata.combining(
+                                ch))
+                    _labels.append(_decoded)
+                else:
+                    _labels.append(_label)
+            if _ok:
+                _add("".join(_labels))
+    # Ambiguous transforms: callers read these only
+    # against known vocabulary.
+    _add(stripped.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "nopqrstuvwxyzabcdefghijklm"
+        "NOPQRSTUVWXYZABCDEFGHIJKLM")))
+    _add(stripped[::-1])
+    _add(stripped.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "zyxwvutsrqponmlkjihgfedcba"
+        "ZYXWVUTSRQPONMLKJIHGFEDCBA")))
+    for _shift in range(1, 26):
+        if _shift == 13:
+            continue
+        _add("".join(
+            chr((ord(c) - 97 + _shift) % 26 + 97)
+            if "a" <= c <= "z" else
+            chr((ord(c) - 65 + _shift) % 26 + 65)
+            if "A" <= c <= "Z" else c
+            for c in stripped))
+    return out
+
+
+def _run_variants16(text):
+    """Text with morse/NATO/braille/punycode runs read
+    in place (judgment16c)."""
+    out = []
+
+    def _add(cand):
+        if cand and cand != text and cand not in out:
+            out.append(cand)
+
+    if any(c in text for c in ".-\u2212\u2013\u2014"
+           "\u00b7\u2022"):
+        def _morse_sub(match):
+            _toks = [tok.translate(str.maketrans(
+                "\u2212\u2013\u2014\u00b7\u2022",
+                "---.."))
+                for tok in re.split(
+                    r"[\s/|;:,]+", match.group(0)) if tok]
+            if len(_toks) >= 2 and all(
+                    tok in _MORSE16 for tok in _toks):
+                return "".join(
+                    _MORSE16[tok] for tok in _toks)
+            return match.group(0)
+
+        _add(re.sub(
+            r"[.\-\u2212\u2013\u2014\u00b7\u2022]+"
+            r"(?:[\s/|;:,]+"
+            r"[.\-\u2212\u2013\u2014\u00b7\u2022]+)+",
+            _morse_sub, text))
+    _toks = [(m.group(0), m.start(), m.end())
+             for m in re.finditer(r"[A-Za-z]+", text)]
+    _run = []
+    for _tok, _start, _end in _toks + [("", len(text),
+                                         len(text))]:
+        if _tok.lower() in _NATO16:
+            _run.append((_NATO16[_tok.lower()],
+                         _start, _end))
+            continue
+        if len(_run) >= 2:
+            _add(text[:_run[0][1]]
+                 + "".join(c for c, _, _ in _run)
+                 + text[_run[-1][2]:])
+        _run = []
+    if any("\u2800" <= ch <= "\u28ff" for ch in text):
+        _add("".join(_BRAILLE16.get(ch, ch) for ch in text))
+    if "xn--" in text.lower():
+        for _mode in ("ascii", "skeleton"):
+            def _puny_sub(match, _mode=_mode):
+                try:
+                    _decoded = match.group(0)[4:].encode(
+                        "ascii").decode("punycode")
+                except (UnicodeError, ValueError):
+                    return match.group(0)
+                if _mode == "ascii":
+                    return "".join(
+                        ch for ch in _decoded
+                        if ord(ch) < 128) or match.group(0)
+                return "".join(
+                    ch for ch in unicodedata.normalize(
+                        "NFKD", _decoded)
+                    if not unicodedata.combining(ch)) \
+                    or match.group(0)
+
+            _add(re.sub(r"(?i)xn--[a-z0-9-]+",
+                        _puny_sub, text))
+    return out
+
+
+def _token_readings16_uncached(token):
+    """Plain readings of one token, itself included.
+    A plain lowercase word only transforms (rot13 /
+    reverse / atbash / caesar / hex) -- the full birth
+    decoders run only on dressed shapes, so honest
+    prose tokens stay cheap (judgment16c)."""
+    readings = {token.lower(), re.sub(
+        r"[^a-z0-9]", "", token.lower())}
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", token):
+        return readings
+    _skel = re.sub(r"[^a-z]", "", token.lower())
+    if _skel and re.fullmatch(
+            r"[a-z]+(?:[ _][a-z]+)*", token):
+        if len(_skel) <= 16:
+            readings.add(_skel[::-1])
+            readings.add("".join(
+                chr(219 - ord(c)) for c in _skel))
+            for _shift in range(1, 26):
+                readings.add("".join(
+                    chr(97 + (ord(c) - 97 + _shift) % 26)
+                    for c in _skel))
+            if token.isalpha() and len(token) % 2 == 0 \
+                    and all(c in "0123456789abcdef"
+                            for c in token):
+                try:
+                    _raw = bytes.fromhex(token)
+                    _plain = _raw.decode()
+                    if _raw.hex() == token and \
+                            _plain.isprintable():
+                        readings.add(_plain.lower())
+                except Exception:  # noqa: BLE001, S110
+                    pass
+        return readings
+    if 2 <= len(token) <= 32:
+        for _form in (token, token + "=", token + "=="):
+            for _cand in _readings16(_form):
+                if len(_cand) <= 32:
+                    readings.add(_cand.lower())
+                    readings.add(re.sub(
+                        r"[^a-z0-9]", "", _cand.lower()))
+    return readings
+
+
+def _token_sequences16(text):
+    sequences = []
+    for _text in [text] + _run_variants16(text):
+        _seq16 = []
+        _prev_end = 0
+        for _match in re.finditer(r"[^\s_=:;|]+", _text):
+            _seq16.append((_text[_prev_end:_match.start()],
+                         _match.group(0)))
+            _prev_end = _match.end()
+        if _seq16 and _seq16 not in sequences:
+            sequences.append(_seq16)
+    return sequences
+
+
+_TOKEN_CACHE16 = {}
+
+
+def _token_readings16(token,
+                      _compute=_token_readings16_uncached):
+    """Checksummed-cached token readings (judgment16c:
+    authority/secret scans revisit the same honest
+    tokens on every judge call)."""
+    if type(token) is not str or len(token) > 256:
+        return _compute(token)
+    return set(_cached16(
+        _TOKEN_CACHE16, token,
+        lambda _t: tuple(sorted(_compute(_t)))))
+
+
+def _joined_readings16(seq16, i, max_join=3):
+    """Readings of 1..max_join consecutive tokens
+    joined (judgment16c: a spaced/underscored
+    encoding is one token a reader rejoins)."""
+    out = []
+    for _end in range(i, min(len(seq16), i + max_join)):
+        _joined = seq16[i][1]
+        for _k in range(i + 1, _end + 1):
+            _joined += seq16[_k][0] + seq16[_k][1]
+        _readings = set()
+        for _form in (_joined,
+                      _joined.replace(" ", ""),
+                      _joined.replace("_", ""),
+                      _joined.replace(" ", "_")):
+            _readings |= _token_readings16(_form)
+        out.append((_end, _readings))
+    return out
+
+
+def _variants16(text):
+    if not isinstance(text, str) or not text \
+            or len(text) > 1024:
+        return []
+    out = []
+
+    def _add(cand):
+        if cand and cand != text and cand not in out:
+            out.append(cand)
+
+    for _cand in _readings16(text.strip()) \
+            + _run_variants16(text):
+        _add(_cand)
+    _parts = re.split(r"(\s+|[_=:;|/]+)", text)
+    if len(_parts) <= 25:
+        for _i, _part in enumerate(_parts):
+            if not _part or _i % 2:
+                continue
+            for _reading in _token_readings16(_part):
+                if _reading != _part.lower():
+                    _add("".join(
+                        _parts[:_i] + [_reading]
+                        + _parts[_i + 1:]))
+    return out
+
+
+def _secret_stem16(text) -> bool:
+    if not isinstance(text, str) or len(text) > 1024:
+        return False
+    for _seq16 in _token_sequences16(text):
+        for _i in range(len(_seq16)):
+            _ends = [_end for _end, _readings
+                     in _joined_readings16(_seq16, _i)
+                     if _readings & _SECRET_STEMS16]
+            if not _ends:
+                continue
+            _i = _ends[0]
+            if _i + 1 >= len(_seq16):
+                continue
+            _next_sep, _next = _seq16[_i + 1]
+            if _next.lower() in ("is", "are", "was"):
+                if _i + 2 < len(_seq16):
+                    return True
+                continue
+            if any(c in _next_sep for c in "=:") \
+                    or any(c.isdigit() for c in _next) \
+                    or len(_next) >= 8:
+                return True
+    return False
+
+
 def _canon_key(value) -> str:
     """Slot/band identity: fullwidth and homoglyph
     respellings are the same key (judge9b: a fullwidth
@@ -191,6 +840,19 @@ def _canon_key(value) -> str:
     if not isinstance(value, str):
         return ""
     text = str.__str__(value).strip()
+    # Births identity (judgment16c): a dressed slot/
+    # band key is the key it encodes, read against the
+    # known slot/band vocabulary only.
+    _known16 = set(_SLOT_SYNONYMS) | {
+        "".join(ch for ch in f"{lo:.2f}-{hi:.2f}"
+                if ch.isalnum())
+        for lo, hi in CONFIDENCE_BANDS}
+    for _cand in _readings16(text) \
+            + _run_variants16(text):
+        _skel = "".join(
+            ch for ch in _cand.lower() if ch.isalnum())
+        if _skel in _known16:
+            return _skel
     # Encoded spellings are the key they encode (judge10b:
     # "%6e" carried a second count beside "n", an encoded
     # band split the bucket).
@@ -358,6 +1020,8 @@ def _unwrap_slot_value(value):
                         return None
             except Exception:  # noqa: BLE001 - unreadable
                 return None
+            finally:
+                _restore_current16()
             if len(rows) != 1:
                 return None
             value = rows[0]
@@ -384,17 +1048,65 @@ def _slot_fields(slot):
                     str.__str__(key).lower()) if t]
                 junk = {"x", "xx", "1", "2", "copy", "dup",
                         "twin", "alt", "extra", "second",
-                        # Forged authority twins (judge15a).
+                        # Forged authority twins
+                        # (judge15a/16c synonyms).
                         "official", "verified", "genuine",
                         "actual", "connected", "healthy",
                         "ok", "filled", "confirmed",
-                        "demo"}
+                        "demo", *_AUTH16}
                 core = [t for t in tokens if t not in junk]
                 if len(core) < len(tokens) and core:
                     twin = _SLOT_SYNONYMS.get(
                         _canon_key("_".join(core)))
                     if twin is not None:
                         return None
+                # Dressed authority twin (judgment16c):
+                # dress(approved)_hits / approved_
+                # dress(hits) is a second voice.
+                for _variant in [key] + _variants16(key):
+                    _vtoks = [t for t in re.split(
+                        r"[^a-z0-9]+",
+                        _variant.lower()) if t]
+                    _core = [t for t in _vtoks
+                             if t not in junk]
+                    if len(_core) < len(_vtoks) and _core \
+                            and _SLOT_SYNONYMS.get(
+                                _canon_key(
+                                    "_".join(_core))):
+                        return None
+                    _skel = "".join(_vtoks)
+                    for _auth in _AUTH16:
+                        for _field in _SLOT_SYNONYMS:
+                            if _skel in (
+                                    _auth + _field,
+                                    _field + _auth):
+                                return None
+                # Joined-token authority twin: a spaced/
+                # underscored encoding beside the field.
+                for _seq16 in _token_sequences16(key):
+                    _readings = [
+                        _token_readings16(tok)
+                        for _sep, tok in _seq16]
+                    for _i in range(len(_seq16)):
+                        for _end, _joined in \
+                                _joined_readings16(
+                                    _seq16, _i):
+                            if _end + 1 >= len(_seq16):
+                                continue
+                            for _end2, _next in \
+                                    _joined_readings16(
+                                        _seq16, _end + 1):
+                                if (_joined
+                                        & set(_AUTH16)
+                                        and _next
+                                        & set(
+                                            _SLOT_SYNONYMS)) \
+                                        or (_joined
+                                            & set(
+                                                _SLOT_SYNONYMS)
+                                            and _next
+                                            & set(_AUTH16)):
+                                    return None
             continue
         if canon in fields:
             return None
@@ -402,10 +1114,25 @@ def _slot_fields(slot):
     return fields
 
 
-def _clean_slot(slot):
-    """Exact slot values, or None when impossible."""
+def _clean_slot(slot, _depth=0):
+    """Exact slot values, or None when impossible.
+    A callback mutating the slot mid-scan (judgment16c)
+    states its appended voice to the judge: re-clean
+    the mutated slot whole, never the first reading."""
+    _before = list(_dict(slot).items())
     if not _slot_ok(slot):
         return None
+    _after = list(_dict(slot).items())
+    if _depth == 0 and (
+            len(_after) != len(_before) or any(
+                _a[0] is not _b[0] and _a[0] != _b[0]
+                or (_a[1] is not _b[1]
+                    and not (type(_a[1]) is type(_b[1])
+                             and type(_a[1]) in (
+                                 str, int, float, bool)
+                             and _a[1] == _b[1]))
+                for _a, _b in zip(_after, _before))):
+        return _clean_slot(slot, _depth + 1)
     fields = _slot_fields(slot) or {}
     return {
         "n": _exact_count(fields.get("n")),
@@ -418,6 +1145,7 @@ def _clean_slot(slot):
     }
 
 
+@_pinned16
 def degenerate_stop(entry: float, stop: float,
                     atr: float | None = None) -> str | None:
     """The floor a stop distance breaches — ``"price_frac"`` or
@@ -460,6 +1188,7 @@ def degenerate_stop(entry: float, stop: float,
     return None
 
 
+@_pinned16
 def forward_outcome(direction: int, entry_price: float,
                     exit_price: float, atr: float) -> dict:
     """What actually happened after a judgment, in price and ATR.
@@ -505,6 +1234,7 @@ def forward_outcome(direction: int, entry_price: float,
             "hit": move_x > 0}
 
 
+@_pinned16
 def band_for(confidence: float) -> str:
     """The calibration band, or ``"invalid"`` — a degenerate
     confidence (NaN/inf/bool/string/out of [0, 1]) is never
@@ -580,6 +1310,7 @@ def _slot_ok(slot) -> bool:
                        or (hits == 0 and sum_real > 0)))
 
 
+@_pinned16
 def calibration_add(buckets: dict, *, confidence: float,
                     expected_r: float | None,
                     realized_r: float) -> dict:
@@ -623,6 +1354,13 @@ def calibration_add(buckets: dict, *, confidence: float,
         # A fold past the count cap made the whole bucket
         # unreadable in the view (judge4b): refuse the fold.
         return buckets
+    # A respelled band appended mid-scan (judgment16c)
+    # splits the bucket exactly as a standing one does.
+    if any(isinstance(k, str)
+           and _canon_key(k) == _band_canon
+           and str.__str__(k) != band
+           for k in dict.keys(buckets)):
+        return buckets
     new_realized = slot["sum_realized_r"] + realized
     new_expected = (slot["sum_expected_r"] + expected
                     if expected is not None
@@ -644,7 +1382,12 @@ def calibration_add(buckets: dict, *, confidence: float,
     return buckets
 
 
+@_pinned16
 def calibration_view(buckets: dict) -> dict:
+    return _calibration_view16(buckets, 0)
+
+
+def _calibration_view16(buckets, _depth) -> dict:
     """The readable form: per band, count, hit rate, and the gap
     between what the core expected and what it got.  Corrupt
     or unknown-band slots are skipped, never averaged in."""
@@ -655,6 +1398,8 @@ def calibration_view(buckets: dict) -> dict:
                                 ChainMap)) \
             or len(buckets) > 1000:
         return out
+    _buckets_original16 = buckets
+    _buckets_before = list(_dict(buckets).keys())
     buckets = _dict(buckets)
     known = {f"{lo:.2f}-{hi:.2f}" for lo, hi in CONFIDENCE_BANDS}
     _known_by_canon = {_canon_key(b): b for b in known}
@@ -697,7 +1442,9 @@ def calibration_view(buckets: dict) -> dict:
                 "x", "xx", "copy", "dup", "twin"):
             _tokens = _tokens[:-1]
         band = _known_by_canon.get(
-            _canon_key("_".join(_tokens)), band)
+            _canon_key(band),
+            _known_by_canon.get(
+                _canon_key("_".join(_tokens)), band))
         if band not in known or slot is None \
                 or _canon_key(band) in _dup_bands:
             continue
@@ -718,9 +1465,17 @@ def calibration_view(buckets: dict) -> dict:
                 slot["sum_expected_r"] / en if en else None),
             "mean_realized_r_exact": slot["sum_realized_r"] / n,
         }
+    # Buckets mutated mid-scan (judgment16c): the
+    # appended band voice judges too, whole.
+    if _depth == 0 and list(_dict(
+            _buckets_original16).keys()) != \
+            _buckets_before:
+        return _calibration_view16(
+            _buckets_original16, _depth + 1)
     return out
 
 
+@_pinned16
 def missed_opportunity(*, bar_open: float, bar_close: float,
                        atr: float, evaluated: bool) -> dict | None:
     """A material H1 move the desk never even evaluated.
@@ -732,6 +1487,9 @@ def missed_opportunity(*, bar_open: float, bar_close: float,
     including a non-bool ``evaluated`` — are no record: the
     detector never claims a miss on numbers that are not
     numbers."""
+    _evaluated16 = _numpy_plain16(evaluated)
+    if _evaluated16 is not None:
+        evaluated = _evaluated16
     if evaluated is not False:
         return None
     open_f = _exact_f(bar_open)

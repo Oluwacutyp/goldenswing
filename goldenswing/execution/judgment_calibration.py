@@ -227,10 +227,675 @@ def _exact_str(v):
     return str.__str__(v) if isinstance(v, str) else None
 
 
+# ------------------------------------------- births (judgment16b)
+#: Authority synonyms (the feed16a/_dissent set): a claim
+#: dressed in any of these beside a load-bearing stem is
+#: forged authority — dissenting refuses, agreeing stands
+#: beside an honest claim, and it never mints one.
+_AUTH16 = frozenset({
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic", "approved",
+    "validated", "authorised", "authorized", "attested",
+    "endorsed", "sanctioned", "legitimate", "legit",
+    "officially"})
+_NATO16 = dict(zip(
+    ["alfa", "bravo", "charlie", "delta", "echo",
+     "foxtrot", "golf", "hotel", "india", "juliett",
+     "kilo", "lima", "mike", "november", "oscar", "papa",
+     "quebec", "romeo", "sierra", "tango", "uniform",
+     "victor", "whisky", "xray", "yankee", "zulu"],
+    "abcdefghijklmnopqrstuvwxyz"))
+_NATO16.update({"alpha": "a", "whiskey": "w",
+                "juliet": "j", "zero": "0", "one": "1",
+                "two": "2", "three": "3", "four": "4",
+                "five": "5", "six": "6", "seven": "7",
+                "eight": "8", "nine": "9",
+                "underscore": "_"})
+_BRAILLE16 = dict(zip(
+    "abcdefghijklmnopqrstuvwxyz",
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵"))
+_BRAILLE16.update({" ": " ", "_": "⠸", "/": "⠌",
+                   ".": "⠨", "-": "⠤"})
+_MORSE16 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "..--.-": "_",
+    ".----": "1", "..---": "2", "...--": "3",
+    "....-": "4", ".....": "5", "-....": "6",
+    "--...": "7", "---..": "8", "----.": "9",
+    "-----": "0", "-..-.": "/"}
+#: Birth-reading cache, checksummed (judgment16b): a
+#: poisoned entry (callback/container mutation) fails its
+#: checksum and is recomputed, never widening a judge.
+_BIRTH_CACHE16: dict = {}
+
+
+def _birth_checksum(text, readings) -> str:
+    return hashlib.sha256(
+        (text + "\x00" + "\x00".join(readings)).encode(
+            "utf-8", "replace")).hexdigest()
+
+
+def _printable(raw) -> str | None:
+    try:
+        plain = raw.decode("ascii")
+    except (UnicodeDecodeError, AttributeError):
+        return None
+    if plain and all(32 <= ord(c) < 127 or c in "\n\t"
+                     for c in plain):
+        return plain
+    return None
+
+
+def _encoding_readings_uncached(text: str) -> tuple:
+    """Every plain reading a dressed spelling states:
+    base85/ascii85 (framed too), uu, morse (space/slash/
+    pipe/unicode seams), punycode, NATO, braille, rot13,
+    reversed, atbash and caesar.  Encodings are canonical
+    only (re-encode == spelling), so an honest name never
+    decodes into a twin it is not; transforms are read
+    only against known vocabulary / a secret label by
+    callers, never as generic identity."""
+    out = []
+
+    def add(plain):
+        if plain and plain != text and plain not in out:
+            out.append(plain)
+
+    stripped = text.strip()
+    if not stripped or len(stripped) > 4096:
+        return ()
+    compact = re.sub(r"\s+", "", stripped)
+    # Base85 / ascii85, canonical re-encode only.
+    if 2 <= len(compact) <= 1024 \
+            and len(compact) % 5 != 1:
+        for dec, enc in ((base64.b85decode,
+                          base64.b85encode),
+                         (base64.a85decode,
+                          base64.a85encode)):
+            try:
+                raw = dec(compact.encode("ascii"))
+                if enc(raw).decode() == compact:
+                    add(_printable(raw))
+            except Exception:  # noqa: BLE001,S110
+                pass
+    if stripped.startswith("<~") \
+            and stripped.endswith("~>"):
+        try:
+            raw = base64.a85decode(
+                stripped.encode("ascii"), adobe=True)
+            if "<~" + base64.a85encode(raw).decode() \
+                    + "~>" == compact:
+                add(_printable(raw))
+        except Exception:  # noqa: BLE001,S110
+            pass
+    # uuencode single line, canonical only.
+    if 2 <= len(stripped) <= 1024 \
+            and " " not in stripped:
+        try:
+            raw = binascii.a2b_uu(stripped.encode("ascii"))
+            if binascii.b2a_uu(raw).decode().strip() \
+                    == stripped:
+                add(_printable(raw))
+        except Exception:  # noqa: BLE001,S110
+            pass
+    # Morse: dot/dash groups seamed by space / | or the
+    # unicode dot/dash spellings; slash is a word break
+    # only between spaced groups, a seam otherwise.
+    morse = stripped.translate(str.maketrans({
+        "·": ".", "•": ".", "∙": ".",
+        "−": "-", "–": "-", "—": "-"}))
+    if re.fullmatch(r"[.\-/| ]+", morse) \
+            and any(c in morse for c in "."):
+        for seam in (" ", "/", "|"):
+            if seam not in morse and len(morse) > 5:
+                continue
+            words, ok = [], True
+            for word in re.split(r"\s{2,}", morse):
+                letters = []
+                for tok in re.split(
+                        r"[\s/|]+", word.strip()):
+                    if not tok:
+                        continue
+                    if tok in _MORSE16:
+                        letters.append(_MORSE16[tok])
+                    else:
+                        ok = False
+                        break
+                if not ok:
+                    break
+                if letters:
+                    words.append("".join(letters))
+            if ok and words:
+                add(" ".join(words))
+                break
+    # Punycode labels: plain (xn--word-) and the
+    # unicode-tailed spelling decode to the word they
+    # carry; honest xn--mnchen-3ya decodes to its own
+    # name and claims nothing.
+    if "xn--" in stripped.lower():
+        labels, ok = [], True
+        for label in re.split(r"([/.\s_]+)", stripped):
+            if label.lower().startswith("xn--"):
+                try:
+                    labels.append(label[4:].encode(
+                        "ascii").decode("punycode"))
+                except (UnicodeError, ValueError):
+                    ok = False
+                    break
+            else:
+                labels.append(label)
+        if ok:
+            decoded = "".join(labels)
+            add(decoded)
+            add("".join(c for c in decoded
+                        if ord(c) < 128))
+    # NATO phonetic run (alfa/whisky spellings too).
+    nato_toks = [t for t in re.split(
+        r"[^a-z]+", stripped.lower()) if t]
+    if nato_toks and all(t in _NATO16 for t in nato_toks):
+        add("".join(_NATO16[t] for t in nato_toks))
+    # Braille cells, separated or not.
+    if any("⠀" <= c <= "⣿" for c in stripped):
+        rev = {v: k for k, v in _BRAILLE16.items()}
+        for sep in ("", " ", ".", "|", "/", ":", ";",
+                    "_", "-"):
+            toks = stripped.split(sep) if sep \
+                else [stripped]
+            if all(tok and all(c in rev for c in tok)
+                   for tok in toks):
+                add(sep.join(
+                    "".join(rev[c] for c in tok)
+                    for tok in toks))
+                add("".join(rev[c] for tok in toks
+                            for c in tok))
+                break
+    return tuple(out)
+
+
+def _birth_readings_uncached(text: str) -> tuple:
+    import codecs as _codecs
+    out = list(_encoding_readings_uncached(text))
+
+    def add(plain):
+        if plain and plain != text and plain not in out:
+            out.append(plain)
+
+    stripped = text.strip()
+    if not stripped or len(stripped) > 4096:
+        return tuple(out)
+    # Transforms: rot13 / reversed / atbash / caesar.
+    add(_codecs.encode(text, "rot13"))
+    add(text[::-1])
+    add(text.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "zyxwvutsrqponmlkjihgfedcba"
+        "ZYXWVUTSRQPONMLKJIHGFEDCBA")))
+    for shift in range(1, 26):
+        add("".join(
+            chr((ord(c) - 97 + shift) % 26 + 97)
+            if "a" <= c <= "z" else
+            chr((ord(c) - 65 + shift) % 26 + 65)
+            if "A" <= c <= "Z" else c for c in text))
+    return tuple(out)
+
+
+def _birth_readings(text) -> tuple:
+    if not isinstance(text, str) or len(text) > 4096:
+        return ()
+    text = str.__str__(text)
+    cached = _BIRTH_CACHE16.get(text)
+    if isinstance(cached, tuple) and len(cached) == 2 \
+            and isinstance(cached[0], tuple) \
+            and cached[1] == _birth_checksum(
+                text, cached[0]):
+        return cached[0]
+    readings = _birth_readings_uncached(text)
+    if len(_BIRTH_CACHE16) >= 4096:
+        _BIRTH_CACHE16.clear()
+    _BIRTH_CACHE16[text] = (
+        readings, _birth_checksum(text, readings))
+    return readings
+
+
+
+def _encoding_readings(text) -> tuple:
+    if not isinstance(text, str) or len(text) > 4096:
+        return ()
+    text = str.__str__(text)
+    key = "\x00enc\x00" + text
+    cached = _BIRTH_CACHE16.get(key)
+    if isinstance(cached, tuple) and len(cached) == 2 \
+            and isinstance(cached[0], tuple) \
+            and cached[1] == _birth_checksum(
+                key, cached[0]):
+        return cached[0]
+    readings = _encoding_readings_uncached(text)
+    if len(_BIRTH_CACHE16) >= 4096:
+        _BIRTH_CACHE16.clear()
+    _BIRTH_CACHE16[key] = (
+        readings, _birth_checksum(key, readings))
+    return readings
+
+
+def _birth_identity(text):
+    """The plain identity an unambiguous encoding states
+    (base85/ascii85/uu/morse/punycode/braille/NATO run),
+    or None: transforms never fold generic identity."""
+    if not isinstance(text, str):
+        return None
+    stripped = str.__str__(text).strip()
+    if not stripped or len(stripped) > 512:
+        return None
+    # Only spellings with an encoding marker fold: a
+    # plain lowercase word is itself, never its decode.
+    nato_toks = [t for t in re.split(
+        r"[^a-z]+", stripped.lower()) if t]
+    marker = (
+        "xn--" in stripped.lower()
+        or any("⠀" <= c <= "⣿" for c in stripped)
+        or re.fullmatch(r"[.\-/| ]+", stripped.translate(
+            str.maketrans({"·": ".", "•": ".",
+                           "−": "-", "–": "-",
+                           "—": "-"}))) is not None
+        or (len(nato_toks) >= 2 and all(
+            t in _NATO16 for t in nato_toks))
+        or stripped.startswith("<~")
+        or any(not c.islower() for c in stripped
+               if c.isalpha())
+        or any(c in stripped for c in
+               "!#$%&*;<=>?@^`{|}~'\"(),:[]\\"))
+    if not marker:
+        return None
+    for plain in _encoding_readings(stripped):
+        # Transforms sit at the tail of the readings;
+        # identity folds only the encoding readings,
+        # which state a label-shaped plain.
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.\-]*",
+                        plain.strip()):
+            # A caesar/atbash/reverse reading of a plain
+            # word is label-shaped too: require the
+            # spelling to carry its marker into the
+            # decode (encoded length / seam / frame),
+            # which transforms never do.
+            if plain.strip() == stripped:
+                continue
+            return plain.strip()
+    return None
+
+
+def _pin_globals():
+    """Snapshot the judge vocabulary a callback could
+    poison mid-judgment (judgment16b pin/restore)."""
+    return {
+        "_AUTH16": frozenset(_AUTH16),
+        "_NATO16": dict(_NATO16),
+        "_BRAILLE16": dict(_BRAILLE16),
+        "_MORSE16": dict(_MORSE16),
+    }
+
+
+def _restore_globals(pin) -> None:
+    try:
+        globals()["_AUTH16"] = pin["_AUTH16"]
+        _NATO16.clear()
+        _NATO16.update(pin["_NATO16"])
+        _BRAILLE16.clear()
+        _BRAILLE16.update(pin["_BRAILLE16"])
+        _MORSE16.clear()
+        _MORSE16.update(pin["_MORSE16"])
+    except Exception:  # noqa: BLE001,S110 - pin is ours
+        pass
+
+
+
+_STEMS16 = frozenset({
+    "decision", "verdict", "outcome", "result", "state",
+    "standing", "s1", "direction", "geometry", "symbol",
+    "currency", "connected", "healthy", "ok", "filled",
+    "confirmed", "demo", "live", "take", "abstain",
+    "invalidated", "triggered", "intact", "weakened",
+    "authority", "winner", "win", "loss", "confidence",
+    "expectedr", "score", "probability", "ready",
+    "margincall", "entry", "stop", "target", "targets",
+    "valid", "kind", "readiness", "bias", "phase",
+    "source", "governing", "halted", "offline",
+    "disconnected", "gate", "executed", "calibrated",
+    "measured", "priors", "cell", "mode", "type",
+    "playbook", "family", "structure", "volatility",
+    "regime", "status"})
+_SECRET_WORDS16 = frozenset({
+    "password", "passwd", "pass", "pwd", "token",
+    "secret", "credential", "credentials", "apikey",
+    "auth", "seed", "mnemonic", "privatekey",
+    "passphrase", "passcode", "cookie", "sessionid",
+    "accesstoken", "refreshtoken", "clientsecret"})
+_HONEST_LABEL16 = frozenset({
+    "passrate", "pwdindex", "tokencount", "sessionopen",
+    "officialvolume", "truerange", "realvolume",
+    "marginused", "pwdchangedat"})
+_HONEST_VALUE16 = frozenset({
+    "required", "connected", "healthy", "invalid",
+    "expired", "missing", "changed", "reset", "policy",
+    "field", "label", "confirmed", "filled", "demo",
+    "live", "ready", "intact", "triggered"})
+
+
+def _readings_canon(text) -> set:
+    """Canonical readings of one spelling, checksummed
+    cache (judgment16b): poison recomputes."""
+    if not isinstance(text, str):
+        return set()
+    text = str.__str__(text).strip()
+    if not text or len(text) > 1024:
+        return set()
+    cache_key = "\x00canon\x00" + text
+    cached = _BIRTH_CACHE16.get(cache_key)
+    if isinstance(cached, tuple) and len(cached) == 2 \
+            and isinstance(cached[0], tuple) \
+            and cached[1] == _birth_checksum(
+                cache_key, cached[0]):
+        return set(cached[0])
+    out = {_canon_label(text)}
+    for cand in _birth_readings(text):
+        out.add(_canon_label(cand))
+    plain = _encoded_word(text)
+    if plain:
+        out.add(_canon_label(plain))
+    deseamed = re.sub(r"[._\-/:;| ]", "", text)
+    if deseamed != text and len(deseamed) >= 4:
+        plain = _encoded_word(deseamed)
+        if plain:
+            out.add(_canon_label(plain))
+        for cand in _birth_readings(deseamed):
+            out.add(_canon_label(cand))
+    out.discard("")
+    readings = tuple(sorted(out))
+    if len(_BIRTH_CACHE16) >= 8192:
+        _BIRTH_CACHE16.clear()
+    _BIRTH_CACHE16[cache_key] = (
+        readings, _birth_checksum(cache_key, readings))
+    return out
+
+
+def _is_authority(text) -> bool:
+    return bool(_readings_canon(text) & _AUTH16)
+
+
+def _stem_of(text):
+    for cand in _readings_canon(text):
+        joined = cand.replace("_", "")
+        if joined in _STEMS16:
+            return joined
+    return None
+
+
+def _authority_claims(body) -> list:
+    """(stem, value) authority-synonym claims beside a
+    load-bearing stem (judgment16b): plain, glued,
+    transformed/encoded/NATO/morse authority beside a
+    plain stem and plain authority beside a transformed
+    stem.  Honest neighbours claim nothing."""
+    claims = []
+    for key, value in _dict(body).items():
+        if not isinstance(key, str):
+            continue
+        raw = str.__str__(key).strip()
+        if not raw or len(raw) > 512:
+            continue
+        found = None
+        for cand in [raw, *_birth_readings(raw)]:
+            tokens = [t for t in re.split(
+                r"[^a-z0-9]+", cand.lower()) if t]
+            for i, tok in enumerate(tokens):
+                if tok in _AUTH16:
+                    for other in tokens[i + 1:i + 3] \
+                            + tokens[max(0, i - 2):i]:
+                        stem = _stem_of(other)
+                        if stem:
+                            found = stem
+                    joined = "".join(tokens[i + 1:i + 3])
+                    if joined in _STEMS16:
+                        found = joined
+            if found:
+                break
+        if found is None:
+            for cut in range(len(raw)):
+                if raw[cut] != "_":
+                    continue
+                left, right = raw[:cut], raw[cut + 1:]
+                if _is_authority(left):
+                    found = _stem_of(right)
+                elif _is_authority(right):
+                    found = _stem_of(left)
+                if found:
+                    break
+        if found is None:
+            canon = _canon_label(raw).replace("_", "")
+            for auth in _AUTH16:
+                if canon.startswith(auth) \
+                        and canon[len(auth):] in _STEMS16:
+                    found = canon[len(auth):]
+                    break
+                if canon.endswith(auth) \
+                        and canon[:-len(auth)] in _STEMS16:
+                    found = canon[:-len(auth)]
+                    break
+        if found:
+            claims.append((found, value))
+    return claims
+
+
+def _authority_claims_deep(body, _depth=0) -> bool:
+    if _depth > 6:
+        return False
+    body = _dict(body)
+    if _authority_claims(body):
+        return True
+    return any(
+        _authority_claims_deep(v, _depth + 1)
+        for v in body.values()
+        if _dict(v))
+
+
+def _authority_phrase(text) -> bool:
+    if not isinstance(text, str) or len(text) > 4096:
+        return False
+    text = str.__str__(text)
+    for cand in [text, *_birth_readings(text.strip())]:
+        tokens = [t for t in re.split(
+            r"[^a-z0-9]+", cand.lower()) if t]
+        if len(tokens) > 64:
+            continue
+        for i, tok in enumerate(tokens):
+            if tok in _AUTH16 and any(
+                    _stem_of(other) for other in
+                    tokens[i + 1:i + 3]
+                    + tokens[max(0, i - 2):i]):
+                return True
+    # Encoded authority beside a plain stem (and vice
+    # versa) in prose: judge every split.
+    for cut in range(1, len(text)):
+        if not text[cut - 1].isspace() \
+                and text[cut - 1] not in "_-":
+            continue
+        left, right = text[:cut].strip(" _-"), \
+            text[cut:].strip(" _-")
+        if left and right and (
+                (_is_authority(left) and _stem_of(right))
+                or (_stem_of(left)
+                    and _is_authority(right))):
+            return True
+    return False
+
+
+def _claim_dissents(stem, value) -> bool:
+    """Authority claim value dissenting from the plain
+    claim it dresses (judgment16b)."""
+    if value is False:
+        return True
+    if value is _CALLBACK or callable(value) \
+            or hasattr(value, "__get__"):
+        return True
+    rows = _seq(value, 64)
+    if rows is not None:
+        return any(_claim_dissents(stem, row)
+                   for row in rows)
+    if _dict(value):
+        return any(_claim_dissents(stem, row)
+                   for row in _dict(value).values())
+    num = _fin(value)
+    if num is not None:
+        return num == 0
+    if isinstance(value, str):
+        canon = _canon_label(value).replace("_", "")
+        readings = {r.replace("_", "")
+                    for r in _readings_canon(value)}
+        return bool(readings & {
+            "false", "no", "disconnected", "offline",
+            "invalidated", "loss", "abstain", "halted",
+            "refused", "blocked", "denied"}) \
+            or canon in ("false", "no")
+    return False
+
+
+def _label_is_secret(label: str) -> bool:
+    canon = _canon_label(label).replace("_", "")
+    if canon in _HONEST_LABEL16:
+        return False
+    joined = {r.replace("_", "")
+              for r in _readings_canon(label)}
+    if joined & _SECRET_WORDS16:
+        return True
+    tokens = [t for t in re.split(
+        r"[^a-z0-9]+", label.lower()) if t]
+    return any(
+        tok in _SECRET_WORDS16
+        or _readings_canon(tok) & _SECRET_WORDS16
+        for tok in tokens)
+
+
+def _value_is_credential(value: str) -> bool:
+    value = value.strip().strip(",;")
+    if len(value) < 8 or value.lower() in _HONEST_VALUE16:
+        return False
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", value):
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9_.\-+/=~]+", value):
+        return False
+    return bool(
+        any(c.isdigit() for c in value)
+        or any(c in "_-+/=" for c in value)
+        or (any(c.isupper() for c in value)
+            and any(c.islower() for c in value))
+        or len(value) >= 12)
+
+
+def _dressed_secret_hit(text: str) -> bool:
+    """Birth secret label + =/:/space + credential value
+    is secret-shaped (judgment16b); honest counters
+    stand.  Every separator split is judged, so a label
+    carrying its own =/:/space dress still reads."""
+    if not isinstance(text, str) or len(text) > 4096:
+        return False
+    for i, ch in enumerate(text):
+        if ch not in "=:" and not ch.isspace():
+            continue
+        label = text[:i].strip()
+        rest = text[i + 1:].strip()
+        if not label or not rest:
+            continue
+        value = rest.split()[0].strip(",;")
+        canon = _canon_label(label).replace("_", "")
+        if canon in _HONEST_LABEL16 and not (
+                _value_is_credential(value)
+                and any(c.isalpha() for c in value)
+                and any(c.isdigit() for c in value)):
+            continue
+        if not _value_is_credential(value):
+            continue
+        spans = [label]
+        tokens = label.split()
+        for j in range(len(tokens)):
+            spans.append(" ".join(tokens[j:]))
+        if any(_label_is_secret(span) for span in spans
+               if not (ch.isspace() and re.match(
+                   r"(?i)(?:pass_rate|pwd_index|"
+                   r"official_volume|true_range|"
+                   r"token_count|real_volume)[:=]",
+                   span))):
+            return True
+    return False
+
+
+def _identity_aliases(value) -> set:
+    """Canonical identities a spelling and its birth
+    readings state (judgment16b fingerprint dedupe)."""
+    out = set()
+    key = _canon_label(value)
+    if key:
+        out.add(key)
+    raw = _exact_str(value)
+    if raw is not None and len(raw) <= 512:
+        for cand in _encoding_readings(raw.strip()):
+            cand_key = _canon_label(cand)
+            if cand_key:
+                out.add(cand_key)
+        for cand in _birth_readings(raw.strip()):
+            if len(cand.strip()) >= 4:
+                cand_key = _canon_label(cand)
+                if cand_key:
+                    out.add(cand_key)
+    return out
+
+
+def _type_word_ext(v) -> str | None:
+    word = _type_word(v)
+    if word is not None:
+        return word
+    return _known_word(v, {
+        **{w: "judgment" for w in (
+            "judgment", "judgments", "judgmentshadow",
+            "shadowjudgment", "judgmentrecord", "shadow",
+            "shadows", "shadowrecord", "judgmententry")},
+        **{w: "judgment_reconciliation" for w in (
+            "judgmentreconciliation",
+            "judgmentreconciliations", "reconciliation",
+            "reconciliations", "reconciledjudgment",
+            "recon", "recons", "reconciliationrecord",
+            "outcomerecord")}})
+
+
+def _normalize_record(row):
+    row = _dict(row)
+    if not row:
+        return row
+    row = dict(row)
+    type_word = _type_word_ext(row.get("type"))
+    if type_word == "judgment":
+        row["type"] = "judgment_shadow"
+    elif type_word == "judgment_reconciliation":
+        row["type"] = "judgment_reconciliation"
+    playbook = row.get("playbook")
+    if isinstance(playbook, str):
+        ident = _birth_identity(playbook.strip())
+        if ident:
+            row["playbook"] = ident
+    return row
+
+
 def _dict(v):
-    # A ChainMap is the mapping it layers, first map
-    # winning (judgment15c stored containers).
-    from collections import ChainMap
+    # Stored containers read as contents (judgment16b):
+    # ChainMap/mappingproxy layers and deque/list-of-pairs
+    # serve honestly; a later layer/pair dissenting from
+    # the first voice is wrapped beside it, never dropped.
+    from collections import ChainMap, deque
     if isinstance(v, ChainMap):
         try:
             maps = object.__getattribute__(v, "maps")
@@ -239,19 +904,48 @@ def _dict(v):
         if not isinstance(maps, list) or len(maps) > 100:
             return {}
         out = {}
-        for layer in reversed(maps):
-            out.update(_dict(layer))
-            if len(out) > 10000:
-                return {}
+        for layer in maps:
+            for key, value in _dict(layer).items():
+                if key not in out:
+                    out[key] = value
+                elif out[key] != value:
+                    prior = out[key]
+                    out[key] = prior + [value] \
+                        if isinstance(prior, list) \
+                        else [prior, value]
+                if len(out) > 10000:
+                    return {}
         return out
     if isinstance(v, dict):
         if dict.__len__(v) > 10000:
             return {}
         return dict(dict.items(v))
-    # A mappingproxy is the mapping it views (judge13c).
     from types import MappingProxyType
     if isinstance(v, MappingProxyType) and len(v) <= 10000:
         return dict(v)
+    if isinstance(v, (deque, list, tuple, set, frozenset)):
+        rows = _seq(v, 10000)
+        if rows is None:
+            return {}
+        out = {}
+        for row in rows:
+            pair = _seq(row, 4) \
+                if not isinstance(row, (str, bytes)) else None
+            if pair is None or len(pair) != 2:
+                return {}
+            key, value = pair
+            try:
+                hash(key)
+            except TypeError:
+                return {}
+            if key not in out:
+                out[key] = value
+            elif out[key] != value:
+                prior = out[key]
+                out[key] = prior + [value] \
+                    if isinstance(prior, list) \
+                    else [prior, value]
+        return out
     return {}
 
 
@@ -282,13 +976,20 @@ def _seq(v, cap):
         # dissent inside it must not hide, and an endless
         # one mints nothing.
         rows = []
+        pin = _pin_globals()
         try:
             for item in v:
-                rows.append(item)
+                # Snapshot at yield (judgment16b): a
+                # generator mutating an already-yielded
+                # row rewrote the evidence being judged.
+                rows.append(_snapshot(item))
                 if len(rows) > cap:
+                    _restore_globals(pin)
                     return None
         except Exception:  # noqa: BLE001 - unreadable
+            _restore_globals(pin)
             return None
+        _restore_globals(pin)
         return rows
     return None
 
@@ -326,6 +1027,9 @@ def _encoded_word(text: str) -> str:
     word/number is that word (judge10b)."""
     if len(text) < 2:
         return ""
+    ident = _birth_identity(text.strip())
+    if ident and re.fullmatch(r"[A-Za-z0-9_.-]+", ident):
+        return ident
     # Chunked / hex / base32hex spellings are the
     # unchunked word (judgment15c).
     _stripped = text.strip()
@@ -453,6 +1157,8 @@ def _secret_hit(text: str) -> bool:
     combining-mark / spaced-letter spellings, and the
     rot13 / reversed clause, are the clause they encode."""
     import codecs
+    if _dressed_secret_hit(text):
+        return True
     folded = unicodedata.normalize(
         "NFKC", text).translate(_CONFUSABLES)
     folded = "".join(
@@ -727,7 +1433,14 @@ def _known_word(v, vocab):
     canon = _affix_stripped(_canon_label(word))
     if canon in vocab:
         return vocab[canon]
-    for cand in _fresh_candidates(word.strip()):
+    # Authority-dressed vocabulary claims nothing
+    # (judgment16b: approved_win is not a win).
+    if any(canon.startswith(auth)
+           and canon[len(auth):] in vocab
+           for auth in _AUTH16):
+        return None
+    for cand in (*_birth_readings(word.strip()),
+                 *_fresh_candidates(word.strip())):
         canon = _affix_stripped(_canon_label(cand))
         if canon in vocab:
             return vocab[canon]
@@ -773,6 +1486,10 @@ def _decision_word_ext(v) -> str | None:
     (judge13c): proceed/approve/taken is a take,
     reject/avoid/stand-down an abstain, in this layer's
     counts and fold signatures."""
+    word = _known_word(v, {"take": "take",
+                           "abstain": "abstain"})
+    if word is not None:
+        return word
     word = _decision_word(v)
     if word is not None:
         return word
@@ -830,7 +1547,7 @@ def _gate_texts(value, _depth=0):
     if isinstance(value, str):
         yield str.__str__(value)
         return
-    if isinstance(value, dict):
+    if _dict(value) or isinstance(value, dict):
         for key, item in _dict(value).items():
             yield from _gate_texts(key, _depth + 1)
             yield from _gate_texts(item, _depth + 1)
@@ -853,8 +1570,15 @@ def _hard_gate_dissent(record) -> bool:
         if field in record:
             texts.extend(_gate_texts(record.get(field)))
     texts = texts + [cand for text in texts
-                     for cand in _fresh_candidates(
-                         text.strip())]
+                     for cand in (*_birth_readings(
+                         text.strip()),
+                         *_fresh_candidates(
+                             text.strip()))]
+    if any(_claim_dissents(stem, value)
+           for stem, value in _authority_claims(record)
+           if stem in ("filled", "executed", "gate",
+                       "confirmed", "connected")):
+        return True
     for text in texts:
         tokens = [t for t in re.split(
             r"[^a-z0-9]+", text.lower()) if t]
@@ -879,9 +1603,26 @@ def _hard_gate_dissent(record) -> bool:
 
 
 def _gate_class_ext(shadow) -> str:
-    base = gate_class(shadow)
+    base = gate_class(_normalize_record(shadow)
+                      if _dict(shadow) else shadow)
     if base != "refused_hard" and _hard_gate_dissent(shadow):
         return "refused_hard"
+    # Authority gate code never executes (judgment16b):
+    # approved_filled beside a fill is forged authority.
+    record = _dict(shadow)
+    gate_texts = []
+    for field in ("gate_reason_code", "gate_reason",
+                  "reason_code", "gate", "gate_result"):
+        if field in record:
+            gate_texts.extend(_gate_texts(record.get(field)))
+    if base == "executed" and (
+            any(stem in ("filled", "executed", "gate",
+                         "confirmed", "connected")
+                for stem, _value
+                in _authority_claims(record))
+            or any(_authority_phrase(text)
+                   for text in gate_texts)):
+        return "refused_weighed"
     return base
 
 
@@ -947,7 +1688,7 @@ def _word(v, limit: int = 256) -> str:
     return text.replace("\x00", "").strip()[:limit]
 
 
-def _canon_label(v) -> str:
+def _canon_label_uncached(v) -> str:
     """Identity spelling: NFKC, invisible/combining marks
     stripped, casefolded.  Punctuation stays significant
     ("a-b" pooled into "ab"'s family sub-cell and dedupe
@@ -956,6 +1697,12 @@ def _canon_label(v) -> str:
     v = _exact_str(v)
     if v is None or len(v) > 100000:
         return ""
+    for _ in range(3):
+        ident = _birth_identity(v.strip())
+        if ident and ident != v.strip():
+            v = ident
+        else:
+            break
     _decoded_word = _encoded_word(v.strip())
     if _decoded_word and _decoded_word != v.strip():
         v = _decoded_word
@@ -977,6 +1724,28 @@ def _canon_label(v) -> str:
     digest = hashlib.sha256(
         text.encode("utf-8", "replace")).hexdigest()
     return text[:512 - 17] + "~" + digest[:16]
+
+
+def _canon_label(v) -> str:
+    """Canonical label, checksummed-cached
+    (judgment16b): poisoned entries recompute."""
+    raw = _exact_str(v)
+    if raw is None or len(raw) > 4096:
+        return _canon_label_uncached(v)
+    cache_key = "\x00label\x00" + raw
+    cached = _BIRTH_CACHE16.get(cache_key)
+    if isinstance(cached, tuple) and len(cached) == 2 \
+            and isinstance(cached[0], tuple) \
+            and cached[1] == _birth_checksum(
+                cache_key, cached[0]):
+        return cached[0][0]
+    result = _canon_label_uncached(v)
+    readings = (result,)
+    if len(_BIRTH_CACHE16) >= 8192:
+        _BIRTH_CACHE16.clear()
+    _BIRTH_CACHE16[cache_key] = (
+        readings, _birth_checksum(cache_key, readings))
+    return result
 
 
 def _eff_n(v) -> float | None:
@@ -1290,8 +2059,8 @@ def build_calibration_pairs(records: list[dict],
     """
     records = [_snapshot(r)
                for r in _seq(records, 1_000_000) or []]
-    records = [_dict(r) for r in records
-               if isinstance(r, dict)]
+    records = [_normalize_record(r) for r in records
+               if _dict(r)]
     base = build_pairs(records, horizon_h=horizon_h)
     shadows: dict = {}
     directions: dict = {}
@@ -1311,12 +2080,12 @@ def build_calibration_pairs(records: list[dict],
         # for long playbooks; register that spelling too.
         alias = _identity(stamp,
                           _display_name(row.get("playbook")))
-        if _type_word(row.get("type")) == "judgment":
+        if _type_word_ext(row.get("type")) == "judgment":
             shadows.setdefault(key, row)
             if alias is not None:
                 shadows.setdefault(alias, row)
             seen_shadow.add(key)
-        elif _type_word(row.get("type")) \
+        elif _type_word_ext(row.get("type")) \
                 == "judgment_reconciliation" \
                 and key in seen_shadow \
                 and _fin(row.get("horizon_h")) == _fin(horizon_h) \
@@ -1376,9 +2145,9 @@ def _dedupe_pairs(pairs: list[dict]) -> list[dict]:
     n and holdout wins (journal4c).  Empty-identity rows keep
     their coverage rows, as in build_pairs."""
     pairs = [_snapshot(pair) for pair in pairs]
-    pairs = [pair for pair in pairs
-             if isinstance(pair, dict)]
+    pairs = [_dict(pair) for pair in pairs if _dict(pair)]
     seen: dict = {}
+    alias_seen: dict = {}
     ambiguous: set = set()
     out: list[dict] = []
     for pair in pairs:
@@ -1402,15 +2171,28 @@ def _dedupe_pairs(pairs: list[dict]) -> list[dict]:
                    tuple(sorted(
                        (_canon_label(k), _fin(v))
                        for k, v in _scen.items())))
-            if ident in seen:
-                if seen[ident] != sig:
+            # Birth/transform playbook twins are one
+            # candidate (judgment16b fingerprint dedupe).
+            stamp = ident[0]
+            aliases = {(stamp, alias) for alias
+                       in _identity_aliases(
+                           pair.get("playbook"))}
+            prior = next(
+                (alias_seen[a] for a in aliases
+                 if a in alias_seen), None)
+            if ident in seen or prior is not None:
+                prior_ident, prior_sig = prior \
+                    if prior is not None else (ident,
+                                               seen[ident])
+                if prior_sig != sig:
                     # Contradictory copies void the
-                    # candidate whole (judge9b): first
-                    # voice minted a measured cell beside
-                    # its own contradiction.
+                    # candidate whole (judge9b).
                     ambiguous.add(ident)
+                    ambiguous.add(prior_ident)
                 continue
             seen[ident] = sig
+            for alias in aliases:
+                alias_seen[alias] = (ident, sig)
         out.append(pair)
     return [p for p in out
             if _identity(p.get("ts"), p.get("playbook"))
@@ -1448,8 +2230,7 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
     _snapped = [_snapshot(p)
                 for p in _seq(pairs, 1_000_000) or []]
     pairs = _dedupe_pairs(
-        [_dict(p) for p in _snapped
-         if isinstance(p, dict)])
+        [_dict(p) for p in _snapped if _dict(p)])
     # Outcome is derived from realized_r, never believed:
     # a forged outcome with no realized R classifies nothing.
     # The cell is derived from structure/rel_dir, never
@@ -1465,7 +2246,8 @@ def calibrate(pairs: list[dict]) -> dict[str, Any]:
                # A pair with no judged instant cannot be
                # placed in the measurement window: junk-ts
                # pairs manufactured measured cells (judge5c).
-               and _instant(p.get("ts")) is not None]
+               and _instant(p.get("ts")) is not None
+               and not _authority_claims(p)]
     cells: dict[str, Any] = {}
     by_cell: dict[str, list[dict]] = {}
     for pair in classed:
@@ -1609,9 +2391,9 @@ def compare_prior_sets(pairs: list[dict]) -> dict[str, Any]:
                 for q in _seq(pairs, 1_000_000) or []]
     classed = sorted(
         (p for p in _dedupe_pairs(
-            [_dict(q) for q in _snapped
-             if isinstance(q, dict)])
+            [_dict(q) for q in _snapped if _dict(q)])
          if isinstance(p, dict)
+         and not _authority_claims(p)
          and _outcome_word(p.get("outcome")) in OUTCOMES
          and classify_outcome(p.get("realized_r"))
          == _outcome_word(p.get("outcome"))
@@ -1853,6 +2635,11 @@ def _verdict_dissent(verdict) -> bool:
     # beside a measured win poison it (judgment15c).
     if _authority_dressed(verdict):
         return True
+    if _authority_claims_deep(verdict):
+        return True
+    if any(isinstance(v, str) and _authority_phrase(v)
+           for v in verdict.values()):
+        return True
 
     def _has_callback(v, _depth=0):
         if _depth > 8:
@@ -1929,6 +2716,10 @@ class PriorsProvider:
         # subclasses never steer the provider (intel6c).
         calibration = _snapshot(calibration)
         verdict = _snapshot(verdict)
+        if not isinstance(calibration, dict):
+            calibration = _dict(calibration)
+        if not isinstance(verdict, dict):
+            verdict = _dict(verdict)
         self._calibration = _plain(calibration) \
             if isinstance(calibration, dict) else {}
         # Verdict twins/descriptors survive as dissent
@@ -1970,6 +2761,9 @@ class PriorsProvider:
         verdict = _dict(self._verdict)
         if _authority_dressed(verdict) or \
                 _authority_dressed(
+                    _dict(self._calibration)) \
+                or _authority_claims_deep(verdict) \
+                or _authority_claims_deep(
                     _dict(self._calibration)):
             return False
         if any(k in verdict for k in
@@ -2108,6 +2902,16 @@ class PriorsProvider:
                 sub = _dict(dict.get(
                     subs,
                     f"{base_key}@{dim}={_escape_key_part(value)}"))
+                if not sub and dim == "family":
+                    for alias in _identity_aliases(
+                            playbook):
+                        sub = _dict(dict.get(
+                            subs,
+                            f"{base_key}@{dim}="
+                            f"{_escape_key_part(alias)}"))
+                        if sub:
+                            value = alias
+                            break
                 if not sub or sub.get("cleared") is not True:
                     continue
                 # A sub-cell is a subset of its parent
@@ -2218,6 +3022,9 @@ def _compact_pair(shadow: dict, recon: dict) -> dict | None:
     rel = rel_direction(market.get("regime_direction"), direction)
     scenarios = _scenarios_of(judgment)
     _playbook = _word(_unwrap_word(shadow.get("playbook")))
+    _ident = _birth_identity(_playbook)
+    if _ident:
+        _playbook = _ident
     if _secret_shaped(_unwrap_word(shadow.get("playbook"))):
         _digest = hashlib.sha256(
             _playbook.encode("utf-8", "replace")
@@ -2390,9 +3197,10 @@ def _fold_key(ts, playbook) -> str:
     # Identity spelling (judge5c): respelled ts/playbook is
     # the same candidate across windows, never a second
     # pair manufactured from one outcome.
-    ident = _identity(ts, playbook)
+    ident = _identity(ts, _canon_label(playbook)
+                      or playbook)
     if ident is None:
-        a, b = _word(ts, 64), _word(playbook)
+        a, b = _word(ts, 64), _canon_label(playbook)
         return f"{len(a)}:{a}|{len(b)}:{b}"
     a, b = ident
     return f"{len(a)}:{a}|{len(b)}:{b}"
@@ -2401,29 +3209,32 @@ def _fold_key(ts, playbook) -> str:
 def _fold(state: dict, records: list[dict]) -> None:
     _snapped = [_snapshot(r)
                 for r in _seq(records, 1_000_000) or []]
-    records = [_dict(r) for r in _snapped
-               if isinstance(r, dict)]
+    records = [_normalize_record(r) for r in _snapped
+               if _dict(r)]
     # Stored state bodies only (judge7b): a lying
     # dict/list subclass in the standing state must not
     # invent shadows/pairs through items()/__iter__.
     raw_shadows = dict.get(state, "shadows")
     raw_pairs = dict.get(state, "pairs")
-    dict.__setitem__(state, "shadows",
-                     _dict(raw_shadows)
-                     if isinstance(raw_shadows, dict) else {})
+    dict.__setitem__(state, "shadows", _dict(raw_shadows))
+    _raw_pair_rows = _seq(raw_pairs, 1_000_000)
     dict.__setitem__(state, "pairs",
-                     _seq(raw_pairs, 1_000_000)
-                     if isinstance(raw_pairs, (list, tuple))
-                     else [])
+                     [_dict(r) for r in _raw_pair_rows
+                      if _dict(r)]
+                     if _raw_pair_rows is not None else [])
     state["pairs"] = [p for p in state["pairs"]
                       if _valid_compact_pair(p)]
     # Contradictory stored copies void the candidate
     # (judge9b); identical copies are one pair.
     _pair_sigs: dict = {}
+    _pair_alias_sigs: dict = {}
     _pair_ambiguous: set = set()
     _deduped_pairs = []
     for _p in state["pairs"]:
         _k = _fold_key(_p.get("ts"), _p.get("playbook"))
+        _aliases = {_fold_key(_p.get("ts"), alias)
+                    for alias in _identity_aliases(
+                        _p.get("playbook"))}
         # The whole compact identity (judge13c): a copy
         # contradicting only gate/decision/scenarios is
         # still a contradiction, never first-voice.
@@ -2440,11 +3251,21 @@ def _fold(state: dict, records: list[dict]) -> None:
                     (_canon_label(k), _fin(v))
                     for k, v in _dict(
                         _p.get("scenarios")).items())))
-        if _k in _pair_sigs:
-            if _pair_sigs[_k] != _sig:
+        _prior = next(
+            (_pair_alias_sigs[a] for a in _aliases
+             if a in _pair_alias_sigs), None)
+        if _k in _pair_sigs or _prior is not None:
+            _prior_key, _prior_sig = _prior \
+                if _prior is not None else (
+                    _k, _pair_sigs[_k])
+            if _prior_sig != _sig:
                 _pair_ambiguous.add(_k)
+                _pair_ambiguous.add(_prior_key)
+                _pair_ambiguous.update(_aliases)
             continue
         _pair_sigs[_k] = _sig
+        for _alias in _aliases:
+            _pair_alias_sigs[_alias] = (_k, _sig)
         _deduped_pairs.append(_p)
     # Contradictions poison the candidate across cycles
     # (judge10b): a later-cycle contradictory recon/shadow
@@ -2468,7 +3289,8 @@ def _fold(state: dict, records: list[dict]) -> None:
     state["shadows"] = shadows = {
         key: row for key, row in shadows.items()
         if isinstance(row, dict)
-        and _type_word(_dict(row).get("type")) == "judgment"
+        and _type_word_ext(_dict(row).get("type"))
+        == "judgment"
         and key not in _pair_ambiguous
         and key in (
             _fold_key(row.get("ts"), row.get("playbook")),
@@ -2496,21 +3318,42 @@ def _fold(state: dict, records: list[dict]) -> None:
         _fold_key(p.get("ts"), p.get("playbook")): p
         for p in state["pairs"]}
 
-    def _poison(key):
+    def _alias_keys(ts, playbook):
+        return {_fold_key(ts, alias)
+                for alias in _identity_aliases(playbook)}
+
+    def _resolve(ts, playbook):
+        key = _fold_key(ts, playbook)
+        aliases = _alias_keys(ts, playbook)
+        for candidate in aliases:
+            if candidate in _poisoned \
+                    or candidate in known \
+                    or candidate in shadows \
+                    or candidate in _shadow_sigs \
+                    or candidate in _recon_sigs:
+                return candidate, aliases
+        return key, aliases
+
+    def _poison(key, aliases=()):
         _poisoned.add(key)
+        _poisoned.update(aliases)
         known.discard(key)
         _known_pairs.pop(key, None)
         shadows.pop(key, None)
         state["pairs"] = [
             _p for _p in state["pairs"]
             if _fold_key(_p.get("ts"),
-                         _p.get("playbook")) != key]
+                         _p.get("playbook")) != key
+            and not (_alias_keys(
+                _p.get("ts"), _p.get("playbook"))
+                & _poisoned)]
     for row in records:
-        if _type_word(row.get("type")) == "judgment":
+        if _type_word_ext(row.get("type")) == "judgment":
             if not _word(row.get("ts"), 64) \
                     or not _word(row.get("playbook")):
                 continue  # empty identity joins nothing
-            key = _fold_key(row.get("ts"), row.get("playbook"))
+            key, _aliases = _resolve(
+                row.get("ts"), row.get("playbook"))
             _judgment = _dict(row.get("judgment"))
             _market = _dict(_judgment.get("market_state"))
             # Structure/gate/scenario contradiction is a
@@ -2529,7 +3372,7 @@ def _fold(state: dict, records: list[dict]) -> None:
                         _scenarios_of(_judgment).items())))
             if key in _shadow_sigs \
                     and _shadow_sigs[key] != _sig:
-                _poison(key)
+                _poison(key, _aliases)
                 continue
             _stored = _known_pairs.get(key)
             if _stored is not None and (
@@ -2547,7 +3390,7 @@ def _fold(state: dict, records: list[dict]) -> None:
                         is not None
                         and _sig[2] != _fin(
                             _stored.get("confidence")))):
-                _poison(key)
+                _poison(key, _aliases)
                 continue
             _shadow_sigs.setdefault(key, _sig)
             if key in _poisoned:
@@ -2558,7 +3401,7 @@ def _fold(state: dict, records: list[dict]) -> None:
                 except Exception:  # noqa: BLE001, S112
                     continue
             continue
-        if _type_word(row.get("type")) \
+        if _type_word_ext(row.get("type")) \
                 != "judgment_reconciliation":
             continue
         if _fin(row.get("horizon_h")) != float(HORIZON_H):
@@ -2566,14 +3409,14 @@ def _fold(state: dict, records: list[dict]) -> None:
         if not _word(row.get("judged_ts"), 64) \
                 or not _word(row.get("playbook")):
             continue
-        key = _fold_key(row.get("judged_ts"),
-                        row.get("playbook"))
+        key, _aliases = _resolve(
+            row.get("judged_ts"), row.get("playbook"))
         _rsig = (_fin(row.get("realized_r")),
                  _fin(row.get("move")),
                  _fin(row.get("entry")),
                  _fin(row.get("direction")))
         if key in _recon_sigs and _recon_sigs[key] != _rsig:
-            _poison(key)
+            _poison(key, _aliases)
             continue
         _recon_sigs.setdefault(key, _rsig)
         _stored = _known_pairs.get(key)
@@ -2585,7 +3428,7 @@ def _fold(state: dict, records: list[dict]) -> None:
                     and _rsig[3] is not None
                     and _rsig[3] != _fin(
                         _stored.get("direction")))):
-            _poison(key)
+            _poison(key, _aliases)
             continue
         if key in _poisoned or key in known:
             continue
@@ -2650,9 +3493,32 @@ def cycle(state: dict, records: list[dict], *, now=None,
     journals both: those records are the deployment markers
     stating the measurement window has opened.  A damaged
     window degrades the cycle (counted, nothing folded)."""
+    _state_writeback = None
     if not isinstance(state, dict):
-        return []  # forged standing state: journal nothing
+        _normalized = _dict(state)
+        if not _normalized:
+            return []
+        from collections import ChainMap as _CM
+        if isinstance(state, _CM) and state.maps \
+                and isinstance(state.maps[0], dict):
+            _state_writeback = state.maps[0]
+        state = _normalized
+    # Pin standing state before consuming a records
+    # stream (judgment16b): a generator appending forged
+    # pairs mid-stream states nothing to the fold.
+    _pin = _pin_globals()
+    try:
+        _pinned_state = copy.deepcopy(
+            {k: dict.get(state, k) for k in new_state()})
+    except Exception:  # noqa: BLE001 - uncopyable state
+        _pinned_state = None
     records = _seq(records, 1_000_000) or []
+    _restore_globals(_pin)
+    if _pinned_state is not None:
+        for _k, _v in _pinned_state.items():
+            if _v is None and _k not in state:
+                continue
+            dict.__setitem__(state, _k, _v)
     for key, value in new_state().items():
         state.setdefault(key, value)
     # Any stated damage degrades the cycle: a string/float/
@@ -2759,6 +3625,8 @@ def cycle(state: dict, records: list[dict], *, now=None,
     state["cycles"] = (cyc if isinstance(cyc, int)
                        and not isinstance(cyc, bool)
                        and cyc > 0 else 0) + 1
+    if _state_writeback is not None:
+        _state_writeback.update(state)
     return out
 
 
@@ -2897,7 +3765,7 @@ def _strict_state_body(calibration, verdict) -> bool:
 
 def provider_from_state(state: dict, *, mode: str) -> PriorsProvider:
     """The live provider over the standing state."""
-    if not isinstance(state, dict):
+    if not isinstance(state, dict) and not _dict(state):
         return PriorsProvider(mode=mode)
     state = _dict(state)
     last = state.get("last_calibration")

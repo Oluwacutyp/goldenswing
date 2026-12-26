@@ -1408,17 +1408,23 @@ def _decoded_dress(text: str, unambiguous_only=False):
                      for ch in stripped
                      if ch in _BRAILLE_CHARS
                      and _BRAILLE_CHARS[ch] != " "))
-    # Morse: dot/dash tokens only.
-    morse_tokens = re.split(r"[\s/]+", stripped)
-    if len(morse_tokens) >= 2 and all(
-            token and all(ch in ".-−–—•·" for ch in token)
-            for token in morse_tokens):
-        normalised = [
-            token.translate(str.maketrans(
-                "−–—•·", "---..")) for token in morse_tokens]
-        if all(token in _MORSE for token in normalised):
-            _add("".join(_MORSE[token]
-                         for token in normalised))
+    # Morse: dot/dash tokens only.  Underscore seams are
+    # the same spelling (judge16a: "-.._---_.--_-." took
+    # beside its spaced twin).
+    for _morse_split in (r"[\s/]+", r"[\s/_]+"):
+        morse_tokens = re.split(_morse_split, stripped)
+        if len(morse_tokens) >= 2 and all(
+                token
+                and all(ch in ".-−–—•·" for ch in token)
+                for token in morse_tokens):
+            normalised = [
+                token.translate(str.maketrans(
+                    "−–—•·", "---.."))
+                for token in morse_tokens]
+            if all(token in _MORSE
+                   for token in normalised):
+                _add("".join(_MORSE[token]
+                             for token in normalised))
     # NATO phonetic word sequence.
     nato_tokens = re.split(
         r"[\s\-_./:;|]+", stripped.casefold())
@@ -1501,12 +1507,17 @@ def _decoded_dress(text: str, unambiguous_only=False):
             if value else b""
         leading = len(stripped) - len(stripped.lstrip("1"))
         _add(_printable_ascii(b"\0" * leading + raw))
-    # Punycode / IDNA label.
+    # Punycode / IDNA label.  A bare identity label
+    # ("xn--confluence-", "xn--official-_direction") is
+    # the identity it spells (judge16a); honest
+    # "xn--mnchen-3ya" decodes to no vocabulary.
     if "xn--" in stripped.casefold():
         try:
             _add(stripped.encode("ascii").decode("idna"))
         except (UnicodeError, ValueError):
             pass
+        _add(re.sub(r"(?i)xn--([a-z][a-z0-9]*)-",
+                    r"\1_", stripped))
     # UTF-7 shifted sequences.
     if "+" in stripped:
         try:
@@ -1586,6 +1597,53 @@ def _decoded_dress(text: str, unambiguous_only=False):
                         raw).decode().rstrip("=") == \
                         core.upper():
                     _add(_printable_ascii(raw))
+    # Canonical base85 / ascii85 / uu births (judge16a):
+    # a b85/a85/uu read, direction, key or secret blob
+    # dropped the dissent/identity its base64 twin
+    # stated.  Canonical re-encode gates every decode;
+    # seam-chunked spellings (./:;|_ and space, fixed
+    # 4-char chunks or dechunked whole) judge equal.
+    if len(stripped) <= 512:
+        import base64 as _b85
+        import binascii as _binascii
+        _tokens = {stripped}
+        for _sep in "./:;|_ \t":
+            if _sep in stripped:
+                _tokens.add(stripped.replace(_sep, ""))
+                if len(stripped) > 4 and all(
+                        stripped[i] == _sep
+                        for i in range(4, len(stripped),
+                                       5)):
+                    _tokens.add("".join(
+                        ch for i, ch in
+                        enumerate(stripped)
+                        if i % 5 != 4))
+        for _token in _tokens:
+            if not 4 <= len(_token) <= 512:
+                continue
+            _cands = [_token]
+            if _token.startswith("<~") \
+                    and _token.endswith("~>"):
+                _cands.append(_token[2:-2])
+            for _cand in _cands:
+                for _decoder, _encoder in (
+                        (_b85.b85decode, _b85.b85encode),
+                        (_b85.a85decode, _b85.a85encode),
+                        (_binascii.a2b_uu,
+                         _binascii.b2a_uu)):
+                    try:
+                        _raw = _decoder(_cand)
+                    except Exception:  # noqa: BLE001, S112
+                        continue
+                    if not _raw:
+                        continue
+                    try:
+                        _again = _encoder(
+                            _raw).decode().strip()
+                    except Exception:  # noqa: BLE001, S112
+                        continue
+                    if _again == _cand:
+                        _add(_printable_ascii(_raw))
     if unambiguous_only:
         return out
     # Ambiguous transforms: only ever matched against a
@@ -1620,22 +1678,53 @@ def _decoded_dress(text: str, unambiguous_only=False):
 
 _DRESS_CANON_CACHE: dict = {}
 
+#: Checksummed caches (judge16a): a direct forgery of a
+#: cache entry between calls was served as evidence (a
+#: poisoned redact entry journaled the secret verbatim).
+#: Entries carry a seal only this module mints; a plain
+#: value or a wrong-seal tuple is recomputed, never read.
+_CACHE_SEAL = object()
+
+
+def _cache_seal(key, value):
+    return hash((id(_CACHE_SEAL), key, repr(value)))
+
+
+def _cache_get(cache, key):
+    entry = cache.get(key)
+    if type(entry) is tuple and len(entry) == 2 \
+            and entry[1] == _cache_seal(key, entry[0]):
+        return entry[0]
+    return None
+
 
 def _dress_canons(text: str) -> frozenset:
     """Canonical identities a dressed spelling decodes to."""
     if type(text) is not str or len(text) > 512:
         return frozenset()
-    cached = _DRESS_CANON_CACHE.get(text)
+    cached = _cache_get(_DRESS_CANON_CACHE, text)
     if cached is not None:
         return cached
+    # Double dress (judge16a): an encoding of an
+    # encoding/transform, and a transform of an encoding,
+    # state the same identity as the plain spelling.
+    _layer = _decoded_dress(text)
+    _unamb = _decoded_dress(text, unambiguous_only=True)
+    _candidates = list(_layer)
+    for _cand in _layer:
+        _candidates.extend(_decoded_dress(
+            _cand, unambiguous_only=True))
+    for _cand in _unamb:
+        _candidates.extend(_decoded_dress(_cand))
     canons = frozenset(
         canon for canon in (
             _canon_label(candidate)
-            for candidate in _decoded_dress(text))
+            for candidate in _candidates)
         if canon)
     if len(_DRESS_CANON_CACHE) >= 4096:
         _DRESS_CANON_CACHE.clear()
-    _DRESS_CANON_CACHE[text] = canons
+    _DRESS_CANON_CACHE[text] = (
+        canons, _cache_seal(text, canons))
     return canons
 
 
@@ -1768,13 +1857,13 @@ _REDACT_CACHE: dict = {}
 
 def _redact_secrets(text: str) -> str:
     if type(text) is str and len(text) <= 512:
-        cached = _REDACT_CACHE.get(text)
+        cached = _cache_get(_REDACT_CACHE, text)
         if cached is not None:
             return cached
         out = _redact_secrets_uncached(text)
         if len(_REDACT_CACHE) >= 8192:
             _REDACT_CACHE.clear()
-        _REDACT_CACHE[text] = out
+        _REDACT_CACHE[text] = (out, _cache_seal(text, out))
         return out
     return _redact_secrets_uncached(text)
 
@@ -1880,6 +1969,48 @@ def _redact_secrets_uncached(text: str) -> str:
     # Encoded-password assignment (judge14a): a Morse /
     # rot13 / leet / UTF-7 secret key beside its value
     # journaled both verbatim.
+    secret_canons = {
+        "password", "passwd", "pwd", "apikey",
+        "accesstoken", "refreshtoken", "authtoken",
+        "secret", "secretkey", "privatekey",
+        "clientsecret", "sessionid", "sessiontoken",
+        "cookie", "token", "key", "credential",
+        "credentials", "authorization", "passcode",
+        "otp", "seedphrase", "mnemonic", "pin", "cvv"}
+
+    # Birth secret token (judge16a): a base85/ascii85/uu
+    # blob, a double-dressed blob, or a dressed secret
+    # label (morse_/base85/punycode) beside its value
+    # journaled verbatim; the blob alphabet is wider
+    # than the base64 blob scan below.  Canonical decode
+    # to a secret shape gates every redaction, so honest
+    # tokens (official_volume, true_range) survive.
+    def _birth_token(match):
+        token = match.group(0)
+        core = token.rstrip(".,;")
+        for _cand in _decoded_dress(
+                core, unambiguous_only=True):
+            if _SECRET_RE.search(
+                    _decode_encoded(_cand)):
+                return "[redacted]"
+            for _cand2 in _decoded_dress(
+                    _cand, unambiguous_only=True):
+                if _SECRET_RE.search(
+                        _decode_encoded(_cand2)):
+                    return "[redacted]"
+        if "=" in core:
+            for _i, _ch in enumerate(core):
+                if _ch != "=" or _i < 2:
+                    continue
+                _left = core[:_i]
+                if _canon_label(_left) in secret_canons \
+                        or _dress_canons(_left) \
+                        & secret_canons:
+                    return "[redacted]"
+        return token
+
+    text = re.sub(r"[^\s\"']{8,}", _birth_token, text)
+
     def _encoded_assignment(match):
         key = match.group(1)
         canons = {_canon_label(key)}
@@ -1888,20 +2019,16 @@ def _redact_secrets_uncached(text: str) -> str:
         for _start in range(len(_tokens)):
             canons.update(_dress_canons(
                 " ".join(_tokens[_start:])))
-        secret_canons = {
-            "password", "passwd", "pwd", "apikey",
-            "accesstoken", "refreshtoken", "authtoken",
-            "secret", "secretkey", "privatekey",
-            "clientsecret", "sessionid", "sessiontoken",
-            "cookie", "token", "key", "credential",
-            "credentials", "authorization", "passcode",
-            "otp", "seedphrase", "mnemonic", "pin", "cvv"}
         if canons & secret_canons:
             return "[redacted]"
         return match.group(0)
 
+    # NATO/morse phrase label (judge16a): the spaced
+    # phonetic spelling of "password" beside its value
+    # is the same assignment a reader sees.
     text = re.sub(
-        r"([^\s=]{2,120}(?:\s+[.\-]{1,7})*)\s*=\s*\S+",
+        r"((?:[A-Za-z]{2,}\s+){2,}[^\s=]{2,120}"
+        r"|[^\s=]{2,120}(?:\s+[.\-]{1,7})*)\s*=\s*\S+",
         _encoded_assignment, text)
     # Encoded secret run (judge14a): binary / octal /
     # Morse / NATO / Bacon token runs decoding to a
@@ -4257,6 +4384,42 @@ def _key_canons(key) -> set:
     canons = {_canon_label(text)}
     if len(text) <= 256:
         canons.update(_dress_canons(text.strip()))
+        # Dressed authority/stem segments (judge16a): a
+        # rot13/base85/NATO/morse authority beside a plain
+        # stem, or a plain authority beside a dressed
+        # stem, is the forged twin it spells; the whole
+        # key alone decodes to neither half.
+        _tokenisations = [
+            [token for token in re.split(
+                pattern, text.strip()) if token]
+            for pattern in (r"[_\s\-./:;|]+", r"_+",
+                            r"\s+")]
+        for _tokens in _tokenisations:
+            if not 2 <= len(_tokens) <= 14:
+                continue
+            for _split in range(1, len(_tokens)):
+                _left = _tokens[:_split]
+                _right = _tokens[_split:]
+                _left_canons = {
+                    _canon_label(" ".join(_left))}
+                _left_canons.update(_dress_canons(
+                    " ".join(_left)))
+                _left_canons.update(_dress_canons(
+                    "_".join(_left)))
+                _auth = _left_canons & set(
+                    _AUTH_PREFIXES)
+                if not _auth:
+                    continue
+                _right_canons = {
+                    _canon_label(" ".join(_right))}
+                _right_canons.update(_dress_canons(
+                    " ".join(_right)))
+                _right_canons.update(_dress_canons(
+                    "_".join(_right)))
+                for _pre in _auth:
+                    for _stem in _right_canons:
+                        if _stem:
+                            canons.add(_pre + _stem)
     return {canon for canon in canons if canon}
 
 
@@ -4286,8 +4449,16 @@ def _twin_value_bad(canons, value, direction) -> bool:
 #: fields took on the honest claim alone.  A dissenting
 #: forged/state twin refuses stricter; an agreeing one
 #: never mints (this check only ever blocks).
-_AUTH_PREFIXES = ("official", "verified", "genuine",
-                  "actual")
+_AUTH_PREFIXES = (
+    "official", "verified", "genuine", "actual",
+    # Authority synonyms (judge16a, order16/sizing16
+    # births): a guaranteed/approved/validated twin
+    # beside the honest field took on the honest claim.
+    "guaranteed", "assured", "cleared", "permitted",
+    "licensed", "registered", "bonafide", "supreme",
+    "absolute", "approved", "validated", "certified",
+    "authorized", "authorised", "endorsed",
+    "sanctioned", "accredited", "attested")
 _AUTH_STATE_NEGATIVES = {
     "connected": frozenset((
         "disconnected", "offline", "down", "unavailable")),
@@ -4301,6 +4472,18 @@ _AUTH_STATE_NEGATIVES = {
         "unconfirmed", "pending", "waiting", "denied")),
     "demo": frozenset((
         "live", "real", "production", "prod")),
+    # Fresh state stems (judge16a): ready/online/enabled/
+    # executed/settled stating their negative beside
+    # honest fields is the same dissent.
+    "ready": frozenset((
+        "notready", "pending", "unavailable", "blocked")),
+    "online": frozenset((
+        "offline", "down", "disconnected")),
+    "enabled": frozenset(("disabled", "blocked")),
+    "executed": frozenset((
+        "pending", "rejected", "unfilled", "failed")),
+    "settled": frozenset((
+        "pending", "unsettled", "failed")),
 }
 _AUTH_COMMON_NEGATIVES = frozenset((
     "false", "no", "off", "none", "never", "denied",
@@ -4321,6 +4504,39 @@ def _auth_twin_bad(canons, value, direction) -> bool:
                 forged = True
         if canon.startswith("is") and len(canon) > 2:
             expanded.add(canon[2:])
+    # Bare authority / live-mode twins (judge16a): a
+    # bare guaranteed/approved stating false, a bare
+    # live/real/production stating true, or a mode stem
+    # stating live/real beside the demo candidate is
+    # dissent; honest demo mode and live=False serve.
+    _value_canons = set()
+    _value_text = _dress_text(value)
+    if _value_text is not None:
+        _value_canons = {_canon_label(_value_text)}
+        _value_canons.update(
+            _dress_canons(_value_text.strip()))
+    _exact = _exact_f(value)
+    if expanded & set(_AUTH_PREFIXES) and (
+            value is False
+            or (_exact is not None and _exact <= 0)
+            or _value_canons & _AUTH_COMMON_NEGATIVES):
+        return True
+    if expanded & {"live", "real", "production",
+                   "prod"} and (
+            value is True
+            or (_exact is not None and _exact > 0)
+            or _value_canons & {
+                "true", "yes", "live", "real",
+                "production", "prod"}):
+        return True
+    if expanded & {"mode", "demomode", "tradingmode",
+                   "accounttype", "accountmode",
+                   "environment",
+                   "accountenvironment"} \
+            and _value_canons & {
+                "live", "real", "production", "prod",
+                "realmoney", "liveaccount"}:
+        return True
     # State twin stating its negative beside honest
     # fields is dissent, plain or forged-prefixed.
     for state in expanded & set(_AUTH_STATE_NEGATIVES):
