@@ -72,6 +72,8 @@ def detector_opinions(states: list[MarketState],
     """The detector's raw per-bar opinion: score (0 when it emits
     nothing at the bar), direction (+1/-1/0), sweep-reversal flag."""
     if isinstance(states, (set, frozenset, str, bytes, dict)) \
+            or type(states).__name__ in (
+                "ChainMap", "mappingproxy") \
             or states is None:
         raise ValueError(  # guard channel
             "detector_opinions: states not a list")
@@ -233,6 +235,165 @@ def _nearest_pool(pools, close_v, side):
         if valid else None
 
 
+# Round15 opinion dress: chunked encoded / NATO alfa-whisky
+# / separated braille / forged authority twins beside the
+# detector opinion state the plain claim; honest
+# pass_rate/pwd_index and authority neighbours survive.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "slash": "/",
+    "underscore": "_", "period": ".", "space": " ",
+    "hyphen": "-"}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_BRAILLE15.update({"⠌": "/", "⠸": "_", "⠨": "."})
+_AUTH15 = tuple(
+    pre + suf
+    for pre in ("official", "verified", "genuine",
+                "actual")
+    for suf in ("connected", "healthy", "ok", "filled",
+                "confirmed", "demo", "win", "live",
+                "fresh"))
+_OP_DISSENT15 = frozenset({
+    "detdir", "detscore", "detsweep", "down",
+    "goingdown", "note", "verdict", "allowed",
+    "tradeallowed", "permitted", "authorized",
+    "eligible", "qualified", "greenlit", "halted",
+    "disabled", "denied", "forbidden", "prohibited",
+    "killswitch", "standdown", "observeonly",
+    "paperonly", "demoonly", "monitoronly",
+    "advisoryonly", "offline", "dormant", "withheld",
+    "credential", "bearer", "pincode", "pass", "pwd",
+    "notlive", "nolive", "live", "liveallowed",
+    "gatefailed", "gatepassed", "donottrade",
+    "shadowonly", "blocked", "failed", "trusted",
+    "approved", "password", "secret"})
+
+
+from functools import lru_cache as _lru15
+
+
+@_lru15(maxsize=8192)
+def _op_readings15(text):
+    """Plain readings of a dressed opinion label/value."""
+    if type(text) is not str or not text or len(text) > 512:
+        return set()
+    import base64 as _b64
+    import re as _re
+    out = {text}
+    frontier = {text}
+    for _ in range(3):
+        nxt = set()
+        for raw in frontier:
+            if any(ch in _BRAILLE15 for ch in raw):
+                nxt.add("".join(
+                    _BRAILLE15.get(ch, ch) for ch in raw
+                    if ch in _BRAILLE15 or ch == " "))
+            tokens = _re.findall(r"[a-z]+", raw.casefold())
+            if len(tokens) >= 3 and all(
+                    t in _NATO15 for t in tokens):
+                nxt.add("".join(_NATO15[t] for t in tokens))
+            dechunked = _re.sub(
+                r"(?<=[A-Za-z0-9+/=])[./:;|_]"
+                r"(?=[A-Za-z0-9+/=])", "", raw)
+            if dechunked != raw:
+                nxt.add(dechunked)
+            for tok in _re.findall(
+                    r"[A-Za-z0-9+/=_-]+", raw):
+                if len(tok) < 8:
+                    continue
+                if len(tok) % 2 == 0 and _re.fullmatch(
+                        r"[0-9a-fA-F]+", tok):
+                    try:
+                        plain = bytes.fromhex(tok).decode(
+                            "utf-8")
+                        if plain.isprintable():
+                            nxt.add(plain)
+                    except (UnicodeDecodeError, ValueError):
+                        pass
+                padded = tok + "=" * (-len(tok) % 4)
+                for decoder in (_b64.b64decode,
+                                _b64.urlsafe_b64decode):
+                    try:
+                        plain = decoder(
+                            padded,
+                            validate=False).decode("utf-8")
+                    except Exception:  # noqa: BLE001,S112
+                        continue
+                    if plain.isprintable():
+                        nxt.add(plain)
+                for decoder in (_b64.b85decode,
+                                _b64.a85decode):
+                    try:
+                        plain = decoder(tok).decode("utf-8")
+                    except Exception:  # noqa: BLE001,S112
+                        continue
+                    if plain.isprintable():
+                        nxt.add(plain)
+                try:
+                    plain = _b64.b32hexdecode(
+                        tok.upper()
+                        + "=" * (-len(tok) % 8)).decode(
+                            "utf-8")
+                    if plain.isprintable():
+                        nxt.add(plain)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+                upper = tok.upper().rstrip("=")
+                if _re.fullmatch(r"[A-Z2-7]+", upper):
+                    try:
+                        plain = _b64.b32decode(
+                            upper + "=" * (-len(upper) % 8)
+                        ).decode("utf-8")
+                        if plain.isprintable():
+                            nxt.add(plain)
+                    except Exception:  # noqa: BLE001,S110
+                        pass
+        nxt = {t for t in nxt if t and t not in out
+               and len(t) <= 512}
+        if not nxt or len(out) > 48:
+            break
+        out |= nxt
+        frontier = nxt
+    return out
+
+
+def _op_dissent15(text, compact_of) -> bool:
+    """Dressed dissent/authority/secret beside the opinion
+    (round15); honest counters/neighbours survive."""
+    import re as _re
+    for cand in _op_readings15(text):
+        compact = compact_of(cand)
+        if _re.fullmatch(
+                r"(?:passrate|pwdindex)(?:is)?[0-9]*",
+                compact):
+            continue
+        if compact in _OP_DISSENT15 or any(
+                a in compact for a in _AUTH15):
+            return True
+        folded = cand.casefold()
+        for match in _re.finditer(
+                r"\b(pass|pwd)(?:[_ ]?(rate|index))?"
+                r"\s*(?:is|:|=)?\s*(\S+)", folded):
+            val = match.group(3).strip(".,;:()[]{}\"'<>")
+            if val in ("rate", "index", "is", "the",
+                       "only", "redacted") or _re.fullmatch(
+                    r"[0-9]+(?:\.[0-9]+)?%?", val):
+                continue
+            if len(val) >= 4:
+                return True
+    return False
+
+
 def build_feature_frame(states: list[MarketState],
                         opinions: pd.DataFrame | None = None,
                         *, as_of=None
@@ -355,27 +516,30 @@ def build_feature_frame(states: list[MarketState],
         return "".join(_map.get(ch, ch) for ch in c.lower()
                        if ch.isalnum())
 
+    _op_known = (
+        "det_score", "det_dir", "det_sweep",
+        "session_high", "pin_bar", "token_count",
+        "fencing_token", "sweep_index",
+        "planned_targets", "margin_call",
+        "currency_pair", "stop_loss", "pass_rate",
+        "pwd_index", "official_session", "verified_range",
+        "actual_volume", "genuine_sweep")
     if isinstance(opinions, pd.DataFrame) and any(
-            type(c) is str and c not in (
-                "det_score", "det_dir", "det_sweep",
-                "session_high", "pin_bar", "token_count",
-                "fencing_token", "sweep_index",
-                "planned_targets", "margin_call",
-                "currency_pair", "stop_loss")
-            and _op_compact(c) in (
-                "detdir", "detscore", "detsweep", "down",
-                "goingdown", "note", "verdict",
-                # Round14 synonym twins beside the opinion.
-                "allowed", "tradeallowed", "permitted",
-                "authorized", "eligible", "qualified",
-                "greenlit", "halted", "disabled", "denied",
-                "forbidden", "prohibited", "killswitch",
-                "standdown", "observeonly", "paperonly",
-                "demoonly", "monitoronly", "advisoryonly",
-                "offline", "dormant", "withheld",
-                "credential", "bearer", "pincode")
+            type(c) is str and c not in _op_known
+            and (_op_compact(c) in _OP_DISSENT15
+                 or _op_dissent15(c, _op_compact)
+                 or any(_op_dissent15(v, _op_compact)
+                        for v in opinions[c].tolist()
+                        if type(v) is str)
+                 or any(type(v).__name__ in (
+                     "deque", "ChainMap", "mappingproxy")
+                     or callable(v)
+                     or hasattr(type(v), "__get__")
+                     for v in opinions[c].tolist()))
             for c in opinions.columns):
-        # Homoglyph twin opinion column (round13).
+        # Homoglyph/round15 twin opinion column, or a
+        # container/callback/descriptor value beside the
+        # opinion, is a second statement (round13/15).
         raise ValueError(
             "detector opinions do not align with states")
     if not isinstance(opinions, pd.DataFrame) \

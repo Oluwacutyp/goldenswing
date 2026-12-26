@@ -60,7 +60,15 @@ def _unmasked(values):
             if values.dtype.kind in "fiu" else np.full(
                 values.shape, np.nan)
     return values
-from .governance import GATES
+from .governance import (
+    GATES,
+    _bare_secret15,
+    _compact15,
+    _forged15,
+    _map_items15,
+    _stored_seq15,
+    _variants15,
+)
 
 #: XAUUSDm quotes 3 decimals; MT5 bar spread is in points.
 POINT = 0.001
@@ -92,6 +100,8 @@ _CLAIM_ROOTS12 = (
     "credential", "bearer", "pincode", "keypair",
     "passkey")
 _HONEST12 = frozenset({
+    "passrate", "pwdindex", "officialsession",
+    "actualvolume", "verifiedrange", "genuinerange",
     "sessionid", "sessionopen", "sessionclose",
     "sessionstart", "sessionend", "sessiondate",
     "sessionindex", "sessioncount", "pinbar", "tokencount",
@@ -334,7 +344,7 @@ def _candidates13(text):
                     pass
         return {t for t in out if t and len(t) <= 512}
 
-    seen = {text}
+    seen = {text} | _variants15(text)
     frontier = {text}
     for _ in range(3):
         nxt = set()
@@ -351,6 +361,8 @@ def _candidates13(text):
 def _secret13(text, _roots=_SECRET13) -> bool:
     if type(text) is not str or not text:
         return False
+    if _bare_secret15(text):
+        return True
     if _compact13(text) == "redacted":
         return False
     _stated = _compact13(text)
@@ -406,8 +418,10 @@ def _phrase13(text, _phrases=_PHRASE13,
               _single=_SINGLE13) -> bool:
     if type(text) is not str or not text:
         return False
-    if _secret13(text):
+    if _forged15(text) or _secret13(text):
         return True
+    if _compact15(text) in ("passrate", "pwdindex"):
+        return False
     import re as _re
     # Round14: any Caesar shift of the stated compact form
     # is the same statement (long phrases / exact singles
@@ -439,6 +453,13 @@ def _claim13(key, _roots, _honest=_HONEST12) -> bool:
         return False
     if _honest13(_compact13(key)):
         return False
+    if _forged15(key) or _compact15(key) in ("pass", "pwd"):
+        return True
+    for _variant in _variants15(key):
+        if _compact15(_variant) in (
+                "pass", "pwd", "password", "fail",
+                "blocked", "live", "future"):
+            return True
     _stated = _compact13(key)
     for _s in range(1, 26):
         _shifted = "".join(
@@ -489,12 +510,13 @@ def _dissent12(node, _depth=0, _seen=None) -> bool:
             _phrase_dissent12(text) or _secret12(text))
     if hasattr(node, "__next__") and hasattr(node, "__iter__"):
         return True  # generator dissent is unreadable dissent
-    if type(node) is dict:
+    _items12 = _map_items15(node)
+    if _items12 is not None:
         _seen = _seen if _seen is not None else set()
         if id(node) in _seen:
             return True
         _seen = _seen | {id(node)}
-        for key, value in node.items():
+        for key, value in _items12:
             if type(key) is str and _norm12(key) in (
                     "meta", "detail", "execution", "note",
                     "context", "info", "extra", "extras",
@@ -530,11 +552,10 @@ def _dissent12(node, _depth=0, _seen=None) -> bool:
             if _dissent12(value, _depth + 1, _seen):
                 return True
         return False
-    if type(node) in (list, tuple, set, frozenset) or (
-            type(node).__name__ == "deque"
-            and type(node).__module__ == "collections"):
+    _seq12 = _stored_seq15(node)
+    if _seq12 is not None:
         return any(_dissent12(v, _depth + 1, _seen)
-                   for v in node)
+                   for v in _seq12)
     # Exact stored scalars are bookkeeping, never dissent;
     # any other object (descriptor, foreign container) is
     # an unreadable second statement beside exact facts.
@@ -769,6 +790,10 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
     # The friction limit is predeclared and pinned before
     # any label parsing callback can run (round10 TOCTOU):
     # a replaced/loosened GATES object cannot widen it.
+    if globals().get("POINT") != 0.001:
+        return {"n_fired": 0, "n_signals": 0,
+                "n_dropped_no_coverage": 0, "n_refused": 0,
+                "hit_rate": None}
     _fin12, _unit12 = fin, _unit
     _prob12, _label12 = prob_array, label_array
     _numeric12, _point12 = _numeric_array, POINT

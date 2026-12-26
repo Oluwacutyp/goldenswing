@@ -35,17 +35,28 @@ import numpy as np
 import pandas as pd
 
 from ..backtest.data import REPO_ROOT, load_gold_h1, load_peers
-from ..backtest.harness import (ExitConfig, book_metrics, build_book,
-                                simulate_signal_v2, slice_stats)
+from ..backtest.harness import (
+    ExitConfig,
+    book_metrics,
+    build_book,
+    simulate_signal_v2,
+    slice_stats,
+)
 from ..features import FeatureEngine
 from ..golden.detector import GoldenSignal, GoldenSwingDetector
 from ..reader.reader import MarketReader
 from . import evaluate, trading
+from ._guard import bare_secret15 as _bare15
 from ._guard import count as _count_g
 from ._guard import decoded_forms14 as _decoded14
+from ._guard import decoded_forms15 as _decoded15
 from ._guard import fin as _fin_g
+from ._guard import forged_dissent15 as _forged15
+from ._guard import forged_key15 as _forged_key15
+from ._guard import mapping_layers15 as _layers15
 from ._guard import pos_int as _pos_int_g
-from ._guard import stored_dict
+from ._guard import sequence_items15 as _seq15
+from ._guard import stored_mapping15 as _stored_map15
 from ._guard import unit as _unit_g
 
 
@@ -154,6 +165,7 @@ def _decoded_compacts(key) -> list[str]:
         except Exception:  # noqa: BLE001,S110
             pass
     cands += _decoded14(raw)
+    cands += _decoded15(raw)
     for c in cands:
         fc = _fold_compact(c)
         if fc and fc not in out:
@@ -188,6 +200,8 @@ _DISSENT_COLS = {
 def _col_dissent(col, known) -> bool:
     if type(col) is not str or col in known:
         return False
+    if _forged_key15(col) or _bare15(col):
+        return True
     cand = _fold_compact(col)
     if cand in _DISSENT_COLS or cand in {
             _fold_compact(k) for k in known}:
@@ -274,8 +288,7 @@ def agreement_directions(
     If both directions qualify at a bar (possible — the per-direction
     models are not complements), the direction whose WEAKEST horizon
     score is higher wins; an exact tie is skipped, never guessed."""
-    probs_by_horizon = stored_dict(probs_by_horizon) \
-        if isinstance(probs_by_horizon, dict) else None
+    probs_by_horizon = _stored_map15(probs_by_horizon)
     if probs_by_horizon is None:
         return {}
     # Phrase/wrapper clock beside the canonical horizons
@@ -676,14 +689,23 @@ def verdict_for(r: HorizonResult) -> str:
     def _nested_dissent(d, _depth=0):
         if _depth > 4:
             return True
-        if isinstance(d, dict):
-            return any(
-                _col_dissent(k, ()) or _nested_dissent(
-                    v, _depth + 1)
-                for k, v in d.items())
-        if isinstance(d, (list, tuple, set, frozenset)):
+        _layers = _layers15(d)
+        if _layers is not None:
+            for layer in _layers:
+                for k, v in layer.items():
+                    if _forged15(k, v):
+                        return True
+                    if _forged_key15(k) and type(v) in (
+                            bool, int, float, str):
+                        continue  # agreeing: mints nothing
+                    if _col_dissent(k, ()) or _nested_dissent(
+                            v, _depth + 1):
+                        return True
+            return False
+        _items = _seq15(d)
+        if _items is not None:
             return any(_nested_dissent(v, _depth + 1)
-                       for v in list(d)[:64])
+                       for v in _items[:64])
         if type(d).__name__ == "ndarray":
             return any(_nested_dissent(v, _depth + 1)
                        for v in d.ravel().tolist()[:64])
@@ -695,6 +717,8 @@ def verdict_for(r: HorizonResult) -> str:
         if type(d) is not str and isinstance(d, str):
             d = str.__str__(d)
         if type(d) is str:
+            if _bare15(d):
+                return True
             return any(
                 _fold_compact(c) in _DISSENT_COLS
                 or _fold_compact(c) in (
@@ -707,16 +731,13 @@ def verdict_for(r: HorizonResult) -> str:
     if _nested_dissent(r.standalone) or _nested_dissent(r.control):
         return ("UNMEASURED — nested dissent in the book "
                 "evidence; no verdict is quoted.")
-    standalone = stored_dict(r.standalone) \
-        if isinstance(r.standalone, dict) else None
-    entry = stored_dict(standalone.get(0.5)) if standalone \
-        and isinstance(standalone.get(0.5), dict) else None
-    book = stored_dict(entry.get("book")) if entry \
-        and isinstance(entry.get("book"), dict) else {}
-    shadow = stored_dict(entry.get("shadow")) if entry \
-        and isinstance(entry.get("shadow"), dict) else {}
-    ctrl = stored_dict(r.control) \
-        if isinstance(r.control, dict) else {}
+    standalone = _stored_map15(r.standalone)
+    entry = _stored_map15(standalone.get(0.5)) \
+        if standalone else None
+    book = _stored_map15(entry.get("book")) if entry else {}
+    shadow = _stored_map15(entry.get("shadow")) \
+        if entry else {}
+    ctrl = _stored_map15(r.control)
     book, shadow, ctrl = book or {}, shadow or {}, ctrl or {}
     if _nested_dissent(book) or _nested_dissent(shadow) \
             or _nested_dissent(ctrl) or _nested_dissent(entry):

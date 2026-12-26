@@ -29,14 +29,20 @@ import pandas as pd
 from ..backtest.data import REPO_ROOT
 from ._guard import (
     _numeric_array,
+    bare_secret15,
     class_labels,
     decoded_forms14,
+    decoded_forms15,
+    descriptor_claim,
+    forged_dissent15,
+    forged_key15,
+    mapping_layers15,
     prob_array,
     proba_ok,
     rank100,
     restore_modules,
     snapshot_modules,
-    stored_dict,
+    stored_mapping15,
 )
 from ._guard import fin as _fin
 from .labels import HORIZONS, spec_for
@@ -327,7 +333,8 @@ def _candidates13(text):
                     pass
         return {t for t in out if t and len(t) <= 512}
 
-    seen = {text} | set(decoded_forms14(text))
+    seen = {text} | set(decoded_forms14(text)) \
+        | set(decoded_forms15(text))
     frontier = set(seen)
     for _ in range(3):
         nxt = set()
@@ -343,6 +350,15 @@ def _candidates13(text):
 
 def _secret13(text, _roots=_SECRET13) -> bool:
     if type(text) is not str or not text:
+        return False
+    if bare_secret15(text):
+        return True
+    import re as _re15
+    text = _re15.sub(
+        r"(?i)\b(?:pass_rate|pwd_index|pass_count|pwd_count)"
+        r"(?:\s*[=:]\s*\d+(?:\.\d+)?%?)?(?!\s*[=:])\b",
+        " ", text)
+    if not text.strip():
         return False
     if _compact13(text) == "redacted":
         return False
@@ -406,6 +422,7 @@ _SINGLE13 = frozenset({
     "retired", "deprecated", "invalid", "void",
     "cancelled", "canceled", "aborted", "killed",
     "embargo", "southbound", "northbound", "tanking",
+    "down", "connected", "healthy", "filled", "confirmed",
     "soaring", "nosedive", "moonshot", "selloff",
     "selling", "buying", "downward", "downwards",
     "upward", "upwards", "lower", "higher"})
@@ -418,6 +435,12 @@ def _phrase13(text, _phrases=_PHRASE13,
     if _secret13(text):
         return True
     import re as _re
+    text = _re.sub(
+        r"(?i)\b(?:pass_rate|pwd_index|pass_count|pwd_count)"
+        r"(?:\s*[=:]\s*\d+(?:\.\d+)?%?)?(?!\s*[=:])\b",
+        " ", text)
+    if not text.strip():
+        return False
     # Round14: any Caesar shift of the stated compact form
     # is the same statement (long phrases / exact singles
     # only: a short-root shift of honest prose is noise).
@@ -498,6 +521,10 @@ def _dissent12(node, _depth=0, _seen=None) -> bool:
             _phrase_dissent12(text) or _secret12(text))
     if hasattr(node, "__next__") and hasattr(node, "__iter__"):
         return True  # generator dissent is unreadable dissent
+    _layers15 = mapping_layers15(node)
+    if _layers15 is not None and type(node) is not dict:
+        return any(_dissent12(dict(layer), _depth + 1, _seen)
+                   for layer in _layers15)
     if type(node) is dict:
         _seen = _seen if _seen is not None else set()
         if id(node) in _seen:
@@ -513,9 +540,11 @@ def _dissent12(node, _depth=0, _seen=None) -> bool:
                         return True
                     if _d > 6:
                         return True
-                    if type(v) is dict:
+                    _lay = mapping_layers15(v)
+                    if _lay is not None:
                         return any(_false_leaf(x, _d + 1)
-                                   for x in v.values())
+                                   for layer in _lay
+                                   for x in layer.values())
                     if type(v) in (list, tuple, set,
                                    frozenset) or (
                             type(v).__name__ == "deque"
@@ -526,6 +555,21 @@ def _dissent12(node, _depth=0, _seen=None) -> bool:
                     return False
                 if _false_leaf(value):
                     return True
+            if type(key) is str and forged_dissent15(key, value):
+                return True
+            if type(key) is str and forged_key15(key) and \
+                    type(value) in (bool, int, float, str):
+                # Agreeing forged twin mints nothing and
+                # does not void the honest bundle.
+                if _dissent12(value, _depth + 1, _seen) and \
+                        type(value) is str and \
+                        _compact13(value) not in (
+                            "true", "1", "yes", "up", "long",
+                            "live", "demo", "ok", "healthy",
+                            "connected", "filled", "confirmed",
+                            "take", "approved", "passed"):
+                    return True
+                continue
             if (type(key) is str and (
                     _secret12(key) or _claim_key12(key)
                     or _phrase_dissent12(key))) or (
@@ -728,8 +772,8 @@ class ForecastTable:
         # horizon's arrays. An entry whose scores belong to a
         # different horizon than its key (72-bar scores cited
         # as @1d) is dropped, never relabelled (round7).
-        snap = stored_dict(self.scores) \
-            if isinstance(self.scores, dict) else None
+        _layers = mapping_layers15(self.scores)
+        snap = stored_mapping15(self.scores)
         # Round12: dissent in a non-horizon wrapper beside
         # the scores voids the table; honest extras survive.
         # A malformed horizon entry (lying/non-horizon
@@ -737,7 +781,9 @@ class ForecastTable:
         # not a wrapper: it is dropped below, never cited,
         # and must not void the honest horizons beside it.
         if snap and any(
-                _dissent12({k: v}) for k, v in snap.items()
+                _dissent12({k: v})
+                for layer in (_layers or [snap])
+                for k, v in layer.items()
                 if not (type(k) is int and k in HORIZONS)
                 and not (isinstance(k, (int, np.integer))
                          and isinstance(v, HorizonScores))):
@@ -814,9 +860,16 @@ class MultiHorizonScorer:
         # Round14 TOCTOU: a predict callback rebinding the
         # module vocab/helpers must not disarm the recheck
         # after scoring; snapshot whole, restore before it.
-        _snap14 = snapshot_modules([__name__])
+        _snap14 = snapshot_modules(
+            [__name__, "goldenswing.forecast._guard",
+             "goldenswing.forecast.labels"])
         from .features import build_feature_frame
         X = build_feature_frame(states)
+        _bundle_raw15 = bundle
+        if type(bundle) is not dict:
+            _snap_bundle15 = stored_mapping15(bundle)
+            if _snap_bundle15 is not None:
+                bundle = _snap_bundle15
         if type(bundle) is not dict \
                 or type(bundle.get("features")) is not list \
                 or not bundle["features"] \
@@ -860,18 +913,28 @@ class MultiHorizonScorer:
                     "up", "dn"}
             return False
         def _bundle_dissent():
+            _raw_layers = mapping_layers15(_bundle_raw15)
+            if _raw_layers is not None and any(
+                    _dissent12({k: v})
+                    for layer in _raw_layers
+                    for k, v in layer.items()
+                    if k not in _bundle_known
+                    and not _producer_extra(k, v)):
+                return True
             if any(_dissent12({k: v})
                    for k, v in bundle.items()
                    if k not in _bundle_known
                    and not _producer_extra(k, v)):
                 return True
             _entries = []
-            if type(bundle.get("horizons")) is dict:
-                _entries = list(bundle["horizons"].values())
+            _hor15 = stored_mapping15(bundle.get("horizons"))
+            if _hor15 is not None:
+                _entries = list(_hor15.values())
             if "models" in bundle:
                 _entries.append({"models": bundle["models"]})
             for _entry in _entries:
-                if type(_entry) is not dict:
+                _entry = stored_mapping15(_entry)
+                if _entry is None:
                     continue
                 if any(_dissent12({k: v})
                        for k, v in _entry.items()
@@ -879,14 +942,15 @@ class MultiHorizonScorer:
                                     "labelled_bars")
                        and not _producer_extra(k, v)):
                     return True
-                _models = _entry.get("models")
-                if type(_models) is dict:
+                _models = stored_mapping15(_entry.get("models"))
+                if _models is not None:
                     if any(_dissent12({k: v})
                            for k, v in _models.items()
                            if k not in ("up", "dn")):
                         return True
                     for _side in _models.values():
-                        if type(_side) is dict and any(
+                        _side = stored_mapping15(_side)
+                        if _side is not None and any(
                                 _claim_key12(k)
                                 or _dissent12(v)
                                 for k, v in _side.items()
@@ -1125,6 +1189,20 @@ class MultiHorizonScorer:
         the top-decile citation when any horizon qualifies, else the
         single best horizon — always a true statement about ranks."""
         from ..charts import ForecastNote
+        def _descriptor15(attr):
+            # Absent attribute (SimpleNamespace without
+            # meta) states nothing; a descriptor supplying
+            # it is a flipping claim.
+            if attr in getattr(signal, "__dict__", {}):
+                return False
+            if not any(attr in klass.__dict__
+                       for klass in type(signal).__mro__):
+                return False
+            return descriptor_claim(signal, attr)
+        if any(_descriptor15(attr)
+               for attr in ("meta", "detail", "execution",
+                            "direction", "index")):
+            return None
         if any(_dissent12(getattr(signal, attr, None))
                for attr in ("meta", "detail", "execution")):
             return None

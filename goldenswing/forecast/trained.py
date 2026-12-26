@@ -160,6 +160,10 @@ _Q_LO = (1.0 - INTERVAL_COVERAGE) / 2.0
 _Q_HI = 1.0 - _Q_LO
 
 
+from functools import lru_cache as _lru15
+
+
+@_lru15(maxsize=8192)
 def _key_norms(key) -> set:
     """Every identity a key claims (round9, local copy —
     _guard.metric_norm is read-only this slice): plain,
@@ -314,7 +318,7 @@ _HONEST12 = frozenset({
     "sessionid", "sessionopen", "sessionclose", "sessionstart",
     "sessionend", "sessiondate", "sessionindex", "sessioncount",
     "pinbar", "tokencount", "fencingtoken", "sweepindex",
-    "plannedtargets", "redacted"})
+    "plannedtargets", "redacted", "passrate", "pwdindex"})
 _SECRET12 = (
     "recoveryphrase", "seedphrase", "mnemonicphrase",
     "passcode", "passphrase", "password", "privatekey",
@@ -427,6 +431,168 @@ def _honest13(compact) -> bool:
                for root, suffixes in _HONEST_SUFFIX13.items())
 
 
+# Round15: chunked encoded dissent seamed by . / : ; | _,
+# NATO alfa/whisky, separated braille, forged authority
+# twins (official_/verified_/genuine_/actual_ + connected/
+# healthy/ok/filled/confirmed/demo/win/live/fresh) and
+# bare pass/pwd dress state the plain statement they dress;
+# honest pass_rate/pwd_index counters and authority
+# neighbours (official_session, actual_volume) survive.
+# Stored deque/mappingproxy/ChainMap containers read as
+# their contents, first voice winning a ChainMap; a
+# callback/descriptor is never stored evidence.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "slash": "/",
+    "underscore": "_", "period": ".", "space": " ",
+    "hyphen": "-"}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_BRAILLE15.update({"⠌": "/", "⠸": "_", "⠨": "."})
+_AUTH15 = tuple(
+    pre + suf
+    for pre in ("official", "verified", "genuine",
+                "actual")
+    for suf in ("connected", "healthy", "ok", "filled",
+                "confirmed", "demo", "win", "live",
+                "fresh"))
+
+
+def _readings15(raw, _nato=dict(_NATO15),  # noqa: B006
+                _braille=dict(_BRAILLE15)):  # noqa: B006
+    """Plain readings of round15 dress (chunked / NATO /
+    separated braille), bounded like every other reading."""
+    if type(raw) is not str or not raw or len(raw) > 512:
+        return set()
+    import re as _re15
+    out = set()
+    if any(ch in _braille for ch in raw):
+        plain = "".join(
+            _braille.get(ch, ch) for ch in raw
+            if ch in _braille or ch == " ")
+        if plain.strip():
+            out.add(plain)
+    tokens = _re15.findall(r"[a-z]+", raw.casefold())
+    if len(tokens) >= 3 and all(t in _nato for t in tokens):
+        out.add("".join(_nato[t] for t in tokens))
+    dechunked = _re15.sub(
+        r"(?<=[A-Za-z0-9+/=])[./:;|_]"
+        r"(?=[A-Za-z0-9+/=])", "", raw)
+    if dechunked != raw:
+        out.add(dechunked)
+    return out
+
+
+def _auth15(compact, _auth=_AUTH15) -> bool:
+    return any(a in compact for a in _auth)
+
+
+def _counter15(compact) -> bool:
+    """Honest pass_rate/pwd_index counter statement."""
+    import re as _re15
+    return _re15.fullmatch(
+        r"(?:passrate|pwdindex)(?:is)?[0-9]*",
+        compact) is not None
+
+
+def _clause15(text) -> bool:
+    """Bare pass/pwd secret clause (round15): the value
+    after pass/pwd (or pass_rate=/pwd_index=) is a stated
+    secret unless it is a numeric counter or <redacted>."""
+    import re as _re15
+    guards = {"rate", "index", "is", "the", "only",
+              "mode", "gate", "required", "redacted",
+              "none", "null", "true", "false"}
+    for cand in _candidates13(text):
+        if _counter15(_compact13(cand)):
+            continue
+        folded = _fold13(cand)
+        for match in _re15.finditer(
+                r"\b(pass|pwd)(?:[_ ]?(rate|index))?"
+                r"\s*(?:is|:|=)?\s*(\S+)", folded):
+            val = match.group(3).strip(
+                ".,;:()[]{}\"'<>")
+            if val in guards or _re15.fullmatch(
+                    r"[0-9]+(?:\.[0-9]+)?%?", val):
+                continue
+            if len(val) >= 4:
+                return True
+    return False
+
+
+def _stored_map15(value):
+    """Stored mapping contents (round15): exact dict,
+    mappingproxy, or ChainMap of exact/proxy maps, first
+    voice winning.  A dict subclass / callback /
+    descriptor is a claim, never stored evidence."""
+    if type(value) is dict:
+        return dict(value)
+    kind = type(value)
+    if kind.__name__ == "mappingproxy" \
+            and kind.__module__ == "builtins":
+        return {k: value[k] for k in value}
+    if kind.__name__ == "ChainMap" \
+            and kind.__module__ == "collections":
+        maps = value.maps
+        if type(maps) is not list or not maps:
+            return None
+        out = {}
+        for part in reversed(maps):
+            snap = _stored_map15(part) \
+                if type(part) is not dict else dict(part)
+            if snap is None or type(part).__name__ \
+                    == "ChainMap":
+                return None
+            out.update(snap)
+        return out
+    return None
+
+
+def _stored_seq15(value):
+    """Stored sequence contents: list/tuple/deque."""
+    if type(value) in (list, tuple):
+        return list(value)
+    kind = type(value)
+    if kind.__name__ == "deque" \
+            and kind.__module__ == "collections":
+        return list(value)
+    return None
+
+
+def _deep15(value, _depth=0, _seen=None):
+    """Container contents recursively (round15): stored
+    maps/sequences become plain dict/list; anything else
+    is itself, judged by the exact-field guards."""
+    if _depth > 12:
+        return value
+    snap = _stored_map15(value)
+    if snap is not None:
+        _seen = _seen if _seen is not None else set()
+        if id(value) in _seen:
+            return {}
+        _seen = _seen | {id(value)}
+        return {k: _deep15(v, _depth + 1, _seen)
+                for k, v in snap.items()}
+    seq = _stored_seq15(value)
+    if seq is not None and type(value) is not list:
+        return [_deep15(v, _depth + 1, _seen) for v in seq]
+    if type(value) is list:
+        return [_deep15(v, _depth + 1, _seen)
+                for v in value]
+    return value
+
+
+
+@_lru15(maxsize=8192)
 def _candidates13(text):
     """Decoded spellings of a dressed statement (round13)."""
     if type(text) is not str or not text or len(text) > 512:
@@ -439,7 +605,8 @@ def _candidates13(text):
     from urllib.parse import unquote as _unquote
 
     def _decoded(raw):
-        out = {_unquote(raw), _html.unescape(raw),
+        out = _readings15(raw)
+        out |= {_unquote(raw), _html.unescape(raw),
                _codecs.decode(raw, "rot_13"), raw[::-1],
                "".join(chr(219 - ord(ch))
                        if "a" <= ch <= "z" else
@@ -571,6 +738,8 @@ def _secret13(text, _roots=_SECRET13) -> bool:
         return False
     if _compact13(text) == "redacted":
         return False
+    if _clause15(text):
+        return True
     _stated = _compact13(text)
     for _s in range(1, 26):
         _shifted = "".join(
@@ -624,6 +793,10 @@ def _phrase13(text, _phrases=_PHRASE13,
               _single=_SINGLE13) -> bool:
     if type(text) is not str or not text:
         return False
+    if _counter15(_compact13(text)):
+        return False
+    if _auth15(_compact13(text)):
+        return True
     if _secret13(text):
         return True
     import re as _re
@@ -640,8 +813,12 @@ def _phrase13(text, _phrases=_PHRASE13,
                 for p in _phrases):
             return True
     for cand in _candidates13(text):
+        if _counter15(_compact13(cand)):
+            continue
         words = _re.findall(r"[a-z0-9]+", _fold13(cand))
         compact = "".join(words)
+        if _auth15(compact):
+            return True
         if any(variant in _single or any(
                 p in variant for p in _phrases)
                for variant in _variants13(compact)) or any(
@@ -657,6 +834,8 @@ def _claim13(key, _roots, _honest=_HONEST12) -> bool:
         return False
     if _honest13(_compact13(key)):
         return False
+    if _auth15(_compact13(key)):
+        return True
     _stated = _compact13(key)
     for _s in range(1, 26):
         _shifted = "".join(
@@ -665,10 +844,13 @@ def _claim13(key, _roots, _honest=_HONEST12) -> bool:
         if any(len(root) >= 6 and root in _shifted
                for root in _roots):
             return True
-    return any(root in variant
-               for cand in _candidates13(key)
-               for variant in _variants13(_compact13(cand))
-               for root in _roots)
+    return any(
+        _auth15(variant) or (
+            not _honest13(variant)
+            and any(root in variant
+                    for root in _roots))
+        for cand in _candidates13(key)
+        for variant in _variants13(_compact13(cand)))
 
 
 def _norm12(text) -> str:
@@ -687,6 +869,8 @@ def _claim_key12(key, _norms=_SYNONYM_NORMS,
                  _roots=_CLAIM_ROOTS12,
                  _honest=_HONEST12) -> bool:
     norms = _key_norms(key) if type(key) is str else set()
+    if norms & {"passrate", "pwdindex"}:
+        return False
     if not norms or norms <= _honest:
         return False
     if any(n.startswith("session") and n[7:] in (
@@ -694,7 +878,10 @@ def _claim_key12(key, _norms=_SYNONYM_NORMS,
             "index", "count") for n in norms):
         return False
     return bool(norms & _norms) or any(
-        root in norm for norm in norms for root in _roots)
+        _auth15(norm) or (
+            norm not in _honest
+            and any(root in norm for root in _roots))
+        for norm in norms)
 
 
 def _dissent12(node, producer=False, _depth=0,
@@ -722,6 +909,9 @@ def _dissent12(node, producer=False, _depth=0,
             _phrase_dissent12(text) or _secret12(text))
     if hasattr(node, "__next__") and hasattr(node, "__iter__"):
         return True  # generator dissent is unreadable dissent
+    _snap15 = _stored_map15(node)
+    if _snap15 is not None:
+        node = _snap15
     if type(node) is dict:
         _seen = _seen if _seen is not None else set()
         if id(node) in _seen:
@@ -737,9 +927,11 @@ def _dissent12(node, producer=False, _depth=0,
                         return True
                     if _d > 6:
                         return True
-                    if type(v) is dict:
-                        return any(_false_leaf(x, _d + 1)
-                                   for x in v.values())
+                    _vmap = _stored_map15(v)
+                    if _vmap is not None:
+                        return any(
+                            _false_leaf(x, _d + 1)
+                            for x in _vmap.values())
                     if type(v) in (list, tuple, set,
                                    frozenset) or (
                             type(v).__name__ == "deque"
@@ -809,7 +1001,8 @@ def _dissent12(node, producer=False, _depth=0,
 
 def _synonym_extra(block, known=(),
                    _norms=_SYNONYM_NORMS) -> bool:
-    if type(block) is not dict:
+    block = _stored_map15(block)
+    if block is None:
         return False
     return any(
         not (type(k) is str and k in known)
@@ -1837,6 +2030,7 @@ class ProbabilityBook:
         # (forged n=60 over one statement's 3 cells) must not
         # graduate — n is RECOMPUTED from the cells, and cells
         # with hits/sum outside their count are dropped.
+        data = _deep15(data)
         clean: dict[str, Any] = {"horizons": {}}
         # Round12: dissent in an extra wrapper beside the
         # book, or a generator/set "seen" whose provenance
@@ -2007,6 +2201,7 @@ class ProbabilityBook:
         All three class probabilities must be real probabilities
         in [0, 1]: a partial statement (only "up" stated) or a
         clamped 5.0 used to fold and count toward graduation."""
+        probs = _deep15(probs)
         h = horizon if type(horizon) is int else None
         if h is None or h not in HORIZONS \
                 or type(source) is not str \
@@ -2183,6 +2378,7 @@ def stated_probabilities(outlook: dict | None) -> dict:
     horizon that stated nothing registers nothing."""
     out: dict[str, Any] = {}
     seen_h: set[int] = set()
+    outlook = _deep15(outlook)
     if type(outlook) is not dict:
         return out
     # Round12: dissent in an extra top-level wrapper

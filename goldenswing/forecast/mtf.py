@@ -43,17 +43,24 @@ import pandas as pd
 
 from ._guard import (
     atomic_write,
+    bare_secret15,
     check_output_path,
     class_labels,
     decoded_forms14,
+    decoded_forms15,
+    forged_dissent15,
+    forged_key15,
     frame_arrays,
+    mapping_layers15,
     model_ok,
     pos_int,
     prob_array,
     proba_ok,
     restore_modules,
+    sequence_items15,
     snapshot_modules,
     stamps_sane,
+    stored_mapping15,
 )
 from ._guard import count as _count
 from ._guard import unit as _unit
@@ -233,6 +240,8 @@ def _decoded_tf(text: str) -> list[str]:
             pass
     for _plain in decoded_forms14(raw):
         _add(_plain)
+    for _plain in decoded_forms15(raw):
+        _add(_plain)
     return out
 
 
@@ -260,28 +269,38 @@ _DISSENT_COMPACTS = {
     "seedwords", "recoverywords", "backupphrase",
     "walletseed", "authcode", "onetimecode",
     "verificationcode", "apitoken", "sshkey", "signingkey",
-    "encryptionkey", "masterkey", "connectionstring"}
+    "encryptionkey", "masterkey", "connectionstring",
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo"}
 
 
 def _entry_dissent(entry, known) -> bool:
     """Homoglyph/encoded/value dissent beside exact bundle
-    facts (round13)."""
-    if type(entry) is not dict:
+    facts (round13); round15 chunked/NATO/braille, forged
+    authority/state twins and container layers."""
+    layers = mapping_layers15(entry)
+    if layers is None:
         return False
-    for k, v in entry.items():
-        if type(k) is not str or k in known:
-            continue
-        cand = _dissent_compact(k)
-        if cand in _DISSENT_COMPACTS or cand in {
-                _dissent_compact(x) for x in known}:
-            return True
-        for dec in _decoded_tf(k):
-            if _dissent_compact(dec) in _DISSENT_COMPACTS:
+    for layer in layers:
+        for k, v in layer.items():
+            if type(k) is not str or k in known:
+                continue
+            if forged_dissent15(k, v):
                 return True
-        if _value_dissent14(v):
-            return True
+            if forged_key15(k) and type(v) in (
+                    bool, int, float, str):
+                continue  # agreeing: mints nothing
+            cand = _dissent_compact(k)
+            if cand in _DISSENT_COMPACTS or cand in {
+                    _dissent_compact(x) for x in known}:
+                return True
+            for dec in _decoded_tf(k):
+                if _dissent_compact(dec) in _DISSENT_COMPACTS \
+                        or forged_key15(dec):
+                    return True
+            if _value_dissent14(v):
+                return True
     return False
-
 
 def _value_dissent14(v, _depth=0) -> bool:
     """Direction/gate value in any container (round14)."""
@@ -295,15 +314,23 @@ def _value_dissent14(v, _depth=0) -> bool:
     if type(v) is not str and isinstance(v, str):
         v = str.__str__(v)
     if type(v) is str:
+        if bare_secret15(v):
+            return True
         return any(
             _dissent_compact(c) in _DISSENT_COMPACTS
+            or forged_key15(c)
             for c in [v, *_decoded_tf(v)])
-    if isinstance(v, dict):
+    layers = mapping_layers15(v)
+    if layers is not None:
+        return any(
+            forged_dissent15(k, x)
+            or _value_dissent14(x, _depth + 1)
+            for layer in layers
+            for k, x in list(layer.items())[:64])
+    items = sequence_items15(v)
+    if items is not None:
         return any(_value_dissent14(x, _depth + 1)
-                   for x in list(v.values())[:64])
-    if isinstance(v, (list, tuple, set, frozenset)):
-        return any(_value_dissent14(x, _depth + 1)
-                   for x in list(v)[:64])
+                   for x in items[:64])
     if type(v).__name__ == "ndarray":
         return any(_value_dissent14(x, _depth + 1)
                    for x in v.ravel().tolist()[:64])
@@ -408,8 +435,15 @@ def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
     row stamped at its open would read the H4/D1 bar that merely
     CONTAINS that hour, whose close is hours in the row's future.
     """
-    if type(frames) is not dict:
+    _frames_raw15 = frames
+    frames = stored_mapping15(frames)
+    if frames is None:
         raise ValueError("frames must be a dict")
+    for _layer in mapping_layers15(_frames_raw15) or []:
+        for _tf in _layer:
+            if _respelled_tf(_tf):
+                raise ValueError(
+                    f"respelled timeframe key {_tf!r}")
     if len(frames) > 64:
         raise ValueError("frames junk flood")
     for tf in frames:
@@ -432,7 +466,7 @@ def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
             out[tf] = frame
             continue
         if not isinstance(frame.index, pd.DatetimeIndex):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004
                 f"{tf} frame index must be a DatetimeIndex, "
                 f"got {type(frame.index).__name__}")
         shifted = frame.copy()
@@ -575,7 +609,7 @@ def build_mtf_frame(frames: dict, *, as_of=None,
         if len(frame) == 0:
             continue
         if not isinstance(frame.index, pd.DatetimeIndex):
-            raise ValueError(  # noqa: TRY004
+            raise ValueError(
                 f"cannot build MTF frame: {tf} needs a DatetimeIndex")
         if frame.index.hasnans:
             raise ValueError(
@@ -1023,7 +1057,8 @@ def _models_ok(models) -> bool:
     models (callable predict_proba), never junk truthiness."""
     # Exact dict only: a lying subclass .values() claimed
     # models nothing stored (round9).
-    return type(models) is dict and bool(models) and all(
+    models = stored_mapping15(models)
+    return models is not None and bool(models) and all(
         model_ok(m) for m in models.values())
 
 
@@ -1032,7 +1067,9 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     enough: every model, horizon, and schema entry must be present
     and well-formed, or the bundle is not READY. Old (v1) bundles
     fail here on version — and are retrained automatically."""
-    if type(bundle) is not dict:
+    _bundle_raw15 = bundle
+    bundle = stored_mapping15(bundle)
+    if bundle is None:
         return False, "bundle is not a dict"
     if not _is(bundle.get("version"), BUNDLE_VERSION):
         return False, (f"bundle version {bundle.get('version')!r} "
@@ -1040,6 +1077,8 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     if not _is(bundle.get("symbol"), "XAUUSD"):
         return False, "bundle symbol is not XAUUSD"
     feats = bundle.get("features")
+    if type(feats) is not list:
+        feats = sequence_items15(feats)
     if type(feats) is not list or not feats \
             or not all(type(f) is str and f for f in feats) \
             or len(set(feats)) != len(feats):
@@ -1051,7 +1090,9 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     # fencing_token, sweep_index, planned_targets) survive.
     _feat_set = set(feats)
     _folded = [_dissent_compact(_f) for _f in feats]
-    if any(_f in _DISSENT_COMPACTS for _f in _folded):
+    if any(_f in _DISSENT_COMPACTS for _f in _folded) or any(
+            forged_key15(_f) or bare_secret15(_f)
+            for _f in feats):
         # A direction/gate/secret statement as a feature
         # name (round14) is not a measurement column.
         return False, "bundle feature dissent"
@@ -1065,17 +1106,18 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
             if _twin in _feat_set:
                 return False, "bundle feature twin"
         for _dec in _decoded_tf(_f):
-            if _dissent_compact(_dec) in _folded:
+            if _dissent_compact(_dec) in _folded or \
+                    _dissent_compact(_dec) in _DISSENT_COMPACTS:
                 return False, "bundle feature twin"
     if not _is(bundle.get("feature_set"), FEATURE_SET):
         return False, "bundle is not an MTF feature set"
-    models = bundle.get("models")
-    if type(models) is not dict \
+    models = stored_mapping15(bundle.get("models"))
+    if models is None \
             or not _models_ok(models.get("up")) \
             or not _models_ok(models.get("dn")):
         return False, "bundle lacks up/dn models"
-    horizons = bundle.get("horizons")
-    if type(horizons) is not dict:
+    horizons = stored_mapping15(bundle.get("horizons"))
+    if horizons is None:
         return False, "bundle lacks horizons"
     def _norm_keys(mapping):
         seen = {}
@@ -1093,18 +1135,19 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
         return False, "bundle horizon keys are not the registered set"
     _seen_model_ids: set[int] = set()
     for h in HORIZONS:
-        entry = horizons.get(h) or horizons.get(str(h))
-        if type(entry) is not dict:
+        entry_raw = horizons.get(h) or horizons.get(str(h))
+        entry = stored_mapping15(entry_raw)
+        if entry is None:
             return False, f"bundle lacks horizon {h}"
         # Nested wrapper / phrase / homoglyph / encoded /
         # value dissent beside the exact horizon entry
         # (round12/13) is a second statement.
-        if _entry_dissent(entry, (
+        if _entry_dissent(entry_raw, (
                 "models", "base_rates", "labelled_bars",
                 "spec", "calibrators", "definition")):
             return False, f"bundle horizon {h} dissent"
-        mh = entry.get("models")
-        if type(mh) is not dict or not _models_ok(mh.get("up")) \
+        mh = stored_mapping15(entry.get("models"))
+        if mh is None or not _models_ok(mh.get("up")) \
                 or not _models_ok(mh.get("dn")):
             return False, f"bundle horizon {h} lacks up/dn models"
         for _d in ("up", "dn"):
@@ -1115,8 +1158,9 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
                     # independent clocks (round8).
                     return False, "bundle model aliased"
                 _seen_model_ids.add(id(_m))
-        rates = entry.get("base_rates")
-        if rates is not None and (type(rates) is not dict
+        rates = stored_mapping15(entry.get("base_rates")) \
+            if entry.get("base_rates") is not None else None
+        if entry.get("base_rates") is not None and (rates is None
                 or any(not _exact_scalar(rates.get(d))
                        or _unit(rates.get(d)) is None
                        for d in ("up", "dn"))
@@ -1132,20 +1176,25 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
                                bundle.get("trained_at"))
     if stamp_reason:
         return False, f"bundle {stamp_reason}"
-    quantiles = bundle.get("ref_quantiles")
-    if type(quantiles) is not dict \
+    quantiles = stored_mapping15(bundle.get("ref_quantiles"))
+    if quantiles is None \
             or _norm_keys(quantiles) is None or set(
                 _norm_keys(quantiles)) != set(HORIZONS):
         return False, "bundle lacks reference quantiles"
     for h in HORIZONS:
-        entry = quantiles.get(h) or quantiles.get(str(h))
-        if type(entry) is not dict:
+        entry = stored_mapping15(
+            quantiles.get(h) or quantiles.get(str(h)))
+        if entry is None:
             return False, f"bundle lacks reference quantiles for {h}"
         for dname in ("up", "dn"):
             # Bool/str quantiles coerce under dtype=float
             # (True->1.0): prob_array maps them absent instead.
             # Masked/lying-subclass quantiles state nothing.
             raw_q = entry.get(dname)
+            if type(raw_q) is not list:
+                _seq_q = sequence_items15(raw_q)
+                if _seq_q is not None:
+                    raw_q = _seq_q
             if _masked(raw_q) or (
                     isinstance(raw_q, (list, tuple))
                     and any(not _exact_scalar(v) for v in raw_q)):
@@ -1160,7 +1209,7 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
                     or (np.diff(q) < -1e-9).any():
                 return False, \
                     f"bundle quantiles {h}/{dname} invalid"
-    if _entry_dissent(bundle, (
+    if _entry_dissent(_bundle_raw15, (
             "version", "symbol", "features", "feature_set",
             "models", "horizons", "trained_through",
             "trained_at", "ref_quantiles", "base_rates",
@@ -1465,7 +1514,9 @@ def last_mtf_row(frames: dict, *, as_of=None,
                 f"cannot build MTF frame: {tf} is not a frame")
         for _k, _v in frame.attrs.items():
             _blob = f"{_k}={_v}".casefold()
-            if any(w in _blob for w in (
+            if bare_secret15(f"{_k}={_v}") or \
+                    forged_dissent15(str(_k), _v) or any(
+                    w in _blob for w in (
                     "feed disconnected", "complete=false",
                     "password=", "token=", "secret=")):
                 raise ValueError(
@@ -1519,10 +1570,26 @@ def score_last_row(frames: dict, bundle: dict,
     _prob_array, _class_labels = prob_array, class_labels
     _proba_ok, _unit_snap, _scalar_snap = proba_ok, _unit, _scalar
     _rank_snap = _rank_from_quantiles
-    _snap14 = snapshot_modules([__name__])
+    _snap14 = snapshot_modules(
+        [__name__, "goldenswing.forecast._guard",
+         "goldenswing.forecast.labels",
+         "goldenswing.forecast.structure"])
     _entry_dissent14 = _entry_dissent
+    _bundle_raw15 = bundle
+    if type(bundle) is not dict:
+        _snap_b15 = stored_mapping15(bundle)
+        if _snap_b15 is not None:
+            bundle = _snap_b15
     feats = bundle.get("features") if type(bundle) is dict \
         else None
+    if type(feats) is not list:
+        feats = sequence_items15(feats)
+    if type(bundle) is dict:
+        for _ck in ("horizons", "ref_quantiles"):
+            if type(bundle.get(_ck)) is not dict:
+                _cv = stored_mapping15(bundle.get(_ck))
+                if _cv is not None:
+                    bundle = {**bundle, _ck: _cv}
     if type(bundle) is not dict \
             or type(feats) is not list or not feats \
             or not all(type(f) is str and f for f in feats) \
@@ -1577,7 +1644,9 @@ def score_last_row(frames: dict, bundle: dict,
     # nothing, exactly as _validate_bundle refuses them.
     _folded_feats = [_dissent_compact(_f) for _f in feats]
     if len(set(_folded_feats)) != len(_folded_feats) or any(
-            _f in _DISSENT_COMPACTS for _f in _folded_feats):
+            _f in _DISSENT_COMPACTS for _f in _folded_feats) \
+            or any(forged_key15(_f) or bare_secret15(_f)
+                   for _f in feats):
         restore_modules(_snap14)
         return None, "bundle invalid: feature twin"
     for _h, _key in horizon_keys.items():
@@ -1779,7 +1848,7 @@ def score_last_row(frames: dict, bundle: dict,
                               f"horizon {h} {dname}")
             ranks[h][dname] = rank
     restore_modules(_snap14)
-    if _entry_dissent14(bundle, (
+    if _entry_dissent14(_bundle_raw15, (
             "version", "symbol", "features", "feature_set",
             "models", "horizons", "trained_through",
             "trained_at", "ref_quantiles", "base_rates",

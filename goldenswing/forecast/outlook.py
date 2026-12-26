@@ -69,11 +69,17 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ._guard import bare_secret15 as _bare15
 from ._guard import count as _count_g
 from ._guard import decoded_forms14 as _decoded14
+from ._guard import decoded_forms15 as _decoded15
 from ._guard import fin as _fin2
-from ._guard import frame_arrays, label01, stored_dict
+from ._guard import forged_dissent15 as _forged15
+from ._guard import frame_arrays, label01
+from ._guard import mapping_layers15 as _layers15
 from ._guard import rank100 as _rank100_g
+from ._guard import redact_bare15 as _redact_bare15
+from ._guard import stored_mapping15 as _stored_map15
 from ._guard import unit as _unit_g
 from .calibration import band_for_rank
 from .labels import HORIZONS, spec_for
@@ -349,6 +355,8 @@ def _decoded_forms(text: str) -> list[str]:
             pass
     for _plain in _decoded14(raw):
         _add(_plain)
+    for _plain in _decoded15(raw):
+        _add(_plain)
     # Double-encoded dress (round14): decode the decodings
     # once more, bounded.
     for _plain in tuple(out):
@@ -476,6 +484,8 @@ def _value_dissent(value: Any, depth: int = 0) -> bool:
     if type(value) is not str and isinstance(value, str):
         value = str.__str__(value)  # np.str_ stored text
     if type(value) is str:
+        if _bare15(value):
+            return True
         for cand in [value, *_decoded_forms(value)]:
             if _compact_key(cand) in _VALUE_DISSENT:
                 return True
@@ -486,9 +496,12 @@ def _value_dissent(value: Any, depth: int = 0) -> bool:
     if isinstance(value, (list, tuple, set, frozenset)):
         return any(_value_dissent(v, depth + 1)
                    for v in list(value)[:64])
-    if isinstance(value, dict):
-        return any(_value_dissent(v, depth + 1)
-                   for v in list(value.values())[:64])
+    _layers = _layers15(value)
+    if _layers is not None:
+        return any(
+            _forged15(k, v) or _value_dissent(v, depth + 1)
+            for layer in _layers
+            for k, v in list(layer.items())[:64])
     # Container dress (round14): ChainMap/mappingproxy state
     # their values, a namespace its fields, an ndarray its
     # stored cells — iterating keys/ints hid the dissent.
@@ -538,6 +551,20 @@ def _dissent_key(key: Any, value: Any = None,
     compact = _compact_key(key)
     if not compact or compact in _HONEST_COMPACT:
         return False
+    # Round15 forged authority/state twin: dissenting
+    # refuses stricter, agreeing mints nothing (and does
+    # not void the honest read beside it).
+    if _forged15(key, value):
+        return True
+    if compact in ("connected", "healthy", "ok", "filled",
+                   "confirmed", "demo") or any(
+            compact.startswith(pre) and len(compact) > len(pre)
+            for pre in ("official", "verified", "genuine",
+                        "actual")):
+        return _value_dissent(value) if isinstance(
+            value, (dict, list, tuple, set)) or type(
+            value).__name__ in ("ChainMap", "mappingproxy",
+                                "deque") else False
     if compact in ("direction", "verdict", "signal",
                    "call", "stance"):
         return True  # a call stated beside the exact facts
@@ -584,8 +611,10 @@ def _has_dissent(mapping: Any, known: Any = ()) -> bool:
         frozen = _known_frozen(known)
         if frozen is not None and mapping.keys() <= frozen:
             return False
-    return isinstance(mapping, dict) and any(
-        _dissent_key(k, v, known) for k, v in mapping.items())
+    _layers = _layers15(mapping)
+    return _layers is not None and any(
+        _dissent_key(k, v, known)
+        for layer in _layers for k, v in layer.items())
 
 
 def _canonical_map(mapping: Any) -> dict[int, Any]:
@@ -598,8 +627,7 @@ def _canonical_map(mapping: Any) -> dict[int, Any]:
     # Stored items only: a lying dict subclass whose items()
     # forges horizons over an empty stored map rendered calls
     # nothing stated (round10).
-    snap = stored_dict(mapping) if isinstance(
-        mapping, dict) else None
+    snap = _stored_map15(mapping)
     if snap is None:
         return out
     for key, value in snap.items():
@@ -621,8 +649,7 @@ def _ambiguous_horizons(mapping: Any) -> set[int]:
     (24 and "24" — the duplicate-key JSON shape): two
     outlooks for one clock, surfaced unavailable, never
     silently absent (round13)."""
-    snap = stored_dict(mapping) if isinstance(
-        mapping, dict) else None
+    snap = _stored_map15(mapping)
     if not snap:
         return set()
     seen: set[int] = set()
@@ -688,8 +715,7 @@ def _respelled_horizons(mapping: Any) -> set[int]:
     fullwidth/Arabic-digit, reversed ("d3", "w1", "day3") and
     week ("1w", "wk") spellings dropped it just as silently."""
     import re as _re
-    snap = stored_dict(mapping) if isinstance(
-        mapping, dict) else None
+    snap = _stored_map15(mapping)
     if not snap:
         return set()
     out: set[int] = set()
@@ -878,15 +904,15 @@ def _snapshot_samples(samples: Any) -> list[dict]:
     out = []
     _seen: dict[int, dict] = {}
     for s in items:
-        if not isinstance(s, dict):
+        if _layers15(s) is None:
             continue
         if id(s) in _seen:
             # Same object aliased N times stays ONE snapshot
             # object, so _dedupe_pool still counts it once.
             out.append(_seen[id(s)])
             continue
-        snap = stored_dict(s)
-        if snap is not None and _has_dissent(snap, (
+        snap = _stored_map15(s)
+        if snap is not None and _has_dissent(s, (
                 "bar_time", "horizon", "up", "dn", "ret_pct",
                 "run_up", "run_dn", "y_up", "y_dn")):
             # Phrase/twin/wrapper dissent beside the exact
@@ -930,6 +956,38 @@ def _clean_text(value, limit=80) -> str:
     # Homoglyph dress (round13): "p\u0430ssword is X" /
     # "t\u0430ke long now" leaked past every keyword pattern.
     first = _fold_text(first)
+    # Round15: bare pass./pwd|/pass_rate=<secret> redacted,
+    # honest pass_rate=0.87/pwd_index=3 preserved; chunked/
+    # NATO/braille secret or dissent spans never render.
+    first = _redact_bare15(first)
+    _secret_compact15 = ("password", "passcode", "secret",
+                         "credential", "apikey", "privatekey",
+                         "seedwords", "authcode")
+    for _dec15 in _decoded15(first):
+        _dc15 = "".join(c for c in _dec15.lower()
+                        if c.isalnum())
+        if any(w in _dc15 for w in _secret_compact15) or \
+                _dc15 in _VALUE_DISSENT:
+            return "[redacted]"
+    _toks15 = first.split(" ")
+    _i15 = 0
+    while _i15 < len(_toks15):
+        _hit15 = False
+        for _j15 in range(
+                min(len(_toks15), _i15 + 16), _i15, -1):
+            _span15 = " ".join(_toks15[_i15:_j15])
+            for _dec15 in _decoded15(_span15):
+                _dc15 = "".join(c for c in _dec15.lower()
+                                if c.isalnum())
+                if any(w in _dc15
+                       for w in _secret_compact15):
+                    _toks15[_i15:_j15] = ["[redacted]"]
+                    _hit15 = True
+                    break
+            if _hit15:
+                break
+        _i15 += 1
+    first = " ".join(_toks15)
     if "&#" in first:
         import html as _html14
         first = _html14.unescape(first)
@@ -1545,7 +1603,9 @@ def _clean_stamp(v):
     import re as _re0
     if _re0.fullmatch(r"session_[a-z0-9_]+", v):
         return v
-    for _dec in _decoded_forms(v):
+    if _bare15(v):
+        return None
+    for _dec in [*_decoded_forms(v), *_decoded15(v)]:
         _dc = "".join(c for c in _dec.lower() if c.isalnum())
         if any(w in _dc for w in (
                 "password", "passcode", "secret", "credential",
@@ -2044,8 +2104,8 @@ def build_outlook(*, ranks: dict, close: float | None,
     expiry: dict[str, Any] = {}
     # Snapshot mutable inputs once: a flipping dict/list must
     # not state one thing at validation and another at use.
-    ranks = stored_dict(ranks) if isinstance(
-        ranks, dict) else None
+    _ranks_raw15 = ranks
+    ranks = _stored_map15(ranks)
     ranks = ranks or {}
     # Generator samples materialize once (round10); stored
     # sample items only.
@@ -2200,11 +2260,13 @@ def build_outlook(*, ranks: dict, close: float | None,
         "rankup", "rankdn", "rankdown", "u", "d"}
     for h in sorted(set(rank_map) | _respelled):
         pair = rank_map.get(h)
-        pair = pair if type(pair) is dict else {}
+        _pair_raw15 = pair
+        pair = _stored_map15(pair) or {}
         if any(type(k) is str and k not in ("up", "dn")
                and "".join(c for c in k.lower()
                            if c.isalnum()) in _rank_synonyms
-               for k in pair) or _has_dissent(pair, ("up", "dn")):
+               for k in pair) or _has_dissent(
+                _pair_raw15, ("up", "dn")):
             # A contradictory synonym twin beside the canonical
             # pair ("down": 99 beside "dn": 5) was silently
             # ignored while the pair rendered (round11).

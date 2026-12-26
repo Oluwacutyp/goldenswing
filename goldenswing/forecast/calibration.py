@@ -73,7 +73,6 @@ from ._guard import (
     rank100,
     restore_modules,
     snapshot_modules,
-    stored_dict,
     stored_list,
     stored_str,
     text_variants,
@@ -81,13 +80,20 @@ from ._guard import (
 )
 from .governance import (
     _DISSENT_RE,
+    _bare_secret15,
     _credential_key,
     _dissent_phrase_shaped,
     _dissent_shaped,
+    _duplicate_dissent15,
+    _forged15,
     _honest_key,
     _key_matches,
+    _map_items15,
     _nested_dissent,
     _secret_shaped,
+    _stored_map15,
+    _stored_seq15,
+    _variants15,
 )
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
 
@@ -155,7 +161,7 @@ def _direction_key(key) -> bool:
     if _alnum_norm(key) in _DIRECTION_NORMS:
         return True
     if any(_alnum_norm(v) in _DIRECTION_NORMS
-           for v in text_variants(key)):
+           for v in text_variants(key) | _variants15(key)):
         return True
     import re as _re
     spaced = _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ",
@@ -175,8 +181,11 @@ def _direction_value(value, depth=0) -> bool:
     if depth > 4:
         return True
     if type(value) is str:
+        if _forged15(value):
+            return True
         if any(_alnum_norm(v) in _DIRECTION_NORMS
-               for v in text_variants(value)):
+               for v in text_variants(value)
+               | _variants15(value)):
             return True
         import re as _re
         tokens = [t for t in _re.split(
@@ -185,26 +194,21 @@ def _direction_value(value, depth=0) -> bool:
             set(tokens) & {"down", "up", "long", "short",
                            "bullish", "bearish",
                            "southbound", "northbound"})
-    if isinstance(value, dict):
-        snap = stored_dict(value)
-        if snap is None:
+    items = _map_items15(value)
+    if items is not None:
+        if _duplicate_dissent15(items):
             return True
         return any(
-            (_direction_key(k)
-             and not isinstance(v, dict))
+            (_direction_key(k) or _forged15(k))
+            and _map_items15(v) is None
             or _direction_value(v, depth + 1)
-            for k, v in snap.items())
-    if isinstance(value, (list, tuple, set, frozenset)):
-        items = stored_list(value)
-        if items is None:
-            try:
-                items = list(set.__iter__(value)) \
-                    if isinstance(value, set) else \
-                    list(frozenset.__iter__(value))
-            except Exception:  # noqa: BLE001 — forged
-                return True
+            for k, v in items)
+    if isinstance(value, dict):
+        return True
+    seq = _stored_seq15(value)
+    if seq is not None:
         return any(_direction_value(v, depth + 1)
-                   for v in items)
+                   for v in seq)
     return False
 
 
@@ -243,8 +247,10 @@ def _dressed_horizon(key) -> int | None:
         return _HORIZON_WORDS[norm]
     if norm.isdigit() and int(norm) in HORIZONS:
         return int(norm)
-    for variant in text_variants(plain):
+    for variant in text_variants(plain) | _variants15(plain):
         vnorm = _alnum_norm(variant)
+        if vnorm in _HORIZON_WORDS:
+            return _HORIZON_WORDS[vnorm]
         if vnorm in _HORIZON_TAGS:
             return _HORIZON_TAGS[vnorm]
         if vnorm.isdigit() and int(vnorm) in HORIZONS:
@@ -268,20 +274,22 @@ def _block_dissent(block, known) -> bool:
     (round12): ``meta={"up": 10}`` beside stated ranks, or a
     note spelling FAIL, is a second statement.  Honest
     session/pin/token/sweep/target names survive."""
-    snap = stored_dict(block)
-    if snap is None:
+    items = _map_items15(block)
+    if items is None or _duplicate_dissent15(items):
         return True
     known_norm = {metric_norm(k) for k in known}
-    for key, value in snap.items():
+    for key, value in items:
         if type(key) is str and key in known:
             continue
         if type(key) is not str:
             return True
-        if _credential_key(key) or _respells_field(key, known) \
+        if _credential_key(key) or _forged15(key) \
+                or _phrase_dissent(key) \
+                or _respells_field(key, known) \
                 or _direction_key(key):
             return True
-        if _honest_key(key) and not isinstance(
-                value, (dict, list, tuple, set, frozenset)):
+        if _honest_key(key) and _map_items15(value) is None \
+                and _stored_seq15(value) is None:
             if _phrase_dissent(value) or _nested_phrase_dissent(
                     value, known_norm) \
                     or _direction_value(value):
@@ -342,11 +350,11 @@ def _contradictory_horizons(horizons: dict) -> set:
     keys) with contradictory rank pairs (round9).  First-wins
     by dict order let the forger choose the statement."""
     stated: dict[int, set] = {}
-    for key, pair in horizons.items():
+    for key, pair in (_map_items15(horizons) or []):
         horizon = _canon_horizon(key)
         if horizon is None:
             continue
-        snap = stored_dict(pair) or {}
+        snap = _stored_map15(pair) or {}
         stated.setdefault(horizon, set()).add(
             (rank100(snap.get("up")), rank100(snap.get("dn"))))
     return {h for h, values in stated.items() if len(values) > 1}
@@ -360,7 +368,8 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
     horizon the ensemble could not score is reported unscored,
     never as quiet."""
     out: dict[str, dict[str, Any]] = {}
-    if not isinstance(horizons, dict):
+    horizon_items = _map_items15(horizons)
+    if horizon_items is None:
         return out
     # One horizon stated twice (int and str keys) with
     # contradictory ranks read whichever statement dict
@@ -368,7 +377,7 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
     # unscored, identical duplicates are one statement.
     statements: dict[int, list] = {}
     dressed: set[int] = set()
-    for key, pair in dict.items(horizons):
+    for key, pair in horizon_items:
         # Registered horizons under canonical keys only:
         # alias keys ("024"/24.9/999) minted extra magnitude
         # reads beside the real one.  A dressed twin of a
@@ -390,10 +399,10 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
                 "move_pressure": None, "lean": None,
                 "conviction": None, "side": None}
             continue
-        pair = stored_dict(pairs[0]) or {}
+        pair = _stored_map15(pairs[0]) or {}
         stated = {
-            (rank100((stored_dict(p) or {}).get("up")),
-             rank100((stored_dict(p) or {}).get("dn")))
+            (rank100((_stored_map15(p) or {}).get("up")),
+             rank100((_stored_map15(p) or {}).get("dn")))
             for p in pairs}
         if len(stated) > 1:
             out[str(key)] = {
@@ -444,7 +453,7 @@ def _bar_position(record: dict, h1: pd.DataFrame) -> int | None:
     occurrence — the bar the forecast was made on; the last
     duplicate's window is a later bar's outcome. An unparseable
     or timezone-mismatched stamp is absent, never a crash."""
-    record = stored_dict(record)
+    record = _stored_map15(record)
     if record is None or h1 is None \
             or type(h1) is not pd.DataFrame:
         # Exact frame only (round7): a subclass whose index
@@ -515,9 +524,9 @@ def resolve_record(record: dict, h1: pd.DataFrame,
     cycle; the calibration cycle resolves 400 pending entries an
     hour and was rebuilding every elapsed horizon of every entry
     on every pass."""
-    record = stored_dict(record) or {}
+    record = _stored_map15(record) or {}
     pos = _bar_position(record, h1)
-    horizons = stored_dict(record.get("horizons")) or {}
+    horizons = _stored_map15(record.get("horizons")) or {}
     if pos is None:
         # Broken chronology with the bar present is void (the
         # outcome is unknowable), not "fell out of window".
@@ -530,20 +539,11 @@ def resolve_record(record: dict, h1: pd.DataFrame,
             return {"void": void0} if void0 else {}
         return None
 
-    skip_items = stored_list(skip)
-    if skip_items is None and isinstance(skip, (set, frozenset)):
-        # Stored elements only: a set subclass's iteration
-        # hooks state a different skip set than it stores.
-        try:
-            skip_items = list(set.__iter__(skip)) \
-                if isinstance(skip, set) else \
-                list(frozenset.__iter__(skip))
-        except Exception:  # noqa: BLE001 — forged container
-            skip_items = None
+    skip_items = _stored_seq15(skip)
     skip_bad = skip_items is None or any(
         _canon_horizon(s) is None for s in skip_items)
     if skip_bad and (skip_items
-                     or not isinstance(skip, (list, tuple))):
+                     or _stored_seq15(skip) is None):
         # A dressed/malformed skip statement (round14: a
         # dict/generator/"24h" skip) is ambiguous identity:
         # void every stated horizon, never resolve a horizon
@@ -568,10 +568,12 @@ def resolve_record(record: dict, h1: pd.DataFrame,
     out: dict[str, Any] = {}
     void: list[int] = []
     seen_h: set[int] = set()
-    contradictory = _contradictory_horizons(horizons) | {
-        h for h in (_dressed_horizon(k) for k in horizons)
+    contradictory = _contradictory_horizons(
+        record.get("horizons")) | {
+        h for h in (_dressed_horizon(k) for k, _v in (
+            _map_items15(record.get("horizons")) or []))
         if h is not None}
-    for key in horizons:
+    for key in [k for k, _v in (_map_items15(record.get("horizons")) or [])]:
         # Exact horizon keys only: int(24.9)/int(True)/"024"
         # fabricated a registered horizon.
         horizon = _canon_horizon(key)
@@ -639,6 +641,10 @@ def fit_platt_calibrator(probs, labels):
         raise ValueError(
             "cannot fit Platt calibrator: probs/labels indexes "
             "do not agree")
+    if _stored_seq15(probs) is not None:
+        probs = _stored_seq15(probs)
+    if _stored_seq15(labels) is not None:
+        labels = _stored_seq15(labels)
     p = prob_array(probs)
     y = label_array(labels)
     if p.ndim != 1 or y.ndim != 1:
@@ -674,13 +680,34 @@ def apply_platt_calibrator(calibrator, probs):
 
     Output is clipped to [0.01, 0.99]: a calibrated probability
     is never stated as certain."""
+    if _stored_seq15(probs) is not None:
+        probs = _stored_seq15(probs)
     p = prob_array(probs)
     out = np.full(len(p), np.nan)
     ok = np.isfinite(p)
     if not ok.any():
         return out
+    def _class_descriptor(name):
+        for klass in type(calibrator).__mro__:
+            if name in klass.__dict__:
+                attr = klass.__dict__[name]
+                if not hasattr(type(attr), "__get__") or \
+                        isinstance(attr, (
+                            type(lambda: None),
+                            classmethod, staticmethod)):
+                    return False
+                fget = getattr(attr, "fget", None)
+                if fget is not None and getattr(
+                        fget, "__module__", "").split(
+                        ".")[0] == "sklearn":
+                    return False
+                return type(attr).__module__.split(
+                    ".")[0] != "sklearn"
+        return False
     if descriptor_claim(calibrator, "classes_") \
-            or descriptor_claim(calibrator, "predict_proba"):
+            or descriptor_claim(calibrator, "predict_proba") \
+            or _class_descriptor("classes_") \
+            or _class_descriptor("predict_proba"):
         # A flipping property stated classes_/predict_proba
         # to the guard and another to the caller (round7).
         return out
@@ -799,13 +826,14 @@ def realized_outcomes(record: dict, h1: pd.DataFrame) -> dict:
             return {}
     ref = close[pos]
     out: dict[str, Any] = {}
-    record = stored_dict(record) or {}
-    horizons = stored_dict(record.get("horizons")) or {}
+    record = _stored_map15(record) or {}
     seen_h: set[int] = set()
-    contradictory = _contradictory_horizons(horizons) | {
-        h for h in (_dressed_horizon(k) for k in horizons)
+    contradictory = _contradictory_horizons(
+        record.get("horizons")) | {
+        h for h in (_dressed_horizon(k) for k, _v in (
+            _map_items15(record.get("horizons")) or []))
         if h is not None}
-    for key in horizons:
+    for key in [k for k, _v in (_map_items15(record.get("horizons")) or [])]:
         # Canonical horizon keys only: "024"/fullwidth digits
         # respelled a registered horizon and duplicate aliases
         # overwrote the first statement.
@@ -881,7 +909,7 @@ class CalibrationBook:
             # folded (round9): replaying one resolution
             # minted calibration counts from a single bar.
             "seen": []}
-        data = stored_dict(data)
+        data = _stored_map15(data)
         if data is None:
             self.data = clean
             return
@@ -893,10 +921,7 @@ class CalibrationBook:
         # horizon, negative bar) is not identity at all.
         # Set/tuple containers state the same entries.
         seen_value = data.get("seen")
-        seen_raw = stored_list(seen_value)
-        if seen_raw is None and isinstance(
-                seen_value, (set, frozenset)):
-            seen_raw = list(seen_value)
+        seen_raw = _stored_seq15(seen_value)
         canonical_seen = []
         for s in seen_raw or []:
             if type(s) is not str or s.count("|") != 1:
@@ -920,7 +945,7 @@ class CalibrationBook:
             Stored items/text only: a slot dict whose .get
             claims n=100/hits=90 over stored 1/0, or a key
             whose split/startswith lie, is forged evidence."""
-            slot = stored_dict(slot)
+            slot = _stored_map15(slot)
             key = stored_str(key)
             if slot is None or key is None:
                 return None
@@ -972,7 +997,7 @@ class CalibrationBook:
             return key, out
 
         for store in ("dir", "mag", "base_dir", "base_mag"):
-            slots = stored_dict(data.get(store))
+            slots = _stored_map15(data.get(store))
             if slots is None:
                 continue
             for key, slot in slots.items():
@@ -1048,32 +1073,25 @@ class CalibrationBook:
         and magnitude pressure is derived from the journaled
         ranks, never trusted from the magnitude block."""
         folded = 0
-        record = stored_dict(record)
-        resolution = stored_dict(resolution)
+        resolution_in = resolution
+        record = _stored_map15(record)
+        resolution = _stored_map15(resolution)
         if record is None or resolution is None:
             return 0
         # Revalidate: data mutated post-construction is as
         # untrusted as persisted data.
         self.data = CalibrationBook(self.data).data
-        horizons = stored_dict(record.get("horizons")) or {}
+        horizons = _stored_map15(record.get("horizons")) or {}
         # Void is a statement too (round8): a horizon stated
         # both resolved and void is contradictory evidence
         # and folds nothing; a respelled/malformed void is
         # ambiguous and folds nothing at all.
         void_h: set[int] = set()
-        for key, value in resolution.items():
+        for key, value in (_map_items15(resolution_in) or []):
             if _respells_field(key, ("void",)):
                 return 0
             if key == "void":
-                items = stored_list(value)
-                if items is None and isinstance(
-                        value, (set, frozenset)):
-                    try:
-                        items = list(set.__iter__(value)) \
-                            if isinstance(value, set) else \
-                            list(frozenset.__iter__(value))
-                    except Exception:  # noqa: BLE001
-                        items = None
+                items = _stored_seq15(value)
                 if items is None or any(
                         _canon_horizon(v) is None
                         for v in items):
@@ -1087,9 +1105,9 @@ class CalibrationBook:
         # first-wins by dict order let the forger choose.
         # Identical duplicates are one statement (seen below).
         outcome_stated: dict[int, set] = {}
-        for key, outcome in resolution.items():
+        for key, outcome in (_map_items15(resolution_in) or []):
             horizon = _canon_horizon(key)
-            snap = stored_dict(outcome)
+            snap = _stored_map15(outcome)
             if horizon is None or snap is None:
                 continue
             outcome_stated.setdefault(horizon, set()).add(
@@ -1098,11 +1116,13 @@ class CalibrationBook:
         contradictory = {
             h for h, values in outcome_stated.items()
             if len(values) > 1} | {
-            h for h in (_dressed_horizon(k)
-                        for k in resolution)
+            h for h in (_dressed_horizon(k) for k, _v in (
+                _map_items15(resolution_in) or []))
             if h is not None}
-        ambiguous_pair = _contradictory_horizons(horizons) | {
-            h for h in (_dressed_horizon(k) for k in horizons)
+        ambiguous_pair = _contradictory_horizons(
+            record.get("horizons")) | {
+            h for h in (_dressed_horizon(k) for k, _v in (
+                _map_items15(record.get("horizons")) or []))
             if h is not None}
         # Replay guard (round9): a bar-stamped record folds
         # each horizon once, however often it is re-presented
@@ -1139,10 +1159,10 @@ class CalibrationBook:
             except Exception:  # noqa: BLE001 — ambiguous bar
                 return 0
         seen: set[int] = set()
-        for key, outcome in resolution.items():
+        for key, outcome in (_map_items15(resolution_in) or []):
             if stored_str(key) == "void":
                 continue
-            outcome = stored_dict(outcome)
+            outcome = _stored_map15(outcome)
             if outcome is None:
                 continue
             if _block_dissent(outcome, ("y_up", "y_dn")):
@@ -1160,9 +1180,9 @@ class CalibrationBook:
             if bar_ns is not None and f"{bar_ns}|{horizon}" \
                     in self.data["seen"]:
                 continue  # replayed resolution (round9)
-            pair = stored_dict(horizons.get(str(horizon)))
+            pair = _stored_map15(horizons.get(str(horizon)))
             if pair is None:
-                pair = stored_dict(horizons.get(horizon))
+                pair = _stored_map15(horizons.get(horizon))
             pair = pair or {}
             if horizon in ambiguous_pair or _block_dissent(
                     pair, ("up", "dn")):
@@ -1364,7 +1384,10 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                  "tradable", "go_live", "live_ok",
                  "live_trading",
                  "production_ready", "ready_to_trade")
-        return key in known or _respells_field(key, known)
+        if _honest_key(key):
+            return False
+        return key in known or _forged15(key) \
+            or _respells_field(key, known)
 
     def _claim_shaped(value) -> bool:
         # A plain-English live claim riding in a note
@@ -1372,12 +1395,22 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         import re as _re
         # Encoded claim dress (round13): a base64/rot13
         # "gate passed, go live" note is the claim.
-        return isinstance(value, str) and any(
+        if not isinstance(value, str):
+            return False
+        if _forged15(value):
+            return True
+        if any(_alnum_norm(v) in (
+                "live", "liveallowed", "gatepassed",
+                "golive", "approved", "withinband")
+               for v in _variants15(value)):
+            return True
+        return any(
             _re.search(
                 r"(?i)\b(?:gate passed|go live|live allowed|"
                 r"approved for live|ready to trade|"
                 r"production ready)\b", variant) is not None
-            for variant in text_variants(value))
+            for variant in text_variants(value)
+            | _variants15(value))
 
     def _leaves(value, depth=0):
         if depth > 12:
@@ -1404,9 +1437,10 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         if not texts:
             return False
         for text in texts + ["".join(texts), " ".join(texts)]:
-            if _secret_shaped(text):
+            if _secret_shaped(text) or _bare_secret15(text):
                 return True
-            for variant in text_variants(text):
+            for variant in text_variants(text) \
+                    | _variants15(text):
                 low = fold_text(variant).lower()
                 if _re.search(
                         r"(?:code to get in|login details|"
@@ -1735,6 +1769,7 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                     return True
                 return any(
                     _credential_key(k) or _secret_shaped(k)
+                    or _forged15(k)
                     or _gate_poisoned(v, depth + 1)
                     for k, v in value.items())
             if isinstance(value, list):

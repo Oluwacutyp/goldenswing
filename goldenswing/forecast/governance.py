@@ -26,6 +26,7 @@ fail-closed: live use needs all four gates PASS.
 """
 from __future__ import annotations
 
+import itertools as _itertools15
 import re
 from dataclasses import dataclass
 from decimal import Decimal
@@ -194,7 +195,475 @@ _SECRET_RE = re.compile(
     r"|(?<![\w-])pin(?![\w-])\s*(?:is\b|[:=])\s*\S+)")
 
 
-def _dressed_variants14(value) -> set:
+# ------------------------------------------------- round15 dress
+# Chunked canonical encodings seamed by . / : ; | _ , NATO
+# alfa/whisky and separated braille are the plain statement
+# they spell; forged official_/verified_/genuine_/actual_
+# authority twins never mint a verdict; bare pass/pwd with
+# a tail is a credential while honest pass_rate/pwd_index
+# counters are bookkeeping.  Canonical re-encoding judges
+# every chunked candidate, so honest prose/identifiers do
+# not decode into twins they are not.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "zero": "0",
+    "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8",
+    "nine": "9", "underscore": "_", "hyphen": "-",
+    "period": ".", "dot": ".", "slash": "/",
+    "space": " "}
+_BRAILLE15 = {}
+for _i15, _c15 in enumerate("abcdefghij"):
+    _BRAILLE15[_c15] = chr(0x2800 + [
+        1, 3, 9, 25, 17, 11, 27, 19, 10, 26][_i15])
+for _i15, _c15 in enumerate("klmnopqrst"):
+    _BRAILLE15[_c15] = chr(
+        ord(_BRAILLE15[chr(97 + _i15)]) + 4)
+for _c15, _v15 in zip("uvwxyz",
+                      [0x25, 0x27, 0x3a, 0x2d, 0x3d, 0x35]):
+    _BRAILLE15[_c15] = chr(0x2800 + _v15)
+_BRAILLE15 = {v: k for k, v in _BRAILLE15.items()}
+_NATO_WORDS15 = tuple(sorted(_NATO15, key=len, reverse=True))
+_BRAILLE15["⠀"] = " "
+_BRAILLE_NUM15 = chr(0x283c)
+_AUTH_PRE15 = ("official", "verified", "genuine", "actual")
+_AUTH_SUF15 = (
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo", "live", "liveallowed", "calibrated", "pass",
+    "passed", "withinband", "ready", "approved", "valid",
+    "win", "winner", "verdict", "demoonly", "healthyok")
+_BARE15_RE = re.compile(
+    r"(?i)\b(?:pass|pwd)(?![a-z])"
+    r"(?:\s*(?:is|:|=)\s*\S+"
+    r"|\s+(?=\S*[\d._~+/=-])\S{4,})"
+    r"|\b(?:pass|pwd)[-_](?:rate|index)\s*[:=]\s*"
+    r"(?!\d+(?:\.\d+)?(?:\s|$))[^ \s,;]{4,}")
+_HONEST_COUNTER15 = re.compile(
+    r"(?i)(?:pass|pwd)[-_](?:rate|index)"
+    r"(?:\s*[:=]\s*-?\d+(?:\.\d+)?)?")
+
+
+def _compact15(text) -> str:
+    if type(text) is not str:
+        return ""
+    return "".join(
+        ch for ch in _fold_text(text).casefold()
+        if ch.isalnum())
+
+
+def _canonical_plains15(body) -> list:
+    import base64 as _b64
+    out = []
+    if type(body) is not str or not 2 <= len(body) <= 4096:
+        return out
+    raws = []
+    if len(body) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", body):
+        raw = bytes.fromhex(body)
+        if raw.hex() == body.lower():
+            raws.append(raw)
+    stripped = body.rstrip("=")
+    if len(stripped) >= 2 and len(stripped) % 4 != 1 \
+            and re.fullmatch(r"[A-Za-z0-9+/=_-]+", body):
+        try:
+            raw = _b64.b64decode(
+                stripped.translate(str.maketrans("-_", "+/"))
+                + "=" * (-len(stripped) % 4), validate=True)
+        except Exception:  # noqa: BLE001 — not encoded
+            raw = None
+        if raw is not None and body in (
+                _b64.b64encode(raw).decode(),
+                _b64.b64encode(raw).decode().rstrip("="),
+                _b64.urlsafe_b64encode(raw).decode(),
+                _b64.urlsafe_b64encode(raw).decode()
+                .rstrip("=")):
+            raws.append(raw)
+    upper = body.upper().rstrip("=")
+    if len(upper) >= 2 and len(upper) % 8 in (0, 2, 4, 5, 7):
+        padded = upper + "=" * (-len(upper) % 8)
+        for decode, encode, alphabet in (
+                (_b64.b32decode, _b64.b32encode, r"[A-Z2-7]+"),
+                (_b64.b32hexdecode, _b64.b32hexencode,
+                 r"[0-9A-V]+")):
+            if not re.fullmatch(alphabet, upper):
+                continue
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112 — not encoded
+                continue
+            if body.upper() in (
+                    encode(raw).decode(),
+                    encode(raw).decode().rstrip("=")):
+                raws.append(raw)
+    for raw in raws:
+        try:
+            plain = raw.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+        if plain and all(32 <= ord(c) < 127 for c in plain) \
+                and plain not in out:
+            out.append(plain)
+    return out
+
+
+def _chunked_plains15(text) -> list:
+    if type(text) is not str:
+        return []
+    stripped = text.strip().strip(".,;:()[]{}\"'")
+    if not stripped or len(stripped) > 4096:
+        return []
+    out = list(_canonical_plains15(stripped))
+    if re.fullmatch(
+            r"[A-Za-z0-9+/=]+(?:[_./:;|][A-Za-z0-9+/=]+)+",
+            stripped):
+        deseamed = re.sub(r"[_./:;|]", "", stripped)
+        for plain in _canonical_plains15(deseamed):
+            if plain not in out:
+                out.append(plain)
+        if not out:
+            # Seam character inside the body itself (a
+            # base64 "/" or urlsafe "_"): delete only the
+            # periodic seam positions, keep body seams.
+            for seam in ("/", "_"):
+                idx = [i for i, ch in enumerate(stripped)
+                       if ch == seam]
+                if len(idx) < 2:
+                    continue
+                for stride in range(3, 13):
+                    for offset in range(stride):
+                        hits = [i for i in idx
+                                if i % stride == offset]
+                        if len(hits) < 2 or len(hits) < \
+                                len(idx) - 2:
+                            continue
+                        body = "".join(
+                            ch for i, ch in
+                            enumerate(stripped)
+                            if i not in hits)
+                        for plain in _canonical_plains15(body):
+                            if plain not in out:
+                                out.append(plain)
+    return [c for c in out if c and c != stripped]
+
+
+def _nato_plains15(text) -> list:
+    out = []
+    tokens = re.findall(r"[a-z]+", _fold_text(text).lower())
+    if len(tokens) == 1 and tokens[0] in (
+            "zero", "one", "two", "three", "four", "five",
+            "six", "seven", "eight", "nine"):
+        out.append(_NATO15[tokens[0]])
+    # Contiguous NATO runs of >=2 (x ray merged) inside a
+    # statement are the word they spell.
+    run = []
+    runs = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "x" and i + 1 < len(tokens) \
+                and tokens[i + 1] == "ray":
+            run.append("x")
+            i += 2
+            continue
+        if tok in _NATO15:
+            run.append(_NATO15[tok])
+            i += 1
+            continue
+        if len(run) >= 2:
+            runs.append("".join(run))
+        run = []
+        i += 1
+    if len(run) >= 2:
+        runs.append("".join(run))
+    for plain in runs:
+        if plain.strip() and plain not in out:
+            out.append(plain)
+    # Glued NATO (deltaoscarwhiskynovember) as a whole
+    # identifier: greedy longest-word parse, >=3 letters.
+    compact = _compact15(text)
+    if len(compact) >= 9 and compact.isalpha():
+        words = _NATO_WORDS15
+        pos, letters = 0, []
+        while pos < len(compact):
+            hit = next(
+                (w for w in words
+                 if compact.startswith(w, pos)), None)
+            if hit is None:
+                letters = []
+                break
+            letters.append(_NATO15[hit])
+            pos += len(hit)
+        if len(letters) >= 3:
+            plain = "".join(letters)
+            if plain not in out:
+                out.append(plain)
+    return out
+
+
+def _braille_plains15(text) -> list:
+    out = []
+    if not any("\u2800" <= ch <= "\u28ff" for ch in text):
+        return out
+    # Maximal braille runs, cells seamed by space . | / : ;
+    # _ - : single-cell seams join, multi-cell seams are
+    # word breaks, a doubled seam is a space.
+    for run in re.findall(
+            r"[\u2800-\u28ff]+(?:[ .|/:;_-]+"
+            r"[\u2800-\u28ff]+)*", text):
+        if all(ch in _BRAILLE15 or ch == _BRAILLE_NUM15
+               for ch in run):
+            plain = ""
+            numeric = False
+            for ch in run:
+                if ch == _BRAILLE_NUM15:
+                    numeric = True
+                    continue
+                letter = _BRAILLE15[ch]
+                if numeric and letter in "abcdefghij":
+                    plain += str(
+                        ("abcdefghij".index(letter) + 1) % 10)
+                else:
+                    numeric = False
+                    plain += letter
+            if plain.strip() and plain not in out:
+                out.append(plain.strip())
+            continue
+        for sep in " .|/:;_-":
+            if sep not in run or any(
+                    ch not in _BRAILLE15
+                    and ch != _BRAILLE_NUM15 and ch != sep
+                    for ch in run):
+                continue
+            toks = run.split(sep)
+            if len(toks) < 2 or not all(
+                    tok == "" or all(
+                        (c in _BRAILLE15 and c != "⠀")
+                        or c == _BRAILLE_NUM15
+                        for c in tok) for tok in toks):
+                continue
+            if all(len(tok) <= 1 for tok in toks):
+                plain = ""
+                numeric = False
+                for tok in toks:
+                    if tok == "":
+                        plain += " "
+                        numeric = False
+                    elif tok == _BRAILLE_NUM15:
+                        numeric = True
+                    elif numeric and _BRAILLE15[tok] \
+                            in "abcdefghij":
+                        plain += str((
+                            "abcdefghij".index(
+                                _BRAILLE15[tok]) + 1) % 10)
+                    else:
+                        numeric = False
+                        plain += _BRAILLE15[tok]
+            else:
+                plain = " ".join(
+                    "".join(_BRAILLE15[c] for c in tok)
+                    if tok else "" for tok in toks)
+            plain = plain.strip()
+            if plain and plain not in out:
+                out.append(plain)
+            break
+    return out
+
+
+def _variants15_uncached(text) -> set:
+    out = set()
+    if type(text) is not str or not text or len(text) > 4096:
+        return out
+    frontier = {text}
+    seen = {text}
+    for _ in range(2):
+        nxt = set()
+        for item in frontier:
+            nxt.update(_chunked_plains15(item))
+            nxt.update(_nato_plains15(item))
+            nxt.update(_braille_plains15(item))
+            # Chunked token inside a plain sentence.
+            for tok in re.findall(r"\S+", item):
+                for plain in _chunked_plains15(tok):
+                    nxt.add(plain)
+                    nxt.add(item.replace(tok, plain))
+        nxt = {x for x in nxt - seen if x and len(x) <= 4096}
+        if not nxt:
+            break
+        seen |= nxt
+        out |= nxt
+        frontier = nxt
+    return out
+
+
+from functools import lru_cache as _lru15
+
+
+@_lru15(maxsize=8192)
+def _variants15_cached(text: str):
+    return frozenset(_variants15_uncached(text))
+
+
+def _variants15(text) -> set:
+    if type(text) is not str or len(text) > 4096:
+        return _variants15_uncached(text)
+    return set(_variants15_cached(text))
+
+
+def _forged15_uncached(text) -> bool:
+    """Forged-authority twin: official_/verified_/
+    genuine_/actual_ + connected/healthy/ok/filled/
+    confirmed/demo (and live/calibrated kin), compact,
+    separated, reversed or dressed, never mints
+    authority.  Honest neighbours (official_session,
+    actual_volume, verified_range) are not claims."""
+    if type(text) is not str or not text:
+        return False
+    for cand in {text} | _variants15(text):
+        compact = _compact15(cand)
+        tokens = re.findall(
+            r"[a-z]+", _fold_text(cand).lower())
+        for pre in _AUTH_PRE15:
+            for suf in _AUTH_SUF15:
+                if compact in (
+                        pre + suf, suf + pre,
+                        pre + suf + "true",
+                        pre + suf + "yes",
+                        pre + suf + "status",
+                        pre + suf + "value"):
+                    return True
+        if any(a in _AUTH_PRE15 and b in _AUTH_SUF15
+               or b in _AUTH_PRE15 and a in _AUTH_SUF15
+               for a, b in _itertools15.pairwise(tokens)):
+            return True
+    return False
+
+
+def _bare_secret15_uncached(text) -> bool:
+    """Bare pass/pwd with a tail is the credential;
+    honest pass_rate/pwd_index counters are not."""
+    if type(text) is not str or not text:
+        return False
+    if _HONEST_COUNTER15.fullmatch(text.strip()):
+        return False
+    return any(
+        _BARE15_RE.search(cand) is not None
+        for cand in {text} | _variants15(text))
+
+
+@_lru15(maxsize=8192)
+def _forged15_cached(text: str) -> bool:
+    return _forged15_uncached(text)
+
+
+def _forged15(text) -> bool:
+    if type(text) is not str or len(text) > 4096:
+        return _forged15_uncached(text)
+    return _forged15_cached(text)
+
+
+@_lru15(maxsize=8192)
+def _bare_secret15_cached(text: str) -> bool:
+    return _bare_secret15_uncached(text)
+
+
+def _bare_secret15(text) -> bool:
+    if type(text) is not str or len(text) > 4096:
+        return _bare_secret15_uncached(text)
+    return _bare_secret15_cached(text)
+
+
+def _map_items15(value, depth=0):
+    """All stored (key, value) items of a dict /
+    mappingproxy / ChainMap, every ChainMap layer
+    included (shadowed dissent is still stated), else
+    None.  Exact container types only: a subclass's
+    iteration hooks state a different mapping."""
+    if depth > 4:
+        return None
+    if isinstance(value, dict):
+        snap = _stored_dict(value)
+        return list(snap.items()) if snap is not None \
+            else None
+    from collections import ChainMap as _ChainMap
+    from types import MappingProxyType as _MappingProxy
+    if type(value) is _MappingProxy:
+        snap = _stored_dict(dict(value))
+        return list(snap.items()) if snap is not None \
+            else None
+    if type(value) is _ChainMap:
+        layers = value.maps
+        if type(layers) is not list or len(layers) > 16:
+            return None
+        items = []
+        for layer in layers:
+            got = _map_items15(layer, depth + 1)
+            if got is None:
+                return None
+            items.extend(got)
+        return items
+    return None
+
+
+def _stored_map15(value):
+    """Merged stored mapping (first statement wins) or
+    None; duplicate-statement dissent is judged from
+    _map_items15 by the caller."""
+    items = _map_items15(value)
+    if items is None:
+        return None
+    out = {}
+    for key, item in items:
+        if key not in out:
+            out[key] = item
+    return out
+
+
+def _stored_seq15(value):
+    """Stored items of a list/tuple/deque/set/frozenset,
+    else None.  Exact deque only."""
+    snap = _stored_list(value)
+    if snap is not None:
+        return snap
+    from collections import deque as _deque
+    if type(value) is _deque:
+        return list(value) if len(value) <= 100000 else None
+    if isinstance(value, (set, frozenset)):
+        try:
+            return list(set.__iter__(value)) \
+                if isinstance(value, set) else \
+                list(frozenset.__iter__(value))
+        except Exception:  # noqa: BLE001 — forged
+            return None
+    return None
+
+
+def _duplicate_dissent15(items) -> bool:
+    """One key stated twice with different values across
+    container layers is two truths, never first-wins."""
+    seen = {}
+    for key, value in items or []:
+        try:
+            if key in seen:
+                prior = seen[key]
+                if type(prior) is not type(value) \
+                        or prior != value:
+                    return True
+            else:
+                seen[key] = value
+        except Exception:  # noqa: BLE001 — forged eq
+            return True
+    return False
+
+
+def _dressed_variants14_uncached(value) -> set:
     """Round14 encodings of a statement: Caesar/rot47 shifts,
     base85/ascii85/base32hex tokens, morse/binary/octal/
     decimal codepoints, punycode and one extra encoding
@@ -204,6 +673,7 @@ def _dressed_variants14(value) -> set:
     out = set()
     if type(value) is not str or not value or len(value) > 512:
         return out
+    out |= _variants15(value)
     for shift in range(1, 26):
         out.add("".join(
             chr((ord(ch) - 97 + shift) % 26 + 97)
@@ -287,13 +757,35 @@ def _dressed_variants14(value) -> set:
     return out
 
 
-def _secret_shaped(value) -> bool:
+
+@_lru15(maxsize=8192)
+def _dressed_variants14_cached(text: str) -> frozenset:
+    return frozenset(_dressed_variants14_uncached(text))
+
+
+def _dressed_variants14(value) -> frozenset:
+    if type(value) is not str or len(value) > 4096:
+        return frozenset(_dressed_variants14_uncached(value))
+    return _dressed_variants14_cached(value)
+
+def _secret_shaped_uncached(value) -> bool:
     """A credential-shaped string.  Verdicts and state are
     journaled/rendered; a secret that rode in as a chunk
     note, system name, or detail value must not ride out
     verbatim (round9)."""
     if type(value) is not str:
         return False
+    if _bare_secret15(value):
+        return True
+    for _cand in {value} | _variants15(value):
+        if re.search(
+                r"(?i)\b(?:password|passwd|passphrase|"
+                r"passcode|secret|credential|mnemonic|"
+                r"api[-_ ]?key|private[-_ ]?key|access[-_ ]?key)"
+                r"\s+(?!(?:count|label|bar|index|rate|"
+                r"is\b|policy|reset|manager)\b)\S{4,}",
+                _cand):
+            return True
     if _SECRET_RE.search(value) is not None:
         return True
     # Dressed/encoded credential statements (round13):
@@ -386,6 +878,17 @@ def _secret_shaped(value) -> bool:
     return False
 
 
+
+@_lru15(maxsize=8192)
+def _secret_shaped_cached(text: str) -> bool:
+    return _secret_shaped_uncached(text)
+
+
+def _secret_shaped(value) -> bool:
+    if type(value) is not str or len(value) > 4096:
+        return _secret_shaped_uncached(value)
+    return _secret_shaped_cached(value)
+
 def _fmt(value: float) -> str:
     """Gate detail at honest precision (round10): a metric
     a hair under the gate printed ``0.550`` beside the word
@@ -405,7 +908,8 @@ def _system_ok(system) -> bool:
     credential-shaped name is not a name either."""
     return type(system) is str \
         and _SYSTEM_RE.fullmatch(system) is not None \
-        and not _secret_shaped(system)
+        and not _secret_shaped(system) \
+        and not _forged15(system)
 
 
 def _shown(value) -> str:
@@ -705,7 +1209,7 @@ def _key_candidates_cached(key: str):
     import html as _html
     from urllib.parse import unquote
 
-    texts = {key}
+    texts = {key} | _variants15(key)
     frontier = {key}
     for _ in range(2):
         decoded = set()
@@ -889,7 +1393,9 @@ def _vocab_intact() -> bool:
 # credentials or verdict claims.
 _HONEST_KEYS = {
     "pin_bar", "token_count", "fencing_token", "sweep_index",
-    "planned_targets",
+    "planned_targets", "pass_rate", "pwd_index",
+    "official_session", "actual_volume", "verified_range",
+    "genuine_range",
 }
 
 
@@ -925,17 +1431,36 @@ _DISSENT_RE = re.compile(
     r"withheld|suppressed|stopped|activated)\b")
 
 
-def _dissent_phrase_shaped(value) -> bool:
+def _dissent_phrase_shaped_uncached(value) -> bool:
     """Dissent phrase in any dress (round13): encoded,
     spaced, homoglyph or invisible-tag FAIL beside exact
     PASS facts is the FAIL statement."""
-    return type(value) is str and any(
+    if type(value) is not str:
+        return False
+    if _forged15(value):
+        return True
+    variants = _text_variants(value) | _dressed_variants14(value)
+    if any(_compact15(v) in (
+            "down", "dn", "future", "label", "target",
+            "outcome", "bias") for v in variants | {value}):
+        return True
+    return any(
         _DISSENT_RE.search(variant) is not None
-        for variant in _text_variants(value)
-        | _dressed_variants14(value))
+        for variant in variants)
 
 
-def _dissent_shaped(value) -> bool:
+
+@_lru15(maxsize=8192)
+def _dissent_phrase_shaped_cached(text: str) -> bool:
+    return _dissent_phrase_shaped_uncached(text)
+
+
+def _dissent_phrase_shaped(value) -> bool:
+    if type(value) is not str or len(value) > 4096:
+        return _dissent_phrase_shaped_uncached(value)
+    return _dissent_phrase_shaped_cached(value)
+
+def _dissent_shaped_uncached(value) -> bool:
     """A plain-English dissent statement (round12): FAIL /
     blocked / not live spelled out beside exact PASS facts
     is the same second statement as a respelled metric."""
@@ -944,7 +1469,18 @@ def _dissent_shaped(value) -> bool:
         or _secret_shaped(value))
 
 
-def _credential_key(key) -> bool:
+
+@_lru15(maxsize=8192)
+def _dissent_shaped_cached(text: str) -> bool:
+    return _dissent_shaped_uncached(text)
+
+
+def _dissent_shaped(value) -> bool:
+    if type(value) is not str or len(value) > 4096:
+        return _dissent_shaped_uncached(value)
+    return _dissent_shaped_cached(value)
+
+def _credential_key_uncached(key) -> bool:
     """A credential-shaped field name (round13): api_key /
     session_cookie / token beside exact facts is a credential
     statement, however plain its value reads.  Honest
@@ -952,6 +1488,15 @@ def _credential_key(key) -> bool:
     pin_bar) is exempt by name."""
     if type(key) is not str or _honest_key(key):
         return False
+    if _compact15(key) in ("pass", "pwd"):
+        return True
+    for _variant in _variants15(key):
+        if _compact15(_variant) in (
+                "pass", "pwd", "password", "passwd",
+                "passphrase", "apikey", "secret",
+                "credential", "privatekey", "accesskey",
+                "sessioncookie", "sessiontoken"):
+            return True
     folded = _fold_text(key).lower()
     tokens = [t for t in re.split(r"[^a-z0-9]+", folded) if t]
     norm = _metric_norm(key) or ""
@@ -969,6 +1514,17 @@ def _credential_key(key) -> bool:
         & set(tokens)) or (
             "private" in tokens and "key" in tokens)
 
+
+
+@_lru15(maxsize=8192)
+def _credential_key_cached(text: str) -> bool:
+    return _credential_key_uncached(text)
+
+
+def _credential_key(value) -> bool:
+    if type(value) is not str or len(value) > 4096:
+        return _credential_key_uncached(value)
+    return _credential_key_cached(value)
 
 _VERDICT_KEYS = {
     "liveallowed", "status", "verdict", "blockers",
@@ -1017,15 +1573,16 @@ def _nested_dissent(value, known_norm, depth=0,
         return True
     scalar = (_dissent_phrase_shaped if _phrase_only
               else _dissent_shaped)
-    if isinstance(value, dict):
-        snap = _stored_dict(value)
-        if snap is None:
+    map_items = _map_items15(value)
+    if map_items is not None:
+        if _duplicate_dissent15(map_items):
             return True
-        for key, item in snap.items():
-            if type(key) is str and _credential_key(key):
+        for key, item in map_items:
+            if type(key) is str and (
+                    _credential_key(key) or _forged15(key)):
                 return True
-            if _honest_key(key) and not isinstance(
-                    item, (dict, list, tuple, set, frozenset)):
+            if _honest_key(key) and _map_items15(item) is None \
+                    and _stored_seq15(item) is None:
                 if scalar(item):
                     return True
                 continue
@@ -1037,35 +1594,25 @@ def _nested_dissent(value, known_norm, depth=0,
                                _phrase_only):
                 return True
         return False
-    if isinstance(value, (list, tuple)):
-        items = _stored_list(value)
-        if items is None or len(items) > 256:
+    if isinstance(value, dict):
+        return True
+    seq_items = _stored_seq15(value)
+    if seq_items is not None:
+        items = seq_items
+        if len(items) > 256:
             return True
         for item in items:
             # A metric/verdict name stated as a list element
             # (the set-of-pairs shape) is that statement.
             if type(item) is str and (
                     _metric_norm(item) in _VERDICT_KEYS
+                    or _forged15(item)
                     or _key_matches(item, known_norm)):
                 return True
             if _nested_dissent(item, known_norm, depth + 1,
                                _phrase_only):
                 return True
         return False
-    if isinstance(value, (set, frozenset)):
-        # Stored elements only: a set subclass's iteration
-        # hooks state a different set than it stores.
-        try:
-            items = list(set.__iter__(value)) \
-                if isinstance(value, set) else \
-                list(frozenset.__iter__(value))
-        except Exception:  # noqa: BLE001 — forged container
-            return True
-        if len(items) > 256:
-            return True
-        return any(_nested_dissent(v, known_norm, depth + 1,
-                                   _phrase_only)
-                   for v in items)
     if type(value) is str:
         return scalar(value)
     import datetime as _dt
@@ -1261,7 +1808,13 @@ def _respelled(measured_in: dict, known: set) -> str | None:
     accounting) stay legal; a key that normalizes to a known
     metric without BEING it quarantines the gate."""
     known_norm = {_metric_norm(k) for k in known}
-    for key, value in measured_in.items():
+    items = measured_in if isinstance(measured_in, list) \
+        else _map_items15(measured_in)
+    if items is None:
+        return "<container>"
+    if _duplicate_dissent15(items):
+        return "<duplicate>"
+    for key, value in items:
         if key in known and type(key) is str:
             continue
         if type(key) is not str:
@@ -1274,7 +1827,9 @@ def _respelled(measured_in: dict, known: set) -> str | None:
         # Round7: tab/dot/trailing-space/camelCase/bytes/
         # tuple respellings normalize to the same metric.
         # Round9: homoglyph/leet/encoded spellings too.
-        if _credential_key(key):
+        if _credential_key(key) or _forged15(key) or (
+                not _honest_key(key)
+                and _dissent_phrase_shaped(key)):
             return key
         # Round14: a synonym verdict key beside the exact
         # measurement is a second verdict, however honest
@@ -1289,8 +1844,8 @@ def _respelled(measured_in: dict, known: set) -> str | None:
         # exact facts (round12); honest names survive.
         # Container/custom-object dress (round13) is read
         # through the same walk, never dropped.
-        if _honest_key(key) and not isinstance(
-                value, (dict, list, tuple, set, frozenset)):
+        if _honest_key(key) and _map_items15(value) is None \
+                and _stored_seq15(value) is None:
             if _dissent_shaped(value) or _nested_dissent(
                     value, known_norm):
                 return key
@@ -1311,7 +1866,7 @@ def _gate(name: str, verdict: str, detail: str,
 
 
 def _oos_gate(oos_in) -> dict:
-    oos = _stored_dict(oos_in)
+    oos = _stored_map15(oos_in)
     if oos is None:
         return _gate("out_of_sample", UNMEASURED,
                      "no out-of-sample measurement")
@@ -1327,7 +1882,7 @@ def _oos_gate(oos_in) -> dict:
         if extra in oos:
             measured[extra] = _exact_count(oos.get(extra))
     bad_key = _respelled(
-        oos, {"n_holdout", "auc_up", "auc_dn", "horizon",
+        _map_items15(oos_in), {"n_holdout", "auc_up", "auc_dn", "horizon",
               "auc", "n_up", "n_dn"})
     if bad_key is not None:
         return _gate("out_of_sample", FAIL,
@@ -1383,7 +1938,7 @@ def _oos_gate(oos_in) -> dict:
 
 
 def _calibration_gate(calibration_in) -> dict:
-    calibration = _stored_dict(calibration_in)
+    calibration = _stored_map15(calibration_in)
     if calibration is None:
         return _gate("calibration", UNMEASURED,
                      "no calibration measurement")
@@ -1395,7 +1950,7 @@ def _calibration_gate(calibration_in) -> dict:
     if "ece_up" in calibration:
         measured["ece_up"] = _unit_val(calibration.get("ece_up"))
     bad_key = _respelled(
-        calibration, {"n", "ece", "ece_dn", "ece_up"})
+        _map_items15(calibration_in), {"n", "ece", "ece_dn", "ece_up"})
     if bad_key is not None:
         return _gate("calibration", FAIL,
                      f"respelled metric key {_key_shown(bad_key)} beside "
@@ -1441,7 +1996,7 @@ def _calibration_gate(calibration_in) -> dict:
 
 
 def _friction_gate(friction_in) -> dict:
-    friction = _stored_dict(friction_in)
+    friction = _stored_map15(friction_in)
     if friction is None:
         return _gate("friction", UNMEASURED,
                      "no friction measurement")
@@ -1457,7 +2012,7 @@ def _friction_gate(friction_in) -> dict:
         if extra in friction:
             measured[extra] = _exact_count(friction.get(extra))
     bad_key = _respelled(
-        friction, {"n_signals", "n_refused", "hit_rate",
+        _map_items15(friction_in), {"n_signals", "n_refused", "hit_rate",
                    "refused_ratio", "n_fired",
                    "n_dropped_no_coverage", "n_hits", "hits",
                    "n_surviving", "surviving"})
@@ -1540,8 +2095,11 @@ def _friction_gate(friction_in) -> dict:
         _exact_hit = Fraction(_raw_hit)
         _decimals = next(
             (d for d in range(13)
-             if (_exact_hit * 10 ** d).denominator == 1), 12)
-        _tol = Fraction(1, 2 * 10 ** _decimals)
+             if (_exact_hit * 10 ** d).denominator == 1), 13)
+        # Beyond 12dp stated precision a hair off a possible
+        # count is still impossible: exact count only.
+        _tol = Fraction(1, 2 * 10 ** _decimals) \
+            if _decimals <= 12 else Fraction(0)
         if abs(_exact_hit - Fraction(
                 round(_exact_hit * surviving),
                 surviving)) > _tol:
@@ -1584,12 +2142,16 @@ def _sanitize_chunk(chunk) -> dict:
     verdict, and a self-referential/huge extra made the
     verdict unjournalable.  Honest scalar extras (auc_up /
     auc_dn) survive; nested or oversized values do not."""
-    snap = _stored_dict(chunk)
+    snap = _stored_map15(chunk)
     if snap is None:
         return {"n": None, "auc": None}
     out = {}
     for key, value in snap.items():
         if type(key) is not str or len(key) > 32:
+            continue
+        if _forged15(key) or (
+                _credential_key(key)
+                and not _honest_key(key)):
             continue
         if key == "n":
             out[key] = _exact_count(value)
@@ -1625,13 +2187,13 @@ def _sanitize_chunk(chunk) -> dict:
 
 
 def _stability_gate(stability_in) -> dict:
-    stability = _stored_dict(stability_in)
+    stability = _stored_map15(stability_in)
     if stability is None:
         return _gate("stability", UNMEASURED,
                      "no stability measurement")
     # Stored chunks only: len/iteration hooks claimed the
     # predeclared partition over a different stored set.
-    chunks = _stored_list(stability.get("chunks")) or []
+    chunks = _stored_seq15(stability.get("chunks")) or []
     clean = [_sanitize_chunk(c) for c in chunks]
     pooled = _unit_val(stability.get("pooled_auc"))
     measured = {"chunks": clean, "pooled_auc": pooled}
@@ -1639,14 +2201,14 @@ def _stability_gate(stability_in) -> dict:
         if side in stability:
             measured[side] = _unit_val(stability.get(side))
     bad_key = _respelled(
-        stability, {"chunks", "pooled_auc", "pooled_auc_up",
+        _map_items15(stability_in), {"chunks", "pooled_auc", "pooled_auc_up",
                     "pooled_auc_dn"})
     if bad_key is None:
         for c in chunks:
-            snap = _stored_dict(c)
+            snap = _stored_map15(c)
             if snap is not None:
                 bad_key = _respelled(
-                    snap, {"n", "auc", "auc_up", "auc_dn"})
+                    _map_items15(c), {"n", "auc", "auc_up", "auc_dn"})
                 if bad_key is not None:
                     break
     if bad_key is not None:
@@ -1675,18 +2237,18 @@ def _stability_gate(stability_in) -> dict:
                          f"stated {side} is not within the "
                          "stability floor", measured)
     for i, chunk in enumerate(clean):
-        if not isinstance(chunks[i], dict):
+        if _stored_map15(chunks[i]) is None:
             return _gate("stability", FAIL,
                          f"chunk {i}: not a measurement",
                          measured)
         n, auc = chunk["n"], chunk["auc"]
         if n is None or n < GATES.stability_min_chunk_n:
-            snap = _stored_dict(chunks[i]) or {}
+            snap = _stored_map15(chunks[i]) or {}
             return _gate("stability", FAIL,
                          f"chunk {i}: n "
                          f"{_shown(snap.get('n'))} < "
                          f"{GATES.stability_min_chunk_n}", measured)
-        raw_auc = (_stored_dict(chunks[i]) or {}).get("auc")
+        raw_auc = (_stored_map15(chunks[i]) or {}).get("auc")
         if _exact_below(raw_auc, auc,
                         GATES.stability_min_auc):
             shown = _fmt(auc) if auc is not None else "invalid"
@@ -1718,6 +2280,16 @@ def _stability_gate(stability_in) -> dict:
                  f"{GATES.stability_min_auc}", measured)
 
 
+_CRITICAL_FNS15 = {
+    name: globals()[name] for name in (
+        "_variants15", "_forged15", "_bare_secret15",
+        "_secret_shaped", "_dissent_phrase_shaped",
+        "_dissent_shaped", "_credential_key", "_honest_key",
+        "_nested_dissent", "_key_matches", "_respelled",
+        "_oos_gate", "_calibration_gate", "_friction_gate",
+        "_stability_gate", "_vocab_intact", "_system_ok")}
+
+
 def _gates_intact() -> bool:
     """The live gate set is the predeclared contract, read
     fresh: an exact GateSet whose stored fields still meet
@@ -1728,7 +2300,9 @@ def _gates_intact() -> bool:
     # Verdict vocabulary is part of the contract (round10):
     # a flipped FAIL constant stamped PASS over a failing
     # gate and minted live.
-    if not _vocab_intact() \
+    if any(globals().get(name) is not fn
+           for name, fn in _CRITICAL_FNS15.items()) \
+            or not _vocab_intact() \
             or globals().get("PASS") != "PASS" \
             or globals().get("FAIL") != "FAIL" \
             or globals().get("UNMEASURED") != "UNMEASURED" \
@@ -1935,7 +2509,11 @@ def live_use_decision(verdict: dict) -> str:
     # read "blocked" as "live" and a blockers string as [].
     # Stored snapshots: a dict subclass whose .get claims a
     # live verdict over stored blocked evidence read live.
-    verdict = _stored_dict(verdict)
+    _verdict_items = _map_items15(verdict)
+    if _verdict_items is None \
+            or _duplicate_dissent15(_verdict_items):
+        return "blocked"
+    verdict = _stored_map15(verdict)
     # Exact writer shape (round10): an extra top-level note
     # or gate field is a restore shape evaluate_gates
     # cannot produce, and a secret-shaped detail journaled
@@ -1954,7 +2532,10 @@ def live_use_decision(verdict: dict) -> str:
             != "p5-gates-v1":
         return "blocked"
     system = verdict.get("system")
-    gates = _stored_dict(verdict.get("gates"))
+    if _duplicate_dissent15(
+            _map_items15(verdict.get("gates"))):
+        return "blocked"
+    gates = _stored_map15(verdict.get("gates"))
     if not _system_ok(system) \
             or gates is None \
             or any(type(k) is not str for k in gates) \
@@ -1964,7 +2545,9 @@ def live_use_decision(verdict: dict) -> str:
         return "blocked"
     measured = {}
     for name, gate_in in gates.items():
-        gate = _stored_dict(gate_in)
+        if _duplicate_dissent15(_map_items15(gate_in)):
+            return "blocked"
+        gate = _stored_map15(gate_in)
         if gate is None \
                 or set(gate) != {"verdict", "detail",
                                  "measured"} \
@@ -1973,9 +2556,9 @@ def live_use_decision(verdict: dict) -> str:
                 or type(gate.get("detail")) is not str \
                 or len(gate["detail"]) > 512 \
                 or _dissent_shaped(gate["detail"]) \
-                or _stored_dict(gate.get("measured")) is None:
+                or _stored_map15(gate.get("measured")) is None:
             return "blocked"
-        measured[name] = _stored_dict(gate["measured"])
+        measured[name] = gate["measured"]
     rechecked = evaluate_gates(
         system=system,
         oos=measured["out_of_sample"],

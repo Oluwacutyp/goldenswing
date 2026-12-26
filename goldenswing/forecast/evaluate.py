@@ -14,13 +14,21 @@ from ._guard import (
     metric_norm,
     pos_int,
     prob_array,
-    stored_list,
     stored_str,
     tz_ok,
 )
 from ._guard import unit as _unit
-from .calibration import _direction_key
-from .governance import _honest_key, _key_matches
+from .calibration import _direction_key, _direction_value
+from .governance import (
+    _compact15,
+    _credential_key,
+    _forged15,
+    _honest_key,
+    _key_matches,
+    _nested_dissent,
+    _stored_seq15,
+    _variants15,
+)
 
 #: scikit-learn is an optional dependency of this evaluation-only
 #: module: it is imported inside the functions that need it, so
@@ -49,11 +57,13 @@ def _numeric_label(label):
             return None
     plain = stored_str(label)
     if plain is not None:
-        text = plain.strip()
-        try:
-            return _Frac(_Dec(text)) if text else None
-        except Exception:  # noqa: BLE001 — not numeric
-            return None
+        for text in [plain.strip()] + sorted(
+                _variants15(plain)):
+            try:
+                return _Frac(_Dec(text.strip())) \
+                    if text.strip() else None
+            except Exception:  # noqa: BLE001,S112 — not numeric
+                continue
     return None
 
 
@@ -112,6 +122,11 @@ def _columns_unique(columns) -> bool:
     norms = [metric_norm(c) for c in cols]
     if len(set(norms)) != len(norms):
         return False
+    for i, col in enumerate(cols):
+        for variant in _variants15(col):
+            if _compact15(variant) in (
+                    norms[:i] + norms[i + 1:]):
+                return False
     return not any(
         _key_matches(c, {metric_norm(o)})
         for i, c in enumerate(cols)
@@ -130,6 +145,11 @@ def _frames_ok(probs, labels) -> bool:
             or not _index_instants_unique(probs.index) \
             or not _index_instants_unique(labels.index):
         return False
+    for frame in (probs, labels):
+        attrs = getattr(frame, "attrs", None)
+        if attrs and (_nested_dissent(attrs, set())
+                      or _direction_value(attrs)):
+            return False
     # A synonym of a column the table reads (``ens_down``
     # for ``ens_dn``, ``y_down`` for ``y_dn``) is a second
     # statement in dress the read never takes (round10):
@@ -167,11 +187,26 @@ def _frames_ok(probs, labels) -> bool:
             if column in known or _honest_key(column):
                 continue
             norm = metric_norm(column) or ""
-            if _direction_key(column) or any(
-                    word in norm for word in (
-                        "future", "label", "target",
-                        "outcome")):
+            if _direction_key(column) or _forged15(column) \
+                    or _credential_key(column) \
+                    or _compact15(column) in ("pass", "pwd") \
+                    or any(
+                        word in norm for word in (
+                            "future", "label", "target",
+                            "outcome")):
                 return False
+            for variant in _variants15(column):
+                vnorm = _compact15(variant)
+                if vnorm in (
+                        "down", "up", "dn", "bias", "fail",
+                        "blocked", "future", "label",
+                        "target", "outcome") or any(
+                        word in vnorm for word in (
+                            "future", "label", "target",
+                            "outcome")) or _key_matches(
+                        variant,
+                        {metric_norm(k) for k in known}):
+                    return False
     return True
 
 
@@ -250,7 +285,7 @@ def alert_quality(probs: pd.DataFrame, labels: pd.DataFrame,
             and ycol in labels.columns
     except Exception:  # noqa: BLE001 — unhashable junk column
         cols_ok = False
-    snap = stored_list(thresholds)
+    snap = _stored_seq15(thresholds)
     if snap is None and isinstance(thresholds, (set, frozenset)):
         snap = sorted(thresholds, key=repr)
     elif snap is None and not isinstance(

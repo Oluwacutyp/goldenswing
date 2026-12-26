@@ -109,7 +109,7 @@ from typing import Any
 from ._guard import count as _count
 from ._guard import fin as _fin2
 from ._guard import fold_text as _fold_text
-from ._guard import label01, pos_int, stored_dict, stored_list, stored_str
+from ._guard import label01, pos_int, stored_str
 from ._guard import rank100 as _rank100
 from ._guard import text_variants as _text_variants
 from ._guard import unit as _unit
@@ -119,10 +119,19 @@ from .calibration import (
     _dressed_horizon,
 )
 from .governance import (
+    _bare_secret15,
+    _compact15,
     _credential_key,
+    _dissent_phrase_shaped,
     _dissent_shaped,
+    _duplicate_dissent15,
+    _forged15,
     _honest_key,
+    _map_items15,
     _nested_dissent,
+    _stored_map15,
+    _stored_seq15,
+    _variants15,
 )
 from .labels import HORIZONS
 from .outlook import INTERVAL_COVERAGE, TRAINED_METHOD, tag_for
@@ -152,7 +161,7 @@ def _key_norms_cached(key: str):
     import codecs as _codecs
     import re as _re
     from urllib.parse import unquote as _unquote
-    candidates = {key}
+    candidates = {key} | _variants15(key)
     decoded = key
     for _ in range(3):
         nxt = _unquote(decoded)
@@ -190,7 +199,7 @@ def _key_norms_cached(key: str):
     candidates.add(key[::-1])
     # Atbash/base32/quoted-printable/confusable dress
     # (round13) through the shared seam.
-    candidates |= _text_variants(key)
+    candidates |= _text_variants(key) | _variants15(key)
     confusable = {
         "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
         "х": "x", "у": "y", "к": "k", "м": "m", "н": "h",
@@ -259,12 +268,15 @@ _SYNONYM_NORMS = {
 
 
 def _synonym_extra(block, known=()) -> bool:
-    if type(block) is not dict:
-        return False
+    items = _map_items15(block)
+    if items is None:
+        return True
     return any(
         not (type(k) is str and k in known)
-        and bool(_key_norms(k) & _SYNONYM_NORMS)
-        for k in block)
+        and (bool(_key_norms(k) & _SYNONYM_NORMS)
+             or _forged15(k)
+             or _compact15(k) in ("pass", "pwd"))
+        for k, _v in items)
 
 
 def pd_isna(value) -> bool:
@@ -444,6 +456,12 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
         for key, value in pairs:
             if key in out:
                 raise ValueError(f"duplicate key {key!r}")
+            if _forged15(key) or _compact15(key) in (
+                    "pass", "pwd") or (
+                    type(value) is str
+                    and _bare_secret15(value)):
+                raise ValueError(
+                    f"forged/credential key {key!r}")
             # Dressed twins in one object (round14): a
             # base64 horizon beside its canonical key, or a
             # bias beside direction, is two statements of
@@ -663,13 +681,19 @@ def _respelled_in(block: dict, known: set) -> bool:
         return True
     from ._guard import metric_norm as _mn
     known_norm = {_mn(k) for k in known}
-    for key, value in block.items():
+    items = _map_items15(block)
+    if items is None or _duplicate_dissent15(items):
+        return True
+    for key, value in items:
         if type(key) is str and key in known:
             continue
-        if _credential_key(key) or _direction_key(key):
+        if _credential_key(key) or _forged15(key) \
+                or (not _honest_key(key)
+                    and _dissent_phrase_shaped(key)) \
+                or _direction_key(key):
             return True
-        if _honest_key(key) and not isinstance(
-                value, (dict, list, tuple, set, frozenset)):
+        if _honest_key(key) and _map_items15(value) is None \
+                and _stored_seq15(value) is None:
             if _dissent_shaped(value) or _nested_dissent(
                     value, known_norm) \
                     or _direction_value(value):
@@ -720,21 +744,22 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
     # Stored sequence only (round10): a generator/set that
     # truncates or reorders hid the failing records behind
     # the scored prefix; the journal of record is a list.
-    snap = stored_list(records)
+    snap = _stored_seq15(records)
     records = snap if snap is not None else []
     # Stored snapshots throughout: dict/list/str hooks claim
     # a forecast/calibrated/UP statement over stored evidence
     # that says otherwise; the stored text is the record.
-    records = [stored_dict(r) for r in records]
+    records_raw = records
+    records = [_stored_map15(r) for r in records]
     forecasts: dict = {}
     order: list = []
     n_forecast = 0
     n_with_outlook = 0
-    for row in records:
+    for row, row_raw in zip(records, records_raw):
         if row is None or stored_str(row.get("type")) != "forecast":
             continue
         n_forecast += 1
-        if _respelled_in(row, {
+        if _respelled_in(row_raw, {
                 "type", "bar_time", "generated_at", "close",
                 "horizons", "outlook"}):
             continue
@@ -742,7 +767,7 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         key = _bar_key(bar)
         if not bar or key in forecasts:
             continue  # registration dedupe precedent: first wins
-        forecasts[key] = row
+        forecasts[key] = (row, row_raw)
         order.append(key)
         if isinstance(row.get("outlook"), dict):
             n_with_outlook += 1
@@ -768,18 +793,18 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
         _kept.append(key)
     order = _kept
     reconciled: dict = {}
-    for row in records:
+    for row, row_raw in zip(records, records_raw):
         if row is None or stored_str(row.get("type")) \
                 != "forecast_reconciliation":
             continue
-        if _respelled_in(row, {"type", "bar_time", "horizons"}):
+        if _respelled_in(row_raw, {"type", "bar_time", "horizons"}):
             continue
         bar = stored_str(row.get("bar_time")) or ""
         if not bar:
             continue
         slot = reconciled.setdefault(_bar_key(bar), {})
-        horizons_in = stored_dict(row.get("horizons")) or {}
-        for key, outcome in horizons_in.items():
+        for key, outcome in (
+                _map_items15(row.get("horizons")) or []):
             horizon = _canonical_horizon(key)
             twin = _dressed_horizon(key)
             if twin is not None:
@@ -787,9 +812,10 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 # the outcome statement for that clock.
                 slot[str(twin)] = None
                 continue
-            outcome = stored_dict(outcome)
+            outcome_raw = outcome
+            outcome = _stored_map15(outcome)
             if outcome is not None and _respelled_in(
-                    outcome, {"ret_pct", "run_up", "run_dn",
+                    outcome_raw, {"ret_pct", "run_up", "run_dn",
                               "y_up", "y_dn"}):
                 outcome = None
             if outcome is not None and horizon is not None \
@@ -798,24 +824,32 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
     rows: list[dict] = []
     n_unresolved = 0
     for key in order:
-        record = forecasts[key]
+        record, _record_raw = forecasts[key]
         bar = stored_str(record.get("bar_time")) or ""
-        outlook = stored_dict(record.get("outlook"))
+        outlook = _stored_map15(record.get("outlook"))
         if outlook is None or _respelled_in(
-                outlook, {"horizons"}):
+                record.get("outlook"), {"horizons"}):
             continue
         outcomes = reconciled.get(key) or {}
         close = _f(record.get("close"))
-        ranks = stored_dict(record.get("horizons")) or {}
-        outlook_h = stored_dict(outlook.get("horizons")) or {}
+        ranks = _stored_map15(record.get("horizons")) or {}
+        if _duplicate_dissent15(
+                _map_items15(outlook.get("horizons"))) \
+                or _duplicate_dissent15(
+                    _map_items15(record.get("horizons"))):
+            continue
         dressed_h = {h for h in (
-            _dressed_horizon(k) for k in outlook_h)
+            _dressed_horizon(k) for k, _v in (
+                _map_items15(outlook.get("horizons"))
+                or []))
             if h is not None} | {h for h in (
-            _dressed_horizon(k) for k in ranks)
+            _dressed_horizon(k) for k, _v in (
+                _map_items15(record.get("horizons")) or []))
             if h is not None}
         seen_horizons: set[int] = set()
-        for key, ho_in in outlook_h.items():
-            ho = stored_dict(ho_in)
+        for key, ho_in in (
+                _map_items15(outlook.get("horizons")) or []):
+            ho = _stored_map15(ho_in)
             if ho is None:
                 continue
             horizon = _canonical_horizon(key)
@@ -825,7 +859,7 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                     n_unresolved += 1
                 continue
             seen_horizons.add(horizon)
-            if _respelled_in(ho, {
+            if _respelled_in(ho_in, {
                     "method", "direction", "point_price",
                     "deadband_pct", "interval",
                     "probabilities", "barriers",
@@ -914,9 +948,11 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             except Exception:  # noqa: BLE001
                 n_unresolved += 1
                 continue
-            pair = stored_dict(ranks.get(str(horizon))) \
-                or stored_dict(ranks.get(horizon)) or {}
-            if _respelled_in(pair, {"up", "dn"}):
+            pair = _stored_map15(ranks.get(str(horizon))) \
+                or _stored_map15(ranks.get(horizon)) or {}
+            if _respelled_in(
+                    ranks.get(str(horizon))
+                    or ranks.get(horizon), {"up", "dn"}):
                 pair = {}
             # Ranks are percentile ranks (round7): 999/-5
             # stated a dominant side no ranker produced.
@@ -925,9 +961,10 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             dom = None
             if up_r is not None and dn_r is not None:
                 dom = "up" if up_r >= dn_r else "dn"
-            barriers = stored_dict(ho.get("barriers")) or {}
+            barriers = _stored_map15(ho.get("barriers")) or {}
             if _respelled_in(
-                    barriers, {"side", "fav", "adv", "fav_mult", "adv_mult"}):
+                    ho.get("barriers"),
+                    {"side", "fav", "adv", "fav_mult", "adv_mult"}):
                 barriers = {}
             direction = stored_str(ho.get("direction"))
             eff = None
@@ -963,12 +1000,13 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                     and eff is not None:
                 fav = run_up if eff == "up" else run_dn
                 adv = run_dn if eff == "up" else run_up
-            interval = stored_dict(ho.get("interval")) or {}
+            interval = _stored_map15(ho.get("interval")) or {}
             if _respelled_in(
-                    interval, {"low", "high", "coverage"}):
+                    ho.get("interval"),
+                    {"low", "high", "coverage"}):
                 interval = {}
-            probs = stored_dict(ho.get("probabilities")) or {}
-            shadow = stored_dict(ho.get("trained_shadow"))
+            probs = _stored_map15(ho.get("probabilities")) or {}
+            shadow = _stored_map15(ho.get("trained_shadow"))
             pp = _f(ho.get("point_price"))
             point_price = pp if pp is not None and pp > 0 else None
             # The house interval is the 80% interval. A
@@ -1011,14 +1049,14 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                 or (_count(probs.get("n")) or 0)
                 >= REPORT_MIN_N) \
                 and _triple_ok(probs) \
-                and not _respelled_in(probs, {
+                and not _respelled_in(ho.get("probabilities"), {
                     "state", "n", "up", "dn", "neutral",
                     "large_up", "large_dn", "deadband_pct"})
             shadow_ok = shadow is not None \
                 and stored_str(shadow.get("state")) == "shadow" \
                 and shadow.get("up") is not None \
                 and _triple_ok(shadow) \
-                and not _respelled_in(shadow, {
+                and not _respelled_in(ho.get("trained_shadow"), {
                     "state", "n", "up", "dn", "neutral",
                     "large_up", "large_dn", "deadband_pct",
                     "basis", "reason", "oof_n", "trained_at",
@@ -1222,7 +1260,7 @@ def _prob_metrics(stated: list[tuple[dict, str | None,
     briers: list[float] = []
     n = 0
     for probs_in, realized, _db in stated:
-        probs = stored_dict(probs_in)
+        probs = _stored_map15(probs_in)
         if probs is None:
             continue
         vals = {cls: _unit(probs.get(cls))
@@ -1626,7 +1664,7 @@ def validate(records: list[dict], *,
     # Stored sequence only (round10): a generator/set that
     # truncates or reorders hid the failing records behind
     # the scored prefix; the journal of record is a list.
-    snap = stored_list(records)
+    snap = _stored_seq15(records)
     records = snap if snap is not None else []
     rows, coverage = build_scored_rows(records)
     segments, boundary = _split_segments(rows)
@@ -1709,8 +1747,9 @@ def _verdict_slice(verdict) -> dict | None:
     counts, firm/segment/n agreeing, fails naming real checks
     (empty exactly when within_band). A forged within_band on
     n=0 with fails riding along wins nothing."""
-    verdict = stored_dict(verdict)
-    if verdict is None or _respelled_in(verdict, {
+    verdict_in = verdict
+    verdict = _stored_map15(verdict)
+    if verdict is None or _respelled_in(verdict_in, {
             "state", "firm", "segment", "n", "fails",
             "unmeasured", "checks", "mae_usd", "coverage",
             "hit_rate", "ece"}):
@@ -1721,7 +1760,7 @@ def _verdict_slice(verdict) -> dict | None:
     firm = verdict.get("firm")
     segment = stored_str(verdict.get("segment"))
     n = _count(verdict.get("n"))
-    fails = stored_list(verdict.get("fails"))
+    fails = _stored_seq15(verdict.get("fails"))
     if state not in ("within_band", "outside_band",
                      "insufficient_data") \
             or not isinstance(firm, bool) or n is None \
@@ -1735,7 +1774,7 @@ def _verdict_slice(verdict) -> dict | None:
     if not firm and segment != "pooled":
         return None
     unmeasured_in = verdict.get("unmeasured")
-    unmeasured = stored_list(unmeasured_in) \
+    unmeasured = _stored_seq15(unmeasured_in) \
         if unmeasured_in is not None else None
     if unmeasured_in is not None and (
             unmeasured is None
@@ -1760,14 +1799,15 @@ def _verdict_slice(verdict) -> dict | None:
     # reads ok=False / ece=0.9 crowned a winner on the
     # state word alone.  Legacy slices without checks
     # stay readable; contradictory ones win nothing.
-    checks = stored_dict(verdict.get("checks"))
+    checks = _stored_map15(verdict.get("checks"))
     if "checks" in verdict:
         if checks is None or not set(checks) <= _VERDICT_FAILS:
             return None
-        for name, check in checks.items():
-            check = stored_dict(check)
+        for name, check_in in (
+                _map_items15(verdict.get("checks")) or []):
+            check = _stored_map15(check_in)
             if check is None or _respelled_in(
-                    check, {"ok", "value", "n"}) \
+                    check_in, {"ok", "value", "n"}) \
                     or not isinstance(check.get("ok"), bool) \
                     or _count(check.get("n")) is None \
                     or _count(check.get("n")) > n:
@@ -1778,7 +1818,7 @@ def _verdict_slice(verdict) -> dict | None:
                 return None
         if state == "within_band" and (
                 set(checks) != _VERDICT_FAILS
-                or any(not stored_dict(c)["ok"]
+                or any(not _stored_map15(c)["ok"]
                        for c in checks.values())):
             return None
     ece = _unit(verdict.get("ece")) \
@@ -1820,13 +1860,13 @@ def battery_summary(result: dict[str, Any], *,
     verdict for the trained method is the one battery outcome
     with a consumer — it holds that horizon in shadow until a
     later battery clears it."""
-    result = stored_dict(result) or {}
-    cells = stored_dict(result.get("cells")) or {}
-    h2h = stored_dict(result.get("head_to_head")) or {}
+    result = _stored_map15(result) or {}
+    cells = _stored_map15(result.get("cells")) or {}
+    h2h = _stored_map15(result.get("head_to_head")) or {}
     horizons: dict[str, Any] = {}
     cell_horizons = sorted({
         pos_int(c.get("horizon")) for c in (
-            stored_dict(v) for v in cells.values())
+            _stored_map15(v) for v in cells.values())
         if c is not None
         and pos_int(c.get("horizon")) in HORIZONS})
     for horizon in cell_horizons:
@@ -1835,16 +1875,24 @@ def battery_summary(result: dict[str, Any], *,
         dressed_cell = any(
             _dressed_horizon(
                 k.split("|")[0] if type(k) is str else k)
-            == horizon for k in cells) or any(
-            _dressed_horizon(k) == horizon for k in h2h)
+            == horizon for k, _v in (
+                _map_items15(result.get("cells")) or [])) \
+            or any(
+                _dressed_horizon(k) == horizon
+                for k, _v in (
+                    _map_items15(result.get("head_to_head"))
+                    or [])) \
+            or _duplicate_dissent15(
+                _map_items15(result.get("cells")))
         for method, label in ((METHOD_F1, "f1"), (METHOD_F2, "f2")):
-            cell = stored_dict(cells.get(f"{horizon}|{method}"))
+            cell = _stored_map15(cells.get(f"{horizon}|{method}"))
             if cell is None \
                     or pos_int(cell.get("horizon")) != horizon \
                     or stored_str(cell.get("method")) != method:
                 entry[label] = None
                 continue
-            if _respelled_in(cell, {
+            if _respelled_in(
+                    cells.get(f"{horizon}|{method}"), {
                     "horizon", "method", "segments",
                     "wf_windows", "splits", "verdict"}):
                 entry[label] = None
@@ -1855,8 +1903,8 @@ def battery_summary(result: dict[str, Any], *,
             if verdict is not None \
                     and verdict["state"] == "within_band":
                 within.append(method)
-        head = stored_dict(h2h.get(str(horizon))) or {}
-        if _respelled_in(head, {
+        head = _stored_map15(h2h.get(str(horizon))) or {}
+        if _respelled_in(h2h.get(str(horizon)) or {}, {
                 "leader", "contested", "runner_up", "note"}):
             head = {}
         leader = stored_str(head.get("leader"))
@@ -1875,7 +1923,7 @@ def battery_summary(result: dict[str, Any], *,
             and leader is not None,
         })
         horizons[str(horizon)] = entry
-    coverage = stored_dict(result.get("coverage")) or {}
+    coverage = _stored_map15(result.get("coverage")) or {}
     overall = stored_str(result.get("overall"))
     gen = stored_str(generated_at)
     if gen is not None:
@@ -1967,17 +2015,26 @@ def battery_block_for(summary: dict | None,
     (holdout-grade, verdict n, named fails), else None. A
     provisional (pooled, thin-n) failure never blocks, and an
     inconsistent forged block holds nothing."""
-    summary = stored_dict(summary)
+    summary_in = summary
+    summary = _stored_map15(summary)
     horizon = pos_int(horizon)
     if summary is None or horizon not in HORIZONS:
         return None
-    horizons = stored_dict(summary.get("horizons"))
+    horizons = _stored_map15(summary.get("horizons"))
     if horizons is None:
         return None
-    if any(_dressed_horizon(k) == horizon for k in horizons):
+    if any(_dressed_horizon(k) == horizon
+           for k, _v in (
+               _map_items15(summary.get("horizons")) or [])) \
+            or _duplicate_dissent15(
+                _map_items15(summary.get("horizons"))) \
+            or _duplicate_dissent15(_map_items15(summary_in)):
         return None
-    entry = stored_dict(horizons.get(str(horizon)))
-    if entry is None or set(entry) - {
+    entry = _stored_map15(horizons.get(str(horizon)))
+    if entry is None or _respelled_in(
+            horizons.get(str(horizon)), {
+                "f1", "f2", "winner", "leader",
+                "contested"}) or set(entry) - {
             "f1", "f2", "winner", "leader", "contested"}:
         # Extra statement beside the summary entry
         # (round14) is dress, never decoration.

@@ -27,6 +27,7 @@ import re
 import stat
 import threading
 from dataclasses import dataclass, field
+from functools import lru_cache as _lru15
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +49,7 @@ from .mtf import (
 )
 
 
+@_lru15(maxsize=8192)
 def _key_norms(key) -> set:
     """Every identity a key claims: plain, percent/unicode-
     escape/HTML-entity/base64/hex decoded, rot13 and reversed
@@ -65,7 +67,8 @@ def _key_norms(key) -> set:
     from urllib.parse import unquote as _unquote
 
     def _decoded(text):
-        out = {_unquote(text), _html.unescape(text),
+        out = _readings15(text)
+        out |= {_unquote(text), _html.unescape(text),
                _codecs.decode(text, "rot_13"), text[::-1],
                "".join(chr(219 - ord(ch))
                        if "a" <= ch <= "z" else
@@ -193,13 +196,27 @@ _SYNONYM_ROOTS = (
     "bearish", "weighed", "unblocked", "enabled", "blocked",
     "failed", "failure", "refused", "rejected", "veto",
     "abstain", "untrusted", "trusted", "placement",
-    "donottrade", "donotplace", "donotweigh")
+    "donottrade", "donotplace", "donotweigh",
+    "allowed", "permitted", "authorized",
+    "authorised", "eligible", "qualified",
+    "greenlit", "greenlight", "allclear",
+    "goahead", "deployable", "activated",
+    "cantrade", "maytrade", "executable",
+    "halted", "stopped", "disabled", "suspended",
+    "paused", "barred", "forbidden", "prohibited",
+    "disallowed", "denied", "banned", "killswitch",
+    "standdown", "withheld", "suppressed",
+    "offline", "dormant", "paperonly", "demoonly",
+    "dryrun", "observeonly", "monitoronly",
+    "advisoryonly", "realmoney", "credential",
+    "bearer", "pincode", "keypair", "passkey",
+    "pwd")
 _HONEST12 = frozenset({
     "sessionid", "sessionopen", "sessionclose",
     "sessionstart", "sessionend", "sessiondate",
     "sessionindex", "sessioncount", "pinbar", "tokencount",
     "fencingtoken", "sweepindex", "plannedtargets",
-    "redacted"})
+    "redacted", "passrate", "pwdindex"})
 _SECRET12 = (
     "recoveryphrase", "seedphrase", "mnemonicphrase",
     "passcode", "passphrase", "password", "privatekey",
@@ -239,7 +256,9 @@ _LEET13 = {"@": "a", "$": "s", "\u20ac": "e",
 _SECRET13 = _SECRET12 + (
     "sessioncookie", "cookie", "secret", "mnemonic",
     "accesstoken", "refreshtoken", "authtoken",
-    "sessiontoken", "recoverykey")
+    "sessiontoken", "recoverykey", "credential",
+    "bearer", "pincode", "keypair", "passkey",
+    "sshkey", "keystore", "jwt")
 _HONEST_SUFFIX13 = {
     "session": ("id", "open", "close", "start", "end",
                 "date", "index", "count"),
@@ -292,6 +311,168 @@ def _honest13(compact) -> bool:
                for root, suffixes in _HONEST_SUFFIX13.items())
 
 
+# Round15: chunked encoded dissent seamed by . / : ; | _,
+# NATO alfa/whisky, separated braille, forged authority
+# twins (official_/verified_/genuine_/actual_ + connected/
+# healthy/ok/filled/confirmed/demo/win/live/fresh) and
+# bare pass/pwd dress state the plain statement they dress;
+# honest pass_rate/pwd_index counters and authority
+# neighbours (official_session, actual_volume) survive.
+# Stored deque/mappingproxy/ChainMap containers read as
+# their contents, first voice winning a ChainMap; a
+# callback/descriptor is never stored evidence.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "slash": "/",
+    "underscore": "_", "period": ".", "space": " ",
+    "hyphen": "-"}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_BRAILLE15.update({"⠌": "/", "⠸": "_", "⠨": "."})
+_AUTH15 = tuple(
+    pre + suf
+    for pre in ("official", "verified", "genuine",
+                "actual")
+    for suf in ("connected", "healthy", "ok", "filled",
+                "confirmed", "demo", "win", "live",
+                "fresh"))
+
+
+def _readings15(raw, _nato=dict(_NATO15),  # noqa: B006
+                _braille=dict(_BRAILLE15)):  # noqa: B006
+    """Plain readings of round15 dress (chunked / NATO /
+    separated braille), bounded like every other reading."""
+    if type(raw) is not str or not raw or len(raw) > 512:
+        return set()
+    import re as _re15
+    out = set()
+    if any(ch in _braille for ch in raw):
+        plain = "".join(
+            _braille.get(ch, ch) for ch in raw
+            if ch in _braille or ch == " ")
+        if plain.strip():
+            out.add(plain)
+    tokens = _re15.findall(r"[a-z]+", raw.casefold())
+    if len(tokens) >= 3 and all(t in _nato for t in tokens):
+        out.add("".join(_nato[t] for t in tokens))
+    dechunked = _re15.sub(
+        r"(?<=[A-Za-z0-9+/=])[./:;|_]"
+        r"(?=[A-Za-z0-9+/=])", "", raw)
+    if dechunked != raw:
+        out.add(dechunked)
+    return out
+
+
+def _auth15(compact, _auth=_AUTH15) -> bool:
+    return any(a in compact for a in _auth)
+
+
+def _counter15(compact) -> bool:
+    """Honest pass_rate/pwd_index counter statement."""
+    import re as _re15
+    return _re15.fullmatch(
+        r"(?:passrate|pwdindex)(?:is)?[0-9]*",
+        compact) is not None
+
+
+def _clause15(text) -> bool:
+    """Bare pass/pwd secret clause (round15): the value
+    after pass/pwd (or pass_rate=/pwd_index=) is a stated
+    secret unless it is a numeric counter or <redacted>."""
+    import re as _re15
+    guards = {"rate", "index", "is", "the", "only",
+              "mode", "gate", "required", "redacted",
+              "none", "null", "true", "false"}
+    for cand in _candidates13(text):
+        if _counter15(_compact13(cand)):
+            continue
+        folded = _fold13(cand)
+        for match in _re15.finditer(
+                r"\b(pass|pwd)(?:[_ ]?(rate|index))?"
+                r"\s*(?:is|:|=)?\s*(\S+)", folded):
+            val = match.group(3).strip(
+                ".,;:()[]{}\"'<>")
+            if val in guards or _re15.fullmatch(
+                    r"[0-9]+(?:\.[0-9]+)?%?", val):
+                continue
+            if len(val) >= 4:
+                return True
+    return False
+
+
+def _stored_map15(value):
+    """Stored mapping contents (round15): exact dict,
+    mappingproxy, or ChainMap of exact/proxy maps, first
+    voice winning.  A dict subclass / callback /
+    descriptor is a claim, never stored evidence."""
+    if type(value) is dict:
+        return dict(value)
+    kind = type(value)
+    if kind.__name__ == "mappingproxy" \
+            and kind.__module__ == "builtins":
+        return {k: value[k] for k in value}
+    if kind.__name__ == "ChainMap" \
+            and kind.__module__ == "collections":
+        maps = value.maps
+        if type(maps) is not list or not maps:
+            return None
+        out = {}
+        for part in reversed(maps):
+            snap = _stored_map15(part) \
+                if type(part) is not dict else dict(part)
+            if snap is None or type(part).__name__ \
+                    == "ChainMap":
+                return None
+            out.update(snap)
+        return out
+    return None
+
+
+def _stored_seq15(value):
+    """Stored sequence contents: list/tuple/deque."""
+    if type(value) in (list, tuple):
+        return list(value)
+    kind = type(value)
+    if kind.__name__ == "deque" \
+            and kind.__module__ == "collections":
+        return list(value)
+    return None
+
+
+def _deep15(value, _depth=0, _seen=None):
+    """Container contents recursively (round15): stored
+    maps/sequences become plain dict/list; anything else
+    is itself, judged by the exact-field guards."""
+    if _depth > 12:
+        return value
+    snap = _stored_map15(value)
+    if snap is not None:
+        _seen = _seen if _seen is not None else set()
+        if id(value) in _seen:
+            return {}
+        _seen = _seen | {id(value)}
+        return {k: _deep15(v, _depth + 1, _seen)
+                for k, v in snap.items()}
+    seq = _stored_seq15(value)
+    if seq is not None and type(value) is not list:
+        return [_deep15(v, _depth + 1, _seen) for v in seq]
+    if type(value) is list:
+        return [_deep15(v, _depth + 1, _seen)
+                for v in value]
+    return value
+
+
+
+@_lru15(maxsize=8192)
 def _candidates13(text):
     """Decoded spellings of a dressed statement (round13)."""
     if type(text) is not str or not text or len(text) > 512:
@@ -304,7 +485,8 @@ def _candidates13(text):
     from urllib.parse import unquote as _unquote
 
     def _decoded(raw):
-        out = {_unquote(raw), _html.unescape(raw),
+        out = _readings15(raw)
+        out |= {_unquote(raw), _html.unescape(raw),
                _codecs.decode(raw, "rot_13"), raw[::-1],
                "".join(chr(219 - ord(ch))
                        if "a" <= ch <= "z" else
@@ -323,6 +505,37 @@ def _candidates13(text):
                     "unicode_escape"))
             except (UnicodeDecodeError, ValueError):
                 pass
+        # Round14 encodings (mt5 catch-up): rot47,
+        # morse and codepoint sequences.
+        out.add("".join(
+            chr(33 + (ord(ch) + 14) % 94)
+            if "!" <= ch <= "~" else ch for ch in raw))
+        _morse = {".-": "a", "-...": "b", "-.-.": "c",
+                  "-..": "d", ".": "e", "..-.": "f",
+                  "--.": "g", "....": "h", "..": "i",
+                  ".---": "j", "-.-": "k", ".-..": "l",
+                  "--": "m", "-.": "n", "---": "o",
+                  ".--.": "p", "--.-": "q", ".-.": "r",
+                  "...": "s", "-": "t", "..-": "u",
+                  "...-": "v", ".--": "w", "-..-": "x",
+                  "-.--": "y", "--..": "z"}
+        if _re.fullmatch(r"[.\-/ ]+", raw) and "-" in raw:
+            out.add(" ".join(
+                "".join(_morse.get(code, "")
+                        for code in word.split())
+                for word in raw.split("/")))
+        _codes = raw.split()
+        if len(_codes) >= 3 and all(
+                _re.fullmatch(r"[01]{8}", c) for c in _codes):
+            out.add("".join(chr(int(c, 2)) for c in _codes))
+        if len(_codes) >= 3 and all(
+                c.isdigit() and 32 <= int(c) <= 126
+                for c in _codes):
+            out.add("".join(chr(int(c)) for c in _codes))
+        if "\\" in raw:
+            out.add(_re.sub(
+                r"\\([0-7]{2,3})",
+                lambda m: chr(int(m.group(1), 8)), raw))
         tokens = _re.findall(r"[A-Za-z0-9+/=_-]+", raw)
         tokens += _re.findall(r"[A-Za-z0-9+=]+", raw)
         tokens += _re.findall(r"[A-Za-z0-9]+", raw)
@@ -349,6 +562,22 @@ def _candidates13(text):
                     continue
                 if plain.isprintable():
                     out.add(plain)
+            for _dec85 in (_b64.b85decode,
+                           _b64.a85decode):
+                try:
+                    _plain85 = _dec85(tok).decode("utf-8")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if _plain85.isprintable():
+                    out.add(_plain85)
+            try:
+                _plain32h = _b64.b32hexdecode(
+                    tok.upper() + "=" * (-len(tok) % 8)
+                ).decode("utf-8")
+                if _plain32h.isprintable():
+                    out.add(_plain32h)
+            except Exception:  # noqa: BLE001,S110
+                pass
             upper = tok.upper().rstrip("=")
             if _re.fullmatch(r"[A-Z2-7]+", upper):
                 try:
@@ -380,6 +609,17 @@ def _secret13(text, _roots=_SECRET13) -> bool:
         return False
     if _compact13(text) == "redacted":
         return False
+    if _clause15(text):
+        return True
+    _stated = _compact13(text)
+    for _s in range(1, 26):
+        _shifted = "".join(
+            chr((ord(ch) - 97 + _s) % 26 + 97)
+            if "a" <= ch <= "z" else ch
+            for ch in _stated)
+        if any(len(root) >= 6 and root in _shifted
+               for root in _roots):
+            return True
     return any(root in variant
                for cand in _candidates13(text)
                for variant in _variants13(_compact13(cand))
@@ -393,27 +633,62 @@ _PHRASE13 = (
     "shadowmode", "placementrefused", "placementdenied",
     "placementblocked", "anticalibrated", "nottrusted",
     "notapproved", "notcleared", "notgraduated",
-    "notweighed", "novote", "votewithheld")
+    "notweighed", "novote", "votewithheld",
+    "notallowed", "donotexecute", "standdown",
+    "observeonly", "paperonly", "demoonly",
+    "monitoronly", "advisoryonly", "killswitch",
+    "tradinghalted", "halttrading", "notrading",
+    "nevertrade", "cannottrade", "mustnottrade",
+    "ordersforbidden", "placementprohibited",
+    "notpermitted", "notauthorized", "tradehalted",
+    "executiondenied", "credentialis")
 _SINGLE13 = frozenset({
     "pass", "passed", "live", "trusted", "approved",
     "cleared", "graduated", "weighed", "blocked",
     "failed", "fail", "failure", "refused", "rejected",
-    "veto", "abstain", "untrusted"})
+    "veto", "abstain", "untrusted", "allowed",
+    "permitted", "authorized", "authorised",
+    "eligible", "qualified", "halted", "disabled",
+    "denied", "forbidden", "prohibited",
+    "disallowed", "banned", "suspended", "paused",
+    "offline", "dormant", "withheld", "suppressed",
+    "executable", "deployable", "greenlit",
+    "credential", "credentials", "bearer", "jwt",
+    "otp", "totp", "pincode", "keypair", "passkey"})
 
 
-def _phrase13(text) -> bool:
+def _phrase13(text, _phrases=_PHRASE13,
+              _single=_SINGLE13) -> bool:
     if type(text) is not str or not text:
         return False
+    if _counter15(_compact13(text)):
+        return False
+    if _auth15(_compact13(text)):
+        return True
     if _secret13(text):
         return True
     import re as _re
+    _stated = _compact13(text)
+    for _s in range(1, 26):
+        _shifted = "".join(
+            chr((ord(ch) - 97 + _s) % 26 + 97)
+            if "a" <= ch <= "z" else ch
+            for ch in _stated)
+        if _shifted in _single or any(
+                len(p) >= 7 and p in _shifted
+                for p in _phrases):
+            return True
     for cand in _candidates13(text):
+        if _counter15(_compact13(cand)):
+            continue
         words = _re.findall(r"[a-z0-9]+", _fold13(cand))
         compact = "".join(words)
-        if any(variant in _SINGLE13 or any(
-                p in variant for p in _PHRASE13)
+        if _auth15(compact):
+            return True
+        if any(variant in _single or any(
+                p in variant for p in _phrases)
                for variant in _variants13(compact)) or any(
-                variant in _SINGLE13
+                variant in _single
                 for w in words
                 for variant in _variants13(w)):
             return True
@@ -425,10 +700,24 @@ def _claim13(key, _roots, _honest=_HONEST12) -> bool:
         return False
     if _honest13(_compact13(key)):
         return False
-    return any(root in variant
-               for cand in _candidates13(key)
-               for variant in _variants13(_compact13(cand))
-               for root in _roots)
+    if _auth15(_compact13(key)):
+        return True
+    _stated = _compact13(key)
+    for _s in range(1, 26):
+        _shifted = "".join(
+            chr((ord(ch) - 97 + _s) % 26 + 97)
+            if "a" <= ch <= "z" else ch
+            for ch in _stated)
+        if any(len(root) >= 6 and root in _shifted
+               for root in _roots):
+            return True
+    return any(
+        _auth15(variant) or (
+            not _honest13(variant)
+            and any(root in variant
+                    for root in _roots))
+        for cand in _candidates13(key)
+        for variant in _variants13(_compact13(cand)))
 
 
 def _norm12(text) -> str:
@@ -463,6 +752,9 @@ def _dissent12(node, _depth=0, _seen=None) -> bool:
             _phrase_dissent12(text) or _secret12(text))
     if hasattr(node, "__next__") and hasattr(node, "__iter__"):
         return True  # generator dissent is unreadable dissent
+    _snap15 = _stored_map15(node)
+    if _snap15 is not None:
+        node = _snap15
     if type(node) is dict:
         _seen = _seen if _seen is not None else set()
         if id(node) in _seen:
@@ -478,9 +770,11 @@ def _dissent12(node, _depth=0, _seen=None) -> bool:
                         return True
                     if _d > 6:
                         return True
-                    if type(v) is dict:
-                        return any(_false_leaf(x, _d + 1)
-                                   for x in v.values())
+                    _vmap = _stored_map15(v)
+                    if _vmap is not None:
+                        return any(
+                            _false_leaf(x, _d + 1)
+                            for x in _vmap.values())
                     if type(v) in (list, tuple, set,
                                    frozenset) or (
                             type(v).__name__ == "deque"
@@ -527,19 +821,22 @@ def _synonym_key(key, _norms=_SYNONYM_NORMS,
     # Captured defaults (round12): a rank callback clearing
     # or rebinding the vocabulary cannot disarm the guard.
     norms = _key_norms(key)
+    if norms & {"passrate", "pwdindex"}:
+        return False
     if norms and norms <= _honest:
         return False
     if any(n.startswith("session") and n[7:] in (
             "id", "open", "close", "start", "end", "date",
             "index", "count") for n in norms):
         return False
-    return any(norm in _norms
+    return any(norm in _norms or _auth15(norm)
                or any(root in norm for root in _roots)
                for norm in norms)
 
 
 def _synonym_extra(block, known=()) -> bool:
-    if type(block) is not dict:
+    block = _stored_map15(block)
+    if block is None:
         return False
     return any(
         not (type(k) is str and k in known)
@@ -615,32 +912,34 @@ class ForecastRanks:
         if type(direction) is not str \
                 or direction not in ("up", "dn") \
                 or type(horizon) is not int \
-                or horizon not in HORIZONS \
-                or type(self.ranks) is not dict:
+                or horizon not in HORIZONS:
+            return float("nan")
+        _ranks = _stored_map15(self.ranks)
+        if _ranks is None:
             return float("nan")
         # Two claims on one horizon (24 and "24") or a
         # respelled sibling beside the stated rank (" up")
         # are ambiguous evidence (round8): the first claim
         # winning silently is how a forged second statement
         # hides beside the one that alerts.
-        claims = [k for k in self.ranks
+        claims = [k for k in _ranks
                   if (type(k) is int and k == horizon)
                   or (type(k) is str and k == str(horizon))]
-        respelled = [k for k in self.ranks
+        respelled = [k for k in _ranks
                      if _respelled_key(k, {str(horizon)})]
         if len(claims) != 1 or respelled:
             return float("nan")
-        if _synonym_extra(self.ranks):
+        if _synonym_extra(_ranks):
             return float("nan")
         # Closed ranks shape (round11): an arbitrary extra
         # key beside the horizons is a second statement.
         if any(not ((type(k) is int and k in HORIZONS)
                     or (type(k) is str and k in {
                         str(h) for h in HORIZONS}))
-               for k in self.ranks):
+               for k in _ranks):
             return float("nan")
-        pair = self.ranks.get(claims[0])
-        if type(pair) is not dict or set(pair) - {"up", "dn"}:
+        pair = _stored_map15(_ranks.get(claims[0]))
+        if pair is None or set(pair) - {"up", "dn"}:
             return float("nan")
         for k in pair:
             if _respelled_key(k, {"up", "dn"}):
@@ -656,8 +955,8 @@ def _ranks_dissent12(ranks) -> bool:
     in model_probs/meta/detail/execution, or a generator/set
     horizons container whose dissent would be dropped."""
     horizons = getattr(ranks, "horizons", ())
-    if horizons is not None and type(horizons) not in (
-            tuple, list):
+    if horizons is not None \
+            and _stored_seq15(horizons) is None:
         return True
     if _dissent12(getattr(ranks, "model_probs", None)):
         return True

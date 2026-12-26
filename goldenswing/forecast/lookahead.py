@@ -44,6 +44,12 @@ def _stored_items(value):
     snap = stored_list(value)
     if snap is not None:
         return snap
+    # Round15: a deque states its stored stamps in
+    # order; a mappingproxy/ChainMap states keys, not
+    # stamps, and a callback/descriptor states nothing.
+    if type(value).__name__ == "deque" \
+            and type(value).__module__ == "collections":
+        return list(value)
     if isinstance(value, (set, frozenset)):
         try:
             return list(set.__iter__(value)) \
@@ -134,7 +140,9 @@ def check_cutoff(timestamps: Iterable, as_of, *, what: str) -> None:
             f"look-ahead guard: as_of is not a sane decision "
             f"instant for {what}")
     if timestamps is None or isinstance(
-            timestamps, (str, bytes, dict)):
+            timestamps, (str, bytes, dict)) \
+            or type(timestamps).__name__ in (
+                "ChainMap", "mappingproxy"):
         # A mapping states keys, not timestamps: future
         # values hid behind past keys and passed.
         raise ValueError(
@@ -207,8 +215,10 @@ def frame_cutoff(frame: pd.DataFrame, as_of, *, what: str) -> None:
 
 def states_cutoff(states: Iterable[Any], as_of) -> None:
     """Refuse states dated after ``as_of`` (``MarketState.timestamp``)."""
-    if isinstance(states, (str, bytes, dict)):
-        raise ValueError(  # noqa: TRY004 — guard channel
+    if isinstance(states, (str, bytes, dict)) \
+            or type(states).__name__ in (
+                "ChainMap", "mappingproxy"):
+        raise ValueError(
             "look-ahead guard: states is not a state sequence")
     snap = _stored_items(states)
     if snap is None:

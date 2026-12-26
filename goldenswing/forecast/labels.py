@@ -45,7 +45,11 @@ import pandas as pd
 
 from ._guard import (
     _numeric_array,
+    bare_secret15,
+    decoded_forms15,
     fin,
+    forged_dissent15,
+    forged_key15,
     frame_arrays,
     metric_norm,
     pos_int,
@@ -194,12 +198,25 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
             import re as _re
             tokens = set(_re.split(
                 r"[^a-z0-9]+", column.lower())) - {""}
+        _decoded_norms = {
+            metric_norm(_d) or ""
+            for _d in decoded_forms15(column)} \
+            if type(column) is str else set()
         if norm in ("open", "high", "low", "close",
                     "closingprice", "closeprice", "bias",
                     "direction", "lean", "side", "signal",
                     "long", "short", "down", "up", "dn",
                     "bullish", "bearish") or tokens & {
-                "future", "label", "target", "outcome"}:
+                "future", "label", "target", "outcome"} or \
+                forged_key15(column) or \
+                bare_secret15(column) or _decoded_norms & {
+                    "open", "high", "low", "close", "bias",
+                    "direction", "down", "up", "future",
+                    "label", "target", "outcome"}:
+            return out
+    for _ak, _av in getattr(df, "attrs", {}).items():
+        if forged_dissent15(str(_ak), _av) or \
+                bare_secret15(f"{_ak}={_av}"):
             return out
     # Unsorted/duplicate timestamps label from the past: the
     # window t+1..t+h is only forward if time is.  A numeric

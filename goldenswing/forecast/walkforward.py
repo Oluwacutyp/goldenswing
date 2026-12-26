@@ -34,6 +34,7 @@ from ._guard import (
     _numeric_array,
     class_labels,
     count,
+    descriptor_claim,
     label01,
     label_array,
     pos_int,
@@ -42,6 +43,14 @@ from ._guard import (
     snapshot_modules,
     stored_int,
     stored_list,
+)
+from .calibration import _direction_value
+from .governance import (
+    _compact15,
+    _credential_key,
+    _forged15,
+    _nested_dissent,
+    _variants15,
 )
 
 INITIAL_TRAIN = 5000   # bars before the first test block
@@ -273,6 +282,22 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
                 "xau_" + _c, "gold_" + _c)):
             raise ValueError(
                 "run_walk_forward: feature twin columns")
+    for _frame in (X, labels):
+        _attrs = getattr(_frame, "attrs", None)
+        if _attrs and (_nested_dissent(_attrs, set())
+                       or _direction_value(_attrs)):
+            raise ValueError(
+                "run_walk_forward: frame attrs state dissent")
+    for _c in X.columns:
+        if _forged15(_c) or _credential_key(_c) \
+                or _compact15(_c) in ("pass", "pwd") \
+                or any(_compact15(v) in (
+                    "down", "fail", "blocked", "future",
+                    "label", "target", "outcome", "bias")
+                    for v in _variants15(_c)):
+            raise ValueError(
+                "run_walk_forward: feature columns state "
+                "dissent/forged authority")
     # Leak dress (round14): a future/label/target feature
     # trains on the outcome it claims to predict, and a
     # label frame carrying a second outcome statement
@@ -383,6 +408,32 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
                 continue
             preds = []
             for mname, model in make_models(seed).items():
+                def _class_desc(name, _model=model):
+                    for klass in type(_model).__mro__:
+                        if name in klass.__dict__:
+                            attr = klass.__dict__[name]
+                            if not hasattr(
+                                    type(attr), "__get__") or \
+                                    isinstance(attr, (
+                                        type(lambda: None),
+                                        classmethod,
+                                        staticmethod)):
+                                return False
+                            fget = getattr(attr, "fget", None)
+                            if fget is not None and getattr(
+                                    fget, "__module__",
+                                    "").split(".")[0] \
+                                    == "sklearn":
+                                return False
+                            return type(attr).__module__.split(
+                                ".")[0] != "sklearn"
+                    return False
+                if descriptor_claim(
+                            model, "predict_proba") \
+                        or _class_desc("classes_") \
+                        or _class_desc("predict_proba") \
+                        or _class_desc("fit"):
+                    continue
                 # Int labels (ytr is label_array {0, 1} on
                 # known rows): float classes_ [0., 1.] was
                 # refused by the exact-int class guards.

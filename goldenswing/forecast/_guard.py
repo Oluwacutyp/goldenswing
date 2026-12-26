@@ -250,6 +250,8 @@ _DRESS_VOCAB = frozenset({
     "halted", "suspended", "quarantined", "southbound",
     "northbound", "tanking", "soaring", "paper", "observe",
     "ssh", "master", "connection", "signing", "encryption",
+    "connected", "healthy", "filled", "confirmed", "demo",
+    "official", "verified", "genuine", "actual", "ok",
 })
 
 
@@ -429,6 +431,9 @@ def _decoded_token(token: str) -> list:
     for plain in decoded_forms14(token):
         if plain not in out:
             out.append(plain)
+    for plain in decoded_forms15(token):
+        if plain not in out:
+            out.append(plain)
     return out
 
 
@@ -463,6 +468,7 @@ def _text_variants_cached(text: str):
             decoded.add(_unquote(item))
             decoded.add(_html.unescape(item))
             decoded.update(decoded_forms14(item))
+            decoded.update(decoded_forms15(item))
             # "F A I L" / "p.a.s.s.w.o.r.d is x": single
             # letters separated by dress are one word.
             decoded.add(_re.sub(
@@ -502,6 +508,353 @@ def _text_variants_cached(text: str):
         if not frontier or len(variants) > 96:
             break
     return frozenset(variants)
+
+
+# ------------------------------------------------- round15 dress
+# Chunked encoded dissent (separators . / : ; | _ and
+# space; b64/hex/b32/b32hex split), NATO alfa/whisky
+# spellings and separated braille state the plain
+# statement they dress.  Canonical re-encode gates every
+# chunked decode; callers match closed vocabularies (or a
+# secret shape) only, so honest text is never rewritten.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m", "november": "n",
+    "oscar": "o", "papa": "p", "quebec": "q", "romeo": "r",
+    "sierra": "s", "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x", "yankee": "y",
+    "zulu": "z", "underscore": "_", "zero": "0", "one": "1",
+    "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵⠸",
+    "abcdefghijklmnopqrstuvwxyz_"))
+
+
+def compact15(text) -> str:
+    if type(text) is not str:
+        return ""
+    return "".join(c for c in fold_text(text).lower()
+                   if c.isalnum())
+
+
+def decoded_forms15(text) -> list:
+    """Round15 plain readings: chunked b64/hex/b32/
+    b32hex, NATO (alfa/whisky) and separated braille.
+    Bounded, printable-ASCII only."""
+    import base64 as _b64
+    import re as _re
+    if type(text) is not str or not text.strip() \
+            or len(text) > 1024:
+        return []
+    raw = text.strip()
+    out: list = []
+
+    def _add(v):
+        if isinstance(v, bytes):
+            try:
+                v = v.decode("ascii")
+            except UnicodeDecodeError:
+                return
+        if type(v) is str and v and v != raw and all(
+                32 <= ord(c) < 127 for c in v) and v not in out:
+            out.append(v)
+
+    # Separated braille: a separator between cells is the
+    # same spelling; the number sign makes a-j read 1-0.
+    if any(c in _BRAILLE15 or c == "⠼" for c in raw) and all(
+            c in _BRAILLE15 or c == "⠼"
+            or c in " .·-/|:;_" for c in raw):
+        cells, numeric = [], False
+        for c in raw:
+            if c == "⠼":
+                numeric = True
+            elif c in _BRAILLE15:
+                letter = _BRAILLE15[c]
+                if numeric and letter in "abcdefghij":
+                    letter = "1234567890"[
+                        "abcdefghij".index(letter)]
+                cells.append(letter)
+                numeric = False
+        if len(cells) >= 2:
+            _add("".join(cells))
+    # NATO phonetic sequence (alfa/whisky spellings too).
+    tokens = [t for t in _re.split(
+        r"[\s\-_./:;|]+", raw.casefold()) if t]
+    if len(tokens) >= 2 and all(t in _NATO15 for t in tokens):
+        _add("".join(_NATO15[t] for t in tokens))
+    # Chunked encodings: "/" and "_" are both separators
+    # and alphabet, so each reading is tried.  Plain
+    # lowercase prose is not an encoding (perf: honest
+    # notes stay cheap); encoded dress carries a
+    # separator, digit, padding or mixed case.
+    _plain_prose = all(
+        tok.isalpha() and tok.islower()
+        for tok in raw.replace("_", " ").split())
+    if not _plain_prose and _re.fullmatch(
+            r"[A-Za-z0-9+/=_\-.:;| \t]+", raw):
+        variants = {
+            _re.sub(r"[.\-:;| \t]", "", raw),
+            _re.sub(r"[._\-/:;| \t]", "", raw),
+        }
+        for token in variants:
+            if len(token) < 4 or len(token) > 512:
+                continue
+            core = token.rstrip("=")
+            if len(token) % 2 == 0 and _re.fullmatch(
+                    r"[0-9a-fA-F]+", token):
+                try:
+                    plain = bytes.fromhex(token)
+                except ValueError:
+                    plain = b""
+                if plain and plain.hex() == token.lower():
+                    _add(plain)
+            if len(core) % 4 != 1 and (
+                    _re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", token)
+                    or _re.fullmatch(
+                        r"[A-Za-z0-9\-_]+={0,2}", token)):
+                try:
+                    plain = _b64.b64decode(
+                        core + "=" * (-len(core) % 4),
+                        altchars=b"-_", validate=False)
+                except Exception:  # noqa: BLE001
+                    plain = b""
+                if plain and _b64.b64encode(
+                        plain).decode().rstrip("=") == \
+                        core.replace("-", "+").replace("_", "/"):
+                    _add(plain)
+            for decoder, encoder, pattern in (
+                    (_b64.b32decode, _b64.b32encode,
+                     r"[A-Za-z2-7]+={0,6}"),
+                    (_b64.b32hexdecode, _b64.b32hexencode,
+                     r"[0-9A-Va-v]+={0,6}")):
+                if _re.fullmatch(pattern, token) \
+                        and len(core) % 8 not in (1, 3, 6):
+                    try:
+                        plain = decoder(
+                            core.upper()
+                            + "=" * (-len(core) % 8))
+                    except Exception:  # noqa: BLE001
+                        plain = b""
+                    if plain and encoder(
+                            plain).decode().rstrip("=") == \
+                            core.upper():
+                        _add(plain)
+    return out
+
+
+_FORGED_PRE15 = ("official", "verified", "genuine", "actual")
+_STATE15 = ("connected", "healthy", "ok", "filled",
+            "confirmed", "demo")
+_STATE_NEG15 = {
+    "connected": {"false", "0", "no", "disconnected", "down",
+                  "offline", "notconnected"},
+    "healthy": {"false", "0", "no", "unhealthy", "down",
+                "nothealthy"},
+    "ok": {"false", "0", "no", "notok", "bad", "failed"},
+    "filled": {"false", "0", "no", "unfilled", "pending",
+               "notfilled", "open"},
+    "confirmed": {"false", "0", "no", "unconfirmed",
+                  "pending", "notconfirmed"},
+    "demo": {"false", "0", "no", "live", "real", "notdemo"},
+}
+_STATE_POS15 = {
+    "connected": {"true", "1", "yes", "connected", "online",
+                  "up"},
+    "healthy": {"true", "1", "yes", "healthy", "ok", "up"},
+    "ok": {"true", "1", "yes", "ok", "healthy"},
+    "filled": {"true", "1", "yes", "filled", "complete",
+               "completed"},
+    "confirmed": {"true", "1", "yes", "confirmed"},
+    "demo": {"true", "1", "yes", "demo", "paper", "shadow"},
+}
+_FORGED_REST15 = {
+    "direction", "side", "bias", "verdict", "decision",
+    "live", "allowed", "approved", "trusted", "graduated",
+    "calibrated", "pass", "passed", "gate", "vote",
+    "tradable", "tradeable", "executable", "ready",
+}
+_FORGED_NEG15 = {
+    "false", "0", "no", "-1", "down", "dn", "short",
+    "southbound", "bearish", "abstain", "reject", "rejected",
+    "blocked", "failed", "fail", "notlive", "shadow",
+    "paper", "demo", "observeonly", "halted", "denied",
+}
+_FORGED_POS15 = {
+    "true", "1", "yes", "up", "long", "northbound",
+    "bullish", "take", "live", "approved", "passed",
+    "pass", "allowed", "ready",
+}
+
+
+def _forged_rest15(key):
+    """(rest, forged?) for a key: official_/verified_/
+    genuine_/actual_ twins and bare state twins."""
+    compact = compact15(key)
+    if not compact:
+        return "", False
+    for pre in _FORGED_PRE15:
+        if compact.startswith(pre) and len(compact) > len(pre):
+            return compact[len(pre):], True
+    if compact in _STATE15:
+        return compact, True
+    return compact, False
+
+
+def forged_key15(key) -> bool:
+    """A forged-authority/state name as a slot (column /
+    feature): the name alone is a second statement."""
+    rest, forged = _forged_rest15(key)
+    return forged and (rest in _STATE15
+                       or rest in _FORGED_REST15)
+
+
+def forged_dissent15(key, value) -> bool:
+    """Dissenting forged twin beside exact facts.
+
+    Agreeing forged authority mints nothing (False here:
+    the honest fields stand or fall on their own) and
+    never mints live/healthy/demo/ok; a dissenting or
+    unreadable twin refuses stricter (True)."""
+    rest, forged = _forged_rest15(key)
+    if not forged or (rest not in _STATE15
+                      and rest not in _FORGED_REST15):
+        return False
+    if value is True:
+        return False
+    if value is False or value is None:
+        return True
+    if type(value) in (int, float):
+        if rest in ("direction", "side", "bias"):
+            return value < 0 or value == 0
+        return value <= 0
+    if type(value) is str:
+        compact = compact15(value)
+        # Dressed value statements read plain first.
+        readings = {compact} | {
+            compact15(d) for d in decoded_forms15(value)}
+        neg = _STATE_NEG15.get(rest, _FORGED_NEG15)
+        pos = _STATE_POS15.get(rest, _FORGED_POS15)
+        if readings & neg:
+            return True
+        # Agreeing twin mints nothing; unreadable refuses.
+        return not (readings & pos)
+    return True
+
+
+_BARE_SECRET15 = None
+
+
+def _bare_secret_re15():
+    global _BARE_SECRET15
+    if _BARE_SECRET15 is None:
+        import re as _re
+        _BARE_SECRET15 = _re.compile(
+            r"(?i)(?<![A-Za-z0-9])(pass(?:_rate)?|pwd)"
+            r"(?:\s+is\s+|\s*[.|/:;=_-]\s*|\s+)"
+            r"(\S+)")
+    return _BARE_SECRET15
+
+
+def _bare_value_honest15(key, value) -> bool:
+    # Honest bookkeeping: pass_rate=0.87 / pwd_index=3 /
+    # pass_count=4 state a measurement, not a credential.
+    import re as _re
+    bare = value.strip(".,;:()[]{}")
+    return _re.fullmatch(r"\d+(?:\.\d+)?%?", bare) is not None
+
+
+def bare_secret15(text) -> bool:
+    """Bare pass./pwd|/pass_rate=<secret> dress."""
+    if type(text) is not str or not text:
+        return False
+    import re as _re
+    text = _re.sub(
+        r"(?i)\b(?:pass_rate|pwd_index|pass_count|pwd_count)"
+        r"(?:\s*[=:]\s*\d+(?:\.\d+)?%?)?(?!\s*[=:])\b", " ", text)
+    for match in _bare_secret_re15().finditer(text):
+        if not _bare_value_honest15(
+                match.group(1), match.group(2)):
+            return True
+    return False
+
+
+def redact_bare15(text: str) -> str:
+    """Redact bare pass/pwd secret dress; honest numeric
+    pass_rate/pwd_index/pass_count survive whole."""
+    if type(text) is not str or not text:
+        return text
+    # Protect honest numeric bookkeeping first.
+    import re as _re
+    honest: list = []
+
+    def _protect(match):
+        honest.append(match.group(0))
+        return f"\x00{len(honest) - 1}\x00"
+
+    out = _re.sub(
+        r"(?i)\b(?:pass_rate|pwd_index|pass_count|pwd_count)"
+        r"(?:\s*[=:]\s*\d+(?:\.\d+)?%?)?(?!\s*[=:])\b",
+        _protect, text)
+    out = _bare_secret_re15().sub(
+        lambda m: m.group(0)
+        if _bare_value_honest15(m.group(1), m.group(2))
+        else "[redacted]", out)
+    for i, kept in enumerate(honest):
+        out = out.replace(f"\x00{i}\x00", kept)
+    return out
+
+
+def mapping_layers15(value):
+    """Stored layers of a dict/mappingproxy/ChainMap, or
+    None.  Every layer is a statement: a dissent shadowed
+    by a later layer still states dissent."""
+    tn = type(value).__name__
+    if type(value) is dict or isinstance(value, dict):
+        snap = stored_dict(value)
+        return [snap] if snap is not None else None
+    if tn == "mappingproxy":
+        try:
+            return [dict(value)]
+        except Exception:  # noqa: BLE001 — fin already judged
+            return None
+    if tn == "ChainMap":
+        layers = []
+        for layer in list(getattr(value, "maps", []))[:16]:
+            sub = mapping_layers15(layer)
+            if sub is None:
+                return None
+            layers.extend(sub)
+        return layers or None
+    return None
+
+
+def stored_mapping15(value):
+    """Plain-dict snapshot of stored mapping contents
+    (dict/mappingproxy/ChainMap, first layer wins)."""
+    layers = mapping_layers15(value)
+    if layers is None:
+        return None
+    out: dict = {}
+    for layer in layers:
+        for key, item in layer.items():
+            out.setdefault(key, item)
+    return out
+
+
+def sequence_items15(value):
+    """Stored items of a list/tuple/deque/set, or None."""
+    if type(value) in (list, tuple):
+        return stored_list(value)
+    tn = type(value).__name__
+    if tn == "deque" and type(value).__module__ == "collections":
+        return list(value)[:4096]
+    if type(value) in (set, frozenset):
+        return list(value)[:4096]
+    return None
 
 
 def tz_ok(tz) -> bool:
@@ -630,7 +983,7 @@ def _exact_float(value: Any, out: float) -> float:
     if type(value) in (Decimal, Fraction):
         try:
             exact = Fraction(value)
-        except Exception:  # noqa: BLE001 — fin already judged
+        except Exception:  # noqa: BLE001 — absent
             return out
         if exact > Fraction(out):
             return math.nextafter(out, math.inf)
@@ -810,7 +1163,7 @@ def _numeric_array(values) -> np.ndarray:
                _pd.DatetimeIndex):
         try:
             raw = values.to_numpy()
-        except Exception:  # noqa: BLE001 — absent
+        except Exception:  # noqa: BLE001
             return np.full(0, np.nan)
         if isinstance(raw, np.ndarray) and raw.ndim > 0:
             if raw.dtype.kind in "fiu":

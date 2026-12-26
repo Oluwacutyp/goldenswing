@@ -24,7 +24,15 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from ._guard import _numeric_array, decoded_forms14
+from ._guard import (
+    _numeric_array,
+    bare_secret15,
+    decoded_forms14,
+    decoded_forms15,
+    descriptor_claim,
+    forged_key15,
+    sequence_items15,
+)
 
 
 def _matrix(X):
@@ -90,7 +98,9 @@ def _fold_compact(key) -> str:
 _DISSENT_NAMES14 = {
     "southbound", "northbound", "down", "up", "halted",
     "suspended", "quarantined", "seedwords", "authcode",
-    "sshkey", "masterkey", "paperonly", "observeonly"}
+    "sshkey", "masterkey", "paperonly", "observeonly",
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo", "live"}
 
 
 def _names_ok(feature_names, cols) -> bool:
@@ -108,9 +118,18 @@ def _names_ok(feature_names, cols) -> bool:
         return False
     if any(f in _DISSENT_NAMES14 for f in folded):
         return False
+    if any(forged_key15(n) or bare_secret15(n)
+           for n in feature_names):
+        return False
     for n in feature_names:
-        for dec in decoded_forms14(n):
-            if _fold_compact(dec) in folded:
+        for dec in [*decoded_forms14(n),
+                    *decoded_forms15(n)]:
+            _dc = _fold_compact(dec)
+            if _dc in folded or \
+                    _dc in _DISSENT_NAMES14 or \
+                    forged_key15(dec) or (len(_dc) >= 6 and any(
+                        f.startswith(_dc) or _dc.startswith(f)
+                        for f in folded)):
                 return False
     return all(n in feature_names for n in cols)
 
@@ -153,6 +172,9 @@ def _score_state(obj, count=None):
     a junk direction silently read as "up") and a forged
     restore with no state at all both scored confidently;
     the state that scores is the state that validates now."""
+    if any(descriptor_claim(obj, _n) for _n in (
+            "direction", "indices", "classes_")):
+        raise ValueError("structure state is a descriptor claim")
     direction = getattr(obj, "direction", None)
     if type(direction) is not str or direction not in ("up", "dn"):
         raise ValueError(f"unknown direction {direction!r}")
@@ -240,6 +262,10 @@ def structure_member(direction: str, feature_names):
         return None
     # Generator feature names materialize once, in order
     # (round12); a set states no column order.
+    _seq_names = sequence_items15(feature_names)
+    if _seq_names is not None and type(
+            feature_names) not in (list, tuple):
+        feature_names = _seq_names
     if not isinstance(feature_names, (list, tuple, set,
                                       frozenset, str, bytes,
                                       dict)) \
@@ -329,6 +355,10 @@ def chop_member(direction: str, feature_names):
         return None
     # Generator feature names materialize once, in order
     # (round12); a set states no column order.
+    _seq_names = sequence_items15(feature_names)
+    if _seq_names is not None and type(
+            feature_names) not in (list, tuple):
+        feature_names = _seq_names
     if not isinstance(feature_names, (list, tuple, set,
                                       frozenset, str, bytes,
                                       dict)) \
