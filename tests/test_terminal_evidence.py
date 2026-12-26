@@ -5,6 +5,7 @@ from goldenswing.execution.terminal_evidence import (
     build_manifest, verify_manifest)
 
 NOW = datetime(2026, 12, 26, 5, 0, tzinfo=timezone.utc)
+KEY = "test-identity-key"
 
 
 def _snapshot(**over):
@@ -31,56 +32,162 @@ def _snapshot(**over):
 
 
 def test_live_demo_is_terminal_evidence_never_promotion():
-    manifest = build_manifest(_snapshot(), now=NOW)
+    manifest = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
     assert manifest["proof_level"] == "live_terminal"
     assert manifest["account"]["environment"] == "demo"
     assert manifest["live_allowed"] is False
     assert manifest["promotion_authorized"] is False
-    assert verify_manifest(manifest)["ok"]
+    assert verify_manifest(manifest, now=NOW)["ok"]
 
 
 def test_login_and_server_hashed_never_echoed():
-    manifest = build_manifest(_snapshot(), now=NOW)
+    manifest = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
     text = str(manifest)
     assert "12345678" not in text and "Broker-Live01" not in text
-    assert manifest["account"]["login_hash"]
-    assert manifest["terminal"]["server_hash"]
+    assert manifest["account"]["login_hmac"]
+    assert manifest["terminal"]["server_hmac"]
 
 
 def test_fake_terminal_complete_snapshot_stays_rehearsal():
     manifest = build_manifest(
-        _snapshot(source="fake_terminal"), now=NOW)
+        _snapshot(source="fake_terminal"), now=NOW, identity_key=KEY)
     assert manifest["proof_level"] == "rehearsal"
 
 
 def test_stale_disconnected_and_incomplete_block_named():
     stale = build_manifest(_snapshot(
-        captured_at=(NOW - timedelta(hours=2)).isoformat()), now=NOW)
+        captured_at=(NOW - timedelta(hours=2)).isoformat()), now=NOW, identity_key=KEY)
     assert stale["proof_level"] == "blocked"
     assert any(f.startswith("snapshot_stale")
                for f in stale["findings"])
     down = build_manifest(_snapshot(
-        terminal={"connected": False, "build": 3815}), now=NOW)
+        terminal={"connected": False, "build": 3815,
+                               "server": "Broker-Live01"}), now=NOW,
+        identity_key=KEY)
     assert "terminal_not_connected" in down["findings"]
-    bare = build_manifest({}, now=NOW)
+    bare = build_manifest({}, now=NOW, identity_key=KEY)
     assert bare["proof_level"] == "blocked" and bare["findings"]
 
 
 def test_tamper_and_promotion_claim_fail_named():
-    manifest = build_manifest(_snapshot(), now=NOW)
+    manifest = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
     manifest["positions_count"] = 99
     assert "manifest_hash_mismatch" in \
-        verify_manifest(manifest)["findings"]
-    forged = build_manifest(_snapshot(), now=NOW)
+        verify_manifest(manifest, now=NOW)["findings"]
+    forged = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
     forged["promotion_authorized"] = True
-    findings = verify_manifest(forged)["findings"]
+    findings = verify_manifest(forged, now=NOW)["findings"]
     assert "promotion_claimed" in findings
 
 
 def test_environment_never_blurred():
     manifest = build_manifest(_snapshot(account={
         "environment": "live-ish", "currency": "USD",
-        "balance": 1.0, "equity": 1.0, "margin_free": 1.0}), now=NOW)
+        "login": 12345678, "balance": 1.0, "equity": 1.0,
+        "margin_free": 1.0}), now=NOW, identity_key=KEY)
     assert manifest["proof_level"] == "blocked"
     assert any("account_environment_unknown" in f
                for f in manifest["findings"])
+
+
+# --- Striker Breaker canaries (PR #9 narrow Broken) ---
+
+def _rehash(manifest):
+    from goldenswing.execution.terminal_evidence import _hash
+    manifest["manifest_hash"] = _hash(
+        {k: v for k, v in manifest.items() if k != "manifest_hash"})
+    return manifest
+
+
+def test_forged_live_flip_fails_verify_even_rehashed():
+    manifest = build_manifest(_snapshot(source="fake_terminal"),
+                              now=NOW, identity_key=KEY)
+    assert manifest["proof_level"] == "rehearsal"
+    manifest["proof_level"] = "live_terminal"
+    manifest["findings"] = ["terminal_not_connected"]
+    manifest["positions_count"] = 99
+    manifest["account"]["environment"] = "real"
+    manifest["age_seconds"] = 999999
+    result = verify_manifest(_rehash(manifest), now=NOW)
+    assert not result["ok"]
+    assert "live_proof_from_non_live_source" in result["findings"]
+    assert "proof_with_findings" in result["findings"]
+    assert "age_seconds_inconsistent" in result["findings"]
+
+
+def test_minimal_manifest_fails_verify_even_rehashed():
+    minimal = _rehash({"schema": "goldenswing-terminal-evidence/1",
+                       "live_allowed": False,
+                       "promotion_authorized": False})
+    result = verify_manifest(minimal, now=NOW)
+    assert not result["ok"]
+    assert "manifest_keys_mismatch" in result["findings"]
+
+
+def test_verify_expires_stale_manifest():
+    manifest = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
+    later = NOW + timedelta(hours=2)
+    result = verify_manifest(manifest, now=later)
+    assert not result["ok"]
+    assert any(f.startswith("manifest_expired")
+               for f in result["findings"])
+
+
+def test_tick_time_bound_and_fresh():
+    for bad_time in ("2020-01-01T00:00:00+00:00",
+                     "2030-01-01T00:00:00+00:00"):
+        manifest = build_manifest(_snapshot(tick={
+            "bid": 3733.76, "ask": 3734.0, "time": bad_time}),
+            now=NOW, identity_key=KEY)
+        assert manifest["proof_level"] == "blocked", bad_time
+        assert any(f.startswith(("tick_stale", "tick_time_in_future"))
+                   for f in manifest["findings"])
+    good = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
+    assert good["tick"]["time"] == NOW.isoformat()
+
+
+def test_identity_required_and_key_bound():
+    snap = _snapshot()
+    snap["terminal"] = {"connected": True, "build": 3815}
+    snap["account"] = {k: v for k, v in snap["account"].items()
+                       if k != "login"}
+    manifest = build_manifest(snap, now=NOW, identity_key=KEY)
+    assert manifest["proof_level"] == "blocked"
+    assert "terminal_server_missing" in manifest["findings"]
+    assert "account_login_missing" in manifest["findings"]
+    unkeyed = build_manifest(_snapshot(), now=NOW)
+    assert unkeyed["proof_level"] == "blocked"
+    assert "identity_key_missing" in unkeyed["findings"]
+    assert unkeyed["account"]["login_hmac"] is None
+
+
+def test_nonsense_spec_and_garbage_book_block():
+    snap = _snapshot()
+    snap["symbol"] = {"name": "XAUUSDm", "digits": -2.5, "point": 0,
+                      "volume_min": 100, "volume_max": 0.01,
+                      "volume_step": -1, "trade_mode": 999,
+                      "filling_mode": 3, "trade_stops_level": 0,
+                      "trade_freeze_level": 0}
+    snap["positions"] = ["garbage", 123]
+    snap["orders"] = [None]
+    manifest = build_manifest(snap, now=NOW, identity_key=KEY)
+    assert manifest["proof_level"] == "blocked"
+    for finding in ("symbol_digits_not_int",
+                    "symbol_point_not_positive",
+                    "symbol_volume_max_below_min",
+                    "symbol_volume_step_not_positive",
+                    "symbol_trade_mode_unknown",
+                    "positions_shape_invalid:0",
+                    "positions_shape_invalid:1",
+                    "orders_shape_invalid:0"):
+        assert finding in manifest["findings"], finding
+
+
+def test_fake_stale_disconnected_is_blocked_not_rehearsal():
+    snap = _snapshot(source="fake_terminal",
+                     captured_at=(NOW - timedelta(days=30)).isoformat(),
+                     terminal={"connected": False, "build": 3815,
+                               "server": "Broker-Live01"})
+    manifest = build_manifest(snap, now=NOW, identity_key=KEY)
+    assert manifest["proof_level"] == "blocked"
+    assert "terminal_not_connected" in manifest["findings"]

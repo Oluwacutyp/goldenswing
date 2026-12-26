@@ -32,26 +32,36 @@ def _req(**kw):
 
 
 def test_pending_orders_maps_every_kind():
+    # Book cap is max_positions=3 (production gate, exec9a), so the
+    # four kinds map in two resting batches of two -- never by
+    # gaming the layer exemption.  Sell-stop trigger 3730 pays
+    # (3730-3707.33)/(3741.01-3730) = 2.06R, clearing the 1.50R
+    # floor (3720 paid 0.60R and was rightly refused, Striker PR9).
     fake = _fake()
     ex = MT5Executor(mt5_module=fake, magic=260101)
-    placed = [
-        ex.place_order(_req(order_kind="limit", order_price=3738.0,
-                            entry_ref=3738.0)),
-        ex.place_order(_req(order_kind="stop", order_price=3720.0,
-                            entry_ref=3720.0)),
-        ex.place_order(_req(direction=1, order_kind="limit",
-                            order_price=3730.0, entry_ref=3730.0,
-                            stop_loss=3727.05, take_profit=3748.96,
-                            targets=[3748.96])),
-        ex.place_order(_req(direction=1, order_kind="stop",
-                            order_price=3745.0, entry_ref=3745.0,
-                            stop_loss=3738.0, take_profit=3770.0,
-                            targets=[3770.0])),
+    batches = [
+        [_req(order_kind="limit", order_price=3738.0,
+              entry_ref=3738.0),
+         _req(order_kind="stop", order_price=3730.0,
+              entry_ref=3730.0)],
+        [_req(direction=1, order_kind="limit", order_price=3730.0,
+              entry_ref=3730.0, stop_loss=3727.05,
+              take_profit=3748.96, targets=[3748.96]),
+         _req(direction=1, order_kind="stop", order_price=3745.0,
+              entry_ref=3745.0, stop_loss=3738.0,
+              take_profit=3770.0, targets=[3770.0])],
     ]
-    assert all(r.ok for r in placed), [r.message for r in placed]
-    pending = ex.pending_orders("XAUUSDm")
-    assert len(pending) == 4
-    kinds = {(p.kind, p.direction) for p in pending}
+    kinds = set()
+    for batch in batches:
+        placed = [ex.place_order(req) for req in batch]
+        assert all(r.ok for r in placed), [r.message for r in placed]
+        pending = ex.pending_orders("XAUUSDm")
+        assert len(pending) == 2
+        kinds |= {(p.kind, p.direction) for p in pending}
+        for result in placed:
+            cancelled = ex.cancel_pending(result.ticket)
+            assert cancelled.ok, cancelled.message
+        assert ex.pending_orders("XAUUSDm") == []
     assert kinds == {("limit", -1), ("stop", -1),
                      ("limit", 1), ("stop", 1)}
 
