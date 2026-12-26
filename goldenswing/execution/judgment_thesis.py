@@ -93,6 +93,7 @@ import re
 import time
 import unicodedata
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from ..finite import clamp_finite
@@ -344,9 +345,11 @@ def _prob(v) -> float | None:
 
 
 def _price(v) -> float | None:
-    if isinstance(v, dict):
-        v = next((v[k] for k in ("price", "value", "level")
-                  if isinstance(v, dict) and k in v), None)
+    if _dict(v) or isinstance(v, dict):
+        _items = _dict(v)
+        v = next((_items[k] for k in
+                  ("price", "value", "level")
+                  if k in _items), None)
     f = _fin(v)
     return f if f is not None \
         and _PRICE_MIN <= f <= _PRICE_MAX else None
@@ -366,7 +369,7 @@ def _direction(v) -> int:
         return dirs.pop() if len(dirs) == 1 else 0
     if isinstance(v, (bytes, bytearray)):
         v = _dressed_text(v)
-    if isinstance(v, dict):
+    if _dict(v) or isinstance(v, dict):
         # Nested dress (judge12b): {"value": 1}.
         v = _dict(v)
         v = next((v[k] for k in ("value", "direction",
@@ -569,7 +572,7 @@ _NATO = {
     "november": "n", "oscar": "o", "papa": "p",
     "quebec": "q", "romeo": "r", "sierra": "s",
     "tango": "t", "uniform": "u", "victor": "v",
-    "whiskey": "w", "xray": "x", "yankee": "y",
+    "whiskey": "w", "whisky": "w", "xray": "x", "yankee": "y",
     "zulu": "z", "slash": "/", "underscore": "_",
     "period": ".", "dot": ".", "hyphen": "-",
     "space": " ", "zero": "0", "one": "1", "two": "2",
@@ -584,7 +587,202 @@ _BRAILLE = {
     "⠵": "z", "⠌": "/", "⠸": "_", "⠨": ".", " ": " "}
 
 
-def _fresh_marker(text):
+# Round15 (judgment15c): chunked canonical encodings,
+# separated braille, NATO whisky and forged-authority
+# dress.  A chunked b64/hex/b32/b32hex spelling seamed
+# by _ . / : ; | is judged exactly as its unchunked
+# body; only a canonical re-encoding claims anything,
+# so honest prose never decodes into a twin it is not.
+_AUTH_PRE = ("official", "verified", "genuine", "actual")
+_AUTH_SUF = ("connected", "healthy", "ok", "filled",
+             "confirmed", "demo", "win", "valid",
+             "winner", "verdict")
+
+
+def _authority_word(text) -> bool:
+    """Forged-authority claim (judgment15c):
+    official_/verified_/genuine_/actual_ + connected/
+    healthy/ok/filled/confirmed/demo/win (compact,
+    separated or reversed) never mints valid/win/
+    authority.  Honest neighbours (official_session,
+    verified_range, actual_volume) are not claims."""
+    if not isinstance(text, str):
+        return False
+    skeleton = re.sub(
+        r"[^a-z0-9]", "",
+        str.__str__(text).lower().translate(_CONFUSABLES))
+    for pre in _AUTH_PRE:
+        for suf in _AUTH_SUF:
+            if skeleton in (pre + suf, suf + pre,
+                            pre + suf + "true",
+                            pre + suf + "yes"):
+                return True
+    return False
+
+
+def _canonical_plains(body):
+    """Canonical hex/base64/base32/base32hex decodings
+    of one unchunked body, printable plain text only."""
+    import base64 as _b64
+    out = []
+    if not isinstance(body, str) \
+            or not 4 <= len(body) <= 4096:
+        return out
+    raws = []
+    if len(body) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", body):
+        raw = bytes.fromhex(body)
+        if raw.hex() == body.lower():
+            raws.append(raw)
+    stripped = body.rstrip("=")
+    if len(stripped) >= 4 and len(stripped) % 4 != 1 \
+            and re.fullmatch(r"[A-Za-z0-9+/=_-]+", body):
+        try:
+            raw = _b64.b64decode(
+                stripped.translate(
+                    str.maketrans("-_", "+/"))
+                + "=" * (-len(stripped) % 4),
+                validate=True)
+        except Exception:  # noqa: BLE001 - not encoded
+            raw = None
+        if raw is not None and body in (
+                _b64.b64encode(raw).decode(),
+                _b64.b64encode(raw).decode().rstrip("="),
+                _b64.urlsafe_b64encode(raw).decode(),
+                _b64.urlsafe_b64encode(raw).decode()
+                .rstrip("=")):
+            raws.append(raw)
+    upper = body.upper().rstrip("=")
+    if len(upper) >= 5 and len(upper) % 8 in (0, 2, 4, 5, 7):
+        padded = upper + "=" * (-len(upper) % 8)
+        for decode, encode, alphabet in (
+                (_b64.b32decode, _b64.b32encode,
+                 r"[A-Z2-7]+"),
+                (_b64.b32hexdecode, _b64.b32hexencode,
+                 r"[0-9A-V]+")):
+            if not re.fullmatch(alphabet, upper):
+                continue
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112 - not encoded
+                continue
+            if body.upper() in (
+                    encode(raw).decode(),
+                    encode(raw).decode().rstrip("=")):
+                raws.append(raw)
+    for raw in raws:
+        try:
+            plain = raw.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+        if plain and all(32 <= ord(c) < 127
+                         for c in plain) \
+                and plain not in out:
+            out.append(plain)
+    return out
+
+
+def _chunked_plains_uncached(text):
+    """Decodings of a chunk-seamed encoding
+    (judgment15c): chunks joined by _ . / : ; | are
+    the unchunked body.  Slash/underscore seams inside
+    a body that itself carries the seam character are
+    recovered by deleting seam positions at every
+    chunk stride/offset; canonical re-encoding judges
+    each candidate body."""
+    if not isinstance(text, str):
+        return []
+    stripped = str.__str__(text).strip()
+    if not stripped or len(stripped) > 4096:
+        return []
+    out = list(_canonical_plains(stripped))
+    if re.fullmatch(
+            r"[A-Za-z0-9+/=]+(?:[_./:;|]"
+            r"[A-Za-z0-9+/=]+)+", stripped):
+        deseamed = re.sub(r"[_./:;|]", "", stripped)
+        for plain in _canonical_plains(deseamed):
+            if plain not in out:
+                out.append(plain)
+        if not out:
+            # Seam character inside the body itself:
+            # delete only periodic seam positions (the
+            # chunk stride), keeping body seams.
+            for seam in ("/", "_"):
+                seam_idx = [i for i, ch in
+                            enumerate(stripped)
+                            if ch == seam]
+                if len(seam_idx) < 2:
+                    continue
+                for stride in range(3, 13):
+                    for offset in range(stride):
+                        hits = [i for i in seam_idx
+                                if i % stride == offset]
+                        if len(hits) < 2 or len(hits) < \
+                                len(seam_idx) - 2:
+                            continue
+                        body = "".join(
+                            ch for i, ch in
+                            enumerate(stripped)
+                            if i not in hits)
+                        for plain in _canonical_plains(
+                                body):
+                            if plain not in out:
+                                out.append(plain)
+    return [c for c in out if c and c != stripped]
+
+
+@lru_cache(maxsize=4096)
+def _chunked_plains_cached(text):
+    return tuple(_chunked_plains_uncached(text))
+
+
+def _chunked_plains(text):
+    if not isinstance(text, str) or len(text) > 4096:
+        return _chunked_plains_uncached(text)
+    return list(_chunked_plains_cached(str.__str__(text)))
+
+
+def _authority_dressed(v, _depth=0) -> bool:
+    """Forged-authority dress in a voice, its container
+    leaves, or a chunked/NATO/braille spelling of it."""
+    if _depth > 8:
+        return False
+    if isinstance(v, str):
+        text = str.__str__(v)
+        if _authority_word(text):
+            return True
+        stripped = text.strip()
+        # Only encoded-looking dress is decoded: braille
+        # cells, a NATO run, a chunk seam, or a whole
+        # encoded token.  Honest prose is not a claim.
+        words = re.findall(r"[a-z]+", stripped.lower())
+        if not (any("\u2800" <= ch <= "\u28ff"
+                    for ch in stripped)
+                or (len(words) >= 2 and all(
+                    w in _NATO for w in words))
+                or re.fullmatch(
+                    r"[A-Za-z0-9+/=]+(?:[_./:;|]"
+                    r"[A-Za-z0-9+/=]+)+", stripped)
+                or re.fullmatch(
+                    r"[A-Za-z0-9+/=_-]{8,}", stripped)):
+            return False
+        texts = _fresh_marker(stripped)
+        texts.extend(_chunked_plains(stripped))
+        return any(_authority_word(t) for t in texts)
+    items = _dict(v)
+    if items or isinstance(v, dict):
+        return any(
+            _authority_dressed(k, _depth + 1)
+            or _authority_dressed(val, _depth + 1)
+            for k, val in items.items())
+    rows = _seq(v, 1000)
+    if rows is not None:
+        return any(_authority_dressed(x, _depth + 1)
+                   for x in rows)
+    return False
+
+
+def _fresh_marker_uncached(text):
     """Decodings with an unambiguous marker shape."""
     out = []
     stripped = text.strip()
@@ -631,10 +829,56 @@ def _fresh_marker(text):
                 merged.append(_NATO[tok])
         if merged:
             out.append("".join(merged))
-    # Braille patterns.
-    if any("\u2800" <= ch <= "\u28ff" for ch in stripped) \
-            and all(ch in _BRAILLE for ch in stripped):
-        out.append("".join(_BRAILLE[ch] for ch in stripped))
+    # Braille patterns, separated cells included
+    # (judgment15c): cells seamed by space . | / : ; _ -
+    # are the word they spell, unseparated-equal.  A
+    # seam between multi-cell words is preserved; a
+    # seam between single cells is only a seam, and a
+    # doubled seam / space token is the space cell.
+    if any("\u2800" <= ch <= "\u28ff" for ch in stripped):
+        _space_toks = stripped.split(" ")
+        if len(_space_toks) >= 2 and all(
+                tok == "" or (len(tok) == 1
+                              and tok in _BRAILLE
+                              and tok != " ")
+                for tok in _space_toks):
+            # Space-seamed single cells (judgment15c):
+            # the seam is not the space cell; a doubled
+            # seam is.
+            _decoded = ""
+            for tok in _space_toks:
+                if tok == "":
+                    if not _decoded.endswith(" "):
+                        _decoded += " "
+                else:
+                    _decoded += _BRAILLE[tok]
+            out.append(_decoded.strip())
+        elif all(ch in _BRAILLE for ch in stripped):
+            out.append("".join(
+                _BRAILLE[ch] for ch in stripped))
+        else:
+            for _sep in " .|/:;_-":
+                if _sep not in stripped or any(
+                        ch not in _BRAILLE and ch != _sep
+                        for ch in stripped):
+                    continue
+                _toks = stripped.split(_sep)
+                if len(_toks) < 2 or not all(
+                        tok in ("", " ") or all(
+                            c in _BRAILLE and c != " "
+                            for c in tok)
+                        for tok in _toks):
+                    continue
+                if all(len(tok) <= 1 for tok in _toks):
+                    _decoded = "".join(
+                        " " if tok in ("", " ") else
+                        _BRAILLE[tok] for tok in _toks)
+                else:
+                    _decoded = _sep.join(
+                        "".join(_BRAILLE[c] for c in tok)
+                        if tok else " " for tok in _toks)
+                out.append(_decoded.strip())
+                break
     # Bacon: A/B groups of five, separators preserved.
     bacon_words = re.split(r"\s{2,}", stripped)
     bacon_toks = [t for word in bacon_words
@@ -728,13 +972,25 @@ def _fresh_marker(text):
     return [c for c in out if c and c != text]
 
 
-def _fresh_candidates(text):
+@lru_cache(maxsize=4096)
+def _fresh_marker_cached(text):
+    return tuple(_fresh_marker_uncached(text))
+
+
+def _fresh_marker(text):
+    if not isinstance(text, str):
+        return _fresh_marker_uncached(text)
+    return list(_fresh_marker_cached(str.__str__(text)))
+
+
+def _fresh_candidates_uncached(text):
     """Every fresh decoding, ambiguous ones included;
     callers read these only against known vocabulary
     or a secret clause, never as generic identity."""
     if not isinstance(text, str) or len(text) > 4096:
         return []
     out = list(_fresh_marker(text))
+    out.extend(_chunked_plains(text.strip()))
     stripped = text.strip()
     # ROT47.
     out.append("".join(
@@ -782,6 +1038,17 @@ def _fresh_candidates(text):
     return seen
 
 
+@lru_cache(maxsize=4096)
+def _fresh_candidates_cached(text):
+    return tuple(_fresh_candidates_uncached(text))
+
+
+def _fresh_candidates(text):
+    if not isinstance(text, str) or len(text) > 4096:
+        return _fresh_candidates_uncached(text)
+    return list(_fresh_candidates_cached(
+        str.__str__(text)))
+
 
 # ------------------------------------------- dressed dissent (judge13b)
 #: Dressed / encoded / container / descriptor / callback
@@ -819,10 +1086,12 @@ def _callbackish(v) -> bool:
             v, (str, bytes, bytearray, bool, int, float,
                 dict, list, tuple, set, frozenset)):
         return v is _CALLBACK
+    from collections import ChainMap
     from decimal import Decimal
     from fractions import Fraction
     from types import MappingProxyType
-    if isinstance(v, (Decimal, Fraction, MappingProxyType)):
+    if isinstance(v, (Decimal, Fraction, MappingProxyType,
+                      ChainMap)):
         return False
     if callable(v) or hasattr(v, "__get__"):
         return True
@@ -859,7 +1128,9 @@ def _snapshot(v, _depth=0, _stack=None):
     if id(v) in _stack:
         return None
     items = _dict(v)
-    if items or isinstance(v, dict):
+    from collections import ChainMap as _CM
+    from types import MappingProxyType as _MP
+    if items or isinstance(v, (dict, _CM, _MP)):
         _stack = _stack | {id(v)}
         return {k: _snapshot(val, _depth + 1, _stack)
                 for k, val in items.items()}
@@ -1022,7 +1293,9 @@ def _dressed_plain(v, _depth=0):
     if isinstance(v, (bytes, bytearray)):
         return _dressed_text(v)
     items = _dict(v)
-    if items or isinstance(v, dict):
+    from collections import ChainMap as _CM
+    from types import MappingProxyType as _MP
+    if items or isinstance(v, (dict, _CM, _MP)):
         return {k: _dressed_plain(val, _depth + 1)
                 for k, val in items.items()}
     rows = _seq(v, 10000)
@@ -1041,10 +1314,10 @@ def _voice_key(v) -> str:
     if isinstance(v, (list, tuple, set, frozenset)):
         return "|".join(sorted(
             _voice_key(x) for x in _values_of(v)))
-    if isinstance(v, dict):
+    if _dict(v) or isinstance(v, dict):
         return "|".join(sorted(
             f"{_canon_key(k)}={_voice_key(val)}"
-            for k, val in dict.items(v)))
+            for k, val in _dict(v).items()))
     return repr(v)
 
 
@@ -1058,6 +1331,7 @@ _SECRET_KEY = (
     r"|r[e3]fr[e3][s5]h[_\-\s.+]*t[o0]k[e3]n"
     r"|[a4]uth(?:[_\-\s.+]*t[o0]k[e3]n)?"
     r"|p[a4][s5][s5](?:w[o0]rd|wd|phr[a4][s5][e3])?"
+    r"|pwd"
     r"|[s5][e3]cr[e3]t(?:[_\-\s.+]*k[e3]y)?"
     r"|pr[i1]v[a4]t[e3][_\-\s.+]*k[e3]y"
     r"|cl[i1][e3]nt[_\-\s.+]*[s5][e3]cr[e3]t"
@@ -1183,7 +1457,8 @@ def _redact_secrets(text: str) -> str:
     # base32 / reversed / spaced "seed phrase is ...")
     # is the secret it decodes to: redact whole, the
     # dressed value beside the keyword is the secret.
-    for _cand in _fresh_marker(text.strip()):
+    for _cand in (_fresh_marker(text.strip())
+                  + _chunked_plains(text.strip())):
         _plain_cand = _decode_encoded(_cand).translate(
             _CONFUSABLES)
         if _SECRET_RE.search(_plain_cand):
@@ -1226,6 +1501,14 @@ def _redact_secrets(text: str) -> str:
                   _card, text)
     text = re.sub(r"\b\d{3}-\d{2}-\d{4}\b",
                   "[redacted]", text)
+    # Counter dress (judgment15c): pass_rate/pwd_index
+    # assigned a secret-shaped value is the secret;
+    # the honest numeric counter survives below.
+    text = re.sub(
+        r"(?i)\b(?:pass|pwd)[-_](?:rate|index)"
+        r"\s*[:=]\s*"
+        r"(?!\d+(?:\.\d+)?(?:\s|$|[,;]))"
+        r"[^\s\"',;]{4,}", "[redacted]", text)
     text = _SECRET_RE.sub(
         lambda m: f"{m.group(1) or m.group(2)}=[redacted]"
         if m.group(1) or m.group(2) else "[redacted]", text)
@@ -1291,6 +1574,23 @@ def _plain_key(key):
 
 
 def _dict(v):
+    # A ChainMap is the mapping it layers, first map
+    # winning (judgment15c stored containers); stored
+    # maps only, never a lying subclass view.
+    from collections import ChainMap
+    if isinstance(v, ChainMap):
+        try:
+            maps = object.__getattribute__(v, "maps")
+        except AttributeError:
+            return {}
+        if not isinstance(maps, list) or len(maps) > 100:
+            return {}
+        out = {}
+        for layer in reversed(maps):
+            out.update(_dict(layer))
+            if len(out) > 10000:
+                return {}
+        return out
     from types import MappingProxyType
     if isinstance(v, MappingProxyType):
         if len(v) > 10000:
@@ -1328,8 +1628,9 @@ def _seq(v, cap):
             and hasattr(v, "__iter__") \
             and not callable(v) \
             and not hasattr(v, "__get__"):
+        from collections import ChainMap
         from types import MappingProxyType
-        if isinstance(v, MappingProxyType):
+        if isinstance(v, (MappingProxyType, ChainMap)):
             return None
         rows = []
         try:
@@ -1358,7 +1659,9 @@ def _plain(v, _depth=0):
     if _f is not None:
         return _f
     _items = _dict(v)
-    if _items or isinstance(v, dict):
+    from collections import ChainMap as _CM
+    from types import MappingProxyType as _MP
+    if _items or isinstance(v, (dict, _CM, _MP)):
         if len(_items) > 10000:
             return {}
         out = {}
@@ -1402,6 +1705,12 @@ def _child_identity(v) -> str:
     name = _name(v)
     if not name:
         return ""
+    # Chunked identity is the unchunked identity
+    # (judgment15c).
+    for _plain_name in _chunked_plains(name.strip()):
+        if re.fullmatch(r"[A-Za-z0-9_./-]+", _plain_name):
+            name = _plain_name
+            break
     ident = _vocab(name).replace("_", "")
     if len(name) > 200:
         # _vocab truncates: two long names sharing a
@@ -1435,7 +1744,9 @@ def _plain_state(v, _depth=0, _stack=None):
     if id(v) in _stack:
         return None
     _items = _dict(v)
-    if _items or isinstance(v, dict):
+    from collections import ChainMap as _CM
+    from types import MappingProxyType as _MP
+    if _items or isinstance(v, (dict, _CM, _MP)):
         if len(_items) > 200000:
             return None
         _stack = _stack | {id(v)}
@@ -1729,6 +2040,27 @@ def assess_market(*, context: dict | None,
             if _stated and _regime_dir_raw \
                     and _stated != _regime_dir_raw:
                 _poison.add("regime")
+    # Forged-authority twin beside the claim, and a
+    # callback/descriptor direction voice, poison the
+    # read (judgment15c): neither mints a direction.
+    if _authority_dressed(_raw_ctx):
+        _poison.update(_load)
+    for _key, _val in _raw_ctx.items():
+        if _canon_key(_key) in ("direction", "bias",
+                                "lean", "tilt",
+                                "stance") \
+                and _callbackish(_val):
+            _poison.add("regime")
+    # Authority-dressed regime label mints no direction
+    # either way (official_up / verified_down).
+    _regime_voice = _dressed_text(_raw_ctx.get("regime"))
+    if isinstance(_regime_voice, str) and any(
+            _authority_word(part) or part.split("_")[0]
+            in _AUTH_PRE and len(part.split("_")) > 1
+            for part in re.split(
+                r"[/|.\s]+", _regime_voice.lower())
+            if part):
+        _poison.add("regime")
     _flow_keys = ("evaluated_long", "evaluated_short",
                   "qualified_long", "qualified_short")
     for _key, _val in _raw_flow.items():
@@ -2410,6 +2742,8 @@ def _assessment_dissent(a) -> bool:
     if not isinstance(a, dict):
         return False
     raw = dict(dict.items(a))
+    if _authority_dressed(raw):
+        return True
     winner_voice = _voice_key(raw.get("winner"))
     for key, val in raw.items():
         canon = _canon_key(key)

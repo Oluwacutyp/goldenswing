@@ -198,6 +198,24 @@ def _dressed_candidates(text: str) -> list:
     import codecs as _codecs
     out = []
     stripped = text.strip()
+    # Chunked encoded dress (judge15a): separators
+    # _ . / : ; | and space seamed into base64/hex/
+    # base32/base32hex decode as the unchunked spelling.
+    if re.fullmatch(r"[A-Za-z0-9+/=_.\-/:;| ]+", stripped):
+        for _variant in {
+                re.sub(r"[.\-:;| ]", "", stripped),
+                re.sub(r"[._\-/:;| ]", "", stripped)}:
+            if _variant != stripped and len(_variant) >= 4:
+                out.extend(_dressed_candidates(_variant))
+    if re.fullmatch(r"[0-9A-Va-v]+={0,6}", stripped) \
+            and len(stripped) >= 8:
+        try:
+            out.append(base64.b32hexdecode(
+                stripped.rstrip("=").upper()
+                + "=" * (-len(stripped.rstrip("=")) % 8)
+            ).decode("ascii"))
+        except Exception:  # noqa: BLE001, S110 - not b32hex
+            pass
     if re.fullmatch(r"(?:[0-9A-Fa-f]{2}){2,}", stripped):
         try:
             out.append(bytes.fromhex(stripped).decode("ascii"))
@@ -447,6 +465,16 @@ def _encoded_word(text, _depth=0):
     b64(b64("competing")) hid the pair)."""
     if not isinstance(text, str) or len(text) < 2:
         return ""
+    # Chunked spelling is the unchunked identity
+    # (judge15a).
+    if re.fullmatch(r"[A-Za-z0-9+/=_.\-/:;| ]+", text):
+        for _variant in (
+                re.sub(r"[._\-/:;| ]", "", text),
+                re.sub(r"[.\-:;| ]", "", text)):
+            if _variant != text and len(_variant) >= 4:
+                _word = _encoded_word(_variant, _depth)
+                if _word:
+                    return _word
     raw = None
     if re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", text) \
             and len(text.rstrip("=")) % 4 != 1:
@@ -825,7 +853,13 @@ _SECRET_TEXT = re.compile(
     r"|\bxox[baprs]-[A-Za-z0-9-]{6,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    # Bare pass/pwd dress (judge15a): pass.<v> / pwd|<v> /
+    # pass_rate=<v> journaled; honest numeric
+    # pass_rate/pwd_index stay vocabulary.
+    r"|\b(?:pass|pwd)(?:[._\-/:;|]+|\s+)"
+    r"(?!(?:rate|count|ratio|index|through)"
+    r"\s*[:=]\s*[0-9])\S+")
 _BLOB_TEXT = re.compile(r"[A-Za-z0-9+/=_-]{16,}")
 
 
@@ -866,6 +900,30 @@ def _redact(text):
             "<redacted>", _decode_encoded(text))
     else:
         text = _SECRET_TEXT.sub("<redacted>", text)
+    # Chunked encoded secret blob (judge15a).
+    def _chunked_blob(match):
+        run = match.group(0)
+        tokens = run.split(" ")
+        for start in range(len(tokens)):
+            for end in range(len(tokens), start, -1):
+                span = " ".join(tokens[start:end])
+                dechunked = re.sub(
+                    r"[._\-/:;| ]", "", span)
+                if len(dechunked) < 16:
+                    continue
+                if _blob_is_secret(dechunked) or any(
+                        _SECRET_TEXT.search(
+                            _decode_encoded(cand))
+                        for cand in _dressed_candidates(
+                            span)):
+                    return run.replace(
+                        span, "<redacted>", 1)
+        return run
+
+    text = re.sub(
+        r"[A-Za-z0-9+/=_]{4,}"
+        r"(?:[._\-/:;| ][A-Za-z0-9+/=_]{2,})+",
+        _chunked_blob, text)
     return _BLOB_TEXT.sub(
         lambda m: "<redacted>"
         if _blob_is_secret(m.group(0)) else m.group(0),

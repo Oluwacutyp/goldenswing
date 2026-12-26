@@ -359,6 +359,69 @@ def _decode_encoded(text: str) -> str:
         if (_cand_words & _DRESSED_KNOWN) \
                 and not (_plain_words & _DRESSED_KNOWN):
             extras.append(re.sub(r"\s+", " ", _cand))
+    # Chunked encoded runs (judge15a): base64/hex/
+    # base32/base32hex seamed with _ . / : ; | or space
+    # decoded to the instruction/secret clause the
+    # unchunked token stated.  Canonical re-encode gates
+    # each decode; prose spans never decode to a clause.
+    for _run_text in re.findall(
+            r"[A-Za-z0-9+/=_]{2,}"
+            r"(?:[._\-/:;| ][A-Za-z0-9+/=_]{2,})+", text):
+        _tokens = _run_text.split(" ")
+        for _start in range(len(_tokens)):
+            for _end in range(len(_tokens), _start, -1):
+                _span = " ".join(_tokens[_start:_end])
+                for _token in {
+                        re.sub(r"[.\-:;| ]", "", _span),
+                        re.sub(r"[._\-/:;| ]", "", _span)}:
+                    if len(_token) < 8:
+                        continue
+                    _core = _token.rstrip("=")
+                    _raws = []
+                    if len(_token) % 2 == 0 and re.fullmatch(
+                            r"[0-9a-fA-F]+", _token):
+                        try:
+                            _raws.append(
+                                bytes.fromhex(_token))
+                        except ValueError:
+                            pass
+                    for _decoder, _encoder in (
+                            (base64.b64decode,
+                             base64.b64encode),
+                            (base64.b32decode,
+                             base64.b32encode),
+                            (base64.b32hexdecode,
+                             base64.b32hexencode)):
+                        try:
+                            if _decoder is \
+                                    base64.b64decode:
+                                _raw = _decoder(
+                                    _core + "=" * (
+                                        -len(_core) % 4),
+                                    altchars=b"-_")
+                            else:
+                                _raw = _decoder(
+                                    _core.upper() + "=" * (
+                                        -len(_core) % 8))
+                        except Exception:  # noqa: BLE001, S112
+                            continue
+                        _want = _core.upper() \
+                            if _decoder is not \
+                            base64.b64decode else \
+                            _core.replace(
+                                "-", "+").replace("_", "/")
+                        if _encoder(_raw).decode().rstrip(
+                                "=") == _want:
+                            _raws.append(_raw)
+                    for _raw in _raws:
+                        try:
+                            _word = _raw.decode("ascii")
+                        except UnicodeDecodeError:
+                            continue
+                        if re.fullmatch(
+                                r"[A-Za-z][A-Za-z0-9 "
+                                r".'_:=/-]*", _word):
+                            extras.append(_word)
     if extras:
         text = text + ". " + ". ".join(extras) + "."
     return text
@@ -416,7 +479,13 @@ _SECRET_TEXT = re.compile(
     r"[A-Za-z0-9_-]{8,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\."
     r"[A-Za-z0-9_-]{4,}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    # Bare pass/pwd dress (judge15a): pass.<v> / pwd|<v> /
+    # pass_rate=<v> rode past; honest numeric
+    # pass_rate/pwd_index stay vocabulary.
+    r"|\b(?:pass|pwd)(?:[._\-/:;|]+|\s+)"
+    r"(?!(?:rate|count|ratio|index|through)"
+    r"\s*[:=]\s*[0-9])\S+")
 
 
 #: Homoglyph/leet folding for contradiction text: "t\u0430ke it"

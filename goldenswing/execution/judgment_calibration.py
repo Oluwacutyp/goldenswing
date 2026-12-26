@@ -116,6 +116,8 @@ from .judgment_audit import degenerate_stop
 from .judgment_validation import (
     _CALLBACK,
     BAR_MIN_HOLDOUT,
+    _authority_dressed,
+    _chunked_plains,
     _decision_word,
     _display_name,
     _exact_fraction,
@@ -226,6 +228,22 @@ def _exact_str(v):
 
 
 def _dict(v):
+    # A ChainMap is the mapping it layers, first map
+    # winning (judgment15c stored containers).
+    from collections import ChainMap
+    if isinstance(v, ChainMap):
+        try:
+            maps = object.__getattribute__(v, "maps")
+        except AttributeError:
+            return {}
+        if not isinstance(maps, list) or len(maps) > 100:
+            return {}
+        out = {}
+        for layer in reversed(maps):
+            out.update(_dict(layer))
+            if len(out) > 10000:
+                return {}
+        return out
     if isinstance(v, dict):
         if dict.__len__(v) > 10000:
             return {}
@@ -252,8 +270,10 @@ def _seq(v, cap):
         if len(v) > cap:
             return None
         return list(set.__iter__(v))
+    from collections import ChainMap as _CM
+    from types import MappingProxyType as _MP
     if v is not None and not isinstance(
-            v, (str, bytes, bytearray, dict)) \
+            v, (str, bytes, bytearray, dict, _CM, _MP)) \
             and hasattr(v, "__iter__") \
             and not callable(v) \
             and not hasattr(v, "__get__"):
@@ -306,6 +326,17 @@ def _encoded_word(text: str) -> str:
     word/number is that word (judge10b)."""
     if len(text) < 2:
         return ""
+    # Chunked / hex / base32hex spellings are the
+    # unchunked word (judgment15c).
+    _stripped = text.strip()
+    if any(sep in _stripped for sep in "_./:;|") or \
+            re.fullmatch(r"[0-9a-fA-F]{4,}", _stripped) or \
+            (re.fullmatch(r"[0-9A-V]+={0,6}", _stripped)
+             and any(c in _stripped for c in "0189")):
+        for _plain in _chunked_plains(_stripped):
+            if re.fullmatch(r"[A-Za-z0-9_.\-/]+",
+                            _plain):
+                return _plain
     raw = None
     if re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", text) \
             and len(text.rstrip("=")) % 4 != 1:
@@ -404,8 +435,18 @@ _HONEST_NAME = re.compile(
     r"sweep[_\-]index|planned[_\-]targets|"
     r"margin(?:[_\-][a-z0-9]+)+|"
     r"currency(?:[_\-][a-z0-9]+)+|"
+    r"pass[_\-]rate|pwd[_\-]index|"
     r"stop[_\-]loss(?:[_\-][a-z0-9]+)*)"
     r"(?:[ :=]+(?:-?\d+(?:\.\d+)?|[a-z]{3}))?")
+
+# Bare pass/pwd dress (judgment15c), as in validation.
+_PASS_PWD_RE = re.compile(
+    r"(?i)\b(?:pass|pwd)(?![a-z])"
+    r"(?:\s*(?:is|:|=)\s*\S+"
+    r"|\s+(?=\S*[\d._~+/=-])\S{4,})"
+    r"|\b(?:pass|pwd)[-_](?:rate|index)"
+    r"\s*[:=]\s*"
+    r"(?!\d+(?:\.\d+)?(?:\s|$))[^\s,;]{4,}")
 
 def _secret_hit(text: str) -> bool:
     """Secret clause in any dress (judge13c): fullwidth /
@@ -423,8 +464,10 @@ def _secret_hit(text: str) -> bool:
     for candidate in (text, folded, spaced,
                       codecs.encode(folded, "rot_13"),
                       folded[::-1],
-                      *_fresh_marker(text.strip())):
-        if _SECRET_TEXT.search(candidate):
+                      *_fresh_marker(text.strip()),
+                      *_chunked_plains(text.strip())):
+        if _SECRET_TEXT.search(candidate) or \
+                _PASS_PWD_RE.search(candidate):
             return True
     for candidate in _fresh_candidates(text.strip()):
         if len(candidate.split()) > 16:
@@ -549,11 +592,12 @@ def _plain(v, _depth=0):
         return str.__str__(v)[:100000]
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         return _fin(v)
-    if isinstance(v, dict):
-        if dict.__len__(v) > 10000:
+    if _dict(v) or isinstance(v, dict):
+        items = _dict(v)
+        if len(items) > 10000:
             return {}
         return {str.__str__(k): _plain(val, _depth + 1)
-                for k, val in dict.items(v)
+                for k, val in items.items()
                 if isinstance(k, str)}
     rows = _seq(v, 10000)
     if rows is not None:
@@ -651,7 +695,7 @@ def _leaf_values(v, _depth=0):
         for item in rows:
             out.extend(_leaf_values(item, _depth + 1))
         return out
-    if isinstance(v, dict):
+    if _dict(v) or isinstance(v, dict):
         out = []
         for key, item in _dict(v).items():
             if _canon_label(key) in (
@@ -1681,9 +1725,10 @@ def _cell_servable(cell) -> tuple:
     internally possible, else (None, eff_n): a stated raw n
     below the episode-collapsed eff_n (or junk) is a forged
     aggregate and never serves measured priors (judge4a)."""
+    cell = _snapshot(cell)
     if not isinstance(cell, dict):
         return None, None
-    cell = _dict(_snapshot(cell))
+    cell = _dict(cell)
     priors = _priors(cell.get("priors"))
     eff_n = _eff_n(cell.get("eff_n"))
     _eff_exact = _exact_fraction(cell.get("eff_n"))
@@ -1804,6 +1849,26 @@ def _verdict_dissent(verdict) -> bool:
     measured win (judgment14c) poisons it: the exact
     claim never serves beside its own contradiction."""
     verdict = _dict(_snapshot(verdict))
+    # Forged-authority / callback / descriptor twins
+    # beside a measured win poison it (judgment15c).
+    if _authority_dressed(verdict):
+        return True
+
+    def _has_callback(v, _depth=0):
+        if _depth > 8:
+            return False
+        if v is _CALLBACK or callable(v) \
+                or hasattr(v, "__get__"):
+            return True
+        if _dict(v) or isinstance(v, dict):
+            return any(_has_callback(x, _depth + 1)
+                       for x in _dict(v).values())
+        rows = _seq(v, 1000)
+        return rows is not None and any(
+            _has_callback(x, _depth + 1) for x in rows)
+
+    if _has_callback(verdict):
+        return True
     for key, val in verdict.items():
         canon = _canon_label(key).replace("-", "_")
         base = canon
@@ -1903,6 +1968,10 @@ class PriorsProvider:
         are checked when present; a bare verdict word from
         the caller remains the caller's assertion."""
         verdict = _dict(self._verdict)
+        if _authority_dressed(verdict) or \
+                _authority_dressed(
+                    _dict(self._calibration)):
+            return False
         if any(k in verdict for k in
                ("holdout_n", "stated", "measured")):
             holdout_f = _fin(verdict.get("holdout_n"))

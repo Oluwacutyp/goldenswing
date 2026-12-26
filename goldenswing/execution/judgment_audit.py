@@ -141,10 +141,25 @@ def _dict(value):
         if dict.__len__(value) > 10000:
             return {}
         return dict(dict.items(value))
+    from collections import ChainMap
     from types import MappingProxyType
     if isinstance(value, MappingProxyType) \
             and len(value) <= 10000:
         return dict(value)
+    if isinstance(value, ChainMap):
+        # Stored layers (judge15a); disagreeing layers
+        # are unreadable, never first-voice-wins.
+        out = {}
+        for layer in reversed(value.maps):
+            plain = _dict(layer)
+            if not plain and layer:
+                return {}
+            for key, item in plain.items():
+                if key in out and out[key] != item:
+                    out[key] = None
+                else:
+                    out[key] = item
+        return out
     return {}
 
 
@@ -198,6 +213,84 @@ def _canon_key(value) -> str:
         if decoded == text:
             break
         text = decoded
+    # NATO alfa/whisky and separated braille spellings
+    # are the letters a reader sees (judge15a).
+    _nato = {
+        "alfa": "a", "alpha": "a", "bravo": "b",
+        "charlie": "c", "delta": "d", "echo": "e",
+        "foxtrot": "f", "golf": "g", "hotel": "h",
+        "india": "i", "juliett": "j", "juliet": "j",
+        "kilo": "k", "lima": "l", "mike": "m",
+        "november": "n", "oscar": "o", "papa": "p",
+        "quebec": "q", "romeo": "r", "sierra": "s",
+        "tango": "t", "uniform": "u", "victor": "v",
+        "whiskey": "w", "whisky": "w", "xray": "x",
+        "yankee": "y", "zulu": "z", "underscore": "_"}
+    _tokens = re.split(r"[\s\-_./:;|]+", text.casefold())
+    if len(_tokens) >= 2 and all(
+            token in _nato for token in _tokens):
+        text = "".join(_nato[token] for token in _tokens)
+    _braille = dict(zip(
+        "abcdefghijklmnopqrstuvwxyz_",
+        "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵⠸"))
+    if any(ch in _braille.values() for ch in text) \
+            and all(ch in _braille.values()
+                    or ch in " .·-/|:;_" for ch in text):
+        _rev = {v: k for k, v in _braille.items()}
+        text = "".join(_rev[ch] for ch in text
+                       if ch in _rev)
+    # Chunked base64/hex/base32/base32hex (judge15a):
+    # separators _ . / : ; | and space seamed into the
+    # encoding are the unchunked identity.  Canonical
+    # re-encode gates every decode.
+    if re.fullmatch(r"[A-Za-z0-9+/=_.\-/:;| ]+", text):
+        for _token in {
+                re.sub(r"[.\-:;| ]", "", text),
+                re.sub(r"[._\-/:;| ]", "", text)}:
+            if len(_token) < 4:
+                continue
+            _core = _token.rstrip("=")
+            _raws = []
+            if len(_token) % 2 == 0 and re.fullmatch(
+                    r"[0-9a-fA-F]+", _token):
+                try:
+                    _raw = bytes.fromhex(_token)
+                    if _raw.hex() == _token.lower():
+                        _raws.append(_raw)
+                except ValueError:
+                    pass
+            for _decoder, _encoder, _upper in (
+                    (base64.b64decode,
+                     base64.b64encode, False),
+                    (base64.b32decode,
+                     base64.b32encode, True),
+                    (base64.b32hexdecode,
+                     base64.b32hexencode, True)):
+                try:
+                    if _upper:
+                        _raw = _decoder(
+                            _core.upper() + "=" * (
+                                -len(_core) % 8))
+                        _want = _core.upper()
+                    else:
+                        _raw = _decoder(
+                            _core + "=" * (-len(_core) % 4),
+                            altchars=b"-_")
+                        _want = _core.replace(
+                            "-", "+").replace("_", "/")
+                except Exception:  # noqa: BLE001, S112
+                    continue
+                if _encoder(_raw).decode().rstrip("=") \
+                        == _want:
+                    _raws.append(_raw)
+            for _raw in _raws:
+                try:
+                    _word = _raw.decode("ascii")
+                except UnicodeDecodeError:
+                    continue
+                if re.fullmatch(r"[A-Za-z0-9_.\-]+", _word):
+                    text = _word
+                    break
     if len(text) >= 2 and re.fullmatch(
             r"[A-Za-z0-9+/_-]+={0,2}", text) \
             and len(text.rstrip("=")) % 4 != 1:
@@ -241,7 +334,16 @@ def _unwrap_slot_value(value):
     """A single-leaf wrapped slot value is the value it
     wraps (judge13c); a contradictory wrapper is junk."""
     for _ in range(4):
-        if isinstance(value, (list, tuple, set, frozenset)):
+        from collections import ChainMap, deque
+        from types import MappingProxyType
+        if isinstance(value, (ChainMap, MappingProxyType)):
+            plain = _dict(value)
+            if len(plain) != 1:
+                return None
+            value = next(iter(plain.values()))
+            continue
+        if isinstance(value, (list, tuple, set, frozenset,
+                              deque)):
             rows = list(value)
             if len(rows) != 1:
                 return None
@@ -281,7 +383,12 @@ def _slot_fields(slot):
                     r"[^a-z0-9]+",
                     str.__str__(key).lower()) if t]
                 junk = {"x", "xx", "1", "2", "copy", "dup",
-                        "twin", "alt", "extra", "second"}
+                        "twin", "alt", "extra", "second",
+                        # Forged authority twins (judge15a).
+                        "official", "verified", "genuine",
+                        "actual", "connected", "healthy",
+                        "ok", "filled", "confirmed",
+                        "demo"}
                 core = [t for t in tokens if t not in junk]
                 if len(core) < len(tokens) and core:
                     twin = _SLOT_SYNONYMS.get(
@@ -430,8 +537,10 @@ def band_for(confidence: float) -> str:
 
 
 def _slot_ok(slot) -> bool:
+    from collections import ChainMap
     from types import MappingProxyType
-    if not isinstance(slot, (dict, MappingProxyType)):
+    if not isinstance(slot, (dict, MappingProxyType,
+                             ChainMap)):
         return False
     # Respelled duplicate voices void the slot (judge8b):
     # {"n": 1, "N": 100} carried two counts; a small-caps
@@ -540,8 +649,10 @@ def calibration_view(buckets: dict) -> dict:
     between what the core expected and what it got.  Corrupt
     or unknown-band slots are skipped, never averaged in."""
     out = {}
+    from collections import ChainMap
     from types import MappingProxyType
-    if not isinstance(buckets, (dict, MappingProxyType)) \
+    if not isinstance(buckets, (dict, MappingProxyType,
+                                ChainMap)) \
             or len(buckets) > 1000:
         return out
     buckets = _dict(buckets)

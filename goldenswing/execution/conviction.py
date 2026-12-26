@@ -263,7 +263,8 @@ _J14_NATO = {w: c for c, w in zip(
      "quebec", "romeo", "sierra", "tango", "uniform",
      "victor", "whiskey", "xray", "yankee", "zulu"])}
 _J14_NATO.update({"alpha": "a", "juliet": "j",
-                  "x-ray": "x", "underscore": "_"})
+                  "whisky": "w", "x-ray": "x",
+                  "underscore": "_"})
 _J14_BRAILLE = {}
 for _i, _c in enumerate("abcdefghij"):
     _J14_BRAILLE[chr(0x2800 + [1, 3, 9, 25, 17, 11, 27,
@@ -438,12 +439,98 @@ def _j14_decoded_texts(text: str) -> frozenset:
             "_" if t == "/" else _J14_MORSE[t]
             for t in tokens))
     # NATO phonetic
-    nato = [t.strip(".,-").casefold() for t in raw.split()]
+    nato = [t.strip(".,-").casefold() for t in
+            re.split(r"[\s_./:;|-]+", raw) if t]
     if len(nato) >= 2 and all(t in _J14_NATO for t in nato):
         out.add("".join(_J14_NATO[t] for t in nato))
     # Braille
     if raw and all(c in _J14_BRAILLE for c in raw):
         out.add("".join(_J14_BRAILLE[c] for c in raw))
+    # Separated braille cells (judgment15b): cells split
+    # by space / . / | - _ : ; are the word they spell;
+    # the blank cell is a word break.
+    if any(c in _J14_BRAILLE or c == "\u2800" for c in raw):
+        _cells = [c for c in raw
+                  if c in _J14_BRAILLE or c == "\u2800"]
+        if _cells and all(
+                c in _J14_BRAILLE or c == "\u2800"
+                or c in " ./|_:-;" for c in raw):
+            out.add("".join(
+                "_" if c == "\u2800" else _J14_BRAILLE[c]
+                for c in _cells))
+    # Chunked base64/hex/base32/base32hex (judgment15b):
+    # separators _ . / : ; | between chunks judge exactly
+    # as the unchunked encoding.  A separator that is also
+    # in the alphabet ("/", "_") is removed only at the
+    # regular chunk positions, so payload characters that
+    # happen to equal it survive.  Canonical re-encoding
+    # must match, so honest names never decode by accident.
+    _chunk_variants = set()
+    if any(c in raw for c in "_./:;|"):
+        _stripped = "".join(
+            c for c in raw if c not in "_./:;|")
+        if _stripped and _stripped != raw:
+            _chunk_variants.add(_stripped)
+        for _sep in "_./:;|":
+            if _sep not in raw:
+                continue
+            for _n in range(1, 17):
+                if len(raw) > _n and all(
+                        raw[i] == _sep for i in range(
+                            _n, len(raw), _n + 1)):
+                    _chunk_variants.add("".join(
+                        raw[i] for i in range(len(raw))
+                        if i % (_n + 1) != _n))
+    if " " not in raw and len(raw) >= 4:
+        _chunk_variants.add(raw)
+    for _token in _chunk_variants:
+        if len(_token) < 4 or len(_token) > 512:
+            continue
+        import base64 as _b64c
+        _core = _token.rstrip("=")
+        if len(_token) % 2 == 0 and all(
+                c in "0123456789abcdefABCDEF"
+                for c in _token):
+            try:
+                _raw = bytes.fromhex(_token)
+            except ValueError:
+                _raw = None
+            if _raw is not None \
+                    and _raw.hex() == _token.casefold():
+                _dec = _j14_printable(_raw)
+                if _dec:
+                    out.add(_dec)
+        for _decoder, _encoder in (
+                (_b64c.b64decode, _b64c.b64encode),
+                (lambda t: _b64c.b64decode(
+                    t, altchars=b"-_"),
+                 _b64c.urlsafe_b64encode)):
+            if not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                       "abcdefghijklmnopqrstuvwxyz"
+                       "0123456789+/=_-" for c in _token):
+                continue
+            try:
+                _raw = _decoder(
+                    _core + "=" * (-len(_core) % 4))
+            except Exception:  # noqa: BLE001, S112 - not b64
+                continue
+            if _encoder(_raw).decode().rstrip("=") == _core:
+                _dec = _j14_printable(_raw)
+                if _dec and _dec != _token:
+                    out.add(_dec)
+        for _decoder, _encoder in (
+                (_b64c.b32decode, _b64c.b32encode),
+                (_b64c.b32hexdecode, _b64c.b32hexencode)):
+            _upper = _core.upper()
+            try:
+                _raw = _decoder(
+                    _upper + "=" * (-len(_upper) % 8))
+            except Exception:  # noqa: BLE001, S112 - not b32
+                continue
+            if _encoder(_raw).decode().rstrip("=") == _upper:
+                _dec = _j14_printable(_raw)
+                if _dec and _dec != _token:
+                    out.add(_dec)
     # Bacon A/B groups of five
     bacon = raw.replace(" ", "")
     if len(bacon) >= 5 and len(bacon) % 5 == 0 \
@@ -575,6 +662,8 @@ def _j14_resolve(value, known, synonyms=None):
     neither (a wrong cell/reason is worse than absent)."""
     if type(value) is not str:
         return None
+    if _j15_forged_key(value) is not None:
+        return None
     synonyms = synonyms or {}
     known_plain = _j14_known_plain(tuple(sorted(known)))
     plain = _j14_plain(value)
@@ -667,6 +756,13 @@ def _j14_exact(value):
                 or value.denominator.bit_length() > 4096:
             return None
         return value
+    # Decimal hair (judgment15b): exact decimal intent,
+    # bounded digits/exponent; NaN/inf/subclass absent.
+    from decimal import Decimal as _Decimal
+    if type(value) is _Decimal and value.is_finite():
+        _sign, _digits, _exp = value.as_tuple()
+        if len(_digits) <= 60 and -1000 <= _exp <= 1000:
+            return _Fraction(value)
     return None
 
 
@@ -686,6 +782,135 @@ def _j14_float_trunc(value, places=9) -> float:
     return float(_Fraction(whole, scale))
 
 
+
+# ------------------------------------------------- judgment15b dress
+#: Forged authority (judgment15b): official_/verified_/
+#: genuine_/actual_ + connected/healthy/ok/filled/
+#: confirmed/demo (or a reserved fact) never mints
+#: conviction/scenario authority; its dissent (False /
+#: a negative value / a stricter reserved reading) is
+#: judged stricter than the plain claim beside it.
+_J15_FORGED_PREFIX = ("official", "verified", "genuine",
+                      "actual")
+_J15_FORGED_SUFFIX = frozenset({
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo", "live", "governing", "authority", "state",
+    "ticket", "probability", "prob", "p", "confidence",
+    "decision", "verdict", "conviction", "score",
+    "standing", "winner", "winner_p", "margin",
+    "direction", "expected_r", "calibrated", "measured",
+    "entered", "take", "abstain", "pass", "pwd",
+    "password", "token", "secret", "entry", "stop",
+    "targets", "target", "zone_id", "name", "side",
+    "scenarios", "probabilities", "reason", "horizon",
+    "family", "route", "formation_tf", "context_tf",
+    "refinement_tf", "trigger_tf", "entry_tf",
+    "management_tf", "invalidation_tf", "gate_passed",
+    "gate", "bin_label", "multiplier", "peak_p",
+    "standing_p", "expectedr", "exp_r", "win_rate"})
+
+
+def _j15_forged_key(key):
+    """(prefix, suffix) when key is forged-authority dress
+    (plain, compact, or encoded/chunked/NATO/braille
+    spelling of it), else None."""
+    if type(key) is not str:
+        return None
+    plains = {_j14_plain(key)}
+    plains.update(_j14_plain(t)
+                  for t in _j14_decoded_texts(key))
+    for plain in plains:
+        parts = [p for p in plain.split("_") if p]
+        if len(parts) >= 2 \
+                and parts[0] in _J15_FORGED_PREFIX:
+            suffix = "_".join(parts[1:])
+            if suffix in _J15_FORGED_SUFFIX \
+                    or parts[1] in _J15_FORGED_SUFFIX:
+                return parts[0], suffix
+        compact = plain.replace("_", "")
+        for prefix in _J15_FORGED_PREFIX:
+            if compact.startswith(prefix) and compact[
+                    len(prefix):] in _J15_FORGED_SUFFIX:
+                return prefix, compact[len(prefix):]
+    return None
+
+
+def _j15_dissent_value(value) -> bool:
+    """A forged-authority value that denies the claim."""
+    if value is False or value is None:
+        return True
+    exact = _j14_exact(value)
+    if exact is not None:
+        return exact <= 0
+    if type(value) is str:
+        plains = {_j14_plain(value)}
+        plains.update(_j14_plain(t)
+                      for t in _j14_decoded_texts(value))
+        return any(plain in (
+            "false", "no", "not", "none", "off",
+            "disconnected", "unhealthy", "not_ok",
+            "unfilled", "unconfirmed", "abstain",
+            "reject", "rejected", "invalidated",
+            "expired", "down", "bearish")
+            or plain.startswith(("not_", "un", "dis"))
+            for plain in plains)
+    return False
+
+
+def _j15_items(value):
+    """Stored (key, value) pairs for dict / mappingproxy /
+    ChainMap (every layer: dissent in a later layer is
+    stored dissent), else None.  Underlying storage only:
+    a lying subclass get/items never speaks."""
+    if isinstance(value, dict):
+        return list(dict.items(value))
+    if type(value).__name__ == "mappingproxy":
+        return list(value.items())
+    if type(value).__name__ == "deque":
+        pairs = list(value)[:65]
+        if pairs and all(
+                isinstance(pair, (list, tuple))
+                and len(pair) == 2
+                and type(pair[0]) is str for pair in pairs):
+            return [(pair[0], pair[1]) for pair in pairs]
+        return None
+    if type(value).__name__ == "ChainMap":
+        out = []
+        for layer in list.__getitem__(
+                value.maps, slice(65)):
+            items = _j15_items(layer)
+            if items is None:
+                return None
+            out.extend(items)
+        return out
+    return None
+
+
+def _j15_is_mapping(value) -> bool:
+    return _j15_items(value) is not None
+
+
+def _j15_seq(value, cap=65):
+    """Bounded stored sequence for list/tuple/deque/set/
+    generator containers, else None."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(cap))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(cap)))
+    if type(value).__name__ == "deque":
+        return list(value)[:cap]
+    if isinstance(value, (set, frozenset)):
+        return sorted(value, key=repr)[:cap]
+    if value is None or isinstance(
+            value, (str, bytes, dict)) \
+            or _j15_is_mapping(value):
+        return None
+    try:
+        return [item for _, item in zip(range(cap), value)]
+    except BaseException:  # noqa: BLE001 - unreadable
+        return None
+
+
 _J14_SECRET_SUBSTR = (
     "secret", "password", "passwd", "passphrase",
     "passcode", "apikey", "privatekey", "credential",
@@ -697,11 +922,11 @@ _J14_SECRET_SUBSTR = (
     "otp", "totp", "cookie")
 _J14_SECRET_EXACT = frozenset({
     "auth", "session", "private", "pin", "jwt", "hmac",
-    "key", "token", "pwd", "otp", "totp"})
+    "key", "token", "pwd", "pass", "otp", "totp"})
 _J14_HONEST_SUFFIX = (
     "count", "open", "closed", "bar", "index", "name",
     "type", "status", "length", "size", "total",
-    "policy", "mode")
+    "policy", "mode", "rate", "changedat")
 
 
 def _j14_secret_compact(compact: str) -> bool:
@@ -733,6 +958,10 @@ def _j14_secret_compact(compact: str) -> bool:
 def _j14_secret_key_text(text) -> bool:
     if type(text) is not str:
         return False
+    _forged = _j15_forged_key(text)
+    if _forged is not None and _forged[1] in (
+            "pass", "pwd", "password", "token", "secret"):
+        return True
     if _j14_secret_compact(_j14_compact(text)):
         return True
     # encoded key: rot47/morse/base58/... "password"
@@ -767,6 +996,22 @@ def _j14_secret_hit(text) -> bool:
         return True
     if "PRIVATE KEY-----" in text:
         return True
+    # Bare pass/pwd + tail (judgment15b); honest
+    # pass_rate/pwd_index counters stand only with a
+    # numeric value -- a secret dressed as a counter is
+    # still a secret.
+    if re.search(
+            r"(?i)(?<![A-Za-z0-9_])"
+            r"(?:official_|verified_|genuine_|actual_)?"
+            r"(?:pass|pwd)(?![A-Za-z0-9_])"
+            r"\s*(?:[:=]|\s)\s*\S+", text):
+        return True
+    for _m in re.finditer(
+            r"(?i)\b(?:pass_rate|pwd_index)\s*[:=]\s*"
+            r"([^\s,;]+)", text):
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?%?",
+                            _m.group(1)):
+            return True
     for match in re.finditer(
             r"([^=:\n;]{1,220}?)\s*[:=]\s*"
             r"(?:\"[^\"]*\"|'[^']*'|\S+)", text):
@@ -803,7 +1048,7 @@ def _j14_secret_hit(text) -> bool:
             if decoded != token and (
                     _J14_TOKEN_FORMATS.search(decoded)
                     or re.search(
-                        r"(?i)(api[_-]?key|secret|password|"
+                        r"(?i)(api[_-]?key|secret|password|pass|pwd|"
                         r"token|credential)\s*[:=]",
                         decoded)):
                 return True
@@ -819,6 +1064,26 @@ def _j14_redact_fresh(text: str) -> str:
     text = re.sub(
         r"-----BEGIN[^-]*PRIVATE KEY-----.*",
         "[redacted]", text, flags=re.DOTALL)
+    # Bare pass/pwd + attached tail (judgment15b): the
+    # value and its ./-joined tail go; honest counters
+    # later in the same text stand.
+    text = re.sub(
+        r"(?i)(?<![A-Za-z0-9_])"
+        r"((?:official_|verified_|genuine_|actual_)?"
+        r"(?:pass|pwd))(?![A-Za-z0-9_])"
+        r"\s*(?:[:=]|\s)\s*"
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+        r"\1=[redacted]", text)
+
+    def _counter(match):
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?%?",
+                        match.group(2)):
+            return match.group(0)
+        return f"{match.group(1)}=[redacted]"
+
+    text = re.sub(
+        r"(?i)\b(pass_rate|pwd_index)\s*[:=]\s*"
+        r"([^\s,;]+)", _counter, text)
 
     def _assignment(match):
         prefix, sep = match.group(1), match.group(2)
@@ -850,13 +1115,14 @@ def _j14_redact_fresh(text: str) -> str:
             if decoded != token and (
                     _J14_TOKEN_FORMATS.search(decoded)
                     or re.search(
-                        r"(?i)(api[_-]?key|secret|password|"
+                        r"(?i)(api[_-]?key|secret|password|pass|pwd|"
                         r"token|credential)\s*[:=]",
                         decoded)):
                 return "[redacted]"
         return token
 
-    return re.sub(r"[A-Za-z0-9+/=_-]{8,}", _blob, text)
+    return re.sub(
+        r"[A-Za-z0-9+/=_\-.:;|]{8,}", _blob, text)
 
 
 #: Secret-shaped text never journals (judge9a/10a): compound,
@@ -980,9 +1246,10 @@ def _canon_identity(v) -> str | None:
 def _resolve_key(mapping, wanted) -> str | None:
     """The stored key whose canonical identity matches
     ``wanted`` (already canonical), first voice wins."""
-    if not isinstance(mapping, dict) or not wanted:
+    items = _j15_items(mapping)
+    if items is None or not wanted:
         return None
-    for key in dict.keys(mapping):
+    for key, _value in items:
         if type(key) is str \
                 and _canon_identity(key) == wanted:
             return key
@@ -992,10 +1259,16 @@ def _resolve_key(mapping, wanted) -> str | None:
 def _stored_get(mapping, key, default=None):
     """Underlying-storage dict read (judge6a): a lying dict
     subclass get() claimed a measured table / cell its
-    storage did not hold, minting conviction."""
-    if not isinstance(mapping, dict):
+    storage did not hold, minting conviction.  Mappingproxy
+    / ChainMap stored values read the same (judgment15b),
+    first layer winning as ChainMap semantics promise."""
+    items = _j15_items(mapping)
+    if items is None:
         return default
-    return dict.get(mapping, key, default)
+    for stored_key, stored_value in items:
+        if stored_key == key and type(stored_key) is type(key):
+            return stored_value
+    return default
 
 
 def _stored_seq(value):
@@ -1005,6 +1278,9 @@ def _stored_seq(value):
     if isinstance(value, tuple):
         return [tuple.__getitem__(value, i)
                 for i in range(tuple.__len__(value))]
+    from collections import deque as _deque
+    if type(value) is _deque:
+        return list(value)
     return None
 
 
@@ -1080,7 +1356,7 @@ def conviction_for(playbook: str, session: str,
         return None
     if not _tables_intact():
         return None  # runtime-forged table: no measurement
-    if not isinstance(CALIBRATION, dict):
+    if not _j15_is_mapping(CALIBRATION):
         return None
     # Encoded/synonym identity resolves to the stored key
     # it spells (judgment14b): Morse/ROT47/... "asian" is
@@ -1104,7 +1380,8 @@ def conviction_for(playbook: str, session: str,
         "bear": "d1_down", "downtrend": "d1_down",
         "daily_down": "d1_down"}) or _identity(regime)
     playbook = _j14_resolve(
-        playbook, list(dict.keys(CALIBRATION))) \
+        playbook, [k for k, _v in
+                   _j15_items(CALIBRATION) or []]) \
         or _identity(playbook)
     if playbook is None or session is None or regime is None:
         return None
@@ -1114,12 +1391,12 @@ def conviction_for(playbook: str, session: str,
     if entry is None or len(entry) != 3:
         return None
     cells, session_marg, overall = entry
-    if not isinstance(cells, dict) \
-            or not isinstance(session_marg, dict):
+    if not _j15_is_mapping(cells) \
+            or not _j15_is_mapping(session_marg):
         return None
     session = _resolve_key(
         session_marg, _canon_identity(session)) or session
-    for key in dict.keys(cells):
+    for key, _row in _j15_items(cells) or []:
         pair = _stored_seq(key)
         if pair is not None and len(pair) == 2 \
                 and type(pair[0]) is str \
@@ -1372,10 +1649,11 @@ def _canon(v):
     UNDERLYING storage (judge6a): a lying container's
     items()/__getitem__/__repr__ claimed the shipped table
     while get() served a forged one."""
-    if isinstance(v, dict):
+    items = _j15_items(v)
+    if items is not None:
         return ("dict", tuple(sorted(
             ((_canon(k), _canon(val))
-             for k, val in dict.items(v)), key=repr)))
+             for k, val in items), key=repr)))
     rows = _stored_seq(v)
     if rows is not None:
         return ("seq", tuple(_canon(x) for x in rows))
@@ -1483,7 +1761,7 @@ class ConvictionResult:
             # Storage copy: a descriptor/__class__ swap or a
             # lying __dict__ subclass never journals its
             # flipped fields (judgment14b TOCTOU).
-            f = dict(dict.items(self.__dict__))
+            f = dict(_j15_items(self.__dict__) or [])
             sound = ConvictionResult(
                 f.get("playbook"), f.get("score"),
                 f.get("conviction"), f.get("multiplier"),
@@ -1537,7 +1815,7 @@ def _measured_row(table, score: float):
     for a measured table, or None: a forged/corrupt table
     (bad edges, NaN bin conviction, bool n) is no measured
     table, never a crash or a fabricated calibration."""
-    if not isinstance(table, dict):
+    if not _j15_is_mapping(table):
         return None
     try:
         return _measured_row_inner(table, score)
@@ -1554,11 +1832,11 @@ def _measured_row_inner(table, score: float):
             or not edges[0] < edges[1] < edges[2]:
         return None
     bins = _stored_get(table, "bins")
-    if not isinstance(bins, dict):
+    if not _j15_is_mapping(bins):
         return None
     label = _score_bin_label(score, edges)
     row = _stored_get(bins, label)
-    if not isinstance(row, dict):
+    if not _j15_is_mapping(row):
         return None
     n = _count(_stored_get(row, "n"))
     conv = _bounded(_stored_get(row, "conv"), 0.0, 1.0)
@@ -1607,7 +1885,7 @@ def _measured_row_inner(table, score: float):
     weighted_win = weighted_exp = weighted_mean = 0.0
     for i, q in enumerate(("Q1", "Q2", "Q3", "Q4")):
         qrow = _stored_get(bins, q)
-        if not isinstance(qrow, dict):
+        if not _j15_is_mapping(qrow):
             return None
         qn = _count(_stored_get(qrow, "n"))
         qwin = _bounded(_stored_get(qrow, "win"), 0.0, 1.0)
@@ -1691,8 +1969,8 @@ def calibrated_conviction(playbook: str, score: float | None, *,
         return None
     playbook = _j14_resolve(
         playbook,
-        list(dict.keys(MEASURED_TABLES))
-        if isinstance(MEASURED_TABLES, dict) else []) \
+        [k for k, _v in _j15_items(MEASURED_TABLES) or []]
+        if _j15_is_mapping(MEASURED_TABLES) else []) \
         or _identity(playbook)
     if playbook is None:
         return None
@@ -1714,7 +1992,7 @@ def calibrated_conviction(playbook: str, score: float | None, *,
          "measured": "calibrated",
          "raw": "fixed",
          "uncalibrated": "fixed"}) == "calibrated"
-    if isinstance(MEASURED_TABLES, dict):
+    if _j15_is_mapping(MEASURED_TABLES):
         playbook = _resolve_key(
             MEASURED_TABLES,
             _canon_identity(playbook)) or playbook
@@ -1736,7 +2014,7 @@ def calibrated_conviction(playbook: str, score: float | None, *,
     # numbers applied it too.
     gate = _stored_get(table, "gate")
     gate_passed = _stored_get(table, "gate_passed") is True \
-        and isinstance(gate, dict) \
+        and _j15_is_mapping(gate) \
         and _bounded(_stored_get(gate, "brier_cal"), 0.0, 1.0) is not None \
         and _bounded(_stored_get(gate, "brier_raw"), 0.0, 1.0) is not None \
         and _bounded(_stored_get(gate, "sep_cal"), -1e6, 1e6) is not None \
@@ -1746,7 +2024,7 @@ def calibrated_conviction(playbook: str, score: float | None, *,
     if not calibrated or not gate_passed:
         if calibrated and not gate_passed:
             why = _stored_get(gate, "verdict") \
-                if isinstance(gate, dict) else None
+                if _j15_is_mapping(gate) else None
             if type(why) is not str or not why.strip():
                 why = "holdout gate FAIL"
             status = f"fixed — measured table held: {why.strip()}"

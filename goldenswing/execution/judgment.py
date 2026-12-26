@@ -79,8 +79,11 @@ import math
 import re
 import sys
 import unicodedata
+from collections import ChainMap as _ChainMap
+from collections import deque as _deque
 from dataclasses import dataclass, field
 from itertools import islice as _islice
+from types import MappingProxyType as _MappingProxyType
 
 from .census_reads import (
     CENSUS_READ_NAMES,
@@ -557,8 +560,15 @@ def _dict(value) -> dict:
     # (judge13a dressed duplicate keys).
     # An oversized mapping is absent, never a truncated read
     # that could drop a dissent.
-    if not _is_type(value, dict) \
-            or dict.__len__(value) > 10000:
+    if not _is_type(value, dict):
+        # mappingproxy / ChainMap stored contents are the
+        # mapping a reader sees (judge15a).
+        stored = _stored_mapping(value) \
+            if "_stored_mapping" in globals() else None
+        if stored is None:
+            return {}
+        value = stored
+    if dict.__len__(value) > 10000:
         return {}
     out = {}
     dressed = {}
@@ -606,6 +616,59 @@ def _set_items(value, cap):
     return None
 
 
+def _deque_items(value, cap):
+    """Stored deque contents, or None (judge15a): a deque
+    council/row/agree-list is stated evidence in container
+    dress; a subclass __iter__/__len__ never forges it."""
+    kind = type(value)
+    if kind is _deque or issubclass(kind, _deque):
+        if _deque.__len__(value) > cap:
+            return None
+        return list(_deque.__iter__(value))
+    return None
+
+
+def _stored_mapping(value, _depth=0):
+    """Plain dict of a mapping's STORED contents, or None
+    (judge15a): mappingproxy / ChainMap dress stated the
+    dissent a plain-dict read dropped.  ChainMap layers
+    disagreeing on a key are unreadable, never
+    first-voice-wins; no foreign callback runs (builtin
+    iteration and the stored ``maps`` list only)."""
+    if _depth > 4:
+        return None
+    kind = type(value)
+    if kind is dict or issubclass(kind, dict):
+        if dict.__len__(value) > 10000:
+            return None
+        return dict(dict.items(value))
+    if kind is _MappingProxyType:
+        if len(value) > 10000:
+            return None
+        return dict(value.items())
+    if kind is _ChainMap or issubclass(kind, _ChainMap):
+        try:
+            maps = vars(value).get("maps")
+        except Exception:  # noqa: BLE001 - no stored maps
+            return None
+        rows = _seq_items(maps, 64)
+        if rows is None:
+            return None
+        out = {}
+        for layer in reversed(rows):
+            plain = _stored_mapping(layer, _depth + 1)
+            if plain is None:
+                return None
+            for key, item in plain.items():
+                if key in out and _values_differ(
+                        out[key], item):
+                    out[key] = _UNREADABLE
+                else:
+                    out[key] = item
+        return out
+    return None
+
+
 #: Nested wrapper dicts (judge12a): a contradiction
 #: stated under meta/execution/geometry beside the
 #: top-level support was ignored and the support minted
@@ -632,10 +695,12 @@ def _nested_dicts(value, _depth=0):
         # A dressed wrapper key ("meta\u202e", "m\u0435ta",
         # "%6deta") is the wrapper a reader sees; it can
         # only block, never mint (judge13a).
-        if type(key) is str and _canon_label(key) in wrappers \
-                and _is_type(inner, dict):
-            out.append(_dict(inner))
-            out.extend(_nested_dicts(inner, _depth + 1))
+        if type(key) is str and _canon_label(key) in wrappers:
+            plain_inner = _stored_mapping(inner)
+            if plain_inner is not None:
+                out.append(_dict(plain_inner))
+                out.extend(_nested_dicts(
+                    plain_inner, _depth + 1))
     return out
 
 
@@ -686,6 +751,8 @@ def _agg_nested_bad(agg, core_key, list_keys=()) -> bool:
                     rows = _set_items(vals, 256)
                     if rows is None:
                         rows = _seq_items(vals, 256)
+                    if rows is None:
+                        rows = _deque_items(vals, 256)
                     if rows is None:
                         return None
                     return {_canon_label(v) for v in rows
@@ -743,10 +810,27 @@ def _snapshot_plain(value, _depth=0, _stack=None):
                 continue
             out[plain] = snap
         return out
+    stored = _stored_mapping(value)
+    if stored is not None:
+        _stack = _stack | {id(value)}
+        out = {}
+        for key, item in stored.items():
+            plain = _plain_key(key)
+            if plain is _DROP_KEY:
+                continue
+            snap = _snapshot_plain(item, _depth + 1, _stack)
+            if plain in out:
+                if _values_differ(out[plain], snap):
+                    out[plain] = _UNREADABLE
+                continue
+            out[plain] = snap
+        return out
     rows = None
     if kind is list or kind is tuple \
             or issubclass(kind, (list, tuple)):
         rows = _seq_items(value, 10000)
+    elif kind is _deque or issubclass(kind, _deque):
+        rows = _deque_items(value, 10000)
     elif kind is frozenset or issubclass(kind, frozenset):
         # Stored contents through the base type: a set
         # subclass __iter__/__len__ forged the snapshot
@@ -1263,7 +1347,8 @@ _NATO_WORDS = {
     "november": "n", "oscar": "o", "papa": "p",
     "quebec": "q", "romeo": "r", "sierra": "s",
     "tango": "t", "uniform": "u", "victor": "v",
-    "whiskey": "w", "xray": "x", "yankee": "y",
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y",
     "zulu": "z", "underscore": "_", "one": "1",
     "two": "2", "three": "3", "four": "4", "five": "5",
     "six": "6", "seven": "7", "eight": "8", "nine": "9",
@@ -1314,10 +1399,15 @@ def _decoded_dress(text: str, unambiguous_only=False):
             if "\U0001f1e6" <= ch <= "\U0001f1ff" else ch
             for ch in stripped))
     if any(ch in _BRAILLE_CHARS for ch in stripped) \
-            and all(ch in _BRAILLE_CHARS or ch == " "
+            and all(ch in _BRAILLE_CHARS
+                    or ch in " .·-/|:;_"
                     for ch in stripped):
-        _add("".join(_BRAILLE_CHARS.get(ch, ch)
-                     for ch in stripped))
+        # Separated braille (judge15a): a separator
+        # between cells is the same spelling.
+        _add("".join(_BRAILLE_CHARS[ch]
+                     for ch in stripped
+                     if ch in _BRAILLE_CHARS
+                     and _BRAILLE_CHARS[ch] != " "))
     # Morse: dot/dash tokens only.
     morse_tokens = re.split(r"[\s/]+", stripped)
     if len(morse_tokens) >= 2 and all(
@@ -1330,7 +1420,8 @@ def _decoded_dress(text: str, unambiguous_only=False):
             _add("".join(_MORSE[token]
                          for token in normalised))
     # NATO phonetic word sequence.
-    nato_tokens = re.split(r"[\s\-_]+", stripped.casefold())
+    nato_tokens = re.split(
+        r"[\s\-_./:;|]+", stripped.casefold())
     if len(nato_tokens) >= 2 and all(
             token in _NATO_WORDS for token in nato_tokens):
         _add("".join(_NATO_WORDS[token]
@@ -1428,6 +1519,73 @@ def _decoded_dress(text: str, unambiguous_only=False):
                 _add(segment.encode("ascii").decode("utf-7"))
             except (UnicodeError, ValueError):
                 pass
+    # Chunked / plain base64, hex, base32, base32hex
+    # (judge15a): separators _ . / : ; | and space seamed
+    # into the encoding dropped the dissent/identity the
+    # unchunked spelling stated.  Canonical re-encode
+    # gates every decode, so honest words are never
+    # rewritten; callers match a closed vocabulary (or a
+    # secret shape) only.  ``/`` and ``_`` are both
+    # separators and alphabet, so each reading is tried.
+    if re.fullmatch(r"[A-Za-z0-9+/=_.\-/:;| \t]+",
+                    stripped):
+        import base64 as _b64
+        _variants = {
+            re.sub(r"[.\-:;| \t]", "", stripped),
+            re.sub(r"[._\-/:;| \t]", "", stripped),
+        }
+        for token in _variants:
+            if len(token) < 8 or len(token) > 512:
+                continue
+            core = token.rstrip("=")
+            if len(token) % 2 == 0 and re.fullmatch(
+                    r"[0-9a-fA-F]+", token):
+                try:
+                    raw = bytes.fromhex(token)
+                except ValueError:
+                    raw = b""
+                if raw.hex() == token.lower():
+                    _add(_printable_ascii(raw))
+            if len(core) % 4 != 1 and (
+                    re.fullmatch(r"[A-Za-z0-9+/]+={0,2}",
+                                 token)
+                    or re.fullmatch(
+                        r"[A-Za-z0-9\-_]+={0,2}", token)):
+                try:
+                    raw = _b64.b64decode(
+                        core + "=" * (-len(core) % 4),
+                        altchars=b"-_", validate=False)
+                except Exception:  # noqa: BLE001
+                    raw = b""
+                if raw and _b64.b64encode(
+                        raw).decode().rstrip("=") == \
+                        core.replace("-", "+").replace(
+                            "_", "/"):
+                    _add(_printable_ascii(raw))
+            if re.fullmatch(r"[A-Za-z2-7]+={0,6}", token) \
+                    and len(core) % 8 not in (1, 3, 6):
+                try:
+                    raw = _b64.b32decode(
+                        core.upper()
+                        + "=" * (-len(core) % 8))
+                except Exception:  # noqa: BLE001
+                    raw = b""
+                if raw and _b64.b32encode(
+                        raw).decode().rstrip("=") == \
+                        core.upper():
+                    _add(_printable_ascii(raw))
+            if re.fullmatch(r"[0-9A-Va-v]+={0,6}", token) \
+                    and len(core) % 8 not in (1, 3, 6):
+                try:
+                    raw = _b64.b32hexdecode(
+                        core.upper()
+                        + "=" * (-len(core) % 8))
+                except Exception:  # noqa: BLE001
+                    raw = b""
+                if raw and _b64.b32hexencode(
+                        raw).decode().rstrip("=") == \
+                        core.upper():
+                    _add(_printable_ascii(raw))
     if unambiguous_only:
         return out
     # Ambiguous transforms: only ever matched against a
@@ -1636,7 +1794,16 @@ _HONEST_NAME_RE = re.compile(
     r"(?:[^A-Za-z0-9]|$))(?:_[a-z][a-z0-9_]*)?"
     r"|currency(?!_(?:token|key|secret|password|auth|cookie)"
     r"(?:[^A-Za-z0-9]|$))(?:_[a-z][a-z0-9_]*)?"
-    r"|stop_loss(?:_(?:price|level|distance|pips))?)"
+    r"|stop_loss(?:_(?:price|level|distance|pips))?"
+    # Honest pass/pwd metrics with a NUMERIC value only
+    # (judge15a): pass_rate=0.87 / pwd_index=3 journal,
+    # pass_rate=<secret> still redacts whole.
+    r"|pass_(?:rate|count|ratio)\s*[:=]\s*"
+    r"[0-9]+(?:\.[0-9]+)?"
+    r"|pwd_(?:index|count)\s*[:=]\s*[0-9]+"
+    r"|pass_through(?:\s*[:=]\s*[0-9]+(?:\.[0-9]+)?)?"
+    r"(?![\s]*[:=]\s*[^0-9\s])"
+    r")"
     # Bare honest name in prose is not a credential
     # assignment (judge14a: "session_london pin_bar"
     # redacted as session=<value>).
@@ -1660,6 +1827,56 @@ def _redact_secrets_uncached(text: str) -> str:
     text = _SECRET_RE.sub(
         lambda m: f"{m.group(1) or m.group(2)}=[redacted]"
         if m.group(1) or m.group(2) else "[redacted]", text)
+    # Bare pass/pwd separator dress (judge15a):
+    # pass.<v> / pwd|<v> / pass_rate=<v> journaled the
+    # value when no following word let the compound-tail
+    # clause fire.  Honest numeric pass_rate/pwd_index
+    # are already protected above.
+    text = re.sub(
+        r"(?i)(?<![A-Za-z0-9])(pass|pwd)"
+        r"(?:[._\-/:;|]+)[^\s\"',;]+",
+        r"\1=[redacted]", text)
+    # Chunked encoded secret blob (judge15a): a base64/
+    # hex/base32 secret seamed with _ . / : ; | or space
+    # journaled verbatim beside its unchunked twin.
+    def _span_is_secret(span):
+        if len(re.sub(r"[._\-/:;| ]", "", span)) < 16:
+            return False
+        # Encoded dress carries digits / padding / mixed
+        # case; plain prose words are not a blob.
+        if not any(ch.isdigit() or ch == "="
+                   for ch in span) and not (
+                any(ch.isupper() for ch in span)
+                and any(ch.islower() for ch in span)):
+            return False
+        if any(len(chunk) > 16 for chunk in re.split(
+                r"[._\-/:;| ]", span)):
+            return False
+        for candidate in _decoded_dress(
+                span.strip(), unambiguous_only=True):
+            if _SECRET_RE.search(
+                    _decode_encoded(candidate)):
+                return True
+        dechunked = re.sub(r"[._\-/:;| ]", "", span)
+        return _blob_is_secret(dechunked)
+
+    def _chunked_blob(match):
+        run = match.group(0)
+        # The run may swallow prose words at its edges
+        # ("note <blob> end"): judge each token span.
+        tokens = run.split(" ")
+        for start in range(len(tokens)):
+            for end in range(len(tokens), start, -1):
+                span = " ".join(tokens[start:end])
+                if _span_is_secret(span):
+                    return run.replace(
+                        span, "[redacted]", 1)
+        return run
+
+    text = re.sub(
+        r"[A-Za-z0-9+/=_]{4,}"
+        r"(?:[._\-/:;| ][A-Za-z0-9+/=_]{2,})+",
+        _chunked_blob, text)
     # Encoded-password assignment (judge14a): a Morse /
     # rot13 / leet / UTF-7 secret key beside its value
     # journaled both verbatim.
@@ -1861,12 +2078,14 @@ _EXACT_READ_NAMES = frozenset(
             _canon_label(name).strip("0123456789")
             .translate(_LEET))) == name)
 _READ_FILLER = frozenset((
+    "official", "verified", "genuine", "actual",
     "the", "a", "an", "price", "strong", "weak", "signal",
     "read", "reads", "vote", "voice", "check", "scan",
     "usd", "xau", "xauusd", "gold", "eur", "gbp", "jpy",
     "pre", "post", "by", "closes", "close", "held",
     "failed", "majority", "pieces", "piece", "x"))
 _READ_AFFIXES = (
+    "official", "verified", "genuine", "actual",
     "xauusd", "displacement", "usd", "xau", "gold",
     "signal", "voice", "check", "scan", "read", "vote",
     "price", "pre", "post", "the")
@@ -2044,14 +2263,9 @@ def _agg_dict(value) -> dict:
     read only where it can block a support read."""
     if _is_type(value, dict):
         return _dict(value)
-    if type(value).__name__ == "mappingproxy":
-        try:
-            with _vocab_guard():
-                items = list(value.items())
-            return _dict(dict(items))
-        except Exception:  # noqa: BLE001 - unreadable
-            return {"direction": _UNREADABLE,
-                    "majority": _UNREADABLE}
+    stored = _stored_mapping(value)
+    if stored is not None:
+        return _dict(stored)
     fields = _object_fields(value, (
         "majority", "agree", "conflict", "direction",
         "score", "pieces", "against", "note"))
@@ -2080,7 +2294,11 @@ def _clean_reads(reads, against=0) -> list:
     _container_dress = rows is None
     if rows is None:
         rows = _set_items(reads, 256)
-    if rows is None and type(reads).__name__ == "mappingproxy":
+    if rows is None:
+        # deque council (judge15a): stored contents are
+        # stated evidence, dress only, never a mint.
+        rows = _deque_items(reads, 256)
+    if rows is None and _stored_mapping(reads) is not None:
         plain = _agg_dict(reads)
         rows = [(k, v, "") for k, v in plain.items()] \
             if len(plain) <= 256 else None
@@ -2111,6 +2329,10 @@ def _clean_reads(reads, against=0) -> list:
     for r in rows:
         _row_dress = _container_dress or _is_type(r, dict) \
             or _seq_items(r, 3) is None
+        if not _is_type(r, dict) \
+                and _stored_mapping(r) is not None:
+            r = _stored_mapping(r)
+            _row_dress = True
         if _is_type(r, dict):
             # Dict-row / wrapper-row reads (judge12a):
             # {"name":..., "direction":...} and
@@ -2146,6 +2368,10 @@ def _clean_reads(reads, against=0) -> list:
                      _row_field(("note", "reason")) or "")
         else:
             parts = _seq_items(r, 3)
+            if parts is None:
+                # deque row (judge15a): stored contents
+                # judged, dress only.
+                parts = _deque_items(r, 3)
             if parts is None or len(parts) != 3:
                 fields = _object_fields(
                     r, ("name", "read", "label",
@@ -2163,9 +2389,29 @@ def _clean_reads(reads, against=0) -> list:
         name, d, note = parts
         if _dress_text(name) is None:
             continue
+        _raw_name = name
         name = _read_name(name)
         if name is None:
             continue
+        # Encoded / forged-authority name dress (judge15a):
+        # a chunked/NATO/braille/official_ spelling counts
+        # as dissent, never mints support.  Plain variants
+        # (case, plural, compound) keep their old voice.
+        _raw_text = _dress_text(_raw_name) or ""
+        _raw_canon = _canon_label(_raw_text)
+        _name_canon = _canon_label(name)
+        if any("\U0001f1e6" <= ch <= "\U0001f1ff"
+               or ch in _BRAILLE_CHARS
+               for ch in _raw_text) or (
+                _raw_canon != _name_canon and (
+                    any(_raw_canon == _pre + _name_canon
+                        for _pre in ("official", "verified",
+                                     "genuine", "actual"))
+                    or _raw_canon.translate(_LEET)
+                    == _name_canon
+                    or _name_canon in _dress_canons(
+                        _raw_text.strip()))):
+            _row_dress = True
         exact = _direction(d)
         d = exact or (_stated_direction(d)
                       if against
@@ -2217,6 +2463,12 @@ def _deep(value, _depth=0, _seen=None):
     if _depth > 12:
         return {} if _is_type(value, dict) else []
     _seen = set() if _seen is None else _seen
+    if not _is_type(value, dict):
+        # mappingproxy / ChainMap stored contents journal
+        # as the plain mapping they state (judge15a).
+        stored = _stored_mapping(value)
+        if stored is not None:
+            value = stored
     if _is_type(value, dict):
         if id(value) in _seen:
             return {}
@@ -2244,6 +2496,13 @@ def _deep(value, _depth=0, _seen=None):
             rows = [tuple.__getitem__(value, i) for i in
                     range(min(tuple.__len__(value), 1000))]
         return [_deep(v, _depth + 1, _seen) for v in rows]
+    _deque_rows = _deque_items(value, 1000)
+    if _deque_rows is not None:
+        if id(value) in _seen:
+            return []
+        _seen = _seen | {id(value)}
+        return [_deep(v, _depth + 1, _seen)
+                for v in _deque_rows]
     _set_rows = _set_items(value, 1000)
     if _set_rows is not None:
         # A stated set is stated evidence (judge11a):
@@ -2326,7 +2585,7 @@ def _snapshot_chart_read(read):
     read's to_dict (or the entry frame's tail) mutating
     this read mid-scan flipped its dissent to support
     (judge11a TOCTOU)."""
-    if _is_type(read, dict):
+    if _stored_mapping(read) is not None:
         snap = _snapshot_plain(read)
         if _is_type(snap, dict):
             _raw_bias = _dict(read).get("bias")
@@ -4021,14 +4280,110 @@ def _twin_value_bad(canons, value, direction) -> bool:
     return False
 
 
+#: Forged authority (judge15a): official_/verified_/
+#: genuine_/actual_ twins and connected/healthy/ok/
+#: filled/confirmed/demo state twins beside honest
+#: fields took on the honest claim alone.  A dissenting
+#: forged/state twin refuses stricter; an agreeing one
+#: never mints (this check only ever blocks).
+_AUTH_PREFIXES = ("official", "verified", "genuine",
+                  "actual")
+_AUTH_STATE_NEGATIVES = {
+    "connected": frozenset((
+        "disconnected", "offline", "down", "unavailable")),
+    "healthy": frozenset((
+        "unhealthy", "down", "degraded", "sick")),
+    "ok": frozenset(("notok", "error", "failed", "bad")),
+    "filled": frozenset((
+        "unfilled", "pending", "open", "waiting",
+        "rejected")),
+    "confirmed": frozenset((
+        "unconfirmed", "pending", "waiting", "denied")),
+    "demo": frozenset((
+        "live", "real", "production", "prod")),
+}
+_AUTH_COMMON_NEGATIVES = frozenset((
+    "false", "no", "off", "none", "never", "denied",
+    "rejected", "blocked", "unavailable", "notready"))
+
+
+def _auth_twin_bad(canons, value, direction) -> bool:
+    if value is None:
+        return False
+    expanded = set()
+    forged = False
+    for canon in canons:
+        expanded.add(canon)
+        for pre in _AUTH_PREFIXES:
+            if canon.startswith(pre) \
+                    and len(canon) > len(pre):
+                expanded.add(canon[len(pre):])
+                forged = True
+        if canon.startswith("is") and len(canon) > 2:
+            expanded.add(canon[2:])
+    # State twin stating its negative beside honest
+    # fields is dissent, plain or forged-prefixed.
+    for state in expanded & set(_AUTH_STATE_NEGATIVES):
+        if value is False:
+            return True
+        exact = _exact_f(value)
+        if exact is not None and exact <= 0:
+            return True
+        text = _dress_text(value)
+        if text is not None:
+            value_canons = {_canon_label(text)}
+            value_canons.update(_dress_canons(text.strip()))
+            if value_canons & (
+                    _AUTH_STATE_NEGATIVES[state]
+                    | _AUTH_COMMON_NEGATIVES
+                    | _ABSTAIN_WORDS):
+                return True
+            stated = _stated_direction(value)
+            if direction and stated \
+                    and stated != direction:
+                return True
+    if not forged:
+        return False
+    # Forged direction/decision twin: anything but the
+    # agreeing claim beside the honest field refuses.
+    if expanded & _TWIN_DECISION_KEYS:
+        text = _dress_text(value)
+        if text is not None:
+            value_canons = {_canon_label(text)}
+            value_canons.update(_dress_canons(text.strip()))
+            if value_canons & _ABSTAIN_WORDS:
+                return True
+            if not value_canons & {
+                    "take", "buy", "long", "up", "enter",
+                    "trade", "yes", "true", "ok",
+                    "confirmed", "approved"}:
+                stated = _stated_direction(value)
+                if not direction or stated != direction:
+                    return True
+            return False
+        stated = _stated_direction(value)
+        return bool(direction and stated != direction)
+    if expanded & _TWIN_DIRECTION_KEYS:
+        stated = _stated_direction(value)
+        if direction:
+            return stated != direction
+        return bool(stated)
+    return False
+
+
 def _mapping_twin_bad(mapping, direction,
                       core_key=None, _depth=0) -> bool:
     """A synonym/decision/duplicate-core twin stating the
     opposite of ``direction`` in a stored mapping (or its
     wrapper dicts).  Stored-storage read only: no foreign
     callback runs here."""
-    if _depth > 2 or not _is_type(mapping, dict) \
-            or dict.__len__(mapping) > 10000:
+    if _depth > 2:
+        return False
+    if not _is_type(mapping, dict):
+        mapping = _stored_mapping(mapping)
+        if mapping is None:
+            return False
+    if dict.__len__(mapping) > 10000:
         return False
     wrappers = {name.replace("_", "")
                 for name in _WRAPPER_KEYS}
@@ -4047,10 +4402,10 @@ def _mapping_twin_bad(mapping, direction,
                 return True
         if _twin_value_bad(canons, value, direction):
             return True
-        if canons & wrappers and _is_type(value, dict) \
-                and _mapping_twin_bad(
-                    value, direction, core_key,
-                    _depth + 1):
+        if _auth_twin_bad(canons, value, direction):
+            return True
+        if canons & wrappers and _mapping_twin_bad(
+                value, direction, core_key, _depth + 1):
             return True
     return False
 
@@ -4062,12 +4417,19 @@ def _pairs_dict(value):
     iterator is a foreign callback -- callers run this
     only after every other evidence container is frozen,
     and dress proof never mints support."""
+    stored = _stored_mapping(value)
+    if stored is not None and not _is_type(value, dict):
+        # mappingproxy / ChainMap aggregate/chart stored
+        # contents (judge15a).
+        return stored
     if _is_type(value, (list, tuple, set, frozenset)):
         rows = _set_items(value, 256)
         if rows is None:
             rows = _seq_items(value, 256)
         if rows is None:
             return None
+    elif _deque_items(value, 256) is not None:
+        rows = _deque_items(value, 256)
     elif value is not None and not _is_type(
             value, (str, bytes, bytearray, dict, int, float,
                     bool)):
@@ -4089,6 +4451,8 @@ def _pairs_dict(value):
     out = {}
     for row in rows:
         parts = _seq_items(row, 2)
+        if parts is None:
+            parts = _deque_items(row, 2)
         if parts is None or len(parts) != 2:
             return None
         key = _plain_key(parts[0])
@@ -4198,8 +4562,7 @@ def verdict_from_structure(structure: DecisionStructure,
     # snapshot dress-strips bytes/tuple/encoded keys
     # (judge14a).  Stored-storage reads only, no callback.
     _raw_direction = _direction(
-        _dict(candidate).get("direction")) \
-        if _is_type(candidate, dict) else 0
+        _dict(candidate).get("direction"))
     _candidate_twin_bad = _mapping_twin_bad(
         candidate, _raw_direction, core_key="direction")
     _structure_extra = {}
@@ -4246,7 +4609,7 @@ def verdict_from_structure(structure: DecisionStructure,
             if not _is_type(_chart_read, dict) \
                     and _chart_read is not None:
                 _chart_dress = True
-            if _is_type(_chart_read, dict):
+            if _stored_mapping(_chart_read) is not None:
                 _bias_present, _bias_value = _stated_bias(
                     _dict(_chart_read).get("bias")) \
                     if "bias" in _dict(_chart_read) \
@@ -4269,7 +4632,7 @@ def verdict_from_structure(structure: DecisionStructure,
         return _has_unreadable(plain) or any(
             plain.get(k) is not None and not _is_type(
                 plain.get(k),
-                (list, tuple, set, frozenset))
+                (list, tuple, set, frozenset, _deque))
             for k in keys)
 
     _tf_raw = structure.tf_agreement
@@ -4375,7 +4738,7 @@ def verdict_from_structure(structure: DecisionStructure,
         _tf_agg_bad = _has_unreadable(_tf_plain) or any(
             _tf_plain.get(k) is not None and not _is_type(
                 _tf_plain.get(k),
-                (list, tuple, set, frozenset))
+                (list, tuple, set, frozenset, _deque))
             for k in ("agree", "conflict"))
         _tf_twin_bad = _tf_twin_bad or _mapping_twin_bad(
             _tf_plain,
@@ -4390,7 +4753,7 @@ def verdict_from_structure(structure: DecisionStructure,
         _conf_agg_bad = _has_unreadable(_conf_plain) or any(
             _conf_plain.get(k) is not None and not _is_type(
                 _conf_plain.get(k),
-                (list, tuple, set, frozenset))
+                (list, tuple, set, frozenset, _deque))
             for k in ("pieces", "against")) or (
             _conf_plain.get("score") is not None
             and _exact_f(_conf_plain.get("score")) is None)

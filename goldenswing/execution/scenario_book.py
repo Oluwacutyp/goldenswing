@@ -174,10 +174,14 @@ class ScenarioBookStore:
         return self.path.exists()
 
     def save(self, state: dict) -> None:
-        if not isinstance(state, dict):
+        if not _j15_is_mapping(state):
             raise ScenarioBookStateError(
                 "book state is not a state object")
-        payload = dict(dict.items(state))
+        # The book's own snapshot is plain dict/list: keep
+        # save shallow (persist-cost pin); only container
+        # dress is plain-rendered.
+        payload = dict(dict.items(state)) \
+            if type(state) is dict else _j15_plain(state)
         payload["saved_ts"] = time.time()
         try:
             text = json.dumps(payload, default=str,
@@ -282,7 +286,7 @@ def _check_ladder(prices) -> None:
         raise ValueError("a target is not a price")
 
 
-def targets_as_prices(targets) -> list[float]:
+def _targets_exact(targets):
     """Targets in any shape the producers emit, as a price list.
 
     The Hot Scalp candidate carries its targets as a staged
@@ -305,11 +309,14 @@ def targets_as_prices(targets) -> list[float]:
         exact = _j14_exact(raw)
         if exact is None or not 0 < exact <= 10 ** 7:
             return None
-        return float(exact)
+        # Exact Fraction/Decimal hair (judgment15b): the
+        # ladder/geometry judge reads this, never a float
+        # rendering that rounds across the epsilon.
+        return exact
 
     if targets is None:
         return []
-    if isinstance(targets, dict):
+    if _j15_is_mapping(targets):
         # Canonical rung keys only, in rung order: keys were
         # ignored entirely, so {"tp2":105,"TP1":101,
         # "junk":999} minted a 3-rung ladder with TP1 the
@@ -319,8 +326,16 @@ def targets_as_prices(targets) -> list[float]:
         # Exact rung keys only (judge7c pin): a respelled
         # or synonym rung key mints no rung -- stricter
         # than resolving encoded dress into a target.
-        stored = {k: v for k, v in list(dict.items(targets))
-                  if type(k) is str}
+        stored = {}
+        for k, v in _j15_items(targets) or []:
+            if type(k) is not str:
+                continue
+            if k in stored and stored[k] != v:
+                # Dissenting rung in a later layer
+                # (judgment15b) is unreadable, never the
+                # dressed first read.
+                raise ValueError("a target is not a price")
+            stored[k] = v
         _rungs = ("tp1", "tp2", "tp3")
         _present = [r for r in _rungs
                     if stored.get(r) is not None]
@@ -353,13 +368,11 @@ def targets_as_prices(targets) -> list[float]:
                                 int, float)) \
             and targets is not None \
             and _j14_exact(targets) is None:
-        # Generator/iterator targets materialize bounded
-        # (judgment14b): refusing left a generator object
-        # in the refused record, unjournalable.
-        try:
-            targets = [item for _, item in zip(
-                range(65), targets)]
-        except BaseException:  # noqa: BLE001
+        # Generator/deque targets materialize bounded
+        # (judgment14b/15b): refusing left a generator
+        # object in the refused record, unjournalable.
+        targets = _j15_seq(targets)
+        if targets is None:
             raise ValueError("a target is not a price")
     if isinstance(targets, (list, tuple)):
         stored_list = (list.__getitem__(targets, slice(65))
@@ -378,12 +391,17 @@ def targets_as_prices(targets) -> list[float]:
         _check_ladder(out)
         return out
     if isinstance(targets, (bool, set, frozenset, str,
-                            bytes, dict)):
+                            bytes)) or _j15_is_mapping(targets):
         raise TypeError("a target is not a price")
     value = _one(targets)
     if value is None:
         raise ValueError("a target is not a price")
     return [value]
+
+
+def targets_as_prices(targets) -> list[float]:
+    """Exact targets rendered as journalable floats."""
+    return [float(v) for v in _targets_exact(targets)]
 
 
 def scenario_geometry_reason(*, entry, stop, targets,
@@ -423,12 +441,11 @@ def scenario_geometry_reason(*, entry, stop, targets,
     if d < 0 and not stop_f > entry_f:
         return "stop is not above entry for a short"
     try:
-        prices = targets_as_prices(targets)
+        prices = _targets_exact(targets)
     except (TypeError, ValueError):
         return "targets are not prices"
     if not prices:
         return "no target"
-    prices = [_j14_exact(t) for t in prices]
     for target in prices:
         if target is None or target <= 0:
             return "a target is not a finite positive price"
@@ -440,7 +457,7 @@ def scenario_geometry_reason(*, entry, stop, targets,
     if any((b - a) * d <= 0 for a, b in pairwise(prices)):
         return "targets are not nearest-first"
     if prices and abs(prices[-1] - entry_f) \
-            / abs(entry_f - stop_f) > 1000.0:
+            / abs(entry_f - stop_f) > 1000:
         return "target R is foreign-scale"
     if abs(entry_f - stop_f) > entry_f / 2 or any(
             not _Fraction(1, 10) <= price / entry_f <= 10
@@ -459,11 +476,12 @@ def _span(scenario: dict) -> tuple[float, float] | None:
     or non-positive points are corrupt, never span endpoints:
     a NaN span compares False to everything and would mark
     every pair independent."""
-    geo = dict.get(scenario, "geometry")
-    if not isinstance(geo, dict):
+    _sc = dict(_j15_items(scenario) or [])
+    geo = dict(_j15_items(_sc.get("geometry")) or [])
+    if not geo:
         return None
-    points = [dict.get(geo, "entry"), dict.get(geo, "stop")]
-    targets = dict.get(geo, "targets")
+    points = [geo.get("entry"), geo.get("stop")]
+    targets = geo.get("targets")
     if isinstance(targets, list):
         # No 64-target truncation: the far rung past the
         # slice hid the competing region (judge10c).
@@ -471,6 +489,8 @@ def _span(scenario: dict) -> tuple[float, float] | None:
     elif isinstance(targets, tuple):
         points += list(tuple.__getitem__(
             targets, slice(1000000)))
+    elif type(targets).__name__ == "deque":
+        points += list(targets)[:1000000]
     elif targets is not None:
         return None
     vals = []
@@ -503,15 +523,15 @@ def pair_relationship(a: dict, b: dict) -> tuple[str, dict]:
     geometry; competing (same horizon + same region + opposite
     directions) outranks conflicting (opposite directions,
     shared region, different horizons)."""
-    if not isinstance(a, dict) or not isinstance(b, dict):
+    if not _j15_is_mapping(a) or not _j15_is_mapping(b):
         return "independent", {"reason": "corrupt scenario"}
+    a = dict(_j15_items(a) or [])
+    b = dict(_j15_items(b) or [])
     span_a, span_b = _span(a), _span(b)
     overlap = bool(span_a and span_b
                    and _spans_overlap(span_a, span_b))
-    geo_a = dict.get(a, "geometry") if isinstance(
-        dict.get(a, "geometry"), dict) else {}
-    geo_b = dict.get(b, "geometry") if isinstance(
-        dict.get(b, "geometry"), dict) else {}
+    geo_a = dict(_j15_items(dict.get(a, "geometry")) or [])
+    geo_b = dict(_j15_items(dict.get(b, "geometry")) or [])
     zone_a = dict.get(geo_a, "zone_id")
     zone_b = dict.get(geo_b, "zone_id")
     # Zone identity is an exact bounded string: 1 == True
@@ -580,17 +600,17 @@ def pair_relationship(a: dict, b: dict) -> tuple[str, dict]:
         if not region:
             return "independent", evidence
         def _entry(geo):
-            exact = _j14_exact(dict.get(geo, "entry"))
+            exact = _j14_exact(geo.get("entry"))
             return float(exact) if exact is not None \
                 and exact > 0 else None
 
         entry_b, entry_a = _entry(geo_b), _entry(geo_a)
-        clocks_a = dict.get(a, "clocks") if isinstance(
-            dict.get(a, "clocks"), dict) else {}
-        clocks_b = dict.get(b, "clocks") if isinstance(
-            dict.get(b, "clocks"), dict) else {}
-        clock_a = dict.get(clocks_a, "formation_tf")
-        clock_b = dict.get(clocks_b, "formation_tf")
+        clocks_a = dict(_j15_items(
+            dict.get(a, "clocks")) or [])
+        clocks_b = dict(_j15_items(
+            dict.get(b, "clocks")) or [])
+        clock_a = clocks_a.get("formation_tf")
+        clock_b = clocks_b.get("formation_tf")
         nested = bool(
             clock_a in _KNOWN_CLOCKS and clock_b in _KNOWN_CLOCKS
             and clock_a != clock_b and (
@@ -799,7 +819,8 @@ _J14_NATO = {w: c for c, w in zip(
      "quebec", "romeo", "sierra", "tango", "uniform",
      "victor", "whiskey", "xray", "yankee", "zulu"])}
 _J14_NATO.update({"alpha": "a", "juliet": "j",
-                  "x-ray": "x", "underscore": "_"})
+                  "whisky": "w", "x-ray": "x",
+                  "underscore": "_"})
 _J14_BRAILLE = {}
 for _i, _c in enumerate("abcdefghij"):
     _J14_BRAILLE[chr(0x2800 + [1, 3, 9, 25, 17, 11, 27,
@@ -974,12 +995,98 @@ def _j14_decoded_texts(text: str) -> frozenset:
             "_" if t == "/" else _J14_MORSE[t]
             for t in tokens))
     # NATO phonetic
-    nato = [t.strip(".,-").casefold() for t in raw.split()]
+    nato = [t.strip(".,-").casefold() for t in
+            re.split(r"[\s_./:;|-]+", raw) if t]
     if len(nato) >= 2 and all(t in _J14_NATO for t in nato):
         out.add("".join(_J14_NATO[t] for t in nato))
     # Braille
     if raw and all(c in _J14_BRAILLE for c in raw):
         out.add("".join(_J14_BRAILLE[c] for c in raw))
+    # Separated braille cells (judgment15b): cells split
+    # by space / . / | - _ : ; are the word they spell;
+    # the blank cell is a word break.
+    if any(c in _J14_BRAILLE or c == "\u2800" for c in raw):
+        _cells = [c for c in raw
+                  if c in _J14_BRAILLE or c == "\u2800"]
+        if _cells and all(
+                c in _J14_BRAILLE or c == "\u2800"
+                or c in " ./|_:-;" for c in raw):
+            out.add("".join(
+                "_" if c == "\u2800" else _J14_BRAILLE[c]
+                for c in _cells))
+    # Chunked base64/hex/base32/base32hex (judgment15b):
+    # separators _ . / : ; | between chunks judge exactly
+    # as the unchunked encoding.  A separator that is also
+    # in the alphabet ("/", "_") is removed only at the
+    # regular chunk positions, so payload characters that
+    # happen to equal it survive.  Canonical re-encoding
+    # must match, so honest names never decode by accident.
+    _chunk_variants = set()
+    if any(c in raw for c in "_./:;|"):
+        _stripped = "".join(
+            c for c in raw if c not in "_./:;|")
+        if _stripped and _stripped != raw:
+            _chunk_variants.add(_stripped)
+        for _sep in "_./:;|":
+            if _sep not in raw:
+                continue
+            for _n in range(1, 17):
+                if len(raw) > _n and all(
+                        raw[i] == _sep for i in range(
+                            _n, len(raw), _n + 1)):
+                    _chunk_variants.add("".join(
+                        raw[i] for i in range(len(raw))
+                        if i % (_n + 1) != _n))
+    if " " not in raw and len(raw) >= 4:
+        _chunk_variants.add(raw)
+    for _token in _chunk_variants:
+        if len(_token) < 4 or len(_token) > 512:
+            continue
+        import base64 as _b64c
+        _core = _token.rstrip("=")
+        if len(_token) % 2 == 0 and all(
+                c in "0123456789abcdefABCDEF"
+                for c in _token):
+            try:
+                _raw = bytes.fromhex(_token)
+            except ValueError:
+                _raw = None
+            if _raw is not None \
+                    and _raw.hex() == _token.casefold():
+                _dec = _j14_printable(_raw)
+                if _dec:
+                    out.add(_dec)
+        for _decoder, _encoder in (
+                (_b64c.b64decode, _b64c.b64encode),
+                (lambda t: _b64c.b64decode(
+                    t, altchars=b"-_"),
+                 _b64c.urlsafe_b64encode)):
+            if not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                       "abcdefghijklmnopqrstuvwxyz"
+                       "0123456789+/=_-" for c in _token):
+                continue
+            try:
+                _raw = _decoder(
+                    _core + "=" * (-len(_core) % 4))
+            except Exception:  # noqa: BLE001, S112 - not b64
+                continue
+            if _encoder(_raw).decode().rstrip("=") == _core:
+                _dec = _j14_printable(_raw)
+                if _dec and _dec != _token:
+                    out.add(_dec)
+        for _decoder, _encoder in (
+                (_b64c.b32decode, _b64c.b32encode),
+                (_b64c.b32hexdecode, _b64c.b32hexencode)):
+            _upper = _core.upper()
+            try:
+                _raw = _decoder(
+                    _upper + "=" * (-len(_upper) % 8))
+            except Exception:  # noqa: BLE001, S112 - not b32
+                continue
+            if _encoder(_raw).decode().rstrip("=") == _upper:
+                _dec = _j14_printable(_raw)
+                if _dec and _dec != _token:
+                    out.add(_dec)
     # Bacon A/B groups of five
     bacon = raw.replace(" ", "")
     if len(bacon) >= 5 and len(bacon) % 5 == 0 \
@@ -1111,6 +1218,8 @@ def _j14_resolve(value, known, synonyms=None):
     neither (a wrong cell/reason is worse than absent)."""
     if type(value) is not str:
         return None
+    if _j15_forged_key(value) is not None:
+        return None
     synonyms = synonyms or {}
     known_plain = _j14_known_plain(tuple(sorted(known)))
     plain = _j14_plain(value)
@@ -1203,6 +1312,13 @@ def _j14_exact(value):
                 or value.denominator.bit_length() > 4096:
             return None
         return value
+    # Decimal hair (judgment15b): exact decimal intent,
+    # bounded digits/exponent; NaN/inf/subclass absent.
+    from decimal import Decimal as _Decimal
+    if type(value) is _Decimal and value.is_finite():
+        _sign, _digits, _exp = value.as_tuple()
+        if len(_digits) <= 60 and -1000 <= _exp <= 1000:
+            return _Fraction(value)
     return None
 
 
@@ -1222,6 +1338,135 @@ def _j14_float_trunc(value, places=9) -> float:
     return float(_Fraction(whole, scale))
 
 
+
+# ------------------------------------------------- judgment15b dress
+#: Forged authority (judgment15b): official_/verified_/
+#: genuine_/actual_ + connected/healthy/ok/filled/
+#: confirmed/demo (or a reserved fact) never mints
+#: conviction/scenario authority; its dissent (False /
+#: a negative value / a stricter reserved reading) is
+#: judged stricter than the plain claim beside it.
+_J15_FORGED_PREFIX = ("official", "verified", "genuine",
+                      "actual")
+_J15_FORGED_SUFFIX = frozenset({
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo", "live", "governing", "authority", "state",
+    "ticket", "probability", "prob", "p", "confidence",
+    "decision", "verdict", "conviction", "score",
+    "standing", "winner", "winner_p", "margin",
+    "direction", "expected_r", "calibrated", "measured",
+    "entered", "take", "abstain", "pass", "pwd",
+    "password", "token", "secret", "entry", "stop",
+    "targets", "target", "zone_id", "name", "side",
+    "scenarios", "probabilities", "reason", "horizon",
+    "family", "route", "formation_tf", "context_tf",
+    "refinement_tf", "trigger_tf", "entry_tf",
+    "management_tf", "invalidation_tf", "gate_passed",
+    "gate", "bin_label", "multiplier", "peak_p",
+    "standing_p", "expectedr", "exp_r", "win_rate"})
+
+
+def _j15_forged_key(key):
+    """(prefix, suffix) when key is forged-authority dress
+    (plain, compact, or encoded/chunked/NATO/braille
+    spelling of it), else None."""
+    if type(key) is not str:
+        return None
+    plains = {_j14_plain(key)}
+    plains.update(_j14_plain(t)
+                  for t in _j14_decoded_texts(key))
+    for plain in plains:
+        parts = [p for p in plain.split("_") if p]
+        if len(parts) >= 2 \
+                and parts[0] in _J15_FORGED_PREFIX:
+            suffix = "_".join(parts[1:])
+            if suffix in _J15_FORGED_SUFFIX \
+                    or parts[1] in _J15_FORGED_SUFFIX:
+                return parts[0], suffix
+        compact = plain.replace("_", "")
+        for prefix in _J15_FORGED_PREFIX:
+            if compact.startswith(prefix) and compact[
+                    len(prefix):] in _J15_FORGED_SUFFIX:
+                return prefix, compact[len(prefix):]
+    return None
+
+
+def _j15_dissent_value(value) -> bool:
+    """A forged-authority value that denies the claim."""
+    if value is False or value is None:
+        return True
+    exact = _j14_exact(value)
+    if exact is not None:
+        return exact <= 0
+    if type(value) is str:
+        plains = {_j14_plain(value)}
+        plains.update(_j14_plain(t)
+                      for t in _j14_decoded_texts(value))
+        return any(plain in (
+            "false", "no", "not", "none", "off",
+            "disconnected", "unhealthy", "not_ok",
+            "unfilled", "unconfirmed", "abstain",
+            "reject", "rejected", "invalidated",
+            "expired", "down", "bearish")
+            or plain.startswith(("not_", "un", "dis"))
+            for plain in plains)
+    return False
+
+
+def _j15_items(value):
+    """Stored (key, value) pairs for dict / mappingproxy /
+    ChainMap (every layer: dissent in a later layer is
+    stored dissent), else None.  Underlying storage only:
+    a lying subclass get/items never speaks."""
+    if isinstance(value, dict):
+        return list(dict.items(value))
+    if type(value).__name__ == "mappingproxy":
+        return list(value.items())
+    if type(value).__name__ == "deque":
+        pairs = list(value)[:65]
+        if pairs and all(
+                isinstance(pair, (list, tuple))
+                and len(pair) == 2
+                and type(pair[0]) is str for pair in pairs):
+            return [(pair[0], pair[1]) for pair in pairs]
+        return None
+    if type(value).__name__ == "ChainMap":
+        out = []
+        for layer in list.__getitem__(
+                value.maps, slice(65)):
+            items = _j15_items(layer)
+            if items is None:
+                return None
+            out.extend(items)
+        return out
+    return None
+
+
+def _j15_is_mapping(value) -> bool:
+    return _j15_items(value) is not None
+
+
+def _j15_seq(value, cap=65):
+    """Bounded stored sequence for list/tuple/deque/set/
+    generator containers, else None."""
+    if isinstance(value, list):
+        return list.__getitem__(value, slice(cap))
+    if isinstance(value, tuple):
+        return list(tuple.__getitem__(value, slice(cap)))
+    if type(value).__name__ == "deque":
+        return list(value)[:cap]
+    if isinstance(value, (set, frozenset)):
+        return sorted(value, key=repr)[:cap]
+    if value is None or isinstance(
+            value, (str, bytes, dict)) \
+            or _j15_is_mapping(value):
+        return None
+    try:
+        return [item for _, item in zip(range(cap), value)]
+    except BaseException:  # noqa: BLE001 - unreadable
+        return None
+
+
 _J14_SECRET_SUBSTR = (
     "secret", "password", "passwd", "passphrase",
     "passcode", "apikey", "privatekey", "credential",
@@ -1233,11 +1478,11 @@ _J14_SECRET_SUBSTR = (
     "otp", "totp", "cookie")
 _J14_SECRET_EXACT = frozenset({
     "auth", "session", "private", "pin", "jwt", "hmac",
-    "key", "token", "pwd", "otp", "totp"})
+    "key", "token", "pwd", "pass", "otp", "totp"})
 _J14_HONEST_SUFFIX = (
     "count", "open", "closed", "bar", "index", "name",
     "type", "status", "length", "size", "total",
-    "policy", "mode")
+    "policy", "mode", "rate", "changedat")
 
 
 def _j14_secret_compact(compact: str) -> bool:
@@ -1269,6 +1514,10 @@ def _j14_secret_compact(compact: str) -> bool:
 def _j14_secret_key_text(text) -> bool:
     if type(text) is not str:
         return False
+    _forged = _j15_forged_key(text)
+    if _forged is not None and _forged[1] in (
+            "pass", "pwd", "password", "token", "secret"):
+        return True
     if _j14_secret_compact(_j14_compact(text)):
         return True
     # encoded key: rot47/morse/base58/... "password"
@@ -1303,6 +1552,22 @@ def _j14_secret_hit(text) -> bool:
         return True
     if "PRIVATE KEY-----" in text:
         return True
+    # Bare pass/pwd + tail (judgment15b); honest
+    # pass_rate/pwd_index counters stand only with a
+    # numeric value -- a secret dressed as a counter is
+    # still a secret.
+    if re.search(
+            r"(?i)(?<![A-Za-z0-9_])"
+            r"(?:official_|verified_|genuine_|actual_)?"
+            r"(?:pass|pwd)(?![A-Za-z0-9_])"
+            r"\s*(?:[:=]|\s)\s*\S+", text):
+        return True
+    for _m in re.finditer(
+            r"(?i)\b(?:pass_rate|pwd_index)\s*[:=]\s*"
+            r"([^\s,;]+)", text):
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?%?",
+                            _m.group(1)):
+            return True
     for match in re.finditer(
             r"([^=:\n;]{1,220}?)\s*[:=]\s*"
             r"(?:\"[^\"]*\"|'[^']*'|\S+)", text):
@@ -1339,7 +1604,7 @@ def _j14_secret_hit(text) -> bool:
             if decoded != token and (
                     _J14_TOKEN_FORMATS.search(decoded)
                     or re.search(
-                        r"(?i)(api[_-]?key|secret|password|"
+                        r"(?i)(api[_-]?key|secret|password|pass|pwd|"
                         r"token|credential)\s*[:=]",
                         decoded)):
                 return True
@@ -1355,6 +1620,26 @@ def _j14_redact_fresh(text: str) -> str:
     text = re.sub(
         r"-----BEGIN[^-]*PRIVATE KEY-----.*",
         "[redacted]", text, flags=re.DOTALL)
+    # Bare pass/pwd + attached tail (judgment15b): the
+    # value and its ./-joined tail go; honest counters
+    # later in the same text stand.
+    text = re.sub(
+        r"(?i)(?<![A-Za-z0-9_])"
+        r"((?:official_|verified_|genuine_|actual_)?"
+        r"(?:pass|pwd))(?![A-Za-z0-9_])"
+        r"\s*(?:[:=]|\s)\s*"
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+        r"\1=[redacted]", text)
+
+    def _counter(match):
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?%?",
+                        match.group(2)):
+            return match.group(0)
+        return f"{match.group(1)}=[redacted]"
+
+    text = re.sub(
+        r"(?i)\b(pass_rate|pwd_index)\s*[:=]\s*"
+        r"([^\s,;]+)", _counter, text)
 
     def _assignment(match):
         prefix, sep = match.group(1), match.group(2)
@@ -1386,24 +1671,25 @@ def _j14_redact_fresh(text: str) -> str:
             if decoded != token and (
                     _J14_TOKEN_FORMATS.search(decoded)
                     or re.search(
-                        r"(?i)(api[_-]?key|secret|password|"
+                        r"(?i)(api[_-]?key|secret|password|pass|pwd|"
                         r"token|credential)\s*[:=]",
                         decoded)):
                 return "[redacted]"
         return token
 
-    return re.sub(r"[A-Za-z0-9+/=_-]{8,}", _blob, text)
+    return re.sub(
+        r"[A-Za-z0-9+/=_\-.:;|]{8,}", _blob, text)
 
 
 _SECRET_KEY = re.compile(
-    r"token|secret|password|passwd|pwd|api[_-]?key|"
+    r"token|secret|password|passwd|pwd|pass|api[_-]?key|"
     r"private[_-]?key|credential|authorization|bearer",
     re.IGNORECASE)
 _SECRET_TEXT = re.compile(
-    r"(?i)\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|"
+    r"(?i)\b(?:t[0o]ken|s3cret|p[a4]ssw[o0]rd|passwd|pwd|pass|"
     r"api[_\- ]?key|authorization|bearer|credential)"
     r"\s*(?:[:=]|%3d)\s*\S+"
-    r"|\b(?:t[0o]ken|s3cret|password|passwd|pwd|"
+    r"|\b(?:t[0o]ken|s3cret|password|passwd|pwd|pass|"
     r"api[_\- ]?key|authorization|bearer)\s+\S+"
     r"|\b(?:sk|pk)[-_][A-Za-z0-9_-]{6,}"
     r"|\bgh[pousr]_[A-Za-z0-9]{10,}"
@@ -1518,27 +1804,18 @@ def _clean_groups(raw):
     per group incl. encoded twins; False when unreadable."""
     if raw is None:
         return None
-    if isinstance(raw, (set, frozenset)):
-        raw = sorted(raw, key=repr)
-    if not isinstance(raw, (list, tuple)):
-        try:
-            raw = [item for _, item in zip(range(65), raw)] \
-                if not isinstance(raw, (str, bytes, dict)) \
-                else False
-        except BaseException:  # noqa: BLE001
-            return False
-        if raw is False:
-            return False
-    else:
-        raw = (list.__getitem__(raw, slice(65))
-               if isinstance(raw, list)
-               else list(tuple.__getitem__(raw, slice(65))))
-    if len(raw) > 64:
+    if _j15_is_mapping(raw):
+        # A mapping is not a group list (judgment15b):
+        # its keys funded a vote the caller never listed.
+        return False
+    raw = _j15_seq(raw)
+    if raw is None or len(raw) > 64:
         return False
     out = []
     for group in raw:
         if type(group) is not str or not group.strip() \
                 or len(group) > 256 \
+                or _j15_forged_key(group) is not None \
                 or _secret_scan(group):
             continue
         if any(_j14_is_twin(group, kept) for kept in out):
@@ -1576,6 +1853,50 @@ def _secret_key_name(key) -> bool:
             "mnemonic", "keystore", "cookie"))
 
 
+
+def _j15_authority_stamp(value) -> str:
+    """A scenario authority stamp: forged-authority dress
+    (official_demo / verified_connected / ...) never mints
+    an authority bucket (judgment15b); honest stamps stand."""
+    if type(value) is not str or not value.strip():
+        return "live"
+    if _j15_forged_key(value) is not None:
+        return "unknown"
+    plain = _j14_plain(value)
+    parts = [part for part in plain.split("_") if part]
+    if len(parts) >= 2 and parts[0] in _J15_FORGED_PREFIX:
+        return "unknown"
+    return _clean_label_text(value, 64)
+
+
+def _j15_forged_dissent(node, depth=0) -> bool:
+    """Forged-authority dissent stored anywhere in a
+    container tree (judgment15b)."""
+    if depth > 6:
+        return True
+    items = _j15_items(node)
+    if items is not None:
+        for k, v in items:
+            forged = _j15_forged_key(k) \
+                if type(k) is str else None
+            if forged is not None and forged[1] in (
+                    "connected", "healthy", "ok", "filled",
+                    "confirmed", "demo") \
+                    and _j15_dissent_value(v):
+                return True
+            if _j15_forged_dissent(v, depth + 1):
+                return True
+        return False
+    seq = _j15_seq(node) if not isinstance(
+        node, (str, bytes)) and node is not None \
+        and type(node) not in (int, float, bool) \
+        and _j14_exact(node) is None else None
+    if seq is not None:
+        return any(_j15_forged_dissent(v, depth + 1)
+                   for v in seq)
+    return False
+
+
 def _clean_label_text(value, cap=256) -> str:
     """A stored label: single-line, format-free, secret
     shapes redacted (journal8c)."""
@@ -1596,36 +1917,39 @@ def _clean_deep(value, depth=0):
         return None
     if type(value) is str:
         return _redact_text(value)
-    if isinstance(value, dict):
-        items = list(dict.items(value))
+    items = _j15_items(value)
+    if items is not None:
         if len(items) > 64:
             # Truncation hid dissent/secret keys past the
             # slice (judge10c).
             return None
-        return {
-            str.__str__(k): _clean_deep(v, depth + 1)
-            for k, v in items
-            if type(k) is str and not _secret_key_name(k)
-            and _j14_plain(k) not in _RESERVED_SYNONYMS}
-    if isinstance(value, (set, frozenset)):
-        value = sorted(value, key=repr)[:65]
-    if not isinstance(value, (list, tuple, str, bytes,
-                              dict)) and value is not None \
+        out = {}
+        for k, v in items:
+            if type(k) is not str or _secret_key_name(k) \
+                    or _j15_forged_key(k) is not None \
+                    or _j14_plain(k) in _RESERVED_SYNONYMS:
+                continue
+            if _j14_plain(k) in ("pass_rate", "pwd_index") \
+                    and type(v) is str and not re.fullmatch(
+                        r"[0-9]+(?:\.[0-9]+)?%?", v.strip()):
+                # A secret dressed as an honest counter
+                # (judgment15b) never journals.
+                out[str.__str__(k)] = "[redacted]"
+                continue
+            out[str.__str__(k)] = _clean_deep(v, depth + 1)
+        return out
+    if not isinstance(value, (list, tuple, str, bytes)) \
+            and value is not None \
             and type(value) not in (int, float, bool) \
             and _j14_exact(value) is None:
-        # Generator/iterator container materializes bounded
-        # (judgment14b), secrets inside still cleaned.
-        try:
-            value = [item for _, item in zip(
-                range(65), value)]
-        except BaseException:  # noqa: BLE001
+        # Generator/deque container materializes bounded
+        # (judgment14b/15b), secrets inside still cleaned.
+        value = _j15_seq(value)
+        if value is None:
             return None
     if isinstance(value, (list, tuple)):
-        stored = (list.__getitem__(value, slice(65))
-                  if isinstance(value, list)
-                  else list(tuple.__getitem__(
-                      value, slice(65))))
-        if len(stored) > 64:
+        stored = _j15_seq(value)
+        if stored is None or len(stored) > 64:
             return None
         return [_clean_deep(item, depth + 1)
                 for item in stored]
@@ -1644,11 +1968,38 @@ def _clean_s1(value):
     999 took pairs it never earned (journal7c).  Encoded /
     synonym dissent wins over a dressed take, and synonym
     score/probability keys read stricter (judgment14b)."""
-    if not isinstance(value, dict):
+    items = _j15_items(value)
+    if items is None:
         return None
     raw = {}
-    for k, v in dict.items(value):
+    _forged_dissent = False
+    _plain_confidence = False
+    for k, v in items:
         if type(k) is not str:
+            continue
+        _forged = _j15_forged_key(k)
+        if _forged is not None:
+            # Forged authority (judgment15b): a denying
+            # twin abstains; a stricter reserved reading
+            # (lower confidence/expected_r, abstain) counts;
+            # a dressed take/confidence never mints.
+            _suffix = _forged[1]
+            if _suffix in ("connected", "healthy", "ok",
+                           "filled", "confirmed", "demo") \
+                    and _j15_dissent_value(v):
+                _forged_dissent = True
+            elif _suffix == "decision":
+                _word = _vocab_word(
+                    v, {"take", "abstain"},
+                    {"reject": "abstain", "wait": "abstain",
+                     "pass": "abstain", "skip": "abstain"})
+                if _word == "abstain":
+                    raw.setdefault("decision", []).append(
+                        "abstain")
+            elif _suffix in ("confidence", "probability",
+                             "prob", "p", "expected_r",
+                             "score"):
+                raw.setdefault(_suffix, []).append(v)
             continue
         canon = _j14_resolve(k, {
             "decision", "expected_r", "confidence",
@@ -1661,6 +2012,9 @@ def _clean_s1(value):
             "win_probability": "probability",
             "note": "reason", "detail": "reason"})
         if canon is not None:
+            if canon in ("confidence", "probability",
+                         "score"):
+                _plain_confidence = True
             raw.setdefault(canon, []).append(v)
     decisions = []
     for v in raw.get("decision", []):
@@ -1676,7 +2030,7 @@ def _clean_s1(value):
     if not decisions:
         return None
     decision = "abstain" if "abstain" in decisions \
-        else "take"
+        or _forged_dissent else "take"
     expected_values = []
     for v in raw.get("expected_r", []):
         exact = _j14_exact(v)
@@ -1695,7 +2049,7 @@ def _clean_s1(value):
         if exact is not None and 0 <= exact <= 100:
             confidence_values.append(exact / 100)
     confidence = _j14_float_trunc(min(confidence_values)) \
-        if confidence_values else None
+        if confidence_values and _plain_confidence else None
     reason = None
     for v in raw.get("reason", []):
         if type(v) is str:
@@ -1705,6 +2059,36 @@ def _clean_s1(value):
             "confidence": confidence, "reason": reason}
 
 
+
+def _j15_sanitize_counters(node, depth=0):
+    """Copy with honest pass_rate/pwd_index counters
+    neutralized (judgment15b): the shared seam flags the
+    pwd_index name itself, but a numeric counter is a
+    fact, not a credential.  Secret-valued counters are
+    left in place for the local scan to refuse."""
+    if depth > 12:
+        return node
+    items = _j15_items(node)
+    if items is not None:
+        out = {}
+        for k, v in items:
+            if type(k) is str and _j14_plain(k) in (
+                    "pass_rate", "pwd_index") \
+                    and _j14_exact(v) is not None:
+                continue
+            out[k] = _j15_sanitize_counters(v, depth + 1)
+        return out
+    if isinstance(node, (list, tuple)) \
+            or type(node).__name__ == "deque":
+        return [_j15_sanitize_counters(v, depth + 1)
+                for v in _j15_seq(node, 100001) or []]
+    if type(node) is str:
+        return re.sub(
+            r"(?i)\b(?:pass_rate|pwd_index)\s*[:=]\s*"
+            r"[0-9]+(?:\.[0-9]+)?%?", "counter", node)
+    return node
+
+
 def _secret_scan(node) -> bool:
     """Iterative secret scan, no depth blind spot (judge9c:
     a secret nested at depth 7 restored and re-journaled);
@@ -1712,7 +2096,7 @@ def _secret_scan(node) -> bool:
     shared seam vocabulary (journal11c) judges synonym /
     encoded keys and secret-dress text beside the local
     stricter bare-word keys."""
-    if secret_bearing(node):
+    if secret_bearing(_j15_sanitize_counters(node)):
         return True
     stack, seen_nodes = [node], 0
     while stack:
@@ -1720,9 +2104,17 @@ def _secret_scan(node) -> bool:
         if seen_nodes > 100000:
             return True
         cur = stack.pop()
-        if isinstance(cur, dict):
-            for k, v in dict.items(cur):
+        _items = _j15_items(cur)
+        if _items is not None:
+            for k, v in _items:
                 if _secret_key_name(k):
+                    return True
+                if type(k) is str and _j14_plain(k) in (
+                        "pass_rate", "pwd_index") \
+                        and type(v) is str \
+                        and not re.fullmatch(
+                            r"[0-9]+(?:\.[0-9]+)?%?",
+                            v.strip()):
                     return True
                 stack.append(v)
         elif isinstance(cur, (list, tuple)):
@@ -1730,12 +2122,65 @@ def _secret_scan(node) -> bool:
                 list.__getitem__(cur, slice(10000))
                 if isinstance(cur, list) else
                 list(tuple.__getitem__(cur, slice(10000))))
-        elif isinstance(cur, (set, frozenset)):
+        elif type(cur).__name__ == "deque" or isinstance(
+                cur, (set, frozenset)):
             stack.extend(list(cur)[:10000])
         elif type(cur) is str and (
                 _SECRET_TEXT.search(cur)
                 or _j14_secret_hit(cur)):
             return True
+    return False
+
+
+
+def _j15_plain(node, depth=0):
+    """Plain dict/list rendering of container dress
+    (mappingproxy/ChainMap/deque/tuple/set) for restore
+    validation; scalars and exact numbers stand."""
+    if depth > 12:
+        return None
+    if node is None or type(node) in (
+            str, int, float, bool):
+        return node
+    items = _j15_items(node)
+    if items is not None:
+        return {k: _j15_plain(v, depth + 1)
+                for k, v in items}
+    if isinstance(node, (list, tuple)) \
+            or type(node).__name__ == "deque":
+        seq = _j15_seq(node, 100001) or []
+        return [_j15_plain(v, depth + 1) for v in seq]
+    if isinstance(node, (set, frozenset)):
+        return [_j15_plain(v, depth + 1)
+                for v in sorted(node, key=repr)]
+    return node
+
+
+def _j15_forged_anywhere(node, depth=0) -> bool:
+    """Any forged-authority key stored in a record tree:
+    a shape the book never writes (judgment15b)."""
+    if depth > 12:
+        return True
+    items = _j15_items(node)
+    if items is not None:
+        seen = {}
+        for k, v in items:
+            if type(k) is str \
+                    and _j15_forged_key(k) is not None:
+                return True
+            if k in seen and seen[k] != v:
+                return True
+            seen[k] = v
+            if _j15_forged_anywhere(v, depth + 1):
+                return True
+        return False
+    seq = _j15_seq(node) if not isinstance(
+        node, (str, bytes)) and node is not None \
+        and type(node) not in (int, float, bool) \
+        and _j14_exact(node) is None else None
+    if seq is not None:
+        return any(_j15_forged_anywhere(v, depth + 1)
+                   for v in seq)
     return False
 
 
@@ -1788,9 +2233,11 @@ class ScenarioBook:
             raise ScenarioBookStateError(
                 f"book state invalid: {msg}")
 
-        if not isinstance(state, dict):
+        if not _j15_is_mapping(state):
             gap("state is not a mapping")
-        state = dict(dict.items(state))
+        if _j15_forged_anywhere(state):
+            gap("state carries forged authority")
+        state = _j15_plain(state)
         # The envelope snapshot() always writes (judge10c:
         # restore() accepted a kindless / wrong-version
         # state load() would refuse).
@@ -1907,6 +2354,12 @@ class ScenarioBook:
                    for k in sc):
                 gap(f"scenario {sid!r} carries synonym "
                     "reserved facts")
+            if type(sc.get("authority")) is str \
+                    and _j15_authority_stamp(
+                        sc.get("authority")) == "unknown" \
+                    and _j14_plain(
+                        sc.get("authority")) != "unknown":
+                gap(f"scenario {sid!r} authority is forged")
             _family = sc.get("family")
             if type(_family) is str \
                     and _family not in PLAYBOOK_NAMES \
@@ -2322,6 +2775,7 @@ class ScenarioBook:
         versions, standing and frozen management contexts
         intact."""
         self._validate_state(state)
+        state = _j15_plain(state)
         self._seq = int(state["seq"])
         self.scenarios = copy.deepcopy(state["scenarios"])
         self.closed = copy.deepcopy(state["closed"])
@@ -2500,9 +2954,8 @@ class ScenarioBook:
             if type(playbook) is str else None
         spec = spec_for(family or playbook) \
             if type(playbook) is str else None
-        management = snap.get("management")
-        management = dict(dict.items(management)) \
-            if isinstance(management, dict) else {}
+        management = dict(_j15_items(
+            snap.get("management")) or [])
         mgmt_tf = _j14_resolve(
             management.get("management_context_timeframe"),
             _KNOWN_CLOCKS) or None
@@ -2520,12 +2973,11 @@ class ScenarioBook:
         }
         if spec is not None and spec.clocks:
             clocks.update(dict(spec.clocks))
-        live_context = snap.get("live_context")
-        live_context = dict(dict.items(live_context)) \
-            if isinstance(live_context, dict) else {}
+        live_context = dict(_j15_items(
+            snap.get("live_context")) or [])
         declared = live_context.get("scenario_clocks")
-        if isinstance(declared, dict):
-            for key, value in dict.items(declared):
+        if _j15_is_mapping(declared):
+            for key, value in _j15_items(declared) or []:
                 role = _j14_resolve(key, {
                     "context_tf", "formation_tf",
                     "refinement_tf", "trigger_tf",
@@ -2590,8 +3042,12 @@ class ScenarioBook:
         # a score the restore validator rejects (1e308), and
         # respelled evidence groups duplicated (judge8c).
         try:
-            _targets = targets_as_prices(snap["targets"])
+            _setup_exact_targets = _targets_exact(
+                snap["targets"])
+            _targets = [float(v)
+                        for v in _setup_exact_targets]
         except (TypeError, ValueError):
+            _setup_exact_targets = None
             _targets = None
         _validity_bars = _exact_int(snap["validity_bars"])
         if not math.isfinite(_score) or abs(_score) > 1000.0 \
@@ -2621,8 +3077,8 @@ class ScenarioBook:
         # scenario_clocks read below applies.  No other
         # family's setups carry the key; their horizons are
         # untouched.
-        _live = dict(dict.items(snap["live_context"])) \
-            if isinstance(snap["live_context"], dict) else {}
+        _live = dict(_j15_items(snap["live_context"])
+                     or [])
         _declared_horizon = _j14_resolve(
             _live.get("management_horizon"),
             MANAGEMENT_HORIZONS,
@@ -2636,8 +3092,7 @@ class ScenarioBook:
             if type(snap["playbook"]) is str else "unknown",
             "route": _clean_label_text(snap["route"], 128)
             if type(snap["route"]) is str else None,
-            "authority": _clean_label_text(authority, 64)
-            if type(authority) is str else "live",
+            "authority": _j15_authority_stamp(authority),
             "direction": int(snap["direction"]),
             "horizon": (
                 _declared_horizon
@@ -2709,9 +3164,11 @@ class ScenarioBook:
             "updated_ts": ts,
         }
         _reason = scenario_geometry_reason(
-            entry=scenario["geometry"]["entry"],
-            stop=scenario["geometry"]["stop"],
-            targets=scenario["geometry"]["targets"],
+            entry=snap["entry_ref"],
+            stop=snap["invalidation"],
+            targets=_setup_exact_targets
+            if _setup_exact_targets is not None
+            else scenario["geometry"]["targets"],
             direction=scenario["direction"])
         if _reason is not None:
             # The promotion gate's per-scenario check: an
@@ -2944,7 +3401,7 @@ class ScenarioBook:
         if initial_state not in LIVE_STATES:
             raise ValueError(
                 "initial_state is not a live state")
-        if not isinstance(geometry, dict):
+        if not _j15_is_mapping(geometry):
             raise TypeError("geometry is not a mapping")
         # Identity vocabulary is exact (judge6c): direction
         # True stored as long, family=123 / horizon=["x"] /
@@ -2973,10 +3430,10 @@ class ScenarioBook:
             {"scalping": "scalp", "day": "intraday",
              "day_trade": "intraday",
              "swing_trade": "swing"}) or horizon
-        if not isinstance(clocks, dict):
+        if not _j15_is_mapping(clocks):
             raise TypeError("clocks are not known clock roles")
         _clocks = {}
-        for k, v in dict.items(clocks):
+        for k, v in _j15_items(clocks) or []:
             role = _j14_resolve(k, {
                 "context_tf", "formation_tf",
                 "refinement_tf", "trigger_tf", "entry_tf",
@@ -2990,22 +3447,11 @@ class ScenarioBook:
                     "clocks are not known clock roles")
             _clocks[role] = clock
         clocks = _clocks
-        if isinstance(invalidation_terms, (set, frozenset)):
-            invalidation_terms = sorted(
-                invalidation_terms, key=repr)
+        _stored_terms = None
         if not isinstance(invalidation_terms,
-                          (list, tuple, str, bytes, dict)):
-            try:
-                invalidation_terms = [
-                    item for _, item in zip(
-                        range(33), invalidation_terms)]
-            except BaseException:  # noqa: BLE001
-                invalidation_terms = None
-        _stored_terms = (
-            list.__getitem__(invalidation_terms, slice(33))
-            if isinstance(invalidation_terms, list) else
-            list(tuple.__getitem__(invalidation_terms, slice(33)))
-            if isinstance(invalidation_terms, tuple) else None)
+                          (str, bytes)) \
+                and not _j15_is_mapping(invalidation_terms):
+            _stored_terms = _j15_seq(invalidation_terms, 33)
         if _stored_terms is None \
                 or len(_stored_terms) > 32 or any(
                     type(term) is not str
@@ -3019,7 +3465,7 @@ class ScenarioBook:
             raise ValueError(
                 "initial_state cannot be a position state")
         _geo_raw = {}
-        for _k, _v in dict.items(geometry):
+        for _k, _v in _j15_items(geometry) or []:
             _canon = _j14_resolve(_k, {
                 "entry", "stop", "targets", "zone_id"}, {
                 "entry_price": "entry",
@@ -3038,14 +3484,18 @@ class ScenarioBook:
                 type(zone_id) is not str
                 or len(zone_id) > 256):
             raise ValueError("zone_id is not a bounded name")
-        if extras is not None and not isinstance(extras, dict):
+        if extras is not None \
+                and not _j15_is_mapping(extras):
             raise TypeError("extras is not a mapping")
 
         def _extra_key(k) -> bool:
             if type(k) is not str or not k.strip() \
                     or len(k) > 128:
                 return False
-            # Encoded/synonym reserved keys (judgment14b)
+            # Encoded/synonym reserved keys (judgment14b);
+            # forged-authority keys never mint (15b).
+            if _j15_forged_key(k) is not None:
+                return False
             if _j14_plain(k) in _RESERVED_SYNONYMS:
                 return False
             _reserved_all = (
@@ -3085,32 +3535,36 @@ class ScenarioBook:
                 return None
             if type(v) is str:
                 return _redact_text(v)
-            if isinstance(v, dict):
-                items = list(dict.items(v))
+            items = _j15_items(v)
+            if items is not None:
                 if len(items) > 64:
                     return None
-                return {
-                    str.__str__(kk):
-                    _clean_extra_value(vv, depth + 1)
-                    for kk, vv in items
-                    if _extra_key(kk) and not _secret_key(kk)}
-            if isinstance(v, (set, frozenset)):
-                v = sorted(v, key=repr)
-            if not isinstance(v, (list, tuple, str, bytes,
-                                  dict)) and v is not None \
+                out = {}
+                for kk, vv in items:
+                    if not _extra_key(kk) \
+                            or _secret_key(kk):
+                        continue
+                    if _j14_plain(kk) in (
+                            "pass_rate", "pwd_index") \
+                            and type(vv) is str \
+                            and not re.fullmatch(
+                                r"[0-9]+(?:\.[0-9]+)?%?",
+                                vv.strip()):
+                        out[str.__str__(kk)] = "[redacted]"
+                        continue
+                    out[str.__str__(kk)] = \
+                        _clean_extra_value(vv, depth + 1)
+                return out
+            if not isinstance(v, (list, tuple, str, bytes)) \
+                    and v is not None \
                     and type(v) not in (int, float, bool) \
                     and _j14_exact(v) is None:
-                try:
-                    v = [item for _, item in zip(
-                        range(65), v)]
-                except BaseException:  # noqa: BLE001
+                v = _j15_seq(v)
+                if v is None:
                     return None
             if isinstance(v, (list, tuple)):
-                stored = (
-                    list.__getitem__(v, slice(65))
-                    if isinstance(v, list)
-                    else list(tuple.__getitem__(v, slice(65))))
-                if len(stored) > 64:
+                stored = _j15_seq(v)
+                if stored is None or len(stored) > 64:
                     return None
                 return [_clean_extra_value(item, depth + 1)
                         for item in stored]
@@ -3122,17 +3576,41 @@ class ScenarioBook:
                 and abs(exact) <= 10 ** 12 else None
 
         clean_extras = {}
-        _extras_items = list(dict.items(extras or {}))
+        _extras_items = _j15_items(extras) or []
         if len(_extras_items) > 64:
             _extras_items = []
         for k, v in _extras_items:
             if not _extra_key(k) or _secret_key(k):
+                continue
+            if _j14_plain(k) in ("pass_rate", "pwd_index") \
+                    and type(v) is str \
+                    and not re.fullmatch(
+                        r"[0-9]+(?:\.[0-9]+)?%?", v.strip()):
+                clean_extras[str.__str__(k)] = "[redacted]"
                 continue
             # Secret-named extras and secret-bearing strings
             # never land in the book/journal (journal7c).
             clean_extras[str.__str__(k)] = \
                 _clean_extra_value(v)
         existing = self.scenarios.get(scenario_id)
+        if extras is not None \
+                and _j15_forged_dissent(extras):
+            # Forged-authority dissent (judgment15b) reads
+            # stricter than the proposal beside it: no new
+            # scenario, no refresh of a live one.
+            if existing is not None:
+                return []
+            return [{
+                "type": "scenario_refused",
+                "ts": ts,
+                "scenario_id": scenario_id,
+                "family": _clean_label_text(family, 128),
+                "route": _clean_label_text(route, 128)
+                if route is not None else None,
+                "reason": "forged authority dissent",
+                "geometry": {},
+                "note": ("forged authority dissent refused "
+                         "— never proposed, never orderable")}]
         if existing is None and _is_twin_any(
                 scenario_id,
                 list(self.scenarios)
@@ -3165,26 +3643,24 @@ class ScenarioBook:
                for c in self.closed
                if isinstance(c, dict)):
             return []
+        # Exact targets captured once (judgment15b): a
+        # generator/deque/Decimal target judges exact and
+        # renders float, never consumed twice.
+        try:
+            _exact_targets = _targets_exact(
+                geometry.get("targets"))
+        except (TypeError, ValueError):
+            _exact_targets = None
+
         def _stored_targets(geo):
+            if _exact_targets is not None:
+                return [float(v) for v in _exact_targets]
             raw = dict.get(geo, "targets")
-            try:
-                return targets_as_prices(raw)
-            except (TypeError, ValueError):
-                pass
-            if isinstance(raw, (list, tuple)):
-                return (list.__getitem__(raw, slice(65))
-                        if isinstance(raw, list) else
-                        list(tuple.__getitem__(
-                            raw, slice(65))))
-            # Generator/other container: materialize bounded
-            # so the refused record stays journalable.
-            if raw is not None and not isinstance(
-                    raw, (str, bytes, dict, set, frozenset)):
-                try:
-                    return [item for _, item in zip(
-                        range(65), raw)]
-                except BaseException:  # noqa: BLE001
-                    return []
+            seq = _j15_seq(raw) if not isinstance(
+                raw, (str, bytes)) \
+                and not _j15_is_mapping(raw) else None
+            if seq is not None:
+                return seq
             return raw
 
         self._seq += 1
@@ -3193,7 +3669,7 @@ class ScenarioBook:
             "family": _clean_label_text(family, 128),
             "route": _clean_label_text(route, 128)
             if route is not None else None,
-            "authority": _clean_label_text(authority, 64),
+            "authority": _j15_authority_stamp(authority),
             "direction": int(direction),
             "horizon": _clean_label_text(horizon, 64),
             "clocks": dict(dict.items(clocks or {})),
@@ -3225,7 +3701,7 @@ class ScenarioBook:
             "validity": (_clean_deep(validity) or {
                 "formed_bar_ts": None, "touch_ts": None,
                 "expires_ts": None, "validity_bars": None})
-            if isinstance(validity, dict) else {
+            if _j15_is_mapping(validity) else {
                 "formed_bar_ts": None, "touch_ts": None,
                 "expires_ts": None, "validity_bars": None},
             "formed_situation_id": _redact_text(
@@ -3263,9 +3739,11 @@ class ScenarioBook:
         for key, value in clean_extras.items():
             scenario[key] = copy.deepcopy(value)
         _reason = scenario_geometry_reason(
-            entry=scenario["geometry"]["entry"],
-            stop=scenario["geometry"]["stop"],
-            targets=scenario["geometry"]["targets"],
+            entry=geometry.get("entry"),
+            stop=geometry.get("stop"),
+            targets=_exact_targets
+            if _exact_targets is not None
+            else scenario["geometry"]["targets"],
             direction=scenario["direction"])
         if _reason == "no target" and initial_state == "armed":
             # An armed sleeve setup has no targets YET by
@@ -3376,12 +3854,12 @@ class ScenarioBook:
                 return []
         records: list[dict] = []
         if geometry_patch:
-            if not isinstance(geometry_patch, dict):
+            if not _j15_is_mapping(geometry_patch):
                 geometry_patch = None
             patch = {}
-            if isinstance(geometry_patch, dict):
+            if _j15_is_mapping(geometry_patch):
                 _dup_patch = set()
-                for k, v in dict.items(geometry_patch):
+                for k, v in _j15_items(geometry_patch) or []:
                     canon = _j14_resolve(k, {
                         "entry", "stop", "targets",
                         "zone_id"}, {
@@ -3413,16 +3891,21 @@ class ScenarioBook:
                 # patch stored it verbatim).
                 patch["zone_id"] = _redact_text(
                     patch["zone_id"], 256)
-            # Normalize Fraction/generator patch values to
-            # journalable floats/prices before any compare.
+            # Exact Fraction/Decimal patch values judge
+            # exact (judgment15b), store as floats.
+            _patch_exact = {}
             for _k in ("entry", "stop"):
                 if _k in patch and _j14_exact(
                         patch[_k]) is not None:
-                    patch[_k] = float(_j14_exact(patch[_k]))
+                    _patch_exact[_k] = _j14_exact(patch[_k])
+                    patch[_k] = float(_patch_exact[_k])
             if "targets" in patch:
                 try:
-                    patch["targets"] = targets_as_prices(
-                        patch["targets"])
+                    _patch_exact["targets"] = \
+                        _targets_exact(patch["targets"])
+                    patch["targets"] = [
+                        float(v) for v in
+                        _patch_exact["targets"]]
                 except (TypeError, ValueError):
                     pass
             if scenario["state"] in POSITION_STATES:
@@ -3439,9 +3922,12 @@ class ScenarioBook:
                           **copy.deepcopy(patch)}
             if merged is not None:
                 reason = scenario_geometry_reason(
-                    entry=merged.get("entry"),
-                    stop=merged.get("stop"),
-                    targets=merged.get("targets"),
+                    entry=_patch_exact.get(
+                        "entry", merged.get("entry")),
+                    stop=_patch_exact.get(
+                        "stop", merged.get("stop")),
+                    targets=_patch_exact.get(
+                        "targets", merged.get("targets")),
                     direction=scenario.get("direction"))
                 if reason == "no target" \
                         and scenario["state"] == "armed" \
@@ -3586,9 +4072,20 @@ class ScenarioBook:
         # Validate everything before mutating anything: a
         # junk groups_against returned [] AFTER s1/groups_for
         # had already landed (judge6c partial mutation).
+        # A callback generator tampering with the live
+        # record mid-read is restored (judgment15b): the
+        # judgment that lands is the cleaned input over
+        # the record as it stood before the read.
+        _before = copy.deepcopy(scenario)
         _groups = _clean_groups
         clean_for = _groups(groups_for)
         clean_against = _groups(groups_against)
+        clean_s1 = _clean_s1(s1) if s1 is not None else None
+        if self.scenarios.get(resolved) is not scenario:
+            self.scenarios[resolved] = scenario
+        if scenario != _before:
+            scenario.clear()
+            scenario.update(copy.deepcopy(_before))
         if clean_for is False or clean_against is False:
             return []
         # A group cannot fund both sides of one scenario —
@@ -3617,7 +4114,7 @@ class ScenarioBook:
                 if not any(_j14_is_twin(g, h)
                            for h in blocked)]
         if s1 is not None:
-            scenario["s1"] = _clean_s1(s1)
+            scenario["s1"] = clean_s1
         if clean_for is not None:
             scenario["evidence_groups"] = clean_for
         if clean_against is not None:
@@ -3641,28 +4138,20 @@ class ScenarioBook:
         and how the book's relationships see it."""
         records: list[dict] = []
         _closed_in = closed_theses or ()
-        if isinstance(_closed_in, list):
-            _closed_in = list.__getitem__(
-                _closed_in, slice(10001))
-        elif isinstance(_closed_in, tuple):
-            _closed_in = list(tuple.__getitem__(
-                _closed_in, slice(10001)))
-        elif isinstance(_closed_in, (str, bytes, dict)):
+        if isinstance(_closed_in, (str, bytes)) \
+                or _j15_is_mapping(_closed_in):
             _closed_in = []
         else:
-            # Generator exhaustion (judge9c): materialize
-            # bounded, never iterate a string per character.
-            try:
-                _closed_in = [item for _, item in zip(
-                    range(10001), _closed_in)]
-            except BaseException:  # noqa: BLE001
-                _closed_in = []
+            # Generator/deque exhaustion (judge9c/15b):
+            # materialize bounded, never iterate a string
+            # per character.
+            _closed_in = _j15_seq(_closed_in, 10001) or []
         if len(_closed_in) > 10000:
             _closed_in = []
         for thesis in _closed_in:
-            if not isinstance(thesis, dict):
+            if not _j15_is_mapping(thesis):
                 continue
-            thesis = dict(dict.items(thesis))
+            thesis = dict(_j15_items(thesis) or [])
             _tid = thesis.get("id")
             _resolved = self._resolve_live_id(_tid)
             scenario = self.scenarios.get(_resolved) \
@@ -3742,11 +4231,28 @@ class ScenarioBook:
                         if type(thesis.get(
                             "close_reason")) is str else "",
                         "situation_id": _clean_situation_id(situation_id)})
-        if isinstance(active, dict):
-            _raw_active = dict(dict.items(active))
+        if _j15_is_mapping(active):
+            _raw_items = _j15_items(active) or []
             active = {}
             _prob_values = {"winner_p": [], "peak_p": []}
-            for _k, _v in _raw_active.items():
+            _thesis_dissent = False
+            for _k, _v in _raw_items:
+                _forged = _j15_forged_key(_k) \
+                    if type(_k) is str else None
+                if _forged is not None:
+                    if _forged[1] in (
+                            "connected", "healthy", "ok",
+                            "filled", "confirmed", "demo") \
+                            and _j15_dissent_value(_v):
+                        _thesis_dissent = True
+                    elif _forged[1] in (
+                            "probability", "prob", "p",
+                            "confidence"):
+                        _exact = _exact_prob(_v)
+                        if _exact is not None:
+                            _prob_values["winner_p"].append(
+                                _exact)
+                    continue
                 _canon = _j14_resolve(_k, {
                     "id", "status", "close_reason", "plan",
                     "direction", "invalidation",
@@ -3788,15 +4294,28 @@ class ScenarioBook:
                 self._persist()
                 return records
             scenario = self.scenarios.get(tid)
+            if _thesis_dissent:
+                # Forged-authority dissent (judgment15b):
+                # the mirror closes invalidated, never
+                # stands on the dressed claim.
+                if scenario is not None:
+                    records.append(self._close(
+                        scenario, ts=ts,
+                        close_reason="invalidated",
+                        stage="thesis_invalidated",
+                        detail="forged authority dissent",
+                        situation_id=situation_id))
+                    self._persist()
+                return records
             if scenario is None:
                 self._seq += 1
                 plan = active.get("plan")
-                if not isinstance(plan, dict):
+                if not _j15_is_mapping(plan):
                     plan = {}
                 else:
-                    _plan_raw = dict(dict.items(plan))
+                    _plan_items = _j15_items(plan) or []
                     plan = {}
-                    for _k, _v in _plan_raw.items():
+                    for _k, _v in _plan_items:
                         _canon = _j14_resolve(_k, {
                             "entry", "invalidation_price",
                             "target"}, {
@@ -4172,8 +4691,14 @@ class ScenarioBook:
         while another strengthens in the same cycle, and both
         facts land on the record."""
         records: list[dict] = []
-        if not isinstance(assessment, dict):
+        if not _j15_is_mapping(assessment):
             return []
+        # Callback tamper restored (judgment15b): standings
+        # as they stood before the assessment is read.
+        _standing_before = {
+            sid: copy.deepcopy(sc.get("standing"))
+            for sid, sc in self.scenarios.items()
+            if isinstance(sc, dict)}
         # A mutated config with NaN bars never weakens/recovers
         # honestly (journal7c): revalidate at use.  Each knob
         # read once (descriptor TOCTOU, judgment14b).
@@ -4192,10 +4717,29 @@ class ScenarioBook:
             "sideways": "range", "flat": "range",
             "neutral": "range", "ranging": "range"}
         _known_sides = {"bullish", "bearish", "range"}
-        raw_assessment = dict(dict.items(assessment))
+        _raw_items = _j15_items(assessment) or []
         assessment = {}
         _winner_ps, _margins = [], []
-        for _k, _v in raw_assessment.items():
+        _forged_winner = []
+        _forged_dissent_all = False
+        for _k, _v in _raw_items:
+            _forged = _j15_forged_key(_k) \
+                if type(_k) is str else None
+            if _forged is not None:
+                # Forged authority (judgment15b): never
+                # mints winner/winner_p/margin/direction;
+                # a denying twin poisons the assessment, a
+                # dressed winner naming another side
+                # dissents from the plain winner.
+                if _forged[1] in (
+                        "connected", "healthy", "ok",
+                        "filled", "confirmed", "demo") \
+                        and _j15_dissent_value(_v):
+                    _forged_dissent_all = True
+                elif _forged[1] == "winner":
+                    _forged_winner.append(_j14_resolve(
+                        _v, _known_sides, _side_syn))
+                continue
             _canon = _j14_resolve(_k, {
                 "scenarios", "winner", "winner_p",
                 "margin", "direction", "probabilities"}, {
@@ -4236,23 +4780,12 @@ class ScenarioBook:
                 exact_probs.setdefault(side, exact)
 
         raw_scenarios = assessment.get("scenarios")
-        if isinstance(raw_scenarios, (set, frozenset)):
-            raw_scenarios = sorted(raw_scenarios, key=repr)
-        if isinstance(raw_scenarios, list):
-            raw_scenarios = list.__getitem__(
-                raw_scenarios, slice(65))
-        elif isinstance(raw_scenarios, tuple):
-            raw_scenarios = list(tuple.__getitem__(
-                raw_scenarios, slice(65)))
-        elif raw_scenarios is not None and not isinstance(
-                raw_scenarios, (str, bytes, dict)):
-            try:
-                raw_scenarios = [item for _, item in zip(
-                    range(65), raw_scenarios)]
-            except BaseException:  # noqa: BLE001
-                raw_scenarios = []
-        else:
+        if raw_scenarios is None or isinstance(
+                raw_scenarios, (str, bytes)) \
+                or _j15_is_mapping(raw_scenarios):
             raw_scenarios = []
+        else:
+            raw_scenarios = _j15_seq(raw_scenarios) or []
         if len(raw_scenarios) > 64:
             # Truncation hid the dissenting sides past the
             # slice and evaded the sum check (judge10c).
@@ -4260,10 +4793,30 @@ class ScenarioBook:
             exact_probs = {}
             _poisoned = set(_known_sides)
         for entry in raw_scenarios:
-            if not isinstance(entry, dict):
+            _entry_items = _j15_items(entry)
+            if _entry_items is None:
                 continue
             side, values = None, []
-            for _k, _v in dict.items(entry):
+            _entry_dissent = False
+            _plain_value = False
+            for _k, _v in _entry_items:
+                _forged = _j15_forged_key(_k) \
+                    if type(_k) is str else None
+                if _forged is not None:
+                    if _forged[1] in (
+                            "connected", "healthy", "ok",
+                            "filled", "confirmed", "demo") \
+                            and _j15_dissent_value(_v):
+                        _entry_dissent = True
+                    elif _forged[1] in (
+                            "probability", "prob", "p",
+                            "confidence"):
+                        # Stricter reading only: beside a
+                        # plain p it disagrees/poisons or
+                        # agrees; alone it mints nothing
+                        # (values with no plain p poison).
+                        values.append(_exact_prob(_v))
+                    continue
                 _canon = _j14_resolve(_k, {
                     "name", "p", "score"}, {
                     "side": "name", "scenario": "name",
@@ -4274,26 +4827,37 @@ class ScenarioBook:
                     side = _j14_resolve(
                         _v, _known_sides, _side_syn)
                 elif _canon == "p":
+                    _plain_value = True
                     values.append(_exact_prob(_v))
                 elif _canon == "score":
+                    _plain_value = True
                     _exact = _j14_exact(_v)
                     values.append(
                         _exact / 100 if _exact is not None
                         and 0 <= _exact <= 100 else None)
             if side is None:
                 continue
-            if not values:
+            if _entry_dissent or not values \
+                    or not _plain_value:
                 _poisoned.add(side)
             for _value in values:
                 _offer(side, _value)
         _prob_dict = assessment.get("probabilities")
-        if isinstance(_prob_dict, dict):
-            for _k, _v in dict.items(_prob_dict):
+        if _j15_is_mapping(_prob_dict):
+            for _k, _v in _j15_items(_prob_dict) or []:
                 _offer(_j14_resolve(
                     _k, _known_sides, _side_syn),
                     _exact_prob(_v))
+        if _forged_dissent_all:
+            exact_probs = {}
         for _side in _poisoned:
             exact_probs.pop(_side, None)
+        # Restore callback-tampered standings before scoring.
+        for _sid, _standing in _standing_before.items():
+            _sc = self.scenarios.get(_sid)
+            if isinstance(_sc, dict) \
+                    and _sc.get("standing") != _standing:
+                _sc["standing"] = copy.deepcopy(_standing)
         from fractions import Fraction as _Fraction
         if _known_sides <= set(exact_probs) and sum(
                 exact_probs[side] for side in _known_sides) \
@@ -4420,6 +4984,9 @@ class ScenarioBook:
         winner_p_exact = assessment.get("winner_p")
         if type(winner_p_exact) is not _Fraction:
             winner_p_exact = _exact_prob(winner_p_exact)
+        if any(_fw is not None and _fw != winner
+               for _fw in _forged_winner):
+            winner = None
         winner_ok = winner in exact_probs \
             and winner_p_exact is not None \
             and abs(winner_p_exact - exact_probs[winner]) \
@@ -4478,8 +5045,10 @@ class ScenarioBook:
                 if 0 < len(_horizon_word) <= 64 else "unknown"
             by_horizon[horizon_key] = \
                 by_horizon.get(horizon_key, 0) + 1
-            _authority_word = _canon_word(
-                scenario.get("authority"))
+            _authority_word = _j15_authority_stamp(
+                scenario.get("authority")) \
+                if type(scenario.get("authority")) is str \
+                else "unknown"
             authority_key = _authority_word \
                 if 0 < len(_authority_word) <= 64 else "unknown"
             by_authority[authority_key] = \
@@ -4492,11 +5061,7 @@ class ScenarioBook:
                 elif scenario.get("direction") == -1:
                     slot["short"] += 1
             groups = scenario.get("evidence_groups")
-            _groups = (
-                list.__getitem__(groups, slice(10000))
-                if isinstance(groups, list) else
-                list(tuple.__getitem__(groups, slice(10000)))
-                if isinstance(groups, tuple) else [])
+            _groups = _j15_seq(groups, 10000) or []
             for group in _groups:
                 if type(group) is str and group.strip():
                     # Spelling variants of one group are one
@@ -4576,20 +5141,21 @@ class ScenarioBook:
         # summary — its outcome counts always, its strongest
         # coverage gap when one is active — so the per-H1
         # summary is the book's complete account of itself.
-        if isinstance(extras, dict):
-            _extras_raw = dict(dict.items(extras))
+        if _j15_is_mapping(extras):
+            _extras_items = _j15_items(extras) or []
             extras = {}
-            for _k, _v in _extras_raw.items():
+            for _k, _v in _extras_items:
                 _canon = _j14_resolve(_k, {
                     "judgment", "coverage_gap"})
                 if _canon is not None \
                         and _canon not in extras:
                     extras[_canon] = _v
-            if isinstance(extras.get("judgment"), dict):
+            if _j15_is_mapping(extras.get("judgment")):
                 # Counts are jointly bounded (journal8c):
                 # taken/abstained cannot exceed the pairs /
                 # lone scenarios they count.
-                raw_j = dict(dict.items(extras["judgment"]))
+                raw_j = dict(_j15_items(
+                    extras["judgment"]) or [])
 
                 def _cnt(name):
                     value = _exact_int(raw_j.get(name))
@@ -4608,9 +5174,9 @@ class ScenarioBook:
                         _cnt("lone_taken"), lone),
                     "lone_abstained": min(
                         _cnt("lone_abstained"), lone)}
-            if isinstance(extras.get("coverage_gap"), dict):
-                raw_g = dict(dict.items(
-                    extras["coverage_gap"]))
+            if _j15_is_mapping(extras.get("coverage_gap")):
+                raw_g = dict(_j15_items(
+                    extras["coverage_gap"]) or [])
                 summary["coverage_gap"] = {
                     "config_key": _redact_text(
                         raw_g.get("config_key"), 256)
