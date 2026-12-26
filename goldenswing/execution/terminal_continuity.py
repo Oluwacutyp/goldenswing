@@ -1,0 +1,1030 @@
+"""Terminal continuity monitor: is the evidence stream still alive?
+
+The archive audit (planned PR #17) checks a kept set of bundles,
+the retention planner (#18) names what may leave, and the
+retention audit (#19) checks an observed prune matched its
+plan.  None of them answers the ongoing question an owner
+actually asks between captures: is capture still happening on
+cadence, has it gone stale, did the account/server/symbol
+identity drift, does demo-before-real chronology still hold as
+new bundles land, and does the retention chain still cohere
+with the archive as it exists *now* (including captures added
+after the last retention audit)?  This module is that monitor,
+and it is read-only and send-free:
+
+- ``monitor_continuity()`` re-audits the current archive at
+  capture (index agreement included), then measures cadence:
+  every inter-capture gap classified ok / late / exceeded
+  against the caller's declared expected cadence and maximum
+  gap, with an estimated missing-capture count per gap.  A gap
+  that exceeds the maximum is blocked *unless* a recomputation-
+  verified retention audit explains it: captures the owner
+  pruned under the plan, whose before-archive timestamps
+  subdivide the gap into sub-gaps within the maximum, mark the
+  gap ``explained_by_retention_prune`` instead of blaming the
+  capture stream for the owner's own retention.
+- Staleness is named, never blurred: age of the newest capture
+  past the expected cadence is a late-capture warning; past
+  ``stale_after_seconds`` it blocks as stale.  The receipt
+  carries a digest-only alert plan (next expected capture,
+  stale deadline, overdue seconds, per-alert severity) with
+  ``external_send: False`` / ``sent: False`` -- the monitor
+  composes the digest, it never sends it anywhere.
+- Identity continuity drift is located, not just counted:
+  per-environment login/server HMAC transitions and symbol
+  base/variant transitions are named by entry sequence (hashes
+  and sequences only, never raw login/server).  Demo-to-real
+  chronology continuity reports the first complete live demo,
+  the first real live bundle, their delta, environment runs,
+  and blocks a real bundle with no strictly earlier complete
+  live demo.
+- The retention chain is checked against the present, not
+  just its own moment: plan/audit hash and claim coherence,
+  audit remaining set must still be present (a remaining
+  bundle missing now is inconsistent -- the archive shrank
+  after the audit with no new plan), captures added after the
+  audit are counted as continuity progress, and the audit is
+  recomputed over its audit-time subset when the before
+  archive and audit-time index are supplied.  Missing
+  recomputation inputs block by name; nothing is guessed.
+- ``verify_continuity()`` recomputes the receipt at its own
+  ``monitored_at`` and compares field by field.  A re-hashed
+  promotion of a blocked receipt to complete, a forged
+  explained-gap or alert-sent claim, and deleted/live/
+  promotion claims are inconsistent by name.  An authentic
+  blocked or inconsistent receipt verifies as exactly that.
+
+The monitor never deletes, rotates, rewrites, or sends: there
+is no such code path, and every receipt carries
+``deleted: False`` with the refusal named.
+
+Honesty bound, inherited and unchanged: hashes are unkeyed and
+``source`` is self-declared, so a hand-forged archive, plan,
+prune, rebuilt index, and audit receipt of live-shaped bundles
+can monitor *complete* without ever touching a terminal --
+tested explicitly.  This proves consistency at capture,
+chronology, continuity, cadence, and chain coherence only,
+never capture authenticity and never that a capture will
+happen next.  ``live_allowed`` / ``promotion_authorized`` are
+always False.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import statistics
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+
+from goldenswing.execution.terminal_retention_audit import (
+    SCHEMA as AUDIT_SCHEMA, verify_retention_audit)
+from goldenswing.execution.terminal_snapshot_archive import (
+    MAX_ARCHIVE_BUNDLES, _scan_index, _symbol_base,
+    _verify_all, audit_archive)
+from goldenswing.execution.terminal_snapshot_retention import (
+    SCHEMA as PLAN_SCHEMA, verify_retention_plan)
+
+SCHEMA = "goldenswing-terminal-continuity/1"
+VERIFY_SCHEMA = "goldenswing-terminal-continuity-verify/1"
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_POLICY_KEYS = {
+    "expected_cadence_seconds", "max_gap_seconds",
+    "stale_after_seconds", "require_index",
+    "require_live_demo", "require_retention_chain",
+    "allow_symbol_variant_change", "expected_symbol"}
+_POLICY_DEFAULTS = {
+    "expected_cadence_seconds": 86400,
+    "max_gap_seconds": 172800,
+    "stale_after_seconds": 172800,
+    "require_index": True,
+    "require_live_demo": False,
+    "require_retention_chain": False,
+    "allow_symbol_variant_change": False,
+    "expected_symbol": None}
+_RECEIPT_KEYS = {
+    "schema", "status", "ok", "monitored_at", "policy",
+    "counts", "timeline", "cadence", "staleness", "identity",
+    "chronology", "retention_chain", "archive", "alert_plan",
+    "findings", "inconsistent_findings", "blocked_findings",
+    "warnings", "owed", "deleted", "execution",
+    "honesty_bound", "live_allowed", "promotion_authorized",
+    "continuity_hash"}
+_HONESTY = ("Consistency at capture, chronology, continuity, "
+            "cadence, identity-drift location and retention-"
+            "chain coherence only; unkeyed hashes and self-"
+            "declared source cannot prove capture authenticity "
+            "or that a capture will happen next. Live proof is "
+            "the host run, demo first, bundles kept.")
+_SEVERITY_RANK = {"info": 0, "warning": 1, "critical": 2}
+# Archive findings the monitor re-derives with locations; the
+# archive's unlocated duplicates are dropped, not double-named.
+_ARCHIVE_SUPERSEDED_PREFIXES = (
+    "account_identity_changed_in_archive",
+    "server_identity_changed_in_archive",
+    "symbol_changed_in_archive",
+    "demo_before_first_real_missing",
+    "demo_not_strictly_before_first_real")
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, default=str)
+
+
+def _hash(value) -> str:
+    return hashlib.sha256(_canonical(value).encode()).hexdigest()
+
+
+def _parse_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _iso(moment):
+    return moment.astimezone(timezone.utc).isoformat() \
+        if moment is not None else None
+
+
+def normalize_continuity_policy(policy=None) -> dict:
+    """Strictly validate a continuity policy; refuse, never guess.
+
+    Bounds are caller-declared: a maximum gap below the expected
+    cadence would block an on-cadence stream, so it refuses as
+    incoherent rather than monitoring under a bound nobody can
+    satisfy.  Unknown keys refuse.  ``policy=None`` is the
+    documented daily-capture default set.
+    """
+    if policy is None:
+        policy = {}
+    if not isinstance(policy, dict):
+        raise ValueError("policy_must_be_object")
+    unknown = sorted(set(policy) - _POLICY_KEYS)
+    if unknown:
+        raise ValueError(
+            "policy_unknown_keys:" + ",".join(map(str, unknown)))
+    merged = dict(_POLICY_DEFAULTS)
+    merged.update(policy)
+    for name in ("expected_cadence_seconds", "max_gap_seconds",
+                 "stale_after_seconds"):
+        value = merged[name]
+        if not isinstance(value, int) or isinstance(value, bool) \
+                or value <= 0:
+            raise ValueError(f"policy_{name}_must_be_positive_int")
+    if merged["max_gap_seconds"] < merged["expected_cadence_seconds"]:
+        raise ValueError(
+            "policy_max_gap_must_be_at_least_expected_cadence")
+    for name in ("require_index", "require_live_demo",
+                 "require_retention_chain",
+                 "allow_symbol_variant_change"):
+        if not isinstance(merged[name], bool):
+            raise ValueError(f"policy_{name}_must_be_bool")
+    symbol = merged["expected_symbol"]
+    if symbol is not None and (
+            not isinstance(symbol, str) or not symbol
+            or len(symbol) > 32
+            or any(ch.isspace() or ord(ch) < 32 for ch in symbol)):
+        raise ValueError("policy_expected_symbol_invalid")
+    return merged
+
+
+def _claim_findings(label, obj, schema, hash_field):
+    """Forgery-shaped claims in a plan/audit receipt itself."""
+    inconsistent = []
+    scan: list[str] = []
+    _scan_index(obj, label, 0, [0], scan)
+    inconsistent += [f.replace("index", label, 1) for f in scan]
+    if obj.get("schema") != schema:
+        inconsistent.append(f"{label}_schema_mismatch")
+    if obj.get("deleted") is not False:
+        inconsistent.append(f"{label}_deleted_claimed")
+    execution = obj.get("execution")
+    if not isinstance(execution, dict) \
+            or execution.get("deleted") is not False \
+            or execution.get("executed") is not False:
+        inconsistent.append(f"{label}_execution_claimed")
+    if obj.get("live_allowed") is not False:
+        inconsistent.append(f"{label}_live_allowed_claimed")
+    if obj.get("promotion_authorized") is not False:
+        inconsistent.append(f"{label}_promotion_claimed")
+    body = {k: v for k, v in obj.items() if k != hash_field}
+    if not isinstance(obj.get(hash_field), str) \
+            or not _HEX64.match(obj[hash_field]) \
+            or obj[hash_field] != _hash(body):
+        inconsistent.append(f"{label}_hash_mismatch")
+    return inconsistent
+
+
+def _transitions(records, field):
+    """Sequences where a non-None field value changes."""
+    changes = []
+    previous = None
+    previous_sequence = None
+    for record in records:
+        value = record.get(field)
+        if value is None:
+            continue
+        if previous is not None and value != previous:
+            changes.append({
+                "from_sequence": previous_sequence,
+                "to_sequence": record["sequence"]})
+        previous = value
+        previous_sequence = record["sequence"]
+    return changes
+
+
+def monitor_continuity(bundles, *, index=None,
+                       retention_plan=None,
+                       retention_audit=None,
+                       before_bundles=None, before_index=None,
+                       audit_index=None, now=None, policy=None,
+                       identity_key=None) -> dict:
+    """Monitor capture continuity over archive + retention chain.
+
+    Read-only, send-free.  ``index`` is the current archive
+    index; ``audit_index`` is the index as it stood when the
+    retention audit ran (omit it only when no capture has been
+    added since that audit, so the current index is the audit
+    index).  ``before_bundles``/``before_index`` are the exact
+    archive the retention plan was made against; without them a
+    supplied plan/audit cannot be recomputed and the monitor
+    blocks by name rather than trusting the receipt.  Garbage
+    bundles/receipts never crash the monitor: they monitor
+    blocked/inconsistent with the reason named.  An invalid
+    policy raises ``ValueError``.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    policy = normalize_continuity_policy(policy)
+    inconsistent: list[str] = []
+    blocked: list[str] = []
+    warnings: list[str] = []
+    owed: list[str] = []
+    alerts: list[dict] = []
+
+    def alert(severity, code, sequences=(), seconds=None):
+        alerts.append({"severity": severity, "code": code,
+                       "sequences": list(sequences),
+                       "seconds": seconds})
+
+    if not isinstance(bundles, (list, tuple)):
+        blocked.append("archive_not_list")
+        bundles = []
+    bundles = list(bundles)
+    if len(bundles) > MAX_ARCHIVE_BUNDLES:
+        blocked.append(
+            f"archive_too_large:{len(bundles)}>{MAX_ARCHIVE_BUNDLES}")
+        bundles = bundles[:MAX_ARCHIVE_BUNDLES]
+    if not bundles:
+        blocked.append("archive_empty")
+        owed.append("host_capture_owed")
+    if before_bundles is not None:
+        if not isinstance(before_bundles, (list, tuple)):
+            blocked.append("before_archive_not_list")
+            before_bundles = []
+        before_bundles = list(before_bundles)
+        if len(before_bundles) > MAX_ARCHIVE_BUNDLES:
+            blocked.append(
+                "before_archive_too_large:"
+                f"{len(before_bundles)}>{MAX_ARCHIVE_BUNDLES}")
+            before_bundles = before_bundles[:MAX_ARCHIVE_BUNDLES]
+
+    records = _verify_all(bundles, identity_key=identity_key,
+                          audit_now=now)
+    current_hashes = [r["verdict"].get("bundle_hash")
+                      for r in records]
+    current_counter = Counter(
+        h for h in current_hashes if isinstance(h, str))
+
+    archive = audit_archive(
+        bundles, index=index, now=now, identity_key=identity_key,
+        expected_symbol=policy["expected_symbol"],
+        require_index=policy["require_index"],
+        require_live_demo=policy["require_live_demo"])
+    for finding in archive["inconsistent_findings"]:
+        inconsistent.append(f"archive:{finding}")
+    for finding in archive["blocked_findings"]:
+        if finding.startswith(_ARCHIVE_SUPERSEDED_PREFIXES):
+            continue
+        blocked.append(f"archive:{finding}")
+    for item in archive["owed"]:
+        if item != "archive_index_owed" \
+                or not policy["require_index"]:
+            owed.append(item)
+    if index is None and policy["require_index"]:
+        owed.append("archive_index_owed")
+        alert("critical", "archive_index_missing")
+
+    # --- Retention chain coherence against the present. ---
+    plan = retention_plan if isinstance(retention_plan, dict) \
+        else None
+    if retention_plan is not None and plan is None:
+        inconsistent.append("retention_plan_not_object")
+    audit = retention_audit if isinstance(retention_audit, dict) \
+        else None
+    if retention_audit is not None and audit is None:
+        inconsistent.append("retention_audit_not_object")
+    if policy["require_retention_chain"]:
+        for label, present in (
+                ("retention_plan", plan is not None),
+                ("retention_audit", audit is not None),
+                ("before_archive", before_bundles is not None)):
+            if not present:
+                blocked.append(
+                    f"retention_chain_required_missing:{label}")
+                owed.append(f"{label}_owed")
+    planned_at = audited_at = None
+    if plan is not None:
+        inconsistent += _claim_findings(
+            "retention_plan", plan, PLAN_SCHEMA, "plan_hash")
+        planned_at = _parse_time(plan.get("planned_at"))
+        if planned_at is None:
+            inconsistent.append("retention_plan_planned_at_invalid")
+        elif (planned_at - now).total_seconds() > 60:
+            inconsistent.append("retention_plan_in_future")
+    remaining = None
+    if audit is not None:
+        inconsistent += _claim_findings(
+            "retention_audit", audit, AUDIT_SCHEMA, "audit_hash")
+        audited_at = _parse_time(audit.get("audited_at"))
+        if audited_at is None:
+            inconsistent.append("retention_audit_audited_at_invalid")
+        elif (audited_at - now).total_seconds() > 60:
+            inconsistent.append("retention_audit_in_future")
+        phase = audit.get("phase")
+        if audit.get("status") == "complete" and phase not in (
+                "executed_exact", "no_candidates"):
+            inconsistent.append(
+                "retention_audit_status_phase_incoherent:"
+                f"{phase}")
+        if audit.get("ok") is not (audit.get("status") == "complete"):
+            inconsistent.append("retention_audit_ok_incoherent")
+        raw_remaining = audit.get("remaining_bundle_hashes")
+        if isinstance(raw_remaining, list) and all(
+                isinstance(h, str) and _HEX64.match(h)
+                for h in raw_remaining):
+            remaining = Counter(raw_remaining)
+        else:
+            inconsistent.append(
+                "retention_audit_remaining_hashes_invalid")
+        if plan is not None:
+            if audit.get("plan_hash") != plan.get("plan_hash"):
+                inconsistent.append(
+                    "retention_audit_plan_hash_mismatch")
+            if planned_at is not None and audited_at is not None \
+                    and audited_at < planned_at:
+                inconsistent.append(
+                    "retention_audit_predates_plan")
+    added_since_audit: list[str] = []
+    if remaining is not None:
+        for bundle_hash in sorted((remaining - current_counter)
+                                  .elements()):
+            inconsistent.append(
+                "retention_audit_remaining_missing_from_current:"
+                f"{bundle_hash}")
+            alert("critical", "remaining_bundle_missing")
+        captured_by_hash = {}
+        for record in records:
+            bundle_hash = record["verdict"].get("bundle_hash")
+            if isinstance(bundle_hash, str):
+                captured_by_hash.setdefault(
+                    bundle_hash, []).append(record["captured"])
+        for bundle_hash in sorted((current_counter - remaining)
+                                  .elements()):
+            added_since_audit.append(bundle_hash)
+            times = captured_by_hash.get(bundle_hash) or []
+            if audited_at is not None and any(
+                    t is not None
+                    and (t - audited_at).total_seconds() <= 60
+                    for t in times):
+                inconsistent.append(
+                    "bundle_predates_audit_not_in_remaining:"
+                    f"{bundle_hash}")
+
+    # Recompute the chain where the inputs allow it; name the
+    # owed input where they do not.  Never trust a receipt that
+    # could have been recomputed but was not.
+    recompute_status = "not_supplied"
+    audit_verified_complete = False
+    if audit is not None and plan is not None:
+        if before_bundles is None:
+            recompute_status = "owed_before_archive"
+            blocked.append(
+                "retention_audit_recompute_owed_before_archive")
+            owed.append("before_archive_owed")
+            alert("critical", "retention_chain_recompute_owed")
+        elif remaining is None:
+            recompute_status = "owed_remaining_hashes"
+        else:
+            # Audit-time subset of the current archive, selected
+            # by the audit's remaining hashes with multiplicity.
+            wanted = Counter(remaining)
+            audit_time_bundles = []
+            for record in records:
+                bundle_hash = record["verdict"].get("bundle_hash")
+                if wanted.get(bundle_hash, 0) > 0:
+                    audit_time_bundles.append(record["bundle"])
+                    wanted[bundle_hash] -= 1
+            effective_audit_index = audit_index
+            if effective_audit_index is None \
+                    and not added_since_audit:
+                effective_audit_index = index
+            if effective_audit_index is None:
+                recompute_status = "owed_audit_index"
+                blocked.append(
+                    "retention_audit_recompute_owed_audit_index")
+                owed.append("audit_index_owed")
+                alert("critical", "retention_chain_recompute_owed")
+            else:
+                verdict = verify_retention_audit(
+                    audit, plan, before_bundles, audit_time_bundles,
+                    before_index=before_index,
+                    current_index=effective_audit_index, now=now,
+                    identity_key=identity_key)
+                recompute_status = f"verified_{verdict['status']}"
+                audit_verified_complete = \
+                    verdict["status"] == "complete"
+                for finding in verdict["inconsistent_findings"]:
+                    inconsistent.append(
+                        f"retention_audit_verify:{finding}")
+                if verdict["status"] == "blocked":
+                    for finding in verdict["blocked_findings"]:
+                        blocked.append(
+                            f"retention_audit_verify:{finding}")
+                    alert("critical", "retention_chain_blocked")
+    elif plan is not None:
+        if before_bundles is None:
+            recompute_status = "owed_before_archive"
+            blocked.append(
+                "retention_plan_recompute_owed_before_archive")
+            owed.append("before_archive_owed")
+            alert("critical", "retention_chain_recompute_owed")
+        else:
+            verdict = verify_retention_plan(
+                plan, before_bundles, index=before_index, now=now,
+                identity_key=identity_key)
+            recompute_status = f"plan_verified_{verdict['status']}"
+            for finding in verdict["inconsistent_findings"]:
+                inconsistent.append(
+                    f"retention_plan_verify:{finding}")
+            if verdict["status"] == "blocked":
+                for finding in verdict["blocked_findings"]:
+                    blocked.append(
+                        f"retention_plan_verify:{finding}")
+                alert("critical", "retention_chain_blocked")
+    elif audit is not None:
+        recompute_status = "owed_retention_plan"
+        blocked.append("retention_audit_recompute_owed_plan")
+        owed.append("retention_plan_owed")
+        alert("critical", "retention_chain_recompute_owed")
+
+    # Before-archive capture times, for explained-gap evidence.
+    before_records = []
+    if before_bundles is not None:
+        before_records = _verify_all(
+            before_bundles, identity_key=identity_key, audit_now=now)
+    pruned_hashes = set()
+    if audit is not None and isinstance(
+            audit.get("observed_pruned_bundle_hashes"), list):
+        pruned_hashes = {
+            h for h in audit["observed_pruned_bundle_hashes"]
+            if isinstance(h, str)}
+
+    # --- Cadence and gaps. ---
+    timed = [r for r in records if r["captured"] is not None]
+    expected = policy["expected_cadence_seconds"]
+    max_gap = policy["max_gap_seconds"]
+    late_threshold = expected + expected // 2
+    gaps = []
+    for earlier, later in zip(timed, timed[1:]):
+        seconds = int((later["captured"] - earlier["captured"])
+                      .total_seconds())
+        interior = sorted(
+            r["captured"] for r in before_records
+            if r["captured"] is not None
+            and earlier["captured"] < r["captured"]
+            < later["captured"]
+            and r["verdict"].get("bundle_hash") in pruned_hashes)
+        explained = False
+        max_subgap = None
+        if interior:
+            points = [earlier["captured"], *interior,
+                      later["captured"]]
+            max_subgap = max(
+                int((b - a).total_seconds())
+                for a, b in zip(points, points[1:]))
+            explained = bool(
+                audit_verified_complete
+                and seconds > max_gap
+                and max_subgap <= max_gap)
+        if seconds > max_gap and explained:
+            classification = "explained_by_retention_prune"
+        elif seconds > max_gap:
+            classification = "exceeded"
+        elif seconds > late_threshold:
+            classification = "late"
+        else:
+            classification = "ok"
+        missing = max(0, (seconds + expected // 2) // expected - 1)
+        gaps.append({
+            "from_sequence": earlier["sequence"],
+            "to_sequence": later["sequence"],
+            "seconds": seconds,
+            "classification": classification,
+            "estimated_missing_captures": missing,
+            "pruned_captures_inside": len(interior),
+            "max_subgap_seconds": max_subgap,
+            "explained_by_retention_prune": explained})
+        pair = (earlier["sequence"], later["sequence"])
+        if classification == "exceeded":
+            blocked.append(
+                f"capture_gap_exceeded:entry_{pair[0]}"
+                f"->entry_{pair[1]}:{seconds}s>{max_gap}s")
+            owed.append("capture_gap_explanation_owed")
+            alert("critical", "capture_gap_exceeded", pair, seconds)
+        elif classification == "late":
+            warnings.append(
+                f"capture_gap_late:entry_{pair[0]}"
+                f"->entry_{pair[1]}:{seconds}s")
+            alert("warning", "capture_gap_late", pair, seconds)
+        elif classification == "explained_by_retention_prune":
+            warnings.append(
+                f"capture_gap_explained_by_retention_prune:"
+                f"entry_{pair[0]}->entry_{pair[1]}:{seconds}s")
+            alert("info", "capture_gap_explained_by_prune",
+                  pair, seconds)
+    gap_seconds = [g["seconds"] for g in gaps]
+
+    # --- Staleness and the digest-only alert plan. ---
+    last_captured = timed[-1]["captured"] if timed else None
+    first_captured = timed[0]["captured"] if timed else None
+    age = int((now - last_captured).total_seconds()) \
+        if last_captured is not None else None
+    stale_after = policy["stale_after_seconds"]
+    if age is None:
+        staleness_status = "no_timed_capture"
+        blocked.append("no_timed_capture_staleness_unknown")
+        alert("critical", "no_timed_capture")
+    elif age > stale_after:
+        staleness_status = "stale"
+        blocked.append(
+            f"capture_stale:last_capture_age_{age}s"
+            f">{stale_after}s")
+        owed.append("fresh_host_capture_owed")
+        alert("critical", "capture_stale",
+              (timed[-1]["sequence"],), age)
+    elif age > expected:
+        staleness_status = "late"
+        warnings.append(
+            f"capture_late:last_capture_age_{age}s>{expected}s")
+        alert("warning", "capture_late",
+              (timed[-1]["sequence"],), age)
+    else:
+        staleness_status = "fresh"
+
+    # --- Identity drift, located by sequence. ---
+    identity = {}
+    for environment in sorted({r["environment"] for r in records
+                               if isinstance(r["environment"], str)}):
+        scoped = [r for r in records
+                  if r["environment"] == environment]
+        login_changes = _transitions(scoped, "login_hmac")
+        server_changes = _transitions(scoped, "server_hmac")
+        identity[environment] = {
+            "bundles": len(scoped),
+            "distinct_login_hmacs": len(
+                {r["login_hmac"] for r in scoped if r["login_hmac"]}),
+            "distinct_server_hmacs": len(
+                {r["server_hmac"] for r in scoped
+                 if r["server_hmac"]}),
+            "login_transitions": login_changes,
+            "server_transitions": server_changes}
+        for change in login_changes:
+            blocked.append(
+                "account_identity_drift:"
+                f"{environment}:entry_{change['from_sequence']}"
+                f"->entry_{change['to_sequence']}")
+            alert("critical", "account_identity_drift",
+                  (change["from_sequence"], change["to_sequence"]))
+        for change in server_changes:
+            blocked.append(
+                "server_identity_drift:"
+                f"{environment}:entry_{change['from_sequence']}"
+                f"->entry_{change['to_sequence']}")
+            alert("critical", "server_identity_drift",
+                  (change["from_sequence"], change["to_sequence"]))
+    symbol_changes = _transitions(records, "symbol")
+    symbol_bases = sorted({base for base in
+                           (_symbol_base(r["symbol"])
+                            for r in records) if base})
+    symbol_variants = sorted({r["symbol"] for r in records
+                              if isinstance(r["symbol"], str)})
+    if len(symbol_bases) > 1:
+        blocked.append(
+            "symbol_base_drift:" + ",".join(symbol_bases))
+        alert("critical", "symbol_base_drift")
+    elif len(symbol_variants) > 1:
+        if policy["allow_symbol_variant_change"]:
+            warnings.append(
+                "symbol_variant_changed_allowed:"
+                + ",".join(symbol_variants))
+            alert("warning", "symbol_variant_changed")
+        else:
+            blocked.append(
+                "symbol_variant_drift:"
+                + ",".join(symbol_variants))
+            alert("critical", "symbol_variant_drift")
+
+    # --- Demo-to-real chronology continuity. ---
+    first_demo = next(
+        (r for r in records
+         if r["verdict"]["status"] == "complete"
+         and r["proof_level"] == "live_terminal"
+         and r["environment"] == "demo"), None)
+    first_real = next(
+        (r for r in records
+         if r["proof_level"] == "live_terminal"
+         and r["environment"] == "real"), None)
+    demo_first_satisfied = True
+    if first_real is not None:
+        demo_first_satisfied = bool(
+            first_demo is not None
+            and first_demo["captured"] is not None
+            and first_real["captured"] is not None
+            and first_demo["captured"] < first_real["captured"]
+            and first_real["demo_used_sequence"] is not None)
+        if not demo_first_satisfied:
+            blocked.append(
+                "demo_before_first_real_continuity_broken:"
+                f"entry_{first_real['sequence']}")
+            owed.append("live_demo_capture_owed")
+            alert("critical", "demo_before_first_real_broken",
+                  (first_real["sequence"],))
+    runs = []
+    for record in records:
+        environment = record["environment"]
+        if runs and runs[-1]["environment"] == environment:
+            runs[-1]["to_sequence"] = record["sequence"]
+            runs[-1]["bundles"] += 1
+        else:
+            runs.append({"environment": environment,
+                         "from_sequence": record["sequence"],
+                         "to_sequence": record["sequence"],
+                         "bundles": 1})
+    proof_downgrades = []
+    seen_live = False
+    for record in records:
+        if record["proof_level"] == "live_terminal" \
+                and record["verdict"]["status"] == "complete":
+            seen_live = True
+        elif seen_live and record["proof_level"] != "live_terminal":
+            proof_downgrades.append(record["sequence"])
+    if proof_downgrades:
+        warnings.append(
+            "proof_level_below_live_after_live:entry_"
+            + ",entry_".join(map(str, proof_downgrades)))
+        alert("warning", "proof_level_downgrade",
+              proof_downgrades)
+
+    inconsistent = sorted(set(inconsistent))
+    blocked = sorted(set(blocked))
+    warnings = sorted(set(warnings))
+    if inconsistent:
+        status = "inconsistent"
+    elif blocked:
+        status = "blocked"
+    else:
+        status = "complete"
+    alerts_sorted = sorted(
+        alerts,
+        key=lambda a: (-_SEVERITY_RANK[a["severity"]], a["code"],
+                       a["sequences"]))
+    highest = max((a["severity"] for a in alerts_sorted),
+                  key=lambda s: _SEVERITY_RANK[s], default="none")
+    audit_chronology = audit.get("chronology") \
+        if audit is not None and isinstance(
+            audit.get("chronology"), dict) else {}
+    audit_index_summary = audit.get("index") \
+        if audit is not None and isinstance(
+            audit.get("index"), dict) else {}
+    receipt = {
+        "schema": SCHEMA,
+        "status": status,
+        "ok": status == "complete",
+        "monitored_at": _iso(now),
+        "policy": policy,
+        "counts": {
+            "bundles": len(records),
+            "timed_bundles": len(timed),
+            "complete_at_capture": archive["complete_at_capture"],
+            "blocked_at_capture": archive["blocked_at_capture"],
+            "inconsistent_at_capture":
+                archive["inconsistent_at_capture"],
+            "gaps": len(gaps),
+            "gaps_ok": sum(1 for g in gaps
+                           if g["classification"] == "ok"),
+            "gaps_late": sum(1 for g in gaps
+                             if g["classification"] == "late"),
+            "gaps_exceeded": sum(
+                1 for g in gaps
+                if g["classification"] == "exceeded"),
+            "gaps_explained_by_retention_prune": sum(
+                1 for g in gaps if g["explained_by_retention_prune"]),
+            "estimated_missing_captures": sum(
+                g["estimated_missing_captures"] for g in gaps
+                if g["classification"] in ("late", "exceeded")),
+            "added_since_retention_audit": len(added_since_audit),
+            "alerts": len(alerts_sorted),
+        },
+        "timeline": {
+            "first_captured_at": _iso(first_captured),
+            "last_captured_at": _iso(last_captured),
+            "span_seconds": int(
+                (last_captured - first_captured).total_seconds())
+            if first_captured is not None
+            and last_captured is not None else None,
+            "environments": archive["environments"],
+            "proof_levels": archive["proof_levels"],
+            "environment_runs": runs,
+        },
+        "cadence": {
+            "expected_cadence_seconds": expected,
+            "max_gap_seconds": max_gap,
+            "late_threshold_seconds": late_threshold,
+            "min_gap_seconds": min(gap_seconds)
+            if gap_seconds else None,
+            "max_gap_observed_seconds": max(gap_seconds)
+            if gap_seconds else None,
+            "median_gap_seconds": int(statistics.median(gap_seconds))
+            if gap_seconds else None,
+            "mean_gap_seconds": int(statistics.fmean(gap_seconds))
+            if gap_seconds else None,
+            "gaps": gaps,
+        },
+        "staleness": {
+            "status": staleness_status,
+            "last_capture_age_seconds": age,
+            "stale_after_seconds": stale_after,
+            "next_expected_capture_at": _iso(
+                last_captured + timedelta(seconds=expected))
+            if last_captured is not None else None,
+            "stale_deadline_at": _iso(
+                last_captured + timedelta(seconds=stale_after))
+            if last_captured is not None else None,
+            "overdue_seconds": max(0, age - expected)
+            if age is not None else None,
+        },
+        "identity": {
+            "environments": identity,
+            "symbol_bases": symbol_bases,
+            "symbol_variants": symbol_variants,
+            "symbol_transitions": symbol_changes,
+        },
+        "chronology": {
+            "demo_first_required": first_real is not None,
+            "demo_first_satisfied": demo_first_satisfied,
+            "first_complete_live_demo_sequence":
+                first_demo["sequence"] if first_demo else None,
+            "first_real_live_sequence":
+                first_real["sequence"] if first_real else None,
+            "demo_to_real_delta_seconds": int(
+                (first_real["captured"]
+                 - first_demo["captured"]).total_seconds())
+            if first_demo is not None and first_real is not None
+            and first_demo["captured"] is not None
+            and first_real["captured"] is not None else None,
+            "demo_bundles_before_first_real": sum(
+                1 for r in records
+                if first_real is not None
+                and r["sequence"] < first_real["sequence"]
+                and r["environment"] == "demo"),
+            "proof_downgrade_sequences": proof_downgrades,
+        },
+        "retention_chain": {
+            "plan_present": plan is not None,
+            "plan_hash": plan.get("plan_hash")
+            if plan is not None and isinstance(
+                plan.get("plan_hash"), str) else None,
+            "plan_status": plan.get("status")
+            if plan is not None and isinstance(
+                plan.get("status"), str) else None,
+            "planned_at": _iso(planned_at),
+            "audit_present": audit is not None,
+            "audit_hash": audit.get("audit_hash")
+            if audit is not None and isinstance(
+                audit.get("audit_hash"), str) else None,
+            "audit_status": audit.get("status")
+            if audit is not None and isinstance(
+                audit.get("status"), str) else None,
+            "audit_phase": audit.get("phase")
+            if audit is not None and isinstance(
+                audit.get("phase"), str) else None,
+            "audited_at": _iso(audited_at),
+            "before_archive_present": before_bundles is not None,
+            "before_index_present": before_index is not None,
+            "audit_index_present": audit_index is not None,
+            "recompute_status": recompute_status,
+            "plan_audit_hash_agree": bool(
+                plan is not None and audit is not None
+                and audit.get("plan_hash") == plan.get("plan_hash"))
+            if plan is not None and audit is not None else None,
+            "remaining_all_present": bool(
+                remaining is not None
+                and not (remaining - current_counter))
+            if remaining is not None else None,
+            "added_since_audit_bundle_hashes":
+                sorted(added_since_audit),
+            "chronology_preserved_post_prune":
+                audit_chronology.get("preserved_post_prune")
+                if isinstance(audit_chronology.get(
+                    "preserved_post_prune"), bool) else None,
+            "index_rebuild_verified":
+                audit_index_summary.get("rebuild_verified")
+                if isinstance(audit_index_summary.get(
+                    "rebuild_verified"), bool) else None,
+        },
+        "archive": {
+            "status": archive["status"],
+            "verdict_hash": archive["verdict_hash"],
+            "index": archive["index"],
+            "demo_first": archive["demo_first"],
+            "findings": archive["findings"],
+        },
+        "alert_plan": {
+            "digest_only": True,
+            "channel": "local_digest_only",
+            "external_send": False,
+            "sent": False,
+            "highest_severity": highest,
+            "alert_count": len(alerts_sorted),
+            "alerts": alerts_sorted,
+            "next_expected_capture_at": _iso(
+                last_captured + timedelta(seconds=expected))
+            if last_captured is not None else None,
+            "stale_deadline_at": _iso(
+                last_captured + timedelta(seconds=stale_after))
+            if last_captured is not None else None,
+        },
+        "findings": sorted(set(inconsistent + blocked)),
+        "inconsistent_findings": inconsistent,
+        "blocked_findings": blocked,
+        "warnings": warnings,
+        "owed": sorted(set(owed)),
+        "deleted": False,
+        "execution": {
+            "deleted": False,
+            "executed": False,
+            "sent": False,
+            "external_send": False,
+            "refusal": "continuity_monitor_never_deletes_or_sends",
+        },
+        "honesty_bound": _HONESTY,
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    receipt["continuity_hash"] = _hash(receipt)
+    return receipt
+
+
+def verify_continuity(receipt, bundles, *, index=None,
+                      retention_plan=None, retention_audit=None,
+                      before_bundles=None, before_index=None,
+                      audit_index=None, now=None, policy=None,
+                      identity_key=None) -> dict:
+    """Recompute a continuity receipt; compare exact, never upgrade.
+
+    Recomputation happens at the receipt's own ``monitored_at``
+    (a caller ``now`` only bounds future-dating).  ``policy``
+    defaults to the receipt's declared policy, so a supplied
+    policy that differs surfaces as a mismatch.  A matching
+    blocked or inconsistent receipt verifies as exactly that --
+    authentic, not complete.  Any divergence is inconsistent by
+    name, including a re-hashed promotion to complete, a forged
+    explained-gap claim, an alert-sent claim, and deleted/live/
+    promotion claims.
+    """
+    inconsistent: list[str] = []
+    if not isinstance(receipt, dict):
+        inconsistent.append("receipt_not_object")
+        receipt = {}
+    scan: list[str] = []
+    _scan_index(receipt, "receipt", 0, [0], scan)
+    inconsistent += [f.replace("index", "receipt", 1) for f in scan]
+    if set(receipt) != _RECEIPT_KEYS:
+        inconsistent.append("receipt_keys_mismatch")
+    if receipt.get("schema") != SCHEMA:
+        inconsistent.append("receipt_schema_mismatch")
+    if receipt.get("deleted") is not False:
+        inconsistent.append("receipt_deleted_claimed")
+    execution = receipt.get("execution")
+    if not isinstance(execution, dict) \
+            or execution.get("deleted") is not False \
+            or execution.get("executed") is not False:
+        inconsistent.append("receipt_execution_claimed")
+    elif execution.get("sent") is not False \
+            or execution.get("external_send") is not False:
+        inconsistent.append("receipt_alert_send_claimed")
+    alert_plan = receipt.get("alert_plan") \
+        if isinstance(receipt.get("alert_plan"), dict) else {}
+    if alert_plan.get("digest_only") is not True \
+            or alert_plan.get("external_send") is not False \
+            or alert_plan.get("sent") is not False:
+        inconsistent.append("receipt_alert_plan_send_claimed")
+    if receipt.get("live_allowed") is not False:
+        inconsistent.append("receipt_live_allowed_claimed")
+    if receipt.get("promotion_authorized") is not False:
+        inconsistent.append("receipt_promotion_claimed")
+    body = {k: v for k, v in receipt.items()
+            if k != "continuity_hash"}
+    if not isinstance(receipt.get("continuity_hash"), str) \
+            or not _HEX64.match(receipt["continuity_hash"]) \
+            or receipt["continuity_hash"] != _hash(body):
+        inconsistent.append("continuity_hash_mismatch")
+
+    monitored_at = _parse_time(receipt.get("monitored_at"))
+    recomputed = None
+    if monitored_at is None:
+        inconsistent.append("receipt_monitored_at_invalid")
+    else:
+        if now is not None:
+            if now.tzinfo is None:
+                raise ValueError("now must be timezone-aware")
+            if (monitored_at - now).total_seconds() > 60:
+                inconsistent.append("receipt_monitored_in_future")
+        try:
+            recomputed = monitor_continuity(
+                bundles, index=index,
+                retention_plan=retention_plan,
+                retention_audit=retention_audit,
+                before_bundles=before_bundles,
+                before_index=before_index,
+                audit_index=audit_index, now=monitored_at,
+                policy=policy if policy is not None
+                else receipt.get("policy"),
+                identity_key=identity_key)
+        except ValueError as exc:
+            inconsistent.append(f"receipt_policy_invalid:{exc}")
+    blocked: list[str] = []
+    if recomputed is not None:
+        for key in sorted(_RECEIPT_KEYS - {"continuity_hash"}):
+            if receipt.get(key) != recomputed[key]:
+                inconsistent.append(f"receipt_{key}_mismatch")
+        if receipt.get("status") == "complete" \
+                and recomputed["status"] != "complete":
+            inconsistent.append(
+                "continuity_status_promoted_to_complete_over_"
+                f"{recomputed['status']}")
+        claimed_gaps = (receipt.get("cadence") or {}).get("gaps") \
+            if isinstance(receipt.get("cadence"), dict) else None
+        if isinstance(claimed_gaps, list) and any(
+                isinstance(g, dict)
+                and g.get("explained_by_retention_prune") is True
+                for g in claimed_gaps) and not any(
+                g["explained_by_retention_prune"]
+                for g in recomputed["cadence"]["gaps"]):
+            inconsistent.append("explained_gap_claim_forged")
+        if not inconsistent and recomputed["status"] != "complete":
+            blocked.append(
+                f"receipt_authentic_but_{recomputed['status']}")
+            blocked += recomputed["blocked_findings"]
+            inconsistent += recomputed["inconsistent_findings"]
+    inconsistent = sorted(set(inconsistent))
+    blocked = sorted(set(blocked))
+    if inconsistent:
+        status = "inconsistent"
+    elif blocked:
+        status = "blocked"
+    else:
+        status = "complete"
+    verdict = {
+        "schema": VERIFY_SCHEMA,
+        "status": status,
+        "ok": status == "complete",
+        "continuity_hash": receipt.get("continuity_hash")
+        if isinstance(receipt.get("continuity_hash"), str) else None,
+        "recomputed_continuity_hash":
+            recomputed["continuity_hash"] if recomputed else None,
+        "receipt_status": recomputed["status"]
+        if recomputed else None,
+        "highest_severity": recomputed["alert_plan"]
+        ["highest_severity"] if recomputed else None,
+        "findings": sorted(set(inconsistent + blocked)),
+        "inconsistent_findings": inconsistent,
+        "blocked_findings": blocked,
+        "deleted": False,
+        "sent": False,
+        "external_send": False,
+        "honesty_bound": _HONESTY,
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    verdict["verdict_hash"] = _hash(verdict)
+    return verdict
