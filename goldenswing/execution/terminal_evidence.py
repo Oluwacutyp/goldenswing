@@ -17,8 +17,11 @@ terminal snapshot and binds it into a manifest:
 
 Honesty bound (Striker Breaker, PR #9): the manifest hash is an
 unkeyed SHA-256 checksum and ``source`` is self-declared -- nothing
-in this repo captures a snapshot from a real terminal yet, so a
-hand-written snapshot can classify ``live_terminal`` by construction.
+a hand-written snapshot can classify ``live_terminal`` by
+construction.  ``terminal_snapshot.py`` is now the capture producer
+(read-only, attach-only; injected fakes can only rehearse), but
+until it runs against a real demo/real terminal on a Windows host
+and that manifest is kept, live capture remains unproven.
 ``verify_manifest`` therefore proves *internal consistency and
 freshness* (required fields, proof-vs-source/findings/connected/
 environment agreement, spec ranges, tick bound + fresh, age at
