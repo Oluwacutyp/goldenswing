@@ -26,9 +26,12 @@ from test_terminal_health_alert_delivery import KEY
 from test_terminal_health_alert_delivery_watch_delivery import (
     FakeSender, SENDER)
 from test_terminal_health_alert_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery import (
-    DELIVER_NOW8, ack_for8, audit8, deliver8, escalate_watch8,
-    fixture_watch8, none_watch8, page_watch8,
-    suppression_watch8)
+    DELIVER_NOW9 as DELIVER_NOW8, ack_for9 as ack_for8,
+    audit9 as audit8, deliver9 as deliver8,
+    escalate_watch9 as escalate_watch8,
+    fixture_watch9 as fixture_watch8,
+    none_watch9 as none_watch8, page_watch9 as page_watch8,
+    suppression_watch9 as suppression_watch8)
 from goldenswing.execution.terminal_health_alert_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery import (
     build_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_record)
 from goldenswing.execution.terminal_health_alert_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch import (
