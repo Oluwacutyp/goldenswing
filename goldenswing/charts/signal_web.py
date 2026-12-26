@@ -107,9 +107,12 @@ import re
 import stat as _stat
 import time as _time
 import unicodedata
+from collections import ChainMap as _ChainMap15
+from collections import deque as _deque15
 from datetime import datetime, timezone
 from itertools import islice, pairwise
 from pathlib import Path
+from types import MappingProxyType as _MappingProxy15
 
 import pandas as pd
 
@@ -1333,6 +1336,8 @@ def _dissent14(text, exclude=(), depth=0, words=None):
     if depth > 2:
         return False
     raw = str.__str__(text)[:1024]
+    if _dissent15(raw, exclude, depth, words):
+        return True
     if words is None:
         words = re.findall(
             r"[a-z]+", _fold13(raw)) \
@@ -1406,6 +1411,8 @@ def _secret14(text):
     dob/address shapes, [at]-email, spelled digits and
     encoded secret words leak the same as the plain form."""
     raw = str.__str__(text)
+    if _secret15(raw):
+        return True
     _low14 = raw.casefold()
     if not any(c.isdigit() for c in raw) and not any(
             c in raw for c in "&+\\.-/[]()") and not any(
@@ -1479,9 +1486,312 @@ def _object_record14(node):
             globals().get("_restore_ticker_vocab")
         if _restore14 is not None:
             _restore14()
+    record.update(_descriptor_record15(node))
     return record or None
 
 
+
+
+
+# --- Round15 (web15b): chunked/NATO/braille dissent, forged
+# authority twins, container/descriptor stored dissent and
+# bare pass/pwd dress.  One shape, seam-local per surface.
+_B64DEC15 = base64.b64decode
+_B32DEC15 = base64.b32decode
+_B32HEXDEC15 = base64.b32hexdecode
+_SEPS15 = ("_", ".", "/", ":", ";", "|")
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j",
+    "juliet": "j", "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_FORGED_PRE15 = frozenset({
+    "official", "verified", "genuine", "actual"})
+_FORGED_SUF15 = frozenset({
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo"})
+_FORGED15 = frozenset(
+    f"{_p}_{_s}" for _p in _FORGED_PRE15
+    for _s in _FORGED_SUF15) | frozenset(
+    f"{_s}_{_p}" for _p in _FORGED_PRE15
+    for _s in _FORGED_SUF15)
+_FORGED_JOIN15 = frozenset(
+    _p + _s for _p in _FORGED_PRE15 for _s in _FORGED_SUF15)
+_FORGED15_RE = re.compile(
+    r"\b(?:official|verified|genuine|actual)[_ ]"
+    r"(?:connected|healthy|ok|filled|confirmed|demo)"
+    r"\b(?![_a-z0-9])"
+    r"|\b(?:connected|healthy|ok|filled|confirmed|demo)"
+    r"[_ ](?:official|verified|genuine|actual)"
+    r"\b(?![_a-z0-9])")
+_PASS15_RE = re.compile(
+    r"(?<![a-z])(?:pass|pwd)\s*[./:;|]\s*$"
+    r"|(?<![a-z])(?:pass|pwd)[./:;|](?!fail\b)[a-z0-9]"
+    r"|(?<![a-z])(?:pass|pwd)\s*[./:;|]\s+"
+    r"[a-z0-9]*\d[a-z0-9]*\b"
+    r"|(?<![a-z])(?:pass(?:_rate)?|pwd(?:_index)?)"
+    r"\s*[:=]\s*(?!\d+(?:\.\d+)?%?(?:\s|$))[\w]"
+    r"|(?<![a-z])(?:pass_rate|pwd_index)\s+"
+    r"(?!\d+(?:\.\d+)?%?(?:\s|$))[a-z0-9]*\d"
+    r"|(?<![a-z])pass\s+(?:is\s+)?[a-z0-9]*\d[a-z0-9]*\b"
+    r"|(?<![a-z])pwd\s+(?:is\s+)?[a-z0-9]"
+    r"|(?:^|\s)pwd\s*$")
+
+
+def _decoded15(text, words=None):
+    """Chunked/NATO/braille spellings (web15b): a dissent
+    seamed by _ . / : ; | inside base64/hex/base32/
+    base32hex, spelled in NATO alfa/whisky words or in
+    separated braille cells decodes to the record it
+    hides.  Honest dress decodes to honest words."""
+    raw = str.__str__(text)[:1024]
+    out = []
+    if not raw.isascii():
+        cells = [c for c in raw if "⠀" <= c <= "⣿"]
+        if len(cells) >= 3:
+            out.append("".join(
+                " " if c == "⠀" else _BRAILLE15.get(c, "")
+                for c in cells))
+    if words is None:
+        words = re.findall(r"[a-z]+", raw.casefold())
+    if len(words) >= 3:
+        run = []
+        i = 0
+        while i < len(words):
+            word = words[i]
+            if word == "x" and i + 1 < len(words) \
+                    and words[i + 1] == "ray":
+                run.append("x")
+                i += 2
+                continue
+            letter = _NATO15.get(word)
+            if letter is None:
+                if len(run) >= 3:
+                    out.append("".join(run))
+                run = []
+            else:
+                run.append(letter)
+            i += 1
+        if len(run) >= 3:
+            out.append("".join(run))
+    for tok in words:
+        if len(tok) < 16:
+            continue
+        # Concatenated NATO words segment whole or not
+        # at all; a partial segmentation is honest prose.
+        reach = {0: ""}
+        for pos in range(len(tok)):
+            if pos not in reach:
+                continue
+            for word, letter in _NATO15.items():
+                if tok.startswith(word, pos):
+                    reach[pos + len(word)] = \
+                        reach[pos] + letter
+        if len(tok) in reach and len(reach[len(tok)]) >= 4:
+            out.append(reach[len(tok)])
+    if any(sep in raw for sep in _SEPS15):
+        for raw_tok in raw.split():
+            tok = raw_tok.strip(",()[]{}<>\"'")
+            if not any(sep in tok for sep in _SEPS15):
+                continue
+            parts = re.split(r"[_.:/;|]", tok)
+            if len(parts) < 3 or any(
+                    not p or len(p) > 8 or not re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", p) for p in parts):
+                continue
+            width = len(parts[0])
+            if width < 2 or any(
+                    len(p) != width for p in parts[1:-1]) \
+                    or len(parts[-1]) > width:
+                continue
+            joined = "".join(parts)
+            if len(joined) < 8:
+                continue
+            decoded = []
+            if len(joined) % 2 == 0 and re.fullmatch(
+                    r"[0-9a-fA-F]+", joined) and any(
+                    c.isdigit() for c in joined) and any(
+                    c.isalpha() for c in joined):
+                try:
+                    decoded.append(bytes.fromhex(joined))
+                except ValueError:
+                    pass
+            if re.fullmatch(r"[A-Za-z0-9+/=]+", joined) and (
+                    "=" in joined or any(
+                        c.isdigit() for c in joined) or (
+                        any(c.isupper() for c in joined)
+                        and any(c.islower() for c in joined))):
+                try:
+                    decoded.append(_B64DEC15(
+                        joined + "=" * (-len(joined) % 4)))
+                except Exception:  # noqa: BLE001, S110
+                    pass
+            upper = joined.upper()
+            if re.fullmatch(r"[A-Z2-7]+={0,6}", upper) and (
+                    "=" in joined or any(
+                        c.isdigit() for c in joined) or any(
+                        c.isupper() for c in joined)):
+                try:
+                    decoded.append(_B32DEC15(
+                        upper + "=" * (-len(upper) % 8)))
+                except Exception:  # noqa: BLE001, S110
+                    pass
+            if re.fullmatch(r"[0-9A-V]+={0,6}", upper) and (
+                    "=" in joined or any(
+                        c.isdigit() for c in joined) or any(
+                        c.isupper() for c in joined)):
+                try:
+                    decoded.append(_B32HEXDEC15(
+                        upper + "=" * (-len(upper) % 8)))
+                except Exception:  # noqa: BLE001, S110
+                    pass
+            for raw_bytes in decoded:
+                try:
+                    word = raw_bytes.decode("ascii")
+                except UnicodeDecodeError:
+                    continue
+                if len(word) >= 3 and word.isprintable():
+                    out.append(word)
+    return [d for d in out if d and d != raw]
+
+
+def _dissent15(text, exclude=(), depth=0, words=None):
+    if depth > 2:
+        return False
+    raw = str.__str__(text)[:1024]
+    low = raw.casefold()
+    if any(p in low for p in _FORGED_PRE15) and (
+            _FORGED15_RE.search(low) or any(
+                w in _FORGED_JOIN15
+                for w in re.findall(r"[a-z]+", low))):
+        return True
+    if ("pass" in low or "pwd" in low) and \
+            _PASS15_RE.search(low):
+        return True
+    for decoded in _decoded15(raw, words):
+        words_d = re.findall(
+            r"[a-z0-9]+", _fold13(decoded))
+        if words_d and "_".join(words_d) in _REFUSAL13:
+            return True
+        if "".join(words_d) in _SQUASH13:
+            return True
+        if set(words_d) & _SECRET_WORDS14:
+            return True
+        if _PASS15_RE.search(decoded.casefold()):
+            return True
+        if _assignment13(_fold13(decoded), _folded=True):
+            return True
+        if _phrase13(words_d, exclude):
+            return True
+        if _dissent_text13(decoded, exclude, depth + 1):
+            return True
+    return False
+
+
+def _secret15(text):
+    """Bare pass/pwd dress (web15b): pass.<value>,
+    pwd|<value> and pass_rate=<secret> leak the same as
+    the plain label; honest pass_rate=0.87 / pwd_index=3
+    telemetry is a number, not a secret."""
+    raw = str.__str__(text)[:1024]
+    low = raw.casefold()
+    if ("pass" in low or "pwd" in low) and \
+            _PASS15_RE.search(low):
+        return True
+    for decoded in _decoded15(raw):
+        words = set(re.findall(
+            r"[a-z]+", _fold13(decoded)))
+        if words & _SECRET_WORDS14 or \
+                _SECRET14_RE.search(decoded) or \
+                _SECRET13_RE.search(decoded) or \
+                _PASS15_RE.search(decoded.casefold()):
+            return True
+    return False
+
+
+def _exact_frac15(value):
+    """Exact rational of a numeric dress (web15b): a hair
+    under a rule line stays under it, however float64
+    would round it onto the line."""
+    if isinstance(value, bool):
+        return None
+    try:
+        if type(value) is int:
+            return _Fraction14(value)
+        if type(value) is float:
+            return _Fraction14(value) \
+                if math.isfinite(value) else None
+        if type(value) in (_Decimal14, _Fraction14):
+            return _Fraction14(value)
+        if isinstance(value, str):
+            raw = str.__str__(value).strip()
+            if re.fullmatch(
+                    r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+                    r"(?:[eE][+-]?\d+)?", raw):
+                return _Fraction14(_Decimal14(raw))
+    except Exception:  # noqa: BLE001 — unreadable dress
+        return None
+    return None
+
+
+def _descriptor_record15(node):
+    """Descriptor/class-attr stored record (web15b): a
+    property or descriptor beside the claim is read
+    twice — a flip between reads is unreadable dissent,
+    and a tampering read is restored before judging."""
+    record = {}
+    for cls in type(node).__mro__:
+        if cls.__module__ in (
+                "builtins", "collections", "types", "typing",
+                "re", "datetime", "decimal", "fractions",
+                "pathlib", "uuid", "enum", "dataclasses") \
+                or cls.__module__.startswith(
+                    ("numpy", "pandas")):
+            continue
+        for name, value in list(vars(cls).items())[:200]:
+            if name.startswith("_") or name in record:
+                continue
+            is_desc = isinstance(value, property) or (
+                hasattr(type(value), "__get__")
+                and type(value).__name__ not in (
+                    "function", "classmethod",
+                    "staticmethod", "wrapper_descriptor",
+                    "method_descriptor", "getset_descriptor",
+                    "member_descriptor"))
+            if is_desc:
+                reads = []
+                for _ in range(2):
+                    try:
+                        reads.append(getattr(node, name))
+                    except Exception:  # noqa: BLE001
+                        reads.append(None)
+                        record[name] = "no fill"
+                    _restore15 = globals().get(
+                        "_restore_vocab")
+                    if _restore15 is not None:
+                        _restore15()
+                if name in record:
+                    continue
+                try:
+                    same = type(reads[0]) is type(reads[1]) \
+                        and reads[0] == reads[1]
+                except Exception:  # noqa: BLE001
+                    same = False
+                record[name] = reads[0] if same else "no fill"
+            elif value is None or isinstance(value, (
+                    bool, int, float, str, dict, list, tuple,
+                    set, frozenset, _deque15, _ChainMap15,
+                    _MappingProxy15)):
+                record[name] = value
+    return record
 
 
 def _words_of(text):
@@ -1552,6 +1862,11 @@ def _honest_ident_token(tok):
     if not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+", low):
         return False
     parts = low.split("_")
+    if len(parts) == 2 and low in _FORGED15:
+        return False
+    if len(parts) >= 3 and all(
+            part in _NATO15 for part in parts):
+        return False
     if any(len(part) > 16 or sum(
             c.isdigit() for c in part) > 2 for part in parts):
         return False
@@ -1616,7 +1931,8 @@ _TWIN_CANON = {
     # clean gold — the twin was not in the canon.
     "symbol": "symbol", "instrument": "symbol",
     "pair": "symbol", "ticker": "symbol",
-    "close": "close"}
+    "close": "close", "profit_factor": "profit_factor",
+    "pf": "profit_factor"}
 _REFUSAL_WORDS = frozenset({
     "refused", "rejected", "declined", "vetoed", "blocked",
     "denied", "halted", "expired", "ineligible",
@@ -1693,6 +2009,19 @@ def _canon_key(key):
     raw = _canon_raw14(key)
     if not raw:
         return None, False
+    if raw in _FORGED15:
+        return "forged15", True
+    if raw in ("pass", "pwd"):
+        return "secret_key", False
+    _stripped15 = raw
+    for _pre15 in _FORGED_PRE15:
+        if raw.startswith(_pre15 + "_"):
+            _stripped15 = raw[len(_pre15) + 1:]
+            break
+    if _stripped15 in ("pass_rate", "pwd_index"):
+        return "pass15", _stripped15 != raw
+    if raw in ("profit_factor", "pf"):
+        return "profit_factor", raw != "profit_factor"
     if raw in _TWIN_CANON:
         return _TWIN_CANON[raw], False
     toks = [t for t in raw.split("_") if t]
@@ -1732,6 +2061,17 @@ def _twin_dissent(canon, value, exact, is_twin=True):
     Agreeing twins stand."""
     if isinstance(value, str) and _phrase_dissent(value):
         return True
+    if canon == "forged15":
+        return True
+    if canon == "pass15":
+        if isinstance(value, (dict, list, tuple, set,
+                              frozenset, _deque15,
+                              _ChainMap15, _MappingProxy15)):
+            return False
+        return not (
+            value is None or value == ""
+            or value == "<redacted>"
+            or _exact_frac15(value) is not None)
     if canon == "authority":
         return value is not None and value is not False \
             and value != ""
@@ -1822,7 +2162,22 @@ def _twin_dissent(canon, value, exact, is_twin=True):
     if (twin_num < 0) != (exact_num < 0) and \
             twin_num != 0 and exact_num != 0:
         return True
-    if canon in ("win_rate", "r", "total_r"):
+    if canon in ("win_rate", "expectancy", "r", "total_r",
+                 "profit_factor"):
+        # Exact hair (web15b): 1.4999R beside the exact
+        # 1.50R line is under it, not agreeing with it.
+        _line15 = _Fraction14(1, 2) if canon in (
+            "win_rate", "expectancy") else _Fraction14(3, 2)
+        _twin15 = _exact_frac15(value)
+        _exact15 = _exact_frac15(exact)
+        if _twin15 is not None and _exact15 is not None:
+            if (_twin15 < _line15) != (_exact15 < _line15):
+                return True
+        elif (twin_num < float(_line15)) != (
+                exact_num < float(_line15)):
+            return True
+    if canon in ("win_rate", "r", "total_r",
+                 "profit_factor"):
         return abs(twin_num - exact_num) > 0.01
     if canon in ("entry", "stop", "target", "close"):
         return abs(twin_num - exact_num) > max(
@@ -1841,6 +2196,55 @@ def _scan_dissent(node, depth, budget):
     if isinstance(node, (bytes, bytearray)):
         return _phrase_dissent(
             bytes(node).decode("utf-8", "ignore"))
+    if isinstance(node, _deque15):
+        # Stored elements (web15b), never a lying
+        # subclass __iter__; honest contents stand.
+        _count15 = 0
+        try:
+            for _v15 in _deque15.__iter__(node):
+                _count15 += 1
+                if _count15 > 5000 or _scan_dissent(
+                        _v15, depth + 1, budget):
+                    return True
+        except Exception:  # noqa: BLE001 — unreadable
+            return True
+        if type(node) is not _deque15:
+            _desc15 = _descriptor_record15(node)
+            if _desc15 and _scan_dissent(
+                    _desc15, depth + 1, budget):
+                return True
+        return False
+    if isinstance(node, _MappingProxy15):
+        _record15 = {}
+        try:
+            for _k15 in _MappingProxy15.__iter__(node):
+                _record15[_k15] = \
+                    _MappingProxy15.__getitem__(node, _k15)
+                if len(_record15) > 5000:
+                    return True
+        except Exception:  # noqa: BLE001 — unreadable
+            return True
+        return _scan_dissent(_record15, depth + 1, budget)
+    if isinstance(node, _ChainMap15):
+        # Every layer is stored dissent (web15b), even a
+        # shadowed one; a lying maps property never hides
+        # the stored layers in the instance dict.
+        _maps15 = vars(node).get("maps") \
+            if hasattr(node, "__dict__") else None
+        if not isinstance(_maps15, (list, tuple)):
+            return True
+        if any(_scan_dissent(_m15, depth + 1, budget)
+               for _m15 in list(_maps15)[:200]):
+            return True
+        if type(node) is not _ChainMap15:
+            _desc15 = _descriptor_record15(node)
+            # The maps descriptor itself is the container,
+            # already judged by its stored layers.
+            _desc15.pop("maps", None)
+            if _desc15 and _scan_dissent(
+                    _desc15, depth + 1, budget):
+                return True
+        return False
     if isinstance(node, dict):
         items = list(dict.items(node))
         if len(items) > 5000 or (len(items) > 200 and not all(
@@ -1856,7 +2260,9 @@ def _scan_dissent(node, depth, budget):
         _is_candidate = {"entry", "stop", "target", "r"} <= {
             k for k, _v in items if isinstance(k, str)}
         for key, value in items:
-            if isinstance(key, str) and _phrase_dissent(key):
+            if isinstance(key, str) and key not in (
+                    "pass", "pwd", "pass_rate",
+                    "pwd_index") and _phrase_dissent(key):
                 return True
             canon, is_twin = _canon_key(key)
             if canon is not None and not (
@@ -1868,12 +2274,31 @@ def _scan_dissent(node, depth, budget):
                 return True
             if _scan_dissent(value, depth + 1, budget):
                 return True
+        if type(node) is not dict:
+            _desc15 = _descriptor_record15(node)
+            if _desc15 and _scan_dissent(
+                    _desc15, depth + 1, budget):
+                return True
         return False
     if isinstance(node, (list, tuple, set, frozenset)):
-        if len(node) > 5000:
-            return True  # junk flood is unreadable dissent
-        return any(_scan_dissent(v, depth + 1, budget)
-                   for v in node)
+        # Stored elements (web15b), never a lying
+        # subclass __iter__/__len__.
+        _iter15 = (list.__iter__ if isinstance(node, list)
+                   else tuple.__iter__
+                   if isinstance(node, tuple)
+                   else set.__iter__
+                   if isinstance(node, set)
+                   else frozenset.__iter__)
+        for _count15, _v15 in enumerate(_iter15(node), 1):
+            if _count15 > 5000 or _scan_dissent(
+                    _v15, depth + 1, budget):
+                return True
+        if type(node) not in (list, tuple, set, frozenset):
+            _desc15 = _descriptor_record15(node)
+            if _desc15 and _scan_dissent(
+                    _desc15, depth + 1, budget):
+                return True
+        return False
     if hasattr(node, "__next__") and hasattr(node, "__iter__"):
         count = 0
         try:
@@ -1951,10 +2376,16 @@ def _model_dissent(model, _restore=None):
             _canonical = None
         if _canonical is not None and _plain_equal(
                 _evidence[0], _canonical):
-            return _scan_dissent(
+            _result15 = _scan_dissent(
                 {k: v for k, v in _items
                  if k != "evidence"}, 0, [60000])
-    return _scan_dissent(model, 0, [60000])
+            if _restore is not None:
+                _restore()
+            return _result15
+    _result15 = _scan_dissent(model, 0, [60000])
+    if _restore is not None:
+        _restore()
+    return _result15
 
 
 _ASCII_TEXT_TABLE = {
@@ -2168,6 +2599,10 @@ def _safe_text(value, cap=512, _restore=None):
     # Pinned/registry identifiers are names (web12b): mask
     # them for the vocabulary checks, return them whole.
     _original = text
+    if re.fullmatch(
+            r"(?:pass_rate|pwd_index)\s*[:=]\s*"
+            r"\d+(?:\.\d+)?%?", text):
+        return _original
     text = _mask_honest_idents(text) \
         if "_" in text else text
     if _SECRET_TEXT.search(text):
@@ -2311,6 +2746,11 @@ def _ident(value, cap=32, _restore=None):
     if text is not None and _honest_ident_token(text) and \
             not _plain_secret(text):
         return text
+    if text is not None and (
+            text.casefold() in _FORGED15
+            or text.casefold().replace("_", "")
+            in _FORGED_JOIN15):
+        return None
     if text is None or len(text) < 2 or ".." in text \
             or _plain_secret(text) \
             or text.count("/") > 1 \
@@ -2322,6 +2762,9 @@ def _ident(value, cap=32, _restore=None):
         return None
     parts = [p for p in text.upper().replace("_", "-").replace(
         ".", "-").replace("/", "-").split("-") if p]
+    if len(parts) >= 3 and all(
+            p.casefold() in _NATO15 for p in parts):
+        return None
     if set(parts) & {"LIVE", "OPEN", "CLOSED", "STALE", "FRESH",
                      "PASSWORD", "TOKEN", "TAKE", "TAKES", "HOLD",
                      "SIGNALS", "VERDICTS", "APPROVED", "FUNDED",
@@ -5456,7 +5899,7 @@ def build_signal_web_from_export(export_dir, *, out_path,
 # closure; entry points restore through a captured default.
 def _make_vocab_restore():
     _names = (
-        "_PHRASES14", "_CAESAR14", "_ENTITY14", "_MORSE14", "_AUTHORITY14", "_RELAY14", "_SECRET_KEYS14", "_ASSIGN14_RE", "_SECRET14_RE", "_SECRET_WORDS14", "_CAESAR_SECRET14", "_Decimal14", "_Fraction14", "_num14", "_canon_raw14", "_decoded14", "_dissent14", "_secret14", "_object_record14", "_esc", "_fmt", "_fmt_r", "_fmt_pf", "_pct_text", "_share_text", "_ticker_decimals", "_text", "_get", "_plain_seq", "_stamp", "_geometry_ok", "_stamp_epoch", "_r_consistent", "_poison_contradictory_twin", "_bounded_copy", "_ts_of", "_wilder_atr", "_fib_from_swings", "_chart_tf_model", "_frame_of", "_clean_candidate", "_normalized_hub", "_hub_rows", "_outcome_bars", "_group_cards", "_cand_rows", "_reader_section", "_coverage_section", "_reaction_text", "_evidence_model", "_evidence_section", "_num", "_count", "_rows", "_fmt_price", "_export_csv", "_read_export_csv", "_write_page", "build_signal_web_from_export", "_MAX_EXPORT_BYTES", "RSI_PERIOD", "_ASSETS", "_LWC_BUNDLE", 
+        "_decoded15", "_dissent15", "_secret15", "_descriptor_record15", "_exact_frac15", "_NATO15", "_BRAILLE15", "_FORGED15", "_FORGED_JOIN15", "_FORGED_PRE15", "_FORGED_SUF15", "_FORGED15_RE", "_PASS15_RE", "_SEPS15", "_B64DEC15", "_B32DEC15", "_B32HEXDEC15", "_ChainMap15", "_deque15", "_MappingProxy15", "_PHRASES14", "_CAESAR14", "_ENTITY14", "_MORSE14", "_AUTHORITY14", "_RELAY14", "_SECRET_KEYS14", "_ASSIGN14_RE", "_SECRET14_RE", "_SECRET_WORDS14", "_CAESAR_SECRET14", "_Decimal14", "_Fraction14", "_num14", "_canon_raw14", "_decoded14", "_dissent14", "_secret14", "_object_record14", "_esc", "_fmt", "_fmt_r", "_fmt_pf", "_pct_text", "_share_text", "_ticker_decimals", "_text", "_get", "_plain_seq", "_stamp", "_geometry_ok", "_stamp_epoch", "_r_consistent", "_poison_contradictory_twin", "_bounded_copy", "_ts_of", "_wilder_atr", "_fib_from_swings", "_chart_tf_model", "_frame_of", "_clean_candidate", "_normalized_hub", "_hub_rows", "_outcome_bars", "_group_cards", "_cand_rows", "_reader_section", "_coverage_section", "_reaction_text", "_evidence_model", "_evidence_section", "_num", "_count", "_rows", "_fmt_price", "_export_csv", "_read_export_csv", "_write_page", "build_signal_web_from_export", "_MAX_EXPORT_BYTES", "RSI_PERIOD", "_ASSETS", "_LWC_BUNDLE", 
         "_CONFUSE13", "_CONFUSE13_ALT", "_SQUASH13",
         "_SQUASH_PREFIX13", "_REFUSAL13",
               "_DISSENT_BY_FIRST13",
@@ -5498,6 +5941,9 @@ def _make_vocab_restore():
         _value = globals()[_name]
         _frozen[_name] = dict(_value) if isinstance(
             _value, dict) else _value
+    _b64mod15 = base64
+    _b64attrs15 = (base64.b64decode, base64.b32decode,
+                   base64.b32hexdecode)
     _caps = {name: globals()[name] for name in (
         "MAX_CANDIDATES", "MAX_GROUP_ROWS", "MAX_BARS",
         "MAX_FRAME_ROWS")}
@@ -5532,7 +5978,9 @@ def _make_vocab_restore():
     from operator import attrgetter as _ag
     def _fast13(_g, _full=True):
         return (
-            tuple(map(_g.get, _names)) == _orig13
+            (base64.b64decode, base64.b32decode,
+             base64.b32hexdecode) == _b64attrs15
+            and tuple(map(_g.get, _names)) == _orig13
             and all(
                 _g.get(_n) == _v if _full else (
                     isinstance(_g.get(_n), dict)
@@ -5582,6 +6030,8 @@ def _make_vocab_restore():
         for _name, _value in _frozen.items():
             _g[_name] = dict(_value) if isinstance(
                 _value, dict) else _value
+        (_b64mod15.b64decode, _b64mod15.b32decode,
+         _b64mod15.b32hexdecode) = _b64attrs15
         for _name, _cap in _caps.items():
             _cur = _g.get(_name)
             if not isinstance(_cur, (int, float)) or \

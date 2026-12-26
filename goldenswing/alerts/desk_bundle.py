@@ -377,6 +377,255 @@ def _open_dir_chain(out_dir: Path) -> int:
     return fd
 
 
+# --- Round15 (web15c): chunked encoded dissent separators
+# _ . / : ; | inside b64/hex/b32/b32hex, NATO alfa/whisky,
+# separated braille, forged official_/verified_/genuine_/
+# actual_ + connected/healthy/ok/filled/confirmed/demo
+# twins, container stored dissent and bare pass./pwd|
+# dress beside the desk claim.  Honest pass_rate/pwd_index,
+# official_session/actual_volume and negations stand.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "underscore": "_"}
+_BRAILLE15 = str.maketrans(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵⠸",
+    "abcdefghijklmnopqrstuvwxyz_")
+_PHRASES15 = (
+    ("feed", "disconnected"), ("disconnected", "feed"),
+    ("quotes", "frozen"), ("link", "severed"),
+    ("connection", "lost"), ("connection", "dropped"),
+    ("connection", "severed"), ("feed", "down"),
+    ("do", "not", "take"), ("do", "not", "use"),
+    ("do", "not", "mirror"), ("do", "not", "trade"),
+    ("order", "not", "filled"),
+    ("order", "was", "not", "filled"),
+    ("not", "filled"), ("not", "taken"),
+    ("mirror", "off"), ("stand", "down"),
+    ("no", "trade"), ("market", "closed"),
+    ("signal", "expired"), ("already", "filled"),
+    ("entry", "missed"), ("entry", "gone"),
+    ("target", "already", "reached"),
+    ("disconnected",), ("withheld",), ("unfilled",))
+_FORGED15_PRE = ("official", "verified", "genuine", "actual")
+_FORGED15_SUF = ("connected", "healthy", "ok", "filled",
+                 "confirmed", "demo")
+
+
+def _readings15(text, _depth=0):
+    import re as _re15
+    readings = [text.lower()]
+    braille = text.translate(_BRAILLE15)
+    if braille != text:
+        readings.append(braille.lower())
+        readings.append(_re15.sub(
+            r"[^a-z0-9_]+", "", braille.lower()))
+    tokens = _re15.findall(r"[a-z]+", text.lower())
+    run = []
+    for tok in tokens + [""]:
+        if tok in _NATO15:
+            run.append(_NATO15[tok])
+        elif run:
+            if len(run) >= 2:
+                readings.append("".join(run))
+            run = []
+    if _depth < 1:
+        import base64 as _b64_15
+        cands = {_re15.sub(r"[\s_./:;|-]+", "", text.strip())}
+        cands.update(sorted(_re15.findall(
+            r"[A-Za-z0-9+/=_.\-:;|]{8,}", text),
+            key=len, reverse=True)[:8])
+        for cand in cands:
+            core = _re15.sub(
+                r"[\s_./:;|-]+", "", cand).replace("=", "")
+            if len(core) < 8 or len(core) > 512:
+                continue
+            tries = []
+            if _re15.fullmatch(r"[0-9a-fA-F]+", core) \
+                    and len(core) % 2 == 0:
+                tries.append(lambda c=core: bytes.fromhex(c))
+            if _re15.fullmatch(r"[A-Za-z0-9+/]+", core):
+                padded = core + "=" * (-len(core) % 4)
+                tries.append(lambda c=padded:
+                             _b64_15.b64decode(
+                                 c, validate=True))
+            if _re15.fullmatch(r"[A-Z2-7]+", core.upper()):
+                padded = core.upper() + "=" * (
+                    -len(core) % 8)
+                tries.append(lambda c=padded:
+                             _b64_15.b32decode(c))
+            if _re15.fullmatch(r"[0-9A-V]+", core.upper()):
+                padded = core.upper() + "=" * (
+                    -len(core) % 8)
+                tries.append(lambda c=padded:
+                             _b64_15.b32hexdecode(c))
+            for decode in tries:
+                try:
+                    word = decode().decode("ascii")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if word and _re15.fullmatch(
+                        r"[A-Za-z0-9_][A-Za-z0-9_ ]*",
+                        word.strip()):
+                    readings.append(word.lower())
+                    readings.extend(_readings15(
+                        word, _depth + 1))
+    return readings
+
+
+_CACHE15 = {}
+
+
+def _text15_inner(text) -> bool:
+    import re as _re15
+    if not isinstance(text, str) or not text:
+        return False
+    text = str.__str__(text)[:2048]
+    for reading in _readings15(text):
+        tokens = _re15.findall(r"[a-z0-9]+", reading)
+        compact = "".join(tokens)
+        if any(tokens[i] in _FORGED15_PRE
+               and tokens[i + 1] in _FORGED15_SUF
+               for i in range(len(tokens) - 1)) or any(
+                compact.startswith(pre + suf)
+                for pre in _FORGED15_PRE
+                for suf in _FORGED15_SUF):
+            return True
+        if _re15.search(
+                r"(?<![a-z0-9_])(?:pass|pwd)"
+                r"(?![a-z0-9_])\s*(?:[.|/:;=]|\bis\b)\s*\S",
+                reading) or _re15.fullmatch(
+                r"\s*(?:pass|pwd)[.|/:;]?\s*", reading) \
+                or _re15.search(
+                r"\b(?:pass_rate|pwd_index)\s*[:=]\s*"
+                r"(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
+                r"[^\s\"',}()\[\]<>]{4,}", reading):
+            return True
+        for phrase in _PHRASES15:
+            width = len(phrase)
+            for i in range(len(tokens) - width + 1):
+                if tuple(tokens[i:i + width]) != phrase:
+                    continue
+                if phrase[0] not in ("not", "no") and any(
+                        t in ("not", "never", "no")
+                        for t in tokens[max(0, i - 2):i]):
+                    continue
+                return True
+            joined = "".join(phrase)
+            if joined in compact and not any(
+                    neg + joined in compact
+                    for neg in ("not", "never", "no")):
+                return True
+    return False
+
+
+def _text15(text) -> bool:
+    if not isinstance(text, str):
+        return False
+    key = str.__str__(text)[:2048]
+    cached = _CACHE15.get(key)
+    if cached is not None:
+        return cached
+    result = _text15_inner(key)
+    if len(_CACHE15) > 4096:
+        _CACHE15.clear()
+    _CACHE15[key] = result
+    return result
+
+
+def _items15(value):
+    """Stored mapping items: dict/mappingproxy/ChainMap
+    (every map, shadowed rows included), else None."""
+    if isinstance(value, dict):
+        return list(dict.items(value))
+    if type(value).__name__ == "mappingproxy":
+        try:
+            return list(value.items())
+        except Exception:  # noqa: BLE001
+            return []
+    if type(value).__name__ == "ChainMap":
+        items = []
+        for mapping in vars(value).get("maps") or []:
+            sub = _items15(mapping)
+            if sub:
+                items.extend(sub)
+        return items
+    return None
+
+
+def _scan15(value, depth=0, _seen=None, _restore=None):
+    """Stored dissent/forged/pass dress anywhere in a
+    container beside the claim (web15c)."""
+    if depth > 8:
+        return True
+    if isinstance(value, str):
+        return _text15(value)
+    if isinstance(value, (bytes, bytearray)):
+        return _text15(bytes(value).decode(
+            "utf-8", "ignore"))
+    if value is None or isinstance(
+            value, (bool, int, float, complex)):
+        return False
+    if _seen is None:
+        _seen = set()
+    if id(value) in _seen:
+        return False
+    _seen = _seen | {id(value)}
+    items = _items15(value)
+    if items is not None:
+        for key, item in items[:256]:
+            if isinstance(key, str) and _text15(key):
+                return True
+            if _scan15(item, depth + 1, _seen, _restore):
+                return True
+        return False
+    seq = None
+    if type(value).__name__ == "deque":
+        import collections as _coll15
+        seq = list(_coll15.deque.__iter__(value))
+    elif isinstance(value, list):
+        seq = list(list.__iter__(value))
+    elif isinstance(value, tuple):
+        seq = list(tuple.__iter__(value))
+    elif isinstance(value, (set, frozenset)):
+        seq = list(set.__iter__(value)) \
+            if isinstance(value, set) else \
+            list(frozenset.__iter__(value))
+    if seq is not None:
+        return any(_scan15(item, depth + 1, _seen, _restore)
+                   for item in seq[:256])
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        try:
+            for count, item in enumerate(value):
+                if count > 256:
+                    return True
+                if _restore is not None:
+                    _restore()
+                if _scan15(item, depth + 1, _seen, _restore):
+                    return True
+        except Exception:  # noqa: BLE001
+            return True
+        return False
+    if type(value).__module__ in (
+            "pandas", "numpy", "datetime", "pathlib",
+            "decimal", "fractions"):
+        return False
+    stored = vars(value) if hasattr(value, "__dict__") \
+        else None
+    if isinstance(stored, dict):
+        return _scan15(dict(stored), depth + 1, _seen,
+                       _restore)
+    return hasattr(value, "__iter__")
+
+
 def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
                       caption: str, stats: dict | None = None,
                       _redact=redact_alert_secrets,
@@ -399,6 +648,14 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     caption a string, stats a dict of exact finite numbers
     (halted="false" read as halted), day a real date inside
     out_dir."""
+    _restore15 = globals().get("_restore_bundle15")
+    if _restore15 is not None:
+        _restore15()
+        # Judging callbacks are the frozen originals,
+        # never a tampered default/global (web15c).
+        _redact = redact_alert_secrets
+        _neutralise = neutralise_verdict_line
+        _phrase = phrase_dissent
     day = _valid_day(day)
     # A desk card is for a day that has happened (allow the
     # owner's local date running ahead of UTC by a day or two):
@@ -592,11 +849,13 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
             # breakevens, so the win rate is wins/trades
             # exactly (tg8c: 1W/0L/1BE wore win_rate=100).
             exact_rate = 100.0 * wins / trades
-            # Integer-percent rounding is the only dress
-            # (tg10c: 51% over a true 50%, 99.2% over a
-            # true 100%, rode the family manifest).
-            if not exact_rate - 0.51 <= win_rate \
-                    <= exact_rate + 0.51:
+            # Rounded-percent dress only (tg10c/web15c:
+            # 51% over a true 50%, 99.2%/99.6% over a
+            # true 100%, rode the family manifest; a
+            # 1-decimal 66.7 over 2/3 is honest rounding).
+            if not any(
+                    abs(win_rate - round(exact_rate, _dec))
+                    <= 1e-9 for _dec in (0, 1, 2)):
                 win_rate = None
         if pnl is not None and trades and (
                 (wins == trades and pnl < 0.005)
@@ -613,7 +872,8 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     # tg15c forged/hair caption beside claimed numbers
     # is a second voice: numbers null, never public.
     _twin_bad = _phrase(caption) or _forged15(caption) \
-        or _hair15(caption)
+        or _hair15(caption) or _text15(caption) \
+        or _scan15(_raw_stats, _restore=_restore15)
     for _key, _value in _raw_stats.items():
         if _key in _known or not isinstance(_key, str):
             continue
@@ -803,3 +1063,44 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     family["zip_bytes"] = zip_bytes
     family["zip_name"] = zip_path.name
     return zip_path, family
+
+
+# --- Round15 vocab freeze (web15c): tampered callback
+# defaults/globals cannot blind phrase/secret judging.
+def _make_bundle_restore15():
+    _names = ("_NATO15", "_BRAILLE15", "_PHRASES15",
+              "_FORGED15_PRE", "_FORGED15_SUF",
+              "_readings15", "_text15", "_text15_inner",
+              "_CACHE15", "_items15", "_scan15",
+              "phrase_dissent", "redact_alert_secrets",
+              "neutralise_verdict_line", "_forged15",
+              "_hair15", "build_desk_bundle")
+    _frozen = {name: globals()[name] for name in _names
+               if name in globals()}
+    _funcs = {
+        name: (value, value.__code__, value.__defaults__,
+               dict(value.__kwdefaults__)
+               if value.__kwdefaults__ else None)
+        for name, value in _frozen.items()
+        if callable(value) and hasattr(value, "__code__")}
+
+    def _restore():
+        _g = globals()
+        _g["_restore_bundle15"] = _restore
+        for name, (func, code, defs, kw) in _funcs.items():
+            if _g.get(name) is not func:
+                _g[name] = func
+            if func.__code__ is not code:
+                func.__code__ = code
+            if func.__defaults__ != defs:
+                func.__defaults__ = defs
+            if func.__kwdefaults__ != kw:
+                func.__kwdefaults__ = dict(kw) if kw else kw
+        for name, value in _frozen.items():
+            _g[name] = value
+        _frozen["_CACHE15"].clear()
+
+    return _restore
+
+
+_restore_bundle15 = _make_bundle_restore15()

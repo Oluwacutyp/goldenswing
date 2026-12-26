@@ -160,7 +160,23 @@ _BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{20,}")
 def _redact(v: str) -> str:
     """Secret shapes never persist in labels/reasons (web5c:
     a reason carrying ``token=...`` rode the journal verbatim)."""
+    # Bare pass./pwd| and pass_rate=<secret> dress
+    # redact (web15c); honest counters stand.
+    if re.fullmatch(
+            r"(?i)(?:pass_rate|pwd_index)"
+            r"(?:\s*[:=]\s*|\s+)[+-]?\d+(?:\.\d+)?%?",
+            v.strip()):
+        return v
     v = _BOT_TOKEN_RE.sub("<redacted>", v)
+    v = re.sub(
+        r"(?i)\b(pass_rate|pwd_index)(\s*[:=]\s*)"
+        r"(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
+        r"[^\s\"',}()\[\]<>]{4,}",
+        r"\1\2<redacted>", v)
+    v = re.sub(
+        r"(?i)\b(pass|pwd)(\s*[.|/:;]\s*)"
+        r"[^\s\"',}()\[\]<>]{4,}",
+        r"\1\2<redacted>", v)
     return _SECRET_KV_RE.sub(r"\1\2<redacted>", v)
 
 
@@ -1219,6 +1235,7 @@ class RiskAssessment:
 # was ignored.  Honest pass_rate/pwd_index, session/pin
 # telemetry and registry names stand.
 _G15_DISSENT = frozenset({
+    "disconnected", "withheld", "unfilled",
     "missed", "stale", "dead", "invalid", "void",
     "lapsed", "aborted", "abort", "expired", "cancelled",
     "canceled", "chase", "wait", "away", "refused",
@@ -1229,7 +1246,16 @@ _G15_COMPACT = frozenset({
     "toofar", "belowfloor", "ladderspacing", "retestonly",
     "limitonly", "waitforretest", "pullbackonly",
     "movedaway", "priceleft", "outofreach", "pastentry",
-    "nolongervalid", "standdown", "passonentry"})
+    "nolongervalid", "standdown", "passonentry",
+    "feeddisconnected", "disconnectedfeed",
+    "quotesfrozen", "linksevered", "connectionlost",
+    "connectiondropped", "connectionsevered",
+    "feeddown", "donottake", "donotuse", "donotmirror",
+    "donottrade", "ordernotfilled",
+    "orderwasnotfilled", "notfilled", "nottaken",
+    "mirroroff", "notrade", "marketclosed",
+    "signalexpired", "alreadyfilled", "entrymissed",
+    "entrygone", "targetalreadyreached"})
 _G15_NATO = {
     "alfa": "a", "alpha": "a", "bravo": "b",
     "charlie": "c", "delta": "d", "echo": "e",
@@ -1338,8 +1364,16 @@ def _g15_bad_text(text, prose=False) -> bool:
     negated = plain.startswith(("not_", "never_", "no_"))
     bad = False
     for reading in _g15_readings(text):
+        ordered = _re.findall(r"[a-z0-9]+", reading)
         tokens = set(_re.findall(r"[a-z0-9_]+", reading))
         compact = _re.sub(r"[^a-z0-9]", "", reading)
+        _neg15 = bool(ordered) and (
+            ordered[0] in ("not", "never", "no")
+            or any(ordered[i] in ("not", "never", "no")
+                   and ordered[i + 1] in (
+                       "disconnected", "frozen", "severed",
+                       "closed", "expired")
+                   for i in range(len(ordered) - 1)))
         if tokens & {"pass", "pwd", "password",
                      "passphrase", "passcode"}:
             bad = True
@@ -1360,10 +1394,11 @@ def _g15_bad_text(text, prose=False) -> bool:
         # retest limit honestly names the chase cap; plain
         # dissent words there do not bind, dressed/forged/
         # bare-secret dress still does.
-        if not negated and not (
+        if not negated and not _neg15 and not (
                 prose and reading == text.lower()) and (
                 tokens & _G15_DISSENT
-                or compact in _G15_COMPACT):
+                or any(phrase in compact
+                       for phrase in _G15_COMPACT)):
             bad = True
             break
     if len(_G15_CACHE) > 4096:
@@ -1437,6 +1472,20 @@ def _g15_scan(value, depth=0, seen=None) -> bool:
     if seq is not None:
         return any(_g15_scan(item, depth + 1, seen)
                    for item in seq[:256])
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        _restore15 = globals().get("_restore_g15")
+        try:
+            for count, item in enumerate(value):
+                if count > 256:
+                    return True
+                if _restore15 is not None:
+                    _restore15()
+                if _g15_scan(item, depth + 1, seen):
+                    return True
+        except Exception:  # noqa: BLE001
+            return True
+        return False
     stored = vars(value) if hasattr(value, "__dict__") \
         else None
     if isinstance(stored, dict):
@@ -1479,6 +1528,9 @@ def classify_trade_risk(proposal: DeskProposal) -> RiskAssessment:
     number of MEDIUM ones).  Confidence (``proposal.score``) is
     never consulted — a strong signal can still be HIGH risk.
     """
+    _restore15 = globals().get("_restore_g15")
+    if _restore15 is not None:
+        _restore15()
     if not isinstance(proposal, DeskProposal):
         return RiskAssessment(
             RISK_HIGH, ["degenerate_geometry"],
@@ -2887,11 +2939,16 @@ class ConsolidatedDesk:
         # must judge the proposal as evaluated, never as the
         # caller later mutates it (aliasing stacked a duplicate
         # thesis past conflict + cap — size4 slice B).
+        _orig_risk15 = classify_trade_risk(proposal) \
+            if isinstance(proposal, DeskProposal) else None
         if isinstance(proposal, DeskProposal):
             proposal = _snapshot_proposal(proposal)
         # Canonical identity: an unhashable playbook crashed the
         # active-set insert after assessment, unrecorded.
         risk = classify_trade_risk(proposal)
+        if _orig_risk15 is not None and (
+                "geometry_dissent" in _orig_risk15.factors):
+            risk = _orig_risk15
         if not isinstance(proposal, DeskProposal):
             decision = DeskDecision(
                 "REJECT", "degenerate proposal: unreadable proposal",
@@ -3732,3 +3789,42 @@ class SetupLifecycle:
                     self._booked = {"reason": "target", "r": r}
                     return dict(self._booked)
         return {"reason": "open", "r": 0.0}
+
+
+# --- Round15 vocab freeze (web15c): a generator piece
+# rebinding guard code mid-scan cannot blind itself.
+def _make_g15_restore():
+    _names = ("_G15_DISSENT", "_G15_COMPACT", "_G15_NATO",
+              "_G15_BRAILLE", "_G15_CACHE",
+              "_g15_decode_candidates", "_g15_readings",
+              "_g15_bad_text", "_g15_items", "_g15_scan",
+              "_g15_unwrap", "classify_trade_risk",
+              "_redact", "_label")
+    _frozen = {name: globals()[name] for name in _names
+               if name in globals()}
+    _funcs = {
+        name: (value, value.__code__, value.__defaults__,
+               value.__kwdefaults__)
+        for name, value in _frozen.items()
+        if callable(value) and hasattr(value, "__code__")}
+
+    def _restore():
+        _g = globals()
+        _g["_restore_g15"] = _restore
+        for name, (func, code, defs, kw) in _funcs.items():
+            if _g.get(name) is not func:
+                _g[name] = func
+            if func.__code__ is not code:
+                func.__code__ = code
+            if func.__defaults__ != defs:
+                func.__defaults__ = defs
+            if func.__kwdefaults__ != kw:
+                func.__kwdefaults__ = kw
+        for name, value in _frozen.items():
+            _g[name] = value
+        _frozen["_G15_CACHE"].clear()
+
+    return _restore
+
+
+_restore_g15 = _make_g15_restore()

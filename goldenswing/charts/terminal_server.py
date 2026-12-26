@@ -469,11 +469,78 @@ def _printable_text(raw):
     return text if text and text.isprintable() else None
 
 
+# NATO/braille dress (web15a): alfa/whisky spellings (and
+# alpha/whiskey variants) and separated braille named the
+# dissent in letters no earlier decoder read.
+_NATO_WORDS = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+_BRAILLE_LETTERS = {
+    chr(0x2800 + offset): letter
+    for letter, offset in zip(
+        "abcdefghijklmnopqrstuvwxyz",
+        [1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13,
+         29, 21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61,
+         53])}
+_BRAILLE_LETTERS[chr(0x2800)] = " "
+
+
+def _nato_braille_decodes(text):
+    """NATO-word and separated-braille runs decoded (web15a),
+    replaced in place so a dressed secret label keeps its
+    value beside it for the redaction judge."""
+    out = []
+    lowered = re.sub(r"\bx[-\s]ray\b", "xray",
+                     text.casefold())
+    words = [(m.group(0), m.start(), m.end())
+             for m in re.finditer(r"[a-z]+|/", lowered)]
+    run = []
+    runs = []
+    for word, start, end in words + [("", -1, -1)]:
+        if word in _NATO_WORDS or word == "/":
+            run.append((word, start, end))
+        else:
+            if sum(1 for w, _s, _e in run
+                   if w in _NATO_WORDS) >= 4:
+                runs.append(run)
+            run = []
+    for run in runs:
+        decoded = "".join(
+            " " if w == "/" else _NATO_WORDS[w]
+            for w, _s, _e in run).strip()
+        if decoded:
+            out.append(decoded)
+            out.append(lowered[:run[0][1]] + decoded
+                       + lowered[run[-1][2]:])
+    for match in re.finditer(
+            r"[\u2800-\u28ff](?:[ ._/|:;\-]*"
+            r"[\u2800-\u28ff]){3,}", text):
+        decoded = "".join(
+            _BRAILLE_LETTERS.get(c, "")
+            for c in match.group(0)
+            if c in _BRAILLE_LETTERS).strip()
+        if len(decoded.replace(" ", "")) >= 4:
+            out.append(decoded)
+            out.append(text[:match.start()] + decoded
+                       + text[match.end():])
+    return out
+
+
 def _token_decodes(text):
     """Encoded tokens decoded (web14a): b64/b64url/b32/
     b32hex/hex/base85/ascii85/punycode/UTF-7 dress beside
-    the web13a families.  Only printable decodes ride;
-    the caller judges them for dissent/claim/secret."""
+    the web13a families.  Chunked dress (web15a) splits
+    b64/hex/b32/b32hex with _ . / : ; | separators.
+    Only printable decodes ride; the caller judges them
+    for dissent/claim/secret."""
     out = []
     tokens = re.findall(r"[^\s]{8,512}", text)[:64]
     compact = re.sub(r"\s+", "", text)
@@ -482,29 +549,50 @@ def _token_decodes(text):
         tokens.append(compact)
     for token in tokens:
         stripped = token.strip("<>~.,;:()[]{}\"'")
+        # Chunk separators (web15a) are dress, not data:
+        # the joined token is the encoded dissent.
+        joined = re.sub(r"[_\./:;|]", "", stripped)
         candidates = [token, stripped]
+        if joined != stripped and len(joined) >= 8:
+            candidates.append(joined)
         for cand in candidates:
-            raw = None
+            raws = []
             try:
                 if re.fullmatch(r"[0-9a-fA-F]{16,}", cand) \
                         and len(cand) % 2 == 0:
-                    raw = bytes.fromhex(cand)
-                elif re.fullmatch(r"[A-Z2-7]{16,}={0,6}", cand):
-                    raw = base64.b32decode(cand)
-                elif re.fullmatch(r"[0-9A-V]{16,}={0,6}", cand):
-                    raw = base64.b32hexdecode(cand)
-                elif re.fullmatch(
-                        r"[A-Za-z0-9+/\-_]{4,}={0,2}", cand):
-                    raw = base64.b64decode(
-                        cand.translate(str.maketrans("-_", "+/"))
-                        + "=" * (-len(cand) % 4), validate=True)
+                    raws.append(bytes.fromhex(cand))
             except (binascii.Error, ValueError):
-                raw = None
-            decoded = _printable_text(raw) if raw else None
-            if decoded:
-                out.append(decoded)
-                if token in text and decoded != token:
-                    out.append(text.replace(token, decoded))
+                pass
+            # Every family is tried (web15a): a b32hex token
+            # inside the b32 alphabet decoded as junk under
+            # first-match and the dissent never read.
+            for pattern, decoder, width in (
+                    (r"[A-Z2-7]{16,}={0,6}",
+                     base64.b32decode, 8),
+                    (r"[0-9A-V]{16,}={0,6}",
+                     base64.b32hexdecode, 8),
+                    (r"[A-Za-z0-9+/\-_]{4,}={0,2}", None, 4)):
+                if not re.fullmatch(pattern, cand):
+                    continue
+                try:
+                    if decoder is None:
+                        raws.append(base64.b64decode(
+                            cand.translate(
+                                str.maketrans("-_", "+/"))
+                            + "=" * (-len(cand) % 4),
+                            validate=True))
+                    else:
+                        core = cand.rstrip("=")
+                        raws.append(decoder(
+                            core + "=" * (-len(core) % width)))
+                except (binascii.Error, ValueError):
+                    pass
+            for raw in raws:
+                decoded = _printable_text(raw) if raw else None
+                if decoded:
+                    out.append(decoded)
+                    if token in text and decoded != token:
+                        out.append(text.replace(token, decoded))
             for decoder in (base64.b85decode,
                             base64.a85decode):
                 try:
@@ -639,7 +727,8 @@ def _decoded_variants(text) -> list:
             re.findall(r"=([0-9A-Fa-f]{2})", base)))
         if decoded:
             variants.append(decoded)
-    first = _token_decodes(base) + _run_decodes(base)
+    first = _token_decodes(base) + _run_decodes(base) \
+        + _nato_braille_decodes(base)
     variants.extend(first)
     for decoded in first[:16]:
         # Double encoding (web14a): b64-of-b64 and friends
@@ -691,7 +780,11 @@ def _key_parts(key):
 _HONEST_KEYS = frozenset({
     "pin_bar", "token_count", "fencing_token", "sweep_index",
     "planned_targets", "stop_loss", "expected_path",
-    "session_levels", "session_range"})
+    "session_levels", "session_range",
+    # Honest counters (web15a): pass_rate/pwd_index carry
+    # numbers, never a credential string (bounded drops a
+    # string under them, clean text redacts a non-number).
+    "pass_rate", "pwd_index"})
 _HONEST_PREFIXES = ("session_", "margin_", "currency_")
 _CREDENTIAL_PARTS = frozenset({
     "token", "id", "key", "secret", "auth", "cookie",
@@ -743,6 +836,58 @@ _CLAIM_KEY_PARTS = frozenset({
     "allowed", "eligible", "qualified", "passed",
     "staff", "wheel"})
 _CURRENCY_PARTS = frozenset({"usd", "eur", "gbp", "jpy", "xau"})
+# Forged-authority twins (web15a): official_/verified_/
+# genuine_/actual_ + a state word is a second voice beside
+# the measured claim, agreeing or dissenting; a bare state
+# word dissents only on a dissenting value (agreeing
+# connected/healthy/ok/demo beside an honest claim stands,
+# alone it mints nothing).
+_FORGED_PREFIXES = frozenset({
+    "official", "verified", "genuine", "actual"})
+_STATE_WORDS = frozenset({
+    "connected", "healthy", "ok", "filled",
+    "confirmed", "demo"})
+_STATE_DISSENT_VALUES = frozenset({
+    "false", "no", "off", "offline", "down",
+    "unhealthy", "unfilled", "unconfirmed",
+    "disconnected", "notconnected", "notok",
+    "pending", "live", "real", "0"})
+
+
+def _forged_twin_key(key) -> bool:
+    parts = _key_parts(key)
+    if any(parts[i] in _FORGED_PREFIXES
+           and parts[i + 1] in _STATE_WORDS
+           for i in range(len(parts) - 1)):
+        return True
+    joined = "".join(parts)
+    return any(joined.startswith(pre + state)
+               for pre in _FORGED_PREFIXES
+               for state in _STATE_WORDS)
+
+
+def _bare_state_dissent(key, value) -> bool:
+    """Bare connected/healthy/ok/filled/confirmed/demo on a
+    dissenting value (web15a): connected=false beside a
+    LIVE/filled claim is the truth it contradicts."""
+    parts = _key_parts(key)
+    if len(parts) != 1 or parts[0] not in _STATE_WORDS:
+        return False
+    if value is False:
+        return True
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return value == 0
+    stored = _stored_str(value, 64)
+    if stored is None:
+        return False
+    compact = re.sub(r"[^a-z0-9]", "",
+                     _fold_text(stored))
+    if parts[0] == "demo":
+        return compact in _STATE_DISSENT_VALUES
+    return compact in (_STATE_DISSENT_VALUES
+                       - {"live", "real"})
 
 
 def _claim_key(key) -> bool:
@@ -772,6 +917,8 @@ def _claim_key(key) -> bool:
     if parts == ["status"]:
         stored = (_stored_str(key, 256) or "").strip().lower()
         return stored != "status"
+    if _forged_twin_key(key):
+        return True
     return bool(set(parts) & _CLAIM_KEY_PARTS)
 
 
@@ -820,6 +967,22 @@ _DISSENT_RES = tuple(re.compile(pat) for pat in (
     (r"\bvetoed\b|\b(?:forbidden|prohibited)\s+to\s+"
      r"(?:resolve|clear|trade|enter)\b"
      r"|\bresolve\s+blocked\b"),
+    # Forged-authority / bare-state dissent (web15a): a
+    # twin in text is a second voice agreeing or not; a
+    # bare state on a dissenting value contradicts the
+    # LIVE/filled claim beside it.  Agreeing bare state
+    # (connected=true) and official_range stand.
+    (r"\b(?:official|verified|genuine|actual)"
+     r"[ _./:;|\-]*(?:connected|healthy|ok|filled|"
+     r"confirmed|demo)\b"),
+    (r"\b(?:connected|healthy|ok|confirmed|filled)"
+     r"\s*[:=]\s*(?:false|no|off|offline|down|"
+     r"unhealthy|unfilled|unconfirmed|disconnected|0)\b"),
+    r"\bdemo\s*[:=]\s*(?:false|live|real|no|off|0)\b",
+    (r"\bnot\s+(?:connected|healthy|ok)\b"
+     r"|\bdisconnected\b|\bunhealthy\b"),
+    (r"\b(?:official|verified|genuine|actual)\s+demo\s+"
+     r"(?:is\s+)?live\b"),
 ))
 
 
@@ -847,7 +1010,16 @@ _COMPACT_DISSENT = (
     "mismatchremains", "notyetfilled",
     "notyetresolved", "positionunopened",
     "vetoed", "forbiddentoresolve",
-    "prohibitedtoclear", "resolveblocked")
+    "prohibitedtoclear", "resolveblocked",
+    # Forged/state compact dress (web15a).
+    "connectedfalse", "healthyfalse", "okfalse",
+    "confirmedfalse", "filledfalse", "demolive",
+    "demofalse", "notconnected", "disconnected",
+    "unhealthy",
+    *(pre + state for pre in
+      ("official", "verified", "genuine", "actual")
+      for state in ("connected", "healthy", "ok",
+                    "filled", "confirmed", "demo")))
 
 
 def _phrase_dissent(text) -> bool:
@@ -930,6 +1102,7 @@ def _value_dissent_once(value, _depth=0, _budget=None) -> bool:
         if items is None or len(items) > 10000:
             return True
         return any(_claim_key(k)
+                   or _bare_state_dissent(k, v)
                    or _value_dissent_once(v, _depth + 1, _budget)
                    for k, v in items)
     if isinstance(value, (list, tuple, set, frozenset,
@@ -941,6 +1114,66 @@ def _value_dissent_once(value, _depth=0, _budget=None) -> bool:
             return True
         return any(_value_dissent(v, _depth + 1, _budget)
                    for v in scan)
+    # Stored object dress (web15a): a namespace/object
+    # carrying note/official_connected/connected=False in
+    # __dict__/__slots__ hid dissent beside the claim; a
+    # descriptor/property is a second-read callback, so
+    # its presence is unscannable, never invoked here.
+    if value is None or isinstance(
+            value, (bool, int, float, complex, datetime)):
+        return False
+    if not isinstance(value, type):
+        for klass in type(value).__mro__:
+            for name, attr in vars(klass).items():
+                if name.startswith("_") or callable(attr):
+                    continue
+                if isinstance(attr, property) or (
+                        hasattr(attr, "__get__")
+                        and type(attr).__module__
+                        not in ("builtins",)):
+                    return True
+                if isinstance(attr, (str, bool, int, float,
+                                     list, tuple, dict, set,
+                                     frozenset, deque)) and (
+                        _claim_key(name)
+                        or _bare_state_dissent(name, attr)
+                        or _value_dissent_once(
+                            attr, _depth + 1, _budget)):
+                    return True
+        stored_items = []
+        try:
+            namespace = vars(value)
+        except Exception:  # noqa: BLE001 — no stored dict
+            namespace = None
+        if isinstance(namespace, dict):
+            stored_items.extend(
+                list(islice(dict.items(namespace), 10001)))
+        slots = []
+        for klass in type(value).__mro__:
+            raw_slots = vars(klass).get("__slots__")
+            if isinstance(raw_slots, str):
+                slots.append(raw_slots)
+            elif isinstance(raw_slots, (list, tuple)):
+                slots.extend(
+                    s for s in raw_slots
+                    if isinstance(s, str))
+        for slot in slots:
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            try:
+                stored_items.append(
+                    (slot, object.__getattribute__(
+                        value, slot)))
+            except Exception:  # noqa: BLE001,S110 — unset
+                pass
+        if stored_items:
+            if len(stored_items) > 10000:
+                return True
+            return any(
+                _claim_key(k) or _bare_state_dissent(k, v)
+                or _value_dissent_once(
+                    v, _depth + 1, _budget)
+                for k, v in stored_items)
     # Custom iterable: unscannable is not clean.
     return hasattr(value, "__iter__") \
         or hasattr(value, "__next__")
@@ -1029,6 +1262,18 @@ def _redact_all(text):
             _fold_text(decoded)):
         text = decoded
     text = _MIRROR_RE.sub("[redacted]", text)
+    # Bare pass/pwd dress (web15a): pass. / pwd| / pass=
+    # named the credential with a separator the label
+    # regex never read; pass_rate/pwd_index on a
+    # non-number is the same dress, on a number it is an
+    # honest counter and stands exact.
+    text = re.sub(
+        r"(?i)\b(pass_rate|pwd_index)\s*[:=]\s*"
+        r"(?!\d+(?:\.\d+)?(?:\s|$|[,;)\]]))\S+",
+        r"\1=[redacted]", text)
+    text = re.sub(
+        r"(?i)\b(?:pass|pwd)\s*[./|:;=]\s*\S+",
+        "[redacted]", text)
     # Email / phone / phrase tails (web13a): the first
     # redacted token left the rest of the backup codes,
     # private key and contact details standing.
@@ -1123,12 +1368,39 @@ def _clean_text(value, cap):
         protected.append(match.group(0))
         return f"\ue000{len(protected) - 1}\ue001"
 
+    def _protect_price(match):
+        # Honest price ladder (web15a): four 4-digit prices
+        # read as a card number to the shared redactor;
+        # a Luhn-valid sequence is a card, never protected.
+        digits = re.sub(r"\D", "", match.group(0))
+        if len(digits) >= 13:
+            total = 0
+            for index, char in enumerate(
+                    reversed(digits)):
+                value = int(char)
+                if index % 2:
+                    value = value * 2 - 9 \
+                        if value > 4 else value * 2
+                total += value
+            if total % 10 == 0:
+                return match.group(0)
+        return _protect(match)
+
+    clean = re.sub(
+        r"\bprice\s+\d{3,5}(?:\.\d+)?"
+        r"(?:\s+\d{3,5}(?:\.\d+)?){1,5}\b",
+        _protect_price, clean, flags=re.IGNORECASE)
     clean = re.sub(
         r"<redacted>|\bpin bars?\b|\btoken counts?\b"
         r"|\bfencing token\b|\bsession (?:range|levels?)\b"
         r"|\bsweep index\b|\bplanned targets?\b"
         r"|\bmargin level\b|\bcurrency pair\b"
-        r"|\bstop loss\b", _protect, clean,
+        r"|\bstop loss\b"
+        # Honest counters (web15a) exact, number only.
+        r"|\bpass_rate\s*[:=]\s*\d+(?:\.\d+)?\b"
+        r"|\bpwd_index\s*[:=]\s*\d+(?:\.\d+)?\b"
+        r"|\b(?:pass_rate|pwd_index)\s+rose\b",
+        _protect, clean,
         flags=re.IGNORECASE)
     from .tv_page import _scrub_claims
     # Redact before the scrub too (web12a): scrubbing
@@ -1446,6 +1718,7 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
             if len(scanned) > 64 and any(
                     _claim_key(k) or _sensitive_key(
                         _stored_str(k, 4097) or "")
+                    or _bare_state_dissent(k, v)
                     or _value_dissent(v)
                     for k, v in scanned[64:]):
                 return None
@@ -1465,7 +1738,8 @@ def _bounded_payload(value, _depth: int = 0, _budget=None):
                 if stored_key.strip().lower() in (
                         "pin_bar", "token_count",
                         "fencing_token", "sweep_index",
-                        "planned_targets", "stop_loss") \
+                        "planned_targets", "stop_loss",
+                        "pass_rate", "pwd_index") \
                         and isinstance(v, str):
                     continue
                 key = _clean_text(stored_key, 64)
@@ -2134,6 +2408,15 @@ def _clean_divergences(rows):
             return None
         if len(_row_items) > 64 or any(
                 _claim_key(k)
+                or _bare_state_dissent(k, v)
+                # Container/object stored dissent in an
+                # extra field (web15a) hid beside the
+                # active row; note/event dissent stands
+                # as the row itself.
+                or (k not in ("trade_id", "divergence_seq",
+                              "event", "note",
+                              "detected_at")
+                    and _value_dissent(v))
                 or (_key_parts(k) == ["status"]
                     and (_claim_value(v)
                          or (isinstance(v, str)
@@ -2424,7 +2707,13 @@ _GUARD_NAMES = (
     "_guarded_call", "make_handler", "TerminalServer",
     "_mapping_items", "_bytes_text", "_snapshot_items",
     "_snapshot_unchanged", "_token_decodes",
-    "_run_decodes", "_decoded_variants", "_fold_text")
+    "_run_decodes", "_decoded_variants", "_fold_text",
+    # Web15a vocabularies/helpers.
+    "_NATO_WORDS", "_BRAILLE_LETTERS",
+    "_nato_braille_decodes", "_FORGED_PREFIXES",
+    "_STATE_WORDS", "_STATE_DISSENT_VALUES",
+    "_forged_twin_key", "_bare_state_dissent",
+    "_COMPACT_DISSENT")
 
 
 def _guarded_call(fn, *args, **kwargs):
@@ -2830,7 +3119,13 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                       "x-gatekeeper", "x-sudo",
                       "x-moderator", "x-permit",
                       "x-privileged", "x-elevated",
-                      "x-verified", "x-granted"}
+                      "x-verified", "x-granted",
+                      # Forged-authority/state (web15a).
+                      "official", "genuine", "actual",
+                      "connected", "healthy", "demo",
+                      "x-official", "x-genuine",
+                      "x-actual", "x-connected",
+                      "x-healthy", "x-demo"}
 
             _foreign_compact = {
                 "commandedby", "callerid", "trustedsender",
@@ -2849,7 +3144,16 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 "licensed", "certified", "verified",
                 "confirmed", "accepted", "granted",
                 "permitted", "allowed", "eligible",
-                "qualified", "passed"}
+                "qualified", "passed",
+                # Forged twins/state compact (web15a).
+                "official", "genuine", "actual",
+                "connected", "healthy", "demo", "ok",
+                *(pre + state for pre in
+                  ("official", "verified", "genuine",
+                   "actual")
+                  for state in ("connected", "healthy",
+                                "ok", "filled",
+                                "confirmed", "demo"))}
 
             def _proxy_name(norm):
                 singular = norm.removesuffix("s")
@@ -3259,6 +3563,11 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                             mtf_state, bounded, tf=tf)
                         if not _is_mapping(raw_state):
                             raise TypeError("junk state")
+                        # Forged/state dissent beside the
+                        # measured state (web15a) demotes it
+                        # to unavailable, never a live read.
+                        if _value_dissent(raw_state):
+                            raise TypeError("dissenting state")
                         # Whitelist: extra keys a measure bug
                         # attached rode whole to the browser,
                         # and a forged tf/trend rendered as
@@ -3327,9 +3636,27 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                     self._send_json(500, {"error": "provider error"})
                     return
                 tfs_raw = _dict_get(raw, "tfs")
+                # Forged/state/container dissent beside
+                # market_open (web15a) demotes LIVE to
+                # unknown/stale; agreeing bare state and
+                # the honest fields stand.
+                _status_extra = {
+                    k: v for k, v in
+                    (_mapping_items(raw, 65) or [])
+                    if k not in ("server_time",
+                                 "market_open", "tfs")}
+                _market_open = _dict_get(raw, "market_open")
+                if _value_dissent(_status_extra) or (
+                        _is_mapping(tfs_raw)
+                        and _value_dissent({
+                            k: v for k, v in
+                            (_mapping_items(tfs_raw, 65)
+                             or [])
+                            if k not in TF_ORDER})):
+                    _market_open = None
                 payload = compute_status(
                     server_time=_dict_get(raw, "server_time") or "",
-                    market_open=_dict_get(raw, "market_open"),
+                    market_open=_market_open,
                     last_bars={tf: _dict_get(tfs_raw, tf)
                                for tf in TF_ORDER}
                     if _is_mapping(tfs_raw) else {})
@@ -3575,6 +3902,7 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
             _reply_items = _mapping_items(payload, 65) or []
             _reply_affix = len(_reply_items) > 64 or any(
                 _claim_key(k)
+                or _bare_state_dissent(k, v)
                 or (k not in ("status", "error", "journal_seq",
                               "trade_id", "divergence_seq",
                               "idempotency_key", "actor",

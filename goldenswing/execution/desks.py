@@ -165,12 +165,271 @@ def _exact_str(v):
     return str.__str__(v) if isinstance(v, str) else None
 
 
+# --- Round15 (web15c): chunked encoded dissent separators
+# _ . / : ; | inside b64/hex/b32/b32hex, NATO alfa/whisky,
+# separated braille, forged official_/verified_/genuine_/
+# actual_ + connected/healthy/ok/filled/confirmed/demo
+# twins, container stored dissent and bare pass./pwd|
+# dress beside the desk claim.  Honest pass_rate/pwd_index,
+# official_session/actual_volume and negations stand.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "underscore": "_"}
+_BRAILLE15 = str.maketrans(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵⠸",
+    "abcdefghijklmnopqrstuvwxyz_")
+_PHRASES15 = (
+    ("feed", "disconnected"), ("disconnected", "feed"),
+    ("quotes", "frozen"), ("link", "severed"),
+    ("connection", "lost"), ("connection", "dropped"),
+    ("connection", "severed"), ("feed", "down"),
+    ("do", "not", "take"), ("do", "not", "use"),
+    ("do", "not", "mirror"), ("do", "not", "trade"),
+    ("order", "not", "filled"),
+    ("order", "was", "not", "filled"),
+    ("not", "filled"), ("not", "taken"),
+    ("mirror", "off"), ("stand", "down"),
+    ("no", "trade"), ("market", "closed"),
+    ("signal", "expired"), ("already", "filled"),
+    ("entry", "missed"), ("entry", "gone"),
+    ("target", "already", "reached"),
+    ("disconnected",), ("withheld",), ("unfilled",))
+_FORGED15_PRE = ("official", "verified", "genuine", "actual")
+_FORGED15_SUF = ("connected", "healthy", "ok", "filled",
+                 "confirmed", "demo")
+
+
+def _readings15(text, _depth=0):
+    import re as _re15
+    readings = [text.lower()]
+    braille = text.translate(_BRAILLE15)
+    if braille != text:
+        readings.append(braille.lower())
+        readings.append(_re15.sub(
+            r"[^a-z0-9_]+", "", braille.lower()))
+    tokens = _re15.findall(r"[a-z]+", text.lower())
+    run = []
+    for tok in tokens + [""]:
+        if tok in _NATO15:
+            run.append(_NATO15[tok])
+        elif run:
+            if len(run) >= 2:
+                readings.append("".join(run))
+            run = []
+    if _depth < 1:
+        import base64 as _b64_15
+        cands = {_re15.sub(r"[\s_./:;|-]+", "", text.strip())}
+        cands.update(sorted(_re15.findall(
+            r"[A-Za-z0-9+/=_.\-:;|]{8,}", text),
+            key=len, reverse=True)[:8])
+        for cand in cands:
+            core = _re15.sub(
+                r"[\s_./:;|-]+", "", cand).replace("=", "")
+            if len(core) < 8 or len(core) > 512:
+                continue
+            tries = []
+            if _re15.fullmatch(r"[0-9a-fA-F]+", core) \
+                    and len(core) % 2 == 0:
+                tries.append(lambda c=core: bytes.fromhex(c))
+            if _re15.fullmatch(r"[A-Za-z0-9+/]+", core):
+                padded = core + "=" * (-len(core) % 4)
+                tries.append(lambda c=padded:
+                             _b64_15.b64decode(
+                                 c, validate=True))
+            if _re15.fullmatch(r"[A-Z2-7]+", core.upper()):
+                padded = core.upper() + "=" * (
+                    -len(core) % 8)
+                tries.append(lambda c=padded:
+                             _b64_15.b32decode(c))
+            if _re15.fullmatch(r"[0-9A-V]+", core.upper()):
+                padded = core.upper() + "=" * (
+                    -len(core) % 8)
+                tries.append(lambda c=padded:
+                             _b64_15.b32hexdecode(c))
+            for decode in tries:
+                try:
+                    word = decode().decode("ascii")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if word and _re15.fullmatch(
+                        r"[A-Za-z0-9_][A-Za-z0-9_ ]*",
+                        word.strip()):
+                    readings.append(word.lower())
+                    readings.extend(_readings15(
+                        word, _depth + 1))
+    return readings
+
+
+_CACHE15 = {}
+
+
+def _text15_inner(text) -> bool:
+    import re as _re15
+    if not isinstance(text, str) or not text:
+        return False
+    text = str.__str__(text)[:2048]
+    for reading in _readings15(text):
+        tokens = _re15.findall(r"[a-z0-9]+", reading)
+        compact = "".join(tokens)
+        if any(tokens[i] in _FORGED15_PRE
+               and tokens[i + 1] in _FORGED15_SUF
+               for i in range(len(tokens) - 1)) or any(
+                compact.startswith(pre + suf)
+                for pre in _FORGED15_PRE
+                for suf in _FORGED15_SUF):
+            return True
+        if _re15.search(
+                r"(?<![a-z0-9_])(?:pass|pwd)"
+                r"(?![a-z0-9_])\s*(?:[.|/:;=]|\bis\b)\s*\S",
+                reading) or _re15.fullmatch(
+                r"\s*(?:pass|pwd)[.|/:;]?\s*", reading) \
+                or _re15.search(
+                r"\b(?:pass_rate|pwd_index)\s*[:=]\s*"
+                r"(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
+                r"[^\s\"',}()\[\]<>]{4,}", reading):
+            return True
+        for phrase in _PHRASES15:
+            width = len(phrase)
+            for i in range(len(tokens) - width + 1):
+                if tuple(tokens[i:i + width]) != phrase:
+                    continue
+                if phrase[0] not in ("not", "no") and any(
+                        t in ("not", "never", "no")
+                        for t in tokens[max(0, i - 2):i]):
+                    continue
+                return True
+            joined = "".join(phrase)
+            if joined in compact and not any(
+                    neg + joined in compact
+                    for neg in ("not", "never", "no")):
+                return True
+    return False
+
+
+def _text15(text) -> bool:
+    if not isinstance(text, str):
+        return False
+    key = str.__str__(text)[:2048]
+    cached = _CACHE15.get(key)
+    if cached is not None:
+        return cached
+    result = _text15_inner(key)
+    if len(_CACHE15) > 4096:
+        _CACHE15.clear()
+    _CACHE15[key] = result
+    return result
+
+
+def _items15(value):
+    """Stored mapping items: dict/mappingproxy/ChainMap
+    (every map, shadowed rows included), else None."""
+    if isinstance(value, dict):
+        return list(dict.items(value))
+    if type(value).__name__ == "mappingproxy":
+        try:
+            return list(value.items())
+        except Exception:  # noqa: BLE001
+            return []
+    if type(value).__name__ == "ChainMap":
+        items = []
+        for mapping in vars(value).get("maps") or []:
+            sub = _items15(mapping)
+            if sub:
+                items.extend(sub)
+        return items
+    return None
+
+
+def _scan15(value, depth=0, _seen=None, _restore=None):
+    """Stored dissent/forged/pass dress anywhere in a
+    container beside the claim (web15c)."""
+    if depth > 8:
+        return True
+    if isinstance(value, str):
+        return _text15(value)
+    if isinstance(value, (bytes, bytearray)):
+        return _text15(bytes(value).decode(
+            "utf-8", "ignore"))
+    if value is None or isinstance(
+            value, (bool, int, float, complex)):
+        return False
+    if _seen is None:
+        _seen = set()
+    if id(value) in _seen:
+        return False
+    _seen = _seen | {id(value)}
+    items = _items15(value)
+    if items is not None:
+        for key, item in items[:256]:
+            if isinstance(key, str) and _text15(key):
+                return True
+            if _scan15(item, depth + 1, _seen, _restore):
+                return True
+        return False
+    seq = None
+    if type(value).__name__ == "deque":
+        import collections as _coll15
+        seq = list(_coll15.deque.__iter__(value))
+    elif isinstance(value, list):
+        seq = list(list.__iter__(value))
+    elif isinstance(value, tuple):
+        seq = list(tuple.__iter__(value))
+    elif isinstance(value, (set, frozenset)):
+        seq = list(set.__iter__(value)) \
+            if isinstance(value, set) else \
+            list(frozenset.__iter__(value))
+    if seq is not None:
+        return any(_scan15(item, depth + 1, _seen, _restore)
+                   for item in seq[:256])
+    if hasattr(value, "__next__") \
+            and hasattr(value, "__iter__"):
+        try:
+            for count, item in enumerate(value):
+                if count > 256:
+                    return True
+                if _restore is not None:
+                    _restore()
+                if _scan15(item, depth + 1, _seen, _restore):
+                    return True
+        except Exception:  # noqa: BLE001
+            return True
+        return False
+    if type(value).__module__ in (
+            "pandas", "numpy", "datetime", "pathlib",
+            "decimal", "fractions"):
+        return False
+    stored = vars(value) if hasattr(value, "__dict__") \
+        else None
+    if isinstance(stored, dict):
+        return _scan15(dict(stored), depth + 1, _seen,
+                       _restore)
+    return hasattr(value, "__iter__")
+
+
 def _dget(mapping, key, default=None):
-    """dict.get on the underlying storage: a lying dict
-    subclass get() never crashes or forges a state read."""
-    if not isinstance(mapping, dict):
+    """Stored read: a lying dict subclass get() never
+    crashes or forges a state read; honest mappingproxy/
+    ChainMap containers ride at their stored rows
+    (web15c), first ChainMap map wins like the mapping."""
+    items = _items15(mapping)
+    if items is None:
         return default
-    return dict.get(mapping, key, default)
+    for k, v in items:
+        if k == key and type(k) is type(key):
+            return v
+    return default
+
+
+def _is_mapping15(value) -> bool:
+    return _items15(value) is not None
 
 
 def _pos(v) -> float | None:
@@ -193,13 +452,18 @@ def _has_twin(mapping, known) -> bool:
     """A respelled twin key ("bias\u200b" beside bias, web6c)
     is a second contradictory read of the same field: the
     mapping is absent evidence, never the exact-key claim."""
-    if not isinstance(mapping, dict):
+    items = _items15(mapping)
+    if items is None:
         return False
     canon_known = {_canon_key(k): k for k in known}
-    for key in dict.keys(mapping):
+    seen = {}
+    for key, value in items:
         canon = _canon_key(key)
         if canon in canon_known and key != canon_known[canon]:
             return True
+        if key in seen and seen[key] != value:
+            return True  # conflicting shadowed twin (web15c)
+        seen[key] = value
     return False
 
 
@@ -214,7 +478,7 @@ _SUB_KEYS = {
 
 def _sub(state: dict | None, key: str) -> dict:
     v = _dget(state, key)
-    if not isinstance(v, dict) \
+    if not _is_mapping15(v) \
             or _has_twin(v, _SUB_KEYS.get(key, ())):
         return {}
     return v
@@ -494,6 +758,13 @@ def _wrapper_dissent(node, depth=0) -> bool:
     were read."""
     if depth > 4:
         return False
+    if depth == 0 and _scan15(
+            node, _restore=globals().get(
+                "_restore_desks15")):
+        return True
+    items = _items15(node)
+    if items is not None:
+        node = dict(items)
     if isinstance(node, dict):
         for key, value in list(dict.items(node))[:100]:
             name = _canon_key(key) if isinstance(
@@ -522,12 +793,12 @@ def _wrapper_dissent(node, depth=0) -> bool:
     return False
 
 def _per_tf(situation: dict | None) -> dict:
-    if not isinstance(situation, dict) \
+    if not _is_mapping15(situation) \
             or _has_twin(situation, ("per_tf",)) \
             or _wrapper_dissent(situation):
         return {}
     per_tf = _dget(situation, "per_tf")
-    if not isinstance(per_tf, dict) or _has_twin(per_tf, (
+    if not _is_mapping15(per_tf) or _has_twin(per_tf, (
             "M1", "M3", "M5", "M15", "M30", "H1", "H2", "H4",
             "D1", "W1", "MN1")):
         return {}
@@ -553,14 +824,14 @@ def _state_usable(state, tf: str | None = None) -> bool:
     (judge5b/intel6c).  Absent fields stay absent — older
     fixtures and producers without the fields are not gated
     on them."""
-    if not isinstance(state, dict) \
+    if not _is_mapping15(state) \
             or _wrapper_dissent(state) \
             or _has_twin(state, (
             "bias", "readiness", "freshness_s", "volatility",
             "phase", "swings", "last_structure_event",
             "momentum", "last_close", "regime_confidence")):
         return False
-    if dict.__contains__(state, "readiness") \
+    if any(k == "readiness" for k, _v in _items15(state)) \
             and _exact_str(_dget(state, "readiness")) != "ready":
         return False
     if _dget(state, "freshness_s") is not None:
@@ -625,7 +896,7 @@ def _swing_price(state: dict | None, side: str) -> float | None:
     swings = _sub(state, "swings")
     key = "confirmed_low" if side == "long" else "confirmed_high"
     swing = _dget(swings, key)
-    if not isinstance(swing, dict) \
+    if not _is_mapping15(swing) \
             or _has_twin(swing, ("price",)):
         return None
     return _pos(_dget(swing, "price"))
@@ -879,10 +1150,27 @@ def evaluate_desk(desk: str, *, situation: dict | None,
     D1+H4 anchor — a desk with no anchor does not trade.  The
     checks run in the Rust order, and the first failing check
     names the reason the desk skipped."""
+    _restore15 = globals().get("_restore_desks15")
+    if _restore15 is not None:
+        _restore15()
     if not isinstance(desk, str) \
             or str.__str__(desk) not in _DESK_GEOMETRY:
         raise ValueError("unknown desk")
     desk = str.__str__(desk)
+    # Round15 dissent/forged/pass dress anywhere beside
+    # the desk claim (situation or frames extras, stored
+    # containers included) never plans; frame contents
+    # themselves are market data, not extras.
+    _frames_scan = frames
+    if _is_mapping15(frames):
+        _frames_scan = {
+            k: v for k, v in _items15(frames)
+            if not isinstance(v, pd.DataFrame)}
+    if _scan15(situation, _restore=_restore15) \
+            or _scan15(_frames_scan, _restore=_restore15):
+        return DeskEvaluation(
+            None, f"{desk} desk: dissent beside the desk "
+                  "claim — no plan")
     if as_of is not None and (not isinstance(as_of, pd.Timestamp)
                               or pd.isna(as_of)):
         return DeskEvaluation(
@@ -910,7 +1198,8 @@ def evaluate_desk(desk: str, *, situation: dict | None,
     if side == 0:
         return DeskEvaluation(None, anchor["reason"])
     direction = side
-    frames = frames if isinstance(frames, dict) else {}
+    frames = dict(_items15(frames)) \
+        if _is_mapping15(frames) else {}
 
     if desk == "swing":
         return _evaluate_swing(situation, frames, direction, price,
@@ -1109,6 +1398,9 @@ def manage_positions(positions, *, anchor_side, now,
     Break-even rides the existing profit_lock, not a per-position
     rule here.  Returns ``[{ticket, desk, reason}]`` for the
     positions to close; anything else rides."""
+    _restore15 = globals().get("_restore_desks15")
+    if _restore15 is not None:
+        _restore15()
     actions = []
     anchor = _fin(anchor_side)
     anchor_side = int(anchor) if anchor in (1.0, -1.0) else 0
@@ -1122,11 +1414,19 @@ def manage_positions(positions, *, anchor_side, now,
     elif isinstance(positions, tuple):
         rows = [tuple.__getitem__(positions, i)
                 for i in range(tuple.__len__(positions))]
+    elif type(positions).__name__ == "deque":
+        import collections as _coll15
+        rows = list(_coll15.deque.__iter__(positions))
+    elif _is_mapping15(positions):
+        rows = [v for _k, v in _items15(positions)]
+    elif isinstance(positions, (set, frozenset)):
+        rows = list(positions)
     else:
         rows = []
     for pos in rows:
-        if not isinstance(pos, dict) or _has_twin(pos, (
-                "ticket", "desk", "dir", "opened")):
+        if not _is_mapping15(pos) or _has_twin(pos, (
+                "ticket", "desk", "dir", "opened")) \
+                or _scan15(pos, _restore=_restore15):
             continue
         desk = _dget(pos, "desk")
         desk = str.__str__(desk) if isinstance(desk, str) else desk
@@ -1171,3 +1471,44 @@ def manage_positions(positions, *, anchor_side, now,
             actions.append({"ticket": ticket, "desk": desk,
                             "reason": "desk_anchor_flip"})
     return actions
+
+
+# --- Round15 vocab freeze (web15c): a callback/generator
+# rebinding guard code or vocab mid-scan cannot blind the
+# dissent it then yields.
+def _make_desks_restore15():
+    _names = ("_NATO15", "_BRAILLE15", "_PHRASES15",
+              "_FORGED15_PRE", "_FORGED15_SUF",
+              "_readings15", "_text15", "_text15_inner",
+              "_CACHE15", "_items15",
+              "_scan15", "_dget", "_has_twin",
+              "_wrapper_dissent", "evaluate_desk",
+              "manage_positions")
+    _frozen = {name: globals()[name] for name in _names
+               if name in globals()}
+    _funcs = {
+        name: (value, value.__code__, value.__defaults__,
+               value.__kwdefaults__)
+        for name, value in _frozen.items()
+        if callable(value) and hasattr(value, "__code__")}
+
+    def _restore():
+        _g = globals()
+        _g["_restore_desks15"] = _restore
+        for name, (func, code, defs, kw) in _funcs.items():
+            if _g.get(name) is not func:
+                _g[name] = func
+            if func.__code__ is not code:
+                func.__code__ = code
+            if func.__defaults__ != defs:
+                func.__defaults__ = defs
+            if func.__kwdefaults__ != kw:
+                func.__kwdefaults__ = kw
+        for name, value in _frozen.items():
+            _g[name] = value
+        _frozen["_CACHE15"].clear()
+
+    return _restore
+
+
+_restore_desks15 = _make_desks_restore15()
