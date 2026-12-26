@@ -42,6 +42,7 @@ HONESTY LIMITS (read before trusting a CPI result from this loop):
 from __future__ import annotations
 
 import math
+import re
 from decimal import Decimal
 from fractions import Fraction
 
@@ -62,7 +63,14 @@ from .executor import (
 )
 from .manager import _bar_key, _direction, _fin, _integral, _pos_fin
 from .paper import PaperExecutor, _Meta, _snapshot_request, _valid_bar
-from .risk import SymbolSpec, gold_spec
+from .risk import (
+    SymbolSpec,
+    _exec16_authority_claim,
+    _exec16_variants,
+    _norm_vocab,
+    _phrase_dissent,
+    gold_spec,
+)
 
 # Exness Standard MT5 specs (owner screenshot + verified stop-out).
 START_BALANCE_12 = 12.00
@@ -73,6 +81,42 @@ COMMISSION_PER_TRADE = 0.00
 MARGIN_CALL_LEVEL = 60.0  # % margin level, warning only, never closes
 STOP_OUT_LEVEL = 0.0  # % margin level, equity <= 0 closes
 OZ_PER_LOT = 100.0
+
+
+def _snapshot16():
+    """Module judges/vocab/class snapshot (sizing16b):
+    an on_fill/on_close callback or descriptor getter
+    rebinding margin_required or the authority judge
+    minted the next fill/order and governed every later
+    verdict.  Mutations never outlive their segment."""
+    globals_copy = dict(globals())
+    classes = [
+        (value, dict(vars(value)))
+        for value in globals_copy.values()
+        if type(value) is type
+        and value.__module__ == __name__]
+    return globals_copy, classes
+
+
+def _restore16(snapshot):
+    globals_copy, classes = snapshot
+    current = globals()
+    for key in list(current):
+        if key not in globals_copy:
+            del current[key]
+    for key, value in globals_copy.items():
+        if current.get(key) is not value:
+            current[key] = value
+    for cls, snap in classes:
+        try:
+            for name in list(vars(cls)):
+                if name not in snap:
+                    delattr(cls, name)
+            for name, value in snap.items():
+                if vars(cls).get(name) is not value:
+                    setattr(cls, name, value)
+        except Exception:  # noqa: BLE001,S110 - best effort
+            pass
 
 
 def margin_required(entry: float, lot_oz: float = LOT_OZ,
@@ -390,64 +434,171 @@ class ExnessPaperExecutor(PaperExecutor):
                 pass
 
     def _authority_dissent(self) -> bool:
-        """Forged-authority / dissent attrs stored on the
-        executor (sizing15b): official_leverage stating a
-        tighter leverage, genuine_connected=false beside
-        the book — authority dress over a margin stem is
-        itself the dissent, never minted, never ignored.
-        Plain credit/bonus policy is unchanged (ignored,
-        never margin); honest extras (official_volume)
-        name no margin stem."""
+        """Forged-authority / dissent attrs on the executor
+        (sizing15b, widened sizing16b): authority synonyms
+        (true/real/approved/validated/legit included) and
+        transformed/encoded/NATO/morse authority beside a
+        margin stem, birth-dressed stem attrs, descriptor
+        twins, and meta/note container or phrase dissent
+        beside the book — authority dress over a sizing
+        stem is itself the dissent, never minted, never
+        ignored.  Plain credit/bonus policy is unchanged
+        (ignored, never margin); honest extras
+        (official_volume, margin_used, pass_rate) name no
+        authority-plus-stem pair."""
         _known = {
             "_balance", "_half_spread", "_leverage",
             "_tracked", "_pending_orders", "_pending_closes",
             "_spec", "_exits", "_callback_errors",
             "_stepper", "_last_close", "_book_symbol_cache",
+            "_next_ticket", "_meta", "closed",
+            "_last_bar_index", "_last_bar_time_key",
             "on_fill", "on_close", "credit", "bonus"}
-        _authority = (
-            "official", "verified", "genuine", "actual",
-            "authoritative", "certified", "canonical",
-            "trusted", "authentic", "definitive")
         _stems = (
-            "leverage", "balance", "equity", "free",
-            "margin", "demo", "connected", "healthy", "ok",
-            "credit", "bonus", "live", "halted", "paused",
-            "offline", "disconnected")
+            "leverage", "margin", "freemargin", "volumemax",
+            "balance", "equity", "demo", "connected",
+            "healthy", "ok", "live", "halted", "halt",
+            "paused", "offline", "disconnected", "loss",
+            "losses", "positions", "drawdown", "credit",
+            "bonus", "filled", "confirmed", "recovered",
+            "clear", "eligible", "authority")
+        _stem_norms = {_norm_vocab(w) for w in _stems}
+        _filler = {"claim", "state", "status", "flag",
+                   "value", "is", "active", "mode"}
+
+        def _claim_of(value):
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, str):
+                low = value.strip().lower()
+                if low in ("true", "yes", "on", "1"):
+                    return True
+                if low in ("false", "no", "off", "0"):
+                    return False
+            return None
+
+        def _key_dissent(key, value):
+            if not isinstance(key, str) or key in _known:
+                return False
+            if _exec16_authority_claim(key, _stems):
+                return True
+            tokens = [t for t in re.split(
+                r"[^a-z]+", key.lower()) if t]
+            norms = {_norm_vocab(key)} | {
+                _norm_vocab(t) for t in
+                _exec16_variants(key)} | {
+                _norm_vocab("".join(
+                    c for c in t if c.isascii()))
+                for t in _exec16_variants(key)}
+            # Birth-dressed stem attr (sizing16b): a
+            # base85/morse/rot13 "leverage"/"demo" attr
+            # stating the book fact in dress.
+            plain_tokens = {_norm_vocab(t) for t in tokens}
+            rest = set(tokens) - set(_stems)
+            if plain_tokens & _stem_norms and rest <= _filler \
+                    and (rest or key.lower() not in (
+                        "demo", "connected", "healthy",
+                        "ok")):
+                # Stem+filler claim (leverage_claim); plain
+                # honest neighbours name the stem with a
+                # non-filler companion (margin_used).
+                return True
+            if norms & _stem_norms and key.lower() not in (
+                    "demo", "connected", "healthy", "ok",
+                    "margin_used", "official_volume") \
+                    and (not plain_tokens & _stem_norms
+                         or any(c not in
+                                "abcdefghijklmnopqrstuvwxyz_"
+                                for c in key.lower())):
+                return True
+            claim = _claim_of(value)
+            last = tokens[-1] if tokens else ""
+            return bool(
+                (last in ("demo", "connected", "healthy",
+                          "ok") and claim is False)
+                or (last in ("halted", "paused", "live",
+                             "offline", "disconnected")
+                    and claim is True))
+
+        def _value_dissent(value, depth=0):
+            if isinstance(value, str):
+                return _phrase_dissent(value) or \
+                    _exec16_authority_claim(value, _stems)
+            if depth >= 3:
+                return False
+            entries = None
+            try:
+                if isinstance(value, dict):
+                    entries = list(dict.items(value))[:64]
+                elif type(value).__name__ == "mappingproxy":
+                    entries = list(value.items())[:64]
+                elif type(value).__name__ == "ChainMap":
+                    entries = []
+                    for m in list(object.__getattribute__(
+                            value, "maps"))[:16]:
+                        if isinstance(m, dict):
+                            entries.extend(
+                                list(dict.items(m))[:64])
+                elif isinstance(value, (list, tuple)) or \
+                        type(value).__name__ == "deque":
+                    items = list(value)[:64]
+                    entries = [
+                        (item[0], item[1]) for item in items
+                        if isinstance(item, (list, tuple))
+                        and len(item) == 2]
+                    if any(_value_dissent(item, depth + 1)
+                           for item in items
+                           if isinstance(item, str)):
+                        return True
+            except Exception:  # noqa: BLE001 - unreadable
+                return True
+            if entries:
+                return any(
+                    _key_dissent(k, v)
+                    or _value_dissent(v, depth + 1)
+                    for k, v in entries)
+            return False
+
         try:
             stored = vars(self)
         except Exception:  # noqa: BLE001 - no stored attrs
-            return False
-        if not isinstance(stored, dict):
-            return False
-        for key, value in list(dict.items(stored))[:128]:
-            if not isinstance(key, str) or key in _known:
+            stored = {}
+        if isinstance(stored, dict):
+            for key, value in list(
+                    dict.items(stored))[:128]:
+                if _key_dissent(key, value):
+                    return True
+                if key not in _known and _value_dissent(
+                        value):
+                    return True
+        # Descriptor / class-attr twins (sizing16b): an
+        # approved_leverage property or a note property
+        # stating the claim was never read — the name
+        # alone dissents, note/meta values judge under
+        # pin/restore.
+        for klass in type(self).__mro__:
+            if klass in (object, ExnessPaperExecutor,
+                         PaperExecutor) or klass.__module__ \
+                    .startswith("goldenswing.execution."):
                 continue
-            tokens = [t for t in key.lower().replace(
-                "-", "_").split("_") if t]
-            joined = "".join(tokens)
-            has_authority = any(
-                t in _authority for t in tokens) or any(
-                joined.startswith(a) or joined.endswith(a)
-                for a in _authority)
-            stem = any(t in _stems for t in tokens) or any(
-                s in joined for s in _stems)
-            if has_authority and stem:
-                return True
-            claim = value if isinstance(value, bool) else None
-            if claim is None and isinstance(value, str):
-                low = value.strip().lower()
-                claim = True if low in (
-                    "true", "yes", "on", "1") else False \
-                    if low in ("false", "no", "off", "0") \
-                    else None
-            if tokens and tokens[-1] in (
-                    "demo", "connected", "healthy", "ok") \
-                    and claim is False:
-                return True
-            if tokens and tokens[-1] in (
-                    "halted", "paused", "live", "offline",
-                    "disconnected") and claim is True:
-                return True
+            for key, attr in list(vars(klass).items())[:128]:
+                if key.startswith("__") or key in _known \
+                        or callable(attr):
+                    continue
+                if _key_dissent(key, None):
+                    return True
+                if key in ("note", "meta") and hasattr(
+                        attr, "__get__"):
+                    snapshot = _snapshot16()
+                    try:
+                        value = attr.__get__(
+                            self, type(self))
+                    except Exception:  # noqa: BLE001
+                        return True
+                    finally:
+                        _restore16(snapshot)
+                    if _value_dissent(value):
+                        return True
         return False
 
     def _book_snapshot(self):
@@ -479,7 +630,8 @@ class ExnessPaperExecutor(PaperExecutor):
             self._authority_dissent())
 
     def margin_for(self, entry: float, volume_lots: float,
-                   _leverage=None) -> float:
+                   _leverage=None,
+                   _margin_required=margin_required) -> float:
         """Margin for ``volume_lots`` at ``entry`` under this leverage."""
         lev = self._leverage if _leverage is None else _leverage
         # Exact volume envelope (size13c): a Decimal hair
@@ -489,24 +641,33 @@ class ExnessPaperExecutor(PaperExecutor):
                     or volume_lots < Decimal("1e-8") \
                     or volume_lots > 100:
                 return 1e18
-            return margin_required(
+            return _margin_required(
                 entry, lot_oz=volume_lots * 100,
                 leverage=lev)
         if type(volume_lots) is Fraction:
             if volume_lots < Fraction(1, 100000000) \
                     or volume_lots > 100:
                 return 1e18
-            return margin_required(
+            return _margin_required(
                 entry, lot_oz=volume_lots * 100,
                 leverage=lev)
         vol = _pos_fin(volume_lots)
         if vol is None or vol < 1e-8 or vol > 100.0:
             return 1e18  # junk/oversize lots are unmeasurable
-        return margin_required(
+        return _margin_required(
             entry, lot_oz=vol * OZ_PER_LOT,
             leverage=lev)
 
     def account_state(self) -> AccountState:
+        # Descriptor getters are operator code (sizing16b):
+        # judge/vocab rebinding never outlives the read.
+        _snapshot = _snapshot16()
+        try:
+            return self._account_state_judged()
+        finally:
+            _restore16(_snapshot)
+
+    def _account_state_judged(self) -> AccountState:
         """Balance + equity + free margin (equity - used margin).
 
         The base class reports free_margin = equity; here free margin
@@ -567,6 +728,15 @@ class ExnessPaperExecutor(PaperExecutor):
 
     # -------------------------------------------------------- Executor API
     def place_order(self, request: OrderRequest) -> OrderResult:
+        _snapshot = _snapshot16()
+        try:
+            return self._place_order_judged(request)
+        finally:
+            _restore16(_snapshot)
+
+    def _place_order_judged(
+            self, request: OrderRequest) -> OrderResult:
+        _snapshot = _snapshot16()
         # Exec6c: validate BEFORE touching request fields — a
         # junk volume raised ValueError out of place_order, and
         # a NaN balance/half-spread compared False through
@@ -581,6 +751,9 @@ class ExnessPaperExecutor(PaperExecutor):
             return OrderResult(False, message="not an OrderRequest",
                                reason_code="order.invalid_request")
         refusal = validate_order_request(request)
+        # Request descriptor reads are operator code
+        # (sizing16b): restore judges before judging.
+        _restore16(_snapshot)
         if refusal is not None:
             return refusal
         if request.order_kind != "market":
@@ -717,7 +890,11 @@ class ExnessPaperExecutor(PaperExecutor):
         # Two passes (size7b TOCTOU): balance/book flipping
         # between the first read and the queueing must not
         # ride the stale snapshot; both passes must pass.
-        refusal = _judge() or _judge()
+        refusal = _judge()
+        _restore16(_snapshot)
+        if refusal is None:
+            refusal = _judge()
+            _restore16(_snapshot)
         if refusal is not None:
             return refusal
         if self._book_snapshot() != _snap:
@@ -732,6 +909,14 @@ class ExnessPaperExecutor(PaperExecutor):
 
     # ------------------------------------------------------------ bar pump
     def advance(self, bar: dict) -> list[dict]:
+        _snapshot = _snapshot16()
+        try:
+            return self._advance_pump(bar)
+        finally:
+            _restore16(_snapshot)
+
+    def _advance_pump(self, bar: dict) -> list[dict]:
+        _snapshot = _snapshot16()
         """Base fill/step pump + equity stop-out before the stepper.
 
         Mirrors :meth:`PaperExecutor.advance` (fills at the open,
@@ -898,6 +1083,9 @@ class ExnessPaperExecutor(PaperExecutor):
                                "reason": "insufficient margin at fill"})
                 continue
             self._fill(ticket, req, bar, idx, o, events)
+            # on_fill is operator code (sizing16b): a
+            # judge/vocab rebind never mints the next fill.
+            _restore16(_snapshot)
 
         # 3. stop-out first, then the stepper, per open position
         for ticket in list(dict.keys(self._tracked)) \

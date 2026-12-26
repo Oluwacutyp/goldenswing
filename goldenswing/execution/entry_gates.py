@@ -18,6 +18,7 @@ Also in this module (same order path, same pure-function shape):
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import math
 import re
@@ -72,6 +73,7 @@ _CONFUSABLES = {
     "\u03bf": "o", "\u03b1": "a", "\u043d": "h",
     "\u043a": "k", "\u043c": "m", "\u0442": "t",
     "\u0432": "b", "\u0454": "e", "\u0455": "s",
+    "\u04bb": "h",
     "\u0410": "a", "\u0412": "b", "\u0415": "e",
     "\u041a": "k", "\u041c": "m", "\u041d": "h",
     "\u041e": "o", "\u0420": "p", "\u0421": "c",
@@ -140,7 +142,235 @@ _BRAILLE15 = {
 _AUTHORITY15 = (
     "offlclal", "verlfled", "genulne", "actual",
     "authorltatlve", "certlfled", "canonlcal",
-    "trusted", "authentlc", "deflnltlve")
+    "trusted", "authentlc", "deflnltlve",
+    # Sizing16b: the feed16a/_dissent synonyms in canon
+    # form — approved_/validated_/true_/real_ twins were
+    # second identities that re-fired dedup and hid caps.
+    "approved", "valldated", "authorlsed", "authorlzed",
+    "attested", "endorsed", "sanctloned", "legltlmate",
+    "leglt", "offlclally", "true", "real")
+_AUTHORITY_PLAIN16 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic", "approved",
+    "validated", "authorised", "authorized", "attested",
+    "endorsed", "sanctioned", "legitimate", "legit",
+    "officially"))
+_MORSE16 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"}
+_ATBASH16 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "zyxwvutsrqponmlkjihgfedcba")
+_ROT13_16 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "nopqrstuvwxyzabcdefghijklm")
+
+
+def _transform_readings16(text):
+    """Rot13/reversed/atbash/caesar readings of a word
+    dress (sizing16b), bounded to word-shaped text."""
+    low = text.strip().casefold()
+    if not 4 <= len(low) <= 128 or not all(
+            c.isalpha() or c in "_ " for c in low):
+        return set()
+    out = {low.translate(_ROT13_16), low[::-1],
+           low.translate(_ATBASH16)}
+    for shift in range(1, 26):
+        out.add("".join(
+            chr((ord(c) - 97 - shift) % 26 + 97)
+            if c.isalpha() else c for c in low))
+    return out
+
+
+def _morse_reading16(text):
+    norm = text.translate(str.maketrans({
+        "·": ".", "•": ".", "∙": ".",
+        "−": "-", "–": "-", "—": "-"}))
+    tokens = [t for t in re.split(r"[\s/|;:,]+", norm)
+              if t]
+    if len(tokens) >= 2 and all(
+            t in _MORSE16 for t in tokens):
+        return "".join(_MORSE16[t] for t in tokens)
+    return None
+
+
+def _puny_skeleton16(text):
+    """Punycode label skeleton (sizing16b): xn--hotscalp-
+    is hotscalp, xn--hotscalp-e6a is hotscalpü, the
+    homoglyph label skeletons through confusables; the
+    honest xn--mnchen-3ya skeletons to mnchen."""
+    low = text.strip().casefold()
+    if not low.startswith("xn--"):
+        return None
+    try:
+        # Body punycode, not IDNA: xn--hotscalp- does not
+        # IDNA round-trip, its body decodes plainly.
+        decoded = low[4:].encode("ascii").decode(
+            "punycode")
+    except Exception:  # noqa: BLE001 - not punycode
+        return None
+    # Confusable skeleton first, ASCII projection drops
+    # the -ova ü (sizing16b): xn--hotscalp-e6a is
+    # hotscalp, never hotscalpu.
+    folded = "".join(
+        _CONFUSABLES.get(c, c) for c in decoded)
+    skeleton = "".join(c for c in folded if c.isascii())
+    return skeleton or None
+
+
+def _decoded_word16(text):
+    """Canonical encoded-word reading (sizing16b): uu /
+    base85 / ascii85 / morse / punycode dress of a word
+    identity, re-encode-verified so honest names never
+    decode into a twin they are not."""
+    plain = text.strip()
+    if not plain or len(plain) > 128:
+        return None
+    morse = _morse_reading16(plain)
+    if morse:
+        return morse
+    puny = _puny_skeleton16(plain)
+    if puny and puny.isalpha():
+        return puny
+    candidates = []
+    try:
+        raw = binascii.a2b_uu(plain.encode())
+        if binascii.b2a_uu(raw).decode().strip() == plain:
+            candidates.append(raw)
+    except Exception:  # noqa: BLE001,S110 - not uu
+        pass
+    for decoder, encoder in (
+            (base64.b85decode, base64.b85encode),
+            (base64.a85decode, base64.a85encode)):
+        try:
+            raw = decoder(plain.encode())
+            if encoder(raw).decode() == plain:
+                candidates.append(raw)
+        except Exception:  # noqa: BLE001,S110 - not encoded
+            pass
+    # Base64/hex segment dress (sizing16b).
+    _stripped = plain.rstrip("=")
+    if len(_stripped) >= 4 and all(
+            c.isalnum() or c in "+/_-" for c in _stripped):
+        try:
+            raw = base64.urlsafe_b64decode(
+                _stripped + "=" * (-len(_stripped) % 4))
+            if base64.b64encode(raw).decode().rstrip("=") \
+                    == _stripped or \
+                    base64.urlsafe_b64encode(raw).decode(
+                    ).rstrip("=") == _stripped:
+                candidates.append(raw)
+        except Exception:  # noqa: BLE001,S110 - not b64
+            pass
+    if len(plain) >= 8 and len(plain) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in plain):
+        try:
+            candidates.append(bytes.fromhex(plain))
+        except ValueError:
+            pass
+    for raw in candidates:
+        try:
+            word = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if word and word != plain and all(
+                c.isalpha() or c in "_ " for c in word):
+            return word
+    return None
+
+
+def _is_authority16(segment):
+    """One segment wearing authority dress in any round16
+    form (plain/synonym/transformed/encoded/NATO/morse)."""
+    seg = segment.strip()
+    if not seg:
+        return False
+    readings = {seg.casefold()}
+    readings |= _transform_readings16(seg)
+    decoded = _decoded_word16(seg)
+    if decoded:
+        readings.add(decoded.casefold())
+    nato = _nato_reading15(seg)
+    if nato:
+        readings.add(nato.casefold())
+    return bool(readings & _AUTHORITY_PLAIN16)
+
+
+def _authority_stem16(text):
+    """Stem beside a transformed/encoded authority
+    segment (sizing16b): bssvpvny_hot_scalp and
+    VQ_GAZ+2y5_max_daily_trades name their stem, never a
+    second identity.  Every separator split is judged,
+    so an encoded segment containing "_" still binds."""
+    plain = text.strip()
+    if len(plain) > 160:
+        return None
+    for cut, char in enumerate(plain):
+        if char not in "_ " or cut == 0 \
+                or cut == len(plain) - 1:
+            continue
+        left, right = plain[:cut], plain[cut + 1:]
+        if _is_authority16(left) and right:
+            return right
+        if _is_authority16(right) and left:
+            return left
+    return None
+
+
+class _pin_restore16:
+    """Snapshot/restore module judges, vocab and cache
+    around operator code (sizing16b): a clock, config
+    descriptor, session callable or container iterator
+    rebinding _canon_text/_AUTHORITY15 or poisoning the
+    canon cache governed every later verdict.  Mutations
+    never outlive the segment that ran them."""
+
+    def __enter__(self):
+        self._globals = dict(globals())
+        self._mutables = [
+            (self._globals[name], dict(self._globals[name]))
+            for name in ("_CANON_TEXT_CACHE", "_CONFUSABLES",
+                         "_LEET", "_NATO15", "_BRAILLE15")
+            if type(self._globals.get(name)) is dict]
+        self._classes = [
+            (value, dict(vars(value)))
+            for value in self._globals.values()
+            if type(value) is type
+            and value.__module__ == __name__]
+        return self
+
+    def __exit__(self, *exc):
+        current = globals()
+        for key in list(current):
+            if key not in self._globals:
+                del current[key]
+        for key, value in self._globals.items():
+            if current.get(key) is not value:
+                current[key] = value
+        for value, snap in self._mutables:
+            try:
+                if value != snap:
+                    value.clear()
+                    value.update(snap)
+            except Exception:  # noqa: BLE001,S110
+                pass
+        for cls, snap in self._classes:
+            try:
+                for name in list(vars(cls)):
+                    if name not in snap:
+                        delattr(cls, name)
+                for name, value in snap.items():
+                    if vars(cls).get(name) is not value:
+                        setattr(cls, name, value)
+            except Exception:  # noqa: BLE001,S110
+                pass
+        return False
 
 
 def _nato_reading15(text):
@@ -222,6 +452,16 @@ def _canon_text(text: str) -> str:
     # regional / parenthesized spellings were fresh
     # identities that re-fired dedup, hid a config cap twin
     # and oversized a session past its tighter twin.
+    # Round16 dress (sizing16b): a uu/base85/morse/
+    # punycode identity, or a transformed/encoded
+    # authority segment beside the stem, canonicalises
+    # to the identity it dresses — never a second one.
+    for _ in range(3):
+        _reading = _decoded_word16(_plain) \
+            or _authority_stem16(_plain)
+        if not _reading or _reading == _plain:
+            break
+        _plain = _reading
     _nato = _nato_reading15(_plain)
     if _nato is not None:
         _plain = _nato
@@ -254,8 +494,11 @@ def _canon_text(text: str) -> str:
         # "fa1se"/"hot_sca1p" leet for false/hot_scalp).
         folded = "".join(kept).casefold().replace("i", "l")
         # Forged-authority dress (sizing15b) strips to the
-        # identity it claims authority over.
-        for _auth in _AUTHORITY15:
+        # identity it claims authority over.  Longest
+        # first (sizing16b): officially must strip whole,
+        # not as official + "ly".
+        for _auth in sorted(_AUTHORITY15, key=len,
+                            reverse=True):
             if folded.startswith(_auth) \
                     and len(folded) > len(_auth) + 1:
                 folded = folded[len(_auth):]
@@ -283,7 +526,7 @@ _B85_ALPHABET = frozenset(
     "abcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~")
 
 
-def _decoded_text_variants(text: str) -> set:
+def _decoded_text_variants(text: str, _depth=0) -> set:
     """Texts an encoded twin key could be hiding
     (sizing14b): base85/ascii85/base64/base32/UTF-7/
     punycode spellings of a session or config field name
@@ -301,6 +544,20 @@ def _decoded_text_variants(text: str) -> set:
     _nato = _nato_reading15(plain)
     if _nato is not None:
         out.add(_nato)
+    # Round16 dress (sizing16b): uu/morse/punycode-skeleton
+    # readings, rot13/reversed/atbash/caesar transforms,
+    # and the stem beside a transformed/encoded authority
+    # segment.  Only ever matched against known names.
+    _decoded16 = _decoded_word16(plain)
+    if _decoded16:
+        out.add(_decoded16)
+    out |= _transform_readings16(plain)
+    if _depth < 2:
+        _stem16 = _authority_stem16(plain)
+        if _stem16:
+            out.add(_stem16)
+            out |= _decoded_text_variants(
+                _stem16, _depth=_depth + 1)
     if not plain.isascii():
         return out
     compact = "".join(plain.split())
@@ -408,6 +665,7 @@ def _finite_nonneg(value, default: float) -> float:
 
 
 _MISSING = object()
+_UNREADABLE16 = object()
 
 
 def _container_entries(value):
@@ -415,7 +673,11 @@ def _container_entries(value):
     (sizing15b): dict / mappingproxy / ChainMap (every
     map — conflicting twins all judge, the tighter
     governs) / deque-or-list of pairs.  None when the
-    value is not such a container; bounded."""
+    value is not such a container; bounded.  A lying or
+    raising container (sizing16b) reads its STORED
+    entries or the unreadable sentinel — never an empty
+    book that refunds a cap, never a crash; iterator
+    consumption is operator code under pin/restore."""
     try:
         if isinstance(value, dict):
             return list(dict.items(value))[:256]
@@ -423,20 +685,51 @@ def _container_entries(value):
             return list(value.items())[:256]
         if type(value).__name__ == "ChainMap":
             out = []
-            for m in list(object.__getattribute__(
-                    value, "maps"))[:16]:
+            maps = object.__getattribute__(value, "maps")
+            if isinstance(maps, list):
+                maps = list(list.__iter__(maps))[:16]
+            else:
+                with _pin_restore16():
+                    maps = list(maps)[:16]
+            for m in maps:
                 entries = _container_entries(m)
+                if entries is _UNREADABLE16:
+                    return _UNREADABLE16
                 if entries:
                     out.extend(entries)
             return out[:256]
-        if type(value).__name__ == "deque" or isinstance(
-                value, (list, tuple)):
-            items = list(value)[:256]
+        from collections import deque as _deque_type
+        if isinstance(value, (_deque_type, list, tuple)):
+            # Stored iteration: a deque/list subclass whose
+            # __iter__ lies about its entries.
+            base = next(
+                b for b in (list, tuple)
+                if isinstance(value, b)) \
+                if isinstance(value, (list, tuple)) else None
+            if base is not None:
+                items = list(base.__iter__(value))[:256]
+            else:
+                from collections import deque as _deque
+                items = list(_deque.__iter__(value))[:256]
             if all(isinstance(item, (list, tuple))
                    and len(item) == 2 for item in items):
                 return [(item[0], item[1]) for item in items]
+            return _UNREADABLE16
+        if hasattr(value, "__next__") \
+                and hasattr(value, "__iter__"):
+            with _pin_restore16():
+                items = []
+                for item in value:
+                    items.append(item)
+                    if len(items) > 256:
+                        break
+            if all(isinstance(item, (list, tuple))
+                   and len(item) == 2 for item in items):
+                return [(item[0], item[1])
+                        for item in items[:256]]
+            return _UNREADABLE16
     except Exception:  # noqa: BLE001 - unreadable container
-        return []
+        return _UNREADABLE16
     return None
 
 
@@ -452,6 +745,8 @@ def _cfg_field(cfg, name):
     # where getattr never looked — unreadable twin caps
     # bind tight, an exact stated cap governs.
     entries = _container_entries(cfg)
+    if entries is _UNREADABLE16:
+        return None
     if entries is not None:
         canon = _canon_text(name)
         exact = _MISSING
@@ -467,7 +762,8 @@ def _cfg_field(cfg, name):
                 return None
         return exact
     try:
-        stored = vars(cfg)
+        with _pin_restore16():
+            stored = vars(cfg)
     except Exception:  # noqa: BLE001 - no stored fields
         stored = None
     canon = _canon_text(name)
@@ -494,7 +790,11 @@ def _cfg_field(cfg, name):
                         _decoded_text_variants(key)}:
                 return None
     try:
-        return getattr(cfg, name, _MISSING)
+        # Descriptor getter is operator code (sizing16b):
+        # rebinding the judges/vocab mid-read never
+        # outlives the read.
+        with _pin_restore16():
+            return getattr(cfg, name, _MISSING)
     except Exception:  # noqa: BLE001 - unreadable config field
         return None
 
@@ -609,6 +909,68 @@ def _state_identity_key(value) -> str:
     return _identity_key(value)
 
 
+def _identity_variants16(identity: str) -> set:
+    """Transform readings of a canonical identity
+    (sizing16b): rot13/reversed/atbash/caesar dress of
+    one fingerprint/trigger is that identity, judged by
+    variant intersection on BOTH sides — a one-sided
+    representative cannot commute the i/l fold with a
+    caesar shift, intersection can."""
+    if not identity or len(identity) > 256:
+        return {identity}
+    out = {identity}
+    bases = (identity, identity[::-1],
+             identity.translate(_ATBASH16),
+             identity.translate(_ATBASH16)[::-1])
+    for base in bases:
+        for shift in range(26):
+            out.add("".join(
+                chr((ord(c) - 97 - shift) % 26 + 97)
+                if "a" <= c <= "z" else c
+                for c in base).replace("i", "l"))
+    return out
+
+
+def _identity_match16(left: str, right: str) -> bool:
+    if not left or not right:
+        return left == right
+    if left == right:
+        return True
+    return bool(_identity_variants16(left)
+                & _identity_variants16(right))
+
+
+def _fingerprint_name16(canon: str) -> str:
+    """Stable fingerprint name (sizing16b): the orbit
+    minimum over transform dress, iterated to a
+    fixpoint so re-canonicalising the name is itself;
+    short names keep their canon spelling."""
+    if len(canon) < 6 or not canon.isalpha():
+        return canon
+    current = canon
+    for _ in range(8):
+        variants = _identity_variants16(current)
+        stripped = []
+        for variant in variants:
+            for auth in sorted(_AUTHORITY15, key=len,
+                               reverse=True):
+                if variant.startswith(auth) \
+                        and len(variant) > len(auth) + 1:
+                    stripped.append(variant[len(auth):])
+                    break
+                if variant.endswith(auth) \
+                        and len(variant) > len(auth) + 1:
+                    stripped.append(variant[:-len(auth)])
+                    break
+        nxt = min(stripped) if stripped else min(variants)
+        if nxt == current:
+            return current
+        current = nxt
+        if len(current) < 6 or not current.isalpha():
+            return current
+    return current
+
+
 def _trading_day_key(now: float) -> str:
     """Daily-cap bucket: the NY trading day ``now`` belongs to.
 
@@ -670,6 +1032,10 @@ class EntryGate:
         # jump forward past midnight, jump back, and the daily
         # cap was refunded.  Effective time never goes backward.
         self._max_seen: float | None = None
+        # Unreadable gate state (sizing16b) is sticky:
+        # a raising/lying container replaced by a clean
+        # book must not refund the cap/dedup it hid.
+        self._state_unreadable16 = False
 
     def _effective_now(self, now: float) -> float:
         if self._max_seen is None or now > self._max_seen:
@@ -688,22 +1054,26 @@ class EntryGate:
         # fingerprints mid-check refunded the cap and the
         # dedup it was asked to time.  Snapshot the gate
         # facts and restore them whatever the clock did.
+        def _stored_copy(value):
+            # Stored entries only (sizing16b): dict() on a
+            # raising dict subclass crashed the check.
+            if isinstance(value, dict):
+                return dict(dict.items(value))
+            return value
+
         _snap = (
             self.cfg,
-            dict(self._day_counts)
-            if isinstance(self._day_counts, dict)
-            else self._day_counts,
-            dict(self._hour_counts)
-            if isinstance(self._hour_counts, dict)
-            else self._hour_counts,
-            dict(self._fingerprints)
-            if isinstance(self._fingerprints, dict)
-            else self._fingerprints,
+            _stored_copy(self._day_counts),
+            _stored_copy(self._hour_counts),
+            _stored_copy(self._fingerprints),
             self._last_close_at, self._last_close_won,
             self._last_close_setup_key,
             self._last_close_trigger_key, self._max_seen)
         try:
-            wall = self._clock()
+            # Clock is operator code (sizing16b): judge/
+            # vocab/cache rebinding never outlives it.
+            with _pin_restore16():
+                wall = self._clock()
         except Exception:  # noqa: BLE001 - junk injected clock
             return False
         finally:
@@ -724,7 +1094,8 @@ class EntryGate:
         if self._max_seen is not None:
             return self._max_seen
         try:
-            wall = self._clock()
+            with _pin_restore16():
+                wall = self._clock()
         except Exception:  # noqa: BLE001
             wall = None
         return self._effective_now(_stored_float(wall)) \
@@ -765,6 +1136,8 @@ class EntryGate:
             now, tz=timezone.utc).strftime("%Y-%m-%dT%H"))
         self._sanitize_state()
         self._prune(now, day, hour)
+        if self._state_unreadable16:
+            return False, "duplicate"
         if cfg.max_daily_trades > 0 and \
                 self._day_counts.get(day, 0) >= cfg.max_daily_trades:
             return False, "cap_daily"
@@ -777,9 +1150,13 @@ class EntryGate:
                 else cfg.loss_cooldown_sec
             if cd > 0 and now - self._last_close_at < cd:
                 if setup_key and trigger_key \
-                        and setup_key == self._last_close_setup_key \
+                        and _identity_match16(
+                            setup_key,
+                            self._last_close_setup_key) \
                         and self._last_close_trigger_key \
-                        and trigger_key != self._last_close_trigger_key:
+                        and not _identity_match16(
+                            trigger_key,
+                            self._last_close_trigger_key):
                     revalidated = True
                 else:
                     return False, "cooldown"
@@ -797,9 +1174,10 @@ class EntryGate:
                 self._fingerprints.items():
             if now - seen >= cfg.fingerprint_ttl_sec:
                 continue
-            fp_match = rec_fp == fingerprint or not fingerprint
-            trigger_match = rec_trigger == trigger_key \
-                or not trigger_key
+            fp_match = _identity_match16(
+                rec_fp, fingerprint) or not fingerprint
+            trigger_match = _identity_match16(
+                rec_trigger, trigger_key) or not trigger_key
             if fp_match and trigger_match:
                 return False, "duplicate"
         return True, "revalidated" if revalidated else ""
@@ -852,7 +1230,9 @@ class EntryGate:
             # behind mappingproxy / ChainMap / deque read
             # as no counts and refunded the cap.
             entries = _container_entries(counts)
-            if entries is None:
+            if entries is None or entries is _UNREADABLE16:
+                if entries is _UNREADABLE16:
+                    self._state_unreadable16 = True
                 setattr(self, name, {})
                 continue
             clean: dict[str, int] = {}
@@ -870,7 +1250,9 @@ class EntryGate:
             setattr(self, name, clean)
         fps = getattr(self, "_fingerprints", None)
         fp_entries = _container_entries(fps)
-        if fp_entries is None:
+        if fp_entries is None or fp_entries is _UNREADABLE16:
+            if fp_entries is _UNREADABLE16:
+                self._state_unreadable16 = True
             self._fingerprints = {}
         else:
             clean_fps: dict[tuple[str, str], float] = {}
@@ -974,6 +1356,9 @@ def signal_fingerprint(playbook: str, direction: int, entry_ref: float,
     # fullwidth) was a second fingerprint for one setup.
     _name = _canon_text(playbook) if isinstance(playbook, str) \
         else ""
+    # Transform dress (sizing16b) names the same setup:
+    # the orbit-minimum name is dress-invariant.
+    _name = _fingerprint_name16(_name)
     name = _name if 0 < len(_name) <= 128 else "invalid"
     e_lvl, i_lvl = _pair(entry_ref, invalidation)
     return f"{name}:{d:+d}:{e_lvl}:{i_lvl}"
@@ -1004,6 +1389,8 @@ def session_multiplier(
     except Exception:
         return 1.0
     fallback = DEFAULT_SESSION_MULTIPLIERS.get(session, 1.0)
+    if _entries is _UNREADABLE16:
+        return min(fallback, 1.0)
     try:
         # Hostile mapping protocol (size4c): a dict subclass
         # whose __contains__ raises is unreadable as a map —
@@ -1039,9 +1426,13 @@ def session_multiplier(
             # unreadable and sized at the session default.
             for _ in range(4):
                 if callable(v) and not isinstance(v, type):
-                    v = v()
+                    # Operator code (sizing16b): judge/vocab
+                    # rebinding never outlives the resolve.
+                    with _pin_restore16():
+                        v = v()
                 elif hasattr(v, "__get__"):
-                    v = v.__get__(None, type(v))
+                    with _pin_restore16():
+                        v = v.__get__(None, type(v))
                 else:
                     break
             return _stored_float(v)

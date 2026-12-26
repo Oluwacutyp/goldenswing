@@ -70,6 +70,22 @@ FIXED_LOTS_EQUITY_PCT = 0.10
 UNREALISTIC_TARGET_PCT = 0.50
 FAST_GROWTH_MODES = frozenset({"FAST_GROWTH", "FIXED_LOTS"})
 
+# Callback pin/restore (size16a audit): a property /
+# descriptor getter rebinding the judge/vocab globals
+# mid-judgment minted the verdict and persisted for
+# every later judge.  Originals are captured once at
+# module load (end of file) and restored on judge entry
+# and after every getter.
+_JUDGES16 = None
+
+
+def _restore_judges16():
+    if _JUDGES16:
+        _g = globals()
+        for _name, _value in _JUDGES16:
+            if _g.get(_name) is not _value:
+                _g[_name] = _value
+
 
 _NUMPY_NUMERIC = ("float16", "float32", "float64",
                   "int8", "int16", "int32", "int64",
@@ -140,7 +156,8 @@ _SECRET_RE = re.compile(
     r"(?=[A-Za-z0-9_-]{8,}\b)(?=\S*\d)\S+"
     r"|\b(?:password|passwd|passphrase|passcode|pwd|pass|"
     r"secret|credential|api[_-]?key|token)\s*"
-    r"\((?:chunked|nato|braille)\)\s*(?:is\s+)?[:=]?\s*"
+    r"\((?:chunked|nato|braille|uu|punycode|morse|"
+    r"base85|ascii85)\)\s*(?:is\s+)?[:=]?\s*"
     r"(?:[A-Za-z0-9+/=]{2,}(?:[ _.\-/][A-Za-z0-9+/=]{2,})*"
     r"|[\u2800-\u28ff]+|\S+)"
     r"|-----BEGIN[^-]*PRIVATE KEY-----[\s\S]*)")
@@ -215,7 +232,12 @@ _BRAILLE15 = dict(zip(
 _AUTHORITY15 = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "real", "actual", "genuine",
-    "trusted", "definitive", "authentic"))
+    "trusted", "definitive", "authentic",
+    # Round16 synonyms (size16a): an approved/validated/
+    # attested lots claim is the same forged authority.
+    "approved", "validated", "authorised", "authorized",
+    "attested", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially"))
 _NATO_SEQ15 = re.compile(
     r"(?i)\b(?:" + "|".join(sorted(_NATO15, key=len,
                                      reverse=True))
@@ -235,8 +257,316 @@ def _secret_shaped15(val) -> bool:
         c.isalpha() for c in str.__str__(val))
 
 
-def _dress15_texts(text: str) -> list:
+# Round16 dress (size16a): uu / morse (space, slash, pipe,
+# unicode) / punycode plain and -ova / reversed / atbash /
+# caesar stems, and authority claims that are themselves
+# transformed, encoded or spelled beside a stem.  Canonical
+# re-encode only for uu/punycode, and transformed readings
+# only when they land on a sizing stem, so honest names
+# (xn--mnchen-3ya, pass_rate, approved_volume) never decode
+# into a twin they are not.
+_MORSE16 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"}
+_MORSE16_RE = re.compile(
+    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+_MORSE16_TRANS = str.maketrans("−–—·•", "---..")
+_ATBASH16 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "zyxwvutsrqponmlkjihgfedcba")
+_STEMS16 = frozenset((
+    "loss", "win", "flat", "invalid", "disconnected",
+    "connected", "healthy", "unhealthy", "ok", "demo",
+    "skip", "decline", "declined", "rejected", "disabled",
+    "offline", "password", "passwd", "pass", "pwd",
+    "token", "secret", "credential", "apikey", "lots",
+    "lot", "volumemax", "maxvolume", "volumemin",
+    "minvolume", "volumestep", "tickvalue", "ticksize",
+    "margin", "leverage", "kelly", "risk", "rnet",
+    "verdict", "decision", "status", "outcome", "result",
+    "fixedlots", "fastgrowth", "percent", "tradeallowed",
+    "accounttype", "isdemo", "insufficientmargin",
+    "margininsufficient", "notconnected", "notok",
+    "realaccount", "liveaccount", "marketclosed",
+    "limit", "step", "contractsize", "spread", "digits",
+    "point", "rawlots", "riskmoney", "realizedrisk",
+    "minrisk", "targetrisk", "mode", "guards", "warnings",
+    "exceedshaltallowance", "maxtrades", "marginshield"))
+
+
+def _caesar16(word, shift):
+    return "".join(
+        chr((ord(c) - 97 + shift) % 26 + 97)
+        if "a" <= c <= "z" else c for c in word)
+
+
+def _transformed16_map():
+    out = {}
+    for word in _STEMS16 | _AUTHORITY15:
+        forms = {word[::-1], word.translate(_ATBASH16),
+                 codecs.encode(word, "rot_13")}
+        if len(word) >= 4:
+            forms |= {_caesar16(word, n) for n in range(1, 26)}
+        for form in forms:
+            if form != word:
+                out.setdefault(form, word)
+    return out
+
+
+_TRANSFORMED16 = _transformed16_map()
+
+
+def _authority_spellings16():
+    morse_word = {letter: code
+                  for code, letter in _MORSE16.items()}
+    nato_word = {}
+    for word, letter in _NATO15.items():
+        nato_word.setdefault(letter, word)
+    braille_word = {letter: cell
+                    for cell, letter in _BRAILLE15.items()
+                    if len(letter) == 1 and letter.isalpha()}
+    spellings = {}
+    for word in _AUTHORITY15:
+        forms = {word, word[::-1],
+                 codecs.encode(word, "rot_13"),
+                 word.translate(_ATBASH16),
+                 base64.b64encode(word.encode()).decode(),
+                 base64.b64encode(
+                     word.encode()).decode().rstrip("="),
+                 base64.b32encode(word.encode()).decode(),
+                 base64.b32encode(
+                     word.encode()).decode().rstrip("="),
+                 base64.b85encode(word.encode()).decode(),
+                 base64.a85encode(word.encode()).decode(),
+                 binascii.b2a_uu(
+                     word.encode()).decode().strip(),
+                 word.encode().hex(),
+                 f"xn--{word}-",
+                 (word + "ü").encode("idna").decode(),
+                 " ".join(morse_word[c] for c in word),
+                 "/".join(morse_word[c] for c in word),
+                 " ".join(nato_word[c] for c in word),
+                 "".join(braille_word[c] for c in word)}
+        shifts = range(1, 26) if len(word) >= 6 else (13,)
+        forms |= {_caesar16(word, n) for n in shifts}
+        # NATO alfa/alpha and whisky/whiskey both spell it.
+        forms |= {form.replace("alfa", "alpha").replace(
+            "whiskey", "whisky") for form in list(forms)}
+        forms |= {form.replace("alpha", "alfa").replace(
+            "whisky", "whiskey") for form in list(forms)}
+        for form in forms:
+            spellings.setdefault(form.casefold(), word)
+    return spellings
+
+
+_AUTHORITY_SPELLINGS16 = _authority_spellings16()
+_AUTHORITY_SPACE16 = tuple(
+    form for form in _AUTHORITY_SPELLINGS16 if " " in form)
+
+
+def _uu_reading16(cand):
+    if not 4 <= len(cand) <= 128 \
+            or not 34 <= ord(cand[0]) <= 64:
+        return None
+    try:
+        raw = binascii.a2b_uu(cand)
+    except Exception:  # noqa: BLE001 - not uu
+        return None
+    if raw and binascii.b2a_uu(raw).decode().strip() == cand:
+        try:
+            word = raw.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        if word.isprintable() and re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*", word):
+            return word
+    return None
+
+
+def _dress16_texts(text: str) -> list:
     out = []
+
+    def add(reading, start=None, end=None):
+        # A span reading alone only counts when the span
+        # is the whole text (size16a): a rot13 junk
+        # candidate of pass_rate carries cnff, whose stem
+        # reading pass alone minted a secret twin; the
+        # substituted pass_rate is the honest reading.
+        if start is None:
+            if reading and reading != text:
+                out.append(reading)
+            return
+        if reading:
+            if reading != text and \
+                    text[:start].strip(" _") == "" and \
+                    text[end:].strip(" _") == "":
+                out.append(reading)
+            joined = text[:start] + reading + text[end:]
+            if joined != text:
+                out.append(joined)
+
+    # Morse runs anywhere, any separator dress.
+    if any(c in text for c in ".-−–—·•"):
+        for match in _MORSE16_RE.finditer(text):
+            tokens = [tok.translate(_MORSE16_TRANS)
+                      for tok in re.split(
+                          r"[\s/|;:,]+", match.group(0))
+                      if tok]
+            if len(tokens) >= 2 and all(
+                    tok in _MORSE16 for tok in tokens):
+                add("".join(_MORSE16[tok] for tok in tokens),
+                    match.start(), match.end())
+    # Punycode labels: xn--volumemax- is volumemax,
+    # xn--volumemax-y9a is volumemaxü (skeleton volumemax),
+    # xn--mnchen-3ya skeletons to honest mnchen.
+    if "xn--" in text.casefold():
+        for match in re.finditer(r"(?i)xn--[a-z0-9-]+", text):
+            label = match.group(0)
+            for cut in range(len(label), 6, -1):
+                head, tail = label[:cut], label[cut:]
+                if tail and not tail.isalpha():
+                    continue
+                body = head[4:].casefold()
+                try:
+                    decoded = body.encode().decode("punycode")
+                    if decoded.encode(
+                            "punycode").decode() != body:
+                        continue
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if not decoded:
+                    continue
+                folded = unicodedata.normalize(
+                    "NFKD", decoded + tail)
+                skeleton = "".join(
+                    c for c in folded
+                    if ord(c) < 128
+                    and not unicodedata.combining(c))
+                add(decoded + tail,
+                    match.start(), match.end())
+                add(skeleton, match.start(), match.end())
+                add("".join(c for c in decoded + tail
+                            if ord(c) < 128),
+                    match.start(), match.end())
+                if tail:
+                    add(skeleton)
+                break
+    # uu segments and uu prefixes glued to a stem or an
+    # assignment tail (uu(password)=<secret>).
+    starts = {0}
+    for match in re.finditer(r"[\s_]", text):
+        starts.add(match.end())
+    for start in sorted(starts):
+        if start >= len(text) \
+                or not 34 <= ord(text[start]) <= 64:
+            continue
+        for length in range(4, min(len(text) - start, 24) + 1):
+            cand = text[start:start + length]
+            word = _uu_reading16(cand)
+            if word:
+                add(word, start, start + length)
+    # Base85/ascii85 label glued to an assignment tail:
+    # only a stem/authority/secret landing counts.
+    for start in sorted(starts):
+        for length in range(4, min(len(text) - start, 15) + 1):
+            if length % 5 == 1:
+                continue
+            if start + length < len(text) and text[
+                    start + length] not in "=: _\t":
+                continue
+            cand = text[start:start + length]
+            if cand.isalnum() or " " in cand:
+                continue
+            for decoder, encoder in (
+                    (base64.b85decode, base64.b85encode),
+                    (base64.a85decode, base64.a85encode)):
+                try:
+                    raw = decoder(cand.encode())
+                    word = raw.decode("ascii")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if encoder(raw).decode() == cand and (
+                        word.casefold() in _STEMS16
+                        or word.casefold() in _AUTHORITY15):
+                    add(word, start, start + length)
+    # Reversed/atbash/caesar/rot13 tokens landing on a stem.
+    for match in re.finditer(r"[A-Za-z]{2,16}", text):
+        word = _TRANSFORMED16.get(match.group(0).casefold())
+        if word:
+            add(word, match.start(), match.end())
+    # Whole-phrase reversed/atbash dress.
+    if len(text) <= 2000:
+        squashed = re.sub(r"[^a-z]", "", text.casefold())
+        for cand in (text[::-1], text.translate(_ATBASH16)):
+            cand_squashed = re.sub(
+                r"[^a-z]", "", cand.casefold())
+            if any(stem in cand_squashed for stem in (
+                    "disconnected", "insufficientmargin",
+                    "volumemax", "decision", "password")):
+                add(cand)
+        del squashed
+    # Authority segment/glued prefix or suffix beside a
+    # stem: the remainder is the claim.  Authority over
+    # plain volume is honest telemetry, never a lots twin.
+    def authority_remainder(remainder):
+        remainder = remainder.strip(" _")
+        if not remainder:
+            return
+        squashed = re.sub(r"[^a-z]", "", remainder.casefold())
+        if squashed == "volume":
+            return
+        # Remainder must land on a sizing stem (size16a):
+        # a short authority spelling beside honest
+        # telemetry (pass_rate) is not a forged claim.
+        if squashed not in _STEMS16 and not any(
+                squashed.startswith(stem)
+                for stem in _STEMS16 if len(stem) >= 4):
+            return
+        add(remainder)
+        add("official " + remainder)
+
+    segments = [(m.group(0), m.start(), m.end())
+                for m in re.finditer(r"[^\s_]+", text)]
+    for idx, (seg, _start, end) in enumerate(segments):
+        if seg.casefold() in _AUTHORITY_SPELLINGS16 \
+                and idx + 1 < len(segments):
+            authority_remainder(text[end:])
+        if seg.casefold() in _AUTHORITY_SPELLINGS16 \
+                and idx > 0:
+            authority_remainder(text[:segments[idx][1]])
+    low = text.casefold()
+    if " " in low:
+        for form in _AUTHORITY_SPACE16:
+            if low.startswith(form) and len(text) > len(form):
+                authority_remainder(text[len(form):])
+            if low.endswith(form) and len(text) > len(form):
+                authority_remainder(text[:-len(form)])
+    stripped = text.strip()
+    slow = stripped.casefold()
+    for cut in range(4, min(len(slow), 20)):
+        if slow[:cut] in _AUTHORITY_SPELLINGS16:
+            authority_remainder(stripped[cut:])
+        if slow[-cut:] in _AUTHORITY_SPELLINGS16:
+            authority_remainder(stripped[:-cut])
+    # Encoded-label parenthetical dress: password (uu) is
+    # the password label with its transport named.
+    labelled = re.sub(
+        r"(?i)\b(password|passwd|passphrase|passcode|pwd|"
+        r"pass|secret|credential|token)\s*\((?:uu|"
+        r"punycode|morse|nato|braille|chunked|base85|"
+        r"ascii85)\)", r"\1", text)
+    if labelled != text:
+        add(labelled)
+    return out
+
+
+def _dress15_texts(text: str) -> list:
+    out = _dress16_texts(text)
     if any(c in _BRAILLE15 for c in text):
         out.append("".join(_BRAILLE15.get(c, c) for c in text))
     for match in _NATO_SEQ15.finditer(text):
@@ -414,15 +744,18 @@ def _redact(text: str) -> str:
     decision log carried credentials into /status.  Folded
     and encoded dress too (size13a); honest token_count /
     fencing_token / <redacted> dress survives."""
+    # Decoded dress first (size16a): password (uu): <secret>
+    # partially substituted to "[redacted] <secret>" by the
+    # plain label alternative, leaking the value whole.
+    for cand in _decoded_texts(text.strip()):
+        if cand != text and _SECRET_RE.search(_fold_text(cand)):
+            return "[redacted]"
     out = _SECRET_RE.sub("[redacted]", text)
     if out != text:
         return out
     folded = _fold_text(text)
     if folded != text and _SECRET_RE.search(folded):
         return _SECRET_RE.sub("[redacted]", folded)
-    for cand in _decoded_texts(text.strip()):
-        if cand != text and _SECRET_RE.search(_fold_text(cand)):
-            return "[redacted]"
     return out
 
 
@@ -684,6 +1017,7 @@ def min_lot_risk(sl_distance: float) -> float:
     """$ risk of the minimum 0.01-lot order at this SL.
     Unreadable distance is inf risk — never a crash, never a
     small number a caller could size against (size4a)."""
+    _restore_judges16()
     plain = _plain(sl_distance)
     if plain is None:
         return float("inf")
@@ -702,6 +1036,7 @@ def evaluate_min_lot(*, sl_distance: float, target_risk: float,
     warnings, log.  SL is never adjusted here — the caller
     keeps the invalidation SL exactly as computed.
     """
+    _restore_judges16()
     # Non-finite inputs skip: NaN equity previously read as
     # pct=NaN, exceeds_allowance=False and ACCEPTED the minimum
     # against an unreadable account.
@@ -960,6 +1295,8 @@ def _describe_stored(obj):
                             obj, k)
                     except Exception:  # noqa: BLE001,S112
                         continue
+                    finally:
+                        _restore_judges16()
     return items
 
 
@@ -990,9 +1327,12 @@ def _descriptor_items15(obj, exclude=()):
                 continue
             try:
                 first = getattr(obj, name)
+                _restore_judges16()
                 second = getattr(obj, name)
             except Exception:  # noqa: BLE001 - unreadable
                 return None
+            finally:
+                _restore_judges16()
             if type(first) is not type(second) or (
                     isinstance(first, (str, bytes, bool, int,
                                        float, Decimal,
@@ -1010,6 +1350,7 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
     partial decision dict (persisted status state) renders
     n/a — never a KeyError/format crash on the status path
     (size4a; callers also guard, this is the pure layer)."""
+    _restore_judges16()
     equity_plain = _plain(equity)
     equity_x = _exact(equity)
     if not isinstance(decision, dict) or not decision \
@@ -1073,19 +1414,28 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
                 r"[^A-Za-z0-9]+",
                 re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", cand))
                 if t]
+            # Authority over plain volume is honest
+            # telemetry (size16a): official/approved/
+            # real_volume never strips to the lots twin.
             if len(tokens) > 1 and tokens[0].casefold() \
-                    in _AUTHORITY15:
+                    in _AUTHORITY15 and "".join(
+                        tokens[1:]).casefold() != "volume":
                 out.add(_key_canon("".join(tokens[1:])))
             if len(tokens) > 1 and tokens[-1].casefold() \
-                    in _AUTHORITY15:
+                    in _AUTHORITY15 and "".join(
+                        tokens[:-1]).casefold() != "volume":
                 out.add(_key_canon("".join(tokens[:-1])))
             low = cand.casefold()
             for word in _AUTHORITY15:
                 if low.startswith(word) \
-                        and len(low) > len(word) + 1:
+                        and len(low) > len(word) + 1 \
+                        and cand[len(word):].strip(
+                            "_ ").casefold() != "volume":
                     out.add(_key_canon(cand[len(word):]))
                 if low.endswith(word) \
-                        and len(low) > len(word) + 1:
+                        and len(low) > len(word) + 1 \
+                        and cand[:-len(word)].strip(
+                            "_ ").casefold() != "volume":
                     out.add(_key_canon(cand[:-len(word)]))
         return out
     _canon_known = {_key_canon(k): k for k in _known}
@@ -1605,3 +1955,25 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
         line += (" — exceeds the 15% halt allowance "
                  "(halt bounds further trading, not this loss)")
     return line
+
+
+# Captured judge/vocab originals for pin/restore
+# (size16a audit); see _restore_judges16.
+_JUDGES16 = tuple(
+    (_name, globals()[_name]) for _name in (
+        "_decoded_texts", "_dress15_texts", "_dress16_texts",
+        "_canon_mode", "_decode_mode", "_redact", "_plain",
+        "_exact", "_fold_text", "_fold_enclosed",
+        "_descriptor_items15", "_describe_stored",
+        "_AUTHORITY15", "_AUTHORITY_SPELLINGS16",
+        "_TRANSFORMED16", "_STEMS16", "_NATO15",
+        "_BRAILLE15", "_SECRET_RE", "_DESCRIBE_NEGATIVE",
+        "_DESCRIBE_NEGATIVE_SQUASHED", "_DESCRIBE_POSITIVE",
+        "_DESCRIBE_NUMERIC", "_DESCRIBE_HONEST",
+        "_DESCRIBE_SECRET", "_TELEMETRY15",
+        "_MODE_CONFUSABLES", "_FOLD_CONFUSABLES",
+        "MIN_LOT", "XAUUSD_OZ_PER_LOT",
+        "HALT_ALLOWANCE_PCT", "FIXED_LOTS_EQUITY_PCT",
+        "UNREALISTIC_TARGET_PCT", "FAST_GROWTH_MODES",
+        "evaluate_min_lot", "describe_min_lot",
+        "min_lot_risk"))

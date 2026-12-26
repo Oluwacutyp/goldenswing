@@ -1948,7 +1948,11 @@ _EXEC16_AUTHORITY = (
     "approved", "authorized", "authorised", "verified",
     "genuine", "actual", "trusted", "certified",
     "authoritative", "canonical", "authentic",
-    "definitive")
+    "definitive",
+    # Sizing16b: the feed16a/_dissent set carries
+    # true/real too — true_demo / real_leverage claimed
+    # the same forged authority and loaded open.
+    "true", "real")
 _EXEC16_SECRET_WORDS = (
     "token", "password", "passwd", "secret", "apikey",
     "auth", "credential", "credentials", "privatekey",
@@ -2025,18 +2029,67 @@ def _exec16_variants(text, _light=False):
             cands.append(joined)
     for cand in dict.fromkeys(cands):
         compact = re.sub(r"\s+", "", cand)
-        if 5 <= len(compact) <= 1024 and (
+        if 4 <= len(compact) <= 1024 and (
                 len(compact) >= 7 or any(
-                    not c.isalpha() for c in compact)):
-            for dec in (_b64.b85decode, _b64.a85decode):
+                    not c.isalpha() for c in compact)
+                or len(compact) % 5 == 0):
+            for dec, enc in (
+                    (_b64.b85decode, _b64.b85encode),
+                    (_b64.a85decode, _b64.a85encode)):
                 try:
-                    add(dec(compact.encode(
-                        "ascii", "strict")))
+                    _raw85 = dec(compact.encode(
+                        "ascii", "strict"))
+                    # Canonical only (sizing16b): a short
+                    # alpha blob (baHiN) is b85 "true" only
+                    # when it re-encodes to itself.
+                    if enc(_raw85).decode() == compact:
+                        add(_raw85)
                 except Exception:  # noqa: BLE001,S110
                     pass
             for raw in (cand, compact):
                 try:
                     add(_bin.a2b_uu(raw.encode()))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            # Base64/base32/hex segment dress (sizing16b):
+            # b64 "official" beside "_demo" decoded under
+            # no variant and loaded open.  Canonical
+            # re-encode only, so honest names never decode
+            # into a twin they are not.
+            _stripped16 = compact.rstrip("=")
+            if len(_stripped16) >= 4 and all(
+                    c.isalnum() or c in "+/_-"
+                    for c in _stripped16):
+                try:
+                    _raw16 = _b64.urlsafe_b64decode(
+                        _stripped16
+                        + "=" * (-len(_stripped16) % 4))
+                    if _b64.b64encode(_raw16).decode(
+                    ).rstrip("=") == _stripped16 \
+                            or _b64.urlsafe_b64encode(
+                                _raw16).decode().rstrip("=") \
+                            == _stripped16:
+                        add(_raw16)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            _upper16 = compact.upper().rstrip("=")
+            if len(_upper16) >= 8 and all(
+                    c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+                    for c in _upper16):
+                try:
+                    _raw16 = _b64.b32decode(
+                        _upper16
+                        + "=" * (-len(_upper16) % 8))
+                    if _b64.b32encode(_raw16).decode(
+                    ).rstrip("=") == _upper16:
+                        add(_raw16)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            if len(compact) >= 8 and len(compact) % 2 == 0 \
+                    and all(c in "0123456789abcdefABCDEF"
+                            for c in compact):
+                try:
+                    add(bytes.fromhex(compact))
                 except Exception:  # noqa: BLE001,S110
                     pass
         for tok in re.findall(
@@ -2049,6 +2102,26 @@ def _exec16_variants(text, _light=False):
             if core:
                 add(core.replace("-", "_"))
                 add(core)
+    # Chunked encoded phrase (sizing15b neighbour):
+    # dHJh_ZGlu_ZyBz_dG9w_cGVk segments each decode
+    # canonically; the joined reading is the phrase.
+    _chunks16 = [c for c in re.split(r"[_\s]+", text) if c]
+    if 2 <= len(_chunks16) <= 32:
+        for _dec16, _enc16 in (
+                (_b64.b64decode, _b64.b64encode),
+                (_b64.b85decode, _b64.b85encode),
+                (_b64.a85decode, _b64.a85encode)):
+            try:
+                _parts16 = []
+                for _c16 in _chunks16:
+                    _raw16 = _dec16(_c16.encode(
+                        "ascii", "strict"))
+                    if _enc16(_raw16).decode() != _c16:
+                        raise ValueError(_c16)
+                    _parts16.append(_raw16)
+                add(b"".join(_parts16))
+            except Exception:  # noqa: BLE001,S110
+                pass
     norm = text.translate(str.maketrans({
         "·": ".", "•": ".", "∙": ".",
         "−": "-", "–": "-", "—": "-"}))
@@ -2123,8 +2196,17 @@ def _exec16_authority_plain(text, stems):
                 + tokens[i + 1:i + 2]
             if any(n in stem_set for n in neighbours):
                 return True
-    if len(tokens) > 2:
-        return False
+            # Two-token stems (sizing16b): approved_
+            # volume_max / approved_free_margin name the
+            # stem across a seam; official_volume alone
+            # names no stem and stands.
+            pairs = []
+            if i + 2 < len(tokens):
+                pairs.append(tokens[i + 1] + tokens[i + 2])
+            if i >= 2:
+                pairs.append(tokens[i - 2] + tokens[i - 1])
+            if any(pair in stem_set for pair in pairs):
+                return True
     compact = _exec16_compact(text)
     for auth in _EXEC16_AUTHORITY:
         if compact.startswith(auth) \
@@ -2134,6 +2216,10 @@ def _exec16_authority_plain(text, stems):
                 and compact[:-len(auth)] in stem_set:
             return True
     return False
+
+
+def _pairwise16(seq):
+    return zip(seq, seq[1:], strict=False)  # noqa: RUF007
 
 
 def _exec16_authority_claim(text, stems):
@@ -2166,8 +2252,10 @@ def _exec16_authority_claim(text, stems):
         # decoded stem beside plain authority (NATO/morse
         # authority, uu identity beside validated).
         _compact16 = _exec16_compact(cand)
-        if _compact16 in _EXEC16_AUTHORITY \
-                and _orig_tokens16 & stem_set:
+        if _compact16 in _EXEC16_AUTHORITY and (
+                _orig_tokens16 & stem_set
+                or any(a + b in stem_set for a, b in
+                       _pairwise16(tokens))):
             return True
         if _compact16 in stem_set \
                 and _orig_tokens16 & frozenset(
@@ -2196,6 +2284,14 @@ def _exec16_authority_claim(text, stems):
             for j in (i - 1, i + 1):
                 if 0 <= j < len(readings) \
                         and readings[j] & stem_set:
+                    return True
+            # Two-token stem beside encoded authority
+            # (sizing16b): rot13 official + volume_max.
+            for j in (i + 1, i - 2):
+                if 0 <= j < len(readings) - 1 and any(
+                        a + b in stem_set
+                        for a in readings[j]
+                        for b in readings[j + 1]):
                     return True
     return False
 
@@ -2242,9 +2338,24 @@ def _exec16_secret_redact(text):
 
     out = re.sub(
         r"((?:[A-Za-z]+\s+){2,}[A-Za-z]+|"
-        r"(?:[.\-]+\s*[/|]\s*|[.\-]+\s+){2,}[.\-]+|"
+        r"(?:[.\-·•−–—]+\s*[/|]\s*|"
+        r"[.\-·•−–—]+\s+){2,}[.\-·•−–—]+|"
         r"[^\s=]{2,80})\s*=\s*\S+",
         _label_sub, text)
+    # Colon / bare-space label dress (sizing16b): a
+    # base85/uu/rot13/reversed/atbash/caesar "password"
+    # label with ": <secret>" or " <secret>" leaked —
+    # only the "=" shape was judged.  The value must be
+    # credential-shaped (8+ chars, letter and digit), so
+    # "password required" and "pass rate 95" stand.
+    out = re.sub(
+        r"((?:[A-Za-z]+\s+){2,}[A-Za-z]+|"
+        r"(?:[.\-·•−–—]+\s*[/|]\s*|"
+        r"[.\-·•−–—]+\s+){2,}[.\-·•−–—]+|"
+        r"[^\s:]{2,80})(?:\s*:\s*|\s+)"
+        r"(?=[A-Za-z0-9_\-]*[A-Za-z])"
+        r"(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{8,}",
+        _label_sub, out)
     if out != text:
         text = out
     # Encoded label carrying its own "=" (base85 "token"
@@ -2755,10 +2866,19 @@ def _key_contradiction(key, value,
     if not isinstance(key, str):
         return False
     if _exec16_authority_claim(key, (
-            "halted", "live", "demo", "connected",
+            "halted", "halt", "live", "demo", "connected",
             "healthy", "ok", "offline", "disconnected",
             "filled", "confirmed", "recovered", "clear",
-            "eligible", "authority")):
+            "eligible", "authority",
+            # Sizing stems (sizing16b): approved_leverage /
+            # validated_margin / true_volume_max / real_
+            # loss beside an open guard claimed the sizing
+            # fact under forged authority and loaded open;
+            # honest official_volume / margin_used name no
+            # authority-plus-stem pair and stand.
+            "leverage", "margin", "volumemax", "freemargin",
+            "loss", "losses", "positions", "balance",
+            "equity", "drawdown", "credit", "bonus")):
         return True
     claims = _value_claims_on(value)
     # Exec16c injected permissive vocab cannot mint.
@@ -2773,7 +2893,9 @@ def _key_contradiction(key, value,
         "validated", "attested", "accredited", "confirmed",
         "vetted", "proven", "endorsed", "sanctioned",
         "legitimate", "legit", "officially", "approved",
-        "authorized", "authorised")}
+        "authorized", "authorised",
+        # Sizing16b: true/real complete the feed set.
+        "true", "real")}
     _healthy = tuple(frozenset(
         _stem_token(_norm_vocab(tok)) for tok in phrase.split())
         for phrase in ("connected", "healthy", "ok"))
@@ -2797,7 +2919,16 @@ def _key_contradiction(key, value,
                     or rest & {_norm_vocab(w) for w in (
                         "halted", "paused", "demo", "live",
                         "connected", "healthy", "ok",
-                        "offline", "disconnected")}:
+                        "offline", "disconnected",
+                        # Sizing stems (sizing16b).
+                        "leverage", "margin", "loss",
+                        "losses", "positions", "balance",
+                        "equity", "drawdown", "credit",
+                        "bonus")} \
+                    or {_norm_vocab("volume"),
+                        _norm_vocab("max")} <= rest \
+                    or {_norm_vocab("free"),
+                        _norm_vocab("margin")} <= rest:
                 return True
             # Authority fill/confirm/recovery twins
             # (risk15a): official_filled / verified_
@@ -2953,14 +3084,28 @@ def _phrase_dissent(
                 "validated", "attested", "accredited",
                 "confirmed", "vetted", "proven", "endorsed",
                 "sanctioned", "legitimate", "legit",
-                "approved", "authorized", "authorised")} \
+                "approved", "authorized", "authorised",
+                # Sizing16b: true/real + canonical dress.
+                "true", "real", "canonical", "authentic",
+                "definitive")} \
                 and _words & {
                 _norm_vocab(w) for w in (
                     "connected", "healthy", "ok", "filled",
                     "confirmed", "demo", "recovered",
                     "clear", "cleared", "recovery",
                     "live", "halted", "eligible",
-                    "authority")}:
+                    "authority",
+                    # Sizing stems (sizing16b): "approved
+                    # leverage" as a note claimed the margin
+                    # fact; "official volume" stands.
+                    "leverage", "margin", "loss", "losses",
+                    "positions", "balance", "equity",
+                    "volumemax")} or (
+                _words & {_norm_vocab(w) for w in (
+                    "official", "approved", "validated",
+                    "true", "real", "legit", "officially")}
+                and {_norm_vocab("volume"),
+                     _norm_vocab("max")} <= _words):
             return True
         if any(h in norm for h in _honest):
             continue
@@ -3153,6 +3298,9 @@ class SizingResult:
         return lots is not None and lots > 0
 
 
+_SPEC_TWIN_CACHE: dict = {}
+
+
 def size_position(*, balance: float, risk_pct: float, entry: float,
                   stop: float, spec: SymbolSpec) -> SizingResult:
     """Lots for a trade risking at most ``risk_pct`` of ``balance``.
@@ -3217,6 +3365,104 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
                 tick_value, tick_size,
                 volume_min, volume_max, volume_step):
         return SizingResult(0.0, 0.0, "non-finite sizing input refused")
+    # Twin spec fields (sizing16b): an approved_volume_max /
+    # base85/morse/rot13 volume_max / descriptor or meta
+    # twin stating a tighter cap was never read — sizing
+    # ran at the looser exact volume_max.  Tighter twins
+    # bind (volume_max/step/min, tick economics), looser
+    # twins never weaken; honest official_volume /
+    # pass_rate / margin_used name no spec field.
+    _twin_fields = {
+        "tick_value": (tick_value, True),
+        "tick_size": (tick_size, False),
+        "volume_min": (volume_min, True),
+        "volume_max": (volume_max, False),
+        "volume_step": (volume_step, True)}
+    _twin_candidates = []
+    _stored_spec = _stored_fields(spec)
+    for _k, _v in _stored_spec.items():
+        if _k not in _twin_fields and _k != "name":
+            _twin_candidates.append((_k, _v))
+            # Meta container dress: {"approved_volume_max":
+            # 0.01} stated the tighter cap one level down.
+            try:
+                if isinstance(_v, dict):
+                    _entries = list(dict.items(_v))[:64]
+                elif type(_v).__name__ == "mappingproxy":
+                    _entries = list(_v.items())[:64]
+                elif type(_v).__name__ == "ChainMap":
+                    _entries = []
+                    for _m in list(object.__getattribute__(
+                            _v, "maps"))[:16]:
+                        if isinstance(_m, dict):
+                            _entries.extend(
+                                list(dict.items(_m))[:64])
+                else:
+                    _entries = []
+            except Exception:  # noqa: BLE001 - unreadable meta
+                _entries = []
+            _twin_candidates.extend(
+                (str(_ek), _ev) for _ek, _ev in _entries)
+    for _klass in type(spec).__mro__:
+        if _klass in (object, SymbolSpec):
+            continue
+        for _k, _v in list(vars(_klass).items())[:128]:
+            if _k in _twin_fields or _k == "name" \
+                    or _k.startswith("__"):
+                continue
+            _twin_candidates.append((_k, _v))
+    for _k, _v in _twin_candidates[:256]:
+        if not isinstance(_k, str) or len(_k) > 128:
+            continue
+        # Name->fields cache: the variant scan is the
+        # expensive leg and spec names repeat per sizing.
+        _matched = _SPEC_TWIN_CACHE.get(_k)
+        if _matched is None:
+            _norms = set(_key_norm_variants(_k))
+            _segments = set()
+            for _cut in range(len(_k)):
+                if _k[_cut] in "_ ":
+                    _segments.add(_k[_cut + 1:])
+                    _segments.add(_k[:_cut])
+            _matched = tuple(
+                _field for _field in _twin_fields
+                if _field in _segments
+                or any(_norm_vocab(_field) in _n
+                       for _n in _norms))
+            if len(_SPEC_TWIN_CACHE) >= 1024:
+                _SPEC_TWIN_CACHE.clear()
+            _SPEC_TWIN_CACHE[_k] = _matched
+        for _field in _matched:
+            _current, _larger_tighter = _twin_fields[_field]
+            try:
+                with _callback_mark():
+                    if callable(_v) \
+                            and not isinstance(_v, type):
+                        _value = _v()
+                    elif hasattr(_v, "__get__"):
+                        _value = _v.__get__(spec, type(spec))
+                    else:
+                        _value = _v
+                    if callable(_value) \
+                            and not isinstance(_value, type):
+                        _value = _value()
+            except Exception:  # noqa: BLE001,S112
+                continue
+            _parsed = _plain_num(_value)
+            if _parsed is None:
+                _parsed = _dressed_money(_value)
+            if _parsed is None or _parsed <= 0:
+                continue
+            if (_larger_tighter and _parsed > _current) \
+                    or (not _larger_tighter
+                        and _parsed < _current):
+                _twin_fields[_field] = (_parsed,
+                                        _larger_tighter)
+    tick_value = _twin_fields["tick_value"][0]
+    tick_size = _twin_fields["tick_size"][0]
+    volume_min = _twin_fields["volume_min"][0]
+    volume_max = _twin_fields["volume_max"][0]
+    volume_step = _twin_fields["volume_step"][0]
     if balance <= 0:
         return SizingResult(0.0, 0.0, f"balance must be positive (got {balance})")
     # Account-money envelope (size7b): balance past the

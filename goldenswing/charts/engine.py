@@ -757,6 +757,7 @@ _PIN_HELPERS12 = (
     "_text", "_mpl_safe", "_scrub10", "_dissent12",
     "_dissent15",
     "_instrument", "_timeframe", "_fin", "_price",
+    "_clean_volume",
     "_direction", "_score", "_boundary_fmt", "_fmt",
     "_annotation_lines", "_signal_snapshot",
     "_state_snapshot", "_clean_lc", "_fresh_str",
@@ -3343,12 +3344,23 @@ def _epoch(x):
     return v if v is not None and 0 <= v <= 4102444800 else None
 
 
-def _clean_volume(x):
+def _clean_volume(x, _fin16=_fin):
     """Lot label volume (sizing14c): the funnel record
     cap is 1000 lots — 500k lots drawn on a chart label
     is inflated sizing, and a Decimal/Fraction hair past
-    the cap must not round onto it in float64."""
-    v = _fin(x)
+    the cap must not round onto it in float64.
+    Sizing16c: a numpy-scalar subclass __float__ callback
+    returned 0.01 for a stored 5000 and rebound _fin so
+    every later volume minted clean — exact numpy scalar
+    types only, like Decimal/Fraction subclasses."""
+    if isinstance(x, np.generic) \
+            and type(x) not in (
+                np.float16, np.float32, np.float64,
+                np.longdouble, np.int8, np.int16,
+                np.int32, np.int64, np.uint8, np.uint16,
+                np.uint32, np.uint64):
+        return None
+    v = (_fin16 or _fin)(x)
     if v is None or not 0 < v <= 1000:
         return None
     if type(x) in (Decimal, Fraction) \

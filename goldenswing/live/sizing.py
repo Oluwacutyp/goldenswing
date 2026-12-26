@@ -84,6 +84,7 @@ runner owns submission and journaling.
 from __future__ import annotations
 
 import base64
+import binascii
 import calendar
 import codecs
 import functools
@@ -144,6 +145,43 @@ _KELLY_ROW_CAP = 200_000
 # caps at 50k rows (~550k keys); past the budget the evidence
 # is truncated and cannot prove edge — cold start.
 _KELLY_KEY_BUDGET = 1_200_000
+
+# Callback pin/restore (size16a audit): a property /
+# descriptor getter rebinding the judge/vocab globals
+# mid-judgment minted the size and persisted for every
+# later judge.  Originals are captured once at module
+# load (end of file) and restored on judge entry and
+# after every getter.
+_JUDGES16 = None
+
+
+def _restore_judges16():
+    if _JUDGES16:
+        _g = globals()
+        for _name, _value in _JUDGES16:
+            if _g.get(_name) is not _value:
+                _g[_name] = _value
+
+
+def _cache_check(key, value):
+    # Key-bound checksum (size16a): a callback poisoning
+    # a variant cache with a plain wrong value must not
+    # widen the judge; an unchecksummed entry recomputes.
+    return hash((key, repr(value)))
+
+
+def _cache_get16(cache, key):
+    hit = cache.get(key)
+    if type(hit) is tuple and len(hit) == 2 \
+            and hit[1] == _cache_check(key, hit[0]):
+        return hit[0]
+    return None
+
+
+def _cache_put16(cache, key, value):
+    if len(cache) >= 8192:
+        cache.clear()
+    cache[key] = (value, _cache_check(key, value))
 
 
 @contextmanager
@@ -262,7 +300,11 @@ _TWIN_SYNONYMS_FROZEN = {k: tuple(v)
 def _twin_canon_map(fields, _syn=_TWIN_SYNONYMS_FROZEN,
                     _cache={}) -> dict:  # noqa: B006 - import capture
     key = tuple(sorted(fields))
-    if key not in _cache:
+    hit = _cache.get(key)
+    if type(hit) is tuple and len(hit) == 2 \
+            and hit[1] == _cache_check(key, hit[0]):
+        return hit[0]
+    if True:
         mapping = {}
         for field_name in fields:
             for name in (field_name,
@@ -277,8 +319,8 @@ def _twin_canon_map(fields, _syn=_TWIN_SYNONYMS_FROZEN,
                         "gold_" + name, name + "_usd",
                         name + "_xauusd", name + "_usds"):
                     mapping[_canon_row_key(dressed)] = field_name
-        _cache[key] = mapping
-    return _cache[key]
+        _cache[key] = (mapping, _cache_check(key, mapping))
+    return mapping
 
 
 def _stored_items(obj):
@@ -322,6 +364,8 @@ def _stored_items(obj):
                     items[k] = object.__getattribute__(obj, k)
                 except Exception:  # noqa: BLE001,S112 - unset slot
                     continue
+                finally:
+                    _restore_judges16()
     return items
 
 
@@ -537,9 +581,12 @@ def _descriptor_items(obj, exclude=()):
                 continue
             try:
                 first = getattr(obj, name)
+                _restore_judges16()
                 second = getattr(obj, name)
             except Exception:  # noqa: BLE001 - unreadable
                 return None
+            finally:
+                _restore_judges16()
             if type(first) is not type(second) or (
                     isinstance(first, (str, bytes, bool, int,
                                        float, Decimal,
@@ -1003,8 +1050,14 @@ def _read_twice(getter, conv=None) -> Decimal:
     tick value and sized at another; two reads that disagree are
     unreadable evidence and raise into the caller's decline."""
     conv = conv or _exact_D
-    first = conv(getter())
-    second = conv(getter())
+    try:
+        first = conv(getter())
+    finally:
+        _restore_judges16()
+    try:
+        second = conv(getter())
+    finally:
+        _restore_judges16()
     if first != second:
         raise ValueError("flipping spec field")
     return first
@@ -1014,8 +1067,14 @@ def _read_twice_opt(getter, conv=None):
     """_read_twice for an optional field (VOLUME_LIMIT): None and
     a value are different reads; a flipping limit that showed
     None first silently dropped the broker ceiling (size9a)."""
-    first = getter()
-    second = getter()
+    try:
+        first = getter()
+    finally:
+        _restore_judges16()
+    try:
+        second = getter()
+    finally:
+        _restore_judges16()
     conv = conv or _exact_D
     first_d = None if first is None else conv(first)
     second_d = None if second is None else conv(second)
@@ -1244,6 +1303,7 @@ class VolumeConstraints:
         # unreadable limit ("", False, "junk") raises via D()
         # instead of silently dropping the broker ceiling (size4d:
         # limit="" previously became None = unlimited).
+        _restore_judges16()
         lim = None
         if limit is not None:
             lim = _exact_D(limit)
@@ -1620,6 +1680,7 @@ def size_for_risk(risk_money, stop_distance, spec, *,
     engine trades, never abandons.  The caller journals the flag
     and the estimated stop exposure on every such record.
     """
+    _restore_judges16()
     zero = Decimal(0)
     try:
         # Caller scalars snapshotted BEFORE any spec/constraints
@@ -2001,7 +2062,12 @@ _BRAILLE15 = dict(zip(
 _AUTHORITY15 = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "real", "actual", "genuine",
-    "trusted", "definitive", "authentic"))
+    "trusted", "definitive", "authentic",
+    # Round16 synonyms (size16a): an approved/validated/
+    # attested volume_max claims the same forged authority.
+    "approved", "validated", "authorised", "authorized",
+    "attested", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially"))
 _NATO_SEQ15 = re.compile(
     r"(?i)\b(?:" + "|".join(sorted(_NATO15, key=len,
                                      reverse=True))
@@ -2010,6 +2076,314 @@ _NATO_SEQ15 = re.compile(
     + r")){2,}\b")
 _CHUNK_SEQ15 = re.compile(
     r"[A-Za-z0-9+/=]{2,}(?:[ _.\-/:;|][A-Za-z0-9+/=]{2,})+")
+
+
+# Round16 dress (size16a): uu / morse (space, slash, pipe,
+# unicode) / punycode plain and -ova / reversed / atbash /
+# caesar stems, and authority claims that are themselves
+# transformed, encoded or spelled beside a stem.  Canonical
+# re-encode only for uu/punycode, and transformed readings
+# only when they land on a sizing stem, so honest names
+# (xn--mnchen-3ya, pass_rate, approved_volume) never decode
+# into a twin they are not.
+_MORSE16 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"}
+_MORSE16_RE = re.compile(
+    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+_MORSE16_TRANS = str.maketrans("−–—·•", "---..")
+_ATBASH16 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "zyxwvutsrqponmlkjihgfedcba")
+_STEMS16 = frozenset((
+    "loss", "win", "flat", "invalid", "disconnected",
+    "connected", "healthy", "unhealthy", "ok", "demo",
+    "skip", "decline", "declined", "rejected", "disabled",
+    "offline", "password", "passwd", "pass", "pwd",
+    "token", "secret", "credential", "apikey", "lots",
+    "lot", "volumemax", "maxvolume", "volumemin",
+    "minvolume", "volumestep", "tickvalue", "ticksize",
+    "margin", "leverage", "kelly", "risk", "rnet",
+    "verdict", "decision", "status", "outcome", "result",
+    "fixedlots", "fastgrowth", "percent", "tradeallowed",
+    "accounttype", "isdemo", "insufficientmargin",
+    "margininsufficient", "notconnected", "notok",
+    "realaccount", "liveaccount", "marketclosed",
+    "limit", "step", "contractsize", "spread", "digits",
+    "point", "rawlots", "riskmoney", "realizedrisk",
+    "minrisk", "targetrisk", "mode", "guards", "warnings",
+    "exceedshaltallowance", "maxtrades", "marginshield"))
+
+
+def _caesar16(word, shift):
+    return "".join(
+        chr((ord(c) - 97 + shift) % 26 + 97)
+        if "a" <= c <= "z" else c for c in word)
+
+
+def _transformed16_map():
+    out = {}
+    for word in _STEMS16 | _AUTHORITY15:
+        forms = {word[::-1], word.translate(_ATBASH16),
+                 codecs.encode(word, "rot_13")}
+        if len(word) >= 4:
+            forms |= {_caesar16(word, n) for n in range(1, 26)}
+        for form in forms:
+            if form != word:
+                out.setdefault(form, word)
+    return out
+
+
+_TRANSFORMED16 = _transformed16_map()
+
+
+def _authority_spellings16():
+    morse_word = {letter: code
+                  for code, letter in _MORSE16.items()}
+    nato_word = {}
+    for word, letter in _NATO15.items():
+        nato_word.setdefault(letter, word)
+    braille_word = {letter: cell
+                    for cell, letter in _BRAILLE15.items()
+                    if len(letter) == 1 and letter.isalpha()}
+    spellings = {}
+    for word in _AUTHORITY15:
+        forms = {word, word[::-1],
+                 codecs.encode(word, "rot_13"),
+                 word.translate(_ATBASH16),
+                 base64.b64encode(word.encode()).decode(),
+                 base64.b64encode(
+                     word.encode()).decode().rstrip("="),
+                 base64.b32encode(word.encode()).decode(),
+                 base64.b32encode(
+                     word.encode()).decode().rstrip("="),
+                 base64.b85encode(word.encode()).decode(),
+                 base64.a85encode(word.encode()).decode(),
+                 binascii.b2a_uu(
+                     word.encode()).decode().strip(),
+                 word.encode().hex(),
+                 f"xn--{word}-",
+                 (word + "ü").encode("idna").decode(),
+                 " ".join(morse_word[c] for c in word),
+                 "/".join(morse_word[c] for c in word),
+                 " ".join(nato_word[c] for c in word),
+                 "".join(braille_word[c] for c in word)}
+        shifts = range(1, 26) if len(word) >= 6 else (13,)
+        forms |= {_caesar16(word, n) for n in shifts}
+        # NATO alfa/alpha and whisky/whiskey both spell it.
+        forms |= {form.replace("alfa", "alpha").replace(
+            "whiskey", "whisky") for form in list(forms)}
+        forms |= {form.replace("alpha", "alfa").replace(
+            "whisky", "whiskey") for form in list(forms)}
+        for form in forms:
+            spellings.setdefault(form.casefold(), word)
+    return spellings
+
+
+_AUTHORITY_SPELLINGS16 = _authority_spellings16()
+_AUTHORITY_SPACE16 = tuple(
+    form for form in _AUTHORITY_SPELLINGS16 if " " in form)
+
+
+def _uu_reading16(cand):
+    if not 4 <= len(cand) <= 128 \
+            or not 34 <= ord(cand[0]) <= 64:
+        return None
+    try:
+        raw = binascii.a2b_uu(cand)
+    except Exception:  # noqa: BLE001 - not uu
+        return None
+    if raw and binascii.b2a_uu(raw).decode().strip() == cand:
+        try:
+            word = raw.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        if word.isprintable() and re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_ +/=.:$-]*", word):
+            return word
+    return None
+
+
+def _dress16_variants(text: str) -> list:
+    out = []
+
+    def add(reading, start=None, end=None):
+        # A span reading alone only counts when the span
+        # is the whole text (size16a): a rot13 junk
+        # candidate of pass_rate carries cnff, whose stem
+        # reading pass alone minted a secret twin; the
+        # substituted pass_rate is the honest reading.
+        if start is None:
+            if reading and reading != text:
+                out.append(reading)
+            return
+        if reading:
+            if reading != text and \
+                    text[:start].strip(" _") == "" and \
+                    text[end:].strip(" _") == "":
+                out.append(reading)
+            joined = text[:start] + reading + text[end:]
+            if joined != text:
+                out.append(joined)
+
+    # Morse runs anywhere, any separator dress.
+    if any(c in text for c in ".-−–—·•"):
+        for match in _MORSE16_RE.finditer(text):
+            tokens = [tok.translate(_MORSE16_TRANS)
+                      for tok in re.split(
+                          r"[\s/|;:,]+", match.group(0))
+                      if tok]
+            if len(tokens) >= 2 and all(
+                    tok in _MORSE16 for tok in tokens):
+                add("".join(_MORSE16[tok] for tok in tokens),
+                    match.start(), match.end())
+    # Punycode labels: xn--volumemax- is volumemax,
+    # xn--volumemax-y9a is volumemaxü (skeleton volumemax),
+    # xn--mnchen-3ya skeletons to honest mnchen.
+    if "xn--" in text.casefold():
+        for match in re.finditer(r"(?i)xn--[a-z0-9-]+", text):
+            label = match.group(0)
+            for cut in range(len(label), 6, -1):
+                head, tail = label[:cut], label[cut:]
+                if tail and not tail.isalpha():
+                    continue
+                body = head[4:].casefold()
+                try:
+                    decoded = body.encode().decode("punycode")
+                    if decoded.encode(
+                            "punycode").decode() != body:
+                        continue
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if not decoded:
+                    continue
+                folded = unicodedata.normalize(
+                    "NFKD", decoded + tail)
+                skeleton = "".join(
+                    c for c in folded
+                    if ord(c) < 128
+                    and not unicodedata.combining(c))
+                add(decoded + tail,
+                    match.start(), match.end())
+                add(skeleton, match.start(), match.end())
+                add("".join(c for c in decoded + tail
+                            if ord(c) < 128),
+                    match.start(), match.end())
+                if tail:
+                    add(skeleton)
+                break
+    # uu segments and uu prefixes glued to a stem or an
+    # assignment tail (uu(password)=<secret>).
+    starts = {0}
+    for match in re.finditer(r"[\s_]", text):
+        starts.add(match.end())
+    for start in sorted(starts):
+        if start >= len(text) \
+                or not 34 <= ord(text[start]) <= 64:
+            continue
+        for length in range(4, min(len(text) - start, 24) + 1):
+            cand = text[start:start + length]
+            word = _uu_reading16(cand)
+            if word:
+                add(word, start, start + length)
+    # Base85/ascii85 label glued to an assignment tail:
+    # only a stem/authority/secret landing counts.
+    for start in sorted(starts):
+        for length in range(4, min(len(text) - start, 15) + 1):
+            if length % 5 == 1:
+                continue
+            if start + length < len(text) and text[
+                    start + length] not in "=: _\t":
+                continue
+            cand = text[start:start + length]
+            if cand.isalnum() or " " in cand:
+                continue
+            for decoder, encoder in (
+                    (base64.b85decode, base64.b85encode),
+                    (base64.a85decode, base64.a85encode)):
+                try:
+                    raw = decoder(cand.encode())
+                    word = raw.decode("ascii")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if encoder(raw).decode() == cand and (
+                        word.casefold() in _STEMS16
+                        or word.casefold() in _AUTHORITY15):
+                    add(word, start, start + length)
+    # Reversed/atbash/caesar/rot13 tokens landing on a stem.
+    for match in re.finditer(r"[A-Za-z]{2,16}", text):
+        word = _TRANSFORMED16.get(match.group(0).casefold())
+        if word:
+            add(word, match.start(), match.end())
+    # Whole-phrase reversed/atbash dress.
+    if len(text) <= 2000:
+        squashed = re.sub(r"[^a-z]", "", text.casefold())
+        for cand in (text[::-1], text.translate(_ATBASH16)):
+            cand_squashed = re.sub(
+                r"[^a-z]", "", cand.casefold())
+            if any(stem in cand_squashed for stem in (
+                    "disconnected", "insufficientmargin",
+                    "volumemax", "decision", "password")):
+                add(cand)
+        del squashed
+    # Authority segment/glued prefix or suffix beside a
+    # stem: the remainder is the claim.  Authority over
+    # plain volume is honest telemetry, never a lots twin.
+    def authority_remainder(remainder):
+        remainder = remainder.strip(" _")
+        if not remainder:
+            return
+        squashed = re.sub(r"[^a-z]", "", remainder.casefold())
+        if squashed == "volume":
+            return
+        # Remainder must land on a sizing stem (size16a):
+        # a short authority spelling beside honest
+        # telemetry (pass_rate) is not a forged claim.
+        if squashed not in _STEMS16 and not any(
+                squashed.startswith(stem)
+                for stem in _STEMS16 if len(stem) >= 4):
+            return
+        add(remainder)
+        add("official " + remainder)
+
+    segments = [(m.group(0), m.start(), m.end())
+                for m in re.finditer(r"[^\s_]+", text)]
+    for idx, (seg, _start, end) in enumerate(segments):
+        if seg.casefold() in _AUTHORITY_SPELLINGS16 \
+                and idx + 1 < len(segments):
+            authority_remainder(text[end:])
+        if seg.casefold() in _AUTHORITY_SPELLINGS16 \
+                and idx > 0:
+            authority_remainder(text[:segments[idx][1]])
+    low = text.casefold()
+    if " " in low:
+        for form in _AUTHORITY_SPACE16:
+            if low.startswith(form) and len(text) > len(form):
+                authority_remainder(text[len(form):])
+            if low.endswith(form) and len(text) > len(form):
+                authority_remainder(text[:-len(form)])
+    stripped = text.strip()
+    slow = stripped.casefold()
+    for cut in range(4, min(len(slow), 20)):
+        if slow[:cut] in _AUTHORITY_SPELLINGS16:
+            authority_remainder(stripped[cut:])
+        if slow[-cut:] in _AUTHORITY_SPELLINGS16:
+            authority_remainder(stripped[:-cut])
+    # Encoded-label parenthetical dress: password (uu) is
+    # the password label with its transport named.
+    labelled = re.sub(
+        r"(?i)\b(password|passwd|passphrase|passcode|pwd|"
+        r"pass|secret|credential|token)\s*\((?:uu|"
+        r"punycode|morse|nato|braille|chunked|base85|"
+        r"ascii85)\)", r"\1", text)
+    if labelled != text:
+        add(labelled)
+    return out
 
 
 def _nato_glued15(word: str):
@@ -2067,7 +2441,7 @@ def _chunk_decoded15(seq: str):
 def _dress15_variants(text: str) -> list:
     """Braille / NATO / chunked-encoded readings (size15a),
     whole-text and substituted back into the phrase."""
-    out = []
+    out = _dress16_variants(text)
     if any(c in _BRAILLE15 for c in text):
         out.append("".join(_BRAILLE15.get(c, c) for c in text))
     for match in _NATO_SEQ15.finditer(text):
@@ -2285,17 +2659,26 @@ def _canon_variants_uncached(text: str) -> set:
             r"[^A-Za-z0-9]+",
             re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", cand))
             if t]
+        # Authority over plain volume is honest telemetry
+        # (size16a): official/approved/real_volume never
+        # strips to the lots twin volume.
         if len(tokens) > 1 and tokens[0].casefold() \
-                in _AUTHORITY15:
+                in _AUTHORITY15 and "".join(
+                    tokens[1:]).casefold() != "volume":
             out.add(_canon_row_key("".join(tokens[1:])))
         if len(tokens) > 1 and tokens[-1].casefold() \
-                in _AUTHORITY15:
+                in _AUTHORITY15 and "".join(
+                    tokens[:-1]).casefold() != "volume":
             out.add(_canon_row_key("".join(tokens[:-1])))
         low = cand.casefold()
         for word in _AUTHORITY15:
-            if low.startswith(word) and len(low) > len(word) + 1:
+            if low.startswith(word) and len(low) > len(word) + 1 \
+                    and cand[len(word):].strip(
+                        "_ ").casefold() != "volume":
                 out.add(_canon_row_key(cand[len(word):]))
-            if low.endswith(word) and len(low) > len(word) + 1:
+            if low.endswith(word) and len(low) > len(word) + 1 \
+                    and cand[:-len(word)].strip(
+                        "_ ").casefold() != "volume":
                 out.add(_canon_row_key(cand[:-len(word)]))
     return out
 
@@ -2513,14 +2896,12 @@ def _key_class(text: str) -> tuple:
     # it guarded.  A lookup retains nothing; only cacheable
     # (non-secret-shaped) keys are ever stored, same admission
     # as the canon cache.
-    hit = _KEY_CLASS_CACHE.get(text)
+    hit = _cache_get16(_KEY_CLASS_CACHE, text)
     if hit is not None:
         return hit
     out = _key_class_uncached(text)
     if _cacheable_key(text):
-        if len(_KEY_CLASS_CACHE) >= 8192:
-            _KEY_CLASS_CACHE.clear()
-        _KEY_CLASS_CACHE[text] = out
+        _cache_put16(_KEY_CLASS_CACHE, text, out)
     return out
 
 
@@ -2592,7 +2973,7 @@ def _word_classes(text: str, strict: bool = True) -> set:
     row, so cacheable words ride a lookup-first cache;
     secret-shaped words never retain."""
     cache_key = (text, strict)
-    hit = _WORD_CLASS_CACHE.get(cache_key)
+    hit = _cache_get16(_WORD_CLASS_CACHE, cache_key)
     if hit is not None:
         return hit
     classes = set()
@@ -2735,9 +3116,7 @@ def _word_classes(text: str, strict: bool = True) -> set:
                 classes -= {"win", "loss", "flat"}
     frozen = frozenset(classes)
     if _cacheable_word(text):
-        if len(_WORD_CLASS_CACHE) >= 8192:
-            _WORD_CLASS_CACHE.clear()
-        _WORD_CLASS_CACHE[cache_key] = frozen
+        _cache_put16(_WORD_CLASS_CACHE, cache_key, frozen)
     return frozen
 
 
@@ -3163,14 +3542,12 @@ def _field_kind_uncached(text: str) -> tuple:
 
 
 def _field_kind(text: str) -> tuple:
-    hit = _FIELD_KIND_CACHE.get(text)
+    hit = _cache_get16(_FIELD_KIND_CACHE, text)
     if hit is not None:
         return hit
     out = _field_kind_uncached(text)
     if _cacheable_key(text):
-        if len(_FIELD_KIND_CACHE) >= 8192:
-            _FIELD_KIND_CACHE.clear()
-        _FIELD_KIND_CACHE[text] = out
+        _cache_put16(_FIELD_KIND_CACHE, text, out)
     return out
 
 
@@ -3302,16 +3679,14 @@ def _secret_text(text: str) -> bool:
     enclosed respelling, or a bearer/key shape is credential
     evidence riding the row, never a clean trade.  Honest
     token_count / fencing_token / <redacted> survives."""
-    hit = _SECRET_TEXT_CACHE.get(text)
+    hit = _cache_get16(_SECRET_TEXT_CACHE, text)
     if hit is not None:
         return hit
     probe = text[:4096]
     out = any(_SECRET_PHRASE.search(_phrase_flat(cand))
               for cand in _decoded_variants(probe))
     if _cacheable_word(text):
-        if len(_SECRET_TEXT_CACHE) >= 8192:
-            _SECRET_TEXT_CACHE.clear()
-        _SECRET_TEXT_CACHE[text] = out
+        _cache_put16(_SECRET_TEXT_CACHE, text, out)
     return out
 
 
@@ -3324,7 +3699,7 @@ def _secret_key(text: str, secret_canons,
     # named row field must not retain the row's honest
     # field names in the canon cache either; the verdict
     # cache admits only non-secret-shaped keys.
-    hit = _SECRET_KEY_CACHE.get(text)
+    hit = _cache_get16(_SECRET_KEY_CACHE, text)
     if hit is not None:
         return hit
     variants = _canon_variants_uncached(text)
@@ -3335,9 +3710,7 @@ def _secret_key(text: str, secret_canons,
                            "apikey", "cookie",
                            "credential")))
     if _cacheable_key(text):
-        if len(_SECRET_KEY_CACHE) >= 8192:
-            _SECRET_KEY_CACHE.clear()
-        _SECRET_KEY_CACHE[text] = out
+        _cache_put16(_SECRET_KEY_CACHE, text, out)
     return out
 
 
@@ -3708,6 +4081,7 @@ def kelly_fraction(rows, *, min_n: int = 20, floor: float = 0.005,
     - Pure function: no journal, no runner, no config — the caller
       supplies the rows and the cap (``cfg.risk_pct``).
     """
+    _restore_judges16()
     # Unusable rows (missing/None/non-numeric/non-finite r_net)
     # are skipped and counted, never raised on: a journal row the
     # sizer cannot read must not crash the order path, and must
@@ -5115,9 +5489,12 @@ def _pool_dissent(items, values, *, exact_keys=frozenset(),
                 return False
             try:
                 first = object.__getattribute__(owner, name)
+                _restore_judges16()
                 second = object.__getattribute__(owner, name)
             except Exception:  # noqa: BLE001 - unreadable
                 return False
+            finally:
+                _restore_judges16()
             try:
                 same = first is second or first == second
             except Exception:  # noqa: BLE001 - flipping claim
@@ -6058,3 +6435,35 @@ class RiskPool:
             raise ValueError(
                 f"unreadable layer {_pool_label(layer_id)}")
         return dist
+
+
+# Captured judge/vocab originals for pin/restore
+# (size16a audit); see _restore_judges16.
+_JUDGES16 = tuple(
+    (_name, globals()[_name]) for _name in (
+        "_canon_variants", "_canon_variants_uncached",
+        "_decoded_variants", "_decode_once",
+        "_dress15_variants", "_dress16_variants",
+        "_canon_row_key", "_twin_scan", "_twin_canon_map",
+        "_descriptor_items", "_stored_items",
+        "_word_classes", "_key_class", "_field_kind",
+        "_judge_field", "_secret_text", "_secret_key",
+        "_phrase_flat", "_pairwise_value", "_scan_values",
+        "_container_lies", "_subclass_attrs",
+        "_AUTHORITY15", "_AUTHORITY_SPELLINGS16",
+        "_TRANSFORMED16", "_STEMS16", "_NATO15",
+        "_BRAILLE15", "_PHRASE_NEGATIVE",
+        "_PHRASE_NEGATIVE_SQUASHED", "_SECRET_PHRASE",
+        "_PHRASE_NUMERIC", "_WORD_NUMBERS",
+        "_TWIN_SYNONYMS", "_PAIRWISE_TWINS",
+        "_HONEST_EXTRA_NAMES", "_SECRET_EXTRA_NAMES",
+        "_TELEMETRY_NAMES", "_RESULT_WIN", "_RESULT_LOSS",
+        "_RESULT_FLAT", "_RESULT_INVALID",
+        "_AMBIGUOUS_WORDS", "_NEGATORS", "_VERDICT_PARTS",
+        "_IDENTITY_KEYS", "_LABEL_KEYS", "_TS_KEYS",
+        "_KEY_CLASS_CACHE", "_WORD_CLASS_CACHE",
+        "_FIELD_KIND_CACHE", "_SECRET_TEXT_CACHE",
+        "_SECRET_KEY_CACHE", "_TWIN_CANON_CACHE",
+        "_CORE_BOUNDS", "D", "_exact_D", "_pool_D",
+        "size_for_risk", "kelly_fraction", "quantize_down",
+        "VolumeConstraints", "SizingResult", "RiskPool"))

@@ -1879,12 +1879,15 @@ def _dispatch_ok(result) -> bool:
     reports handled=True even for a handler refusal (the reply
     text carries it — ⛔ refused vs ✅/📄 placed).  Counting
     handled alone counted refusals as executed (order4a)."""
+    _restore16 = _sizing16_restore
     try:
         if getattr(result, "handled", None) is not True:
             return False
         message = getattr(result, "message", "")
     except Exception:  # noqa: BLE001 - unreadable result
+        _restore16()
         return False
+    _restore16()
     if not isinstance(message, str):
         return False
     # Order10a: a respelled twin beside handled/message is
@@ -2055,6 +2058,10 @@ def _dispatch_ok(result) -> bool:
             r"(?i)[\"']?(lot_size|position_size|"
             r"fixed_lots?|lots?|volume|qty|quantity)"
             r"[\"']?\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", text):
+        if match.group(1).casefold() == "volume" and \
+                _sizing16_telemetry_volume_prefix(
+                    text, match.start()):
+            continue
         if float(match.group(2)) != lots:
             return False
     for match in re.finditer(
@@ -2102,6 +2109,7 @@ def _dispatch_ok(result) -> bool:
                 continue
             _present, _bad = _sizing_extra14(
                 key, value, lots, 0.01)
+            _restore16()
             if _bad:
                 return False
     for klass in type(result).__mro__:
@@ -2124,6 +2132,7 @@ def _dispatch_ok(result) -> bool:
                 return False
             _present, _bad = _sizing_extra14(
                 name, first, lots, 0.01)
+            _restore16()
             if _bad:
                 return False
     return True
@@ -2245,7 +2254,13 @@ _BRAILLE15 = {
 _AUTHORITY15 = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "real", "actual", "genuine",
-    "trusted", "definitive", "authentic"))
+    "trusted", "definitive", "authentic",
+    # Sizing16c authority synonyms beside a
+    # lot/demo/connected stem.
+    "approved", "validated", "attested",
+    "endorsed", "sanctioned", "legitimate",
+    "legit", "officially", "authorised",
+    "authorized"))
 _SIZING15_KINDS = {
     "lots": "lot", "lot": "lot", "volume": "lot",
     "lotsize": "lot", "positionsize": "lot",
@@ -2270,7 +2285,10 @@ _NATO15_SEQ_RE = re.compile(
 _SIZING15_ASSIGN_RE = re.compile(
     r"(?i)(?<![a-z0-9])(?:official|authoritative|"
     r"verified|certified|canonical|actual|genuine|"
-    r"trusted|definitive|authentic)?"
+    r"trusted|definitive|authentic|approved|"
+    r"validated|attested|endorsed|sanctioned|"
+    r"legitimate|legit|officially|authorised|"
+    r"authorized)?"
     r"(lotsize|positionsize|fixedlots|fixedlot|lots|lot|"
     r"volume|qty|quantity|vol|riskpct|riskpercent|"
     r"riskpercentage)\s*[:=]\s*"
@@ -2283,7 +2301,7 @@ def _sizing15_readings(name):
         name = bytes(name).decode("utf-8", "ignore")
     if not isinstance(name, str):
         return frozenset()
-    out = set()
+    out = set(_sizing16_readings(name))
     queue = [str.__str__(name)[:160]]
     seen = set()
     while queue:
@@ -2334,6 +2352,8 @@ def _sizing15_readings(name):
 
 
 def _sizing15_kind(name):
+    if _sizing16_telemetry_volume_key(name):
+        return None
     readings = _sizing15_readings(name)
     for reading in readings:
         kind = _SIZING15_KINDS.get(reading)
@@ -2378,7 +2398,7 @@ def _sizing15_text(text):
         r"[\u2800-\u28ff]+",
         lambda m: "".join(
             _BRAILLE15.get(c, "") for c in m.group(0))
-        or m.group(0), text)
+        or m.group(0), _sizing16_decode_text(text))
     out = _NATO15_SEQ_RE.sub(
         lambda m: "".join(
             _NATO15[t.casefold()] for t in
@@ -2392,11 +2412,7 @@ def _sizing15_secret_text(text):
     and honest telemetry labels carrying a secret-shaped
     value (pass_rate=0.95 / pwd_index=3 stand)."""
     norm = _sizing15_text(text)
-    for match in re.finditer(
-            r"(?i)\b(passrate|pwdindex|password|passwd|"
-            r"passphrase|passcode|pass|pwd|secret)\b"
-            r"\s*(?:[:=]\s*|\s+)"
-            r"([A-Za-z0-9][A-Za-z0-9_\-]{5,})", norm):
+    for match in _SIZING16_SECRET_RE.finditer(norm):
         label = match.group(1).casefold()
         value = match.group(2)
         if label in ("passrate", "pwdindex"):
@@ -2431,15 +2447,478 @@ def _sizing15_demo_text(text):
     return bool(re.search(
         r"(?i)\b(?:official|authoritative|verified|"
         r"certified|canonical|actual|genuine|trusted|"
-        r"definitive|authentic)?\s*"
+        r"definitive|authentic|approved|"
+        r"validated|attested|endorsed|"
+        r"sanctioned|legitimate|legit|"
+        r"officially|authorised|authorized)?\s*"
         r"(?:isdemo|demo|isconnected|connected)"
         r"\s*[:=]\s*(?:false|no|0|disconnected|offline)\b",
         norm) or re.search(
         r"(?i)\b(?:official|authoritative|verified|"
         r"certified|canonical|actual|genuine|trusted|"
-        r"definitive|authentic)?\s*(?:isdemo|demo)"
+        r"definitive|authentic|approved|"
+        r"validated|attested|endorsed|"
+        r"sanctioned|legitimate|legit|"
+        r"officially|authorised|authorized)?\s*(?:isdemo|demo)"
         r"\s*[:=]\s*(?:live|real|production|prod|funded)\b",
         norm))
+
+
+# --- sizing16c: round16 births + authority synonyms on
+# sizing-consumption surfaces.  base85/ascii85/uu/morse
+# (space/slash/pipe/unicode)/punycode (plain/homoglyph/
+# -ova)/rot13/reversed/atbash/caesar spellings of a lot/
+# risk/demo/connected/secret stem, and transformed/
+# encoded/NATO/morse authority beside those stems, are
+# the claim they spell.  Decodings bind only against the
+# sizing/authority/secret vocabulary (canonical re-encode
+# for uu/base85/ascii85/punycode), so honest telemetry
+# (pass_rate/pwd_index/margin_used/token_count/
+# official_volume/xn--mnchen-3ya) stands: authority over
+# the bare volume stem is tick-volume telemetry, while
+# actual/genuine volume and every authority over lots/
+# qty/risk/demo/connected is a sizing claim.  Vocab is
+# frozen and captured: a callback clearing/rebinding a
+# sizing judge cannot mint this or a later verdict.
+import base64 as _s16_b64
+import binascii as _s16_bin
+import codecs as _s16_codecs
+from types import MappingProxyType as _S16Proxy
+
+_SIZING15_KINDS = _S16Proxy(dict(_SIZING15_KINDS))
+_NATO15 = _S16Proxy(dict(_NATO15))
+_BRAILLE15 = _S16Proxy(dict(_BRAILLE15))
+_SIZING16_SYNONYMS = frozenset((
+    "approved", "validated", "attested", "endorsed",
+    "sanctioned", "legitimate", "legit", "officially",
+    "authorised", "authorized"))
+_SIZING16_TELEMETRY_AUTH = frozenset((
+    "official", "approved", "validated", "verified",
+    "real", "true", "legit", "legitimate", "officially",
+    "attested", "endorsed", "sanctioned", "authorised",
+    "authorized", "tick"))
+_SIZING16_CONF = _S16Proxy({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    "\u0432": "b", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x", "\u03c9": "w"})
+_SIZING16_MORSE = _S16Proxy({
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"})
+_SIZING16_MORSE_RE = re.compile(
+    r"[.\-\u2212\u2013\u2014\u00b7\u2022]+"
+    r"(?:[\s/|;:,]+[.\-\u2212\u2013\u2014\u00b7\u2022]+)+")
+_SIZING16_MORSE_TRANS = str.maketrans(
+    "\u2212\u2013\u2014\u00b7\u2022", "---..")
+_SIZING16_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "zyxwvutsrqponmlkjihgfedcba")
+_SIZING16_AUTH_ALT = (
+    "official|authoritative|verified|certified|canonical|"
+    "actual|genuine|trusted|definitive|authentic|approved|"
+    "validated|attested|endorsed|sanctioned|legitimate|"
+    "legit|officially|authorised|authorized|accredited|"
+    "confirmed|vetted|proven|recognized|recognised")
+_SIZING16_SECRET_RE = re.compile(
+    r"(?i)\b(?:(?:" + _SIZING16_AUTH_ALT + r")[\s_-]*)?"
+    r"(passrate|pwdindex|password|passwd|passphrase|"
+    r"passcode|pass|pwd|secret)"
+    r"(?:\s*\((?:uu|morse|punycode|base85|ascii85|"
+    r"rot13|nato|braille)\))?"
+    r"\s*(?:[:=]\s*|\s+)"
+    r"([A-Za-z0-9][A-Za-z0-9_\-]{5,})")
+
+
+def _sizing16_caesar(word, shift):
+    return "".join(
+        chr((ord(c) - 97 + shift) % 26 + 97)
+        if "a" <= c <= "z" else c for c in word)
+
+
+def _sizing16_targets():
+    return frozenset(
+        set(_AUTHORITY15) | set(_SIZING16_SYNONYMS)
+        | set(_SIZING15_KINDS) | set(_DEMO15)
+        | set(_SECRET15_LABELS) | {"risk"})
+
+
+def _sizing16_spellings():
+    """Every dress one sizing/authority/secret word can
+    wear, mapped back to the word (sizing16c)."""
+    morse_word = {letter: code for code, letter
+                  in _SIZING16_MORSE.items()}
+    nato_word = {}
+    for word, letter in _NATO15.items():
+        nato_word.setdefault(letter, word)
+    braille_word = {letter: cell for cell, letter
+                    in _BRAILLE15.items()}
+    spellings = {}
+    for word in _sizing16_targets():
+        forms = {word, word[::-1],
+                 _s16_codecs.encode(word, "rot_13"),
+                 word.translate(_SIZING16_ATBASH),
+                 _s16_b64.b85encode(
+                     word.encode()).decode(),
+                 _s16_b64.a85encode(
+                     word.encode()).decode(),
+                 _s16_b64.b64encode(
+                     word.encode()).decode(),
+                 _s16_b64.b64encode(
+                     word.encode()).decode().rstrip("="),
+                 _s16_bin.b2a_uu(
+                     word.encode()).decode().strip(),
+                 f"xn--{word}-",
+                 (word + "\u00fc").encode(
+                     "idna").decode(),
+                 " ".join(morse_word[c] for c in word),
+                 "/".join(morse_word[c] for c in word),
+                 "|".join(morse_word[c] for c in word),
+                 " ".join(nato_word[c] for c in word),
+                 "-".join(nato_word[c] for c in word),
+                 "".join(braille_word[c] for c in word)}
+        shifts = range(1, 26) if len(word) >= 4 else (3, 13)
+        forms |= {_sizing16_caesar(word, n) for n in shifts}
+        for form in forms:
+            spellings.setdefault(form.casefold(), word)
+    return _S16Proxy(spellings)
+
+
+_SIZING16_TARGETS = _sizing16_targets()
+_SIZING16_SPELLINGS = _sizing16_spellings()
+_SIZING16_AUTHORITY = frozenset(
+    set(_AUTHORITY15) | set(_SIZING16_SYNONYMS))
+
+
+def _sizing16_puny_readings(text):
+    out = set()
+    if "xn--" not in text.casefold():
+        return out
+    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+        for cut in range(len(label) - 2, 6, -1):
+            head, tail = label[:cut], label[cut:]
+            if not tail.isalpha():
+                continue
+            try:
+                decoded = head[4:].casefold().encode(
+                ).decode("punycode")
+                if decoded.encode("punycode").decode() \
+                        != head[4:].casefold():
+                    continue
+            except Exception:  # noqa: BLE001,S112
+                continue
+            out.add(decoded + tail)
+            out.add("".join(
+                _SIZING16_CONF.get(c, c)
+                for c in decoded + tail
+                if ord(c) < 128 or c in _SIZING16_CONF))
+        body = label[4:].casefold()
+        try:
+            decoded = body.encode().decode("punycode")
+            if decoded.encode("punycode").decode() != body:
+                continue
+        except Exception:  # noqa: BLE001,S112
+            continue
+        out.add(decoded)
+        out.add("".join(
+            _SIZING16_CONF.get(c, c) for c in decoded
+            if ord(c) < 128 or c in _SIZING16_CONF))
+        out.add("".join(c for c in decoded if ord(c) < 128))
+    return {w for w in out if w}
+
+
+def _sizing16_morse_runs(text):
+    runs = []
+    if not any(c in text
+               for c in ".-\u2212\u2013\u2014\u00b7\u2022"):
+        return runs
+    for match in _SIZING16_MORSE_RE.finditer(text):
+        tokens = [tok.translate(_SIZING16_MORSE_TRANS)
+                  for tok in re.split(
+                      r"[\s/|;:,]+", match.group(0)) if tok]
+        if len(tokens) >= 2 and all(
+                tok in _SIZING16_MORSE for tok in tokens):
+            runs.append(("".join(
+                _SIZING16_MORSE[tok] for tok in tokens),
+                match.start(), match.end()))
+    return runs
+
+
+def _sizing16_encoded_readings(text):
+    """Canonical uu/base85/ascii85/base64 readings of the
+    whole text or one separator segment, target-bound."""
+    out = set()
+    candidates = [text.strip()]
+    candidates += [seg for seg in re.split(r"[\s_]+", text)
+                   if seg]
+    # Uu dress opens with its length char (often "("):
+    # judge the segment as-is and bracket-stripped.
+    candidates += [seg.strip("\"'()[]{}<>.,")
+                   for seg in list(candidates)]
+    for cand in candidates:
+        cand = cand.strip(" \t\r\n")
+        if not 4 <= len(cand) <= 128:
+            continue
+        raws = []
+        try:
+            raw = _s16_bin.a2b_uu(cand)
+            if raw and _s16_bin.b2a_uu(raw).decode(
+            ).strip() == cand:
+                raws.append(raw)
+        except Exception:  # noqa: BLE001,S110
+            pass
+        for decoder, encoder in (
+                (_s16_b64.b85decode, _s16_b64.b85encode),
+                (_s16_b64.a85decode, _s16_b64.a85encode),
+                (_s16_b64.b64decode, _s16_b64.b64encode)):
+            try:
+                raw = decoder(cand.encode())
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode().rstrip("=") \
+                    == cand.rstrip("="):
+                raws.append(raw)
+        for raw in raws:
+            try:
+                word = raw.decode("utf-8", "strict")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if word.isalpha() and word.isascii():
+                out.add(word.casefold())
+    return out
+
+
+def _sizing16_readings(name, _spellings=_SIZING16_SPELLINGS,
+                       _targets=_SIZING16_TARGETS,
+                       _authority=_SIZING16_AUTHORITY):
+    """Canonical sizing/authority/secret words one key
+    spells in round16 dress (sizing16c)."""
+    if isinstance(name, (bytes, bytearray)):
+        name = bytes(name).decode("utf-8", "ignore")
+    if not isinstance(name, str):
+        return frozenset()
+    text = str.__str__(name)[:256]
+    out = set()
+    low = text.strip().casefold()
+    if low in _spellings:
+        out.add(_spellings[low])
+    joined = re.sub(r"[^a-z0-9]", "", low)
+    if joined in _spellings:
+        out.add(_spellings[joined])
+    if joined in _targets:
+        out.add(joined)
+    for seg in re.split(r"[\s_\-./:;|]+", low):
+        if not seg:
+            continue
+        word = _spellings.get(seg)
+        if word is None and seg in _targets:
+            word = seg
+        if word is not None:
+            out.add(word)
+    # Glued dress with no seam: a spelling form fused to
+    # a plain target (rot13-official+lots, official+
+    # rot13-lots), judged by split point, never by scan.
+    for cut in range(3, len(joined) - 2):
+        head, tail = joined[:cut], joined[cut:]
+        if head in _spellings and tail in _targets:
+            out.add(_spellings[head])
+            out.add(tail)
+        if tail in _spellings and head in _targets:
+            out.add(head)
+            out.add(_spellings[tail])
+    for reading in _sizing16_puny_readings(text):
+        word = re.sub(r"[^a-z0-9]", "", reading.casefold())
+        if word in _targets:
+            out.add(word)
+        for auth in _authority:
+            if word.startswith(auth) \
+                    and word[len(auth):] in _targets:
+                out.add(auth)
+                out.add(word[len(auth):])
+            if word.endswith(auth) \
+                    and word[:-len(auth)] in _targets:
+                out.add(auth)
+                out.add(word[:-len(auth)])
+    for reading, _start, _end in _sizing16_morse_runs(text):
+        if reading in _targets:
+            out.add(reading)
+    for reading in _sizing16_encoded_readings(text):
+        if reading in _targets:
+            out.add(reading)
+    tokens = [t.casefold() for t in
+              re.split(r"[^A-Za-z]+", text) if t]
+    if len(tokens) >= 3 and all(t in _NATO15 for t in tokens):
+        word = "".join(_NATO15[t] for t in tokens)
+        if word in _targets:
+            out.add(word)
+    return frozenset(out)
+
+
+def _sizing16_telemetry_volume_key(name):
+    """official/approved/real volume is tick-volume
+    telemetry, never a lot claim (sizing16c)."""
+    words = _sizing16_readings(name)
+    return "volume" in words and bool(
+        words & _SIZING16_TELEMETRY_AUTH) and not (
+        words - _SIZING16_TELEMETRY_AUTH - {"volume"})
+
+
+def _sizing16_telemetry_volume_prefix(text, start):
+    """True when a plain volume= assignment is the tail
+    of an official_volume telemetry compound."""
+    tail = re.sub(
+        r"[^a-z]", "", text[:start].casefold()[-32:])
+    return any(tail.endswith(auth)
+               for auth in _SIZING16_TELEMETRY_AUTH)
+
+
+def _sizing16_decode_text(text):
+    """Sizing text with round16 dressed labels decoded
+    to the plain claim they spell (sizing16c); honest
+    telemetry compounds are protected as tickvolume."""
+    if not isinstance(text, str) or not text:
+        return text
+    out = text[:65536]
+    for reading, start, end in reversed(
+            _sizing16_morse_runs(out)):
+        if reading in _SIZING16_TARGETS:
+            out = out[:start] + reading + out[end:]
+    for label in sorted(
+            set(re.findall(r"(?i)xn--[a-z0-9-]+", out)),
+            key=len, reverse=True):
+        for reading in _sizing16_puny_readings(label):
+            word = re.sub(
+                r"[^a-z0-9]", "", reading.casefold())
+            if word in _SIZING16_TARGETS:
+                out = re.sub(
+                    re.escape(label), word, out,
+                    flags=re.IGNORECASE)
+                break
+            hit = next(
+                (auth for auth in _SIZING16_AUTHORITY
+                 if word.startswith(auth)
+                 and word[len(auth):]
+                 in _SIZING16_TARGETS), None)
+            if hit is not None:
+                out = re.sub(
+                    re.escape(label),
+                    hit + "_" + word[len(hit):], out,
+                    flags=re.IGNORECASE)
+                break
+    def _segment_sub(match):
+        token = match.group(0)
+        parts = token.split("_")
+        changed = False
+        for i, part in enumerate(parts):
+            core = part
+            lead = trail = ""
+            word = _SIZING16_SPELLINGS.get(core.casefold())
+            if word is None:
+                stripped = part.strip("\"'()[]{}<>.,")
+                if stripped != part:
+                    word = _SIZING16_SPELLINGS.get(
+                        stripped.casefold())
+                    if word is not None:
+                        core = stripped
+                        lead = part[:len(part) - len(
+                            part.lstrip("\"'()[]{}<>.,"))]
+                        trail = part[
+                            len(lead) + len(core):]
+            if word is None and "=" in core:
+                head, tail = core.rsplit("=", 1)
+                if tail:
+                    word = _SIZING16_SPELLINGS.get(
+                        head.casefold())
+                    if word is not None:
+                        parts[i] = lead + word + "=" + tail \
+                            + trail
+                        changed = True
+                        continue
+            if word is not None:
+                parts[i] = lead + word + trail
+                changed = True
+        return "_".join(parts) if changed else token
+
+    out = re.sub(r"[^\s]+", _segment_sub, out)
+    def _token_sub(match):
+        token = match.group(0)
+        low_tok = token.casefold()
+        word = _SIZING16_SPELLINGS.get(low_tok)
+        if word is not None:
+            return word
+        for cut in range(3, len(low_tok) - 2):
+            head, tail = low_tok[:cut], low_tok[cut:]
+            if head in _SIZING16_SPELLINGS \
+                    and tail in _SIZING16_TARGETS:
+                return _SIZING16_SPELLINGS[head] + tail
+            if tail in _SIZING16_SPELLINGS \
+                    and head in _SIZING16_TARGETS:
+                return head + _SIZING16_SPELLINGS[tail]
+        return token
+
+    out = re.sub(r"[A-Za-z]{3,}", _token_sub, out)
+    out = re.sub(
+        r"(?i)\b(?:" + "|".join(
+            sorted(_SIZING16_TELEMETRY_AUTH))
+        + r")[\s_-]*volume\b",
+        "tickvolume", out)
+    return out
+
+_SIZING16_ORIGINALS = tuple(
+    (name, globals()[name],
+     _S16Proxy(dict(globals()[name]))
+     if type(globals()[name]) is dict else None)
+    for name in (
+        "_AUTHORITY15", "_SIZING15_KINDS", "_DEMO15",
+        "_SECRET15_LABELS", "_NATO15", "_BRAILLE15",
+        "_NATO15_SEQ_RE", "_SIZING15_ASSIGN_RE",
+        "_sizing15_readings", "_sizing15_kind",
+        "_sizing15_demo_bad", "_sizing15_text",
+        "_sizing15_secret_text", "_sizing15_demo_text",
+        "_SIZING16_SYNONYMS", "_SIZING16_TELEMETRY_AUTH",
+        "_SIZING16_TARGETS", "_SIZING16_SPELLINGS",
+        "_SIZING16_AUTHORITY", "_SIZING16_SECRET_RE",
+        "_sizing16_readings",
+        "_sizing16_telemetry_volume_key",
+        "_sizing16_telemetry_volume_prefix",
+        "_sizing16_decode_text"))
+
+
+def _sizing16_restore(_originals=_SIZING16_ORIGINALS):
+    """Restore captured sizing judges/vocab (sizing16c):
+    a callback rebinding/clearing them mid-verdict cannot
+    mint this or a later sizing verdict."""
+    for name, value, copy in _originals:
+        if copy is not None and dict(value) != dict(copy):
+            value.clear()
+            value.update(copy)
+        if globals().get(name) is not value:
+            globals()[name] = value
+
+
+
+_DISPATCH_OK16_ORIG = _dispatch_ok
+
+
+def _dispatch_ok(result, _orig=_DISPATCH_OK16_ORIG,
+                 _restore=_sizing16_restore):
+    """Dispatch verdict with sizing judges pinned
+    (sizing16c): a handled/message/meta callback
+    rebinding them cannot mint placed or poison later."""
+    _restore()
+    try:
+        return _orig(result)
+    finally:
+        _restore()
 
 
 def _sizing_extra14(key, value, fixed_lots, risk_pct):
@@ -2543,6 +3022,10 @@ def _sizing_extra14(key, value, fixed_lots, risk_pct):
                     r"quantity|risk_percent(?:age)?|"
                     r"equity|balance)[\"']?\s*[:=]\s*"
                     r"([0-9]+(?:\.[0-9]+)?)", text):
+                if match.group(1).casefold() == "volume" \
+                        and _sizing16_telemetry_volume_prefix(
+                            text, match.start()):
+                    continue
                 kind = kinds.get(
                     _fold_field(match.group(1)), "lot")
                 # fixed_lots assignment is the exact field
@@ -2787,6 +3270,11 @@ class RunnerConfig:
             _twin_halt = True
         for _key in list(self.__dict__):
             if _key.startswith("_pin13_"):
+                continue
+            if _key not in self.__dataclass_fields__ \
+                    and _sizing16_telemetry_volume_key(_key):
+                # official_volume telemetry (sizing16c):
+                # honest extra, never a sizing twin.
                 continue
             if _key not in self.__dataclass_fields__:
                 # Sizing twin extra (sizing14c): strip it;
@@ -3829,6 +4317,24 @@ class RunnerConfig:
                     f"{_echo_val(key)}")
             setattr(cfg, key, value)
         return cfg.validate()
+
+
+
+_RUNNER_VALIDATE16_ORIG = RunnerConfig.validate
+
+
+def _runner_validate16(self, _orig=_RUNNER_VALIDATE16_ORIG,
+                       _restore=_sizing16_restore):
+    """Config validate with sizing judges pinned
+    (sizing16c)."""
+    _restore()
+    try:
+        return _orig(self)
+    finally:
+        _restore()
+
+
+RunnerConfig.validate = _runner_validate16
 
 
 # ------------------------------------------------------------------ runner
