@@ -346,7 +346,16 @@ from types import MappingProxyType as _MappingProxyType15
 #: password/passwd.  The honest-suffix guard keeps
 #: pass_rate / pwd_changed_at / "pass rate rose" intact.
 _PASS_DRESS_RE = re.compile(
-    r"(?i)(?:^\s*(?:pass|pwd)\s*[:=]?\s*$"
+    # Geo15c: counter labels assigned a secret and
+    # bare pass./pwd| dress; honest numeric counters
+    # (pass_rate=0.9) keep riding.
+    r"(?i)(?:\b(?:pass_rate|pwd_index|token_count)"
+    r"\s*[:=]\s*(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
+    r"[^\s\"',}()\[\]<>]{4,}"
+    r"|\b(?:pass|pwd)\s*[.|]\s*"
+    r"(?=[^\s\"',}()\[\]<>]*\d)"
+    r"[^\s\"',}()\[\]<>]{6,}"
+    r"|^\s*(?:pass|pwd)\s*[:=]?\s*$"
     r"|\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
     r"(?:\s*(?:is|:|=)\s*"
     r"(?=[^\s\"\',}()\[\]<>]{4,})"
@@ -371,10 +380,10 @@ _NATO_TOKENS = _MappingProxyType15({
     "quebec": "q", "romeo": "r", "sierra": "s",
     "tango": "t", "uniform": "u", "victor": "v",
     "whiskey": "w", "whisky": "w", "xray": "x", "yankee": "y",
-    "zulu": "z"})
+    "zulu": "z", "underscore": "_"})
 _BRAILLE_LETTERS = _MappingProxyType15(dict(zip(
-    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
-    "abcdefghijklmnopqrstuvwxyz")))
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵⠸",
+    "abcdefghijklmnopqrstuvwxyz_")))
 
 _CONFUSE_PAIRS = (
     "ÐDØOÞPßsæaçcðdøoþpĐDđdĦHħhıiĸkŁLłlŋnŦTŧtſsƈcƑFƒfƖiƗIƘKƙk"
@@ -975,6 +984,13 @@ _DISSENT_RE = re.compile(
     r"(?:official|verified|genuine|actual)[\s_./:;|-]*"
     r"(?:connected|healthy|ok|filled|confirmed|demo|"
     r"spread|refused|halted)|avoid|halted|"
+    # Geo15c exact hair: 1.4999R beside PASS/TAKE is
+    # below the 1.50R floor, never the pass it claims.
+    r"(?:1\.(?:[0-4]\d*|49\d*)\s*R\b[^.;]{0,24}?"
+    r"\b(?:pass|passed|take|approved|cleared)\b|"
+    r"\b(?:pass|passed|take|approved|cleared)\b"
+    r"[^.;]{0,24}?1\.(?:[0-4]\d*|49\d*)\s*R\b|"
+    r"^\s*(?:take|pass)\s*$)|"
     r"(?:friction|spread)\s+(?:is\s+)?wide|"
     r"wide\s+(?:friction|spread))\b)")
 
@@ -1024,7 +1040,9 @@ _DISSENT_TRIGGERS = (
     # Risk15b forged-authority / bare dissent triggers.
     "genuine", "actual", "avoid", "spread wide",
     "wide spread", "wide friction",
-    "friction wide")
+    "friction wide",
+    # Geo15c hair-pass triggers.
+    "pass", "take", "approved", "cleared")
 
 
 # Phrase triggers allow any whitespace run: the dissent

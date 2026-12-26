@@ -10,10 +10,11 @@ import math
 import numbers
 import re
 import unicodedata
+from collections import ChainMap, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from urllib.parse import unquote as _unquote
 
 from .narrator import (
@@ -68,6 +69,38 @@ def exact_sequence(value) -> list | None:
         return list.__getitem__(value, slice(None))
     if isinstance(value, tuple):
         return list(tuple.__getitem__(value, slice(None)))
+    # Geo15c stored containers: deque members and
+    # mappingproxy/ChainMap stored values are the record
+    # they carry (honest factors/targets ride, stored
+    # dissent binds), read from storage, never a lying
+    # iterator/getter.  Every ChainMap map judges.
+    if isinstance(value, deque):
+        try:
+            return list(deque.__iter__(value))[:10000]
+        except Exception:  # noqa: BLE001 - junk container
+            return None
+    if isinstance(value, MappingProxyType):
+        try:
+            return [item for _k, item in
+                    dict.items(dict(value))][:10000]
+        except Exception:  # noqa: BLE001 - junk container
+            return None
+    if isinstance(value, ChainMap):
+        stored = getattr(value, "__dict__", None)
+        maps = stored.get("maps") if isinstance(
+            stored, dict) else None
+        if not isinstance(maps, (list, tuple)):
+            return None
+        out = []
+        for one in list(maps)[:20]:
+            if isinstance(one, dict):
+                out.extend(
+                    item for _k, item in dict.items(one))
+            elif isinstance(one, MappingProxyType):
+                out.extend(
+                    item for _k, item in
+                    dict.items(dict(one)))
+        return out[:10000]
     return None
 
 
@@ -91,6 +124,17 @@ def exact_dict(value) -> dict | None:
     except Exception:  # noqa: BLE001 — evil key hash/eq (tg7c:
         return None     # a raising __hash__ crashed the summary)
     return out
+
+
+def _stored_field(obj, name, default=None):
+    """Stored field wins over a descriptor (geo15c):
+    a property claiming clean factors/targets over
+    stored dissent never renders; a descriptor-only
+    duck still reads through getattr."""
+    stored = getattr(obj, "__dict__", None)
+    if isinstance(stored, dict) and name in stored:
+        return dict.get(stored, name)
+    return getattr(obj, name, default)
 
 
 def snapshot_bytes(value, cap: int | None = None) -> bytes | None:
@@ -513,7 +557,8 @@ _LABEL_BYTES = tuple(
 #: pin_bar/sweep_index/planned_targets/margin_*/currency_*/
 #: stop_loss survive while session_token still redacts.
 _HONEST_COMPOUNDS = frozenset({
-    "tokencount", "fencingtoken", "pinbar", "sweepindex",
+    "tokencount", "passrate", "pwdindex",
+    "fencingtoken", "pinbar", "sweepindex",
     "plannedtargets", "stoploss", "sessionopen",
     "sessionclose", "sessionopening", "sessionclosing",
     "sessionrange", "sessionhigh", "sessionlow",
@@ -538,6 +583,187 @@ def _honest_compound(skeleton: str) -> bool:
         skeleton.startswith(prefix)
         and len(skeleton) > len(prefix)
         for prefix in _HONEST_PREFIXES)
+
+
+# Geo15c round15 dress: chunked encoded separators
+# (_ . / : ; |), NATO alfa/whisky and separated braille
+# spell the verdict/secret they dress; forged authority
+# (official_/verified_/genuine_/actual_ + connected/
+# healthy/ok/filled/confirmed/demo) is a second voice,
+# never authority.  Canonical decodings only, so honest
+# prose never decodes into a twin it is not.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "underscore": "_"}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵⠸",
+    "abcdefghijklmnopqrstuvwxyz_"))
+_AUTH15_PRE = ("official", "verified", "genuine", "actual")
+_AUTH15_SUF = ("connected", "healthy", "ok", "filled",
+               "confirmed", "demo")
+
+
+def _canonical15(candidate):
+    out = []
+    if not 4 <= len(candidate) <= 512:
+        return out
+    raws = []
+    if len(candidate) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", candidate):
+        raw = bytes.fromhex(candidate)
+        if raw.hex() == candidate.lower():
+            raws.append(raw)
+    body = candidate.rstrip("=")
+    if len(body) >= 4 and len(body) % 4 != 1 \
+            and re.fullmatch(r"[A-Za-z0-9+/=_-]+",
+                              candidate):
+        try:
+            raw = _base64.b64decode(
+                body.translate(str.maketrans("-_", "+/"))
+                + "=" * (-len(body) % 4), validate=True)
+        except Exception:  # noqa: BLE001 - not encoded
+            raw = None
+        if raw is not None and candidate in {
+                _base64.b64encode(raw).decode(),
+                _base64.b64encode(raw).decode().rstrip("="),
+                _base64.urlsafe_b64encode(raw).decode(),
+                _base64.urlsafe_b64encode(raw).decode()
+                .rstrip("=")}:
+            raws.append(raw)
+    upper = candidate.upper().rstrip("=")
+    if len(upper) >= 5 and len(upper) % 8 in (0, 2, 4, 5, 7):
+        padded = upper + "=" * (-len(upper) % 8)
+        for decode, encode, alphabet in (
+                (_base64.b32decode, _base64.b32encode,
+                 r"[A-Z2-7]+"),
+                (_base64.b32hexdecode,
+                 _base64.b32hexencode, r"[0-9A-V]+")):
+            if not re.fullmatch(alphabet, upper):
+                continue
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if candidate.upper() in {
+                    encode(raw).decode(),
+                    encode(raw).decode().rstrip("=")}:
+                raws.append(raw)
+    for raw in raws:
+        try:
+            cand = raw.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            continue
+        if cand.isprintable() and cand not in out:
+            out.append(cand)
+    return out
+
+
+def _readings15(text):
+    if not isinstance(text, str) or not text \
+            or len(text) > 8192:
+        return []
+    out = []
+
+    def add(cand):
+        if cand and cand != text and cand not in out:
+            out.append(cand)
+
+    if any(ch in _BRAILLE15 for ch in text):
+        chars = []
+        for i, ch in enumerate(text):
+            if ch in " ./:;|_-" and chars \
+                    and i + 1 < len(text) \
+                    and text[i + 1] in _BRAILLE15 \
+                    and text[i - 1] in _BRAILLE15:
+                continue
+            chars.append(_BRAILLE15.get(ch, ch))
+        add("".join(chars))
+    words = [(m.group().lower(), m.start(), m.end())
+             for m in re.finditer(r"[A-Za-z]+", text)]
+    run = []
+    for word, start, end in words + [(None, 0, 0)]:
+        if word in _NATO15:
+            run.append((word, start, end))
+            continue
+        if len(run) >= 3:
+            spelled = "".join(_NATO15[w] for w, _, _ in run)
+            add(spelled)
+            add(text[:run[0][1]] + spelled
+                + text[run[-1][2]:])
+        run = []
+    tokens = [tok for tok in re.split(
+        r"[ \t\r\n\-_./:;|]+", text.strip()) if tok]
+    if len(tokens) >= 2:
+        for i, start_tok in enumerate(tokens[:64]):
+            if not 2 <= len(start_tok) <= 64 \
+                    or not re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", start_tok):
+                continue
+            joined = start_tok
+            for j in range(i + 1, min(len(tokens), i + 24)):
+                tok = tokens[j]
+                if not re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", tok) \
+                        or len(tok) > 64:
+                    break
+                joined += tok
+                if len(joined) > 512:
+                    break
+                if joined.isalpha() and joined.islower():
+                    continue
+                for cand in _canonical15(joined):
+                    add(cand)
+                    rest = tokens[:i] + tokens[j + 1:]
+                    if rest:
+                        add(cand + " " + " ".join(rest))
+                        add(" ".join(rest) + " " + cand)
+    for token in re.findall(r"[A-Za-z0-9+/=_-]{4,}",
+                             text)[:64]:
+        for cand in _canonical15(token):
+            add(cand)
+    return out
+
+
+def _forged15(text):
+    if not isinstance(text, str) or not text:
+        return False
+    for reading in [text] + _readings15(text):
+        toks = re.findall(r"[a-z0-9]+",
+                           reading.casefold())
+        compact = "".join(toks)
+        if any(compact == pre + suf
+               for pre in _AUTH15_PRE
+               for suf in _AUTH15_SUF):
+            return True
+        if any(toks[i] in _AUTH15_PRE
+               and toks[i + 1] in _AUTH15_SUF
+               for i in range(len(toks) - 1)):
+            return True
+    return False
+
+
+def _hair15(text):
+    """A sub-1.50R hair beside a pass/take/forged claim
+    (geo15c: 1.4999R never displays as the 1.50R pass)."""
+    if not isinstance(text, str):
+        return False
+    for reading in [text] + _readings15(text):
+        values = [float(v) for v in re.findall(
+            r"(\d+(?:\.\d+)?)\s*R\b", reading)]
+        if any(v < 1.5 for v in values) and (
+                re.search(r"(?i)\b(pass|passed|take|"
+                           r"approved|cleared)\b", reading)
+                or _forged15(reading)):
+            return True
+    return False
 
 
 _ENCODED_SECRET_LABEL_RE = re.compile(
@@ -775,6 +1001,36 @@ def _redact_alert_secrets_inner(text: str, _labels=_SECRET_LABELS,
     text = exact_str(text)
     if text is None:
         return ""
+    # Geo15c honest counters / extras ride exactly;
+    # the same labels assigned a secret, bare pass./pwd|
+    # dress, and chunked/NATO/braille secret labels
+    # beside a plain tail redact.
+    if re.fullmatch(
+            r"(?i)(?:pass_rate|pwd_index|token_count)"
+            r"(?:\s*[:=]\s*|\s+)[+-]?\d+(?:\.\d+)?%?"
+            r"|official_session\s+[a-z]+"
+            r"|actual_volume\s+[+-]?\d+(?:\.\d+)?",
+            text.strip()):
+        return text
+    text = re.sub(
+        r"(?i)\b(pass_rate|pwd_index|token_count)"
+        r"(\s*[:=]\s*)(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
+        r"[^\s\"',}()\[\]<>]{4,}",
+        r"\1\2<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(pass|pwd)(\s*[.|/:;]\s*)"
+        r"(?=[^\s\"',}()\[\]<>]*\d)"
+        r"[^\s\"',}()\[\]<>]{6,}",
+        r"\1\2<redacted>", text)
+    for _reading15 in _readings15(text):
+        if _ENCODED_SECRET_LABEL_RE.search(_reading15) \
+                or re.search(
+                    r"(?i)\b(?:pass|pwd)\b[\s|.:;=]+\S{6,}",
+                    _reading15):
+            plain = " ".join(
+                _skeleton_word(w) for w in text.split())
+            if not _ENCODED_SECRET_LABEL_RE.search(plain):
+                return "<redacted>"
     text = _redact_encoded_secret(text)
     lowered = text.lower()
     if any(trigger in lowered
@@ -1110,6 +1366,23 @@ def neutralise_verdict_line(text: str,
     "✅ TAKE — LONG filled" line inside the alert, mirroring
     as a fill that never happened).  TAKE is only ever the
     outcome card's word, never a data field's."""
+    # Geo15c honest counters/extras ride; forged
+    # authority and chunked/NATO/braille PASS/TAKE
+    # demote like the claim they spell.
+    if re.fullmatch(
+            r"(?i)(?:pass_rate|pwd_index|token_count)"
+            r"(?:\s*[:=]\s*|\s+)[+-]?\d+(?:\.\d+)?%?"
+            r"|official_session\s+[a-z]+"
+            r"|actual_volume\s+[+-]?\d+(?:\.\d+)?",
+            text.strip()):
+        return text
+    if _forged15(text) or _hair15(text) or any(
+            set(re.findall(r"[a-z0-9]+",
+                           r.casefold())) & {
+                "pass", "passed", "take", "approved",
+                "cleared"}
+            for r in _readings15(text)):
+        return f"note: {text}"
     # Plain-English phrase dissent (tg12c) demotes like a
     # verdict head: it is a note about a refused/mirror-only
     # trade, never a line that opens as the outcome itself.
@@ -1505,21 +1778,21 @@ def build_alert_text(a: Alert,
     # Label derives from the one direction snapshot (tg10c:
     # a duck alert's direction_label claimed LONG over short
     # geometry validation).
-    side = direction_value(getattr(a, "direction", None))
+    side = direction_value(_stored_field(a, "direction", None))
     label = {1: "LONG", -1: "SHORT"}.get(side, "UNKNOWN")
     icon = {"LONG": "🟢", "SHORT": "🔴"}.get(label, "⚪")
     arrow = {"LONG": "▲", "SHORT": "▼"}.get(label, "•")
     instrument = _redact(single_line_text(
-        getattr(a, "instrument", None), "unknown", 64)) \
+        _stored_field(a, "instrument", None), "unknown", 64)) \
         or "unknown"
     mode = _redact(single_line_text(
-        getattr(a, "mode", None), "unknown", 32)) or "unknown"
+        _stored_field(a, "mode", None), "unknown", 32)) or "unknown"
     kind = _redact(single_line_text(
-        getattr(a, "kind", None), "unknown", 64)) or "unknown"
-    score = score_number(getattr(a, "score", None))
+        _stored_field(a, "kind", None), "unknown", 64)) or "unknown"
+    score = score_number(_stored_field(a, "score", None))
     star = " ★ GOLDEN SWING" if score is not None \
         and score >= GOLDEN_SCORE else ""
-    entry = price_number(getattr(a, "entry_ref", None))
+    entry = price_number(_stored_field(a, "entry_ref", None))
 
     def _fmt(v):
         f = price_number(v)
@@ -1552,7 +1825,7 @@ def build_alert_text(a: Alert,
                 else None
         return f if (f > entry if side == 1 else f < entry) else None
 
-    zone = exact_sequence(getattr(a, "entry_zone", None)) or []
+    zone = exact_sequence(_stored_field(a, "entry_zone", None)) or []
     zlo_v = price_number(zone[0]) if len(zone) >= 1 else None
     zhi_v = price_number(zone[1]) if len(zone) >= 2 else None
     if len(zone) != 2 or (zlo_v is not None and zhi_v is not None
@@ -1563,7 +1836,7 @@ def build_alert_text(a: Alert,
     else:
         zlo = _fmt(zlo_v) if zlo_v is not None else "unknown"
         zhi = _fmt(zhi_v) if zhi_v is not None else "unknown"
-    stop_v = _correct_side(getattr(a, "invalidation", None), stop=True)
+    stop_v = _correct_side(_stored_field(a, "invalidation", None), stop=True)
     # A fractional score keeps its fraction: 59.6 must not print
     # as "score 60" beside a missing GOLDEN star.
     score_txt = format_score(score) if score is not None else ""
@@ -1572,13 +1845,13 @@ def build_alert_text(a: Alert,
         f"score {score_txt}{star}" if score is not None else
         f"{icon} {arrow} {label} {instrument} — score unknown",
         (f"Mode: {mode} · Setup: {kind} · "
-         f"{_timestamp_text(getattr(a, 'timestamp', None))}"),
+         f"{_timestamp_text(_stored_field(a, 'timestamp', None))}"),
         "",
         (f"Entry: {_fmt(entry)} (zone {zlo}–{zhi})"),
         "Stop (invalidation): "
         + (_fmt(stop_v) if stop_v is not None else "unknown"),
     ]
-    _targets_raw = getattr(a, "targets", None)
+    _targets_raw = _stored_field(a, "targets", None)
     targets = exact_sequence(_targets_raw) or []
     if targets:
         shown = []
@@ -1605,7 +1878,7 @@ def build_alert_text(a: Alert,
         lines.append("Targets: unknown (unreadable shape)")
     else:
         lines.append("Targets: unknown (none recorded)")
-    atr = bounded_number(getattr(a, "atr", None), MAX_PRICE)
+    atr = bounded_number(_stored_field(a, "atr", None), MAX_PRICE)
     risk = None
     if entry is not None and stop_v is not None:
         risk = bounded_number(abs(entry - stop_v), MAX_PRICE)
@@ -1630,7 +1903,7 @@ def build_alert_text(a: Alert,
                 f"Risk distance: {_fmt(risk)} "
                 f"({ratio_txt}x ATR)")
     lines.append("")
-    factors = _clean(getattr(a, "factors", None))
+    factors = _clean(_stored_field(a, "factors", None))
     # Narrate from a sanitized shim: junk factors/score/targets can
     # never crash the narrator or leak a repr/inf into the thesis.
     # T1 keeps its slot: a junk/wrong-side first target is unknown
@@ -1641,7 +1914,9 @@ def build_alert_text(a: Alert,
         targets=[t1] if targets else [], score=score)
     _saved_vocab = (dict(_SKELETON_CACHE), _skeleton_word,
                     _honest_compound, _VERDICT_HEADS,
-                    _SECRET_LABELS)
+                    _SECRET_LABELS, _readings15,
+                    _forged15, _hair15, _canonical15,
+                    _NATO15, _BRAILLE15)
     try:
         narration = single_line_text(_narrate(shim), "", 2000)
     except Exception:  # noqa: BLE001 — narration is presentation
@@ -1657,6 +1932,12 @@ def build_alert_text(a: Alert,
         globals()["_honest_compound"] = _saved_vocab[2]
         globals()["_VERDICT_HEADS"] = _saved_vocab[3]
         globals()["_SECRET_LABELS"] = _saved_vocab[4]
+        globals()["_readings15"] = _saved_vocab[5]
+        globals()["_forged15"] = _saved_vocab[6]
+        globals()["_hair15"] = _saved_vocab[7]
+        globals()["_canonical15"] = _saved_vocab[8]
+        globals()["_NATO15"] = _saved_vocab[9]
+        globals()["_BRAILLE15"] = _saved_vocab[10]
     if narration and not re.search(r"\b(?:inf|nan)\b", narration,
                                    re.IGNORECASE):
         lines.append(_neutralise(narration))
@@ -1670,7 +1951,7 @@ def build_alert_text(a: Alert,
     else:
         lines.append("Backing: none recorded")
     note = _redact(single_line_text(
-        getattr(a, "forecast_note", None), "", 1000))
+        _stored_field(a, "forecast_note", None), "", 1000))
     if note:
         lines.append("")
         lines.append(_neutralise(note))

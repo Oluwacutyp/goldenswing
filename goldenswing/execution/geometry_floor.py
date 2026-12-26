@@ -81,7 +81,7 @@ import math
 import numbers
 import re
 import unicodedata
-from collections import UserDict, UserList, deque
+from collections import ChainMap, UserDict, UserList, deque
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -375,6 +375,15 @@ _SECRET_RE = re.compile(
     r"github_pat_[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{12,}|"
     r"authorization\s*[:=]\s*(?:basic|bearer)\s+\S+|"
     r"bearer\s+\S+|basic\s+[A-Za-z0-9+/=_-]{8,}|"
+    # Geo15 bare pass/pwd dress: pass.<secret>, pwd|<secret>
+    # (separator alone binds too) and a secret riding the
+    # honest telemetry names pass_rate=/pwd_index= redact;
+    # pass_rate=0.87 / pwd_index=3 / pass/fail are telemetry.
+    r"\b(?:pass[_-]rate|pwd[_-]index)\s*[:=]\s*"
+    r"(?:(?!\d+(?:\.\d+)?(?![\w.]))\S{6,}|\d{6,}\b)|"
+    r"\b(?:pass|pwd)(?:[.;|]\s*\S*|"
+    r"/(?!(?:fail|failed|rate)\b)\S+|:\s*\S+|"
+    r"=\s*(?!\d+(?:\.\d+)?(?![\w.]))\S+)|"
     # Geo13: secret tails redact to the end of the clause,
     # and identity/financial labels (ssn / passport / bank
     # account / routing / sort code / card / tax id) join
@@ -424,7 +433,7 @@ _SECRET_LABEL_RE = re.compile(
     r"iban|backup|verification|security|social|ssn|"
     r"passport|bank|account|routing|sort|card|tax|"
     r"driver|national|swift|credential|token|totp|"
-    r"2fa|mfa|one[ _-]?time")
+    r"2fa|mfa|one[ _-]?time|pass|pwd")
 
 # Geo13 confusable fold: Armenian / Cherokee / Canadian
 # Aboriginal / IPA / Coptic / Greek / Cyrillic / accented
@@ -489,7 +498,10 @@ _COMPACT_DISSENT = (
     "donottrade", "skipthistrade", "standaside",
     "notworthit", "noroomtotarget", "verdictrefused",
     "decisionrefused", "targetinsidenoise",
-    "stopinsidethenoise")
+    "stopinsidethenoise",
+    # Geo15 spelled/compact dissent readings.
+    "spreadwide", "avoidthistrade", "firsttargetbelow",
+    "below150r", "below15r")
 
 
 def _fold_text(text, _unicodedata=unicodedata,
@@ -611,6 +623,110 @@ _LEET = str.maketrans({
     "7": "t", "@": "a", "$": "s", "!": "i"})
 
 
+# Geo15 NATO / braille spellings: a dissent spelled
+# phonetically (alfa/whisky spellings included) or in
+# braille cells, separated or concatenated, embedded in
+# prose, is the same verdict in another alphabet.
+_NATO_TOKENS = _MappingProxyType({
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"})
+_BRAILLE_LETTERS = _MappingProxyType(dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz")))
+
+
+def _spelled_readings(text, _re=re, _nato=_NATO_TOKENS,
+                      _braille=_BRAILLE_LETTERS) -> list:
+    """NATO-phonetic and braille readings of a text."""
+    out = []
+    if any(ch in _braille or ch in "⠼⠀" for ch in text):
+        chars, numeric = [], False
+        for i, ch in enumerate(text):
+            # Separated braille cells (space/./:/;/|/_/-
+            # between cells) spell the same word.
+            if ch in " ./:;|_-" and 0 < i < len(text) - 1 \
+                    and (text[i - 1] in _braille
+                         or text[i - 1] == "⠼") \
+                    and (text[i + 1] in _braille
+                         or text[i + 1] == "⠼"):
+                continue
+            if ch == "⠼":
+                numeric = True
+                continue
+            if ch == "⠀":
+                chars.append(" ")
+                numeric = False
+                continue
+            if ch in _braille:
+                letter = _braille[ch]
+                if numeric and letter in "abcdefghij":
+                    letter = "1234567890"[
+                        "abcdefghij".index(letter)]
+                chars.append(letter)
+                continue
+            chars.append(ch)
+            if ch.isspace():
+                numeric = False
+        spelled = "".join(chars)
+        if spelled != text:
+            out.append(spelled)
+    lowered = text.lower()
+    if any(word in lowered for word in _nato):
+        words = "|".join(sorted(_nato, key=len, reverse=True))
+        joined = _re.sub(
+            r"(?i)\b(?:" + words + r")"
+            r"(?:[ \t\r\n_./:;|-]+(?:"
+            + words + r")){2,}\b",
+            lambda m: "".join(
+                _nato[w] for w in _re.findall(
+                    r"[a-z]+", m.group(0).lower())
+                if w in _nato),
+            text)
+        if joined != text and joined not in out:
+            out.append(joined)
+        # Concatenated NATO: one long token that parses
+        # whole into phonetic words spells its letters.
+        def _parse(token):
+            memo = {}
+
+            def go(pos):
+                if pos == len(token):
+                    return ""
+                if pos in memo:
+                    return memo[pos]
+                best = None
+                for word in sorted(
+                        _nato, key=len, reverse=True):
+                    if token.startswith(word, pos):
+                        rest = go(pos + len(word))
+                        if rest is not None:
+                            best = _nato[word] + rest
+                            break
+                memo[pos] = best
+                return best
+
+            return go(0)
+
+        concat = _re.sub(
+            r"[A-Za-z]{12,}",
+            lambda m: _parse(m.group(0).lower())
+            if _parse(m.group(0).lower()) is not None
+            and len(_parse(m.group(0).lower())) >= 3
+            else m.group(0),
+            text)
+        if concat != text and concat not in out:
+            out.append(concat)
+    return out
+
+
 def _variants_once(text, _re=re, _html=html,
                    _base64=base64,
                    _dotted_re=re.compile(r"[./|\\]+"),
@@ -633,7 +749,12 @@ def _variants_once(text, _re=re, _html=html,
                    _qp_re=re.compile(r"=([0-9A-Fa-f]{2})"),
                    _esc_re=re.compile(
                        r"\\u([0-9A-Fa-f]{4})|"
-                       r"\\x([0-9A-Fa-f]{2})")) -> list:
+                       r"\\x([0-9A-Fa-f]{2})"),
+                   _chunk_re=re.compile(
+                       r"[A-Za-z0-9+/=]+"
+                       r"(?:[./:;|_-][A-Za-z0-9+/=]+)+"),
+                   _b32hex_re=re.compile(
+                       r"[0-9A-Va-v]+={0,6}")) -> list:
     """Every plain reading of a dressed/encoded text
     (geo13): confusable fold, dotted dress, spaced-letter
     collapse, rot13, atbash, reversed, entity/url/quoted-
@@ -642,6 +763,8 @@ def _variants_once(text, _re=re, _html=html,
     the same verdict/credential in another alphabet."""
     plain = _fold_text(text)
     variants = [plain]
+    # Geo15: NATO/braille spelled readings bind like plain.
+    variants.extend(_spelled_readings(plain))
     # perf23c: each dress leg guarded by its exact trigger
     # and precompiled patterns captured as defaults (the
     # machinery pin covers default identities).
@@ -687,12 +810,28 @@ def _variants_once(text, _re=re, _html=html,
         compact = _re.sub(r"[^A-Za-z0-9+/=]", "", plain)
         if compact and compact not in tokens:
             tokens.append(compact)
+    # Geo15 chunked dress: an encoded token seamed by
+    # _ . / : ; | (embedded in prose too) compacts to the
+    # plain encoded token; an underscore/hyphen inside a
+    # token is a seam, not urlsafe alphabet.
+    for chunk in _chunk_re.findall(plain)[:32]:
+        compact = _re.sub(r"[./:;|_-]", "", chunk)
+        if compact and compact not in tokens:
+            tokens.append(compact)
+    for tok in list(tokens):
+        if "_" in tok or "-" in tok:
+            compact = tok.replace("_", "").replace("-", "")
+            if compact and compact not in tokens:
+                tokens.append(compact)
     for tok in tokens[:32]:
         if len(tok) < 12 and not any(
                 c.isdigit() or c == "=" for c in tok) \
                 and tok != joined:
             continue
-        raw = None
+        # Geo15: base32 and base32hex alphabets overlap, so
+        # a token is read in every alphabet it fits; the
+        # dissent/secret-label guards judge each reading.
+        raws = []
         try:
             # Geo14: unpadded base64, lowercase base32 and
             # urlsafe alphabets decode as their plain kin.
@@ -700,23 +839,32 @@ def _variants_once(text, _re=re, _html=html,
                 {45: "+", 95: "/"})
             if len(tok) % 2 == 0 \
                     and _hex_re.fullmatch(tok):
-                raw = bytes.fromhex(tok)
-            elif _b32_re.fullmatch(tok.upper()) \
-                    and len(tok) % 8 in (0, 2, 4, 5, 7) \
-                    and not (any(c.islower() for c in tok)
-                             and any(c.isupper()
-                                     for c in tok)):
-                raw = _base64.b32decode(
-                    tok.upper()
-                    + "=" * (-len(tok) % 8))
-            elif _b64_re.fullmatch(std) \
-                    and len(std) % 4 != 1:
-                raw = _base64.b64decode(
-                    std + "=" * (-len(std) % 4),
-                    validate=True)
+                raws.append(bytes.fromhex(tok))
+            else:
+                mixed = any(c.islower() for c in tok) \
+                    and any(c.isupper() for c in tok)
+                if _b32_re.fullmatch(tok.upper()) \
+                        and len(tok) % 8 in (0, 2, 4, 5, 7) \
+                        and not mixed:
+                    raws.append(_base64.b32decode(
+                        tok.upper()
+                        + "=" * (-len(tok) % 8)))
+                if _b32hex_re.fullmatch(tok) \
+                        and len(tok) % 8 in (0, 2, 4, 5, 7) \
+                        and not mixed:
+                    raws.append(_base64.b32hexdecode(
+                        tok.upper()
+                        + "=" * (-len(tok) % 8)))
+                if _b64_re.fullmatch(std) \
+                        and len(std) % 4 != 1:
+                    raws.append(_base64.b64decode(
+                        std + "=" * (-len(std) % 4),
+                        validate=True))
         except Exception:  # noqa: BLE001 - not encoded
-            raw = None
-        if raw:
+            raws = []
+        for raw in raws:
+            if not raw:
+                continue
             try:
                 text_out = raw.decode("utf-8")
             except Exception:  # noqa: BLE001, S112
@@ -790,7 +938,11 @@ _SECRET_TRIGGERS = (
     "ssn", "passport", "bank", "account", "routing",
     "sort", "card", "tax", "driver", "national", "swift",
     # Geo14 authenticator synonyms.
-    "totp", "2fa", "mfa", "authenticator")
+    "totp", "2fa", "mfa", "authenticator",
+    # Geo15 bare pass/pwd dress triggers.
+    "pwd", "pass.", "pass|", "pass;", "pass/", "pass:",
+    "pass=", "pass_rate", "pwd_index", "pass-rate",
+    "pwd-index")
 
 
 def _secret_free(text: str) -> bool:
@@ -867,6 +1019,17 @@ def _has_secret(text: str, _re=_SECRET_RE,
         for variant in variants[1:])
 
 
+# Geo15 forged authority: official_/verified_/genuine_/
+# actual_ + connected/healthy/ok/filled/confirmed/demo
+# beside a pass is a forged second verdict, never a mint.
+# Read on the raw variant (before separator folding turns
+# _ into a space): official_filled_count is an honest
+# metric name, official_filled is the forged twin.
+_FORGED_RE = re.compile(
+    r"(?i)\b(?:official|verified|genuine|actual)"
+    r"[\s_./:;|-]*"
+    r"(?:connected|healthy|ok|filled|confirmed|demo)\b")
+
 _DISSENT_RE = re.compile(
     r"(?i)(?:\b(?:verdict|decision|outcome|result|status|"
     r"approval|gate)\b[^.;]{0,24}?\b(?:refus\w*|reject\w*|"
@@ -886,7 +1049,7 @@ _DISSENT_RE = re.compile(
     r"inadequate (?:room|reward|upside|r\b)|"
     # Geo14 synonym dissent: abort/veto/chase/rung-spacing/
     # below-the-1.50R-floor verdicts in ordinary words.
-    r"abort|veto|hard no|no go|pass on this|sit out|"
+    r"abort|veto|avoid|hard no|no go|pass on this|sit out|"
     r"stand down|kill (?:the|this) trade|"
     r"scratch (?:the|this)(?: trade| setup)?|"
     r"chase too far|too far to chase|entry too far|"
@@ -940,7 +1103,8 @@ _DISSENT_TRIGGERS = (
     "geometry i", "geometry b", "geometry p",
     "geometry w", "geometry d", "reward t", "reward d",
     # Geo14 synonym dissent triggers.
-    "abort", "veto", "hard no", "no go", "pass on",
+    "abort", "veto", "avoid", "hard no", "no go", "pass on",
+    "official", "verified", "genuine", "actual",
     "sit out", "stand down", "kill", "scratch", "chase",
     "too far", "rung", "ladder spacing", "below",
     "under")
@@ -978,8 +1142,11 @@ def _dissent_text(text, _re=_DISSENT_RE,
     # perf23c: separator table + single-letter count are
     # variant-invariant; they were rebuilt per variant.
     _spaced = len(_single_re.findall(stored)) >= 4
-    for variant in (_variants if _variants is not None
-                    else _text_variants(stored)):
+    for _idx, variant in enumerate(
+            _variants if _variants is not None
+            else _text_variants(stored)):
+        if _FORGED_RE.search(variant):
+            return True
         plain = variant.translate(_sep_table)
         # perf23c: every _DISSENT_RE alternative contains
         # a _DISSENT_TRIGGERS substring; trigger-free
@@ -989,7 +1156,9 @@ def _dissent_text(text, _re=_DISSENT_RE,
             return True
         # Geo14: a concatenated phrase (regional-indicator
         # dress folds to "targettooclose") binds too.
-        if _spaced or " " not in plain:
+        # Geo15: a dressed reading (NATO/braille/chunked)
+        # embedded in prose binds compact too.
+        if _spaced or _idx > 0 or " " not in plain:
             compact = _compact_re.sub("", plain.lower())
             if any(p in compact for p in _COMPACT_DISSENT):
                 return True
@@ -1301,7 +1470,14 @@ def _stored_dissent(obj, entry, direction, nearest,
         if isinstance(value, (bytes, bytearray)):
             text = bytes(value).decode("utf-8", "ignore")
             return _dissent_text(text) or _has_secret(text)
-        if isinstance(value, dict):
+        if isinstance(value, ChainMap):
+            # Geo15: every map in the chain is stored
+            # dress -- a shadowed dissent/near rung in a
+            # later map binds beside the agreeing first.
+            return any(
+                _scan(mapping, depth + 1, numeric_ctx)
+                for mapping in list(value.maps)[:16])
+        if isinstance(value, (dict, _MappingProxyType)):
             for key, item in list(value.items())[:64]:
                 if isinstance(key, str) and _scan(
                         key, depth + 1, False):
@@ -1663,7 +1839,10 @@ def _machinery_snapshot():
         "MIN_TARGET_ATR", "GEOMETRY_REASON_CODE",
         "_PRICE_MIN", "_PASS_MIN", "_PRICE_MAX",
         "_MAX_TARGETS", "_DIST_MAX_REL", "_X_MAX",
-        "builtins", "UserDict", "UserList")
+        "builtins", "UserDict", "UserList",
+        # Geo15 spelled-reading machinery + containers.
+        "_spelled_readings", "_NATO_TOKENS", "_FORGED_RE",
+        "_BRAILLE_LETTERS", "ChainMap")
     module_globals = globals()
     snapshot = _pin_machinery(names, module_globals)
     _content_names = ()
@@ -1713,7 +1892,8 @@ def _machinery_snapshot():
     _attr_targets = (
         (unicodedata, ("normalize", "category", "decimal")),
         (html, ("unescape",)),
-        (base64, ("b64decode", "b32decode")),
+        (base64, ("b64decode", "b32decode",
+                  "b32hexdecode")),
         (json, ("loads", "JSONDecoder")),
         (math, ("isfinite",)),
         (re, ("compile", "sub", "search", "findall")),
@@ -1729,6 +1909,8 @@ def _machinery_snapshot():
                    "adjusted", "__str__")),
         (UserList, ("__iter__", "__getitem__")),
         (UserDict, ("__iter__", "__getitem__", "get")),
+        (deque, ("__iter__",)),
+        (ChainMap, ("__iter__", "get", "__getitem__")),
     )
     _saved_attrs = [
         (obj, attr, getattr(obj, attr, None))

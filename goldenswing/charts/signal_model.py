@@ -25,7 +25,10 @@ import math
 import re as _re
 import time as _time
 import unicodedata as _unicodedata
+from collections import ChainMap as _ChainMap
+from collections import deque as _deque
 from dataclasses import dataclass, field
+from types import MappingProxyType as _MappingProxyType
 
 from .safe_json import (
     _secret14_hit,
@@ -525,9 +528,191 @@ _PHRASE12 = _re.compile(
 _HONEST12 = _re.compile(
     r"(?i)\b(?:session_(?!id\b|key\b|token\b|secret\b|"
     r"cookie\b)\w+|margin_\w+|currency_\w+|pin_bar|"
-    r"token_count|fencing_token|sweep_index|"
+    r"token_count|pass_rate|pwd_index|"
+    r"fencing_token|sweep_index|"
     r"planned_targets|stop_loss|pin bar|token count|"
     r"session range|fresh level|win rate)\b")
+
+
+# Geo15c round15 dress: chunked encoded separators
+# (_ . / : ; |), NATO alfa/whisky and separated braille
+# spell the verdict/secret they dress; forged authority
+# (official_/verified_/genuine_/actual_ + connected/
+# healthy/ok/filled/confirmed/demo) is a second voice,
+# never authority.  Canonical decodings only, so honest
+# prose never decodes into a twin it is not.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "underscore": "_"}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵⠸",
+    "abcdefghijklmnopqrstuvwxyz_"))
+_AUTH15_PRE = ("official", "verified", "genuine", "actual")
+_AUTH15_SUF = ("connected", "healthy", "ok", "filled",
+               "confirmed", "demo")
+
+
+def _canonical15(candidate):
+    out = []
+    if not 4 <= len(candidate) <= 512:
+        return out
+    raws = []
+    if len(candidate) % 2 == 0 and _re.fullmatch(
+            r"[0-9a-fA-F]+", candidate):
+        raw = bytes.fromhex(candidate)
+        if raw.hex() == candidate.lower():
+            raws.append(raw)
+    body = candidate.rstrip("=")
+    if len(body) >= 4 and len(body) % 4 != 1 \
+            and _re.fullmatch(r"[A-Za-z0-9+/=_-]+",
+                              candidate):
+        try:
+            raw = _base64.b64decode(
+                body.translate(str.maketrans("-_", "+/"))
+                + "=" * (-len(body) % 4), validate=True)
+        except Exception:  # noqa: BLE001 - not encoded
+            raw = None
+        if raw is not None and candidate in {
+                _base64.b64encode(raw).decode(),
+                _base64.b64encode(raw).decode().rstrip("="),
+                _base64.urlsafe_b64encode(raw).decode(),
+                _base64.urlsafe_b64encode(raw).decode()
+                .rstrip("=")}:
+            raws.append(raw)
+    upper = candidate.upper().rstrip("=")
+    if len(upper) >= 5 and len(upper) % 8 in (0, 2, 4, 5, 7):
+        padded = upper + "=" * (-len(upper) % 8)
+        for decode, encode, alphabet in (
+                (_base64.b32decode, _base64.b32encode,
+                 r"[A-Z2-7]+"),
+                (_base64.b32hexdecode,
+                 _base64.b32hexencode, r"[0-9A-V]+")):
+            if not _re.fullmatch(alphabet, upper):
+                continue
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if candidate.upper() in {
+                    encode(raw).decode(),
+                    encode(raw).decode().rstrip("=")}:
+                raws.append(raw)
+    for raw in raws:
+        try:
+            cand = raw.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            continue
+        if cand.isprintable() and cand not in out:
+            out.append(cand)
+    return out
+
+
+def _readings15(text):
+    if not isinstance(text, str) or not text \
+            or len(text) > 8192:
+        return []
+    out = []
+
+    def add(cand):
+        if cand and cand != text and cand not in out:
+            out.append(cand)
+
+    if any(ch in _BRAILLE15 for ch in text):
+        chars = []
+        for i, ch in enumerate(text):
+            if ch in " ./:;|_-" and chars \
+                    and i + 1 < len(text) \
+                    and text[i + 1] in _BRAILLE15 \
+                    and text[i - 1] in _BRAILLE15:
+                continue
+            chars.append(_BRAILLE15.get(ch, ch))
+        add("".join(chars))
+    words = [(m.group().lower(), m.start(), m.end())
+             for m in _re.finditer(r"[A-Za-z]+", text)]
+    run = []
+    for word, start, end in words + [(None, 0, 0)]:
+        if word in _NATO15:
+            run.append((word, start, end))
+            continue
+        if len(run) >= 3:
+            spelled = "".join(_NATO15[w] for w, _, _ in run)
+            add(spelled)
+            add(text[:run[0][1]] + spelled
+                + text[run[-1][2]:])
+        run = []
+    tokens = [tok for tok in _re.split(
+        r"[ \t\r\n\-_./:;|]+", text.strip()) if tok]
+    if len(tokens) >= 2:
+        for i, start_tok in enumerate(tokens[:64]):
+            if not 2 <= len(start_tok) <= 64 \
+                    or not _re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", start_tok):
+                continue
+            joined = start_tok
+            for j in range(i + 1, min(len(tokens), i + 24)):
+                tok = tokens[j]
+                if not _re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", tok) \
+                        or len(tok) > 64:
+                    break
+                joined += tok
+                if len(joined) > 512:
+                    break
+                if joined.isalpha() and joined.islower():
+                    continue
+                for cand in _canonical15(joined):
+                    add(cand)
+                    rest = tokens[:i] + tokens[j + 1:]
+                    if rest:
+                        add(cand + " " + " ".join(rest))
+                        add(" ".join(rest) + " " + cand)
+    for token in _re.findall(r"[A-Za-z0-9+/=_-]{4,}",
+                             text)[:64]:
+        for cand in _canonical15(token):
+            add(cand)
+    return out
+
+
+def _forged15(text):
+    if not isinstance(text, str) or not text:
+        return False
+    for reading in [text] + _readings15(text):
+        toks = _re.findall(r"[a-z0-9]+",
+                           reading.casefold())
+        compact = "".join(toks)
+        if any(compact == pre + suf
+               for pre in _AUTH15_PRE
+               for suf in _AUTH15_SUF):
+            return True
+        if any(toks[i] in _AUTH15_PRE
+               and toks[i + 1] in _AUTH15_SUF
+               for i in range(len(toks) - 1)):
+            return True
+    return False
+
+
+def _hair15(text):
+    """A sub-1.50R hair beside a pass/take/forged claim
+    (geo15c: 1.4999R never displays as the 1.50R pass)."""
+    if not isinstance(text, str):
+        return False
+    for reading in [text] + _readings15(text):
+        values = [float(v) for v in _re.findall(
+            r"(\d+(?:\.\d+)?)\s*R\b", reading)]
+        if any(v < 1.5 for v in values) and (
+                _re.search(r"(?i)\b(pass|passed|take|"
+                           r"approved|cleared)\b", reading)
+                or _forged15(reading)):
+            return True
+    return False
 
 
 def _safe_text(x, cap=256, _restore=None):
@@ -540,6 +725,28 @@ def _safe_text(x, cap=256, _restore=None):
     # Pinned honest names (chart12c) are not secret claims:
     # token_count / fencing_token rendered blank.
     _check = _HONEST12.sub("honest", text)
+    # Geo15c: forged authority, chunked/NATO/braille
+    # PASS/TAKE/secret, bare pass./pwd| and counter
+    # labels assigned a secret never label a chart;
+    # honest counters ride via _HONEST12 above.
+    if text and (_forged15(text) or _hair15(text)
+                 or _re.search(
+                     r"(?i)\b(?:pass_rate|pwd_index|"
+                     r"token_count)\s*[:=]\s*"
+                     r"(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
+                     r"[^\s\"',}()\[\]<>]{4,}", text)
+                 or _re.search(
+                     r"(?i)\b(?:pass|pwd)\s*[.|/:;]\s*"
+                     r"(?=[^\s\"',}()\[\]<>]*\d)"
+                     r"[^\s\"',}()\[\]<>]{6,}", text)
+                 or any(set(_re.findall(
+                     r"[a-z0-9]+", r.casefold())) & {
+                         "pass", "passed", "take",
+                         "approved", "cleared",
+                         "password", "passwd", "pwd",
+                         "secret", "token", "bearer"}
+                     for r in _readings15(text))):
+        return ""
     if text and (dissent14_text(text)
                  or _secret14_hit(text)
                  or "[redacted]" in scrub14_text(text)):
@@ -663,7 +870,45 @@ def _plain_seq(values, cap=10000):
         return list.__getitem__(values, slice(cap))
     if isinstance(values, tuple):
         return tuple.__getitem__(values, slice(cap))
+    # Geo15c stored containers: deque members and
+    # mappingproxy/ChainMap stored values (every map
+    # judges) are the ladder they carry.
+    if isinstance(values, _deque):
+        try:
+            return list(_deque.__iter__(values))[:cap]
+        except Exception:  # noqa: BLE001 - junk container
+            return []
+    if isinstance(values, _MappingProxyType):
+        try:
+            return [item for _k, item in
+                    dict.items(dict(values))][:cap]
+        except Exception:  # noqa: BLE001 - junk container
+            return []
+    if isinstance(values, _ChainMap):
+        stored = getattr(values, "__dict__", None)
+        maps = stored.get("maps") if isinstance(
+            stored, dict) else None
+        if not isinstance(maps, (list, tuple)):
+            return []
+        out = []
+        for one in list(maps)[:20]:
+            if isinstance(one, dict):
+                out.extend(
+                    item for _k, item in dict.items(one))
+            elif isinstance(one, _MappingProxyType):
+                out.extend(
+                    item for _k, item in
+                    dict.items(dict(one)))
+        return out[:cap]
     return []
+
+
+def _stored_field(obj, name, default=None):
+    """Stored field wins over a descriptor (geo15c)."""
+    stored = getattr(obj, "__dict__", None)
+    if isinstance(stored, dict) and name in stored:
+        return dict.get(stored, name)
+    return getattr(obj, name, default)
 
 
 def _exact_int(x, lo, hi):
@@ -2192,20 +2437,20 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt,
     if _restore is not None:
         _restore()
     specs: list[dict] = []
-    d = _direction(getattr(lc, "direction", 0))
-    fill = _price(getattr(lc, "fill_price", None))
-    entry_ref = _price(getattr(lc, "entry_ref", None))
-    initial = _price(getattr(lc, "initial_broker_stop", None))
-    structural = _price(getattr(lc, "structural_stop", None))
-    exit_price = _price(getattr(lc, "exit_price", None))
-    targets = _price_list(getattr(lc, "targets", ()))
+    d = _direction(_stored_field(lc, "direction", 0))
+    fill = _price(_stored_field(lc, "fill_price", None))
+    entry_ref = _price(_stored_field(lc, "entry_ref", None))
+    initial = _price(_stored_field(lc, "initial_broker_stop", None))
+    structural = _price(_stored_field(lc, "structural_stop", None))
+    exit_price = _price(_stored_field(lc, "exit_price", None))
+    targets = _price_list(_stored_field(lc, "targets", ()))
     # Snapshot once (chart6b TOCTOU): flipping level/ts
     # properties must not validate as one stop and label
     # another.
     stop_events = []
-    for e in _plain_seq(getattr(lc, "stop_events", ()), 1000):
-        ts, level = _epoch(getattr(e, "ts", None)), \
-            _price(getattr(e, "level", None))
+    for e in _plain_seq(_stored_field(lc, "stop_events", ()), 1000):
+        ts, level = _epoch(_stored_field(e, "ts", None)), \
+            _price(_stored_field(e, "level", None))
         if ts is not None and level is not None:
             stop_events.append((ts, level))
     stop_events.sort(key=lambda e: e[0])
@@ -2213,9 +2458,9 @@ def trade_label_specs(lc: LifecycleStudy, *, fmt,
     # (chart9b): fmt() injecting a leg mid-label minted a
     # PARTIAL the position never banked.
     partial_legs = []
-    for leg in _plain_seq(getattr(lc, "partials", ()), 1000):
-        price, vol = _price(getattr(leg, "price", None)), \
-            _lot_volume(getattr(leg, "volume", None))
+    for leg in _plain_seq(_stored_field(lc, "partials", ()), 1000):
+        price, vol = _price(_stored_field(leg, "price", None)), \
+            _lot_volume(_stored_field(leg, "volume", None))
         if price is not None and vol is not None:
             partial_legs.append((price, vol))
 
@@ -2401,6 +2646,10 @@ def _make_vocab_restore():
         "_dressed_forged", "_safe_text", "_fin", "_epoch",
         "_price", "_direction", "_bias", "_text",
         "_plain_seq", "_exact_int", "_price_list",
+        "_readings15", "_forged15", "_hair15",
+        "_canonical15", "_NATO15", "_BRAILLE15",
+        "_AUTH15_PRE", "_AUTH15_SUF", "_stored_field",
+        "_deque", "_ChainMap", "_MappingProxyType",
         "panel_role", "score_value", "score_text", "_tf",
         "chart_clocks_for", "effective_r",
         "admit_level_bounds", "chart_targets",

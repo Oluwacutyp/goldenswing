@@ -39,6 +39,7 @@ import math as _math
 import re as _re
 import time as _time
 import unicodedata as _unicodedata
+from collections import ChainMap as _ChainMap
 from collections import deque as _deque
 from fractions import Fraction as _Fraction
 from types import MappingProxyType as _MappingProxyType
@@ -150,6 +151,187 @@ def _canon_variants(value) -> set:
     return out
 
 
+# Geo15c round15 dress: chunked encoded separators
+# (_ . / : ; |), NATO alfa/whisky and separated braille
+# spell the verdict/secret they dress; forged authority
+# (official_/verified_/genuine_/actual_ + connected/
+# healthy/ok/filled/confirmed/demo) is a second voice,
+# never authority.  Canonical decodings only, so honest
+# prose never decodes into a twin it is not.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "underscore": "_"}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵⠸",
+    "abcdefghijklmnopqrstuvwxyz_"))
+_AUTH15_PRE = ("official", "verified", "genuine", "actual")
+_AUTH15_SUF = ("connected", "healthy", "ok", "filled",
+               "confirmed", "demo")
+
+
+def _canonical15(candidate):
+    out = []
+    if not 4 <= len(candidate) <= 512:
+        return out
+    raws = []
+    if len(candidate) % 2 == 0 and _re.fullmatch(
+            r"[0-9a-fA-F]+", candidate):
+        raw = bytes.fromhex(candidate)
+        if raw.hex() == candidate.lower():
+            raws.append(raw)
+    body = candidate.rstrip("=")
+    if len(body) >= 4 and len(body) % 4 != 1 \
+            and _re.fullmatch(r"[A-Za-z0-9+/=_-]+",
+                              candidate):
+        try:
+            raw = _base64.b64decode(
+                body.translate(str.maketrans("-_", "+/"))
+                + "=" * (-len(body) % 4), validate=True)
+        except Exception:  # noqa: BLE001 - not encoded
+            raw = None
+        if raw is not None and candidate in {
+                _base64.b64encode(raw).decode(),
+                _base64.b64encode(raw).decode().rstrip("="),
+                _base64.urlsafe_b64encode(raw).decode(),
+                _base64.urlsafe_b64encode(raw).decode()
+                .rstrip("=")}:
+            raws.append(raw)
+    upper = candidate.upper().rstrip("=")
+    if len(upper) >= 5 and len(upper) % 8 in (0, 2, 4, 5, 7):
+        padded = upper + "=" * (-len(upper) % 8)
+        for decode, encode, alphabet in (
+                (_base64.b32decode, _base64.b32encode,
+                 r"[A-Z2-7]+"),
+                (_base64.b32hexdecode,
+                 _base64.b32hexencode, r"[0-9A-V]+")):
+            if not _re.fullmatch(alphabet, upper):
+                continue
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if candidate.upper() in {
+                    encode(raw).decode(),
+                    encode(raw).decode().rstrip("=")}:
+                raws.append(raw)
+    for raw in raws:
+        try:
+            cand = raw.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            continue
+        if cand.isprintable() and cand not in out:
+            out.append(cand)
+    return out
+
+
+def _readings15(text):
+    if not isinstance(text, str) or not text \
+            or len(text) > 8192:
+        return []
+    out = []
+
+    def add(cand):
+        if cand and cand != text and cand not in out:
+            out.append(cand)
+
+    if any(ch in _BRAILLE15 for ch in text):
+        chars = []
+        for i, ch in enumerate(text):
+            if ch in " ./:;|_-" and chars \
+                    and i + 1 < len(text) \
+                    and text[i + 1] in _BRAILLE15 \
+                    and text[i - 1] in _BRAILLE15:
+                continue
+            chars.append(_BRAILLE15.get(ch, ch))
+        add("".join(chars))
+    words = [(m.group().lower(), m.start(), m.end())
+             for m in _re.finditer(r"[A-Za-z]+", text)]
+    run = []
+    for word, start, end in words + [(None, 0, 0)]:
+        if word in _NATO15:
+            run.append((word, start, end))
+            continue
+        if len(run) >= 3:
+            spelled = "".join(_NATO15[w] for w, _, _ in run)
+            add(spelled)
+            add(text[:run[0][1]] + spelled
+                + text[run[-1][2]:])
+        run = []
+    tokens = [tok for tok in _re.split(
+        r"[ \t\r\n\-_./:;|]+", text.strip()) if tok]
+    if len(tokens) >= 2:
+        for i, start_tok in enumerate(tokens[:64]):
+            if not 2 <= len(start_tok) <= 64 \
+                    or not _re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", start_tok):
+                continue
+            joined = start_tok
+            for j in range(i + 1, min(len(tokens), i + 24)):
+                tok = tokens[j]
+                if not _re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", tok) \
+                        or len(tok) > 64:
+                    break
+                joined += tok
+                if len(joined) > 512:
+                    break
+                if joined.isalpha() and joined.islower():
+                    continue
+                for cand in _canonical15(joined):
+                    add(cand)
+                    rest = tokens[:i] + tokens[j + 1:]
+                    if rest:
+                        add(cand + " " + " ".join(rest))
+                        add(" ".join(rest) + " " + cand)
+    for token in _re.findall(r"[A-Za-z0-9+/=_-]{4,}",
+                             text)[:64]:
+        for cand in _canonical15(token):
+            add(cand)
+    return out
+
+
+def _forged15(text):
+    if not isinstance(text, str) or not text:
+        return False
+    for reading in [text] + _readings15(text):
+        toks = _re.findall(r"[a-z0-9]+",
+                           reading.casefold())
+        compact = "".join(toks)
+        if any(compact == pre + suf
+               for pre in _AUTH15_PRE
+               for suf in _AUTH15_SUF):
+            return True
+        if any(toks[i] in _AUTH15_PRE
+               and toks[i + 1] in _AUTH15_SUF
+               for i in range(len(toks) - 1)):
+            return True
+    return False
+
+
+def _hair15(text):
+    """A sub-1.50R hair beside a pass/take/forged claim
+    (geo15c: 1.4999R never displays as the 1.50R pass)."""
+    if not isinstance(text, str):
+        return False
+    for reading in [text] + _readings15(text):
+        values = [float(v) for v in _re.findall(
+            r"(\d+(?:\.\d+)?)\s*R\b", reading)]
+        if any(v < 1.5 for v in values) and (
+                _re.search(r"(?i)\b(pass|passed|take|"
+                           r"approved|cleared)\b", reading)
+                or _forged15(reading)):
+            return True
+    return False
+
+
 def _snapshot(obj, depth=0, budget=None, deferred=None):
     """Bounded plain copy from stored data only (chart7b):
     a lying dict/list/str subclass answers with its stored
@@ -205,6 +387,32 @@ def _snapshot(obj, depth=0, budget=None, deferred=None):
             return None
         return out if _math.isfinite(out) \
             and abs(out) <= 1e15 else None
+    if isinstance(obj, _ChainMap):
+        # Geo15c: stored maps all judge — a refused map
+        # shadowed by a passing map is stored dissent,
+        # never first-wins clean.  Conflicting keys keep
+        # every distinct stored reading as a list.
+        stored = getattr(obj, "__dict__", None)
+        maps = stored.get("maps") if isinstance(
+            stored, dict) else None
+        if not isinstance(maps, (list, tuple)):
+            return None
+        out = {}
+        for one in list(maps)[:20]:
+            snap = _snapshot(one, depth + 1, budget,
+                             deferred)
+            if not isinstance(snap, dict):
+                continue
+            for key, value in snap.items():
+                if key not in out:
+                    out[key] = value
+                elif out[key] != value:
+                    prior = out[key] if isinstance(
+                        out[key], list) else [out[key]]
+                    if value not in prior:
+                        prior.append(value)
+                    out[key] = prior
+        return out
     if isinstance(obj, _MappingProxyType):
         # Geo14c: an honest mappingproxy floor_verdict is
         # the record it wraps, not absent dissent.
@@ -294,6 +502,8 @@ _GUARDED_GLOBALS = (
     "_hard_line_failed", "_fmt_floor_num", "_fmt_price",
     "_clean_label", "_clean_instrument", "_is_secret_text",
     "_dressed_forged", "_claim_skeleton", "_canon_word",
+    "_readings15", "_forged15", "_hair15", "_canonical15",
+    "_NATO15", "_BRAILLE15", "_AUTH15_PRE", "_AUTH15_SUF",
     "_canon_variants", "_fold", "_snapshot",
     "_DISSENT_WORDS", "_DISSENT_PHRASES", "_SECRET_WORDS",
     "_SECRET_SHAPE", "_DRESSED_FORGED", "_HOMOGLYPHS",
@@ -441,6 +651,18 @@ def _dressed_forged(text: str) -> bool:
     claim or disclosure riding a free-text seam."""
     if _DRESSED_SHAPE.search(text):
         return True
+    # Geo15c: chunked/NATO/braille PASS/TAKE and forged
+    # authority twins are the claim they spell.
+    if _forged15(text) or _hair15(text):
+        return True
+    for _reading15 in _readings15(text):
+        _toks15 = _re.findall(
+            r"[a-z0-9]+", _reading15.casefold())
+        if set(_toks15) & {
+                "pass", "passed", "take", "approved",
+                "cleared", "password", "passwd", "pwd",
+                "secret", "token", "bearer"}:
+            return True
     # Dressed claim phrase (tg9c): the skeleton opens as a
     # TAKE/FILLED/LIVE claim, or carries verdict+signal,
     # while the raw text is not that plain phrase — or the
@@ -686,6 +908,29 @@ def _encoded_secret(text: str) -> bool:
 
 
 def _is_secret_text(text: str) -> bool:
+    # Geo15c honest counters are facts, not credentials:
+    # pass_rate=0.9 / pwd_index 3 / token_count=42 ride,
+    # while the same labels assigned a secret-shaped
+    # value, and bare pass./pwd| dress, are credentials.
+    if _re.search(
+            r"(?i)\b(?:pass_rate|pwd_index|token_count)"
+            r"\s*[:=]\s*(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
+            r"[^\s\"',}()\[\]<>]{4,}", text) or _re.search(
+            r"(?i)\b(?:pass_rate|pwd_index|token_count)"
+            r"\s+(?=[^\s\"',}()\[\]<>]*\d)"
+            r"[^\s\"',}()\[\]<>]{6,}", text) or _re.search(
+            r"(?i)\b(?:pass|pwd)\s*[.|/:;]\s*"
+            r"(?=[^\s\"',}()\[\]<>]*\d)"
+            r"[^\s\"',}()\[\]<>]{6,}", text):
+        return True
+    text = _re.sub(
+        r"(?i)\b(?:pass_rate|pwd_index|token_count)\b"
+        r"(?:(?:\s*[:=]\s*|\s+)[+-]?\d+(?:\.\d+)?%?)?",
+        "honestcounter", text)
+    text = _re.sub(
+        r"(?i)\bofficial_session\b(?:\s+[a-z]+\b(?!\d))?"
+        r"|\bactual_volume\b"
+        r"(?:\s+[+-]?\d+(?:\.\d+)?)?", "honestextra", text)
     # Dress14 (census14c): Caesar/braille/NATO/morse/code/
     # pig-latin/roman/keyboard secret labels + plain secret
     # phrases, same decoder as state_io/census/evidence.
@@ -1839,6 +2084,16 @@ _DISSENT_SHORT13 = frozenset({
 def _phrase_dissent13(text, _depth=0) -> bool:
     if not isinstance(text, str) or _depth > 3:
         return False
+    # Geo15c forged authority / hair pass beside a signal
+    # is dissent, and chunked/NATO/braille readings judge
+    # as the phrase they spell.
+    if _forged15(text) or _hair15(text):
+        return True
+    if _depth == 0 and any(
+            _phrase_dissent13(r, _depth + 1)
+            or _floor_phrase_dissent(r)
+            for r in _readings15(text)):
+        return True
     # Dress14 halt phrases (census14c), plain and dressed.
     from ..state_io import _dress14_dissent
     if _dress14_dissent(text):
@@ -2033,10 +2288,19 @@ def _decoded_words(value) -> set:
                     compact[::-1]):
         out.add(variant)
     out |= _canon_variants(value)
+    # Geo15c chunked/NATO/braille key/value twins.
+    for reading in _readings15(value):
+        canon_r = _canon_word(reading)
+        out.add(canon_r)
+        out.add(canon_r.replace("_", ""))
     return out
 
 
 def _scalar_is(value, truthy: bool) -> bool:
+    if isinstance(value, (list, tuple)):
+        # ChainMap conflicting stored readings: any
+        # dissenting reading binds.
+        return any(_scalar_is(v, truthy) for v in value)
     if type(value) is bool:
         return value is truthy
     if type(value) in (int, float):
@@ -2077,8 +2341,13 @@ def _hard_entries(fv) -> list:
     hard = fv.get("hard_lines") if isinstance(fv, dict) \
         else None
     if isinstance(hard, dict):
-        return [v for v in list(hard.values())[:20]
-                if isinstance(v, dict)]
+        out = []
+        for v in list(hard.values())[:20]:
+            # ChainMap conflict: every stored entry judges.
+            out.extend(e for e in (
+                v if isinstance(v, (list, tuple)) else [v])
+                if isinstance(e, dict))
+        return out[:40]
     if isinstance(hard, (list, tuple)):
         return [v for v in list(hard)[:20]
                 if isinstance(v, dict)]
@@ -2097,13 +2366,21 @@ def _line_leg_dissent(line) -> bool:
             line, _re.IGNORECASE):
         if float(value) < float(floor):
             return True
-    return _floor_phrase_dissent(line)
+    # Geo15c: a sub-1.50R reading in the floor block is
+    # below the T1 floor however it is dressed, and a
+    # forged authority claim there is a second voice.
+    if any(float(v) < 1.5 for v in _re.findall(
+            r"(\d+(?:\.\d+)?)\s*R\b", line)):
+        return True
+    return _forged15(line) or _floor_phrase_dissent(line)
 
 
 def _floor_phrase_dissent(text) -> bool:
     if not isinstance(text, str) or not text.strip():
         return False
-    readings = [text]
+    if _forged15(text) or _hair15(text):
+        return True
+    readings = [text] + _readings15(text)
     if len(text) <= 512:
         readings.append(_codecs.encode(text, "rot_13"))
         readings.append("".join(
@@ -2158,8 +2435,12 @@ def _fv_dissent(fv) -> bool:
     if not isinstance(fv, dict) or not fv:
         return False
     verdict = fv.get("verdict")
-    if isinstance(verdict, str) and _decoded_words(verdict) \
-            & _FLOOR_VERDICT_DISSENT:
+    verdicts = verdict if isinstance(
+        verdict, (list, tuple)) else [verdict]
+    if any(isinstance(v, str) and _decoded_words(v)
+           & _FLOOR_VERDICT_DISSENT for v in verdicts):
+        return True
+    if any(_forged15(k) for k in fv if isinstance(k, str)):
         return True
     if any(_hard_line_failed(e) for e in _hard_entries(fv)):
         return True
@@ -2220,6 +2501,8 @@ def _floor_dissent(node, depth=0) -> bool:
         for key, value in node.items():
             if _canon_word(key) in _SKIP_SUBTREES:
                 continue
+            if isinstance(key, str) and _forged15(key):
+                return True
             names = _decoded_words(key)
             if names & _FLOOR_TRUE_KEYS \
                     and _scalar_is(value, True):
@@ -2503,7 +2786,10 @@ def _render_assessment_impl(record: dict, *,
         floor_line = _clean_text(_fv.get("line"), "", 256)
         if _fv_dissent(_fv) and (
                 not floor_line
-                or ("pass" in floor_line.casefold()
+                or _forged15(floor_line)
+                or _hair15(floor_line)
+                or (("pass" in floor_line.casefold()
+                     or "take" in floor_line.casefold())
                     and "refus" not in floor_line.casefold()
                     and "fail" not in floor_line.casefold())):
             floor_line = (

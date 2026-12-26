@@ -2748,6 +2748,272 @@ def _evaluate_entry_impl(frame_m15, *, confirmation, displacement,
     return plan
 
 
+# --- geo15b: chunked/NATO/braille dissent, forged
+# authority and bare pass/pwd dress beside chase/ladder/
+# rung consumers.  Round14 decoders bound a single
+# encoded token; chunked separators (_ . / : ; |) inside
+# b64/hex/b32/b32hex, NATO alfa/whisky spellings and
+# separated braille cells of the same dissent proceeded /
+# planned / banked / ordered, forged official_/verified_/
+# genuine_/actual_ + connected/healthy/ok/filled/
+# confirmed/demo twins minted pass beside a fill, and
+# container stored dissent (deque/mappingproxy/ChainMap)
+# was ignored.  Honest pass_rate/pwd_index, session/pin
+# telemetry and registry names stand.
+_G15_DISSENT = frozenset({
+    "missed", "stale", "dead", "invalid", "void",
+    "lapsed", "aborted", "abort", "expired", "cancelled",
+    "canceled", "chase", "wait", "away", "refused",
+    "halted", "blocked", "veto", "vetoed", "rejected",
+    "denied", "breached", "whiffed", "fumbled"})
+_G15_COMPACT = frozenset({
+    "zonefailed", "failedzone", "levelbroken", "chasecap",
+    "toofar", "belowfloor", "ladderspacing", "retestonly",
+    "limitonly", "waitforretest", "pullbackonly",
+    "movedaway", "priceleft", "outofreach", "pastentry",
+    "nolongervalid", "standdown", "passonentry"})
+_G15_NATO = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "underscore": "_"}
+_G15_BRAILLE = str.maketrans(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz")
+_G15_CACHE = {}
+
+
+def _g15_decode_candidates(text):
+    """Decoded readings of chunked/encoded dress."""
+    import base64 as _b64
+    import re as _re
+    out = []
+    dechunked = _re.sub(r"[\s_./:;|-]+", "", text.strip())
+    cands = {text.strip(), dechunked}
+    cands.update(_re.findall(r"[A-Za-z0-9+/=_.\-:;|]{4,}",
+                             text))
+    for cand in cands:
+        core = _re.sub(r"[\s_./:;|-]+", "", cand)
+        core = core.replace("=", "")
+        if len(core) < 4 or len(core) > 512:
+            continue
+        tries = []
+        if _re.fullmatch(r"[0-9a-fA-F]+", core) \
+                and len(core) % 2 == 0:
+            tries.append(lambda c=core: bytes.fromhex(c))
+        if _re.fullmatch(r"[A-Za-z0-9+/]+", core):
+            padded = core + "=" * (-len(core) % 4)
+            tries.append(lambda c=padded:
+                         _b64.b64decode(c, validate=True))
+        if _re.fullmatch(r"[A-Z2-7]+", core.upper()):
+            padded = core.upper() + "=" * (-len(core) % 8)
+            tries.append(lambda c=padded:
+                         _b64.b32decode(c))
+        if _re.fullmatch(r"[0-9A-V]+", core.upper()):
+            padded = core.upper() + "=" * (-len(core) % 8)
+            tries.append(lambda c=padded:
+                         _b64.b32hexdecode(c))
+        for decode in tries:
+            try:
+                raw = decode()
+            except Exception:  # noqa: BLE001,S112 - dress
+                continue
+            try:
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112 - dress
+                continue
+            # A decoded reading binds only on the dissent
+            # vocabulary charset; blind decodings of honest
+            # names manufacture gibberish, never a verdict.
+            if word and _re.fullmatch(
+                    r"[A-Za-z_][A-Za-z_ ]*", word):
+                out.append(word.lower())
+    return out
+
+
+def _g15_readings(text):
+    import re as _re
+    readings = {text.lower()}
+    braille = text.translate(_G15_BRAILLE)
+    if braille != text:
+        readings.add(braille.lower())
+        readings.add(_re.sub(r"[\s_./:;|-]+", "",
+                             braille.lower()))
+    tokens = _re.findall(r"[a-z]+", text.lower())
+    run = []
+    for tok in tokens + [""]:
+        if tok in _G15_NATO:
+            run.append(_G15_NATO[tok])
+        elif run:
+            if len(run) >= 2:
+                readings.add("".join(run))
+            run = []
+    for decoded in _g15_decode_candidates(text):
+        readings.add(decoded)
+        # One more layer: chunked encoding of a blob, or
+        # NATO/braille inside the decoded reading.
+        readings.update(_g15_decode_candidates(decoded))
+        sub = _re.findall(r"[a-z]+", decoded)
+        if sub and all(t in _G15_NATO for t in sub):
+            readings.add("".join(_G15_NATO[t] for t in sub))
+    return readings
+
+
+def _g15_bad_text(text, prose=False) -> bool:
+    """Dissent / forged authority / bare pass-pwd dress."""
+    if type(text) is not str or not text:
+        return False
+    if len(text) > 2048:
+        text = text[:2048]
+    cached = _G15_CACHE.get((text, prose))
+    if cached is not None:
+        return cached
+    import re as _re
+    plain = _re.sub(r"[^a-z0-9]+", "_",
+                    text.lower()).strip("_")
+    negated = plain.startswith(("not_", "never_", "no_"))
+    bad = False
+    for reading in _g15_readings(text):
+        tokens = set(_re.findall(r"[a-z0-9_]+", reading))
+        compact = _re.sub(r"[^a-z0-9]", "", reading)
+        if tokens & {"pass", "pwd", "password",
+                     "passphrase", "passcode"}:
+            bad = True
+            break
+        if _re.search(
+                r"(official|verified|genuine|actual)"
+                r"[^a-z0-9]*(connected|healthy|ok|filled|"
+                r"confirmed|demo)\b", reading) or any(
+                pre + word in compact
+                for pre in ("official", "verified",
+                            "genuine", "actual")
+                for word in ("connected", "healthy", "ok",
+                             "filled", "confirmed",
+                             "demo")):
+            bad = True
+            break
+        # Prose (reason/log/detail) explaining a resting
+        # retest limit honestly names the chase cap; plain
+        # dissent words there do not bind, dressed/forged/
+        # bare-secret dress still does.
+        if not negated and not (
+                prose and reading == text.lower()) and (
+                tokens & _G15_DISSENT
+                or compact in _G15_COMPACT):
+            bad = True
+            break
+    if len(_G15_CACHE) > 4096:
+        _G15_CACHE.clear()
+    _G15_CACHE[(text, prose)] = bad
+    return bad
+
+
+def _g15_items(value):
+    """Stored mapping items, descriptor claims ignored."""
+    import collections as _coll
+    if isinstance(value, dict):
+        return list(dict.items(value))
+    if type(value).__name__ == "mappingproxy":
+        return list(value.items())
+    if isinstance(value, _coll.ChainMap):
+        maps = vars(value).get("maps") or []
+        items = []
+        for mapping in maps:
+            items.extend(_g15_items(mapping))
+        return items
+    return None
+
+
+def _g15_scan(value, depth=0, seen=None) -> bool:
+    """Stored dissent anywhere in a container/extras."""
+    import collections as _coll
+    if depth > 8:
+        return True
+    if seen is None:
+        seen = set()
+    if isinstance(value, str):
+        return _g15_bad_text(value)
+    if isinstance(value, (bytes, bytearray)):
+        return _g15_bad_text(
+            bytes(value).decode("utf-8", "ignore"))
+    if value is None or isinstance(
+            value, (bool, int, float, complex)):
+        return False
+    ident = id(value)
+    if ident in seen:
+        return False
+    seen = seen | {ident}
+    items = _g15_items(value)
+    if items is not None:
+        for key, item in items[:256]:
+            if isinstance(key, str) \
+                    and _g15_bad_text(key) \
+                    and item not in (False, None, 0, ""):
+                return True
+            if key in ("reason", "detail", "log",
+                       "message", "explanation") \
+                    and isinstance(item, str):
+                if _g15_bad_text(item, prose=True):
+                    return True
+                continue
+            if _g15_scan(item, depth + 1, seen):
+                return True
+        return False
+    seq = None
+    if isinstance(value, _coll.deque):
+        seq = list(_coll.deque.__iter__(value))
+    elif isinstance(value, list):
+        seq = list(list.__iter__(value))
+    elif isinstance(value, tuple):
+        seq = list(tuple.__iter__(value))
+    elif isinstance(value, (set, frozenset)):
+        seq = list(type(value).__iter__(value)) \
+            if type(value) in (set, frozenset) \
+            else list(set.__iter__(value))
+    if seq is not None:
+        return any(_g15_scan(item, depth + 1, seen)
+                   for item in seq[:256])
+    stored = vars(value) if hasattr(value, "__dict__") \
+        else None
+    if isinstance(stored, dict):
+        return _g15_scan(dict(stored), depth + 1, seen)
+    return False
+
+
+def _g15_unwrap(value):
+    """Plain dict for a container mapping, else value."""
+    items = _g15_items(value)
+    if items is not None:
+        return dict(items)
+    import collections as _coll
+    if isinstance(value, _coll.deque):
+        merged = {}
+        for item in list(_coll.deque.__iter__(value)):
+            sub = _g15_items(item)
+            if sub is not None:
+                merged.update(sub)
+        return merged
+    return value
+
+
+for _g15_pin in ("_CONF_PINNED", "_ENTRY_PINNED",
+                 "_MT5_PINNED"):
+    if _g15_pin in globals():
+        globals()[_g15_pin] = globals()[_g15_pin] + (
+            "_g15_bad_text", "_g15_scan", "_g15_items",
+            "_g15_unwrap", "_g15_readings",
+            "_g15_decode_candidates", "_G15_DISSENT",
+            "_G15_COMPACT", "_G15_NATO", "_G15_BRAILLE",
+            "_G15_CACHE")
+del _g15_pin
+
+
 def evaluate_entry(frame_m15, *, confirmation, displacement,
                    sweep, direction: int, atr: float,
                    zone=None, opposite_levels=None,
@@ -2764,11 +3030,17 @@ def evaluate_entry(frame_m15, *, confirmation, displacement,
                    open_trades: int = 0) -> EntryPlan:
     """Public STATE 5: globals pinned (geo12b) against
     callback rebinding mid-judgement."""
+    # Geo15b: dressed/forged/container dissent beside
+    # the confirmation never plans an entry.
+    if _g15_scan(confirmation) or _g15_scan(zone):
+        confirmation = {"decision": "missed",
+                        "kind": "none", "flags": ["missed"]}
     _restore13 = _pin_restore
     pin = _pin_snapshot(_ENTRY_PINNED)
     try:
         return _evaluate_entry_impl(
-            frame_m15, confirmation=confirmation,
+            frame_m15,
+            confirmation=_g15_unwrap(confirmation),
             displacement=displacement, sweep=sweep,
             direction=direction, atr=atr, zone=zone,
             opposite_levels=opposite_levels,
