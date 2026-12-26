@@ -43,6 +43,8 @@ jobs:
           tests/test_ci_full_suite_shard.py
           tests/test_route_census_141.py
           tests/test_rehearse_live_shapes.py
+          tests/test_terminal_evidence.py
+          tests/test_rehearse_lifecycle.py
           --junitxml=ci-evidence-junit.xml
       - name: Upload junit evidence
         if: always()
