@@ -46,8 +46,22 @@ def main(argv=None) -> int:
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             frames = module.load_frames(args.export)
+            # Hash the exact export bytes into provenance; a
+            # remeasurement whose sources cannot be re-identified
+            # is prose, not evidence.
+            from goldenswing.forecast.ingest import source_manifest
+            paths = {}
+            for tf in frames:
+                matches = sorted(args.export.glob(f"mt5-{tf}-*.csv"))
+                if len(matches) != 1:
+                    raise ValueError(f"ambiguous {tf} export")
+                paths[tf] = matches[0]
+            hashed = {s["timeframe"]: s
+                      for s in source_manifest(paths)}
             sources = [{
                 "timeframe": tf, "path": f"export:{tf}",
+                "sha256": hashed[tf]["sha256"],
+                "bytes": hashed[tf]["bytes"],
                 "rows": int(len(f)),
                 "start": str(f.index.min()),
                 "end": str(f.index.max()),
