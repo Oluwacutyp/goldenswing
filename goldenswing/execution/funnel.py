@@ -2572,7 +2572,8 @@ _EXEC16_AUTHORITY = (
     "approved", "authorized", "authorised", "verified",
     "genuine", "actual", "trusted", "certified",
     "authoritative", "canonical", "authentic",
-    "definitive")
+    "definitive", "true", "real", "recognized",
+    "recognised", "authenticated", "valid")
 _EXEC16_SECRET_WORDS = (
     "token", "password", "passwd", "secret", "apikey",
     "auth", "credential", "credentials", "privatekey",
@@ -2589,8 +2590,19 @@ _EXEC16_CAESAR = tuple(
     for shift in range(1, 26))
 
 
-def _exec16_variants(text, _light=False):
-    """Decoded readings of round16 dress, bounded."""
+def _exec16_variants(text, _light=False, _depth=0):
+    """Decoded readings of round16 dress, bounded.
+
+    Geo16b: risk16a double dress ported -- a decoded
+    layer that is itself encoded (b85-of-b85, b64/b85
+    mixes, caesar/reversed/rot13/atbash/uu of b85,
+    b64-of-b64, chunked-double) decodes one more bounded
+    round, and seam-chunked (_ . / : ; |) b85/a85/uu
+    rejoins (seam-strip plus interval-seam removal, so
+    a natural seam char inside the body survives).
+    Readings only bind dissent/secret/authority
+    vocabulary downstream, so honest telemetry stands.
+    """
     import base64 as _b64
     import binascii as _bin
     if not isinstance(text, str) or not text \
@@ -2630,12 +2642,38 @@ def _exec16_variants(text, _light=False):
     cands.extend(
         seg for seg in re.split(r"[\s_]+", text)
         if len(seg) >= 5)
+    # Dressed secret label beside its value: the head
+    # before "=" / ":" decodes alone.
+    for _sep16 in ("=", ":"):
+        if _sep16 in text:
+            cands.append(text.split(_sep16, 1)[0])
+            cands.append(text.rsplit(_sep16, 1)[0])
     for _i16, _c16 in enumerate(text):
         if _c16 == "_":
             if _i16 >= 5:
                 cands.append(text[:_i16])
             if len(text) - _i16 - 1 >= 5:
                 cands.append(text[_i16 + 1:])
+    # Seam-chunked dress rejoins: strip every seam, and
+    # remove only the interval seams (width 2..8) so a
+    # seam char that belongs to the encoded body (the
+    # "_" in a85 halted, ":" in uu halted) survives.
+    for _base16 in (text, text.split("=")[0]):
+        _stripped16 = re.sub(r"[\s_./:;|]+", "", _base16)
+        if _stripped16 != _base16:
+            cands.append(_stripped16)
+        for _sep16 in "_./:;|":
+            if _sep16 not in _base16:
+                continue
+            for _w16 in range(2, 9):
+                _pos16 = list(range(
+                    _w16, len(_base16), _w16 + 1))
+                if _pos16 and all(
+                        _base16[_p16] == _sep16
+                        for _p16 in _pos16):
+                    cands.append("".join(
+                        c for i, c in enumerate(_base16)
+                        if i not in set(_pos16)))
     _join16 = len(toks) >= 3 and all(
         len(t) <= 6 for t in toks[:32]) and any(
         any(not c.isalnum() for c in t) or any(
@@ -2649,18 +2687,67 @@ def _exec16_variants(text, _light=False):
             cands.append(joined)
     for cand in dict.fromkeys(cands):
         compact = re.sub(r"\s+", "", cand)
-        if 5 <= len(compact) <= 1024 and (
+        if 4 <= len(compact) <= 1024 and (
                 len(compact) >= 7 or any(
-                    not c.isalpha() for c in compact)):
-            for dec in (_b64.b85decode, _b64.a85decode):
+                    not c.isalpha() for c in compact)
+                or len(compact) % 5 == 0):
+            for dec, enc in (
+                    (_b64.b85decode, _b64.b85encode),
+                    (_b64.a85decode, _b64.a85encode)):
                 try:
-                    add(dec(compact.encode(
-                        "ascii", "strict")))
+                    _raw85 = dec(compact.encode(
+                        "ascii", "strict"))
+                    # Canonical only: a short alpha blob
+                    # is b85 "true" only when it
+                    # re-encodes to itself.
+                    if enc(_raw85).decode() == compact:
+                        add(_raw85)
                 except Exception:  # noqa: BLE001,S110
                     pass
             for raw in (cand, compact):
                 try:
-                    add(_bin.a2b_uu(raw.encode()))
+                    _rawuu = _bin.a2b_uu(raw.encode())
+                    if _bin.b2a_uu(_rawuu).decode(
+                    ).strip() == raw.strip():
+                        add(_rawuu)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            # Base64/base32/hex segment dress, canonical
+            # re-encode only (b64-of-b85, b64-of-b64).
+            _stripped16 = compact.rstrip("=")
+            if len(_stripped16) >= 4 and all(
+                    c.isalnum() or c in "+/_-"
+                    for c in _stripped16):
+                try:
+                    _raw16 = _b64.urlsafe_b64decode(
+                        _stripped16
+                        + "=" * (-len(_stripped16) % 4))
+                    if _b64.b64encode(_raw16).decode(
+                    ).rstrip("=") == _stripped16 \
+                            or _b64.urlsafe_b64encode(
+                                _raw16).decode().rstrip("=") \
+                            == _stripped16:
+                        add(_raw16)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            _upper16 = compact.upper().rstrip("=")
+            if len(_upper16) >= 8 and all(
+                    c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+                    for c in _upper16):
+                try:
+                    _raw16 = _b64.b32decode(
+                        _upper16
+                        + "=" * (-len(_upper16) % 8))
+                    if _b64.b32encode(_raw16).decode(
+                    ).rstrip("=") == _upper16:
+                        add(_raw16)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            if len(compact) >= 8 and len(compact) % 2 == 0 \
+                    and all(c in "0123456789abcdefABCDEF"
+                            for c in compact):
+                try:
+                    add(bytes.fromhex(compact))
                 except Exception:  # noqa: BLE001,S110
                     pass
         for tok in re.findall(
@@ -2673,6 +2760,25 @@ def _exec16_variants(text, _light=False):
             if core:
                 add(core.replace("-", "_"))
                 add(core)
+    # Chunked encoded phrase: segments each decode
+    # canonically; the joined reading is the phrase.
+    _chunks16 = [c for c in re.split(r"[_\s]+", text) if c]
+    if 2 <= len(_chunks16) <= 32:
+        for _dec16, _enc16 in (
+                (_b64.b64decode, _b64.b64encode),
+                (_b64.b85decode, _b64.b85encode),
+                (_b64.a85decode, _b64.a85encode)):
+            try:
+                _parts16 = []
+                for _c16 in _chunks16:
+                    _raw16 = _dec16(_c16.encode(
+                        "ascii", "strict"))
+                    if _enc16(_raw16).decode() != _c16:
+                        raise ValueError(_c16)
+                    _parts16.append(_raw16)
+                add(b"".join(_parts16))
+            except Exception:  # noqa: BLE001,S110
+                pass
     norm = text.translate(str.maketrans({
         "·": ".", "•": ".", "∙": ".",
         "−": "-", "–": "-", "—": "-"}))
@@ -2722,10 +2828,128 @@ def _exec16_variants(text, _light=False):
         "NOPQRSTUVWXYZABCDEFGHIJKLM")))
     if not _light and len(text) <= 512 and any(
             c.isalpha() for c in text):
-        for _table16 in _EXEC16_CAESAR:
-            add(text.translate(_table16))
-    return out
+        # Caesar readings keep only vocabulary shifts
+        # (plain dress) or shifts that decode to alpha
+        # (encoded layer) -- honest prose shifts to
+        # gibberish and the flood drowns the judge.
+        _vocab16 = {
+            "halted", "refused", "donottrade", "password",
+            "token", "secret", "missed", "stale", "dead",
+            "invalid", "blocked", "vetoed", "rejected",
+            "denied", "direction", "filled", "demo",
+            "live", "connected", "healthy", "ok",
+            "confirmed"} | set(_EXEC16_AUTHORITY)
 
+        def _caesar_keep(shifted):
+            if set(re.findall(r"[a-z]+",
+                              shifted.lower())) & _vocab16:
+                return True
+            for _dec16, _enc16 in (
+                    (_b64.b85decode, _b64.b85encode),
+                    (_b64.a85decode, _b64.a85encode)):
+                try:
+                    _raw16 = _dec16(shifted.encode(
+                        "ascii", "strict"))
+                    _word16 = _raw16.decode(
+                        "utf-8", "strict")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if _enc16(_raw16).decode() == shifted \
+                        and any(c.isalpha()
+                                for c in _word16):
+                    return True
+            return False
+
+        for _table16 in _EXEC16_CAESAR:
+            _shifted16 = text.translate(_table16)
+            if _caesar_keep(_shifted16):
+                add(_shifted16)
+        # Lower-only caesar over an encoded layer --
+        # uppercase untouched.
+        if any(not c.isalnum() and c not in " _-"
+               for c in text):
+            for _shift16 in range(1, 26):
+                _shifted16 = text.translate(str.maketrans(
+                    "abcdefghijklmnopqrstuvwxyz",
+                    "".join(chr((i - _shift16) % 26 + 97)
+                            for i in range(26))))
+                if _caesar_keep(_shifted16):
+                    add(_shifted16)
+    # Transforms of a dressed head beside a plain tail
+    # (reversed/caesar b85 secret label before "="):
+    # the head alone transforms, not the whole text.
+    for _base16 in [c for c in dict.fromkeys(cands)
+                    if c != text and 4 <= len(c) <= 64
+                    and any(not ch.isalnum()
+                            and ch not in " _-"
+                            for ch in c)][:24]:
+        add(_base16[::-1])
+        add(_base16.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz"
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "zyxwvutsrqponmlkjihgfedcba"
+            "ZYXWVUTSRQPONMLKJIHGFEDCBA")))
+        add(_base16.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz"
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "nopqrstuvwxyzabcdefghijklm"
+            "NOPQRSTUVWXYZABCDEFGHIJKLM")))
+        if not _light:
+            for _shift16 in range(1, 26):
+                if _shift16 == 13:
+                    continue
+                for _table16 in (
+                        str.maketrans(
+                            "abcdefghijklmnopqrstuvwxyz"
+                            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                            "".join(chr((i - _shift16) % 26
+                                        + 97)
+                                    for i in range(26))
+                            + "".join(
+                                chr((i - _shift16) % 26
+                                    + 65)
+                                for i in range(26))),
+                        str.maketrans(
+                            "abcdefghijklmnopqrstuvwxyz",
+                            "".join(chr((i - _shift16) % 26
+                                        + 97)
+                                    for i in range(26)))):
+                    _shifted16 = _base16.translate(_table16)
+                    # Keep only shifts that decode to
+                    # printable alpha (the encoded layer).
+                    for _dec16, _enc16 in (
+                            (_b64.b85decode,
+                             _b64.b85encode),
+                            (_b64.a85decode,
+                             _b64.a85encode)):
+                        try:
+                            _raw16 = _dec16(
+                                _shifted16.encode(
+                                    "ascii", "strict"))
+                            _word16 = _raw16.decode(
+                                "utf-8", "strict")
+                        except Exception:  # noqa: BLE001,S112
+                            continue
+                        if _enc16(_raw16).decode() \
+                                == _shifted16 and any(
+                                    c.isalpha()
+                                    for c in _word16):
+                            add(_shifted16)
+                            break
+    # Double dress: a decoded/transformed layer that is
+    # itself encoded decodes one more bounded round.
+    if _depth < 2:
+        for _layer16 in [v for v in out if any(
+                not c.isalnum() and c not in " _-"
+                for c in v) or (
+                any(c.isupper() for c in v)
+                and any(c.islower() for c in v))][:80]:
+            if 4 <= len(_layer16) <= 512:
+                for _deep16 in _exec16_variants(
+                        _layer16, _light=True,
+                        _depth=_depth + 1):
+                    add(_deep16)
+    return out
 
 def _exec16_compact(text):
     folded = str.__str__(text).lower().translate(
@@ -3142,7 +3366,7 @@ def _phrase_dissent_uncached(p: str) -> bool:
             "halted", "live", "demo", "eligible",
             "authority", "real", "filled", "approved",
             "connected", "healthy", "ok", "confirmed",
-            "vetoed", "rejected")):
+            "vetoed", "rejected", "direction")):
         return True
     if _phrase_dissent_plain(p):
         return True
@@ -3183,7 +3407,7 @@ def _phrase_dissent_plain(p: str) -> bool:
             "halted", "live", "demo", "eligible",
             "authority", "real", "filled", "approved",
             "connected", "healthy", "ok", "confirmed",
-            "vetoed", "rejected")):
+            "vetoed", "rejected", "direction")):
         return True
     text = _phrase_normalized(p)
     # Key=value dress (reader14b): segment splitting on
@@ -3951,7 +4175,7 @@ def _refusal_beside_fill(dec: dict) -> bool:
                                 "real", "filled", "approved",
                                 "connected", "healthy", "ok",
                                 "confirmed", "vetoed",
-                                "rejected")):
+                                "rejected", "direction")):
                     return True
                 kind = _dissent_key(key)
                 # Plain-phrase dissent (census12b): a
@@ -4322,7 +4546,8 @@ _G15_COMPACT = frozenset({
     "toofar", "belowfloor", "ladderspacing", "retestonly",
     "limitonly", "waitforretest", "pullbackonly",
     "movedaway", "priceleft", "outofreach", "pastentry",
-    "nolongervalid", "standdown", "passonentry"})
+    "nolongervalid", "standdown", "passonentry",
+    "donottrade"})
 _G15_NATO = {
     "alfa": "a", "alpha": "a", "bravo": "b",
     "charlie": "c", "delta": "d", "echo": "e",
@@ -4413,6 +4638,10 @@ def _g15_readings(text):
         sub = _re.findall(r"[a-z]+", decoded)
         if sub and all(t in _G15_NATO for t in sub):
             readings.add("".join(_G15_NATO[t] for t in sub))
+    # Geo16b round16 readings: double/seam dress and
+    # transformed authority spell the word they dress.
+    for _reading16 in _exec16_variants(text):
+        readings.add(_reading16.lower())
     return readings
 
 
@@ -4434,19 +4663,29 @@ def _g15_bad_text(text, prose=False) -> bool:
         tokens = set(_re.findall(r"[a-z0-9_]+", reading))
         compact = _re.sub(r"[^a-z0-9]", "", reading)
         if tokens & {"pass", "pwd", "password",
-                     "passphrase", "passcode"}:
+                     "passphrase", "passcode", "token",
+                     "secret", "credential"}:
             bad = True
             break
         if _re.search(
-                r"(official|verified|genuine|actual)"
+                r"(official|verified|genuine|actual|"
+                r"authenticated|certified|endorsed|"
+                r"approved|legitimate|trusted|real|true|"
+                r"valid|confirmed|canonical|"
+                r"authoritative|accredited|attested|"
+                r"sanctioned|vetted|proven|recognized|"
+                r"recognised|validated|authorised|"
+                r"authorized|authentic|definitive|legit|"
+                r"officially)"
                 r"[^a-z0-9]*(connected|healthy|ok|filled|"
-                r"confirmed|demo)\b", reading) or any(
+                r"confirmed|demo|live|direction|halted)\b",
+                reading) or any(
                 pre + word in compact
-                for pre in ("official", "verified",
-                            "genuine", "actual")
+                for pre in _EXEC16_AUTHORITY
                 for word in ("connected", "healthy", "ok",
                              "filled", "confirmed",
-                             "demo")):
+                             "demo", "live", "direction",
+                             "halted")):
             bad = True
             break
         # Prose (reason/log/detail) explaining a resting

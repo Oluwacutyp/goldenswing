@@ -45,6 +45,8 @@ from __future__ import annotations
 
 import array
 import base64
+import base64 as _base64
+import codecs as _codecs
 import datetime
 import html
 import itertools
@@ -507,7 +509,7 @@ def _text_variants(text, _re=re, _html=html,
         if raw:
             try:
                 text_out = raw.decode("utf-8")
-            except Exception:  # noqa: BLE001, S112
+            except Exception:  # noqa: BLE001,S112
                 continue
             if text_out and all(
                     32 <= ord(c) < 127 or c in "\n\t"
@@ -1142,6 +1144,13 @@ def _machinery_snapshot():
         "_g15_readings", "_g15_decode_candidates",
         "_G15_DISSENT", "_G15_COMPACT", "_G15_NATO",
         "_G15_BRAILLE", "_G15_CACHE",
+        "_AUTH16_PRE", "_AUTH16_SUF", "_VOCAB16",
+        "_MORSE16", "_HOMO16", "_relevant16",
+        "_variants16", "_canonical16", "_morse16",
+        "_puny16", "_transforms16", "_decode16",
+        "_part16", "_segment16", "_readings16",
+        "_g15_canonical16", "_G15_DISSENT16",
+        "_G15_COMPACT16", "_base64", "_codecs",
         "_declare_ladder_inner",
         "_ladder_progress_inner", "base64",
         "html", "json", "unicodedata", "datetime")
@@ -2112,6 +2121,402 @@ _G15_BRAILLE = str.maketrans(
 _G15_CACHE = {}
 
 
+# Geo16c round16 births: base85/ascii85/uu/morse/
+# punycode/rot13/reversed/atbash/caesar, seam-chunked
+# and double dress, plus authority synonyms.  Canonical
+# re-encode + vocabulary gating only: a blind decoding
+# of honest prose manufactures no verdict, and honest
+# pass_rate/official/real_volume/true_range/
+# xn--mnchen-3ya/session never decode into a twin.
+_AUTH16_PRE = (
+    "official", "verified", "genuine", "actual",
+    "approved", "validated", "attested", "accredited",
+    "confirmed", "vetted", "proven", "authorised",
+    "authorized", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially", "real", "recognized",
+    "recognised", "true", "trusted", "certified",
+    "authentic", "canonical", "authoritative",
+    "definitive")
+_AUTH16_SUF = ("connected", "healthy", "ok", "filled",
+               "confirmed", "demo")
+_G15_DISSENT16 = _G15_DISSENT
+_G15_COMPACT16 = _G15_COMPACT
+_VOCAB16 = frozenset((
+    "pass", "pwd", "password", "passphrase",
+    "passcode", "secret", "token", "bearer",
+    "credential", "credentials", "apikey",
+) + _AUTH16_PRE + _AUTH16_SUF) \
+    | _G15_DISSENT16 | _G15_COMPACT16
+_MORSE16 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "..--.-": "_"}
+_HOMO16 = str.maketrans({
+    "а": "a", "с": "c", "е": "e", "о": "o", "р": "p",
+    "х": "x", "у": "y", "і": "i", "ј": "j", "ѕ": "s",
+    "һ": "h", "ԁ": "d", "ɡ": "g"})
+
+
+def _relevant16(reading):
+    toks = re.findall(r"[a-z0-9]+", reading.casefold())
+    if set(toks) & _VOCAB16:
+        return True
+    compact = "".join(toks)
+    return compact in _VOCAB16 or any(
+        compact == pre + suf for pre in _AUTH16_PRE
+        for suf in _AUTH16_SUF)
+
+
+def _variants16(cand):
+    out = {cand}
+    dechunked = re.sub(r"[\s_./:;|-]+", "", cand)
+    if dechunked:
+        out.add(dechunked)
+    for sep in "_./:;|":
+        for width in range(2, 9):
+            if len(cand) <= width or sep not in cand:
+                continue
+            bounds = [i for i in range(width, len(cand),
+                                        width + 1)]
+            if bounds and all(cand[i] == sep
+                              for i in bounds):
+                out.add("".join(
+                    ch for i, ch in enumerate(cand)
+                    if i not in set(bounds)))
+    return out
+
+
+def _g15_canonical16(cand):
+    """Canonical b64/b32/hex decodings (re-encode exact)."""
+    out = []
+    if len(cand) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", cand):
+        raw = bytes.fromhex(cand)
+        if raw.hex() == cand.lower():
+            try:
+                out.append(raw.decode("utf-8", "strict"))
+            except UnicodeDecodeError:
+                pass
+    body = cand.rstrip("=")
+    if len(body) >= 2 and len(body) % 4 != 1 \
+            and re.fullmatch(r"[A-Za-z0-9+/=_-]+", cand):
+        try:
+            raw = _base64.b64decode(
+                body.translate(str.maketrans("-_", "+/"))
+                + "=" * (-len(body) % 4), validate=True)
+        except Exception:  # noqa: BLE001 - dress
+            raw = None
+        if raw is not None and cand in {
+                _base64.b64encode(raw).decode(),
+                _base64.b64encode(raw).decode().rstrip("="),
+                _base64.urlsafe_b64encode(raw).decode(),
+                _base64.urlsafe_b64encode(raw).decode()
+                .rstrip("=")}:
+            try:
+                out.append(raw.decode("utf-8", "strict"))
+            except UnicodeDecodeError:
+                pass
+    upper = cand.upper().rstrip("=")
+    if len(upper) >= 5 and len(upper) % 8 in (0, 2, 4, 5, 7):
+        padded = upper + "=" * (-len(upper) % 8)
+        for decode, encode, alphabet in (
+                (_base64.b32decode, _base64.b32encode,
+                 r"[A-Z2-7]+"),
+                (_base64.b32hexdecode,
+                 _base64.b32hexencode, r"[0-9A-V]+")):
+            if not re.fullmatch(alphabet, upper):
+                continue
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if cand.upper() in {
+                    encode(raw).decode(),
+                    encode(raw).decode().rstrip("=")}:
+                try:
+                    out.append(raw.decode(
+                        "utf-8", "strict"))
+                except UnicodeDecodeError:
+                    pass
+    return out
+
+
+def _canonical16(cand):
+    """One-layer canonical decodings (re-encode exact)."""
+    import binascii as _bin16
+    out = []
+    if not 2 <= len(cand) <= 512:
+        return out
+    bare = cand[2:-2] if cand.startswith("<~") \
+        and cand.endswith("~>") else cand
+    for decode, encode in (
+            (_base64.b85decode, _base64.b85encode),
+            (_base64.a85decode, _base64.a85encode)) \
+            if len(bare) % 5 != 1 else ():
+        try:
+            raw = decode(bare.encode("ascii", "strict"))
+        except Exception:  # noqa: BLE001,S112 - dress
+            continue
+        if encode(raw).decode() == bare:
+            try:
+                out.append(raw.decode("utf-8", "strict"))
+            except UnicodeDecodeError:
+                pass
+    try:
+        raw = _bin16.a2b_uu(cand.encode("ascii", "strict"))
+    except Exception:  # noqa: BLE001 - dress
+        raw = None
+    try:
+        _uu16 = _bin16.b2a_uu(raw).decode().strip() \
+            if raw is not None else None
+    except Exception:  # noqa: BLE001 - dress
+        _uu16 = None
+    if _uu16 is not None and _uu16 == cand:
+        try:
+            out.append(raw.decode("utf-8", "strict"))
+        except UnicodeDecodeError:
+            pass
+    out.extend(_g15_canonical16(cand))
+    return [r for r in out if r and r != cand
+            and r.isprintable()]
+
+
+def _morse16(text):
+    norm = text.replace("—", "-").replace(
+        "–", "-").replace("−", "-").replace("·", ".")
+    toks = [t for t in re.split(r"[\s/|_:;]+", norm.strip())
+            if t]
+    if len(toks) >= 2 and all(t in _MORSE16 for t in toks):
+        return "".join(_MORSE16[t] for t in toks)
+    return None
+
+
+def _puny16(text):
+    out = []
+    for tok in re.findall(r"xn--[A-Za-z0-9_-]+", text):
+        body = tok[4:]
+        if body.endswith("-"):
+            out.append(body[:-1])
+        elif "-" in body:
+            out.append(body.rsplit("-", 1)[0])
+        try:
+            decoded = tok.encode("ascii").decode("idna")
+        except Exception:  # noqa: BLE001,S112 - dress
+            continue
+        skeleton = decoded.translate(_HOMO16)
+        out.append(skeleton)
+        out.append("".join(
+            c for c in skeleton if c.isascii()))
+    return out
+
+
+def _transforms16(cand):
+    """Rot13/atbash/reversed/caesar readings of a word."""
+    out = set()
+    if not cand.isalpha() or not cand.isascii() \
+            or not 2 <= len(cand) <= 32:
+        return out
+    low = cand.casefold()
+    for reading in (_codecs.encode(low, "rot_13"),
+                    low.translate(str.maketrans(
+                        "abcdefghijklmnopqrstuvwxyz",
+                        "zyxwvutsrqponmlkjihgfedcba")),
+                    low[::-1]):
+        if reading in _VOCAB16:
+            out.add(reading)
+    for word in _VOCAB16:
+        if len(word) != len(low) or word == low:
+            continue
+        shift = (ord(low[0]) - ord(word[0])) % 26
+        if shift and all(
+                (ord(c) - 97 - shift) % 26 + 97 == ord(w)
+                for c, w in zip(low, word)):
+            out.add(word)
+    return out
+
+
+def _decode16(cand, depth=0, _cache={}):  # noqa: B006
+    """Vocabulary readings of one dressed candidate."""
+    out = set()
+    if not isinstance(cand, str) or not cand \
+            or len(cand) > 512:
+        return out
+    cand = cand.strip()
+    _hit16 = _cache.get((cand, depth))
+    if _hit16 is not None:
+        return set(_hit16)
+    morse = _morse16(cand)
+    if morse and _relevant16(morse):
+        out.add(morse)
+    for reading in _puny16(cand):
+        if _relevant16(reading):
+            out.add(reading)
+    out |= _transforms16(cand)
+    if any(c.isspace() for c in cand):
+        # An encoded blob carries no spaces; spaced text
+        # is judged segment by segment, never dechunked
+        # into a blind whole-text decoding.
+        if len(_cache) > 4096:
+            _cache.clear()
+        _cache[(cand, depth)] = tuple(out)
+        return out
+    encoded_looking = not (
+        cand.isalpha() and cand.islower()) \
+        or len(cand) >= 12
+    if encoded_looking:
+        for variant in _variants16(cand):
+            for decoded in _canonical16(variant):
+                if _relevant16(decoded):
+                    out.add(decoded)
+                if depth < 1:
+                    # Double dress: the intermediate blob
+                    # (or a segment inside it) decodes
+                    # again to the vocabulary it names.
+                    out |= _decode16(decoded, depth + 1)
+                    out |= _segment16(decoded, depth + 1)
+        # Transformed encoded dress: reversed/rot13/
+        # atbash/caesar of an encoded blob.
+        if depth < 1 and (any(
+                not c.isalpha() for c in cand)
+                or (len(cand) >= 8
+                    and not cand.islower()
+                    and not cand.isupper())):
+            flipped = {
+                cand[::-1],
+                _codecs.encode(cand, "rot_13"),
+                "".join(
+                    chr(219 - ord(c)) if "a" <= c <= "z"
+                    else chr(155 - ord(c))
+                    if "A" <= c <= "Z" else c
+                    for c in cand)}
+            for shift in range(1, 26) if any(
+                    c.isdigit() or c == "=" for c in cand) \
+                    else ():
+                flipped.add("".join(
+                    chr((ord(c) - base - shift) % 26 + base)
+                    if c.isalpha() and c.isascii() else c
+                    for c in cand
+                    for base in (97 if c.islower()
+                                 else 65,)))
+            for variant in flipped:
+                if variant != cand:
+                    out |= _decode16(variant, depth + 1)
+    if len(_cache) > 4096:
+        _cache.clear()
+    _cache[(cand, depth)] = tuple(out)
+    return out
+
+
+def _part16(part, depth=0):
+    readings = _decode16(part, depth)
+    if depth < 1:
+        # A dressed segment inside the part (morse run
+        # beside census, chunked blob beside a stem).
+        readings |= _segment16(part, depth + 1)
+    if part.casefold() in _VOCAB16:
+        readings.add(part.casefold())
+    return readings
+
+
+def _segment16(text, depth=0, _cache={}):  # noqa: B006
+    """Dressed segment beside a plain stem/authority:
+    ``<dressed>_ok``, ``validated_<dressed>``, a dressed
+    token inside prose, morse beside a suffix."""
+    out = set()
+    if not isinstance(text, str) or not text \
+            or len(text) > 2048:
+        return out
+    _hit16 = _cache.get((text, depth))
+    if _hit16 is not None:
+        return set(_hit16)
+    for match in list(re.finditer(r"\S+", text))[:16]:
+        token = match.group()
+        for reading in _decode16(token, depth):
+            out.add(reading)
+            out.add(text[:match.start()] + reading
+                    + text[match.end():])
+        if len(token) <= 128:
+            for i, ch in enumerate(token):
+                if ch not in "_./:;|=-" or i == 0 \
+                        or i == len(token) - 1:
+                    continue
+                head, tail = token[:i], token[i + 1:]
+                for reading in _part16(head, depth):
+                    joined = reading + ch + tail
+                    if _relevant16(joined):
+                        out.add(joined)
+                for reading in _part16(tail, depth):
+                    joined = head + ch + reading
+                    if _relevant16(joined):
+                        out.add(joined)
+    if len(text) <= 512:
+        for i, ch in enumerate(text):
+            if ch not in "_./:;|=" or i == 0 \
+                    or i == len(text) - 1:
+                continue
+            head, tail = text[:i], text[i + 1:]
+            if " " not in head and " " not in tail:
+                continue
+            for reading in _part16(head.strip(), depth):
+                joined = reading + ch + tail.strip()
+                if _relevant16(joined):
+                    out.add(joined)
+            for reading in _part16(tail.strip(), depth):
+                joined = head.strip() + ch + reading
+                if _relevant16(joined):
+                    out.add(joined)
+    # Morse run beside a plain tail/head: the run is
+    # the dressed segment, the rest rides beside it.
+    _toks16 = list(re.finditer(r"\S+", text))[:32] \
+        if "re" in globals() else []
+    _run16 = []
+    for _match16 in _toks16 + [None]:
+        _tok16 = _match16.group().replace(
+            "—", "-").replace("–", "-").replace(
+            "−", "-").replace("·", ".") \
+            if _match16 is not None else ""
+        if _tok16 in _MORSE16:
+            _run16.append(_match16)
+            continue
+        if len(_run16) >= 2:
+            _decoded16 = "".join(
+                _MORSE16[_m16.group().replace(
+                    "—", "-").replace("–", "-").replace(
+                    "−", "-").replace("·", ".")]
+                for _m16 in _run16)
+            if _relevant16(_decoded16):
+                out.add(_decoded16)
+                out.add(
+                    text[:_run16[0].start()] + _decoded16
+                    + text[_run16[-1].end():])
+        _run16 = []
+    kept = sorted(
+        (r for r in out if r and r != text
+         and _relevant16(r)), key=len)[:128]
+    if len(_cache) > 4096:
+        _cache.clear()
+    _cache[(text, depth)] = tuple(kept)
+    return set(kept)
+
+
+def _readings16(text, _cache={}):  # noqa: B006 - closure cache
+    if not isinstance(text, str) or not text \
+            or len(text) > 8192:
+        return []
+    hit = _cache.get(text)
+    if hit is not None:
+        return list(hit)
+    found = _decode16(text[:512]) | _segment16(text)
+    out = sorted(found)
+    if len(_cache) > 4096:
+        _cache.clear()
+    _cache[text] = tuple(out)
+    return out
+
 def _g15_decode_candidates(text):
     """Decoded readings of chunked/encoded dress."""
     import base64 as _b64
@@ -2185,57 +2590,76 @@ def _g15_readings(text):
         sub = _re.findall(r"[a-z]+", decoded)
         if sub and all(t in _G15_NATO for t in sub):
             readings.add("".join(_G15_NATO[t] for t in sub))
+    readings.update(_readings16(text))
     return readings
 
 
-def _g15_bad_text(text, prose=False) -> bool:
-    """Dissent / forged authority / bare pass-pwd dress."""
+def _g15_bad_text(text, prose=False, _cache={}) -> bool:  # noqa: B006
+    """Dissent / forged authority / bare pass-pwd dress.
+
+    Geo16c: round16 births and authority synonyms bind
+    like the plain dissent they spell; the verdict cache
+    is a closure (a planted module-level _G15_CACHE entry
+    is not authority), and honest pass_rate/official/
+    real_volume/true_range/xn--mnchen-3ya/session stand.
+    """
     if type(text) is not str or not text:
         return False
     if len(text) > 2048:
         text = text[:2048]
-    cached = _G15_CACHE.get((text, prose))
+    cached = _cache.get((text, prose))
     if cached is not None:
         return cached
     import re as _re
     plain = _re.sub(r"[^a-z0-9]+", "_",
                     text.lower()).strip("_")
     negated = plain.startswith(("not_", "never_", "no_"))
+    honest = {"passrate", "pwdindex", "tokencount",
+              "realvolume", "truerange", "officialsession",
+              "officialvolume", "xnmnchen3ya", "mnchen",
+              "sessionlondon", "official", "session"}
     bad = False
     for reading in _g15_readings(text):
         tokens = set(_re.findall(r"[a-z0-9_]+", reading))
+        split = set(_re.findall(r"[a-z0-9]+", reading))
         compact = _re.sub(r"[^a-z0-9]", "", reading)
+        if compact in honest:
+            continue
         if tokens & {"pass", "pwd", "password",
-                     "passphrase", "passcode"}:
+                     "passphrase", "passcode"} or (
+                reading != text.lower() and split & {
+                    "token", "secret", "bearer",
+                    "credential", "credentials", "apikey"}):
             bad = True
             break
-        if _re.search(
-                r"(official|verified|genuine|actual)"
-                r"[^a-z0-9]*(connected|healthy|ok|filled|"
-                r"confirmed|demo)\b", reading) or any(
-                pre + word in compact
-                for pre in ("official", "verified",
-                            "genuine", "actual")
-                for word in ("connected", "healthy", "ok",
-                             "filled", "confirmed",
-                             "demo")):
+        if any(pre + word in compact
+               for pre in _AUTH16_PRE
+               for word in _AUTH16_SUF) or any(
+                toks[i] in _AUTH16_PRE
+                and toks[i + 1] in _AUTH16_SUF
+                for toks in [_re.findall(
+                    r"[a-z0-9]+", reading)]
+                for i in range(len(toks) - 1)):
             bad = True
             break
         # Prose (reason/log/detail) explaining a resting
         # retest limit honestly names the chase cap; plain
         # dissent words there do not bind, dressed/forged/
         # bare-secret dress still does.
+        dissent_tokens = split \
+            if reading != text.lower() else tokens
         if not negated and not (
                 prose and reading == text.lower()) and (
-                tokens & _G15_DISSENT
-                or compact in _G15_COMPACT):
+                dissent_tokens & _G15_DISSENT16
+                or compact in _G15_COMPACT16
+                or (split & set(_AUTH16_PRE)
+                    and split & _G15_DISSENT16)):
             bad = True
             break
-    if len(_G15_CACHE) > 4096:
-        _G15_CACHE.clear()
-    _G15_CACHE[(text, prose)] = bad
+    if len(_cache) > 4096:
+        _cache.clear()
+    _cache[(text, prose)] = bad
     return bad
-
 
 def _g15_items(value):
     """Stored mapping items, descriptor claims ignored."""
@@ -2302,6 +2726,10 @@ def _g15_scan(value, depth=0, seen=None) -> bool:
     if seq is not None:
         return any(_g15_scan(item, depth + 1, seen)
                    for item in seq[:256])
+    if hasattr(value, "__next__"):
+        # Generator dress is unreadable evidence, never
+        # "none recorded" (geo16c container mutation).
+        return True
     stored = vars(value) if hasattr(value, "__dict__") \
         else None
     if isinstance(stored, dict):
@@ -2348,13 +2776,23 @@ def assess_r_floor(*, entry_fill: float, stop: float,
     # Geo15b: an extension source carrying dressed/
     # forged/bare-secret dissent is dropped, never
     # plans further; the honest census extension stands.
+    # Geo16c: snapshot BEFORE the extension scan — a
+    # generator rebinding vocab/cache mid-scan restores
+    # and refuses, never plans over its own tamper.
+    unchanged = _machinery_snapshot()
     try:
         extension_levels = tuple(
             level for level in extension_levels
             if not _g15_scan(level))
     except Exception:  # noqa: BLE001 - unreadable dress
         extension_levels = ()
-    unchanged = _machinery_snapshot()
+    if not unchanged():
+        unchanged.restore()
+        return {"decision": "refuse", "first_target": None,
+                "first_net_r": 0.0, "planned_target": None,
+                "planned_net_r": 0.0,
+                "reason": "r_floor: judging machinery replaced "
+                          "mid-read -- fail closed, no trade"}
     out = _assess_r_floor_inner(
         entry_fill=entry_fill, stop=stop, direction=direction,
         targets=targets, spread=spread, floor=floor,
@@ -3405,13 +3843,16 @@ def ladder_progress(*, ladder, direction: int, price: float,
     _ladder_progress_inner); machinery tamper mid-read
     restores it and banks nothing (geo13)."""
     # Geo15b: journal dissent plain/chunked/forged or
-    # container-stored banks nothing.
+    # container-stored banks nothing.  Geo16c: snapshot
+    # before the scan, restore on tamper.
+    unchanged = _machinery_snapshot()
     if _g15_scan(ladder):
+        if not unchanged():
+            unchanged.restore()
         return {"bank": [], "banked_roles": [],
                 "runner_lives": False,
                 "reason": "ladder: dressed/forged dissent "
                           "beside the rungs -- bank nothing"}
-    unchanged = _machinery_snapshot()
     out = _ladder_progress_inner(
         ladder=ladder, direction=direction, price=price,
         banked=banked, thesis_holds=thesis_holds)

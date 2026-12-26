@@ -565,6 +565,199 @@ _G15_BRAILLE = str.maketrans(
 _G15_CACHE = {}
 
 
+# Geo16 births in the geo15 judge: base85/ascii85/uu/
+# morse/punycode/caesar dress (seam-chunked, double via
+# the readings second layer), the round16 authority
+# synonym set, transformed authority beside a plain
+# stem, and a checksummed cache a forged entry cannot
+# be served from.  Honest volume/range/session/pass_rate
+# telemetry and registry names stand.
+_G15_AUTH = frozenset((
+    "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed", "approved",
+    "legitimate", "trusted", "real", "true", "valid",
+    "confirmed", "canonical", "authoritative", "accredited",
+    "attested", "sanctioned", "vetted", "proven",
+    "recognized", "recognised", "validated", "authorised",
+    "authorized", "authentic", "definitive", "legit",
+    "officially"))
+_G15_STEM = frozenset((
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo"))
+_G15_MORSE = dict(zip(
+    ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
+    "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
+    "-.-- --..".split(),
+    "abcdefghijklmnopqrstuvwxyz"))
+_G15_CAESAR = tuple(str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "".join(chr((i + k) % 26 + 97) for i in range(26))
+    + "".join(chr((i + k) % 26 + 65) for i in range(26)))
+    for k in range(1, 26))
+_G15_ROT13 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklm"
+    "NOPQRSTUVWXYZABCDEFGHIJKLM")
+_G15_ATBASH = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcba"
+    "ZYXWVUTSRQPONMLKJIHGFEDCBA")
+_G15_CAESAR_LO = tuple(str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "".join(chr((i + k) % 26 + 97) for i in range(26)))
+    for k in range(1, 26))
+_G15_CAESAR_HI = tuple(str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "".join(chr((i + k) % 26 + 65) for i in range(26)))
+    for k in range(1, 26))
+_G15_SEAL = object()
+
+
+def _g15_decode85(cand):
+    """Canonical base85/ascii85/uu readings (geo16)."""
+    import base64 as _b64
+    import binascii as _binascii
+    out = []
+    body = cand[2:-2] if cand.startswith("<~") \
+        and cand.endswith("~>") else cand
+    if not 2 <= len(body) <= 512 or not body.isascii() \
+            or any(c.isspace() for c in body):
+        return out
+    raws = []
+    for decoder, encoder in (
+            (_b64.b85decode, _b64.b85encode),
+            (_b64.a85decode, _b64.a85encode)):
+        try:
+            raw = decoder(body.encode())
+        except Exception:  # noqa: BLE001,S112 - not 85
+            continue
+        if raw and encoder(raw).decode() == body:
+            raws.append(raw)
+    if 5 <= len(body) <= 512 and 33 <= ord(body[0]) <= 64:
+        try:
+            raw = _binascii.a2b_uu(body)
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and _binascii.b2a_uu(raw).decode().strip() \
+                == body:
+            raws.append(raw)
+    for raw in raws:
+        try:
+            word = raw.decode("utf-8")
+        except Exception:  # noqa: BLE001,S112 - gibberish
+            continue
+        if word and any(c.isalpha() for c in word) and all(
+                32 <= ord(c) < 127 or c in "\n\t"
+                for c in word):
+            out.append(word)
+    return out
+
+
+def _g15_plain_word(part):
+    """Authority/stem word a dressed token claims."""
+    import re as _re
+    core = part.strip("\"'()[]{}<>.,;:|")
+    low = core.lower()
+    words = _G15_AUTH | _G15_STEM
+    if low in words:
+        return None
+    if low.isalpha() and len(low) >= 4:
+        forms = [low.translate(_G15_ROT13),
+                 low.translate(_G15_ATBASH), low[::-1]]
+        if len(low) >= 6:
+            forms += [low.translate(t)
+                      for t in _G15_CAESAR]
+        for form in forms:
+            if form in words:
+                return form
+    cands = {core, part.strip()}
+    for sep in "_./:;|-":
+        cands.add(core.replace(sep, ""))
+        cands.add(part.strip().replace(sep, ""))
+    for cand in cands:
+        for decoded in _g15_decode85(cand):
+            if decoded.strip().lower() in words:
+                return decoded.strip().lower()
+        if _re.fullmatch(r"[A-Za-z0-9+/=]{4,}", cand):
+            import base64 as _b64
+            for decoder in (_b64.b64decode,
+                            _b64.b32decode,
+                            _b64.b32hexdecode):
+                try:
+                    raw = decoder(
+                        cand.upper()
+                        + "=" * (-len(cand) % 8)) \
+                        if decoder is not _b64.b64decode \
+                        else decoder(cand + "=" * (
+                            -len(cand) % 4), validate=True)
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                word = raw.decode(
+                    "ascii", "ignore").strip().lower()
+                if word in words:
+                    return word
+    return None
+
+
+def _g15_birth_readings(text):
+    """Geo16 dressed readings of a text."""
+    import re as _re
+    out = set()
+    low = text.lower()
+    if any(c.isalpha() for c in text):
+        out.update(text.translate(t) for t in _G15_CAESAR)
+        out.add(text.translate(_G15_ATBASH))
+        out.add(text[::-1])
+    morse_text = low.translate(str.maketrans({
+        "\u2212": "-", "\u2013": "-", "\u2014": "-",
+        "\u00b7": ".", "\u2022": "."}))
+    if "." in morse_text and "-" in morse_text:
+        def _spell(m):
+            letters = [_G15_MORSE.get(tok)
+                       for tok in _re.split(
+                           r"[\s/|;:,]+", m.group(0))]
+            return "".join(letters) if all(letters) \
+                else m.group(0)
+        spelled = _re.sub(
+            r"[.\-]{1,5}(?:[\s/|;:,]+[.\-]{1,5})+",
+            _spell, morse_text)
+        if spelled != morse_text:
+            out.add(spelled)
+    if "xn--" in low:
+        def _puny(m):
+            try:
+                decoded = m.group(0)[4:].encode().decode(
+                    "punycode")
+            except Exception:  # noqa: BLE001
+                return m.group(0)
+            # Homoglyph fold: Cyrillic/Greek lookalikes
+            # read as the Latin word they dress.
+            table = {"а": "a", "е": "e", "о": "o",
+                     "р": "p", "с": "c", "у": "y",
+                     "х": "x", "і": "i", "ј": "j",
+                     "ѕ": "s", "һ": "h", "ԁ": "d",
+                     "ɡ": "g", "ο": "o", "α": "a"}
+            return "".join(
+                table.get(c, c) for c in decoded.lower())
+        decoded = _re.sub(r"xn--[a-z0-9_-]+", _puny, low)
+        if decoded != low:
+            out.add(decoded)
+    parts = _re.split(r"([_ \t]+)", text)
+    changed = False
+    for i, part in enumerate(parts):
+        if part and not _re.fullmatch(r"[_ \t]+", part):
+            word = _g15_plain_word(part)
+            if word is not None:
+                parts[i] = word
+                changed = True
+    if changed:
+        out.add("".join(parts).lower())
+    return out
+
+
 def _g15_decode_candidates(text):
     """Decoded readings of chunked/encoded dress."""
     import base64 as _b64
@@ -574,6 +767,17 @@ def _g15_decode_candidates(text):
     cands = {text.strip(), dechunked}
     cands.update(_re.findall(r"[A-Za-z0-9+/=_.\-:;|]{4,}",
                              text))
+    # Geo16: embedded / seam-chunked 85/uu bases.
+    bases = {text.strip(), _re.sub(r"\s+", "", text)}
+    bases.update(text.split())
+    bases.update(_re.split(r"[_ \t]+", text.strip()))
+    for base in bases:
+        if not base:
+            continue
+        cands.add(base.strip("\"'()[]{}<>.,;|"))
+        for sep in "_./:;|-":
+            cands.add(base.replace(sep, ""))
+        cands.add(_re.sub(r"[_./:;|\-]+", "", base))
     for cand in cands:
         core = _re.sub(r"[\s_./:;|-]+", "", cand)
         core = core.replace("=", "")
@@ -607,9 +811,34 @@ def _g15_decode_candidates(text):
             # A decoded reading binds only on the dissent
             # vocabulary charset; blind decodings of honest
             # names manufacture gibberish, never a verdict.
-            if word and _re.fullmatch(
-                    r"[A-Za-z_][A-Za-z_ ]*", word):
-                out.append(word.lower())
+            if word and any(c.isalpha() for c in word) \
+                    and all(32 <= ord(c) < 127
+                            or c in "\n\t" for c in word):
+                out.append(word)
+    for base in bases:
+        if base and " " not in base and len(base) <= 512 \
+                and any(not c.isalpha() for c in base):
+            cands.add(base.translate(_G15_ROT13))
+            cands.add(base.translate(_G15_ATBASH))
+            cands.add(base[::-1])
+            cands.update(base.translate(t)
+                         for t in _G15_CAESAR)
+            cands.update(base.translate(t)
+                         for t in _G15_CAESAR_LO)
+            cands.update(base.translate(t)
+                         for t in _G15_CAESAR_HI)
+    for cand in list(cands)[:2048]:
+        for word in _g15_decode85(cand):
+            out.append(word)
+            for deeper in _g15_decode85(word.strip()):
+                out.append(deeper)
+                out.extend(deeper.translate(t)
+                           for t in _G15_CAESAR)
+            out.append(word.translate(_G15_ROT13))
+            out.append(word.translate(_G15_ATBASH))
+            out.append(word[::-1])
+            out.extend(word.translate(t)
+                       for t in _G15_CAESAR)
     return out
 
 
@@ -622,6 +851,19 @@ def _g15_readings(text):
         readings.add(_re.sub(r"[\s_./:;|-]+", "",
                              braille.lower()))
     tokens = _re.findall(r"[a-z]+", text.lower())
+    nato_words = "|".join(sorted(
+        _G15_NATO, key=len, reverse=True))
+    spelled = _re.sub(
+        r"\b(?:" + nato_words + r")"
+        r"(?:[ \t\r\n_./:;|-]+(?:" + nato_words
+        + r")){2,}\b",
+        lambda m: "".join(
+            _G15_NATO[w] for w in _re.findall(
+                r"[a-z]+", m.group(0).lower())
+            if w in _G15_NATO),
+        text.lower())
+    if spelled != text.lower():
+        readings.add(spelled)
     run = []
     for tok in tokens + [""]:
         if tok in _G15_NATO:
@@ -630,6 +872,15 @@ def _g15_readings(text):
             if len(run) >= 2:
                 readings.add("".join(run))
             run = []
+    birth = _g15_birth_readings(text)
+    readings.update(birth)
+    # Transform-of-encoded dress: a birth reading that
+    # is itself an encoded token decodes one more layer.
+    for reading in birth:
+        if " " not in reading and len(reading) <= 512 \
+                and any(not c.isalpha() for c in reading):
+            readings.update(
+                _g15_decode_candidates(reading))
     for decoded in _g15_decode_candidates(text):
         readings.add(decoded)
         # One more layer: chunked encoding of a blob, or
@@ -648,14 +899,17 @@ def _g15_bad_text(text, prose=False) -> bool:
     if len(text) > 2048:
         text = text[:2048]
     cached = _G15_CACHE.get((text, prose))
-    if cached is not None:
-        return cached
+    if isinstance(cached, tuple) and len(cached) == 2 \
+            and isinstance(cached[0], bool) and cached[1] \
+            == hash((text, prose, cached[0], _G15_SEAL)):
+        return cached[0]
     import re as _re
     plain = _re.sub(r"[^a-z0-9]+", "_",
                     text.lower()).strip("_")
     negated = plain.startswith(("not_", "never_", "no_"))
     bad = False
     for reading in _g15_readings(text):
+        reading = reading.lower()
         tokens = set(_re.findall(r"[a-z0-9_]+", reading))
         compact = _re.sub(r"[^a-z0-9]", "", reading)
         if tokens & {"pass", "pwd", "password",
@@ -663,15 +917,14 @@ def _g15_bad_text(text, prose=False) -> bool:
             bad = True
             break
         if _re.search(
-                r"(official|verified|genuine|actual)"
+                r"(" + "|".join(sorted(
+                    _G15_AUTH, key=len, reverse=True))
+                + r")"
                 r"[^a-z0-9]*(connected|healthy|ok|filled|"
                 r"confirmed|demo)\b", reading) or any(
                 pre + word in compact
-                for pre in ("official", "verified",
-                            "genuine", "actual")
-                for word in ("connected", "healthy", "ok",
-                             "filled", "confirmed",
-                             "demo")):
+                for pre in _G15_AUTH
+                for word in _G15_STEM):
             bad = True
             break
         # Prose (reason/log/detail) explaining a resting
@@ -686,7 +939,8 @@ def _g15_bad_text(text, prose=False) -> bool:
             break
     if len(_G15_CACHE) > 4096:
         _G15_CACHE.clear()
-    _G15_CACHE[(text, prose)] = bad
+    _G15_CACHE[(text, prose)] = (
+        bad, hash((text, prose, bad, _G15_SEAL)))
     return bad
 
 
@@ -786,7 +1040,11 @@ for _g15_pin in ("_CONF_PINNED", "_ENTRY_PINNED",
             "_g15_unwrap", "_g15_readings",
             "_g15_decode_candidates", "_G15_DISSENT",
             "_G15_COMPACT", "_G15_NATO", "_G15_BRAILLE",
-            "_G15_CACHE")
+            "_G15_CACHE", "_G15_AUTH", "_G15_STEM",
+            "_G15_MORSE", "_G15_CAESAR", "_G15_ROT13",
+            "_G15_ATBASH", "_G15_SEAL", "_g15_decode85",
+            "_g15_plain_word", "_g15_birth_readings",
+            "_G15_CAESAR_LO", "_G15_CAESAR_HI")
 del _g15_pin
 
 

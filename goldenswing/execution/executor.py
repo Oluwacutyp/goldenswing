@@ -488,7 +488,7 @@ _GEO14_KNOWN_FOLDS = frozenset({
     "authorised", "authorized", "endorsed", "sanctioned",
     "legitimate", "legit", "officially", "recognized",
     "recognised", "certified", "authentic", "definitive",
-    "true",
+    "true", "authenticated", "valid", "donottrade",
 })
 # Exec16b authority synonyms beside a stem: the claim word
 # only dissents over a known stem (true_range /
@@ -500,7 +500,8 @@ _EXEC16_AUTHORITY = frozenset({
     "proven", "authorised", "authorized", "endorsed",
     "sanctioned", "legitimate", "legit", "officially",
     "real", "recognized", "recognised", "certified",
-    "authentic", "definitive", "true"})
+    "authentic", "definitive", "true", "authenticated",
+    "valid"})
 _EXEC16_SECRET_STEMS = frozenset({
     "password", "passwd", "passphrase", "passcode", "pass",
     "pwd", "secret", "token", "credential", "credentials",
@@ -714,6 +715,381 @@ _EXEC16_NATO = {
     "tango": "t", "uniform": "u", "victor": "v",
     "whiskey": "w", "whisky": "w", "xray": "x",
     "yankee": "y", "zulu": "z"}
+
+def _layer_readings16(text, _depth=0):
+    """Round16 readings (geo16b): single births
+    (b85/a85/uu/morse/NATO/punycode/caesar/rot13/
+    reversed/atbash), seam-chunked (_ . / : ; |)
+    b85/a85/uu rejoined by seam-strip and interval-seam
+    removal (a natural seam char in the body survives),
+    and double dress -- a decoded/transformed layer
+    that is itself encoded decodes one more bounded
+    round.  Canonical re-encode only; readings bind
+    only on dissent/secret/authority vocabulary
+    downstream, so honest telemetry stands."""
+    import base64 as _b64
+    import binascii as _bin
+    import re as _re
+    if not isinstance(text, str) or not text \
+            or len(text) > 2048:
+        return []
+    text = str.__str__(text)
+    out, seen = [], set()
+    _vocab16 = {
+        "halted", "halt", "refused", "refusal", "vetoed",
+        "denied", "blocked", "paused", "disabled",
+        "revoked", "forbidden", "unfilled", "donottrade",
+        "missed", "stale", "dead", "invalid", "void",
+        "lapsed", "aborted", "expired", "cancelled",
+        "canceled", "rejected", "breached", "password",
+        "passwd", "passphrase", "passcode", "pass", "pwd",
+        "secret", "token", "credential", "credentials",
+        "apikey", "bearer", "auth", "official", "verified",
+        "genuine", "actual", "authenticated", "certified",
+        "endorsed", "approved", "legitimate", "trusted",
+        "real", "true", "valid", "confirmed", "canonical",
+        "authoritative", "accredited", "attested",
+        "sanctioned", "vetted", "proven", "recognized",
+        "recognised", "validated", "authorised",
+        "authorized", "authentic", "definitive", "legit",
+        "officially", "direction", "entry", "stop",
+        "volume", "ticket", "retcode", "filled", "demo",
+        "live", "connected", "healthy", "ok", "accepted",
+        "executed", "placed", "done", "success", "failed",
+        "price", "spread", "margin", "leverage", "login",
+        "server", "side", "bias", "verdict", "decision",
+        "outcome", "status", "take", "signal",
+        "passed", "floorfailed", "belowfloor",
+        "geometryfailed", "setupisdead", "verdictrefused",
+        "shadowonly", "halttrading", "notauthorized",
+        "mustnotexecute", "ownervetoed", "target",
+        "account", "broker", "terminal", "fill", "score",
+        "trade", "order", "alert", "placement", "gold",
+        "xauusd", "eligible", "authority", "trademode",
+        "isdemo", "islive", "isreal", "killswitch",
+        "notrade", "skip", "wait", "away", "chase",
+        "geometry", "session", "range", "close", "too"}
+
+    def add(value, prefix="", suffix=""):
+        if isinstance(value, bytes):
+            try:
+                value = value.decode("utf-8", "strict")
+            except Exception:  # noqa: BLE001 - gibberish
+                return
+        if not value or len(value) < 3 or not any(
+                c.isalpha() for c in value) or not all(
+                c.isprintable() or c.isspace()
+                for c in value):
+            return
+        for cand in (value, prefix + value + suffix):
+            if cand != text and cand not in seen \
+                    and len(out) < 160:
+                seen.add(cand)
+                out.append(cand)
+
+    def _decodes_alpha(cand):
+        # A layer worth recursing into / a caesar shift
+        # worth keeping: it canonical-decodes (seam
+        # rejoined) to printable alpha text.
+        variants = [cand, _re.sub(r"[\s_./:;|]+", "", cand)]
+        for sep in "_./:;|":
+            if sep in cand:
+                for width in range(2, 9):
+                    pos = list(range(width, len(cand),
+                                     width + 1))
+                    if pos and all(cand[q] == sep
+                                   for q in pos):
+                        variants.append("".join(
+                            c for i, c in enumerate(cand)
+                            if i not in set(pos)))
+        for variant in dict.fromkeys(variants):
+            compact = _re.sub(r"\s+", "", variant)
+            if not 4 <= len(compact) <= 1024:
+                continue
+            raws = []
+            for dec, enc in ((_b64.b85decode,
+                              _b64.b85encode),
+                             (_b64.a85decode,
+                              _b64.a85encode)):
+                try:
+                    raw = dec(compact.encode(
+                        "ascii", "strict"))
+                    if enc(raw).decode() == compact:
+                        raws.append(raw)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            try:
+                raw = _bin.a2b_uu(compact.encode())
+                if _bin.b2a_uu(raw).decode().strip() \
+                        == compact:
+                    raws.append(raw)
+            except Exception:  # noqa: BLE001,S110
+                pass
+            body = compact.rstrip("=")
+            if len(body) >= 4 and all(
+                    c.isalnum() or c in "+/_-"
+                    for c in body):
+                try:
+                    raw = _b64.urlsafe_b64decode(
+                        body + "=" * (-len(body) % 4))
+                    if _b64.b64encode(raw).decode(
+                    ).rstrip("=") == body:
+                        raws.append(raw)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            for raw in raws:
+                try:
+                    decoded = raw.decode("utf-8", "strict")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if decoded and all(
+                        c.isprintable() or c.isspace()
+                        for c in decoded) and (
+                        set(_re.findall(
+                            r"[a-z]+", decoded.lower()))
+                        & _vocab16 or "".join(
+                            c for c in decoded.lower()
+                            if c.isalnum()) in _vocab16):
+                    return True
+        return False
+
+    # Candidate bases with their surrounding text, so a
+    # dressed head beside a plain stem (or a plain head
+    # beside a dressed stem) reads substituted in place.
+    bases = [(text, "", "")]
+    for match in _re.finditer(r"\S+", text):
+        if match.group(0) != text:
+            bases.append((match.group(0),
+                          text[:match.start()],
+                          text[match.end():]))
+    for sep in ("_", " ", "-", "="):
+        if sep in text:
+            head, tail = text.rsplit(sep, 1)
+            bases.append((head, "", sep + tail))
+            bases.append((tail, head + sep, ""))
+            head, tail = text.split(sep, 1)
+            bases.append((head, "", sep + tail))
+            bases.append((tail, head + sep, ""))
+    cands = []
+    for cand, prefix, suffix in bases:
+        cands.append((cand, prefix, suffix))
+        stripped = _re.sub(r"[\s_./:;|]+", "", cand)
+        if stripped != cand:
+            cands.append((stripped, prefix, suffix))
+        for sep in "_./:;|":
+            if sep not in cand:
+                continue
+            for width in range(2, 9):
+                pos = list(range(width, len(cand),
+                                 width + 1))
+                if pos and all(cand[p] == sep for p in pos):
+                    cands.append(("".join(
+                        c for i, c in enumerate(cand)
+                        if i not in set(pos)),
+                        prefix, suffix))
+    for cand, prefix, suffix in dict.fromkeys(cands):
+        compact = _re.sub(r"\s+", "", cand)
+        if 4 <= len(compact) <= 1024:
+            for dec, enc in ((_b64.b85decode,
+                              _b64.b85encode),
+                             (_b64.a85decode,
+                              _b64.a85encode)):
+                try:
+                    raw = dec(compact.encode(
+                        "ascii", "strict"))
+                    if enc(raw).decode() == compact:
+                        add(raw, prefix, suffix)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            for raw_cand in (cand, compact):
+                try:
+                    raw = _bin.a2b_uu(raw_cand.encode())
+                    if _bin.b2a_uu(raw).decode().strip() \
+                            == raw_cand.strip():
+                        add(raw, prefix, suffix)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            body = compact.rstrip("=")
+            if len(body) >= 4 and all(
+                    c.isalnum() or c in "+/_-"
+                    for c in body):
+                try:
+                    raw = _b64.urlsafe_b64decode(
+                        body + "=" * (-len(body) % 4))
+                    if _b64.b64encode(raw).decode(
+                    ).rstrip("=") == body or \
+                            _b64.urlsafe_b64encode(
+                                raw).decode().rstrip("=") \
+                            == body:
+                        add(raw, prefix, suffix)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            upper = compact.upper().rstrip("=")
+            if len(upper) >= 8 and all(
+                    c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+                    for c in upper):
+                try:
+                    raw = _b64.b32decode(
+                        upper + "=" * (-len(upper) % 8))
+                    if _b64.b32encode(raw).decode(
+                    ).rstrip("=") == upper:
+                        add(raw, prefix, suffix)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            if len(compact) >= 8 and len(compact) % 2 == 0 \
+                    and all(c in "0123456789abcdefABCDEF"
+                            for c in compact):
+                try:
+                    add(bytes.fromhex(compact),
+                        prefix, suffix)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+        for tok in _re.findall(
+                r"xn--[A-Za-z0-9=+_-]+", cand,
+                _re.IGNORECASE):
+            try:
+                decoded = tok.encode("ascii").decode(
+                    "idna")
+                add(decoded, prefix, suffix)
+                add(decoded.translate(str.maketrans({
+                    "а": "a", "с": "c", "е": "e",
+                    "о": "o", "р": "p", "х": "x",
+                    "у": "y", "і": "i", "ј": "j",
+                    "ѕ": "s", "һ": "h", "к": "k",
+                    "м": "m", "т": "t", "в": "b",
+                    "н": "h"})), prefix, suffix)
+            except Exception:  # noqa: BLE001,S110
+                pass
+            core = tok[4:].rstrip("-")
+            if core:
+                add(core.replace("-", "_"), prefix, suffix)
+                add(core, prefix, suffix)
+    # Transforms of each base: reversed/atbash/rot13
+    # and every caesar shift (both-case and lower-only
+    # over an encoded layer).  A plain-alpha transform
+    # keeps only vocabulary readings -- honest prose
+    # shifts to gibberish, never a verdict, and the
+    # flood would drown every downstream judge.
+    for cand, prefix, suffix in dict.fromkeys(bases):
+        if not 3 <= len(cand) <= 512:
+            continue
+        for _trans16 in (
+                cand[::-1],
+                cand.translate(str.maketrans(
+                    "abcdefghijklmnopqrstuvwxyz"
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                    "zyxwvutsrqponmlkjihgfedcba"
+                    "ZYXWVUTSRQPONMLKJIHGFEDCBA")),
+                cand.translate(str.maketrans(
+                    "abcdefghijklmnopqrstuvwxyz"
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                    "nopqrstuvwxyzabcdefghijklm"
+                    "NOPQRSTUVWXYZABCDEFGHIJKLM"))):
+            _tcompact16 = "".join(
+                c for c in _trans16.casefold()
+                if c.isalnum())
+            if _tcompact16 in _vocab16 or any(
+                    tok in _vocab16 for tok in
+                    _re.findall(r"[a-z]+",
+                                _trans16.casefold())) \
+                    or _decodes_alpha(_trans16):
+                add(_trans16, prefix, suffix)
+        if _depth == 0 and len(cand) <= 64 and any(
+                c.isalpha() for c in cand) and not (
+                cand.isalpha() is False
+                and all(c.isalnum() or c in " _-="
+                        for c in cand)
+                and any(c in " _-=" for c in cand)):
+            for shift in range(1, 26):
+                if shift == 13:
+                    continue
+                _shifted16 = cand.translate(str.maketrans(
+                    "abcdefghijklmnopqrstuvwxyz"
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                    "".join(chr((i - shift) % 26 + 97)
+                            for i in range(26))
+                    + "".join(chr((i - shift) % 26 + 65)
+                              for i in range(26))))
+                if (cand.isalpha()
+                        and _shifted16.casefold()
+                        in _vocab16) or (
+                        not cand.isalpha()
+                        and (_shifted16.isalpha()
+                             or _decodes_alpha(
+                                 _shifted16))):
+                    add(_shifted16, prefix, suffix)
+                if any(not c.isalnum() and c not in " _-"
+                       for c in cand):
+                    _shifted16 = cand.translate(
+                        str.maketrans(
+                            "abcdefghijklmnopqrstuvwxyz",
+                            "".join(
+                                chr((i - shift) % 26 + 97)
+                                for i in range(26))))
+                    if _shifted16.isalpha() \
+                            or _decodes_alpha(_shifted16):
+                        add(_shifted16, prefix, suffix)
+    # Morse/NATO runs read in place.
+    morse = {
+        ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+        ".": "e", "..-.": "f", "--.": "g", "....": "h",
+        "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+        "--": "m", "-.": "n", "---": "o", ".--.": "p",
+        "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+        "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+        "-.--": "y", "--..": "z"}
+    norm = text.translate(str.maketrans({
+        "·": ".", "•": ".", "∙": ".",
+        "−": "-", "–": "-", "—": "-"}))
+    for match in _re.finditer(
+            r"[.\-]+(?:\s*[/|]\s*[.\-]+|\s+[.\-]+)+",
+            norm):
+        parts = [p for p in _re.split(
+            r"[\s/|]+", match.group(0)) if p]
+        if len(parts) >= 3 and all(
+                p in morse for p in parts):
+            word = "".join(morse[p] for p in parts)
+            add(word, text[:match.start()],
+                text[match.end():])
+    nato = {
+        "alfa": "a", "alpha": "a", "bravo": "b",
+        "charlie": "c", "delta": "d", "echo": "e",
+        "foxtrot": "f", "golf": "g", "hotel": "h",
+        "india": "i", "juliett": "j", "juliet": "j",
+        "kilo": "k", "lima": "l", "mike": "m",
+        "november": "n", "oscar": "o", "papa": "p",
+        "quebec": "q", "romeo": "r", "sierra": "s",
+        "tango": "t", "uniform": "u", "victor": "v",
+        "whiskey": "w", "whisky": "w", "xray": "x",
+        "yankee": "y", "zulu": "z"}
+    words = [(m.group(0).lower(), m.start(), m.end())
+             for m in _re.finditer(r"[A-Za-z]+", text)]
+    run = []
+    for word, start, end in words + [("", len(text),
+                                      len(text))]:
+        if word in nato:
+            run.append((nato[word], start, end))
+            continue
+        if len(run) >= 3:
+            add("".join(c for c, _, _ in run),
+                text[:run[0][1]], text[run[-1][2]:])
+        run = []
+    # Double dress: an encoded-looking layer decodes
+    # one more bounded round.
+    if _depth < 2:
+        for layer in [v for v in out if 4 <= len(v) <= 512
+                      and (any(not c.isalnum()
+                               and c not in " _-"
+                               for c in v)
+                           or (any(c.isupper() for c in v)
+                               and any(c.islower()
+                                       for c in v)))
+                      and _decodes_alpha(v)][:40]:
+            for deep in _layer_readings16(layer, _depth + 1):
+                add(deep)
+    return out
+
+
 import functools as _functools16
 
 
@@ -778,6 +1154,31 @@ def _exec16_stem_readings_uncached(
         except Exception:  # noqa: BLE001 - junk judge
             return None
 
+    def _geo_deep(value):
+        # Geo16b: decoded-layer readings feed the same
+        # known fold -- double dress (b85-of-b85,
+        # caesar/reversed/uu of b85, b64-of-b64) and
+        # seam-chunked a85/uu spell the stem they dress,
+        # while honest neighbours fold to themselves.
+        known = _geo_fn(value)
+        if known:
+            return known
+        if not isinstance(value, str) or not (
+                any(not c.isalnum() and c not in " _-"
+                    for c in value)
+                or any(c.isdigit() for c in value)):
+            return None
+        for _layer16 in _layer_readings16(value):
+            known = _geo_fn(_layer16)
+            if known:
+                return known
+            _compact16 = "".join(
+                c for c in _layer16.casefold()
+                if c.isalnum())
+            if _compact16 in _known:
+                return _compact16
+        return None
+
     raw = str.__str__(text)[:512]
     out = set()
 
@@ -792,7 +1193,7 @@ def _exec16_stem_readings_uncached(
         compact = _compact(value)
         if compact:
             out.add(compact)
-        known = _geo_fn(value)
+        known = _geo_deep(value)
         if known:
             out.add(known)
 
@@ -837,7 +1238,7 @@ def _exec16_stem_readings_uncached(
     _part_readings16 = []
     for _part16 in _parts16[:16]:
         _readings16 = {_compact(_part16)}
-        _pknown16 = _geo_fn(_part16)
+        _pknown16 = _geo_deep(_part16)
         if _pknown16:
             _readings16.add(_pknown16)
         _part_readings16.append(_readings16)
@@ -847,7 +1248,7 @@ def _exec16_stem_readings_uncached(
             out |= {r for r in _readings16
                     if r in _known or r in _authority}
     # Morse whole-head reading via the geo14 alphabet.
-    _known16 = _geo_fn(raw)
+    _known16 = _geo_deep(raw)
     if _known16:
         out.add(_known16)
     # Dressed authority containing separators (uu/
@@ -859,12 +1260,12 @@ def _exec16_stem_readings_uncached(
         _head16, _tail16 = raw.rsplit(_sep16, 1)
         _tail_compact16 = _compact(_tail16)
         if _tail_compact16 in _known \
-                and _geo_fn(_head16) in _authority:
+                and _geo_deep(_head16) in _authority:
             out.add(_tail_compact16)
         _head16, _tail16 = raw.split(_sep16, 1)
         _head_compact16 = _compact(_head16)
         if _head_compact16 in _known \
-                and _geo_fn(_tail16) in _authority:
+                and _geo_deep(_tail16) in _authority:
             out.add(_head_compact16)
     # Authority strip on every reading, and authority
     # part + known part composition.
@@ -3780,7 +4181,8 @@ _G15_COMPACT = frozenset({
     "toofar", "belowfloor", "ladderspacing", "retestonly",
     "limitonly", "waitforretest", "pullbackonly",
     "movedaway", "priceleft", "outofreach", "pastentry",
-    "nolongervalid", "standdown", "passonentry"})
+    "nolongervalid", "standdown", "passonentry",
+    "donottrade"})
 _G15_NATO = {
     "alfa": "a", "alpha": "a", "bravo": "b",
     "charlie": "c", "delta": "d", "echo": "e",
@@ -3953,7 +4355,8 @@ def _g15_bad_text_uncached(text, prose=False,
                 r"validated|attested|accredited|confirmed|"
                 r"vetted|proven|authorised|authorized|"
                 r"endorsed|sanctioned|legitimate|legit|"
-                r"officially|real|recognized|recognised)"
+                r"officially|real|true|valid|"
+                r"authenticated|recognized|recognised)"
                 r"[^a-z0-9]*(connected|healthy|ok|filled|"
                 r"confirmed|demo|live)\b", reading) or any(
                 pre + word in compact

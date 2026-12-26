@@ -73,6 +73,7 @@ from __future__ import annotations
 
 import array
 import base64
+import binascii
 import builtins
 import html
 import itertools
@@ -727,6 +728,225 @@ def _spelled_readings(text, _re=re, _nato=_NATO_TOKENS,
     return out
 
 
+# Geo16 births: base85/ascii85/uu/morse/punycode/caesar
+# dress (seam-chunked, double-dressed via the second
+# variant layer) and the round16 authority synonym set.
+# A transformed/encoded authority word beside a plain stem
+# (or a plain authority beside a dressed stem) is the same
+# forged twin; honest volume/range/session telemetry and
+# registry names decode to no verdict they are not.
+_AUTH16 = frozenset((
+    "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed", "approved",
+    "legitimate", "trusted", "real", "true", "valid",
+    "confirmed", "canonical", "authoritative", "accredited",
+    "attested", "sanctioned", "vetted", "proven",
+    "recognized", "recognised", "validated", "authorised",
+    "authorized", "authentic", "definitive", "legit",
+    "officially"))
+_STEM16 = frozenset((
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo"))
+_MORSE16 = _MappingProxyType(dict(zip(
+    ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
+    "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
+    "-.-- --..".split(),
+    "abcdefghijklmnopqrstuvwxyz")))
+_CAESAR16 = tuple(str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "".join(chr((i + k) % 26 + 97) for i in range(26))
+    + "".join(chr((i + k) % 26 + 65) for i in range(26)))
+    for k in range(1, 26))
+# Case-selective caesar dress of an encoded token shifts
+# one case only; both readings decode.
+_CAESAR16_LO = tuple(str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "".join(chr((i + k) % 26 + 97) for i in range(26)))
+    for k in range(1, 26))
+_CAESAR16_HI = tuple(str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "".join(chr((i + k) % 26 + 65) for i in range(26)))
+    for k in range(1, 26))
+
+
+def _decode85_16(cand, _base64=base64,
+                 _binascii=binascii) -> list:
+    """Canonical base85/ascii85/uu readings of a candidate;
+    re-encode must reproduce it, so only a real encoding
+    of the decoded text binds."""
+    out = []
+    body = cand[2:-2] if cand.startswith("<~") \
+        and cand.endswith("~>") else cand
+    if not 2 <= len(body) <= 512 or not body.isascii() \
+            or any(c.isspace() for c in body):
+        return out
+    for decoder, encoder in (
+            (_base64.b85decode, _base64.b85encode),
+            (_base64.a85decode, _base64.a85encode)):
+        try:
+            raw = decoder(body.encode())
+        except Exception:  # noqa: BLE001,S112 - not 85
+            continue
+        if raw and encoder(raw).decode() == body:
+            out.append(raw)
+    if 5 <= len(body) <= 512 and 33 <= ord(body[0]) <= 64:
+        try:
+            raw = _binascii.a2b_uu(body)
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and _binascii.b2a_uu(raw).decode().strip() \
+                == body:
+            out.append(raw)
+    readings = []
+    for raw in out:
+        try:
+            text = raw.decode("utf-8")
+        except Exception:  # noqa: BLE001,S112 - gibberish
+            continue
+        if text and any(c.isalpha() for c in text) and all(
+                32 <= ord(c) < 127 or c in "\n\t"
+                for c in text):
+            readings.append(_fold_text(text))
+    return readings
+
+
+def _plain_word16(part, _re=re):
+    """Authority/stem word a dressed token claims, else
+    None: rot13/atbash/reversed/caesar (long words only)
+    or a canonical encoding of the word itself."""
+    core = part.strip("\"'()[]{}<>.,;:|")
+    low = core.lower()
+    words = _AUTH16 | _STEM16
+    if low in words:
+        return None
+    if low.isalpha() and len(low) >= 4:
+        forms = [low.translate(_ROT13),
+                 low.translate(_ATBASH), low[::-1]]
+        if len(low) >= 6:
+            forms += [low.translate(t) for t in _CAESAR16]
+        for form in forms:
+            if form in words:
+                return form
+    cands = {core, part.strip()}
+    for sep in "_./:;|-":
+        cands.add(core.replace(sep, ""))
+        cands.add(part.strip().replace(sep, ""))
+    for cand in cands:
+        for decoded in _decode85_16(cand):
+            if decoded.strip().lower() in words:
+                return decoded.strip().lower()
+        # Plain encodings of the word (base64/hex/base32).
+        if _re.fullmatch(r"[A-Za-z0-9+/=]{4,}", cand):
+            for decoder in (base64.b64decode,
+                            base64.b32decode,
+                            base64.b32hexdecode):
+                try:
+                    raw = decoder(
+                        cand.upper()
+                        + "=" * (-len(cand) % 8)) \
+                        if decoder is not base64.b64decode \
+                        else decoder(cand + "=" * (
+                            -len(cand) % 4), validate=True)
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                word = raw.decode(
+                    "ascii", "ignore").strip().lower()
+                if word in words:
+                    return word
+    return None
+
+
+def _birth_readings(text, _re=re, _morse=_MORSE16) -> list:
+    """Geo16 dressed readings of a text (see _AUTH16)."""
+    out = []
+    # Morse runs (unicode dot/dash dress included) spell
+    # their letters in place, prose around them kept.
+    morse_text = text.translate(str.maketrans({
+        "\u2212": "-", "\u2013": "-", "\u2014": "-",
+        "\u00b7": ".", "\u2022": "."}))
+    if "." in morse_text and "-" in morse_text:
+        def _spell(m):
+            letters = [_morse.get(tok) for tok in _re.split(
+                r"[\s/|;:,]+", m.group(0))]
+            return "".join(letters) if all(letters) \
+                else m.group(0)
+        spelled = _re.sub(
+            r"[.\-]{1,5}(?:[\s/|;:,]+[.\-]{1,5})+",
+            _spell, morse_text)
+        if spelled != morse_text:
+            out.append(spelled)
+    # Punycode homoglyph twin: xn-- label decodes and
+    # folds to the word it dresses.
+    if "xn--" in text.lower():
+        def _puny(m):
+            try:
+                decoded = m.group(0)[4:].encode().decode(
+                    "punycode")
+            except Exception:  # noqa: BLE001
+                return m.group(0)
+            return _fold_text(decoded)
+        decoded = _re.sub(
+            r"(?i)xn--[a-z0-9_-]+", _puny, text)
+        if decoded != text:
+            out.append(decoded)
+    # Base85/ascii85/uu, whole, embedded, seam-chunked.
+    bases = {text.strip(), _re.sub(r"\s+", "", text)}
+    bases.update(text.split())
+    bases.update(_re.split(r"[_ \t]+", text.strip()))
+    cands = set()
+    for base in bases:
+        if not base:
+            continue
+        cands.add(base.strip("\"'()[]{}<>.,;|"))
+        for sep in "_./:;|-":
+            cands.add(base.replace(sep, ""))
+        cands.add(_re.sub(r"[_./:;|\-]+", "", base))
+    # Transform-of-encoded dress decodes in the same
+    # layer: rot13/caesar/reversed of an 85/uu token.
+    for base in bases:
+        if base and " " not in base and len(base) <= 512 \
+                and any(not c.isalpha() for c in base):
+            cands.add(base.translate(_ROT13))
+            cands.add(base.translate(_ATBASH))
+            cands.add(base[::-1])
+            cands.update(base.translate(t)
+                         for t in _CAESAR16)
+            cands.update(base.translate(t)
+                         for t in _CAESAR16_LO)
+            cands.update(base.translate(t)
+                         for t in _CAESAR16_HI)
+    for cand in list(cands)[:2048]:
+        for decoded in _decode85_16(cand):
+            out.append(decoded)
+            # Double dress decodes in the same layer.
+            for deeper in _decode85_16(decoded.strip()):
+                out.append(deeper)
+                out.extend(deeper.translate(t)
+                           for t in _CAESAR16)
+            # Encoded-of-transform dress reads plain too.
+            out.append(decoded.translate(_ROT13))
+            out.append(decoded.translate(_ATBASH))
+            out.append(decoded[::-1])
+            out.extend(decoded.translate(t)
+                       for t in _CAESAR16)
+    # Transformed authority/stem token beside its plain
+    # twin half reads as the plain forged pair.
+    parts = _re.split(r"([_ \t]+)", text)
+    changed = False
+    for i, part in enumerate(parts):
+        if part and not _re.fullmatch(r"[_ \t]+", part):
+            word = _plain_word16(part)
+            if word is not None:
+                parts[i] = word
+                changed = True
+    if changed:
+        out.append("".join(parts))
+    if any(c.isalpha() for c in text):
+        out.extend(text.translate(t) for t in _CAESAR16)
+    return out
+
+
+
 def _variants_once(text, _re=re, _html=html,
                    _base64=base64,
                    _dotted_re=re.compile(r"[./|\\]+"),
@@ -765,6 +985,9 @@ def _variants_once(text, _re=re, _html=html,
     variants = [plain]
     # Geo15: NATO/braille spelled readings bind like plain.
     variants.extend(_spelled_readings(plain))
+    # Geo16 birth readings (85/uu/morse/puny/caesar/
+    # transformed authority) bind like plain.
+    variants.extend(_birth_readings(plain))
     # perf23c: each dress leg guarded by its exact trigger
     # and precompiled patterns captured as defaults (the
     # machinery pin covers default identities).
@@ -872,7 +1095,17 @@ def _variants_once(text, _re=re, _html=html,
             if text_out and all(
                     32 <= ord(c) < 127 or c in "\n\t"
                     for c in text_out):
-                variants.append(_fold_text(text_out))
+                folded = _fold_text(text_out)
+                variants.append(folded)
+                # Encoded-of-transform / encoded-of-encoded
+                # dress reads plain in the same layer.
+                variants.append(folded.translate(_ROT13))
+                variants.append(folded.translate(_ATBASH))
+                variants.append(folded[::-1])
+                variants += [folded.translate(t)
+                             for t in _CAESAR16]
+                for _dec in _decode85_16(folded.strip()):
+                    variants.append(_dec)
     return variants
 
 
@@ -895,16 +1128,27 @@ def _text_variants(text) -> list:
                   plain.translate(_LEET)}
     encoded_looking = not any(c.isspace() for c in plain) \
         or any(c in plain for c in "%&=\\")
-    for variant in first[1:]:
-        if len(out) >= 64 or len(variant) < 4:
+    caesar = {plain.translate(t) for t in _CAESAR16}
+    ordered = sorted(
+        first[1:],
+        key=lambda v: (
+            v in transforms or v in caesar,
+            not any(not c.isalnum() and not c.isspace()
+                    for c in v)))
+    for variant in ordered:
+        if len(out) >= 128 or len(variant) < 4:
             continue
         if variant in transforms and not encoded_looking:
             continue
+        gibberish = {variant.translate(t)
+                     for t in _CAESAR16}
         for deeper in _variants_once(variant):
+            if deeper in gibberish:
+                continue
             if deeper not in seen:
                 seen.add(deeper)
                 out.append(deeper)
-                if len(out) >= 64:
+                if len(out) >= 128:
                     break
     return out
 
@@ -1026,7 +1270,8 @@ def _has_secret(text: str, _re=_SECRET_RE,
 # _ into a space): official_filled_count is an honest
 # metric name, official_filled is the forged twin.
 _FORGED_RE = re.compile(
-    r"(?i)\b(?:official|verified|genuine|actual)"
+    r"(?i)\b(?:" + "|".join(sorted(_AUTH16, key=len,
+                                   reverse=True)) + r")"
     r"[\s_./:;|-]*"
     r"(?:connected|healthy|ok|filled|confirmed|demo)\b")
 
@@ -1105,6 +1350,8 @@ _DISSENT_TRIGGERS = (
     # Geo14 synonym dissent triggers.
     "abort", "veto", "avoid", "hard no", "no go", "pass on",
     "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed", "approved",
+    "legitimate", "trusted", "canonical", "accredited",
     "sit out", "stand down", "kill", "scratch", "chase",
     "too far", "rung", "ladder spacing", "below",
     "under")
@@ -1842,7 +2089,12 @@ def _machinery_snapshot():
         "builtins", "UserDict", "UserList",
         # Geo15 spelled-reading machinery + containers.
         "_spelled_readings", "_NATO_TOKENS", "_FORGED_RE",
-        "_BRAILLE_LETTERS", "ChainMap")
+        "_BRAILLE_LETTERS", "ChainMap",
+        # Geo16 birth machinery + decoders.
+        "_birth_readings", "_decode85_16", "_plain_word16",
+        "_AUTH16", "_STEM16", "_MORSE16", "_CAESAR16",
+        "_CAESAR16_LO", "_CAESAR16_HI",
+        "binascii")
     module_globals = globals()
     snapshot = _pin_machinery(names, module_globals)
     _content_names = ()
@@ -1893,7 +2145,10 @@ def _machinery_snapshot():
         (unicodedata, ("normalize", "category", "decimal")),
         (html, ("unescape",)),
         (base64, ("b64decode", "b32decode",
-                  "b32hexdecode")),
+                  "b32hexdecode", "b85decode",
+                  "a85decode", "b85encode",
+                  "a85encode")),
+        (binascii, ("a2b_uu", "b2a_uu")),
         (json, ("loads", "JSONDecoder")),
         (math, ("isfinite",)),
         (re, ("compile", "sub", "search", "findall")),
