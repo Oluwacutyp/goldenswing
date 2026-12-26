@@ -1089,8 +1089,12 @@ def _config_num(v, default: float) -> float | None:
     refusing Decimal — see _plain_num)."""
     candidates = _config_candidates(v)
     if len(candidates) > 1 or candidates[0] is not v:
+        # Risk16b: container dress only tightens — a plain
+        # looser value inside dict/ChainMap/proxy governed
+        # looser, bypassing the tighter-only dress rule.
         parsed = [_config_num(c, default) for c in candidates]
-        parsed = [p for p in parsed if p is not None]
+        parsed = [p for p in parsed
+                  if p is not None and 0 < p <= default]
         return min(parsed) if parsed else None
     plain = _plain_num(v)
     if plain is not None:
@@ -1153,9 +1157,11 @@ def _config_count(v, default: int):
     Non-integral / negative counts stay unreadable."""
     candidates = _config_candidates(v)
     if len(candidates) > 1 or candidates[0] is not v:
+        # Risk16b: container dress only tightens (see num).
         parsed = [_config_count(c, default)
                   for c in candidates]
-        parsed = [p for p in parsed if p is not None]
+        parsed = [p for p in parsed
+                  if p is not None and 0 < p <= default]
         return min(parsed) if parsed else None
     count = _count_value(v)
     if count is not None:
@@ -1916,7 +1922,11 @@ def _norm_vocab(v, _homo=dict(_HOMOGLYPHS)) -> str:  # noqa: B006 - captured cop
 # "=" / "+" included (risk14a): an intermediate base64
 # layer carries padding, and rejecting it stopped the
 # quadruple-encoding decode one layer short.
-_DECODED_KEY_RE = re.compile(r"[\w _.\-/%#&;\\+=]+")
+# Risk16a: an intermediate base85/ascii85/uu layer carries
+# ! $ * < > ? @ ^ ` { | } ~ — rejecting it stopped double
+# dress one decode short.  Only ever matched against the
+# critical vocabulary downstream, so widening fails closed.
+_DECODED_KEY_RE = re.compile(r"[\w _.\-/%#&;\\+=!$*<=>?@^`{|}~:]+")
 
 
 def _decoded_key_text(raw: bytes,
@@ -1969,7 +1979,7 @@ _EXEC16_CAESAR = tuple(
     for shift in range(1, 26))
 
 
-def _exec16_variants(text, _light=False):
+def _exec16_variants(text, _light=False, _depth=0):
     """Decoded readings of round16 dress, bounded."""
     import base64 as _b64
     import binascii as _bin
@@ -2173,6 +2183,30 @@ def _exec16_variants(text, _light=False):
             c.isalpha() for c in text):
         for _table16 in _EXEC16_CAESAR:
             add(text.translate(_table16))
+        # Risk16a: lower-only caesar over an encoded layer
+        # (Xno!0Wq= for b85 halted) — uppercase untouched.
+        if any(not c.isalnum() and c not in " _-"
+               for c in text):
+            for _shift16 in range(1, 26):
+                add(text.translate(str.maketrans(
+                    "abcdefghijklmnopqrstuvwxyz",
+                    "".join(chr((i - _shift16) % 26 + 97)
+                            for i in range(26)))))
+    # Risk16a double dress: a decoded layer that is itself
+    # encoded (b85-of-b85, caesar/reversed b85) decodes one
+    # more bounded round; readings only bind dissent/secret
+    # vocabulary downstream.
+    if _depth < 2:
+        for _layer16 in [v for v in out if any(
+                not c.isalnum() and c not in " _-"
+                for c in v)][:80]:
+            if 4 <= len(_layer16) <= 512 and any(
+                    not c.isalnum() and c not in " _-"
+                    for c in _layer16):
+                for _deep16 in _exec16_variants(
+                        _layer16, _light=True,
+                        _depth=_depth + 1):
+                    add(_deep16)
     return out
 
 
@@ -2437,15 +2471,24 @@ def _key_text_variants(
     frontier = [key]
     # Exec16c round16 births seed the same bounded BFS.
     _seeded16 = 0
-    for _variant16 in _exec16_variants(key):
-        if _variant16 not in seen \
-                and len(_variant16) <= 256:
+    _seed_order16 = sorted(
+        _exec16_variants(key),
+        key=lambda v: (any(not c.isalnum() and c not in " _-"
+                           for c in v), len(v)))
+    for _variant16 in _seed_order16:
+        if _variant16 in seen or len(_variant16) > 256:
+            continue
+        # Risk16a: final readings always count; symbol
+        # layers count only when seeded, else the caesar
+        # flood spends the seen cap before decoding.
+        if all(c.isalnum() or c in " _-"
+               for c in _variant16):
             seen.add(_variant16)
-            if _seeded16 < 8 and all(
-                    c.isalnum() or c in " _-"
-                    for c in _variant16):
-                frontier.append(_variant16)
-                _seeded16 += 1
+        if _seeded16 < 16 and all(
+                c.isprintable() for c in _variant16):
+            seen.add(_variant16)
+            frontier.append(_variant16)
+            _seeded16 += 1
     # Depth 4 (risk14a): quadruple-encoded keys/phrases
     # stopped one decode short of the critical vocabulary.
     for _ in range(4):
@@ -2667,14 +2710,41 @@ def _key_text_variants(
                     decoded = None
                 if decoded:
                     candidates.append(decoded)
+            # Risk16a: seam-joined b85/a85 layer decodes in
+            # this iteration (colon/semicolon chunked ascii85
+            # waited a frontier round the cap never reached).
+            _seam16 = re.sub(r"[\s\/.:;|]+", "", text)
+            if _seam16 != compact and 4 <= len(_seam16) <= 64:
+                for _dec16 in (base64.b85decode,
+                               base64.a85decode):
+                    try:
+                        _decoded16 = _decoded_key_text(
+                            _dec16(_seam16))
+                    except ValueError:
+                        _decoded16 = None
+                    if _decoded16:
+                        candidates.append(_decoded16)
+            # Risk16a: round16 births compose inside the BFS
+            # too (ascii85 seam-chunked, uu-of-base85).
+            candidates.extend(
+                _v16 for _v16 in _exec16_variants(
+                    text, _light=True)[:16]
+                if all(c.isalnum() or c in " _-"
+                       for c in _v16))
             for cand in candidates:
                 if cand not in seen and len(cand) <= 256:
                     seen.add(cand)
                     nxt.append(cand)
-            if len(seen) > 48:
+            # Risk16a: caesar/double-dress seed readings
+            # legitimately exceed the old 48 cap before the
+            # decoding frontier runs.
+            if len(seen) > 96:
                 return seen
         if not nxt:
             break
+        # Risk16a: short encoded layers decode before the
+        # caesar-reading flood spends the seen cap.
+        nxt.sort(key=lambda t: (len(t) > 32, len(t)))
         frontier = nxt
     return seen
 
