@@ -95,15 +95,31 @@ from .governance import (
     _stored_seq15,
     _variants15,
 )
-from .labels import HORIZONS, build_labels_for_horizon, spec_for
+from .labels import (
+    HORIZONS,
+    _auth_stem16,
+    _birth_plains16,
+    _compact16,
+    _dissent16,
+    _honest16,
+    _nested_dissent16,
+    _plains16,
+    _secret16,
+    _secret_label16,
+    _whole_identities16,
+    build_labels_for_horizon,
+    spec_for,
+)
 
 
 def _respells_field(key, known) -> bool:
     """A key that respells a known field without being it —
     NFKC, homoglyph, leet, and encoded spellings alike
     (round9, shared with the governance gate check)."""
-    return type(key) is str and key not in known and _key_matches(
-        key, {metric_norm(k) for k in known})
+    return type(key) is str and key not in known and (
+        _key_matches(key, {metric_norm(k) for k in known})
+        or bool(_whole_identities16(key) & {
+            _compact16(k) for k in known}))
 
 
 def _phrase_dissent(value) -> bool:
@@ -118,6 +134,13 @@ def _phrase_dissent(value) -> bool:
     wider _dissent_shaped (secret beside PASS facts blocks
     promotion); a FAIL / blocked / shadow-only phrase here
     still dissents."""
+    if type(value) is str and _dissent16(value, {
+            "down", "dn", "up", "fail", "blocked",
+            "future", "bias", "label", "target",
+            "outcome", "shadow", "halted", "direction",
+            "long", "short", "bullish", "bearish",
+            "southbound", "northbound"}):
+        return True
     return _dissent_phrase_shaped(value)
 
 
@@ -127,7 +150,11 @@ def _nested_phrase_dissent(value, known_norm, depth=0) -> bool:
     wrapper still dissent, a secret-shaped leaf is redacted,
     never dissent."""
     return _nested_dissent(value, known_norm, depth,
-                           _phrase_only=True)
+                           _phrase_only=True) or (
+        depth == 0 and type(value) is not str
+        and _nested_dissent16(value, {
+            "down", "dn", "fail", "blocked", "future",
+            "bias", "label", "target", "outcome"}))
 
 
 # Direction dressed dissent (round14): a bias/lean/side/
@@ -156,8 +183,12 @@ def _alnum_norm(text) -> str:
 
 
 def _direction_key(key) -> bool:
-    if type(key) is not str or _honest_key(key):
+    if type(key) is not str or _honest_key(key) \
+            or _honest16(key):
         return False
+    if _auth_stem16(key) or _secret_label16(key) or (
+            _whole_identities16(key) & _DIRECTION_NORMS):
+        return True
     if _alnum_norm(key) in _DIRECTION_NORMS:
         return True
     if any(_alnum_norm(v) in _DIRECTION_NORMS
@@ -181,7 +212,10 @@ def _direction_value(value, depth=0) -> bool:
     if depth > 4:
         return True
     if type(value) is str:
-        if _forged15(value):
+        if _forged15(value) or _dissent16(value, {
+                "down", "dn", "up", "fail", "blocked",
+                "future", "bias", "direction", "label",
+                "target", "outcome"}):
             return True
         if any(_alnum_norm(v) in _DIRECTION_NORMS
                for v in text_variants(value)
@@ -199,7 +233,8 @@ def _direction_value(value, depth=0) -> bool:
         if _duplicate_dissent15(items):
             return True
         return any(
-            (_direction_key(k) or _forged15(k))
+            (_direction_key(k) or _forged15(k)
+             or _auth_stem16(k) or _secret_label16(k))
             and _map_items15(v) is None
             or _direction_value(v, depth + 1)
             for k, v in items)
@@ -247,6 +282,13 @@ def _dressed_horizon(key) -> int | None:
         return _HORIZON_WORDS[norm]
     if norm.isdigit() and int(norm) in HORIZONS:
         return int(norm)
+    # Exact birth identity first: transform neighbours of
+    # a dressed horizon (a85 "1,J" -> caesar neighbours)
+    # must not state a different registered clock.
+    exact = {_compact16(x) for x in _birth_plains16(plain)} & {
+        str(h) for h in HORIZONS}
+    if exact:
+        return int(min(exact, key=int))
     for variant in text_variants(plain) | _variants15(plain):
         vnorm = _alnum_norm(variant)
         if vnorm in _HORIZON_WORDS:
@@ -255,6 +297,13 @@ def _dressed_horizon(key) -> int | None:
             return _HORIZON_TAGS[vnorm]
         if vnorm.isdigit() and int(vnorm) in HORIZONS:
             return int(vnorm)
+    # Birth dress (round16): a base85/uu/morse/punycode/
+    # caesar/NATO/braille/double-dressed registered
+    # horizon beside the canonical key is the same clock.
+    birth = _whole_identities16(plain) & {
+        str(h) for h in HORIZONS}
+    if len(birth) == 1:
+        return int(min(birth, key=int))
     # Short hex dress ("3234" = "24") the token decoder's
     # length floor dropped.
     text = plain.strip()
@@ -286,7 +335,9 @@ def _block_dissent(block, known) -> bool:
         if _credential_key(key) or _forged15(key) \
                 or _phrase_dissent(key) \
                 or _respells_field(key, known) \
-                or _direction_key(key):
+                or _direction_key(key) \
+                or _auth_stem16(key) \
+                or _secret_label16(key):
             return True
         if _honest_key(key) and _map_items15(value) is None \
                 and _stored_seq15(value) is None:
@@ -377,6 +428,14 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
     # unscored, identical duplicates are one statement.
     statements: dict[int, list] = {}
     dressed: set[int] = set()
+    poison_all = any(
+        type(key) is str and _canon_horizon(key) is None
+        and _dressed_horizon(key) is None and (
+            _auth_stem16(key) or _secret_label16(key)
+            or _dissent16(key, {
+                "down", "fail", "blocked", "future",
+                "bias", "direction"}))
+        for key, _pair in horizon_items)
     for key, pair in horizon_items:
         # Registered horizons under canonical keys only:
         # alias keys ("024"/24.9/999) minted extra magnitude
@@ -394,7 +453,7 @@ def magnitude_block(horizons: dict) -> dict[str, dict[str, Any]]:
         statements.setdefault(horizon, [])
     for horizon, pairs in statements.items():
         key = horizon
-        if horizon in dressed or not pairs:
+        if horizon in dressed or not pairs or poison_all:
             out[str(key)] = {
                 "move_pressure": None, "lean": None,
                 "conviction": None, "side": None}
@@ -924,6 +983,33 @@ class CalibrationBook:
         seen_raw = _stored_seq15(seen_value)
         canonical_seen = []
         for s in seen_raw or []:
+            if type(s) is str and not (
+                    s.count("|") == 1
+                    and s.split("|")[0].isdigit()
+                    and len(s.split("|")[0]) >= 10
+                    and s.split("|")[1].isdigit()
+                    and int(s.split("|")[1]) in HORIZONS):
+                # Birth-dressed seen identity is the same
+                # resolved bar (round16 dedupe).
+                for plain in sorted(_birth_plains16(s)) \
+                        + sorted(_plains16(s)):
+                    if plain.isdigit() and len(plain) >= 12:
+                        # NATO/morse digit spelling drops
+                        # the "|" seam: bar digits then the
+                        # registered horizon digits.
+                        for cut in ((2,) if len(plain) == 21
+                                    else (3, 2)):
+                            if int(plain[-cut:]) in HORIZONS:
+                                plain = (f"{plain[:-cut]}|"
+                                         f"{plain[-cut:]}")
+                                break
+                    bar_p, sep, hor_p = plain.partition("|")
+                    if sep and bar_p.isdigit() \
+                            and hor_p.isdigit() \
+                            and int(hor_p) in HORIZONS \
+                            and len(bar_p) >= 10:
+                        s = plain
+                        break
             if type(s) is not str or s.count("|") != 1:
                 continue
             bar_s, horizon_s = s.split("|")
@@ -1081,6 +1167,19 @@ class CalibrationBook:
         # Revalidate: data mutated post-construction is as
         # untrusted as persisted data.
         self.data = CalibrationBook(self.data).data
+        if _block_dissent(record, (
+                "bar_time", "horizons", "resolved", "type",
+                "outlook", "magnitude", "close",
+                "generated_at")):
+            return 0
+        for key, _value in (_map_items15(resolution_in)
+                            or []):
+            if key != "void" and _canon_horizon(key) is None \
+                    and _dressed_horizon(key) is None and (
+                        _auth_stem16(key)
+                        or _secret_label16(key)
+                        or _respells_field(key, ("void",))):
+                return 0
         horizons = _stored_map15(record.get("horizons")) or {}
         # Void is a statement too (round8): a horizon stated
         # both resolved and void is contradictory evidence
@@ -1384,10 +1483,11 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                  "tradable", "go_live", "live_ok",
                  "live_trading",
                  "production_ready", "ready_to_trade")
-        if _honest_key(key):
+        if _honest_key(key) or _honest16(key):
             return False
         return key in known or _forged15(key) \
-            or _respells_field(key, known)
+            or _respells_field(key, known) \
+            or _auth_stem16(key) or _secret_label16(key)
 
     def _claim_shaped(value) -> bool:
         # A plain-English live claim riding in a note
@@ -1397,7 +1497,10 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         # "gate passed, go live" note is the claim.
         if not isinstance(value, str):
             return False
-        if _forged15(value):
+        if _forged15(value) or _auth_stem16(value) or (
+                _dissent16(value, {
+                    "live", "liveallowed", "gatepassed",
+                    "golive", "approved", "withinband"})):
             return True
         if any(_alnum_norm(v) in (
                 "live", "liveallowed", "gatepassed",
@@ -1437,7 +1540,8 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         if not texts:
             return False
         for text in texts + ["".join(texts), " ".join(texts)]:
-            if _secret_shaped(text) or _bare_secret15(text):
+            if _secret_shaped(text) or _bare_secret15(text) \
+                    or _secret16(text):
                 return True
             for variant in text_variants(text) \
                     | _variants15(text):
@@ -1473,6 +1577,14 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
         Both statements drop / poison — never one wins."""
         identities: dict = {}
         dresses: dict = {}
+        key_list = [k for k in keys if type(k) is str]
+        for k in key_list:
+            for ident in _whole_identities16(k):
+                for other in key_list:
+                    if other != k and ident == _compact16(other):
+                        identities.setdefault(
+                            ("birth", ident), []).extend(
+                                [k, other])
         for k in keys:
             if type(k) is not str:
                 continue
@@ -1769,7 +1881,8 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
                     return True
                 return any(
                     _credential_key(k) or _secret_shaped(k)
-                    or _forged15(k)
+                    or _forged15(k) or _auth_stem16(k)
+                    or _secret_label16(k)
                     or _gate_poisoned(v, depth + 1)
                     for k, v in value.items())
             if isinstance(value, list):
@@ -1779,8 +1892,11 @@ def load_state(path: Path) -> tuple[dict[str, Any], bool]:
             # detail) is honest evidence; encoded dissent
             # and any secret/claim tail is dress.
             return _secret_shaped(value) \
+                or _secret16(value) \
                 or _claim_shaped(value) or (
-                    _dissent_phrase_shaped(value)
+                    (_dissent_phrase_shaped(value)
+                     or _dissent16(value, {
+                         "down", "fail", "blocked"}))
                     and not (isinstance(value, str)
                              and _DISSENT_RE.search(
                                  fold_text(value))))

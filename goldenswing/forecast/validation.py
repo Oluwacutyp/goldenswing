@@ -133,7 +133,16 @@ from .governance import (
     _stored_seq15,
     _variants15,
 )
-from .labels import HORIZONS
+from .labels import (
+    HORIZONS,
+    _auth_stem16,
+    _dissent16,
+    _nested_dissent16,
+    _plains16,
+    _secret16,
+    _secret_label16,
+    _whole_identities16,
+)
 from .outlook import INTERVAL_COVERAGE, TRAINED_METHOD, tag_for
 from .trained import direction_class
 
@@ -219,7 +228,7 @@ def _key_norms_cached(key: str):
     leet = {"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
             "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
             "€": "e", "+": "t", "!": "i", "|": "l"}
-    out = set()
+    out = set(_whole_identities16(key))
     for cand in candidates:
         norm = _fold_text(cand).casefold()
         norm = "".join(confusable.get(ch, leet.get(ch, ch))
@@ -275,6 +284,7 @@ def _synonym_extra(block, known=()) -> bool:
         not (type(k) is str and k in known)
         and (bool(_key_norms(k) & _SYNONYM_NORMS)
              or _forged15(k)
+             or _auth_stem16(k) or _secret_label16(k)
              or _compact15(k) in ("pass", "pwd"))
         for k, _v in items)
 
@@ -457,9 +467,14 @@ def read_journal(path: str | Path) -> tuple[list[dict], int]:
             if key in out:
                 raise ValueError(f"duplicate key {key!r}")
             if _forged15(key) or _compact15(key) in (
-                    "pass", "pwd") or (
+                    "pass", "pwd") or _auth_stem16(key) \
+                    or _secret_label16(key) or (
+                    type(key) is str and _dissent16(key, {
+                        "down", "fail", "blocked",
+                        "future", "bias"})) or (
                     type(value) is str
-                    and _bare_secret15(value)):
+                    and (_bare_secret15(value)
+                         or _secret16(value))):
                 raise ValueError(
                     f"forged/credential key {key!r}")
             # Dressed twins in one object (round14): a
@@ -696,7 +711,11 @@ def _respelled_in(block: dict, known: set) -> bool:
                 and _stored_seq15(value) is None:
             if _dissent_shaped(value) or _nested_dissent(
                     value, known_norm) \
-                    or _direction_value(value):
+                    or _direction_value(value) \
+                    or _nested_dissent16(value, {
+                        "down", "fail", "blocked",
+                        "future", "bias", "label",
+                        "target", "outcome"}):
                 return True
             continue
         if _respelled_key(key, known) \
@@ -705,7 +724,10 @@ def _respelled_in(block: dict, known: set) -> bool:
         # Container/custom-object dress (round13) reads
         # through the nested walk, never dropped.
         if _nested_dissent(value, known_norm) \
-                or _direction_value(value):
+                or _direction_value(value) \
+                or _nested_dissent16(value, {
+                    "down", "fail", "blocked", "future",
+                    "bias", "label", "target", "outcome"}):
             return True
     return False
 
@@ -755,6 +777,26 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
     order: list = []
     n_forecast = 0
     n_with_outlook = 0
+    # Birth-dressed type/bar identity twins (round16): a
+    # contradictory copy in dress poisons the plain bar
+    # it twins, never scores as a second bar.
+    _poison_bars = set()
+    for _row in records:
+        if _row is None:
+            continue
+        _type = stored_str(_row.get("type"))
+        _bar = stored_str(_row.get("bar_time")) or ""
+        if _type is not None and _type not in (
+                "forecast", "forecast_reconciliation") \
+                and _whole_identities16(_type) & {
+                    "forecast", "forecastreconciliation"}:
+            _poison_bars.add(_bar_key(_bar))
+        if _bar:
+            for _plain in _plains16(_bar):
+                if _plain != _bar and _bar_key(_plain)[0] \
+                        == "ts":
+                    _poison_bars.add(_bar_key(_plain))
+                    _poison_bars.add(_bar_key(_bar))
     for row, row_raw in zip(records, records_raw):
         if row is None or stored_str(row.get("type")) != "forecast":
             continue
@@ -765,7 +807,7 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
             continue
         bar = stored_str(row.get("bar_time")) or ""
         key = _bar_key(bar)
-        if not bar or key in forecasts:
+        if not bar or key in forecasts or key in _poison_bars:
             continue  # registration dedupe precedent: first wins
         forecasts[key] = (row, row_raw)
         order.append(key)
@@ -967,6 +1009,14 @@ def build_scored_rows(records: list[dict]) -> tuple[list[dict],
                     {"side", "fav", "adv", "fav_mult", "adv_mult"}):
                 barriers = {}
             direction = stored_str(ho.get("direction"))
+            if direction is not None and direction not in (
+                    "UP", "DOWN") and _dissent16(direction, {
+                        "up", "down", "dn", "bias"}):
+                # Birth-dressed direction beside the ranks
+                # is the direction it spells, never the
+                # dominant rank read instead (round16).
+                n_unresolved += 1
+                continue
             eff = None
             if direction in ("UP", "DOWN"):
                 eff = direction.lower()

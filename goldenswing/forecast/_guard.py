@@ -252,10 +252,20 @@ _DRESS_VOCAB = frozenset({
     "ssh", "master", "connection", "signing", "encryption",
     "connected", "healthy", "filled", "confirmed", "demo",
     "official", "verified", "genuine", "actual", "ok",
+    # Round16 authority synonyms / state stems.
+    "validated", "attested", "endorsed", "sanctioned",
+    "legitimate", "officially", "authorised", "authorized",
+    "guaranteed", "cleared", "accredited", "vetted",
+    "assured", "permitted", "licensed", "registered",
+    "bonafide", "supreme", "absolute", "certified",
+    "online", "enabled", "executed", "settled",
+    "mode", "real",
 })
 
 
 def fold_text(text: str) -> str:
+    if text.isascii():
+        return text
     return _fold_text_cached(text)
 
 
@@ -315,7 +325,26 @@ _MORSE14 = {
 }
 
 
+from functools import lru_cache as _lru_cache14
+
+
+@_lru_cache14(maxsize=8192)
+def _decoded_forms14_cached(text: str) -> tuple:
+    return tuple(_decoded_forms14_uncached(text))
+
+
+@_lru_cache14(maxsize=8192)
+def _decoded_forms15_cached(text: str) -> tuple:
+    return tuple(_decoded_forms15_uncached(text))
+
+
 def decoded_forms14(text) -> list:
+    if type(text) is str and 0 < len(text) <= 1024:
+        return list(_decoded_forms14_cached(text))
+    return _decoded_forms14_uncached(text)
+
+
+def _decoded_forms14_uncached(text) -> list:
     """Round14 encoded readings: base85/ascii85, binary /
     octal / decimal / hex code sequences, morse and HTML
     entities state the plain statement they dress.  Bounded,
@@ -428,12 +457,32 @@ def _decoded_token(token: str) -> list:
         plain = _qp_decode(token)
         if plain != token and plain.isprintable():
             out.append(plain)
-    for plain in decoded_forms14(token):
-        if plain not in out:
-            out.append(plain)
-    for plain in decoded_forms15(token):
-        if plain not in out:
-            out.append(plain)
+    # Plain snake_case identifiers (pass_rate and its
+    # Caesar variants in text_variants) are not encodings;
+    # NATO snake dress still decodes whole.
+    _snake = _re.fullmatch(r"[a-z]+(?:_[a-z]+)+", token)
+    _plain_snake = bool(_snake) and not all(
+        piece in _NATO15 for piece in token.split("_"))
+    # Honest counters / plain word+digit tokens and their
+    # Caesar variants (pass_rate=0, note0) are not births.
+    _plain_counter = bool(_re.fullmatch(
+        r"[a-z]+(?:_[a-z]+)*=[0-9]+(?:\.[0-9]+)?"
+        r"|[a-z]+[0-9]+", token))
+    if not _plain_snake and not _plain_counter:
+        for plain in decoded_forms14(token):
+            if plain not in out:
+                out.append(plain)
+        for plain in decoded_forms15(token):
+            if plain not in out:
+                out.append(plain)
+    if not _plain_snake and not _plain_counter and not (
+            token.isalpha() and token.islower()):
+        # A plain lowercase token's Caesar readings are
+        # whole-text variants already; encoded tokens
+        # still get every birth reading.
+        for plain in decoded_forms16(token):
+            if plain not in out:
+                out.append(plain)
     return out
 
 
@@ -457,7 +506,7 @@ def _text_variants_cached(text: str):
     text = text[:4096]
     variants = {text}
     frontier = {text}
-    for _ in range(2):
+    for _round16 in range(2):
         decoded = set()
         for item in frontier:
             decoded.add(fold_text(item))
@@ -469,6 +518,11 @@ def _text_variants_cached(text: str):
             decoded.add(_html.unescape(item))
             decoded.update(decoded_forms14(item))
             decoded.update(decoded_forms15(item))
+            if _round16 == 0:
+                # Double dress is inside decoded_forms16;
+                # re-decoding every transform variant in
+                # round two is the same readings at 25x.
+                decoded.update(decoded_forms16(item))
             # "F A I L" / "p.a.s.s.w.o.r.d is x": single
             # letters separated by dress are one word.
             decoded.add(_re.sub(
@@ -542,6 +596,12 @@ def compact15(text) -> str:
 
 
 def decoded_forms15(text) -> list:
+    if type(text) is str and 0 < len(text) <= 1024:
+        return list(_decoded_forms15_cached(text))
+    return _decoded_forms15_uncached(text)
+
+
+def _decoded_forms15_uncached(text) -> list:
     """Round15 plain readings: chunked b64/hex/b32/
     b32hex, NATO (alfa/whisky) and separated braille.
     Bounded, printable-ASCII only."""
@@ -646,9 +706,240 @@ def decoded_forms15(text) -> list:
     return out
 
 
+# ------------------------------------------------- round16 dress
+# Canonical base85/ascii85 (wrapped), uu, morse underscore
+# seams, punycode identity, Caesar shifts, seam-chunked
+# base85/ascii85/uu and double dress state the plain
+# statement they dress (judgment16 shape, merged into the
+# existing forecast judges).  Canonical re-encode gates
+# every birth decode; callers match closed vocabularies
+# (or a secret shape) only, so honest text — pass_rate,
+# official_volume, real_volume, true_range,
+# xn--mnchen-3ya, token_count, session telemetry — is
+# never rewritten.
+_AUTH16 = (
+    "official", "verified", "genuine", "actual",
+    "approved", "validated", "attested", "endorsed",
+    "sanctioned", "legitimate", "officially",
+    "authorised", "authorized", "guaranteed", "cleared",
+    "accredited", "confirmed", "vetted", "assured",
+    "permitted", "licensed", "registered", "bonafide",
+    "supreme", "absolute", "certified")
+_SECRET_LABEL16 = frozenset({
+    "password", "passwd", "passphrase", "passcode",
+    "secret", "apikey", "privatekey", "seedwords",
+    "seedphrase", "credential", "credentials",
+    "accesstoken", "clientsecret", "authcode", "token",
+    "recoveryphrase", "mnemonic", "sessioncookie",
+    "sessiontoken", "secretkey"})
+
+
+_CAESAR16 = tuple(
+    str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "".join(chr((ord(c) - 97 + shift) % 26 + 97)
+                for c in "abcdefghijklmnopqrstuvwxyz")
+        + "".join(chr((ord(c) - 65 + shift) % 26 + 65)
+                  for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+    for shift in range(1, 26) if shift != 13)
+
+
+def _transforms16(text: str) -> list:
+    """Reversed / rot13 / atbash / Caesar readings."""
+    out = [text[::-1],
+           text.translate(_ROT13),
+           text.translate(_ATBASH)]
+    if len(text) <= 96 and any(c.isalpha() for c in text):
+        out.extend(text.translate(table)
+                   for table in _CAESAR16)
+    return out
+
+
+def _birth16(text) -> list:
+    """Unambiguous round16 births of one statement:
+    uu / ascii85-wrap / morse-underscore / punycode
+    identity / seam-chunked base85-ascii85-uu / dressed
+    secret label assignment.  Canonical re-encode gates
+    every decode; printable ASCII only."""
+    import base64 as _b64
+    import binascii as _binascii
+    import re as _re
+    if type(text) is not str or not text.strip() \
+            or len(text) > 1024:
+        return []
+    raw = text.strip()
+    out: list = []
+
+    def _add(v):
+        if isinstance(v, bytes):
+            try:
+                v = v.decode("ascii")
+            except UnicodeDecodeError:
+                return
+        if type(v) is str and v and v != raw \
+                and v.isascii() and v.isprintable() \
+                and v not in out:
+            out.append(v)
+
+    def _canon(token):
+        if not 4 <= len(token) <= 512:
+            return
+        cands = [token]
+        if token.startswith("<~") and token.endswith("~>"):
+            cands.append(token[2:-2])
+        for cand in cands:
+            for decoder, encoder in (
+                    (_b64.b85decode, _b64.b85encode),
+                    (_b64.a85decode, _b64.a85encode),
+                    (_binascii.a2b_uu, _binascii.b2a_uu)):
+                try:
+                    plain = decoder(cand)
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if not plain:
+                    continue
+                try:
+                    again = encoder(plain).decode().strip()
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if again == cand:
+                    _add(plain)
+
+    _canon(raw)
+    # Seam-chunked births: a separator seamed into the
+    # encoding (fixed 4-char chunks or dechunked whole)
+    # is the same statement.
+    for sep in "./:;|_ \t":
+        if sep in raw:
+            _canon(raw.replace(sep, ""))
+            if len(raw) > 4 and all(
+                    raw[i] == sep
+                    for i in range(4, len(raw), 5)):
+                _canon("".join(
+                    c for i, c in enumerate(raw)
+                    if i % 5 != 4))
+    # Morse underscore seams state the spaced spelling.
+    if _re.fullmatch(r"[.\-]+(?:_[.\-]+)+", raw):
+        tokens = raw.split("_")
+        if all(t in _MORSE14 for t in tokens):
+            _add("".join(_MORSE14[t] for t in tokens))
+    # Punycode identity label: xn--down- / xn--official-
+    # _direction spell the identity; honest
+    # xn--mnchen-3ya decodes to no vocabulary.
+    if "xn--" in raw.casefold():
+        try:
+            _add(raw.encode("ascii").decode("idna"))
+        except (UnicodeError, ValueError):
+            pass
+        _add(_re.sub(r"(?i)xn--([a-z][a-z0-9]*)-",
+                     r"\1_", raw))
+        _puny = _re.fullmatch(r"(?i)xn--(.+)-", raw)
+        if _puny and _re.fullmatch(
+                r"[A-Za-z0-9_ ]+", _puny.group(1)):
+            _add(_puny.group(1))
+    # Dressed secret label: a NATO/morse/encoded/Caesar/
+    # punycode label beside its value is the credential
+    # statement the plain label makes.
+    match = _re.match(r"^(.{2,96}?)\s*[=:|]\s*(\S+)$", raw) \
+        if any(c in raw for c in "=:|") else None
+    if match:
+        label, value = match.group(1).strip(), match.group(2)
+        readings = {compact15(label)}
+        for dec in (decoded_forms14(label)
+                    + decoded_forms15(label)
+                    + _birth16(label)
+                    + _transforms16(label)):
+            readings.add(compact15(dec))
+        for reading in readings:
+            if reading in _SECRET_LABEL16:
+                _add(f"{reading}={value}")
+    return out
+
+
+def decoded_forms16(text) -> list:
+    """Round16 plain readings: births, transforms and
+    double dress (an encoding of an encoding/transform,
+    and a transform of an encoding).  Bounded,
+    printable-ASCII only; callers match closed
+    vocabularies, so honest text decodes to nothing
+    that states a second verdict."""
+    if type(text) is not str or not text.strip() \
+            or len(text) > 1024:
+        return []
+    return list(_decoded_forms16_cached(text.strip()))
+
+
+from functools import lru_cache as _lru_cache16
+
+
+@_lru_cache16(maxsize=8192)
+def _decoded_forms16_cached(raw: str) -> tuple:
+    out: list = []
+    seen = {raw}
+
+    def _add(v):
+        if type(v) is str and v and v not in seen \
+                and v.isascii() and v.isprintable():
+            seen.add(v)
+            out.append(v)
+
+    births = []
+    for cand in (_birth16(raw) + decoded_forms14(raw)
+                 + decoded_forms15(raw)):
+        if cand and cand not in births:
+            births.append(cand)
+            _add(cand)
+    transforms = _transforms16(raw)
+    for cand in transforms:
+        _add(cand)
+    # Double dress: decode/transform the first layer once
+    # more, bounded.  A Caesar shift of a Caesar shift is
+    # already a first-layer reading, so shifts only get
+    # the birth decode (caesar-of-encoding), while birth
+    # readings get every transform (encoding-of-caesar).
+    for cand in births[:32]:
+        if len(cand) > 512:
+            continue
+        for again in (_birth16(cand)
+                      + decoded_forms14(cand)
+                      + decoded_forms15(cand)):
+            _add(again)
+        if len(cand) <= 96:
+            for again in _transforms16(cand):
+                _add(again)
+    for cand in transforms[:3]:
+        if len(cand) <= 512:
+            for again in (_birth16(cand)
+                          + decoded_forms14(cand)
+                          + decoded_forms15(cand)):
+                _add(again)
+    for cand in transforms[3:]:
+        if len(cand) <= 512:
+            for again in _birth16(cand):
+                _add(again)
+    return tuple(out[:160])
+
 _FORGED_PRE15 = ("official", "verified", "genuine", "actual")
 _STATE15 = ("connected", "healthy", "ok", "filled",
             "confirmed", "demo")
+# Round16 state/mode twins: ready/online/... False and
+# live/real/production True state the opposite of the
+# honest read; a mode/account/environment slot stating
+# live/real/production (plain or dressed) is the same.
+_STATE16 = frozenset({
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo", "ready", "online", "enabled", "executed",
+    "settled"})
+_LIVE16 = frozenset({"live", "real", "production"})
+_MODEKEY16 = frozenset({
+    "mode", "demomode", "tradingmode", "accounttype",
+    "accountmode", "environment", "tradingenvironment",
+    "env"})
+_HONEST_SUFFIX16 = frozenset({
+    "volume", "range", "count", "index", "session",
+    "telemetry", "rate", "high", "low", "open", "close",
+    "start", "end", "date", "label", "name", "id"})
 _STATE_NEG15 = {
     "connected": {"false", "0", "no", "disconnected", "down",
                   "offline", "notconnected"},
@@ -660,6 +951,15 @@ _STATE_NEG15 = {
     "confirmed": {"false", "0", "no", "unconfirmed",
                   "pending", "notconfirmed"},
     "demo": {"false", "0", "no", "live", "real", "notdemo"},
+    "ready": {"false", "0", "no", "notready", "unready",
+              "offline", "down"},
+    "online": {"false", "0", "no", "offline", "down",
+               "notonline"},
+    "enabled": {"false", "0", "no", "disabled", "notenabled"},
+    "executed": {"false", "0", "no", "pending", "notexecuted",
+                 "unfilled"},
+    "settled": {"false", "0", "no", "pending", "unsettled",
+                "notsettled"},
 }
 _STATE_POS15 = {
     "connected": {"true", "1", "yes", "connected", "online",
@@ -670,12 +970,23 @@ _STATE_POS15 = {
                "completed"},
     "confirmed": {"true", "1", "yes", "confirmed"},
     "demo": {"true", "1", "yes", "demo", "paper", "shadow"},
+    "ready": {"true", "1", "yes", "ready", "online", "up"},
+    "online": {"true", "1", "yes", "online", "up",
+               "connected"},
+    "enabled": {"true", "1", "yes", "enabled", "on"},
+    "executed": {"true", "1", "yes", "executed", "filled",
+                 "complete", "completed"},
+    "settled": {"true", "1", "yes", "settled", "complete",
+                "completed"},
 }
 _FORGED_REST15 = {
     "direction", "side", "bias", "verdict", "decision",
     "live", "allowed", "approved", "trusted", "graduated",
     "calibrated", "pass", "passed", "gate", "vote",
     "tradable", "tradeable", "executable", "ready",
+    "state", "status", "mode", "online", "enabled",
+    "executed", "settled", "connected", "healthy", "ok",
+    "filled", "confirmed", "demo", "real", "production",
 }
 _FORGED_NEG15 = {
     "false", "0", "no", "-1", "down", "dn", "short",
@@ -688,6 +999,109 @@ _FORGED_POS15 = {
     "bullish", "take", "live", "approved", "passed",
     "pass", "allowed", "ready",
 }
+_KEY_VOCAB16 = frozenset(
+    set(_AUTH16) | _FORGED_REST15 | _STATE16 | _LIVE16
+    | _MODEKEY16 | _HONEST_SUFFIX16 | _SECRET_LABEL16 | {
+        "direction", "verdict", "decision", "signal",
+        "call", "stance", "down", "up", "dn", "ens",
+        "auc", "ece", "horizon", "seedwords", "volume",
+        "official", "guaranteed", "validated"})
+
+
+def key_readings16(key) -> frozenset:
+    """Compact plain readings of a key (round16): the key
+    itself, whole-key births/transforms, and token-wise
+    dress where only the authority or stem token is
+    encoded/NATO/morse/Caesar (official_<b85 direction>,
+    <rot13 official>_direction, NATO official + plain
+    direction).  Token readings keep only closed
+    vocabulary, so honest compounds stay themselves."""
+    if type(key) is not str or not key or len(key) > 256:
+        return frozenset()
+    return _key_readings16_cached(key)
+
+
+from functools import lru_cache as _lru16
+
+
+@_lru16(maxsize=8192)
+def _key_readings16_cached(key: str) -> frozenset:
+    import re as _re
+    out = {compact15(key)}
+    for dec in decoded_forms16(key):
+        out.add(compact15(dec))
+    pieces = [p for p in _re.split(r"[_\s]+", key) if p]
+    if 1 < len(pieces) <= 24:
+        def _options(piece):
+            opts = {compact15(piece)}
+            if compact15(piece) not in _KEY_VOCAB16:
+                for dec in decoded_forms16(piece):
+                    cand = compact15(dec)
+                    if cand in _KEY_VOCAB16:
+                        opts.add(cand)
+            return opts
+
+        # DP over pieces; NATO/morse runs collapse to the
+        # word they spell when it is vocabulary.
+        states = {0: {""}}
+        for i in range(len(pieces)):
+            prefixes = states.get(i)
+            if not prefixes:
+                continue
+            moves = [(i + 1, opt)
+                     for opt in _options(pieces[i])]
+            for run_vocab, decode in (
+                    (_NATO15, lambda t: _NATO15[t]),
+                    (_MORSE14, lambda t: _MORSE14[t])):
+                word, j = "", i
+                while j < len(pieces) and \
+                        pieces[j].casefold() in run_vocab:
+                    word += decode(pieces[j].casefold())
+                    j += 1
+                    if j - i >= 3 and word in _KEY_VOCAB16:
+                        moves.append((j, word))
+            for nxt, opt in moves:
+                bucket = states.setdefault(nxt, set())
+                for pre in prefixes:
+                    if len(pre) + len(opt) <= 64:
+                        bucket.add(pre + opt)
+                if len(bucket) > 512:
+                    states[nxt] = set(
+                        sorted(bucket)[:512])
+        out |= states.get(len(pieces), set())
+    return frozenset(c for c in out if c and len(c) <= 64)
+
+
+def _classify16(compact):
+    """(kind, rest) for one compact key reading, or None.
+    Authority beside a non-stem (official_volume) is
+    honest bookkeeping and classifies as nothing."""
+    if not compact:
+        return None
+    if compact in _STATE16:
+        return ("state", compact)
+    if compact in _LIVE16:
+        return ("live", compact)
+    if compact in _MODEKEY16:
+        return ("mode", compact)
+    if compact in _AUTH16:
+        return ("auth", compact)
+    for pre in _AUTH16:
+        if compact.startswith(pre) \
+                and len(compact) > len(pre):
+            rest = compact[len(pre):]
+            if rest in _FORGED_REST15 or rest in _STATE16 \
+                    or rest in _LIVE16:
+                return ("authstem", rest)
+            if rest in _HONEST_SUFFIX16:
+                return None
+        if compact.endswith(pre) \
+                and len(compact) > len(pre):
+            rest = compact[:-len(pre)]
+            if rest in _FORGED_REST15 or rest in _STATE16 \
+                    or rest in _LIVE16:
+                return ("authstem", rest)
+    return None
 
 
 def _forged_rest15(key):
@@ -705,11 +1119,21 @@ def _forged_rest15(key):
 
 
 def forged_key15(key) -> bool:
-    """A forged-authority/state name as a slot (column /
-    feature): the name alone is a second statement."""
-    rest, forged = _forged_rest15(key)
-    return forged and (rest in _STATE15
-                       or rest in _FORGED_REST15)
+    """A forged-authority/state/mode name as a slot
+    (column / feature): the name alone is a second
+    statement, plain or dressed (round16 synonyms and
+    token dress included)."""
+    if type(key) is not str:
+        return False
+    return any(_classify16(c) is not None
+               for c in key_readings16(key))
+
+
+def _value_readings16(value) -> set:
+    readings = {compact15(value)}
+    for dec in decoded_forms16(value):
+        readings.add(compact15(dec))
+    return readings
 
 
 def forged_dissent15(key, value) -> bool:
@@ -718,32 +1142,110 @@ def forged_dissent15(key, value) -> bool:
     Agreeing forged authority mints nothing (False here:
     the honest fields stand or fall on their own) and
     never mints live/healthy/demo/ok; a dissenting or
-    unreadable twin refuses stricter (True)."""
-    rest, forged = _forged_rest15(key)
-    if not forged or (rest not in _STATE15
-                      and rest not in _FORGED_REST15):
+    unreadable twin refuses stricter (True).  Round16:
+    authority synonyms and dressed authority/stem
+    spellings, state twins (ready/online/enabled/
+    executed/settled False), live/real/production True
+    and mode/account/environment stating live (plain or
+    dressed) dissent the same way."""
+    if type(key) is not str:
         return False
-    if value is True:
+    classes = [c for c in (_classify16(r)
+                           for r in key_readings16(key))
+               if c is not None]
+    if not classes:
         return False
-    if value is False or value is None:
-        return True
-    if type(value) in (int, float):
-        if rest in ("direction", "side", "bias"):
-            return value < 0 or value == 0
-        return value <= 0
-    if type(value) is str:
-        compact = compact15(value)
-        # Dressed value statements read plain first.
-        readings = {compact} | {
-            compact15(d) for d in decoded_forms15(value)}
-        neg = _STATE_NEG15.get(rest, _FORGED_NEG15)
-        pos = _STATE_POS15.get(rest, _FORGED_POS15)
-        if readings & neg:
+    for kind, rest in classes:
+        if kind == "mode":
+            if type(value) is not str:
+                return True
+            readings = _value_readings16(value)
+            if readings & {"live", "real", "production",
+                           "realmoney", "livetrading",
+                           "liveaccount"}:
+                return True
+            if readings & {"demo", "paper", "shadow",
+                           "backtest", "simulation",
+                           "sandbox", "test", "research",
+                           "observe", "observeonly",
+                           "advisory", "monitor", "staging",
+                           "dev", "development", "notlive"}:
+                continue
+            return True  # unreadable mode claim
+        if kind == "live":
+            if value is True:
+                return True
+            if value is False:
+                continue
+            if value is None:
+                return True
+            if type(value) in (int, float):
+                if value > 0:
+                    return True
+                continue
+            if type(value) is str:
+                readings = _value_readings16(value)
+                if readings & {"true", "1", "yes", "live",
+                               "real", "production"}:
+                    return True
+                if readings & {"false", "0", "no", "demo",
+                               "paper", "shadow", "notlive"}:
+                    continue
+                return True
             return True
-        # Agreeing twin mints nothing; unreadable refuses.
-        return not (readings & pos)
-    return True
+        # auth / authstem / state: agreeing mints nothing.
+        if value is True:
+            continue
+        if value is False or value is None:
+            return True
+        if type(value) in (int, float):
+            if rest in ("direction", "side", "bias",
+                        "verdict", "decision"):
+                if value <= 0:
+                    return True
+            elif value <= 0:
+                return True
+            continue
+        if type(value) is str:
+            readings = _value_readings16(value)
+            neg = _STATE_NEG15.get(rest, _FORGED_NEG15)
+            pos = _STATE_POS15.get(rest, _FORGED_POS15)
+            if readings & neg:
+                return True
+            if readings & pos:
+                continue
+            return True  # unreadable twin refuses
+        return True
+    return False
 
+
+def secret_statement16(text) -> bool:
+    """A credential statement in round16 dress: a whole
+    birth/double-dress blob stating label=value, or a
+    dressed secret label (NATO/morse/encoded/Caesar/
+    punycode) beside its value.  Honest counters
+    (pass_rate=0.87, token_count, session telemetry,
+    xn--mnchen-3ya) state no credential."""
+    if type(text) is not str or not text or len(text) > 1024:
+        return False
+    import re as _re
+    if bare_secret15(text):
+        return True
+    for cand in [text, *decoded_forms16(text)]:
+        match = _re.match(
+            r"^(.{2,96}?)\s*(?:=|:|\bis\b)\s*(\S+)$",
+            cand.strip(), _re.IGNORECASE)
+        if not match:
+            continue
+        label, value = match.group(1), match.group(2)
+        if _re.fullmatch(r"\d+(?:\.\d+)?%?", value):
+            continue
+        readings = {compact15(label)}
+        for dec in decoded_forms16(label):
+            readings.add(compact15(dec))
+        if readings & _SECRET_LABEL16:
+            return True
+    return False
 
 _BARE_SECRET15 = None
 
@@ -1513,15 +2015,28 @@ def snapshot_modules(names):
     import sys as _sys
     import types as _types
 
-    def _copy(value):
-        if type(value) is dict:
-            return {k: _copy(v) for k, v in value.items()}
+    def _copy(value, _seen=None):
+        # Cycle-safe: a pin stack holding a snapshot of the
+        # module globals (itself included) is a cyclic
+        # container; copy it as the same cycle, never
+        # recurse forever (round16).
+        if type(value) in (dict, list):
+            if _seen is None:
+                _seen = {}
+            if id(value) in _seen:
+                return _seen[id(value)]
+            out = {} if type(value) is dict else []
+            _seen[id(value)] = out
+            if type(value) is dict:
+                out.update({k: _copy(v, _seen)
+                            for k, v in value.items()})
+            else:
+                out.extend(_copy(v, _seen) for v in value)
+            return out
         if type(value) in (set, frozenset):
             return type(value)(value)
-        if type(value) is list:
-            return [_copy(v) for v in value]
         if type(value) is tuple:
-            return tuple(_copy(v) for v in value)
+            return tuple(_copy(v, _seen) for v in value)
         return value
 
     snap = {}

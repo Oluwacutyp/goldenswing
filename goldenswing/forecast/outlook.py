@@ -73,12 +73,15 @@ from ._guard import bare_secret15 as _bare15
 from ._guard import count as _count_g
 from ._guard import decoded_forms14 as _decoded14
 from ._guard import decoded_forms15 as _decoded15
+from ._guard import decoded_forms16 as _decoded16
 from ._guard import fin as _fin2
 from ._guard import forged_dissent15 as _forged15
+from ._guard import forged_key15 as _forged_key15
 from ._guard import frame_arrays, label01
 from ._guard import mapping_layers15 as _layers15
 from ._guard import rank100 as _rank100_g
 from ._guard import redact_bare15 as _redact_bare15
+from ._guard import secret_statement16 as _secret16
 from ._guard import stored_mapping15 as _stored_map15
 from ._guard import unit as _unit_g
 from .calibration import band_for_rank
@@ -291,7 +294,11 @@ def _fold_text(text: str) -> str:
         and not unicodedata.category(c).startswith("C"))
 
 
-def _decoded_forms(text: str) -> list[str]:
+from functools import lru_cache as _lru_cache16
+
+
+@_lru_cache16(maxsize=8192)
+def _decoded_forms(text: str) -> tuple:
     """Plain readings of an encoded token (round13): reversed,
     rot13, atbash, base64/base32, hex, quoted-printable,
     percent and literal unicode-escape dress. Bounded; only
@@ -357,9 +364,11 @@ def _decoded_forms(text: str) -> list[str]:
         _add(_plain)
     for _plain in _decoded15(raw):
         _add(_plain)
+    for _plain in _decoded16(raw):
+        _add(_plain)
     # Double-encoded dress (round14): decode the decodings
     # once more, bounded.
-    for _plain in tuple(out):
+    for _plain in tuple(out)[:32]:
         for _again in _decoded14(_plain):
             _add(_again)
         _s = "".join(c for c in _plain if not c.isspace())
@@ -369,7 +378,7 @@ def _decoded_forms(text: str) -> list[str]:
                 validate=False))
         except Exception:  # noqa: BLE001,S110
             pass
-    return out
+    return tuple(out)
 
 
 #: perf22c: ASCII compact is one translate (NFKC and the
@@ -380,6 +389,14 @@ _COMPACT_ASCII = {i: None for i in range(128)
                   if not chr(i).isalnum()}
 _COMPACT_ASCII.update({i: chr(i + 32) for i in range(65, 91)})
 _COMPACT_CACHE: dict = {}
+# Round16: cache entries are checksummed — a forged
+# entry planted in the cache (official_direction ->
+# sessionhigh, down -> up) is never served.
+_COMPACT_SEAL16 = object()
+
+
+def _compact_seal16(key: str, out: str) -> int:
+    return hash((key, out, _COMPACT_SEAL16))
 
 
 def _compact_key(key: Any) -> str:
@@ -387,8 +404,11 @@ def _compact_key(key: Any) -> str:
         return ""
     if len(key) <= 64:
         cached = _COMPACT_CACHE.get(key)
-        if cached is not None:
-            return cached
+        if type(cached) is tuple and len(cached) == 2 \
+                and type(cached[0]) is str \
+                and cached[1] == _compact_seal16(
+                    key, cached[0]):
+            return cached[0]
     if key.isascii():
         out = key.translate(_COMPACT_ASCII)
     else:
@@ -397,7 +417,7 @@ def _compact_key(key: Any) -> str:
     if len(key) <= 64:
         if len(_COMPACT_CACHE) >= 4096:
             _COMPACT_CACHE.clear()
-        _COMPACT_CACHE[key] = out
+        _COMPACT_CACHE[key] = (out, _compact_seal16(key, out))
     return out
 
 
@@ -441,7 +461,10 @@ _KNOWN_SET_CACHE: dict = {}
 
 def _known_frozen(known: Any):
     hit = _KNOWN_SET_CACHE.get(id(known))
-    if hit is not None and hit[0] is known:
+    if hit is not None and hit[0] is known \
+            and type(hit[1]) is frozenset \
+            and type(known) is tuple \
+            and hit[1] == frozenset(known):
         return hit[1]
     if type(known) is tuple and all(
             type(k) is str for k in known):
@@ -470,6 +493,35 @@ _VALUE_KEYS = {"note", "verdict", "direction", "signal",
                "bias", "lean", "call", "view", "stance"}
 
 
+def _pin_vocab16():
+    """Pin outlook vocab/caches across a callback read
+    (generator/descriptor, round16)."""
+    return (
+        set(_VALUE_DISSENT), set(_PHRASE_DISSENT),
+        set(_HONEST_COMPACT), set(_WRAPPER_COMPACT),
+        set(_VALUE_KEYS), dict(_COMPACT_CACHE),
+        dict(_KNOWN_SET_CACHE), _DISSENT_KEY_RE)
+
+
+def _restore_vocab16(pin) -> None:
+    global _DISSENT_KEY_RE
+    (value_dissent, phrase, honest, wrapper, value_keys,
+     compact_cache, known_cache, dissent_re) = pin
+    for live, saved in (
+            (_VALUE_DISSENT, value_dissent),
+            (_PHRASE_DISSENT, phrase),
+            (_HONEST_COMPACT, honest),
+            (_WRAPPER_COMPACT, wrapper),
+            (_VALUE_KEYS, value_keys)):
+        live.clear()
+        live.update(saved)
+    _COMPACT_CACHE.clear()
+    _COMPACT_CACHE.update(compact_cache)
+    _KNOWN_SET_CACHE.clear()
+    _KNOWN_SET_CACHE.update(known_cache)
+    _DISSENT_KEY_RE = dissent_re
+
+
 def _value_dissent(value: Any, depth: int = 0) -> bool:
     """A direction stated as a VALUE beside the canonical
     facts (round13): {"note": "down"}, {"verdict": "qbja"},
@@ -484,7 +536,7 @@ def _value_dissent(value: Any, depth: int = 0) -> bool:
     if type(value) is not str and isinstance(value, str):
         value = str.__str__(value)  # np.str_ stored text
     if type(value) is str:
-        if _bare15(value):
+        if _bare15(value) or _secret16(value):
             return True
         for cand in [value, *_decoded_forms(value)]:
             if _compact_key(cand) in _VALUE_DISSENT:
@@ -522,6 +574,39 @@ def _value_dissent(value: Any, depth: int = 0) -> bool:
     if value is not None and not isinstance(
             value, (list, tuple, set, frozenset, dict, str,
                     int, float, bool)) and depth == 0:
+        # Stored fields / descriptor statements (round16):
+        # a holder or property stating note=down beside the
+        # exact facts is that statement.  Vocab is pinned
+        # across the descriptor read and restored before
+        # judging, so a callback cannot clear it mid-read.
+        _pin16 = _pin_vocab16()
+        try:
+            _fields = []
+            _stored = getattr(value, "__dict__", None)
+            if type(_stored) is dict:
+                _fields.extend(list(_stored.items())[:64])
+            for _name, _attr in list(
+                    vars(type(value)).items())[:64]:
+                if isinstance(_attr, property) or (
+                        hasattr(type(_attr), "__get__")
+                        and type(_attr).__module__
+                        != "builtins"
+                        and not isinstance(
+                            _attr,
+                            (classmethod, staticmethod))):
+                    try:
+                        _fields.append(
+                            (_name, getattr(value, _name)))
+                    except Exception:  # noqa: BLE001
+                        return True
+        finally:
+            _restore_vocab16(_pin16)
+        if _fields:
+            return any(
+                _forged15(k, v) or _dissent_key(k, v)
+                or _value_dissent(v, depth + 1)
+                for k, v in _fields
+                if type(k) is str)
         # A descriptor/container stating dissent beside list
         # support: materialize once, bounded.
         try:
@@ -549,18 +634,25 @@ def _dissent_key(key: Any, value: Any = None,
     if key in (frozen if frozen is not None else known):
         return False
     compact = _compact_key(key)
-    if not compact or compact in _HONEST_COMPACT:
+    if compact in _HONEST_COMPACT:
         return False
+    if not compact:
+        # Morse/braille key dress compacts to nothing;
+        # its decoded statement still states dissent.
+        return any(
+            _compact_key(d) in _PHRASE_DISSENT
+            or _compact_key(d) in _VALUE_DISSENT
+            or _compact_key(d) in (
+                "direction", "verdict", "seedwords",
+                "seedphrase", "password", "secret")
+            for d in _decoded_forms(key)) \
+            or _value_dissent(value)
     # Round15 forged authority/state twin: dissenting
     # refuses stricter, agreeing mints nothing (and does
     # not void the honest read beside it).
     if _forged15(key, value):
         return True
-    if compact in ("connected", "healthy", "ok", "filled",
-                   "confirmed", "demo") or any(
-            compact.startswith(pre) and len(compact) > len(pre)
-            for pre in ("official", "verified", "genuine",
-                        "actual")):
+    if _forged_key15(key):
         return _value_dissent(value) if isinstance(
             value, (dict, list, tuple, set)) or type(
             value).__name__ in ("ChainMap", "mappingproxy",
@@ -593,7 +685,11 @@ def _dissent_key(key: Any, value: Any = None,
     # decoding to a dissent or known-field statement.
     for decoded in _decoded_forms(key):
         dc = _compact_key(decoded)
-        if dc in _PHRASE_DISSENT or dc in known_compacts \
+        if dc in _PHRASE_DISSENT or dc in _VALUE_DISSENT \
+                or dc in known_compacts \
+                or dc in ("direction", "verdict", "signal",
+                          "call", "stance", "seedwords",
+                          "seedphrase", "password", "secret") \
                 or _DISSENT_KEY_RE.fullmatch(dc) \
                 or dc in _WRAPPER_COMPACT:
             return True
@@ -963,7 +1059,7 @@ def _clean_text(value, limit=80) -> str:
     _secret_compact15 = ("password", "passcode", "secret",
                          "credential", "apikey", "privatekey",
                          "seedwords", "authcode")
-    for _dec15 in _decoded15(first):
+    for _dec15 in [*_decoded15(first), *_decoded16(first)]:
         _dc15 = "".join(c for c in _dec15.lower()
                         if c.isalnum())
         if any(w in _dc15 for w in _secret_compact15) or \
@@ -976,6 +1072,10 @@ def _clean_text(value, limit=80) -> str:
         for _j15 in range(
                 min(len(_toks15), _i15 + 16), _i15, -1):
             _span15 = " ".join(_toks15[_i15:_j15])
+            if "=" in _span15 and _secret16(_span15):
+                _toks15[_i15:_j15] = ["[redacted]"]
+                _hit15 = True
+                break
             for _dec15 in _decoded15(_span15):
                 _dc15 = "".join(c for c in _dec15.lower()
                                 if c.isalnum())
@@ -1040,7 +1140,7 @@ def _clean_text(value, limit=80) -> str:
         if _skip_tail:
             continue
         _bare = _tok.strip(".,;:()[]{}")
-        _hit = False
+        _hit = _secret16(_bare)
         _keyword_only = False
         for _dec in _decoded_forms(_bare):
             _dc = "".join(c for c in _dec.lower()
@@ -1067,7 +1167,7 @@ def _clean_text(value, limit=80) -> str:
 
     first = _re.sub(
         r"(?i)\b(pin[\s\-_]bar|session[\s\-_]"
-        r"(?:high|low|open|close|range|opening\w*)"
+        r"(?:high|low|open|close|range|telemetry|opening\w*)"
         r"|token[\s\-_]count|fencing[\s\-_]token"
         r"|sweep[\s\-_]index|planned[\s\-_]targets?)\b",
         _protect, first)
@@ -1603,9 +1703,10 @@ def _clean_stamp(v):
     import re as _re0
     if _re0.fullmatch(r"session_[a-z0-9_]+", v):
         return v
-    if _bare15(v):
+    if _bare15(v) or _secret16(v):
         return None
-    for _dec in [*_decoded_forms(v), *_decoded15(v)]:
+    for _dec in [*_decoded_forms(v), *_decoded15(v),
+                 *_decoded16(v)]:
         _dc = "".join(c for c in _dec.lower() if c.isalnum())
         if any(w in _dc for w in (
                 "password", "passcode", "secret", "credential",
@@ -2109,7 +2210,11 @@ def build_outlook(*, ranks: dict, close: float | None,
     ranks = ranks or {}
     # Generator samples materialize once (round10); stored
     # sample items only.
-    samples = _snapshot_samples(samples)
+    _pin16 = _pin_vocab16()
+    try:
+        samples = _snapshot_samples(samples)
+    finally:
+        _restore_vocab16(_pin16)
     model_version = _clean_stamp(model_version)
     feature_set = _clean_stamp(feature_set)
     created_invalid = created not in (None, "") \

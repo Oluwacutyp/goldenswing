@@ -52,6 +52,12 @@ from .governance import (
     _nested_dissent,
     _variants15,
 )
+from .labels import (
+    _auth_stem16,
+    _dissent16,
+    _nested_dissent16,
+    _secret_label16,
+)
 
 INITIAL_TRAIN = 5000   # bars before the first test block
 STEP = 500             # test block size / retrain cadence
@@ -159,12 +165,18 @@ def make_folds(n: int, label_known: np.ndarray, horizon: int,
             and not isinstance(label_known, np.ndarray) \
             and type(label_known) is not pd.Series \
             and label_known is not None:
+        import sys as _sys
+        _snap = snapshot_modules([
+            name for name in _sys.modules
+            if name.startswith("goldenswing.forecast")])
         try:
             label_known = list(label_known)
         except TypeError:
             raise ValueError(
                 "make_folds: label_known is not a stored "
                 "bool/0-1 mask") from None
+        finally:
+            restore_modules(_snap)
     snap = stored_list(label_known)
     if snap is not None:
         known = _known_from_items(snap)
@@ -285,11 +297,19 @@ def run_walk_forward(X: pd.DataFrame, labels: pd.DataFrame,
     for _frame in (X, labels):
         _attrs = getattr(_frame, "attrs", None)
         if _attrs and (_nested_dissent(_attrs, set())
-                       or _direction_value(_attrs)):
+                       or _direction_value(_attrs)
+                       or _nested_dissent16(_attrs, {
+                           "down", "fail", "blocked",
+                           "future", "bias", "label",
+                           "target", "outcome"})):
             raise ValueError(
                 "run_walk_forward: frame attrs state dissent")
     for _c in X.columns:
         if _forged15(_c) or _credential_key(_c) \
+                or _auth_stem16(_c) or _secret_label16(_c) \
+                or _dissent16(_c, {
+                    "down", "fail", "blocked", "future",
+                    "bias", "label", "target", "outcome"}) \
                 or _compact15(_c) in ("pass", "pwd") \
                 or any(_compact15(v) in (
                     "down", "fail", "blocked", "future",

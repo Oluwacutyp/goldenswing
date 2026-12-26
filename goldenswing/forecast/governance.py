@@ -35,10 +35,14 @@ from fractions import Fraction
 import numpy as np
 
 from ._guard import count as _count_exact
+from ._guard import decoded_forms16 as _decoded16
 from ._guard import fin as _fin
 from ._guard import fold_text as _fold_text
+from ._guard import forged_dissent15 as _forged_dissent16
+from ._guard import key_readings16 as _key_readings16
 from ._guard import metric_norm as _metric_norm
 from ._guard import pos_int as _pos_int
+from ._guard import secret_statement16 as _secret16
 from ._guard import stored_dict as _stored_dict
 from ._guard import stored_int as _stored_int
 from ._guard import stored_list as _stored_list
@@ -234,12 +238,37 @@ _BRAILLE15 = {v: k for k, v in _BRAILLE15.items()}
 _NATO_WORDS15 = tuple(sorted(_NATO15, key=len, reverse=True))
 _BRAILLE15["⠀"] = " "
 _BRAILLE_NUM15 = chr(0x283c)
-_AUTH_PRE15 = ("official", "verified", "genuine", "actual")
+_AUTH_PRE15 = (
+    "official", "verified", "genuine", "actual",
+    # Round16 authority synonyms beside a stem state the
+    # same forged authority; beside a non-stem
+    # (official_volume) they are honest bookkeeping.
+    "approved", "validated", "attested", "endorsed",
+    "sanctioned", "legitimate", "officially",
+    "authorised", "authorized", "guaranteed", "cleared",
+    "accredited", "confirmed", "vetted", "assured",
+    "permitted", "licensed", "registered", "bonafide",
+    "supreme", "absolute", "certified")
 _AUTH_SUF15 = (
     "connected", "healthy", "ok", "filled", "confirmed",
     "demo", "live", "liveallowed", "calibrated", "pass",
     "passed", "withinband", "ready", "approved", "valid",
-    "win", "winner", "verdict", "demoonly", "healthyok")
+    "win", "winner", "verdict", "demoonly", "healthyok",
+    "direction", "side", "bias", "decision", "state",
+    "status", "allowed", "online", "enabled", "executed",
+    "settled", "real", "production", "mode")
+_AUTH_PRE16_FROZEN = _AUTH_PRE15
+_AUTH_SUF16_FROZEN = _AUTH_SUF15
+_AUTH_PRE_SET16 = frozenset(_AUTH_PRE15)
+_AUTH_SUF_SET16 = frozenset(_AUTH_SUF15)
+_AUTH_STEM_COMPACTS16 = frozenset(
+    {pre + suf for pre in _AUTH_PRE15
+     for suf in _AUTH_SUF15}
+    | {suf + pre for pre in _AUTH_PRE15
+       for suf in _AUTH_SUF15}
+    | {pre + suf + tail for pre in _AUTH_PRE15
+       for suf in _AUTH_SUF15
+       for tail in ("true", "yes", "status", "value")})
 _BARE15_RE = re.compile(
     r"(?i)\b(?:pass|pwd)(?![a-z])"
     r"(?:\s*(?:is|:|=)\s*\S+"
@@ -483,12 +512,24 @@ def _variants15_uncached(text) -> set:
         return out
     frontier = {text}
     seen = {text}
-    for _ in range(2):
+    for _round16 in range(2):
         nxt = set()
         for item in frontier:
             nxt.update(_chunked_plains15(item))
             nxt.update(_nato_plains15(item))
             nxt.update(_braille_plains15(item))
+            if _round16:
+                continue
+            # Round16 births/double dress in one pass;
+            # re-decoding every transform variant in
+            # round two is the same readings at 25x.
+            nxt.update(_decoded16(item))
+            for tok in re.findall(r"\S+", item):
+                if tok.isalpha() and tok.islower():
+                    continue  # plain word: whole-text dress
+                for plain in _decoded16(tok):
+                    nxt.add(plain)
+                    nxt.add(item.replace(tok, plain))
             # Chunked token inside a plain sentence.
             for tok in re.findall(r"\S+", item):
                 for plain in _chunked_plains15(tok):
@@ -526,21 +567,19 @@ def _forged15_uncached(text) -> bool:
     actual_volume, verified_range) are not claims."""
     if type(text) is not str or not text:
         return False
+    if len(text) <= 96:
+        for reading in _key_readings16(text):
+            if reading in _AUTH_STEM_COMPACTS16:
+                return True
     for cand in {text} | _variants15(text):
         compact = _compact15(cand)
         tokens = re.findall(
             r"[a-z]+", _fold_text(cand).lower())
-        for pre in _AUTH_PRE15:
-            for suf in _AUTH_SUF15:
-                if compact in (
-                        pre + suf, suf + pre,
-                        pre + suf + "true",
-                        pre + suf + "yes",
-                        pre + suf + "status",
-                        pre + suf + "value"):
-                    return True
-        if any(a in _AUTH_PRE15 and b in _AUTH_SUF15
-               or b in _AUTH_PRE15 and a in _AUTH_SUF15
+        if compact in _AUTH_STEM_COMPACTS16:
+            return True
+        if any(a in _AUTH_PRE_SET16 and b in _AUTH_SUF_SET16
+               or b in _AUTH_PRE_SET16
+               and a in _AUTH_SUF_SET16
                for a, b in _itertools15.pairwise(tokens)):
             return True
     return False
@@ -775,7 +814,7 @@ def _secret_shaped_uncached(value) -> bool:
     verbatim (round9)."""
     if type(value) is not str:
         return False
-    if _bare_secret15(value):
+    if _bare_secret15(value) or _secret16(value):
         return True
     for _cand in {value} | _variants15(value):
         if re.search(
@@ -1209,7 +1248,7 @@ def _key_candidates_cached(key: str):
     import html as _html
     from urllib.parse import unquote
 
-    texts = {key} | _variants15(key)
+    texts = {key} | _variants15(key) | set(_decoded16(key))
     frontier = {key}
     for _ in range(2):
         decoded = set()
@@ -1495,7 +1534,9 @@ def _credential_key_uncached(key) -> bool:
                 "pass", "pwd", "password", "passwd",
                 "passphrase", "apikey", "secret",
                 "credential", "privatekey", "accesskey",
-                "sessioncookie", "sessiontoken"):
+                "sessioncookie", "sessiontoken",
+                "seedwords", "seedphrase", "authcode",
+                "mnemonic", "recoveryphrase"):
             return True
     folded = _fold_text(key).lower()
     tokens = [t for t in re.split(r"[^a-z0-9]+", folded) if t]
@@ -1579,7 +1620,8 @@ def _nested_dissent(value, known_norm, depth=0,
             return True
         for key, item in map_items:
             if type(key) is str and (
-                    _credential_key(key) or _forged15(key)):
+                    _credential_key(key) or _forged15(key)
+                    or _forged_dissent16(key, item)):
                 return True
             if _honest_key(key) and _map_items15(item) is None \
                     and _stored_seq15(item) is None:
@@ -1827,7 +1869,8 @@ def _respelled(measured_in: dict, known: set) -> str | None:
         # Round7: tab/dot/trailing-space/camelCase/bytes/
         # tuple respellings normalize to the same metric.
         # Round9: homoglyph/leet/encoded spellings too.
-        if _credential_key(key) or _forged15(key) or (
+        if _credential_key(key) or _forged15(key) \
+                or _forged_dissent16(key, value) or (
                 not _honest_key(key)
                 and _dissent_phrase_shaped(key)):
             return key
@@ -2290,6 +2333,23 @@ _CRITICAL_FNS15 = {
         "_stability_gate", "_vocab_intact", "_system_ok")}
 
 
+_CRITICAL_INNER16 = {
+    name: globals()[name] for name in (
+        "_variants15_cached", "_variants15_uncached",
+        "_forged15_cached", "_forged15_uncached",
+        "_bare_secret15_cached", "_bare_secret15_uncached",
+        "_dressed_variants14_cached",
+        "_dressed_variants14_uncached",
+        "_dissent_phrase_shaped_cached",
+        "_dissent_phrase_shaped_uncached",
+        "_dissent_shaped_cached", "_dissent_shaped_uncached",
+        "_credential_key_cached", "_credential_key_uncached",
+        "_key_candidates_cached", "_key_tokens_cached",
+        "_secret_shaped", "_chunked_plains15",
+        "_nato_plains15", "_braille_plains15",
+        "_canonical_plains15") if name in globals()}
+
+
 def _gates_intact() -> bool:
     """The live gate set is the predeclared contract, read
     fresh: an exact GateSet whose stored fields still meet
@@ -2302,6 +2362,13 @@ def _gates_intact() -> bool:
     # gate and minted live.
     if any(globals().get(name) is not fn
            for name, fn in _CRITICAL_FNS15.items()) \
+            or any(globals().get(name) is not fn
+                   for name, fn in
+                   _CRITICAL_INNER16.items()) \
+            or globals().get("_AUTH_PRE15") \
+            != _AUTH_PRE16_FROZEN \
+            or globals().get("_AUTH_SUF15") \
+            != _AUTH_SUF16_FROZEN \
             or not _vocab_intact() \
             or globals().get("PASS") != "PASS" \
             or globals().get("FAIL") != "FAIL" \

@@ -14,6 +14,8 @@ from ._guard import (
     metric_norm,
     pos_int,
     prob_array,
+    restore_modules,
+    snapshot_modules,
     stored_str,
     tz_ok,
 )
@@ -28,6 +30,15 @@ from .governance import (
     _nested_dissent,
     _stored_seq15,
     _variants15,
+)
+from .labels import (
+    _auth_stem16,
+    _compact16,
+    _dissent16,
+    _nested_dissent16,
+    _plains16,
+    _secret_label16,
+    _whole_identities16,
 )
 
 #: scikit-learn is an optional dependency of this evaluation-only
@@ -58,7 +69,8 @@ def _numeric_label(label):
     plain = stored_str(label)
     if plain is not None:
         for text in [plain.strip()] + sorted(
-                _variants15(plain)):
+                _variants15(plain)) + sorted(
+                _plains16(plain)):
             try:
                 return _Frac(_Dec(text.strip())) \
                     if text.strip() else None
@@ -84,15 +96,35 @@ def _index_instants_unique(index) -> bool:
             return False
         if temporal:
             plain = stored_str(label)
-            try:
-                stamp = pd.Timestamp(
-                    plain if plain is not None else label)
-            except Exception:  # noqa: BLE001 — non-temporal
-                stamp = None
+            candidates = [plain] if plain is not None else [label]
+            if plain is not None:
+                candidates += sorted(_plains16(plain))
+            stamp = None
+            for cand in candidates:
+                try:
+                    got = pd.Timestamp(cand)
+                except Exception:  # noqa: BLE001,S112 — non-temporal
+                    continue
+                if got is not None and not pd.isna(got):
+                    # A birth plain stating an instant is
+                    # that bar; prefer a sane instant over
+                    # a dressed far-future parse.
+                    try:
+                        aware0 = got if got.tzinfo is not None \
+                            else got.tz_localize("UTC")
+                        int(aware0.tz_convert("UTC").value)
+                    except Exception:  # noqa: BLE001
+                        return False
+                    stamp = got
+                    break
         if stamp is not None and not pd.isna(stamp):
             aware = stamp if stamp.tzinfo is not None \
                 else stamp.tz_localize("UTC")
-            key = ("instant", int(aware.tz_convert("UTC").value))
+            try:
+                key = ("instant",
+                       int(aware.tz_convert("UTC").value))
+            except Exception:  # noqa: BLE001 — overflow dress
+                return False
         elif _numeric_label(label) is not None:
             # Numeric twin dress (round14): "1" beside 1
             # (or True / np.int64(1)) is one bar counted
@@ -127,6 +159,10 @@ def _columns_unique(columns) -> bool:
             if _compact15(variant) in (
                     norms[:i] + norms[i + 1:]):
                 return False
+    if any(_whole_identities16(c) & {_compact16(o)}
+           for i, c in enumerate(cols)
+           for o in cols[:i] + cols[i + 1:]):
+        return False
     return not any(
         _key_matches(c, {metric_norm(o)})
         for i, c in enumerate(cols)
@@ -148,7 +184,11 @@ def _frames_ok(probs, labels) -> bool:
     for frame in (probs, labels):
         attrs = getattr(frame, "attrs", None)
         if attrs and (_nested_dissent(attrs, set())
-                      or _direction_value(attrs)):
+                      or _direction_value(attrs)
+                      or _nested_dissent16(attrs, {
+                          "down", "fail", "blocked",
+                          "future", "bias", "label",
+                          "target", "outcome"})):
             return False
     # A synonym of a column the table reads (``ens_down``
     # for ``ens_dn``, ``y_down`` for ``y_dn``) is a second
@@ -189,6 +229,12 @@ def _frames_ok(probs, labels) -> bool:
             norm = metric_norm(column) or ""
             if _direction_key(column) or _forged15(column) \
                     or _credential_key(column) \
+                    or _auth_stem16(column) \
+                    or _secret_label16(column) \
+                    or _dissent16(column, {
+                        "down", "fail", "blocked", "future",
+                        "bias", "label", "target",
+                        "outcome"}) \
                     or _compact15(column) in ("pass", "pwd") \
                     or any(
                         word in norm for word in (
@@ -218,6 +264,19 @@ def auc_table(probs: pd.DataFrame, labels: pd.DataFrame,
     from sklearn.metrics import roc_auc_score
 
     if not _frames_ok(probs, labels):
+        return pd.DataFrame()
+    det_name = getattr(det_signed, "name", None)
+    det_attrs = getattr(det_signed, "attrs", None)
+    if (type(det_name) is str and (
+            _auth_stem16(det_name)
+            or _secret_label16(det_name)
+            or _dissent16(det_name, {
+                "down", "fail", "blocked", "future",
+                "bias", "label", "target", "outcome"}))) \
+            or (det_attrs and _nested_dissent16(
+                det_attrs, {
+                    "down", "fail", "blocked", "future",
+                    "bias", "label", "target", "outcome"})):
         return pd.DataFrame()
     rows = []
     idx = probs.index
@@ -295,10 +354,16 @@ def alert_quality(probs: pd.DataFrame, labels: pd.DataFrame,
         # whose keys pose as thresholds) states nothing —
         # never a crash, never truncated dissent (round10).
         # KeyboardInterrupt still propagates.
+        import sys as _sys
+        _snap = snapshot_modules([
+            name for name in _sys.modules
+            if name.startswith("goldenswing.forecast")])
         try:
             snap = list(thresholds)
         except Exception:  # noqa: BLE001 — absent statement
             snap = None
+        finally:
+            restore_modules(_snap)
     if not _frames_ok(probs, labels) or not cols_ok \
             or snap is None \
             or globals().get("THRESHOLDS") != (0.5, 0.6, 0.7):

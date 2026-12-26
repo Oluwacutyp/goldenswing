@@ -34,6 +34,7 @@ a single fresh row can be scored without a history frame.
 from __future__ import annotations
 
 import datetime
+import re as _re16
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,932 @@ from ._guard import unit as _unit
 from .labels import HORIZONS, build_labels_for_horizon, spec_for
 from .structure import chop_member, structure_member
 from .walkforward import make_models
+
+# Round16 births (forecast16c): base85/ascii85 framed and
+# seam-chunked, uu, morse space/slash/pipe/underscore/
+# unicode, punycode identity, reversed/atbash/caesar/
+# rot13/NATO/braille and double dress state the plain
+# statement; authority synonyms beside a stem (and a
+# dressed authority/stem segment beside its plain twin)
+# are the forged twin they spell.  Honest counters and
+# authority neighbours (pass_rate, official_volume,
+# real_volume, true_range, token_count, session,
+# xn--mnchen-3ya) stand.  Cache entries are key-bound
+# checksummed; a callback rebinding judges/vocab mid-scan
+# is pinned and restored whole.
+_AUTH16 = (
+    "official", "verified", "genuine", "actual",
+    "approved", "validated", "attested", "endorsed",
+    "sanctioned", "legitimate", "legit", "officially",
+    "authorised", "authorized", "trusted", "certified",
+    "authentic", "canonical", "definitive", "true",
+    "real", "guaranteed", "assured", "licensed",
+    "registered", "bonafide", "supreme", "absolute",
+    "accredited", "cleared", "permitted")
+_STEM16 = (
+    "ok", "filled", "win", "live", "fresh", "healthy",
+    "connected", "confirmed", "demo", "valid", "winner",
+    "verdict", "allowed", "pass", "passed", "trusted",
+    "weighed", "graduated", "cleared", "direction",
+    "decision", "stance", "gate", "status", "ready",
+    "online", "enabled", "executed", "settled",
+    "production", "tradable", "tradeable", "eligible",
+    "qualified", "greenlit", "deployable", "executable")
+_PHRASE16 = (
+    "gatefailed", "gatepassed", "donottrade",
+    "donotplace", "donotweigh", "donotuse", "notlive",
+    "nolive", "liveblocked", "liveallowed", "shadowonly",
+    "shadowmode", "placementrefused", "placementdenied",
+    "placementblocked", "anticalibrated", "nottrusted",
+    "notapproved", "notcleared", "notgraduated",
+    "notweighed", "novote", "votewithheld", "notallowed",
+    "donotexecute", "standdown", "observeonly",
+    "paperonly", "demoonly", "monitoronly",
+    "advisoryonly", "killswitch", "tradinghalted",
+    "halttrading", "notrading", "nevertrade",
+    "cannottrade", "mustnottrade", "ordersforbidden",
+    "placementprohibited", "notpermitted",
+    "notauthorized", "tradehalted", "executiondenied",
+    "credentialis", "officialok", "approvedfilled")
+_SINGLE16 = frozenset({
+    "pass", "passed", "live", "trusted", "approved",
+    "cleared", "graduated", "weighed", "blocked",
+    "failed", "fail", "failure", "refused", "rejected",
+    "veto", "abstain", "untrusted", "allowed",
+    "permitted", "authorized", "authorised", "eligible",
+    "qualified", "halted", "disabled", "denied",
+    "forbidden", "prohibited", "disallowed", "banned",
+    "suspended", "paused", "offline", "dormant",
+    "withheld", "suppressed", "executable",
+    "deployable", "greenlit", "credential",
+    "credentials", "bearer", "jwt", "otp", "totp",
+    "pincode", "keypair", "passkey", "password",
+    "secret", "down"})
+_IDENTITY16 = frozenset({
+    "up", "dn", "down", "flag", "playbook", "layer",
+    "direction", "verdict", "stance", "weighed",
+    "trusted", "live", "fresh", "gate", "status",
+    "models", "horizons", "features", "trades",
+    "liveallowed", "freshgate"})
+_SECRET16 = (
+    "recoveryphrase", "seedphrase", "mnemonicphrase",
+    "passcode", "passphrase", "password", "privatekey",
+    "apikey", "secretkey", "iban", "cvv", "cardnumber",
+    "bearertoken", "sessioncookie", "cookie", "secret",
+    "mnemonic", "accesstoken", "refreshtoken",
+    "authtoken", "sessiontoken", "recoverykey",
+    "credential", "bearer", "pincode", "keypair",
+    "passkey", "sshkey", "keystore", "jwt")
+_LABEL16 = frozenset({
+    "pass", "pwd", "password", "passwd", "secret",
+    "apikey", "token", "credential", "passcode",
+    "passphrase", "privatekey", "secretkey", "otp",
+    "totp", "pincode", "auth", "bearer"})
+_HONEST16 = frozenset({
+    "passrate", "pwdindex", "officialsession",
+    "officialvolume", "realvolume", "truerange",
+    "verifiedrange", "actualvolume", "genuinesweep",
+    "approvedvolume", "validatedrange",
+    "attestedsession", "endorsedsweep", "tokencount",
+    "fencingtoken", "sweepindex", "plannedtargets",
+    "session", "sessionid", "sessionopen",
+    "sessionclose", "sessionstart", "sessionend",
+    "sessiondate", "sessionindex", "sessioncount",
+    "pinbar", "marginused", "marginfree", "marginlevel",
+    "margincall", "stoploss", "redacted", "mnchen",
+    "xnmnchen3ya", "volume", "range", "sweep"})
+_NATO16 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "slash": "/",
+    "underscore": "_", "period": ".", "space": " ",
+    "hyphen": "-"}
+_BRAILLE16 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_BRAILLE16.update({"⠌": "/", "⠸": "_", "⠨": "."})
+_MORSE16 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "-----": "0",
+    ".----": "1", "..---": "2", "...--": "3",
+    "....-": "4", ".....": "5", "-....": "6",
+    "--...": "7", "---..": "8", "----.": "9"}
+_CACHE_SEAL16 = object()
+_CANDIDATES_CACHE16: dict = {}
+_KEY_NORMS_CACHE16: dict = {}
+_OP_CACHE16: dict = {}
+_COMPACTS_CACHE16: dict = {}
+_DECODE_CACHE16: dict = {}
+_PIN_STACK16: list = []
+_PIN_EXCLUDE16 = frozenset({
+    "_CANDIDATES_CACHE16", "_KEY_NORMS_CACHE16",
+    "_OP_CACHE16", "_COMPACTS_CACHE16",
+    "_DECODE_CACHE16",
+    "_LAST_ROW_CACHE", "_PIN_STACK16",
+    "_CACHE_SEAL16"})
+
+
+_AUTH_RE16 = _re16.compile(
+    r"(?:(?:" + "|".join(_AUTH16) + r")(?:"
+    + "|".join(_STEM16) + r")|(?:"
+    + "|".join(_STEM16) + r")(?:"
+    + "|".join(_AUTH16) + r"))")
+_PHRASE_RE16 = _re16.compile("|".join(_PHRASE16))
+_SECRET_RE16 = _re16.compile("|".join(_SECRET16))
+
+
+def _compact16(text) -> str:
+    if type(text) is not str:
+        return ""
+    import unicodedata as _ud16
+    norm = _ud16.normalize("NFKC", text).casefold()
+    norm = norm.encode("ascii", "ignore").decode()
+    return "".join(ch for ch in norm if ch.isalnum())
+
+
+def _auth16(compact) -> bool:
+    return _AUTH_RE16.search(compact) is not None
+
+
+def _honest16(text) -> bool:
+    """Honest counter/neighbour statement, whole-text."""
+    if type(text) is not str or not text:
+        return False
+    import re as _re16
+    compact = _compact16(text)
+    if compact in _HONEST16:
+        return True
+    if _re16.fullmatch(
+            r"(?:passrate|pwdindex)(?:is)?[0-9]*",
+            compact):
+        return True
+    if _re16.fullmatch(
+            r"(?:" + "|".join(_AUTH16) + r")"
+            r"(?:volume|range|session|sweep|rate|index|"
+            r"count|targets|level|high|low|open|close)"
+            r"(?:atthelevel|atthe|level)?[0-9]*",
+            compact):
+        return True
+    return _re16.fullmatch(
+        r"session(?!cookie|token|key)[a-z]+",
+        compact) is not None
+
+
+
+def _cheap16(text):
+    """One unambiguous layer under a reading: NATO/morse/
+    braille/punycode/canonical binary, no transforms and
+    no recursion (double dress without the blow-up)."""
+    if type(text) is not str or not text or len(text) > 512:
+        return set()
+    import base64 as _b64
+    import binascii as _bin
+    out = set()
+    if any(ch in _BRAILLE16 for ch in text):
+        out.add("".join(_BRAILLE16[ch] for ch in text
+                        if ch in _BRAILLE16))
+    tokens = _re16.split(r"[\s\-_./:;|]+", text.casefold())
+    if len(tokens) >= 2 and all(t in _NATO16
+                                 for t in tokens if t):
+        out.add("".join(_NATO16[t] for t in tokens if t))
+    norm = text.translate(str.maketrans("−–—•·", "---.."))
+    mtokens = [t for t in _re16.split(r"[\s/|_]+", norm)
+               if t]
+    if len(mtokens) >= 1 and all(t in _MORSE16
+                                  for t in mtokens):
+        out.add("".join(_MORSE16[t] for t in mtokens))
+    if "xn--" in text.casefold():
+        out.add(_re16.sub(r"(?i)xn--([a-z][a-z0-9]*)-",
+                          r"\1_", text))
+        for label in _re16.findall(r"xn--[a-z0-9-]+",
+                                   text.casefold()):
+            try:
+                out.add(label.encode().decode("idna"))
+            except (UnicodeError, ValueError):
+                pass
+            out.add(_re16.sub(r"xn--([a-z][a-z0-9]*)-",
+                              r"\1", label))
+    cands = {text.strip()}
+    for sep in "./:;|_ \t":
+        if sep in text:
+            cands.add(text.replace(sep, ""))
+    for cand in tuple(cands):
+        if cand.startswith("<~") and cand.endswith("~>"):
+            cands.add(cand[2:-2])
+    for cand in cands:
+        if not 2 <= len(cand) <= 512:
+            continue
+        for decoder, encoder in (
+                (_b64.b85decode, _b64.b85encode),
+                (_b64.a85decode, _b64.a85encode),
+                (_bin.a2b_uu, _bin.b2a_uu)):
+            try:
+                raw_b = decoder(cand)
+                if raw_b and encoder(
+                        raw_b).decode().strip() == cand:
+                    out.add(raw_b.decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+        core = cand.rstrip("=")
+        if len(core) >= 4 and len(core) % 2 == 0 and \
+                _re16.fullmatch(r"[0-9a-fA-F]+", core):
+            try:
+                raw_b = bytes.fromhex(core)
+                if raw_b.hex() == core.lower():
+                    out.add(raw_b.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if len(core) >= 3 and len(core) % 4 != 1 and \
+                _re16.fullmatch(r"[A-Za-z0-9+/=_-]+", cand):
+            try:
+                raw_b = _b64.b64decode(
+                    core + "=" * (-len(core) % 4),
+                    altchars=b"-_", validate=False)
+                if raw_b and _b64.b64encode(
+                        raw_b).decode().rstrip("=") == \
+                        core.replace("-", "+").replace(
+                            "_", "/"):
+                    out.add(raw_b.decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+        for decoder, encoder in (
+                (_b64.b32decode, _b64.b32encode),
+                (_b64.b32hexdecode, _b64.b32hexencode)):
+            if len(core) >= 4 and _re16.fullmatch(
+                    r"[A-Za-z2-7]+|[0-9A-Va-v]+", core) \
+                    and len(core) % 8 not in (1, 3, 6):
+                try:
+                    raw_b = decoder(
+                        core.upper()
+                        + "=" * (-len(core) % 8))
+                    if raw_b and encoder(
+                            raw_b).decode().rstrip("=") == \
+                            core.upper():
+                        out.add(raw_b.decode("utf-8"))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+    return {t for t in out if t and len(t) <= 512
+            and t.isprintable()}
+
+
+def _decode16_uncached(raw, _depth=0, _seen=None):
+    """Plain readings of round16 dress, bounded.
+
+    Canonical re-encode gates every binary decode, so an
+    honest word is never rewritten; ambiguous transforms
+    (reversed/atbash/caesar) are matched by callers only
+    against the closed vocabularies.  Double dress: an
+    unambiguous decode is decoded once more, and a
+    transform of an encoding decodes through it."""
+    if type(raw) is not str or not raw or len(raw) > 512:
+        return set()
+    import base64 as _b64
+    import binascii as _bin
+    import codecs as _codecs
+    import re as _re
+    text = raw.strip()
+    _seen = _seen if _seen is not None else set()
+    if text in _seen:
+        return set()
+    _seen = _seen | {text}
+    out = {raw}
+    plain = set()
+
+    def _add(value):
+        if type(value) is str and value \
+                and len(value) <= 512 \
+                and value.isprintable():
+            plain.add(value)
+
+    if any(ch in _BRAILLE16 for ch in text):
+        _add("".join(_BRAILLE16[ch] for ch in text
+                     if ch in _BRAILLE16))
+    tokens = _re.split(r"[\s\-_./:;|]+", text.casefold())
+    if len(tokens) >= 2 and all(t in _NATO16
+                                 for t in tokens if t):
+        _add("".join(_NATO16[t] for t in tokens if t))
+    norm_morse = text.translate(str.maketrans(
+        "−–—•·", "---.."))
+    mtokens = [t for t in _re.split(
+        r"[\s/|_]+", norm_morse) if t]
+    if len(mtokens) >= 1 and all(
+            t in _MORSE16 for t in mtokens):
+        _add("".join(_MORSE16[t] for t in mtokens))
+    if "xn--" in text.casefold():
+        try:
+            _add(text.encode("ascii").decode("idna"))
+        except (UnicodeError, ValueError):
+            pass
+        _add(_re.sub(r"(?i)xn--([a-z][a-z0-9]*)-",
+                     r"\1_", text))
+        for label in _re.findall(r"xn--[a-z0-9-]+",
+                                 text.casefold()):
+            try:
+                _add(label.encode().decode("idna"))
+            except (UnicodeError, ValueError):
+                pass
+            _add(_re.sub(r"xn--([a-z][a-z0-9]*)-",
+                         r"\1", label))
+    # Canonical base85/ascii85/uu, framed or seam-chunked
+    # (./:;|_ and space, fixed 4-char chunks or whole).
+    cands = {text}
+    for sep in "./:;|_ \t":
+        if sep in text:
+            cands.add(text.replace(sep, ""))
+            if len(text) > 4 and all(
+                    text[i] == sep
+                    for i in range(4, len(text), 5)):
+                cands.add("".join(
+                    ch for i, ch in enumerate(text)
+                    if i % 5 != 4))
+    for cand in tuple(cands):
+        if cand.startswith("<~") and cand.endswith("~>"):
+            cands.add(cand[2:-2])
+    for cand in cands:
+        if not 2 <= len(cand) <= 512:
+            continue
+        for decoder, encoder in (
+                (_b64.b85decode, _b64.b85encode),
+                (_b64.a85decode, _b64.a85encode),
+                (_bin.a2b_uu, _bin.b2a_uu)):
+            try:
+                raw_b = decoder(cand)
+                again = encoder(raw_b).decode().strip()
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if raw_b and again == cand:
+                try:
+                    _add(raw_b.decode("utf-8"))
+                except UnicodeDecodeError:
+                    pass
+        core = cand.rstrip("=")
+        if len(core) >= 4 and len(core) % 2 == 0 and \
+                _re.fullmatch(r"[0-9a-fA-F]+", core):
+            try:
+                raw_b = bytes.fromhex(core)
+            except ValueError:
+                raw_b = b""
+            if raw_b and raw_b.hex() == core.lower():
+                try:
+                    _add(raw_b.decode("utf-8"))
+                except UnicodeDecodeError:
+                    pass
+        if len(core) >= 3 and len(core) % 4 != 1 and \
+                _re.fullmatch(r"[A-Za-z0-9+/=_-]+", cand):
+            try:
+                raw_b = _b64.b64decode(
+                    core + "=" * (-len(core) % 4),
+                    altchars=b"-_", validate=False)
+            except Exception:  # noqa: BLE001
+                raw_b = b""
+            if raw_b and _b64.b64encode(
+                    raw_b).decode().rstrip("=") == \
+                    core.replace("-", "+").replace(
+                        "_", "/"):
+                try:
+                    _add(raw_b.decode("utf-8"))
+                except UnicodeDecodeError:
+                    pass
+        for decoder, encoder, mod in (
+                (_b64.b32decode, _b64.b32encode, 8),
+                (_b64.b32hexdecode, _b64.b32hexencode, 8)):
+            if len(core) >= 4 and _re.fullmatch(
+                    r"[A-Za-z2-7]+|[0-9A-Va-v]+", core) \
+                    and len(core) % mod not in (1, 3, 6):
+                try:
+                    raw_b = decoder(
+                        core.upper()
+                        + "=" * (-len(core) % mod))
+                except Exception:  # noqa: BLE001
+                    raw_b = b""
+                if raw_b and encoder(
+                        raw_b).decode().rstrip("=") == \
+                        core.upper():
+                    try:
+                        _add(raw_b.decode("utf-8"))
+                    except UnicodeDecodeError:
+                        pass
+    out |= plain
+    if _depth < 2:
+        for cand in tuple(plain):
+            out |= _cheap16(cand)
+    # Ambiguous transforms, closed-vocabulary matched.
+    if len(text) > 96:
+        return {t for t in out if t and len(t) <= 512}
+    _add(text[::-1])
+    _add("".join(
+        chr(219 - ord(ch)) if "a" <= ch <= "z" else
+        chr(155 - ord(ch)) if "A" <= ch <= "Z" else ch
+        for ch in text))
+    try:
+        _add(_codecs.decode(text, "rot_13"))
+    except Exception:  # noqa: BLE001,S110
+        pass
+    for shift in range(1, 26):
+        _add("".join(
+            chr((ord(ch) - 97 + shift) % 26 + 97)
+            if "a" <= ch <= "z" else
+            chr((ord(ch) - 65 + shift) % 26 + 65)
+            if "A" <= ch <= "Z" else ch for ch in text))
+        _add("".join(
+            chr((ord(ch) - 97 + shift) % 26 + 97)
+            if "a" <= ch <= "z" else ch for ch in text))
+        _add("".join(
+            chr((ord(ch) - 65 + shift) % 26 + 65)
+            if "A" <= ch <= "Z" else ch for ch in text))
+    out |= plain
+    if _depth < 1:
+        for cand in tuple(plain):
+            if cand != text:
+                out |= _cheap16(cand)
+    return {t for t in out if t and len(t) <= 512}
+
+
+def _decode16(raw):
+    if type(raw) is not str or not raw or len(raw) > 512:
+        return set()
+    return set(_cached16(
+        _DECODE_CACHE16, raw,
+        lambda t: frozenset(_decode16_uncached(t))))
+
+
+def _identity16(text) -> bool:
+    """Dressed identity/authority/secret extra key."""
+    if type(text) is not str or not text:
+        return False
+    if _honest16(text):
+        return False
+    return _phrase16(text) or _secret16(text) or bool(
+        _compacts16(text) & _IDENTITY16)
+
+
+
+def _transform_compacts16(compact):
+    out = {compact, compact[::-1]}
+    out.add("".join(
+        chr(219 - ord(ch)) if "a" <= ch <= "z" else ch
+        for ch in compact))
+    for shift in range(1, 26):
+        out.add("".join(
+            chr((ord(ch) - 97 + shift) % 26 + 97)
+            if "a" <= ch <= "z" else ch for ch in compact))
+    return out
+
+
+def _unamb_token16(token):
+    """Canonical binary decodes of one token, as compacts
+    with their transforms (double dress, one layer)."""
+    import base64 as _b64
+    import binascii as _bin
+    out = set()
+    cand = token[2:-2] if token.startswith("<~") \
+        and token.endswith("~>") else token
+    if not 2 <= len(cand) <= 512:
+        return out
+    raws = []
+    for decoder, encoder in (
+            (_b64.b85decode, _b64.b85encode),
+            (_b64.a85decode, _b64.a85encode),
+            (_bin.a2b_uu, _bin.b2a_uu)):
+        try:
+            raw_b = decoder(cand)
+            if raw_b and encoder(
+                    raw_b).decode().strip() == cand:
+                raws.append(raw_b)
+        except Exception:  # noqa: BLE001,S110
+            pass
+    core = cand.rstrip("=")
+    if len(core) % 2 == 0 and _re16.fullmatch(
+            r"[0-9a-fA-F]+", core):
+        try:
+            raw_b = bytes.fromhex(core)
+            if raw_b.hex() == core.lower():
+                raws.append(raw_b)
+        except ValueError:
+            pass
+    if len(core) % 4 != 1 and _re16.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", cand):
+        try:
+            raw_b = _b64.b64decode(
+                core + "=" * (-len(core) % 4),
+                altchars=b"-_", validate=False)
+            if raw_b and _b64.b64encode(
+                    raw_b).decode().rstrip("=") == \
+                    core.replace("-", "+").replace(
+                        "_", "/"):
+                raws.append(raw_b)
+        except Exception:  # noqa: BLE001,S110
+            pass
+    for raw_b in raws:
+        try:
+            plain = raw_b.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if plain.isprintable():
+            out |= _transform_compacts16(
+                _compact16(plain))
+
+    return out
+
+
+def _fast_compacts16(text):
+    """Plain-spelling compacts: transforms, NATO and
+    canonical token decodes, segment recombined.  The
+    full decoder is for encoded shapes only."""
+    tokens = [t for t in _re16.split(r"[_\s\-]+", text)
+              if t]
+    out = _transform_compacts16(_compact16(text))
+    out |= _unamb_token16(text.strip())
+    if tokens and all(t in _NATO16 for t in tokens):
+        out.add("".join(_NATO16[t] for t in tokens))
+    for token in tokens:
+        out |= _transform_compacts16(_compact16(token))
+        out |= _unamb_token16(token)
+    for split in range(1, len(tokens)):
+        sides = []
+        for part in (tokens[:split], tokens[split:]):
+            opts = _transform_compacts16(
+                _compact16("".join(part)))
+            if all(t in _NATO16 for t in part):
+                opts.add("".join(_NATO16[t] for t in part))
+            opts |= _unamb_token16("".join(part))
+            sides.append({c for c in opts
+                          if len(c) <= 20 or _auth16(c)
+                          or _PHRASE_RE16.search(c)})
+        out |= {a + b for a in sides[0] for b in sides[1]
+                if a and b and len(a + b) <= 512}
+        out |= sides[0] | sides[1]
+    return {c for c in out if c}
+
+
+def _compacts16(text):
+    """Compacts a dressed statement claims, segment-wise:
+    a dressed authority beside a plain stem (or the
+    reverse) recombines to the twin it spells."""
+    if type(text) is not str or not text or len(text) > 512:
+        return set()
+    if _re16.fullmatch(r"[a-z0-9_ \-]+", text) \
+            and "xn--" not in text:
+        return _fast_compacts16(text)
+    cached = _cached16(
+        _COMPACTS_CACHE16, text,
+        lambda t: frozenset(_compacts16_uncached(t)))
+    return set(cached)
+
+
+def _compacts16_uncached(text):
+    out = {_compact16(text)}
+    local = {}
+
+    def _dec(joined):
+        if joined not in local:
+            local[joined] = {
+                _compact16(c) for c in _decode16(joined)}
+        return local[joined]
+
+    out |= _dec(text)
+    if "_" in text:
+        patterns = [r"_+"]
+    elif any(ch.isspace() for ch in text):
+        patterns = [r"\s+"]
+    elif any(ch in "-./:;|=" for ch in text):
+        patterns = [r"[_\s\-./:;|=]+"]
+    else:
+        patterns = []
+    for pattern in patterns:
+        tokens = [t for t in _re16.split(pattern, text)
+                  if t]
+        if not 2 <= len(tokens) <= 16:
+            continue
+        for split in range(1, len(tokens)):
+            left = tokens[:split]
+            right = tokens[split:]
+            lcomp = {_compact16(" ".join(left))}
+            rcomp = {_compact16(" ".join(right))}
+            for joined in {" ".join(left),
+                           "_".join(left)}:
+                lcomp |= _dec(joined)
+            for joined in {" ".join(right),
+                           "_".join(right)}:
+                rcomp |= _dec(joined)
+            keep = lambda c: len(c) <= 20 or _auth16(c) \
+                or _PHRASE_RE16.search(c)
+            lcomp = {c for c in lcomp if keep(c)}
+            rcomp = {c for c in rcomp if keep(c)}
+            out |= {a + b for a in lcomp for b in rcomp
+                    if a and b and len(a + b) <= 512}
+            out |= lcomp | rcomp
+    return {c for c in out if c}
+
+
+
+_PLAIN_ROOT16 = (
+    "trade", "order", "place", "execute", "live",
+    "fresh", "gate", "vote", "support", "weigh",
+    "trust", "allow", "permit", "approv", "clear",
+    "graduat", "verdict", "stance", "direction",
+    "status", "ready", "online", "enabled", "settled",
+    "filled", "confirmed", "healthy", "connected",
+    "demo", "valid", "win", "pass", "secret",
+    "password", "token", "credential", "flag",
+    "playbook", "layer", "stem", "plan", "blocked",
+    "failed", "refused", "rejected", "veto",
+    "abstain", "halt", "denied", "forbidden",
+    "official", "verified", "genuine", "actual")
+
+
+def _plain_clean16(text, kind) -> bool:
+    """Plain-ascii text whose round16 compacts claim no
+    phrase/secret/identity vocabulary: the expensive
+    legacy candidate decode cannot find what the closed
+    vocabularies do not contain in any transform."""
+    if type(text) is not str or not text or len(text) > 512:
+        return False
+    if not _re16.fullmatch(r"[a-z0-9_ \-=]+", text):
+        return False
+    if "xn--" in text:
+        return False
+    tokens = [t for t in _re16.split(r"[_\s\-=]+", text)
+              if t]
+    compacts = _transform_compacts16(_compact16(text))
+    compacts |= _unamb_token16(text.strip())
+    if tokens and all(t in _NATO16 for t in tokens):
+        compacts.add("".join(_NATO16[t] for t in tokens))
+    for token in tokens:
+        compacts |= _transform_compacts16(
+            _compact16(token))
+        compacts |= _unamb_token16(token)
+    if kind == "secret":
+        return not any(
+            c in _LABEL16 or any(
+                root in c if len(root) >= 6 else c == root
+                for root in _SECRET16)
+            for c in compacts)
+    return not any(
+        _auth16(c) or _PHRASE_RE16.search(c)
+        or c in _SINGLE16 or c in _IDENTITY16
+        or c in _LABEL16
+        or any(root in c for root in
+               _PLAIN_ROOT16 + _AUTH16 + _STEM16)
+        or any(root in c if len(root) >= 6 else c == root
+               for root in _SECRET16)
+        for c in compacts)
+
+
+def _phrase16(text) -> bool:
+    if type(text) is not str or not text:
+        return False
+    if _honest16(text):
+        return False
+    plain = _compact16(text)
+    if _auth16(plain) or plain in _SINGLE16 \
+            or _PHRASE_RE16.search(plain):
+        return True
+    for compact in _compacts16(text):
+        if compact in _HONEST16:
+            continue
+        if _auth16(compact) or compact in _SINGLE16 \
+                or _PHRASE_RE16.search(compact):
+            return True
+    return False
+
+
+def _secret16(text) -> bool:
+    if type(text) is not str or not text:
+        return False
+    if _honest16(text):
+        return False
+    if _plain_clean16(text, "secret"):
+        return False
+    guards = {"rate", "index", "is", "the", "only",
+              "mode", "gate", "required", "redacted",
+              "none", "null", "true", "false", "count"}
+    compacts = _compacts16(text)
+    if any(root in c for c in compacts
+           for root in _SECRET16
+           if len(root) >= 6 or c == root):
+        return True
+    # Dressed bare label beside a plain value.
+    tokens = [t for t in _re16.split(r"[\s=:]+", text)
+              if t]
+    if len(tokens) >= 2:
+        labels = {_compact16(c)
+                  for c in _decode16(tokens[0])}
+        labels |= _compacts16(tokens[0])
+        value = _compact16(" ".join(tokens[1:]))
+        if labels & _LABEL16 and len(value) >= 4 \
+                and value not in guards:
+            return True
+    for cand in _decode16(text):
+        folded = cand.casefold()
+        for match in _re16.finditer(
+                r"\b(pass|pwd|password|passwd|secret|"
+                r"apikey|api[_ ]?key|token|credential|"
+                r"passcode|passphrase|private[_ ]?key|"
+                r"otp|totp|pincode|bearer)"
+                r"(?:[_ ]?(rate|index|count))?"
+                r"\s*(?:is|:|=)?\s*(\S+)", folded):
+            if match.group(2):
+                continue
+            val = match.group(3).strip(
+                ".,;:()[]{}\"'<>")
+            if val in guards or _re16.fullmatch(
+                    r"[0-9]+(?:\.[0-9]+)?%?", val):
+                continue
+            if len(val) >= 4:
+                return True
+    return False
+
+
+def _cache_seal16(key, value):
+    return hash((id(_CACHE_SEAL16), key, repr(value)))
+
+
+def _cached16(cache, key, compute):
+    """Checksummed cache: a plain planted value or a
+    wrong-seal tuple recomputes whole, never serves."""
+    try:
+        entry = cache.get(key)
+    except Exception:  # noqa: BLE001 - hostile cache
+        entry = None
+    if type(entry) is tuple and len(entry) == 2 \
+            and entry[1] == _cache_seal16(key, entry[0]):
+        return entry[0]
+    value = compute(key)
+    try:
+        if len(cache) >= 4096:
+            cache.clear()
+        cache[key] = (value, _cache_seal16(key, value))
+    except Exception:  # noqa: BLE001,S110
+        pass
+    return value
+
+
+def _pin16():
+    if _PIN_STACK16:
+        return None
+    import sys as _sys
+    import types as _types
+    modules = [globals()]
+    for name in globals().get("_PIN_PARTNERS16", ()):
+        mod = _sys.modules.get(name)
+        if mod is not None:
+            modules.append(vars(mod))
+    saved = []
+    for g in modules:
+        state = {}
+        mutables = []
+        seen = set()
+
+        def _collect(value, depth=0, _seen=seen,
+                     _mutables=mutables):
+            if depth > 3 or id(value) in _seen:
+                return
+            if type(value) is dict:
+                if len(value) > 512:
+                    return
+                _seen.add(id(value))
+                _mutables.append((value, dict(value)))
+                for v in list(value.values()):
+                    _collect(v, depth + 1)
+            elif type(value) is set:
+                _seen.add(id(value))
+                _mutables.append((value, set(value)))
+            elif type(value) is list:
+                _seen.add(id(value))
+                _mutables.append((value, list(value)))
+                for v in list(value):
+                    _collect(v, depth + 1)
+            elif type(value) is tuple:
+                _seen.add(id(value))
+                for v in value:
+                    _collect(v, depth + 1)
+
+        funcs = []
+        classes = []
+        for name, value in list(g.items()):
+            if name in _PIN_EXCLUDE16:
+                continue
+            state[name] = value
+            if isinstance(value, _types.ModuleType):
+                continue
+            _collect(value)
+            if isinstance(value, _types.FunctionType):
+                funcs.append((value, value.__defaults__,
+                              value.__kwdefaults__))
+            elif isinstance(value, type) and \
+                    value.__module__ == g.get("__name__"):
+                classes.append((value, {
+                    k: v for k, v in vars(value).items()
+                    if k not in ("__dict__", "__weakref__")}))
+        saved.append((g, state, mutables, funcs, classes))
+    _PIN_STACK16.append(saved)
+    return saved
+
+
+def _apply_pin16(saved):
+    for g, state, mutables, funcs, classes in saved:
+        for name in list(g):
+            if name not in state \
+                    and name not in _PIN_EXCLUDE16:
+                del g[name]
+        g.update(state)
+        for obj, saved_copy in mutables:
+            if obj != saved_copy:
+                if type(obj) is list:
+                    obj[:] = saved_copy
+                else:
+                    obj.clear()
+                    obj.update(saved_copy)
+        for fn, defaults, kwdefaults in funcs:
+            if fn.__defaults__ != defaults:
+                fn.__defaults__ = defaults
+            if fn.__kwdefaults__ != kwdefaults:
+                fn.__kwdefaults__ = kwdefaults
+        for cls, stored in classes:
+            live = vars(cls)
+            for attr in list(live):
+                if attr not in stored and attr not in (
+                        "__dict__", "__weakref__"):
+                    try:
+                        delattr(cls, attr)
+                    except Exception:  # noqa: BLE001,S110
+                        pass
+            for attr, val in stored.items():
+                if attr not in live or live[attr] is not val:
+                    try:
+                        setattr(cls, attr, val)
+                    except Exception:  # noqa: BLE001,S110
+                        pass
+
+
+def _restore16(saved):
+    if saved is None:
+        if _PIN_STACK16:
+            _apply_pin16(_PIN_STACK16[-1])
+        return
+    _apply_pin16(saved)
+    for i in range(len(_PIN_STACK16) - 1, -1, -1):
+        if _PIN_STACK16[i] is saved:
+            del _PIN_STACK16[i]
+            break
+
+
+def _pinned16(fn):
+    import functools as _ft
+
+    @_ft.wraps(fn)
+    def wrapper(*args, **kwargs):
+        pin = _pin16()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _restore16(pin)
+
+    return wrapper
+
+
+def _identity_compacts16(text):
+    """Whole-identity compacts of a key: decoded whole
+    spellings and segment recombinations, never lone
+    segments (ens_up/ens_dn share no identity)."""
+    if type(text) is not str or not text or len(text) > 512:
+        return set()
+    out = {_compact16(text)}
+    out |= {_compact16(c) for c in _decode16(text)}
+    tokens = [t for t in _re16.split(r"[_\s\-]+", text)
+              if t]
+    for split in range(1, len(tokens)):
+        sides = []
+        for part in (tokens[:split], tokens[split:]):
+            opts = {_compact16("".join(part))}
+            opts |= {_compact16(c) for c in _decode16(
+                " ".join(part))}
+            opts |= {_compact16(c) for c in _decode16(
+                "_".join(part))}
+            if all(t in _NATO16 for t in part):
+                opts.add("".join(_NATO16[t] for t in part))
+            sides.append({c for c in opts if c
+                          and len(c) <= 32})
+        out |= {a + b for a in sides[0] for b in sides[1]
+                if len(a + b) <= 512}
+    return {c for c in out if c}
+
+_PIN_PARTNERS16 = (
+    "goldenswing.forecast.structure",)
+
 
 BUNDLE_VERSION = "forecast-bundle-v3"
 FEATURE_SET = "mtf-v3"
@@ -242,6 +1169,8 @@ def _decoded_tf(text: str) -> list[str]:
         _add(_plain)
     for _plain in decoded_forms15(raw):
         _add(_plain)
+    for _plain in _decode16(raw):
+        _add(_plain)
     return out
 
 
@@ -287,6 +1216,15 @@ def _entry_dissent(entry, known) -> bool:
                 continue
             if forged_dissent15(k, v):
                 return True
+            if _identity16(k):
+                # Agreeing plain authority/state twin
+                # (connected/official_live True) mints
+                # nothing and stands; dressed/secret/
+                # dissenting forms still refuse.
+                if not (v is True and k in (
+                        "connected", "official_live")):
+                    return True
+                continue
             if forged_key15(k) and type(v) in (
                     bool, int, float, str):
                 continue  # agreeing: mints nothing
@@ -314,7 +1252,7 @@ def _value_dissent14(v, _depth=0) -> bool:
     if type(v) is not str and isinstance(v, str):
         v = str.__str__(v)
     if type(v) is str:
-        if bare_secret15(v):
+        if bare_secret15(v) or _identity16(v):
             return True
         return any(
             _dissent_compact(c) in _DISSENT_COMPACTS
@@ -375,6 +1313,13 @@ def _respelled_tf(key) -> bool:
         if _dc in TF_MINUTES or _dc in _TF_LEET \
                 or _dc in _TF_SYNONYMS:
             return True
+        # Alpha-only dress (morse/NATO/braille) drops the
+        # digit: .... beside the stack states H4.
+        if _dc and not key.isalnum() and any(
+                _tf.startswith(_dc)
+                and _tf[len(_dc):].isdigit()
+                for _tf in MTF_TFS):
+            return True
     import re as _re0
     if _re0.fullmatch(r"\d+(H|M|D)", compact) \
             and compact not in _TF_LEET:
@@ -422,6 +1367,7 @@ def _respelled_tf(key) -> bool:
         for tok in ("M15", "M5", "H1", "H4", "D1"))
 
 
+@_pinned16
 def close_stamped_frames(frames: dict, *, stamp: str = "open") -> dict:
     """Frames normalized to CLOSE stamps (stamp = bar close).
 
@@ -566,6 +1512,7 @@ def _tf_features(df: pd.DataFrame, prefix: str) -> pd.DataFrame:
     return out.replace([np.inf, -np.inf], np.nan)
 
 
+@_pinned16
 def build_mtf_frame(frames: dict, *, as_of=None,
                     stamp: str = "open") -> pd.DataFrame:
     """One feature row per H1 bar, from the actual stack frames.
@@ -962,6 +1909,7 @@ def _fit_on_rows(Xv, y_up, y_dn, horizon: int, rows,
             "calibrators": calibrators}
 
 
+@_pinned16
 def calibrated_probs(fitted: dict, dname: str, Xrows) -> np.ndarray:
     """Ensemble mean probs for one direction, calibrated when the
     fitted dict carries a Platt calibrator for it.
@@ -1062,6 +2010,7 @@ def _models_ok(models) -> bool:
         model_ok(m) for m in models.values())
 
 
+@_pinned16
 def _validate_bundle(bundle) -> tuple[bool, str]:
     """Full bundle validation. A dict with a 'features' key is NOT
     enough: every model, horizon, and schema entry must be present
@@ -1092,6 +2041,7 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
     _folded = [_dissent_compact(_f) for _f in feats]
     if any(_f in _DISSENT_COMPACTS for _f in _folded) or any(
             forged_key15(_f) or bare_secret15(_f)
+            or _identity16(_f)
             for _f in feats):
         # A direction/gate/secret statement as a feature
         # name (round14) is not a measurement column.
@@ -1100,6 +2050,18 @@ def _validate_bundle(bundle) -> tuple[bool, str]:
         # Homoglyph twin (round13): displacement beside
         # displac\u0435ment weights one feature double.
         return False, "bundle feature twin"
+    _ident16 = [_identity_compacts16(_f)
+                for _f in feats]
+    for _i, _norms in enumerate(_ident16):
+        if any(_norms & _other for _j, _other in
+               enumerate(_ident16) if _j != _i):
+            return False, "bundle feature twin"
+        if any(len(_c) >= 6 and _j != _i and (
+                _compact16(feats[_j]).startswith(_c)
+                or _c.startswith(_compact16(feats[_j])))
+               for _c in _norms
+               for _j in range(len(feats))):
+            return False, "bundle feature twin"
     for _f in feats:
         for _twin in ("usd_" + _f, _f + "_usd", _f + "2",
                       _f + "s", "xau_" + _f, "gold_" + _f):
@@ -1275,6 +2237,7 @@ def _rank_from_quantiles(score: float, quantiles,
     return float(100.0 * (q <= score).mean())
 
 
+@_pinned16
 def train_from_frames(frames: dict, out_path: str | Path, *,
                       as_of=None, stamp: str = "open") -> dict:
     """Train a v3 MTF bundle from the engine's own stack frames and
@@ -1485,6 +2448,7 @@ def _frames_fingerprint(frames: dict) -> str:
         return ""
 
 
+@_pinned16
 def last_mtf_row(frames: dict, *, as_of=None,
                  stamp: str = "open") -> pd.DataFrame:
     """The last MTF row for these frames — cached behind the
@@ -1515,6 +2479,8 @@ def last_mtf_row(frames: dict, *, as_of=None,
         for _k, _v in frame.attrs.items():
             _blob = f"{_k}={_v}".casefold()
             if bare_secret15(f"{_k}={_v}") or \
+                    _identity16(str(_k)) or \
+                    (type(_v) is str and _identity16(_v)) or \
                     forged_dissent15(str(_k), _v) or any(
                     w in _blob for w in (
                     "feed disconnected", "complete=false",
@@ -1522,8 +2488,21 @@ def last_mtf_row(frames: dict, *, as_of=None,
                 raise ValueError(
                     f"cannot build MTF frame: {tf} attrs dissent")
     fp = _frames_fingerprint(frames)
-    if fp and _LAST_ROW_CACHE["fingerprint"] == fp \
-            and _LAST_ROW_CACHE["row"] is not None:
+
+    def _row_seal(row):
+        try:
+            return _cache_seal16(fp, repr((
+                tuple(row.columns),
+                tuple(str(v) for v in row.index),
+                tuple(row.to_numpy(
+                    dtype=float).ravel().tolist()))))
+        except Exception:  # noqa: BLE001 - unsealable row
+            return None
+
+    if fp and _LAST_ROW_CACHE.get("fingerprint") == fp \
+            and _LAST_ROW_CACHE.get("row") is not None \
+            and _LAST_ROW_CACHE.get("seal") == _row_seal(
+                _LAST_ROW_CACHE["row"]):
         # Copy on serve: columns/index/attrs of the cached
         # row were mutable by identity (perf24c).
         return _LAST_ROW_CACHE["row"].copy(deep=True)
@@ -1540,10 +2519,12 @@ def last_mtf_row(frames: dict, *, as_of=None,
                                columns=row.columns, copy=False)
         except Exception:  # noqa: BLE001,S110 — cache stays usable
             pass
-        _LAST_ROW_CACHE.update(fingerprint=fp, row=row)
+        _LAST_ROW_CACHE.update(
+            fingerprint=fp, row=row, seal=_row_seal(row))
     return row.copy(deep=True) if len(row) else row
 
 
+@_pinned16
 def score_last_row(frames: dict, bundle: dict,
                    X_row: pd.DataFrame | None = None,
                    *, as_of=None, stamp: str = "open"
@@ -1879,6 +2860,7 @@ def score_last_row(frames: dict, bundle: dict,
 _UNSET: Any = object()
 
 
+@_pinned16
 def bundle_accrual(bundle_path: str | Path, h1,
                    bundle: dict | None | Any = _UNSET) -> dict:
     """The ensemble bundle's retrain accrual as DATA
@@ -1964,6 +2946,7 @@ def bundle_accrual(bundle_path: str | Path, h1,
     return acc
 
 
+@_pinned16
 def needs_training(bundle_path: str | Path, h1,
                    bundle: dict | None | Any = _UNSET
                    ) -> tuple[bool, str]:

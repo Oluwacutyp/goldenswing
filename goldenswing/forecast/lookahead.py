@@ -23,6 +23,12 @@ import numpy as np
 import pandas as pd
 
 from ._guard import stored_list, stored_str
+from .labels import (
+    _auth_stem16,
+    _dissent16,
+    _secret_label16,
+    _whole_identities16,
+)
 
 
 def _exact_stamp(value) -> bool:
@@ -210,6 +216,16 @@ def frame_cutoff(frame: pd.DataFrame, as_of, *, what: str) -> None:
         # flipping after the guard leaks future bars.
         raise ValueError(
             f"look-ahead guard: {what} is not a bar frame")
+    for column in frame.columns:
+        if type(column) is str and (
+                _auth_stem16(column)
+                or _secret_label16(column)
+                or _dissent16(column, {
+                    "future", "label", "target",
+                    "outcome"})):
+            raise ValueError(
+                f"look-ahead guard: {what} states a "
+                "future/label column beside its bars")
     check_cutoff(frame.index, as_of, what=what)
 
 
@@ -245,5 +261,21 @@ def states_cutoff(states: Iterable[Any], as_of) -> None:
                 return None
         return None
 
+    for state in snap:
+        inst = getattr(state, "__dict__", None)
+        keys = list(inst) if isinstance(inst, dict) else []
+        for klass in type(state).__mro__:
+            keys.extend(klass.__dict__)
+        for key in keys:
+            if type(key) is str and key != "timestamp" and (
+                    "timestamp" in _whole_identities16(key)
+                    or _auth_stem16(key)
+                    or _secret_label16(key)):
+                # A birth/authority timestamp twin beside
+                # the stored stamp is a second decision
+                # clock the guard never read (round16).
+                raise ValueError(
+                    "look-ahead guard: state states a "
+                    "dressed timestamp twin")
     check_cutoff([_stored_timestamp(s) for s in snap],
                  as_of, what="MarketState")

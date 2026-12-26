@@ -33,6 +33,7 @@ from ._guard import (
     class_labels,
     decoded_forms14,
     decoded_forms15,
+    decoded_forms16,
     descriptor_claim,
     forged_dissent15,
     forged_key15,
@@ -41,6 +42,7 @@ from ._guard import (
     proba_ok,
     rank100,
     restore_modules,
+    secret_statement16,
     snapshot_modules,
     stored_mapping15,
 )
@@ -208,7 +210,21 @@ def _honest13(compact) -> bool:
                for root, suffixes in _HONEST_SUFFIX13.items())
 
 
+from functools import lru_cache as _lru_cache16
+
+
+@_lru_cache16(maxsize=8192)
+def _candidates13_cached(text):
+    return frozenset(_candidates13_uncached(text))
+
+
 def _candidates13(text):
+    if type(text) is str and len(text) <= 512:
+        return set(_candidates13_cached(text))
+    return _candidates13_uncached(text)
+
+
+def _candidates13_uncached(text):
     """Decoded spellings of a dressed statement (round13)."""
     if type(text) is not str or not text or len(text) > 512:
         return {text} if type(text) is str else set()
@@ -334,7 +350,8 @@ def _candidates13(text):
         return {t for t in out if t and len(t) <= 512}
 
     seen = {text} | set(decoded_forms14(text)) \
-        | set(decoded_forms15(text))
+        | set(decoded_forms15(text)) \
+        | set(decoded_forms16(text))
     frontier = set(seen)
     for _ in range(3):
         nxt = set()
@@ -351,7 +368,7 @@ def _candidates13(text):
 def _secret13(text, _roots=_SECRET13) -> bool:
     if type(text) is not str or not text:
         return False
-    if bare_secret15(text):
+    if bare_secret15(text) or secret_statement16(text):
         return True
     import re as _re15
     text = _re15.sub(
@@ -501,6 +518,30 @@ def _claim_key12(key, _roots=_CLAIM_ROOTS12) -> bool:
     return _claim13(key, _roots)
 
 
+_AUTH16_API = (
+    "official", "verified", "genuine", "actual",
+    "approved", "validated", "attested", "endorsed",
+    "sanctioned", "legitimate", "officially",
+    "authorised", "authorized", "guaranteed", "cleared",
+    "accredited", "confirmed", "vetted", "assured",
+    "permitted", "licensed", "registered", "bonafide",
+    "supreme", "absolute", "certified")
+_HONEST_SUFFIX16_API = (
+    "volume", "range", "count", "index", "session",
+    "telemetry", "rate", "high", "low", "open", "close")
+
+
+def _honest_auth16(key) -> bool:
+    """Authority beside a non-stem (approved_volume,
+    official_volume) is honest bookkeeping (round16)."""
+    if type(key) is not str:
+        return False
+    compact = _compact13(key)
+    return any(compact == pre + suf
+               for pre in _AUTH16_API
+               for suf in _HONEST_SUFFIX16_API)
+
+
 def _dissent12(node, _depth=0, _seen=None) -> bool:
     """Dressed dissent beside exact facts (round12/13):
     homoglyph/encoded/affix twins, container/descriptor
@@ -570,7 +611,8 @@ def _dissent12(node, _depth=0, _seen=None) -> bool:
                             "take", "approved", "passed"):
                     return True
                 continue
-            if (type(key) is str and (
+            if (type(key) is str and not _honest_auth16(key)
+                    and (
                     _secret12(key) or _claim_key12(key)
                     or _phrase_dissent12(key))) or (
                     type(key) not in (str, int, float, bool,
@@ -862,7 +904,10 @@ class MultiHorizonScorer:
         # after scoring; snapshot whole, restore before it.
         _snap14 = snapshot_modules(
             [__name__, "goldenswing.forecast._guard",
-             "goldenswing.forecast.labels"])
+             "goldenswing.forecast.labels",
+             "goldenswing.forecast.outlook",
+             "goldenswing.forecast.horizons",
+             "goldenswing.forecast.governance"])
         from .features import build_feature_frame
         X = build_feature_frame(states)
         _bundle_raw15 = bundle

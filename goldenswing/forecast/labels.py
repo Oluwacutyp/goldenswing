@@ -38,6 +38,11 @@ fav:adv ratio stays 2:1 at every horizon — the house geometry.
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import codecs
+import hashlib
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -84,6 +89,500 @@ HORIZON_SPECS: dict[int, HorizonSpec] = {
 HORIZONS: tuple[int, ...] = tuple(sorted(HORIZON_SPECS))
 
 _FROZEN_SPECS = dict(HORIZON_SPECS)
+
+# Round16 birth dress (slice B, local to this slice):
+# base85/ascii85/uu/morse/punycode/reversed/atbash/
+# caesar/rot13/NATO/braille and double dress state the
+# plain statement they dress; authority synonyms beside
+# a stem never mint; a dressed secret label beside its
+# value is the credential.  Canonical re-encode gates
+# every birth decode and callers match closed
+# vocabularies only, so honest pass_rate/
+# official_volume/real_volume/true_range/
+# xn--mnchen-3ya/token_count/session stand.  Caches are
+# checksummed: a poisoned/cleared entry recomputes,
+# never widens a verdict.
+_AUTH16 = frozenset({
+    "approved","validated","attested","endorsed","sanctioned",
+    "legitimate","legit","officially","authorised","authorized",
+    "trusted","certified","authentic","canonical","definitive",
+    "true","real","official","verified","genuine","actual",
+    "guaranteed","cleared","accredited","vetted","assured",
+    "permitted","licensed","registered","bonafide","supreme",
+    "absolute","confirmed"})
+_STEM16 = frozenset({
+    "connected","healthy","ok","filled","confirmed","demo",
+    "live","liveallowed","allowed","calibrated","pass","passed",
+    "withinband","ready","online","enabled","executed","settled",
+    "valid","win","winner","verdict","decision","state","status",
+    "standing","direction","side","bias","lean","signal","stance",
+    "call","down","up","dn","gate","flag","playbook","layer",
+    "plan","mode","vote","timestamp","horizon","method","type",
+    "future","label","target","outcome","fail","blocked","shadow",
+    "tradable","tradeable","executable","production","realmoney"})
+_SECRET16 = frozenset({
+    "password","passwd","passphrase","passcode","pass","pwd",
+    "secret","credential","credentials","apikey","privatekey",
+    "accesskey","clientsecret","sessioncookie","sessiontoken",
+    "mnemonic","seedphrase","recoveryphrase","authcode"})
+_HONEST16 = frozenset({
+    "passrate","pwdindex","officialvolume","realvolume",
+    "truerange","tokencount","session","sessionhigh",
+    "sessionlow","officialsession","actualvolume",
+    "verifiedrange","genuinerange","fencingtoken","pinbar",
+    "sweepindex","plannedtargets"})
+_MORSE16 = {
+    ".-":"a","-...":"b","-.-.":"c","-..":"d",".":"e","..-.":"f",
+    "--.":"g","....":"h","..":"i",".---":"j","-.-":"k",".-..":"l",
+    "--":"m","-.":"n","---":"o",".--.":"p","--.-":"q",".-.":"r",
+    "...":"s","-":"t","..-":"u","...-":"v",".--":"w","-..-":"x",
+    "-.--":"y","--..":"z","..--.-":"_",".----":"1","..---":"2",
+    "...--":"3","....-":"4",".....":"5","-....":"6","--...":"7",
+    "---..":"8","----.":"9","-----":"0","-....-":"-","---...":":",
+    "/":" "}
+_NATO16 = {w: c for c, w in zip(
+    "abcdefghijklmnopqrstuvwxyz",
+    ["alfa","bravo","charlie","delta","echo","foxtrot","golf",
+     "hotel","india","juliett","kilo","lima","mike","november",
+     "oscar","papa","quebec","romeo","sierra","tango","uniform",
+     "victor","whisky","xray","yankee","zulu"])}
+_NATO16.update({"alpha":"a","juliet":"j","whiskey":"w",
+    "underscore":"_","hyphen":"-","zero":"0","one":"1","two":"2",
+    "three":"3","four":"4","five":"5","six":"6","seven":"7",
+    "eight":"8","nine":"9","space":" "})
+_BRAILLE16 = {}
+for _i,_c in enumerate("abcdefghij"):
+    _BRAILLE16[chr(0x2800+[1,3,9,25,17,11,27,19,10,26][_i])]=_c
+for _i in range(10):
+    _BRAILLE16[chr(ord(next(
+        k for k,v in _BRAILLE16.items()
+        if v==chr(97+_i)))+4)]=chr(107+_i)
+for _c,_v in zip("uvwxyz",[0x25,0x27,0x3a,0x2d,0x3d,0x35]):
+    _BRAILLE16[chr(0x2800+_v)]=_c
+_BIRTH_CACHE16 = {}
+_IDENT_CACHE16 = {}
+
+def _compact16(text):
+    if type(text) is not str: return ""
+    return "".join(c for c in text.casefold() if c.isalnum())
+
+def _transforms16(text):
+    out=[text[::-1], codecs.encode(text,"rot_13"),
+         text.translate(str.maketrans(
+             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+             "zyxwvutsrqponmlkjihgfedcbazyxwvutsrqponmlkjihgfedcba"))]
+    if len(text)<=128 and any(c.isalpha() for c in text):
+        for shift in range(1,26):
+            if shift==13: continue
+            out.append("".join(
+                chr((ord(c)-97+shift)%26+97) if "a"<=c<="z" else
+                chr((ord(c)-65+shift)%26+65) if "A"<=c<="Z" else c
+                for c in text))
+    return out
+
+def _birth_once16(text):
+    out=[]
+    def add(v):
+        if isinstance(v,bytes):
+            try: v=v.decode("ascii")
+            except UnicodeDecodeError: return
+        if type(v) is str and v and v!=text and all(
+                32<=ord(c)<127 for c in v) and v not in out:
+            out.append(v)
+    raw=text.strip()
+    if not raw or len(raw)>1024: return out
+    if re.fullmatch(r"[a-z_]+",raw):
+        # Plain identifier: only a NATO-underscore run
+        # states another word; transforms are judged by
+        # the caller, encoded dress carries case/digit/
+        # symbol evidence a plain name does not.
+        toks=[t for t in raw.split("_") if t]
+        if len(toks)>=2 and all(t in _NATO16 for t in toks):
+            add("".join(_NATO16[t] for t in toks))
+        return out
+    # canonical encodings of the whole statement / tokens
+    cands=[raw]
+    if raw.startswith("<~") and raw.endswith("~>"):
+        cands.append(raw[2:-2])
+    # seam-chunked: delete separators
+    for sep in "./:;|_":
+        if sep in raw and len(raw)>4:
+            cands.append(raw.replace(sep,""))
+    for cand in cands:
+        if not 2<=len(cand)<=512: continue
+        for decoder,encoder in ((base64.b85decode,base64.b85encode),
+                                (base64.a85decode,base64.a85encode),
+                                (binascii.a2b_uu,binascii.b2a_uu)):
+            try: plain=decoder(cand.encode())
+            except Exception:  # noqa: BLE001,S112 — not encoded
+                continue
+            if not plain: continue
+            try: again=encoder(plain).decode().strip()
+            except Exception:  # noqa: BLE001,S112 — not encoded
+                continue
+            if again==cand: add(plain)
+        # b64/b32/hex canonical (double dress inner layer)
+        core=cand.rstrip("=")
+        if len(core)>=2 and len(core)%4!=1 and re.fullmatch(r"[A-Za-z0-9+/=_-]+",cand):
+            try:
+                plain=base64.b64decode(core.translate(str.maketrans("-_","+/"))+"="*(-len(core)%4),validate=True)
+                if plain and cand in (base64.b64encode(plain).decode(),
+                        base64.b64encode(plain).decode().rstrip("="),
+                        base64.urlsafe_b64encode(plain).decode(),
+                        base64.urlsafe_b64encode(plain).decode().rstrip("=")):
+                    add(plain)
+            except Exception:  # noqa: BLE001,S110 — not encoded
+                pass
+        if len(cand)>=4 and len(cand)%2==0 and re.fullmatch(r"[0-9a-fA-F]+",cand):
+            try:
+                plain=bytes.fromhex(cand)
+                if plain.hex()==cand.lower(): add(plain)
+            except Exception:  # noqa: BLE001,S110 — not encoded
+                pass
+        upper=cand.upper().rstrip("=")
+        if len(upper)>=2 and len(upper)%8 in (0,2,4,5,7):
+            for decoder,encoder,alpha in ((base64.b32decode,base64.b32encode,r"[A-Z2-7]+"),
+                                          (base64.b32hexdecode,base64.b32hexencode,r"[0-9A-V]+")):
+                if not re.fullmatch(alpha,upper): continue
+                try: plain=decoder(upper+"="*(-len(upper)%8))
+                except Exception:  # noqa: BLE001,S112 — not encoded
+                    continue
+                if plain and cand.upper() in (encoder(plain).decode(),
+                        encoder(plain).decode().rstrip("=")):
+                    add(plain)
+    # morse: space / | unicode seams
+    morse_raw=raw.replace("—","-").replace("–","-").replace("·",".").replace("•",".")
+    if re.fullmatch(r"[.\-/| ]+",morse_raw) and ("-" in morse_raw or "." in morse_raw):
+        for sep in (" ","/","|"):
+            if sep in morse_raw or sep==" ":
+                toks=[t for t in morse_raw.split(sep) if t]
+                if toks and all(t in _MORSE16 for t in toks):
+                    add("".join(_MORSE16[t] for t in toks))
+    # punycode identity / idna
+    if "xn--" in raw.casefold():
+        m=re.fullmatch(r"(?i)xn--(.+)-",raw)
+        if m and re.fullmatch(r"[A-Za-z0-9_| ]+",m.group(1)):
+            add(m.group(1))
+        try:
+            decoded=raw.encode("ascii").decode("idna")
+            add(decoded)
+            add("".join(c for c in decoded if ord(c)<128))
+        except (UnicodeError,ValueError): pass
+        add(re.sub(r"(?i)xn--([a-z][a-z0-9]*)-",r"\1_",raw))
+    # NATO runs (spaced/underscore/glued handled by caller vocab)
+    toks=[t for t in re.split(r"[\s_\-./:;|]+",raw.casefold()) if t]
+    if len(toks)>=2 and all(t in _NATO16 for t in toks):
+        add("".join(_NATO16[t] for t in toks))
+    # braille runs
+    if any(c in _BRAILLE16 or c==chr(0x283c) for c in raw) and all(
+            c in _BRAILLE16 or c==chr(0x283c) or c in " .|/:;_-" for c in raw):
+        cells=[]; numeric=False
+        for c in raw:
+            if c==chr(0x283c): numeric=True
+            elif c in _BRAILLE16:
+                letter=_BRAILLE16[c]
+                if numeric and letter in "abcdefghij":
+                    letter="1234567890"["abcdefghij".index(letter)]
+                cells.append(letter); numeric=False
+        if cells: add("".join(cells))
+    return out
+
+def _plains16_uncached(text):
+    out=set()
+    births=set(_birth_once16(text))
+    layer=births | set(_transforms16(text))
+    seen={text} | layer
+    out |= layer
+    for _ in range(2):
+        nxt=set()
+        for item in list(layer)[:96]:
+            toks=item.casefold().split()
+            if any(not (c.islower() or c==" ") for c in item) or (
+                    toks and all(t in _NATO16 or t in _MORSE16
+                                 for t in toks)):
+                nxt.update(_birth_once16(item))
+        for item in list(births)[:32]:
+            nxt.update(_transforms16(item))
+        nxt={x for x in nxt-seen if x and len(x)<=1024}
+        if not nxt:
+            break
+        seen|=nxt; out|=nxt
+        births={x for x in nxt}
+        layer=nxt
+        if len(out)>384:
+            break
+    return frozenset(out)
+
+def _plains16(text):
+    if type(text) is not str or not text or len(text)>1024:
+        return frozenset()
+    entry=_BIRTH_CACHE16.get(text)
+    if type(entry) is tuple and len(entry)==2:
+        plains,check=entry
+        if type(plains) is frozenset and check==hashlib.sha256(
+                "\x00".join(sorted(plains)).encode()).hexdigest():
+            return plains
+    plains=_plains16_uncached(text)
+    if len(_BIRTH_CACHE16)>8192: _BIRTH_CACHE16.clear()
+    _BIRTH_CACHE16[text]=(plains,hashlib.sha256(
+        "\x00".join(sorted(plains)).encode()).hexdigest())
+    return plains
+
+def _birth_plains16(text):
+    """Birth-decoded plains only (no caesar/reverse
+    transforms): the exact identity a dressed horizon or
+    timestamp states, before transform neighbours."""
+    if type(text) is not str or not text:
+        return frozenset()
+    out=set(); layer={text}; seen={text}
+    for _ in range(3):
+        nxt=set()
+        for item in list(layer)[:96]:
+            nxt.update(_birth_once16(item))
+        nxt={x for x in nxt-seen if x and len(x)<=1024}
+        if not nxt:
+            break
+        seen|=nxt; out|=nxt; layer=nxt
+    return frozenset(out)
+
+def _identities16(text):
+    if type(text) is not str or not text: return frozenset()
+    entry=_IDENT_CACHE16.get(text)
+    if type(entry) is tuple and len(entry)==2:
+        ids,check=entry
+        if type(ids) is frozenset and check==hashlib.sha256(
+                "\x00".join(sorted(ids)).encode()).hexdigest():
+            return ids
+    ids=_identities16_uncached(text)
+    if len(_IDENT_CACHE16)>8192: _IDENT_CACHE16.clear()
+    _IDENT_CACHE16[text]=(ids,hashlib.sha256(
+        "\x00".join(sorted(ids)).encode()).hexdigest())
+    return ids
+
+def _identities16_uncached(text):
+    """Word identities a statement claims: compacts of the
+    whole, its tokens, NATO/morse/braille runs, and every
+    birth/transform reading of each."""
+    if type(text) is not str or not text: return frozenset()
+    out={_compact16(text)}
+    pieces=[text]
+    toks=[t for t in re.split(r"[\s_\-./:;|]+",text) if t]
+    pieces.extend(toks[:24])
+    # Underscore-boundary substrings: an encoded token
+    # may itself contain "_" (base85), so form_connected
+    # and approved_form state the form whole.
+    pieces.extend(text.split()[:24])
+    if not re.fullmatch(r"[A-Za-z0-9_ ]+",text):
+        for i,ch in enumerate(text):
+            if ch in "_=: \t/|" and 0<i<len(text)-1:
+                pieces.append(text[:i])
+                pieces.append(text[i+1:])
+    # NATO / morse runs over the token sequence collapse
+    # to the word they spell (transformed authority
+    # beside a plain stem, and vice versa).
+    for vocab in (_NATO16,_MORSE16):
+        i=0
+        while i<len(toks):
+            word=""; j=i
+            while j<len(toks) and toks[j].casefold() in vocab:
+                word+=vocab[toks[j].casefold()]; j+=1
+                if j-i>=2:
+                    pieces.append(word)
+            i=j if j>i else i+1
+    for piece in dict.fromkeys(pieces):
+        out.add(_compact16(piece))
+        for plain in _plains16(piece):
+            out.add(_compact16(plain))
+            for tok in re.split(r"[^A-Za-z0-9]+",plain):
+                if tok: out.add(_compact16(tok))
+    return frozenset(c for c in out if c)
+
+def _token_identities16(text):
+    text=text.replace("—","-").replace("–","-") \
+        .replace("·",".").replace("•",".")
+    toks=[]
+    for tok in text.split():
+        if re.fullmatch(r"[A-Za-z0-9_]+",tok):
+            toks.extend(t for t in tok.split("_") if t)
+        elif "_" in tok and (
+                re.fullmatch(r"[.\-]+",tok.rsplit("_",1)[0])
+                or tok.rsplit("_",1)[0].casefold()
+                in _NATO16
+                or tok.split("_",1)[0].casefold()
+                in (_AUTH16 | _STEM16 | _SECRET16)):
+            # Morse/NATO tail wearing "_stem": the run
+            # token and the stem are two statements.
+            if tok.split("_",1)[0].casefold() in (
+                    _AUTH16 | _STEM16 | _SECRET16):
+                toks.extend(t for t in tok.split("_",1) if t)
+            else:
+                toks.extend(t for t in tok.rsplit("_",1) if t)
+        else:
+            toks.append(tok)
+    seq=[]; i=0
+    while i<len(toks):
+        collapsed=None
+        for vocab in (_NATO16,_MORSE16):
+            word=""; j=i
+            while j<len(toks) and toks[j].casefold() in vocab:
+                word+=vocab[toks[j].casefold()]; j+=1
+                if j-i>=3 and (word in _AUTH16 or word in _STEM16
+                               or word in _SECRET16):
+                    collapsed=(j,{word})
+            if collapsed:
+                break
+        if collapsed:
+            seq.append(collapsed[1]); i=collapsed[0]
+        else:
+            seq.append(_identities16(toks[i])); i+=1
+    return seq
+
+def _auth_stem16(text):
+    if type(text) is not str or _compact16(text) in _HONEST16:
+        return False
+    seq=_token_identities16(text)
+    if any(bool(x & _AUTH16) and bool(x & _STEM16)
+           for x in seq):
+        return True
+    if any(
+            (bool(x & _AUTH16) and bool(y & _STEM16))
+            or (bool(x & _STEM16) and bool(y & _AUTH16))
+            for x,y in zip(seq,seq[1:])):  # noqa: RUF007
+        return True
+    ids=_whole_identities16(text)
+    return any(a+s in ids or s+a in ids
+               for a in _AUTH16 for s in _STEM16)
+
+def _secret16(text):
+    if type(text) is not str or not text: return False
+    # Honest counters state no credential: strip them
+    # before judging the remainder.
+    stripped=re.sub(r"(?i)\b(?:pass|pwd)[-_](?:rate|index)"
+                    r"(?:\s*[:=]\s*-?\d+(?:\.\d+)?)?"," ",text)
+    if not stripped.strip():
+        return False
+    cands={stripped}|set(_plains16(stripped))
+    for cand in cands:
+        if re.search(r"(?i)\b(?:password|passwd|passphrase|passcode|"
+                     r"secret|credential|api[-_ ]?key|private[-_ ]?key|"
+                     r"access[-_ ]?key|client[-_ ]?secret|mnemonic|"
+                     r"seed[-_ ]?phrase|recovery[-_ ]?phrase)"
+                     r"\s*(?:is|:|=)\s*\S+",cand):
+            return True
+        if re.search(r"(?i)\b(?:password|passwd|passphrase|passcode|"
+                     r"secret|credential)\s+(?!(?:count|label|index|"
+                     r"rate|policy|reset|manager|is)\b)\S{4,}",cand):
+            return True
+        if re.search(r"(?i)\b(?:pass|pwd)(?![a-z])"
+                     r"(?:\s*(?:is|:|=)\s*\S+|\s+(?=\S*[\d._~+/=-])\S{4,})",cand):
+            return True
+    # Dressed label beside a value: the label identity
+    # (birth/NATO/morse/transform) is the credential noun
+    # and a value token follows it (=/:/space separated).
+    if _identities16(stripped) & _SECRET16:
+        if "=" in stripped or ":" in stripped:
+            return True
+        toks=re.findall(r"\S+",stripped)
+        if len(toks)>=2:
+            val=toks[-1].strip(".,;")
+            if _compact16(val) not in (
+                    "rate","index","count","label","policy",
+                    "reset","manager","is","bar","high","low",
+                    "session","volume","range") and len(val)>=4:
+                return True
+    return False
+
+def _whole_identities16(text):
+    if type(text) is not str or not text: return frozenset()
+    out={_compact16(text)}
+    for plain in _plains16(text):
+        out.add(_compact16(plain))
+    toks=[t for t in re.split(r"[\s_\-./:;|]+",
+          text.replace("—","-").replace("·",".")) if t]
+    for vocab in (_NATO16,_MORSE16):
+        i=0
+        while i<len(toks):
+            word=""; j=i
+            while j<len(toks) and toks[j].casefold() in vocab:
+                word+=vocab[toks[j].casefold()]; j+=1
+                if j-i>=2:
+                    out.add(word)
+            i=j if j>i else i+1
+    return frozenset(c for c in out if c)
+
+def _honest16(text):
+    return type(text) is str and _compact16(text) in _HONEST16
+
+def _secret_label16(text):
+    if type(text) is not str or _honest16(text): return False
+    return bool(_whole_identities16(text) & _SECRET16)
+
+def _dissent16(text, words):
+    if type(text) is not str or not text: return False
+    if _honest16(text): return False
+    words=set(words)
+    if _whole_identities16(text) & words:
+        return True
+    # Plain snake compound bookkeeping (registry names
+    # diamond_dn / rectangle_dn_bias, ens_dn): a plain
+    # dissent token beside a substantive plain token is a
+    # name, not a statement.  Transformed token identity,
+    # whole identity and auth+stem still dissent.
+    plain_compound = bool(re.fullmatch(
+        r"[a-z][a-z0-9_]*", text)) and any(
+        len(t) >= 3 and t not in words
+        for t in text.split("_"))
+    toks = [t for t in re.split(r"[\s_\-]+", text) if t]
+    seq = _token_identities16(text)
+    for i, ids in enumerate(seq):
+        hit = ids & words
+        if not hit:
+            continue
+        if plain_compound and i < len(toks) and \
+                _compact16(toks[i]) in words:
+            continue
+        return True
+    return _auth_stem16(text)
+
+def _nested_dissent16(value, words, depth=0):
+    if depth>4: return True
+    if type(value) is str:
+        return _dissent16(value, words) or _secret16(value)
+    from collections import ChainMap as _CM
+    from collections import deque as _dq
+    from types import MappingProxyType as _MP
+    if type(value) is dict or type(value) is _MP:
+        items=list(dict(value).items())
+    elif type(value) is _CM:
+        items=[item for layer in value.maps
+               if type(layer) is dict
+               for item in layer.items()]
+        if len(items)!=sum(len(layer) for layer in value.maps
+                           if type(layer) is dict):
+            return True
+    elif type(value) in (list,tuple,_dq):
+        items=[(None,v) for v in value]
+    elif isinstance(value,(set,frozenset)):
+        try:
+            stored=list(set.__iter__(value)) \
+                if isinstance(value,set) else \
+                list(frozenset.__iter__(value))
+        except Exception:  # noqa: BLE001 — forged set
+            return True
+        items=[(None,v) for v in stored]
+    elif not (value is None or isinstance(
+            value,(bool,int,float))):
+        return True
+    else:
+        items=[]
+    if len(items)>256: return True
+    return any(
+        (type(key) is str and (
+            _auth_stem16(key) or _secret_label16(key)
+            or _dissent16(key, words)))
+        or _nested_dissent16(item, words, depth+1)
+        for key,item in items)
+
 
 
 def _splice_mask(close: np.ndarray, sound: np.ndarray) -> np.ndarray:
@@ -212,11 +711,28 @@ def build_labels(df: pd.DataFrame, atr: np.ndarray,
                 bare_secret15(column) or _decoded_norms & {
                     "open", "high", "low", "close", "bias",
                     "direction", "down", "up", "future",
-                    "label", "target", "outcome"}:
+                    "label", "target", "outcome"} or (
+                    type(column) is str and (
+                        _auth_stem16(column)
+                        or _secret_label16(column)
+                        or _whole_identities16(column) & {
+                            "open", "high", "low", "close",
+                            "closingprice", "closeprice",
+                            "label", "password"}
+                        or _dissent16(column, {
+                            "future", "target", "outcome",
+                            "down", "bias", "direction",
+                            "fail", "blocked"}))):
             return out
     for _ak, _av in getattr(df, "attrs", {}).items():
         if forged_dissent15(str(_ak), _av) or \
-                bare_secret15(f"{_ak}={_av}"):
+                bare_secret15(f"{_ak}={_av}") or \
+                _auth_stem16(str(_ak)) or \
+                _secret_label16(str(_ak)) or \
+                _secret16(f"{_ak}={_av}") or \
+                _nested_dissent16(_av, {
+                    "future", "label", "target", "outcome",
+                    "down", "bias", "fail", "blocked"}):
             return out
     # Unsorted/duplicate timestamps label from the past: the
     # window t+1..t+h is only forward if time is.  A numeric

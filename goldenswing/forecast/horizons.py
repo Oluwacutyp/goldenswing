@@ -50,11 +50,13 @@ from ._guard import bare_secret15 as _bare15
 from ._guard import count as _count_g
 from ._guard import decoded_forms14 as _decoded14
 from ._guard import decoded_forms15 as _decoded15
+from ._guard import decoded_forms16 as _decoded16
 from ._guard import fin as _fin_g
 from ._guard import forged_dissent15 as _forged15
 from ._guard import forged_key15 as _forged_key15
 from ._guard import mapping_layers15 as _layers15
 from ._guard import pos_int as _pos_int_g
+from ._guard import secret_statement16 as _secret16
 from ._guard import sequence_items15 as _seq15
 from ._guard import stored_mapping15 as _stored_map15
 from ._guard import unit as _unit_g
@@ -133,7 +135,21 @@ def _fold_compact(key) -> str:
                    if c.isalnum() and not _ud.combining(c))
 
 
+from functools import lru_cache as _lru_cache16
+
+
+@_lru_cache16(maxsize=8192)
+def _decoded_compacts_cached(key: str) -> tuple:
+    return tuple(_decoded_compacts_uncached(key))
+
+
 def _decoded_compacts(key) -> list[str]:
+    if type(key) is str and 0 < len(key) <= 128:
+        return list(_decoded_compacts_cached(key))
+    return _decoded_compacts_uncached(key)
+
+
+def _decoded_compacts_uncached(key) -> list[str]:
     import base64 as _b64
     import codecs as _codecs
     if type(key) is not str or not key or len(key) > 128:
@@ -166,6 +182,7 @@ def _decoded_compacts(key) -> list[str]:
             pass
     cands += _decoded14(raw)
     cands += _decoded15(raw)
+    cands += _decoded16(raw)
     for c in cands:
         fc = _fold_compact(c)
         if fc and fc not in out:
@@ -717,7 +734,7 @@ def verdict_for(r: HorizonResult) -> str:
         if type(d) is not str and isinstance(d, str):
             d = str.__str__(d)
         if type(d) is str:
-            if _bare15(d):
+            if _bare15(d) or _secret16(d):
                 return True
             return any(
                 _fold_compact(c) in _DISSENT_COLS
