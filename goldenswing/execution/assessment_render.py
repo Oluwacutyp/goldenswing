@@ -934,7 +934,8 @@ def _is_secret_text(text: str) -> bool:
     # Dress14 (census14c): Caesar/braille/NATO/morse/code/
     # pig-latin/roman/keyboard secret labels + plain secret
     # phrases, same decoder as state_io/census/evidence.
-    from ..state_io import _dress14_secret
+    from ..state_io import _dress14_secret, _restore_dress15
+    _restore_dress15()
     if _dress14_secret(text):
         return True
     if _dressed_forged(text) or _encoded_secret(text):
@@ -2095,7 +2096,8 @@ def _phrase_dissent13(text, _depth=0) -> bool:
             for r in _readings15(text)):
         return True
     # Dress14 halt phrases (census14c), plain and dressed.
-    from ..state_io import _dress14_dissent
+    from ..state_io import _dress14_dissent, _restore_dress15
+    _restore_dress15()
     if _dress14_dissent(text):
         return True
     skeleton = _claim_skeleton(str.__str__(text)[:4096])

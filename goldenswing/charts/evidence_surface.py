@@ -50,6 +50,9 @@ from ..execution.census_reads import (
     RECORDED_ONLY_REASONS,
 )
 from ..execution.evidence_map import evidence_map
+from ..state_io import _dress14_dissent as _DISSENT15_JUDGE
+from ..state_io import _dress14_secret as _SECRET15_JUDGE
+from ..state_io import _restore_dress15 as _RESTORE15
 
 #: Evidence state -> (badge words, plain-words meaning). A code
 #: with no entry here is a bug, not a silent label. Order is the
@@ -1271,11 +1274,12 @@ def _phrase12(value) -> bool:
     if type(value) is str and value in _PHRASE12_CACHE:
         return _PHRASE12_CACHE[value]
     # Dress14 halt phrases (census14c), plain and dressed —
-    # same decoder as state_io/census/assessment.
-    from ..state_io import _dress14_dissent
+    # same decoder as state_io/census/assessment.  Pinned
+    # judge (census15c): callback rebinding cannot blind.
+    _RESTORE15()
     result = bool(_PHRASE12.search(plain)) \
         or _dressed_dissent13(value) \
-        or _dress14_dissent(value) \
+        or _DISSENT15_JUDGE(value) \
         or _dressed14(value)
     if type(value) is str:
         if len(_PHRASE12_CACHE) > 4096:
@@ -2365,9 +2369,9 @@ def _text(value) -> str:
     _restore12()
     # Dress14 secret labels/phrases (census14c): the field
     # is absent, never partial, like web13c dress.
-    from ..state_io import _dress14_secret
-    if _dress14_secret(
-            _HONEST12.sub("honest", clean)):
+    _RESTORE15()
+    if _SECRET15_JUDGE(_HONEST12.sub("honest", clean)) \
+            or _SECRET15_JUDGE(clean):
         return ""
     # Plain-phrase scrub (chart12c): spaced cvv / bare
     # spaced IBAN rode evidence text whole — this seam

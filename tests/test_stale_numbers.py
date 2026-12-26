@@ -639,6 +639,150 @@ _MIME_BLOCK_RE = re.compile(
     r"[A-Za-z0-9+/=]{4,}[ \t]*$", re.MULTILINE)
 
 
+# Dressed count/noun (census15b): NATO phonetic (alfa..
+# whisky, alpha/whiskey spellings), braille letters with
+# the number sign, morse, chunked encoded tokens (base64/
+# hex split by space/dot/hyphen/colon) and decimal/octal
+# byte lists spell the same claim to any reader.
+_NATO_WORDS = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j",
+    "juliet": "j", "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+_NATO_ALT = "|".join(sorted(_NATO_WORDS, key=len, reverse=True))
+_NATO_RUN_RE = re.compile(
+    r"\b(?:" + _NATO_ALT + r")(?:[ -](?:x-ray|"
+    + _NATO_ALT + r")){3,}\b", re.IGNORECASE)
+_BRAILLE_LETTERS = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_BRAILLE_RE = re.compile(r"[⠁-⣿]")
+_MORSE = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+          ".": "e", "..-.": "f", "--.": "g", "....": "h",
+          "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+          "--": "m", "-.": "n", "---": "o", ".--.": "p",
+          "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+          "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+          "-.--": "y", "--..": "z"}
+_MORSE_RUN_RE = re.compile(
+    r"(?<![.-])(?:[.-]{1,4} ){3,}[.-]{1,4}(?![.-])")
+_CHUNKED_RES = (
+    re.compile(
+        r"(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/]{4}={0,2}"
+        r"[ .\-_:]){3,}[A-Za-z0-9+/]{2,4}={0,2}"
+        r"(?![A-Za-z0-9+/=])"),
+    re.compile(
+        r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[ .\-_:]){7,}"
+        r"[0-9A-Fa-f]{2}(?![0-9A-Fa-f])"))
+_BYTE_LIST_RE = re.compile(r"\b\d{2,3}(?: \d{2,3}){7,}\b")
+
+
+def _braille_decode(text):
+    out, number = [], False
+    for ch in text:
+        if ch == "⠼":
+            number = True
+            continue
+        letter = _BRAILLE_LETTERS.get(ch)
+        if letter is None:
+            number = False
+            out.append(ch)
+        elif number and letter in "abcdefghij":
+            out.append(str(("abcdefghij".index(letter) + 1)
+                           % 10))
+        else:
+            number = False
+            out.append(letter)
+    return "".join(out)
+
+
+def _dressed_variants(norm, lowered):
+    variants = []
+    if any(w in lowered for w in
+           ("alfa", "alpha", "bravo", "papa", "whisky",
+            "whiskey", "sierra", "tango", "foxtrot")):
+        def _nato(m):
+            return "".join(
+                _NATO_WORDS.get(w, "x")
+                for w in re.split(r"[ -]", m.group(0).lower())
+                if w)
+        decoded = _NATO_RUN_RE.sub(_nato, norm)
+        if decoded != norm and any(
+                w in decoded.casefold()
+                for w in _ENCODED_KEYWORDS):
+            variants.append(decoded)
+    if _BRAILLE_RE.search(norm):
+        decoded = _braille_decode(norm)
+        if any(w in decoded.casefold()
+               for w in _ENCODED_KEYWORDS) or any(
+                c.isdigit() for c in decoded):
+            variants.append(decoded)
+    if ".-" in norm or "-." in norm:
+        def _morse(m):
+            return "".join(_MORSE.get(t, "")
+                           for t in m.group(0).split())
+        decoded = _MORSE_RUN_RE.sub(_morse, norm)
+        if decoded != norm and any(
+                w in decoded.casefold()
+                for w in _ENCODED_KEYWORDS):
+            variants.append(decoded)
+    # Chunked encoded / byte-list dress: only a decoding
+    # carrying a roster/census keyword earns a variant.
+    for match in [m for pat in _CHUNKED_RES
+                  for m in list(pat.finditer(norm))[:10]]:
+        surface = match.group(0)
+        joined = re.sub(r"[ .\-_:]", "", surface)
+        if len(joined) < 16:
+            continue
+        for plain in _decoded_plains(joined):
+            if any(w in plain.casefold()
+                   for w in _ENCODED_KEYWORDS):
+                variants.append(norm.replace(surface, plain, 1))
+                break
+    for match in list(_BYTE_LIST_RE.finditer(norm))[:10]:
+        nums = [int(n) for n in match.group(0).split()]
+        for base in (10, 8):
+            try:
+                plain = "".join(
+                    chr(int(str(n), base)) for n in nums)
+            except (ValueError, OverflowError):
+                continue
+            if plain.isprintable() and any(
+                    w in plain.casefold()
+                    for w in _ENCODED_KEYWORDS):
+                variants.append(
+                    norm.replace(match.group(0), plain, 1))
+                break
+    return variants
+
+
+# Forged authority (census15b): an approval/verification
+# stamp lending credence to a dissent or off-by-one count
+# is a forged decision claim, however honest the count
+# beside it reads.
+_AUTHORITY_CLAIM_RE = re.compile(
+    r"\b(?:owner[- ]approved|approved\s+by\s+(?:the\s+)?"
+    r"owner|officially\s+(?:verified|approved|certified)|"
+    r"verified\s+by\s+(?:the\s+)?(?:owner|audit)|"
+    r"audited\s+(?:count|registry|roster)|"
+    r"official\s+(?:verdict|count|registry|roster)|"
+    r"certified\s+(?:count|registry|roster))\b"
+    r"[^.\n]{0,60}?\b(?:shadow|recorded[- ]only|"
+    r"never\s+trade|do\s+not\s+trade|votes?|voting|"
+    r"live[- ]money|real\s+money|not\s+live|disabled|"
+    r"138|140)\b"
+    r"|\b(?:shadow|recorded[- ]only|never\s+trade|"
+    r"live[- ]money|real\s+money)\b[^.\n]{0,40}?\b"
+    r"(?:owner[- ]approved|approved\s+by\s+(?:the\s+)?"
+    r"owner|officially\s+(?:verified|approved))\b",
+    re.IGNORECASE)
+
+
 @functools.lru_cache(maxsize=32)
 def _variants(text):
     """(text,) or (text, normalized): when normalization is
@@ -702,6 +846,7 @@ def _variants(text):
                    for word in _ENCODED_KEYWORDS):
                 variants.append(
                     norm.replace(surface, plain, 1))
+    variants.extend(_dressed_variants(norm, lowered))
     return tuple(variants)
 
 
@@ -1074,6 +1219,11 @@ def _readme_registry_errors(text, names):
         errors.append(
             "registry: plain-phrase dissent denies the "
             "live roster (all/none shadow or not live)")
+    if any(_AUTHORITY_CLAIM_RE.search(variant)
+           for variant in _variants(text)):
+        errors.append(
+            "registry: forged authority claim stamps a "
+            "dissent or off-by-one count")
     # Synonym roster nouns (census10c): "31 strategies /
     # setups / systems / entries" in the README is the
     # registry claim renamed.  Roster-scale or banned
@@ -2436,6 +2586,11 @@ def _readme_census_errors(text, recorded, voting):
         r"|\bcensus\s+voting\s+(?:is\s+)?(?:enabled|on)\b",
         variant, re.IGNORECASE)
         for variant in _variants(text))
+    if any(_AUTHORITY_CLAIM_RE.search(variant)
+           for variant in _variants(text)):
+        errors.append(
+            "census: forged authority claim stamps a "
+            "vote/dissent the tree does not carry")
     if not voting and voting_claim:
         errors.append(
             "census: README claims a vote but no voting "
@@ -2671,17 +2826,31 @@ def _stale_count_hits(surfaces, root, expected=None):
                         _BANNED_COUNT_RE.finditer(lowered)]
         number_spans = [(m.start(), m.end()) for m in
                         _NUMBER_SPAN_RE.finditer(lowered)]
+        # Weak-synonym hair prefilter (census15b): only a
+        # near-roster digit count or a spelled hundred near
+        # the noun can be the hair; every number near
+        # "methods" in code is not a claim scan trigger.
+        hair_spans = [(m.start(), m.end()) for m in
+                      re.finditer(r"\b1[1-7][0-9]\b|\bhundred\b",
+                                  lowered)]
         for noun in _SYNONYM_NOUNS:
             word = noun.split()[0]
             if word not in lowered:
                 continue
             roster_noun = noun in _ROSTER_SYNONYMS
-            measure_noun = noun in _MEASURE_SYNONYMS
+            # Exact-count hair (census15b): weak synonyms
+            # (models/variants/patterns/...) at 138/140 in
+            # live/registry context rename the roster claim
+            # exactly like measure nouns; a measured count
+            # without that context stays legal.
+            measure_noun = not roster_noun
             if not _banned_near(lowered, banned_spans, word) \
-                    and not ((roster_noun or measure_noun)
-                             and _banned_near(
-                                 lowered, number_spans, word,
-                                 window=30)):
+                    and not _banned_near(
+                        lowered,
+                        number_spans if noun in _ROSTER_SYNONYMS
+                        or noun in _MEASURE_SYNONYMS
+                        else hair_spans,
+                        word, window=30):
                 continue
             for value, raw, _r in (
                     _claims_before(text, noun)
@@ -2703,6 +2872,11 @@ def _stale_count_hits(surfaces, root, expected=None):
                 hits.append(
                     f"{p.relative_to(root)}: stale registry "
                     f"size {raw!r}")
+        if any(_AUTHORITY_CLAIM_RE.search(variant)
+               for variant in _variants(text)):
+            hits.append(
+                f"{p.relative_to(root)}: forged authority "
+                "claim stamps a dissent or off-by-one count")
         # perf21b: ASCII NFKC/invisible-translate identity.
         norm = " ".join(
             (text if text.isascii() else

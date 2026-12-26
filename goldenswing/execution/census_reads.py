@@ -337,6 +337,25 @@ _SECRET_DRESS_RE = re.compile(
     r"((?:[-_][a-z]+)*\s*(?:[:=])\s*\S+"
     r"|\s+(?:is\s+)?\S+)")
 
+#: Bare pass/pwd secret (census15b): "pass: hunter2" /
+#: "pwd=hunter2" / "pass hunter2" rode a recorded detail;
+#: honest pass_rate / pwd_index / "pass rate" carry no
+#: separator or digit-bearing value and stay clean.
+_BARE_PASS_RE = re.compile(
+    r"(?i)(?<![a-z0-9_])(?:pass|pwd)"
+    r"(?:\s*[:=]\s*\S+|\s+(?=\S*\d)\S+)")
+
+#: Forged authority (census15b): an approval/verification
+#: stamp on a vote/trade/live-money claim in a detail.
+_AUTHORITY_CLAIM_RE = re.compile(
+    r"(?i)\b(?:owner[- ]approved|approved\s+by\s+"
+    r"(?:the\s+)?owner|officially\s+(?:verified|approved|"
+    r"certified)|verified\s+by\s+(?:the\s+)?(?:owner|"
+    r"audit)|official\s+(?:verdict|count|registry))\b"
+    r"[^.\n]{0,60}?\b(?:votes?|voting|trade|trading|"
+    r"live[- ]money|real\s+money|shadow|recorded[- ]only|"
+    r"138|140)\b")
+
 #: Phrase dissent in a census detail/reason (census12b):
 #: "order was not filled" recorded as a premium read.
 _PHRASE_DISSENT_RE = re.compile(
@@ -458,10 +477,61 @@ def _normalized_text(v: str) -> str:
                                     m.group(0)), out)
 
 
+# NATO/braille/chunked dress (census15b): papa alfa
+# sierra sierra whisky..., braille letters, and base64/
+# hex split into chunks spell the secret/dissent plainly.
+_NATO_WORDS = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j",
+    "juliet": "j", "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+_NATO_ALT = "|".join(sorted(_NATO_WORDS, key=len, reverse=True))
+_NATO_RUN_RE = re.compile(
+    r"\b(?:" + _NATO_ALT + r")(?:[ -](?:x-ray|"
+    + _NATO_ALT + r")){3,}\b", re.IGNORECASE)
+_BRAILLE_LETTERS = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_CHUNKED_RE = re.compile(
+    r"(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/]{2,8}={0,2}"
+    r"[ .\-_:]){3,}[A-Za-z0-9+/]{2,8}={0,2}"
+    r"(?![A-Za-z0-9+/=])")
+
+
 def _decoded_candidates(v: str) -> list:
     if len(v) > 4096:
         return []
     out = [v.translate(_ROT13_TABLE), _atbash(v)]
+    lowered = v.casefold()
+    if any(w in lowered for w in
+           ("alfa", "alpha", "bravo", "papa", "whisky",
+            "whiskey", "sierra", "tango", "foxtrot")):
+        out.append(_NATO_RUN_RE.sub(
+            lambda m: "".join(
+                _NATO_WORDS.get(w, "x")
+                for w in re.split(r"[ -]", m.group(0).lower())
+                if w), v))
+    if any("⠁" <= ch <= "⣿" for ch in v):
+        out.append("".join(
+            _BRAILLE_LETTERS.get(ch, ch) for ch in v))
+    for match in list(_CHUNKED_RE.finditer(v))[:10]:
+        joined = re.sub(r"[ .\-_:]", "", match.group(0))
+        if len(joined) < 12:
+            continue
+        for decoder in (lambda t: base64.b64decode(
+                t + "=" * (-len(t) % 4), validate=True),
+                        bytes.fromhex):
+            try:
+                plain = decoder(joined).decode("utf-8")
+            except Exception:  # noqa: BLE001, S112
+                continue
+            if plain.isprintable():
+                out.append(plain)
     out.append(v[::-1])
     if "=" in v:
         try:
@@ -519,12 +589,21 @@ def _dress_claim(v: str) -> bool:
             texts.append(text)
     for text in texts:
         if _SECRET_DRESS_RE.search(text) \
+                or _BARE_PASS_RE.search(text) \
+                or _AUTHORITY_CLAIM_RE.search(text) \
                 or _PHRASE_DISSENT_RE.search(text) \
                 or _PHRASE_CLAIM_RE.search(text):
             return True
         tokens = _LOWER_TOKEN_RE.findall(text.casefold())
         if tokens and all(len(t) == 1 for t in tokens) \
                 and "orderwasnotfilled" in "".join(tokens):
+            return True
+        # NATO/braille runs decode without word spaces
+        # (census15b): the joined letters still spell it.
+        compact = "".join(tokens)
+        if any(phrase in compact for phrase in
+               ("donottrade", "nevertrade", "familiesvote",
+                "allplaybooksshadow", "orderwasnotfilled")):
             return True
     stripped = v.strip()
     if stripped.startswith("{"):
@@ -1044,11 +1123,15 @@ def _census_reads(census) -> tuple[list, dict]:
     # "recorded" is a forged decision claim.  Absent basis
     # is the older card shape and stays recorded.
     basis = dict.get(census, "basis")
-    if basis is not None and basis != (
+    # Exact str only (census15b): an evil basis object's
+    # __eq__ claimed the honest basis while its callback
+    # rewrote status/frame past their checks.
+    if basis is not None and (type(basis) is not str
+                              or basis != (
             "detector reads on the frame as held at emit "
             "time; recorded evidence only — no census "
             "family carries decision weight "
-            "(execution/census_reads.py, measured)"):
+            "(execution/census_reads.py, measured)")):
         return [], {
             "status": "not_recorded",
             "reason": "census snapshot incomplete — family "

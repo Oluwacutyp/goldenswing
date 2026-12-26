@@ -53,9 +53,15 @@ from fractions import Fraction
 from pathlib import Path
 
 from ..state_io import _NATO14, atomic_write_json
+from ..state_io import _dress14_dissent as _DISSENT15_JUDGE
 from ..state_io import (
     _dress14_readings as _state_readings14,
 )
+from ..state_io import (
+    _dress15_text_readings as _READINGS15_JUDGE,
+)
+from ..state_io import _forged15_text as _FORGED15_JUDGE
+from ..state_io import _restore_dress15 as _RESTORE15
 
 #: FUNNEL PATCH §3: these lists are DERIVED from the one playbook
 #: registry (``playbook_registry.PLAYBOOK_REGISTRY``) — the runner's
@@ -1221,6 +1227,17 @@ def _container_items14(value, cap: int = 64):
         if _cls.__len__(value) > cap:
             return ("unreadable", None)
         return ("seq", list(_cls.__iter__(value)))
+    # ChainMap (census15c): iterating yields keys only and
+    # shadowed maps hid the kill/dissent whole; every
+    # stored map is the mapping it spells.
+    if type(value).__name__ == "ChainMap" \
+            and type(value).__module__ == "collections":
+        _items15 = [pair for _map in value.maps
+                    if isinstance(_map, dict)
+                    for pair in dict.items(_map)]
+        if len(_items15) > cap:
+            return ("unreadable", None)
+        return ("map", _items15)
     if type(value) in _DICT_VIEW14:
         if len(value) > cap:
             return ("unreadable", None)
@@ -1951,6 +1968,19 @@ def _kill_names(entry, _depth: int = 0) -> tuple[str, ...]:
             found = _KILL_BY_VOCAB_FROZEN.get(key, ())
             if found:
                 return found
+    # Chunked/NATO/braille kill name (census15c):
+    # quebec-mike-underscore-mike-five / separated
+    # braille qm_m5 dropped the kill unpaused.
+    if isinstance(entry, str):
+        _RESTORE15()
+        for _reading15 in _READINGS15_JUDGE(entry):
+            _canon15 = canonical_token(_reading15)
+            if _canon15 in ALL_PLAYBOOK_NAMES:
+                return (_canon15,)
+            _found15 = _KILL_BY_SQUASH_FROZEN.get(
+                _squash(_canon15), ())
+            if _found15:
+                return _found15
     # Separator string (census14c): "qm_m5,qm_m15" /
     # space/semicolon/newline/slash lists dropped every
     # kill; each token binds.  Whole-entry identity and
@@ -2182,6 +2212,29 @@ def _phrase_countermand(text, *, demo_only=False) -> bool:
     words = _phrase_words13(plain)
     if _phrase_plain13(words, demo_only=demo_only):
         return True
+    # Chunked/NATO/braille dissent + forged authority
+    # twins (census15c) beside the grant read inert:
+    # round14 judged the plain/NATO-key spelling only.
+    # Shape-gated so honest identifiers never pay it.
+    _compact15 = re.sub(r"[^a-z0-9]", "", plain.casefold())
+    if _compact15.startswith(
+            ("official", "verified", "genuine", "actual")) \
+            or any("\u2800" <= c <= "\u28ff" for c in plain) \
+            or re.search(
+                r"[A-Za-z0-9+/=]{2,}[._/:;|]"
+                r"[A-Za-z0-9+/=]{2,}", plain) \
+            or sum(1 for _t in re.findall(
+                r"[A-Za-z]+", plain)
+                if _t.casefold() in _NATO14) >= 3:
+        _RESTORE15()
+        if _FORGED15_JUDGE(plain) \
+                or _DISSENT15_JUDGE(plain):
+            return True
+        for _reading15 in _READINGS15_JUDGE(plain):
+            if _phrase_plain13(
+                    _phrase_words13(_reading15),
+                    demo_only=demo_only):
+                return True
     # Encoded dress (config13a, perf-bounded): cheap
     # rot13/atbash/reverse transforms of the whole text,
     # then bounded decode rounds only for encoded-looking
@@ -2491,6 +2544,26 @@ def _bad_keys(values) -> list[str]:
                 return True
         if _dressed_safe:
             return False
+        # Forged authority / chunked-hex / NATO-hyphen /
+        # braille key twins (census15c): official_ok and
+        # its dress loaded beside the honest schema.
+        _RESTORE15()
+        if _FORGED15_JUDGE(text) \
+                and _bool_word13(value) is not False:
+            return True
+        if canon not in _KNOWN_FROZEN:
+            _safe15 = False
+            for _reading15 in _READINGS15_JUDGE(text):
+                _squash15 = _squash(
+                    canonical_token(_reading15))
+                if _squash15 in _SAFETY_SQUASH_FROZEN:
+                    if _safety_bad_plain(_squash15, value):
+                        return True
+                    _safe15 = True
+                elif _squash15 in _ALL_KEY_SQUASH_FROZEN:
+                    return True
+            if _safe15:
+                return False
         if type(key) is not str:
             return True  # subclass key dress (lying hash/eq)
         if nested:
@@ -3827,6 +3900,12 @@ def _twin_dissent13(key, value, *, demo_only=False):
         return (False, False, None, None)
     if _phrase_countermand(text, demo_only=demo_only):
         return (True, False, None, None)
+    # Forged authority twin (census15c) is dissent beside
+    # the grant, never agreement; a denial stands.
+    _RESTORE15()
+    if _FORGED15_JUDGE(text) \
+            and _bool_word13(value) is not False:
+        return (True, False, None, None)
     halt = {"standdown", "manualonly", "donottrade",
             "handsoff", "emergency", "ordersoff", "paused",
             "killswitch", "halted", "tradingpaused",
@@ -3843,6 +3922,9 @@ def _twin_dissent13(key, value, *, demo_only=False):
     _nato = _nato_key14(text)
     if _nato:
         _candidates.append(_nato)
+    # Chunked/braille twin key (census15c) is the gate
+    # key it spells.
+    _candidates.extend(_READINGS15_JUDGE(text))
     for candidate in _candidates:
         canon = _affix_stripped(canonical_token(candidate))
         squash = _squash_canon(canon)
@@ -3900,7 +3982,14 @@ _GATE_PROBE14 = (
     "note", "flags", "stand_down", "manual_only",
     "do_not_trade", "paused_2", "trading_paused",
     "emergency_stop", "max_risk_pct", "position_cap",
-    "demo_mode", "paper_only")
+    "demo_mode", "paper_only") + tuple(
+    # Forged authority twins (census15c) a __getattr__
+    # may mint beside the grant.
+    f"{_pre}_{_suf}"
+    for _pre in ("official", "verified", "genuine",
+                 "actual")
+    for _suf in ("connected", "healthy", "ok", "filled",
+                 "confirmed", "demo"))
 
 
 def _gate_twins14(obj, field_names=(), base=None,
@@ -4196,7 +4285,9 @@ def _make_restore14():
         "_caesar_squashes14", "_disabled_entries_state",
         "_plain_dict", "_plain_seq", "_plain_str",
         "_squash", "_vocab_key", "defaults",
-        "_clean_bool", "_clean_int", "LiveConfigStore")
+        "_clean_bool", "_clean_int", "LiveConfigStore",
+        "_DISSENT15_JUDGE", "_READINGS15_JUDGE",
+        "_FORGED15_JUDGE", "_RESTORE15")
     funcs = tuple(
         (name, globals()[name],
          getattr(globals()[name], "__defaults__", None),

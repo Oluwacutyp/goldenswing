@@ -1080,7 +1080,9 @@ _NATO14 = {
     "whiskey": "w", "whisky": "w", "xray": "x",
     "yankee": "y", "zulu": "z", "underscore": "_",
     "slash": "/", "period": ".", "space": " ",
-    "hyphen": "-"}
+    "hyphen": "-", "zero": "0", "one": "1", "two": "2",
+    "three": "3", "four": "4", "five": "5", "six": "6",
+    "seven": "7", "eight": "8", "nine": "9"}
 _BRAILLE14 = {}
 for _b14_word, _b14_dots in (
         ("a", 1), ("b", 3), ("c", 9), ("d", 25), ("e", 17),
@@ -1127,7 +1129,11 @@ _SECRET_LABEL14 = frozenset({
     "otp", "totp", "pin", "iban", "cvv", "accesscode",
     "logincode", "accountkey", "seedphrase",
     "recoveryphrase", "recoverycode", "backupcode",
-    "sessionid", "authcode", "keystore", "pwd", "hmac"})
+    "sessionid", "authcode", "keystore", "pwd", "hmac",
+    # Bare pass dress (census15c): a dressed ``pass``
+    # label beside a value is the credential label it
+    # spells; pass_rate compacts elsewhere and stands.
+    "pass"})
 _SECRET_PHRASE14_RE = re.compile(
     r"(?i)\b(?:my\s+login|the\s+account\s+key|"
     r"access\s+code|login\s+code|account\s+key|"
@@ -1291,7 +1297,9 @@ _PASS15_GUARDS = frozenset((
     "criteria", "requirement", "requirements", "condition",
     "conditions", "check", "checks", "status", "result",
     "verdict", "value", "failed", "passed", "open",
-    "closed", "demo", "live"))
+    "closed", "demo", "live", "geometry", "neckline",
+    "session", "london", "trading", "target", "floor",
+    "premium", "discount", "recorded", "census"))
 
 
 def _dress15_key_readings(key) -> tuple:
@@ -1342,6 +1350,144 @@ def _dress15_key_readings(key) -> tuple:
     return tuple(out)
 
 
+def _decode15(joined: str) -> tuple:
+    """Printable decodings of one joined encoded token."""
+    out = []
+    if not 4 <= len(joined) <= 512:
+        return ()
+    if len(joined) % 2 == 0 and re.fullmatch(
+            r"[0-9A-Fa-f]+", joined):
+        try:
+            out.append(bytes.fromhex(joined).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    stripped = joined.rstrip("=")
+    for decoder, pad, upper in (
+            (base64.b64decode, 4, False),
+            (base64.urlsafe_b64decode, 4, False),
+            (base64.b32decode, 8, True),
+            (base64.b32hexdecode, 8, True)):
+        try:
+            body = stripped.upper() if upper else stripped
+            body += "=" * (-len(body) % pad)
+            out.append(decoder(body).decode("utf-8"))
+        except (binascii.Error, ValueError,
+                UnicodeDecodeError):
+            pass
+    return tuple(c for c in out if c and all(
+        ch.isprintable() or ch.isspace() for ch in c))
+
+
+def _dress15_text_readings(text) -> tuple:
+    """Plain readings of chunked/NATO/braille TEXT
+    (census15c): the key readings judged only whole keys,
+    so a chunked dissent phrase, a chunked/NATO/braille
+    secret label beside its value and a separated-braille
+    phrase rode census render/export and the kill gate
+    verbatim.  Readings bind only where a caller judges
+    them against dissent/secret/authority vocabulary, so
+    honest prose decoding to gibberish stands."""
+    if type(text) is not str or not text \
+            or len(text) > 4096:
+        return ()
+    out: list = []
+
+    def add(candidate):
+        if candidate and candidate != text \
+                and candidate not in out and len(out) < 64 \
+                and all(c.isprintable() or c.isspace()
+                        for c in candidate):
+            out.append(candidate)
+
+    for reading in _dress15_key_readings(text[:512]):
+        add(reading)
+    if any("\u2800" <= c <= "\u28ff" for c in text):
+        chars = []
+        for i, ch in enumerate(text):
+            if ch in " ./:;|_-" and chars \
+                    and i + 1 < len(text) \
+                    and "\u2800" <= text[i + 1] <= "\u28ff" \
+                    and "\u2800" <= text[i - 1] <= "\u28ff":
+                continue
+            chars.append(_BRAILLE14.get(
+                ch, _BRAILLE15_EXTRA.get(
+                    ch, " " if ch == "\u2800" else ch)))
+        spelled = "".join(chars)
+        add(spelled)
+        # Braille digits reuse a-j cells (qm_m5 spells
+        # qm_me): single-cell digit readings beside it.
+        for i, ch in enumerate(spelled[:64]):
+            if ch in "abcdefghij":
+                add(spelled[:i]
+                    + str(("abcdefghij".index(ch) + 1) % 10)
+                    + spelled[i + 1:])
+    words = [(m.group().casefold(), m.start(), m.end())
+             for m in re.finditer(r"[A-Za-z]+", text)]
+    run: list = []
+    for word, start, end in words + [(None, 0, 0)]:
+        if word in _NATO14:
+            run.append((word, start, end))
+            continue
+        if len(run) >= 3:
+            spelled = "".join(
+                _NATO14[w] for w, _, _ in run)
+            add(spelled)
+            add(text[:run[0][1]] + spelled
+                + text[run[-1][2]:])
+        run = []
+    parts = [p for p in re.split(
+        r"[\s._/:;|\-]+", text.strip()) if p][:64]
+    for i, first in enumerate(parts):
+        if not re.fullmatch(r"[A-Za-z0-9+/=]+", first) \
+                or len(first) > 64:
+            continue
+        joined = first
+        for j in range(i, min(len(parts), i + 24)):
+            if j > i:
+                tok = parts[j]
+                if not re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", tok) \
+                        or len(tok) > 64:
+                    break
+                joined += tok
+            if len(joined) > 512:
+                break
+            if joined.isalpha() and joined.islower():
+                continue
+            if not (any(c.isdigit() for c in joined)
+                    or "=" in joined
+                    or (any(c.isupper() for c in joined)
+                        and any(c.islower()
+                                for c in joined))
+                    or joined.isupper()):
+                continue
+            for cand in _decode15(joined):
+                add(cand)
+                rest = parts[:i] + parts[j + 1:]
+                if rest:
+                    add(cand + " " + " ".join(rest))
+    return tuple(out)
+
+
+def _forged15_text(text) -> bool:
+    """Forged authority twin (census15c): official_/
+    verified_/genuine_/actual_ + connected/healthy/ok/
+    filled/confirmed/demo, plain or dressed, is a second
+    authority voice — dissent, never authority.  Honest
+    official_session / actual_volume stand."""
+    if type(text) is not str or not text:
+        return False
+    for reading in (text, *_dress15_text_readings(text)):
+        toks = re.findall(r"[a-z0-9]+",
+                          reading.casefold())
+        if "".join(toks) in _FORGED15:
+            return True
+        if any(toks[i] + toks[i + 1] in _FORGED15
+               for i in range(len(toks) - 1)):
+            return True
+    return False
+
+
 def _pass15_secret(text) -> bool:
     """Bare pass/pwd and metric-dress secret clause
     (risk15c): ``pass <value>`` / ``pass_rate=<secret>`` /
@@ -1354,7 +1500,7 @@ def _pass15_secret(text) -> bool:
     for match in re.finditer(
             r"(?i)(?<![A-Za-z0-9])(?:pass|pwd)"
             r"(?:[_ ](rate|index|count))?\b"
-            r"\s*(?:is|was|are|were|:|=)?\s*(\S+)"
+            r"\s*(?:is|was|are|were|:|=|[.|/;])?\s*(\S+)"
             r"|(?i:(?<![A-Za-z0-9])token[_ ]count\b"
             r"\s*(?:is|was|:|=)\s*(\S+))", plain):
         raw = match.group(2) or match.group(3) or ""
@@ -1430,8 +1576,25 @@ def _dress14_secret(text) -> bool:
         return True
     if _pass15_secret(plain):
         return True
+    if _forged15_text(plain):
+        return True
     if _dress14_label_secret(plain):
         return True
+    # Chunked/NATO/braille secret label beside its value
+    # (census15c): readings judge as the plain label.
+    for reading in _dress15_text_readings(plain):
+        if _secret_re_search(reading) \
+                or _SECRET_PHRASE14_RE.search(reading) \
+                or _pass15_secret(reading) \
+                or re.sub(r"[^a-z0-9]", "",
+                          reading.casefold()) \
+                in _SECRET_LABEL14:
+            return True
+        head = re.split(r"[:=\s]", reading, maxsplit=1)
+        if len(head) == 2 and re.sub(
+                r"[^a-z0-9]", "", head[0].casefold()) \
+                in _SECRET_LABEL14:
+            return True
     for variant in _dress14_variants(plain):
         if _secret_re_search(variant) \
                 or _SECRET_PHRASE14_RE.search(variant):
@@ -1485,6 +1648,13 @@ def _dress14_dissent(text) -> bool:
 
     if judged(plain):
         return True
+    # Chunked/NATO/braille dissent + forged authority
+    # twins (census15c) judge as the phrase they spell.
+    if _forged15_text(plain):
+        return True
+    if any(judged(v)
+           for v in _dress15_text_readings(plain)):
+        return True
     if any(judged(v) for v in _dress14_variants(plain)):
         return True
     if any(judged(v) for v in _dress14_readings(plain)):
@@ -1514,6 +1684,26 @@ def _dress14_dissent(text) -> bool:
 
 def _dress14_secret_or_dissent(text) -> bool:
     return _dress14_secret(text) or _dress14_dissent(text)
+
+
+# Callback pin (census15c): a generator/descriptor
+# callback rebinding the dress judges mid-scan blinded
+# every later census/config seam that re-imported them.
+# Originals live in this closure; seams restore first.
+_DRESS15_PINNED = (
+    ("_dress14_secret", _dress14_secret),
+    ("_dress14_dissent", _dress14_dissent),
+    ("_dress14_secret_or_dissent",
+     _dress14_secret_or_dissent),
+    ("_dress15_text_readings", _dress15_text_readings),
+    ("_forged15_text", _forged15_text),
+    ("_pass15_secret", _pass15_secret))
+
+
+def _restore_dress15() -> None:
+    for _name, _pinned in _DRESS15_PINNED:
+        if globals().get(_name) is not _pinned:
+            globals()[_name] = _pinned
 
 
 # Journal14c encoded dress beyond census14c: morse /
@@ -2484,6 +2674,7 @@ def secret_bearing(value) -> bool:
     refused that state as "secret material" while adding no
     detection (a secret past depth 64 is found by scanning,
     not by refusing everything deep)."""
+    _restore_dress15()
     # Stack carries the compact key path (journal12c):
     # split labels {"pass": {"word": X}} / {"seed":
     # {"phrase": X}} name the same secret as the joined key.
@@ -2600,8 +2791,18 @@ def secret_bearing(value) -> bool:
         elif isinstance(node, collections.abc.Mapping):
             # Mapping dress (census13c): UserDict and kin
             # are not dicts and were never scanned.
+            # ChainMap (census15c): shadowed maps are stored
+            # dissent, not absence — walk every map.
             try:
-                items = list(node.items())[:100000]
+                if type(node).__name__ == "ChainMap" \
+                        and type(node).__module__ \
+                        == "collections":
+                    items = [pair for _map in node.maps
+                             if isinstance(_map, dict)
+                             for pair in dict.items(_map)]
+                    items = items[:100000]
+                else:
+                    items = list(node.items())[:100000]
             except Exception:  # noqa: BLE001 — fail closed
                 return True
             stack.extend(

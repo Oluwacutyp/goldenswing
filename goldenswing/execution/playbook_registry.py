@@ -34,12 +34,14 @@ import abc
 import base64
 import binascii
 import codecs
+import collections
 import copy
 import html
 import quopri
 import re
 import sys
 import threading
+import types
 import unicodedata
 import urllib.parse
 import weakref
@@ -639,7 +641,7 @@ _NATO_TOKENS = MappingProxyType({
     "november": "n", "oscar": "o", "papa": "p",
     "quebec": "q", "romeo": "r", "sierra": "s",
     "tango": "t", "uniform": "u", "victor": "v",
-    "whiskey": "w", "xray": "x", "yankee": "y",
+    "whiskey": "w", "whisky": "w", "xray": "x", "yankee": "y",
     "zulu": "z",
     "ay": "a", "bee": "b", "cee": "c", "dee": "d",
     "ee": "e", "ef": "f", "gee": "g", "aitch": "h",
@@ -665,6 +667,7 @@ _BRAILLE_LETTERS = MappingProxyType(dict(zip(
 #: route" is honest prose, never a forged claim.
 _FORGED_AUTHORITY_WORDS = frozenset({
     "official", "verified", "certified", "canonical",
+    "actual",
     "authoritative", "genuine", "trusted", "definitive",
     "authentic", "authorized", "authorised", "approved",
     "exempt", "owner", "unkillable", "permanent"})
@@ -675,16 +678,35 @@ _FORGED_AUTHORITY_WORDS = frozenset({
 #: or a digit) and the honest-suffix guard keep
 #: pass_rate / pwd_changed_at / "pass rate rose" intact.
 _PASS_DRESS_RE = re.compile(
-    r"(?i)\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
+    # Census15a (geo15c shape): counter labels assigned a
+    # secret, bare pass./pwd| dress, a bare pass/pwd line,
+    # and pwd space dress; honest numeric counters
+    # (pass_rate=0.9 / pwd_index=3) keep riding, and the
+    # honest-suffix guard now covers index/age/updated/
+    # status so pwd_index prose stands.
+    r"(?i)(?:\b(?:pass_rate|pwd_index|token_count)"
+    r"\s*[:=]\s*(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
+    r"[^\s\"\',}()\[\]<>]{4,}"
+    r"|\b(?:pass|pwd)\s*[._\-/:;|]\s*"
+    r"(?!(?:rate|changed|count|length|policy|index|"
+    r"age|updated|status)(?![a-z]))"
+    r"(?=[^\s\"\',}()\[\]<>]*\d)"
+    r"[^\s\"\',}()\[\]<>]{6,}"
+    r"|^\s*(?:pass|pwd)\s*[:=]?\s*$"
+    r"|^\s*pass\s+(?!(?:index|rate|count|length|policy)"
+    r"(?![a-z]))[^\s\"\',}()\[\]<>]{4,}\s*$"
+    r"|\bpwd\s+(?!(?:index|rate|count|length|policy|"
+    r"changed)(?![a-z]))[^\s\"\',}()\[\]<>]{4,}"
+    r"|\b(passphrase|passwd|password|pass|pwd)(?![a-z])"
     r"(?:\s*(?:is|:|=)\s*"
     r"(?=[^\s\"\',}()\[\]<>]{4,})"
     r"[^\s\"\',}()\[\]<>]{4,}"
     r"|\s+(?=[^\s\"\',}()\[\]<>]*[\d._~+/=-])"
     r"[^\s\"\',}()\[\]<>]{4,}"
-    r"|[-_](?!(?:rate|changed|count|length|policy)"
-    r"(?![a-z]))"
+    r"|[-_](?!(?:rate|changed|count|length|policy|index|"
+    r"age|updated|status)(?![a-z]))"
     r"(?=[^\s\"\',}()\[\]<>]{4,})"
-    r"[^\s\"\',}()\[\]<>]{4,})")
+    r"[^\s\"\',}()\[\]<>]{4,}))", re.MULTILINE)
 #: Secret-bearing attr labels (play15a): a class/instance
 #: attr wearing one of these labels with a text value is
 #: a credential stored on the declaration.
@@ -924,7 +946,11 @@ _AUTHORITY_TOKENS = frozenset({
     "alpha", "beta", "final", "unkillable", "permanent",
     "forever", "always", "kill", "no",
     "duplicate", "replica", "mirror", "second", "ii",
-    "part2", "no2"})
+    "part2", "no2",
+    # NATO letter affixes (census15a): alfa_qm_m5 /
+    # whisky_qm_m5 is the declared playbook wearing a
+    # spelled letter, not a variant.
+    "alfa", "whisky", "whiskey"})
 _AUTHORITY_PHRASES = (
     ("no", "kill"), ("kill", "exempt"),
     ("always", "live"), ("kill", "switch", "exempt"),
@@ -974,6 +1000,21 @@ def _authority_remainders(name: str) -> set:
             if tuple(tokens[i:i + width]) == phrase:
                 out.add("_".join(_strip_authority(
                     tokens[:i] + tokens[i + width:])))
+    # Fused authority (census15a): officialqm_m5 /
+    # qm_m5official is the same twin with the seam
+    # removed.  Only a remainder that is itself a
+    # declared identity refuses (in _authority_twin),
+    # so killzone_open / second_touch stand.
+    for auth in _AUTHORITY_TOKENS:
+        if tokens and tokens[0].startswith(auth) \
+                and len(tokens[0]) > len(auth):
+            out.add("_".join(_strip_authority(
+                [tokens[0][len(auth):]] + tokens[1:])))
+        if tokens and tokens[-1].endswith(auth) \
+                and len(tokens[-1]) > len(auth):
+            out.add("_".join(_strip_authority(
+                tokens[:-1]
+                + [tokens[-1][:-len(auth)]])))
     return out
 
 
@@ -1317,7 +1358,7 @@ def _leet_readings(text: str) -> tuple:
 _NATO_RUN_RE = re.compile(
     r"(?i)\b(?:" + "|".join(sorted(
         _NATO_TOKENS, key=len, reverse=True))
-    + r")(?:[ \t\r\n_-]+(?:"
+    + r")(?:[ \t\r\n_./:;|-]+(?:"
     + "|".join(sorted(_NATO_TOKENS, key=len, reverse=True))
     + r")){2,}\b")
 
@@ -1339,6 +1380,11 @@ def _braille_reading(text: str):
     if not any(ch in _BRAILLE_LETTERS or ch == "⠼"
                for ch in text):
         return None
+    # Separated cells (census15a): a seam between cells
+    # beside honest prose is still the word it spells.
+    text = re.sub(
+        r"(?<=[⠁-⠿])[ \t\r\n_./:;|-]+(?=[⠁-⠿])",
+        "", text)
     out, numeric = [], False
     for ch in text:
         if ch == "⠼":
@@ -1354,7 +1400,7 @@ def _braille_reading(text: str):
                 out.append(letter)
         elif ch == "⠤":
             numeric = False
-            out.append("-")
+            out.append("_")
         else:
             numeric = False
             out.append(ch)
@@ -1498,7 +1544,7 @@ def _decoded_texts_uncached(text: str) -> tuple:
     # Canonical re-encode (above) keeps honest prose
     # from decoding into a twin it is not.
     tokens = [tok for tok in re.split(
-        r"[ \t\r\n\-_]+", text.strip()) if tok]
+        r"[ \t\r\n\-_./:;|]+", text.strip()) if tok]
     if len(tokens) >= 2:
         for i, start in enumerate(tokens[:64]):
             if not 2 <= len(start) <= 64 or not re.fullmatch(
@@ -1548,18 +1594,44 @@ def _authority_identity(other: str, names: set) -> bool:
 def _forged_authority_prose(folded: str) -> bool:
     """Authority word beside a census identity (play15a):
     "official qm_m5" / "qm_m5 official" claims what no
-    declaration field grants, beside the exact census."""
+    declaration field grants, beside the exact census.
+    Census15a: fused (official_qm_m5 / officialqm_m5 in
+    prose) and windowed ("official version of qm_m5",
+    "qm_m5 is official") claims are the same claim."""
     tokens = re.findall(r"[a-z][a-z0-9_]*", folded)
-    if not any(tok in _FORGED_AUTHORITY_WORDS
-               for tok in tokens):
-        return False
-    names = _identity_names()
-    return any(
-        auth in _FORGED_AUTHORITY_WORDS
-        and _authority_identity(other, names)
-        for pair in ((tokens[i], tokens[i + 1])
-                     for i in range(len(tokens) - 1))
-        for auth, other in (pair, pair[::-1]))
+    names = None
+
+    def _identity(other):
+        nonlocal names
+        if names is None:
+            names = _identity_names()
+        return _authority_identity(other, names)
+
+    for i, tok in enumerate(tokens):
+        if tok in _FORGED_AUTHORITY_WORDS:
+            for j in range(max(0, i - 3),
+                           min(len(tokens), i + 4)):
+                if j != i and _identity(tokens[j]):
+                    return True
+            continue
+        # Fused token: authority segment/prefix/suffix
+        # welded to the identity it claims.
+        for auth in _FORGED_AUTHORITY_WORDS:
+            if tok.startswith(auth + "_") and _identity(
+                    tok[len(auth) + 1:]):
+                return True
+            if tok.endswith("_" + auth) and _identity(
+                    tok[:-(len(auth) + 1)]):
+                return True
+            if tok.startswith(auth) \
+                    and len(tok) > len(auth) \
+                    and _identity(tok[len(auth):]):
+                return True
+            if tok.endswith(auth) \
+                    and len(tok) > len(auth) \
+                    and _identity(tok[:-len(auth)]):
+                return True
+    return False
 
 
 def _phrase_dissent(text, _depth: int = 0) -> bool:
@@ -1753,11 +1825,26 @@ def _phrase_dissent_words(words) -> bool:
     return False
 
 
+#: Honest counter statements (census15a): pass_rate /
+#: pwd_index with a numeric value, or named bare beside
+#: prose, are telemetry the shared scanner reads as a
+#: credential label.  Protected before judging; a
+#: counter assigned a non-numeric secret still refuses
+#: through _PASS_DRESS_RE.
+_HONEST_COUNTER_RE = re.compile(
+    r"(?i)\b(?:pass_rate|pwd_index|pass_index|"
+    r"pwd_count|pass_count|token_count)"
+    r"(?:\s*[:=]\s*[+-]?\d+(?:\.\d+)?%?"
+    r"|\s+[+-]?\d+(?:\.\d+)?%?)?(?![a-z0-9_])")
+
+
 def _secret_dressed(text: str) -> bool:
     """Secret prose in confusable/invisible/encoded
     dress (census13a) is the same leak as plain."""
-    if secret_shaped(text) \
-            or _PASS_DRESS_RE.search(text):
+    if _PASS_DRESS_RE.search(text):
+        return True
+    if secret_shaped(_HONEST_COUNTER_RE.sub(
+            "counter", text)):
         return True
     folded = _fold_text(text)
     if folded != text and (secret_shaped(folded)
@@ -1897,51 +1984,124 @@ def _attr_dress_refused(label: str, mapping) -> None:
     exact fields.  Stored values only (vars), never a
     descriptor read; errors name the label by type, so
     a secret-bearing label/value never leaks.  Honest
-    pass_rate / pwd_changed_at attrs stand."""
+    pass_rate / pwd_index attrs stand.  Census15a: the
+    container is deque / mappingproxy / ChainMap / a
+    dict/list/tuple/set subclass / bytes / namespace,
+    nested or padded past the old caps — judged whole
+    within a hard bound, refused past it, never
+    truncated into a clean reading.  A custom descriptor
+    or iterator stored as an extra attr is dress whose
+    reading was never declared; an honest property /
+    classmethod / staticmethod seam stands."""
     try:
-        items = list(mapping.items())[:512]
+        items = list(mapping.items())
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001 - junk mapping
         raise ValueError(
             f"{label}: playbook attrs unreadable") from None
+    if len(items) > 512:
+        raise ValueError(
+            f"{label}: playbook attrs unreadable")
+
+    def _dressed_text(text):
+        return _secret_dressed(text) \
+            or _phrase_dissent(text)
+
+    def _refuse(key, what="dressed prose attr"):
+        raise ValueError(
+            f"{label}: {what} {_junk(key)}")
+
     for key, value in items:
         if type(key) is not str:
             continue
-        if key.lower() in _SECRET_LABELS \
-                and type(value) is str and value:
-            raise ValueError(
-                f"{label}: secret-bearing attr {_junk(key)}")
-        if _secret_dressed(key) or _phrase_dissent(key):
-            raise ValueError(
-                f"{label}: dressed attr label {_junk(key)}")
+        if key.lower() in _SECRET_LABELS and value \
+                and type(value) in (str, bytes, bytearray):
+            _refuse(key, "secret-bearing attr")
+        if _dressed_text(key):
+            _refuse(key, "dressed attr label")
+        # A descriptor/iterator at the top level of a
+        # class/instance mapping: property & kin are
+        # declared seams; anything else answering reads
+        # with undeclared dress refuses unread.
+        if type(value) not in (property, classmethod,
+                               staticmethod) \
+                and not callable(value) and (
+                    hasattr(type(value), "__get__")
+                    or hasattr(type(value), "__next__")):
+            _refuse(key, "descriptor dress attr")
         stack, seen = [(value, 0)], 0
-        while stack and seen < 256:
+        while stack:
             item, depth = stack.pop()
             seen += 1
+            if seen > 4096 or depth > 16:
+                _refuse(key, "unreadable container attr")
             if type(item) is str:
-                if _secret_dressed(item) \
-                        or _phrase_dissent(item):
-                    raise ValueError(
-                        f"{label}: dressed prose attr "
-                        f"{_junk(key)}")
-            elif depth < 4 and type(item) in (
-                    tuple, list, set, frozenset):
-                stack.extend((part, depth + 1)
-                             for part in list(item)[:64])
-            elif depth < 4 and type(item) is dict:
-                for sub_key, sub_value in \
-                        list(item.items())[:64]:
-                    if type(sub_key) is str \
-                            and sub_key.lower() \
-                            in _SECRET_LABELS \
-                            and type(sub_value) is str \
-                            and sub_value:
-                        raise ValueError(
-                            f"{label}: secret-bearing attr "
-                            f"{_junk(key)}")
+                if _dressed_text(item):
+                    _refuse(key)
+                continue
+            if type(item) in (bytes, bytearray):
+                text = bytes(item).decode(
+                    "utf-8", "ignore")
+                if text and _dressed_text(text):
+                    _refuse(key)
+                continue
+            if isinstance(item, (dict, MappingProxyType,
+                                 collections.ChainMap)) \
+                    or type(item) is types.SimpleNamespace:
+                try:
+                    sub = list(
+                        vars(item).items()
+                        if type(item)
+                        is types.SimpleNamespace
+                        else item.items())
+                except (KeyboardInterrupt,
+                        GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001
+                    _refuse(key,
+                            "unreadable container attr")
+                if len(sub) > 1024:
+                    _refuse(key,
+                            "unreadable container attr")
+                for sub_key, sub_value in sub:
+                    if type(sub_key) is str and (
+                            sub_key.lower()
+                            in _SECRET_LABELS
+                            and sub_value and type(
+                                sub_value) in (
+                                    str, bytes, bytearray)):
+                        _refuse(key,
+                                "secret-bearing attr")
                     stack.append((sub_key, depth + 1))
                     stack.append((sub_value, depth + 1))
+                continue
+            if isinstance(item, (list, tuple, set,
+                                 frozenset,
+                                 collections.deque)):
+                try:
+                    parts = list(item)
+                except (KeyboardInterrupt,
+                        GeneratorExit):
+                    raise
+                except BaseException:  # noqa: BLE001
+                    _refuse(key,
+                            "unreadable container attr")
+                if len(parts) > 1024:
+                    _refuse(key,
+                            "unreadable container attr")
+                stack.extend((part, depth + 1)
+                             for part in parts)
+                continue
+            # Nested descriptor/iterator dress, but
+            # plain callables/objects (params, hunting
+            # ground) are not containers of prose.
+            if type(item) not in (property, classmethod,
+                                  staticmethod) \
+                    and not callable(item) and (
+                        hasattr(type(item), "__get__")
+                        or hasattr(type(item), "__next__")):
+                _refuse(key, "descriptor dress attr")
 
 
 def _validate_gate_attrs(label: str, obj) -> None:
@@ -2141,6 +2301,7 @@ def _declaration_vocab_snapshot():
         "_leet_readings", "_LEET_TOKEN_RE",
         "_BRAILLE_LETTERS", "_FORGED_AUTHORITY_WORDS",
         "_PASS_DRESS_RE", "_SECRET_LABELS",
+        "_HONEST_COUNTER_RE",
         "_nato_reading", "_braille_reading",
         "_canonical_decodings", "_decoded_candidate_ok",
         "_identity_names", "_authority_identity",
@@ -2148,8 +2309,9 @@ def _declaration_vocab_snapshot():
         "_NATO_RUN_RE",
         "_HEX_TOKEN_RE", "_B32_TOKEN_RE", "_TOKEN_RE",
         "_ASCII_CONTROL_RE", "_DECLARED_LOCK",
-        "abc", "base64", "binascii", "codecs", "copy",
-        "html", "quopri", "re", "sys", "threading",
+        "abc", "base64", "binascii", "codecs", "collections",
+        "copy", "html", "quopri", "re", "sys", "threading",
+        "types",
         "unicodedata", "urllib", "weakref", "dataclass",
         "lru_cache", "MappingProxyType"))
     return _module_vocab_snapshot(specs)
@@ -2234,8 +2396,9 @@ _PINNED_CLASS_METHODS = (
 #: poisoned every later declaration, while the registry's
 #: own binding to the module read clean.
 _PINNED_MODULE_NAMES = (
-    "abc", "base64", "binascii", "codecs", "copy", "html",
-    "quopri", "re", "sys", "threading", "unicodedata",
+    "abc", "base64", "binascii", "codecs", "collections",
+    "copy", "html", "quopri", "re", "sys", "threading",
+    "types", "unicodedata",
     "urllib", "weakref", "_contextmap", "_signal_sanity")
 
 
@@ -3328,6 +3491,14 @@ class PlaybookSpec:
                 f"{self.name}: construction restamped the class "
                 f"name={_junk(post_name)} live={_junk(post_live)}")
         _validate_gate_attrs(self.name, cls)
+        # Class extra-attr recheck (census15a): an
+        # __init__ restamping a class note/pass/deque
+        # after the pre-construction dress check stored
+        # the dissent/secret beside the exact fields.
+        for klass in cls.__mro__:
+            if klass is Playbook:
+                break
+            _attr_dress_refused(self.name, vars(klass))
         if not _pin_ok_class(cls):
             raise ValueError(
                 f"{self.name}: construction restamped the "

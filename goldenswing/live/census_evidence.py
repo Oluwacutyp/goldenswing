@@ -51,6 +51,11 @@ from ..features import patterns as _feat_patterns
 from ..features import relstrength as _relstrength
 from ..features.config import FeatureConfig
 from ..reader.reader import MarketReader
+from ..state_io import (
+    _dress14_secret_or_dissent as _DRESS15_JUDGE,
+)
+from ..state_io import _pass15_secret as _PASS15_JUDGE
+from ..state_io import _restore_dress15 as _RESTORE15
 from . import patterns as _live_patterns
 from .candle_taxonomy import detect_named_patterns
 from .revival import has_engulfing as _has_engulfing
@@ -364,9 +369,15 @@ def _secret_or_dissent(text):
     # phrases and fresh halt phrases — same decoder as
     # state_io / assessment / evidence surface.  Honest
     # fields are scrubbed first so token_count stands.
-    from ..state_io import _dress14_secret_or_dissent
-    if _dress14_secret_or_dissent(
-            _HONEST_FIELD_RE.sub(" ", text)):
+    # Pinned judges (census15c): a callback rebinding the
+    # state_io dress judges cannot blind this seam, and
+    # the metric-dress clause judges the RAW text first —
+    # honest scrubbing token_count=<secret> erased the
+    # label and left the value standing.
+    _RESTORE15()
+    if _PASS15_JUDGE(text):
+        return True
+    if _DRESS15_JUDGE(_HONEST_FIELD_RE.sub(" ", text)):
         return True
     for variant in _judged_variants(text):
         if _PLACEHOLDER_ONLY_RE.fullmatch(variant.strip()):
