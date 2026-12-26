@@ -81,9 +81,13 @@ from .journal_audit import (
     _authority14_dissent,
     _csv_dup14_dissent,
     _encoded14_variants,
+    _joined15_dissent,
     _redact14_encoded,
     _register14_modules,
     _restore14_env,
+)
+from .journal_audit import (
+    _restore14_canonical as _restore15_ja,
 )
 
 
@@ -95,6 +99,7 @@ def _restore_canonical(_env14=_restore14_env) -> None:
     at import (module foot) are restored and caches
     cleared before each fold/grade."""
     _env14()
+    _restore15_ja()
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
@@ -367,6 +372,19 @@ def _snap(v) -> dict:
     """One snapshot of a dict's stored items, plain str keys.
     A duplicate stored key with a different value snapshots
     as _AMBIGUOUS; identical plain scalars stay themselves."""
+    if type(v).__name__ == "mappingproxy":
+        return dict(v)
+    if type(v).__name__ == "ChainMap":
+        # Every layer (journal15b); shadowed differing
+        # values are ambiguous, never first-wins clean.
+        out = {}
+        for _map in list(vars(v).get("maps") or [])[:16]:
+            for k, val in _snap(_map).items():
+                if k in out and out[k] != val:
+                    out[k] = _AMBIGUOUS
+                elif k not in out:
+                    out[k] = val
+        return out
     if not isinstance(v, dict):
         return {}
     # perf20a: exact str keys cannot duplicate their plain
@@ -2297,6 +2315,8 @@ _SEGMENT_END_RE = re.compile(r"[.\n;:!?()\[\]]")
 
 
 def _phrase_dissent_plain(p: str) -> bool:
+    if _joined15_dissent(p):
+        return True
     text = _phrase_normalized(p)
     # Key=value dress (reader14b): segment splitting on
     # ":" hid "valid: false" beside a fill.
@@ -3037,6 +3057,13 @@ def _refusal_beside_fill(dec: dict) -> bool:
         if depth > 8 or budget[0] <= 0:
             return True  # unreadable dissent flood
         budget[0] -= 1
+        if type(node).__name__ == "mappingproxy":
+            node = dict(node)
+        elif type(node).__name__ == "ChainMap":
+            node = [dict(_m) for _m in
+                    list(vars(node).get("maps") or [])[:16]
+                    if isinstance(_m, dict)
+                    or type(_m).__name__ == "mappingproxy"]
         if isinstance(node, dict):
             for key, value in _snap(node).items():
                 budget[0] -= 1
@@ -3281,6 +3308,14 @@ def _refusal_beside_fill(dec: dict) -> bool:
                                     _code(code))
                                 != CATEGORY_ACCEPTED):
                             return True
+                if type(value).__name__ == "mappingproxy":
+                    value = dict(value)
+                elif type(value).__name__ == "ChainMap":
+                    value = [dict(_m) for _m in list(
+                        vars(value).get("maps") or [])[:16]
+                        if isinstance(_m, dict)
+                        or type(_m).__name__
+                        == "mappingproxy"]
                 if isinstance(value, (set, frozenset,
                                       _deque14,
                                       _Counter14)) or (

@@ -81,6 +81,11 @@ from ..state_io import (
     _callback_restore14,
     _callback_snapshot14,
     _dress14_readings,
+    _dress15_key_readings,
+    _dress15_text_readings,
+    _forged15_text,
+    _object_items15,
+    _pass15_secret,
     _secret_text_hit,
 )
 
@@ -134,6 +139,14 @@ def _redact(text: str) -> str:
     # in a headline redacts whole, never rides verbatim.
     if any(_secret_text_hit(reading)
            for reading in _dress14_readings(text)):
+        return "<redacted>"
+    # Journal15c: chunked/NATO/braille secret dress and
+    # bare pass./pwd| / pass_rate=<secret> redact whole;
+    # honest pass_rate=0.75 / pwd_index=3 stand below.
+    if _pass15_secret(text) or any(
+            _secret_text_hit(reading)
+            or _pass15_secret(reading)
+            for reading in _dress15_text_readings(text)):
         return "<redacted>"
     # Invisible/confusable label dress (exec13c):
     # pass\u202eword / password<tag>= / passw\u0585rd
@@ -443,6 +456,10 @@ def _variant_norms14(key) -> tuple[str, ...]:
     # caesar/UTF-7/punycode/uu/QP) norm as the plain word.
     if isinstance(key, str):
         variants.extend(_dress14_readings(str.__str__(key)))
+        variants.extend(
+            _dress15_key_readings(str.__str__(key)))
+        variants.extend(
+            _dress15_text_readings(str.__str__(key)))
     return tuple(_norm_token(variant)
                  for variant in variants)
 
@@ -575,6 +592,23 @@ _ROT47_LINE_RE = re.compile(b"|".join(
         chr(33 + (ord(c) - 33 + 47) % 94) for c in w).encode())
     for w in _DRESS14_WORDS))
 del _w14, _s14
+# Journal15c dress prefilter: a fully chunked/NATO/
+# forged/pass-dressed record carries no plain substring
+# and evaded the scan whole (braille is non-ASCII and
+# pays the folded check above).
+_DRESS15_LINE_RE = re.compile(
+    rb"(?:(?:[a-z0-9]*[a-z][a-z0-9+/=]*[_./:;|]){2,}"
+    rb"[a-z0-9+/=]{2,}"
+    rb"|(?:alfa|bravo|charlie|delta|echo|foxtrot|golf|"
+    rb"hotel|india|juliett|kilo|lima|mike|november|"
+    rb"oscar|papa|quebec|romeo|sierra|tango|uniform|"
+    rb"victor|whisky|xray|yankee|zulu)"
+    rb"(?:[ ._|:;-]+(?:alfa|bravo|charlie|delta|echo|"
+    rb"foxtrot|golf|hotel|india|juliett|kilo|lima|mike|"
+    rb"november|oscar|papa|quebec|romeo|sierra|tango|"
+    rb"uniform|victor|whisky|xray|yankee|zulu)){2,}"
+    rb"|official[_ ]|verified[_ ]|genuine[_ ]|actual[_ ]"
+    rb"|pass[./:;|]|pwd[./:;|])")
 _SYN_DRESS_WORDS = _dress_word_set((
     "open", "close", "closed", "exit", "liquidation",
     "liquidated", "settled", "filled", "executed",
@@ -661,7 +695,8 @@ def _scan_journal_tail(path: Path,
             if not any(b > 127 for b in line) \
                     and b"==" not in line \
                     and not _DRESS14_LINE_RE.search(lowered) \
-                    and not _ROT47_LINE_RE.search(line):
+                    and not _ROT47_LINE_RE.search(line) \
+                    and not _DRESS15_LINE_RE.search(lowered):
                 # Encoded-dress records (journal13c) carry
                 # base64 padding where the plain substrings
                 # were; a padded line pays the parse.
@@ -674,7 +709,9 @@ def _scan_journal_tail(path: Path,
                     and "event" not in folded \
                     and "exit" not in folded \
                     and not _DRESS14_LINE_RE.search(lowered) \
-                    and not _ROT47_LINE_RE.search(line):
+                    and not _ROT47_LINE_RE.search(line) \
+                    and not _DRESS15_LINE_RE.search(lowered) \
+                    and not any(b > 127 for b in line):
                 continue
         _dup_keys = []
 
@@ -806,7 +843,7 @@ def _scan_journal_tail(path: Path,
         for _k in rec:
             if _k in ("type", "ticket") \
                     or not isinstance(_k, str) \
-                    or len(_k) > 16:
+                    or len(_k) > 512:
                 continue
             # Dress-set gate (journal13c perf): plain keys
             # pay a set lookup, encoded keys the decode.
@@ -1324,6 +1361,8 @@ def _phrase_variants13(value):
     variants.extend(_variant_strings14(stored))
     # Journal14c readings judged as the plain phrase.
     variants.extend(_dress14_readings(stored))
+    # Journal15c chunked/NATO/braille readings alike.
+    variants.extend(_dress15_text_readings(stored))
     if any(c in stored for c in "&#%="):
         variants.append(html.unescape(stored))
         variants.append(urllib.parse.unquote(stored))
@@ -1333,6 +1372,8 @@ def _phrase_variants13(value):
 def _phrase_dissent_text(value) -> bool:
     if not isinstance(value, str):
         return False
+    if _forged15_text(value):
+        return True
     for _cand in _phrase_variants13(value):
         # Confusable/tag/VS/bidi dress folds before the
         # phrase scan (risk13b: h<coptic-a>lted placed).
@@ -1362,6 +1403,14 @@ def _phrase_dissent_text(value) -> bool:
             padded = padded.replace(f" {safe} ", " ")
         if any(f" {phrase} " in padded
                for phrase in _PHRASE_DISSENT):
+            return True
+        # Squashed dress (journal15c): NATO/braille
+        # "accountisreal" is the phrase with its spaces
+        # eaten; safe negations already removed above.
+        _compact = padded.replace(" ", "")
+        if any(phrase.replace(" ", "") in _compact
+               for phrase in _PHRASE_DISSENT
+               if " " in phrase):
             return True
     return False
 
@@ -1481,6 +1530,16 @@ def _acct_phrase_dissent_inner(fields, depth=0) -> bool:
             if _phrase_dissent_text(value):
                 return True
             continue
+        # Namespace/descriptor dress (journal15c).
+        if not isinstance(value, (dict, list, tuple, set,
+                                  frozenset)) \
+                and not hasattr(value, "items"):
+            _attrs = _object_items15(value)
+            if _attrs is None:
+                return True
+            if _attrs and _acct_phrase_dissent_inner(
+                    dict(_attrs), depth + 1):
+                return True
         # Lying/view/custom/object containers (exec14c).
         from .mt5_config import _container_items14
         _kind, _items = _container_items14(value, cap=10000)
@@ -1521,6 +1580,12 @@ def _acct_phrase_dissent_inner(fields, depth=0) -> bool:
                     item, cap=10000)
                 if _ikind == "map" and _acct_phrase_dissent(
                         dict(_iitems), depth + 1):
+                    return True
+                if _ikind == "seq" and \
+                        _acct_phrase_dissent_inner(
+                            {"detail": list(_iitems)},
+                            depth + 1):
+                    # Nested deque/list dress (15c).
                     return True
                 if isinstance(item, dict) and \
                         _acct_phrase_dissent_inner(
@@ -1572,6 +1637,19 @@ def _live_dissent_inner(raw, _depth=0) -> bool:
                 if _ikind == "map" and _live_dissent(
                         dict(_iitems), _depth + 1):
                     return True
+                if _ikind == "seq" and _live_dissent_inner(
+                        {"detail": list(_iitems)},
+                        _depth + 1):
+                    return True
+        if not isinstance(value, (dict, list, tuple, set,
+                                  frozenset)) \
+                and not hasattr(value, "items"):
+            _attrs = _object_items15(value)
+            if _attrs is None:
+                return True
+            if _attrs and _live_dissent_inner(
+                    dict(_attrs), _depth + 1):
+                return True
         if not isinstance(key, str):
             continue
         # Encoded twin (exec14c): base85 "account_kind".

@@ -946,7 +946,8 @@ _SECRET_TOKENS = frozenset({
     "token", "secret", "password", "passwd", "passphrase",
     "passcode", "credential", "credentials", "authorization",
     "bearer", "cookie", "mnemonic", "keystore", "hmac",
-    "otp", "totp", "jwt", "pwd", "cvv", "iban", "ssn",
+    "otp", "totp", "jwt", "pwd", "pass", "cvv", "iban",
+    "ssn",
     "csrf", "xsrf", "cred", "creds", "login",
 })
 _SECRET_COMPOUNDS = (
@@ -1289,7 +1290,7 @@ _FORGED15 = frozenset(
                 "actual")
     for suf in ("connected", "healthy", "ok", "filled",
                 "confirmed", "demo", "win", "live",
-                "fresh"))
+                "fresh", "clearance", "open"))
 _PASS15_GUARDS = frozenset((
     "rate", "index", "count", "is", "was", "the", "only",
     "mode", "gate", "required", "redacted", "none",
@@ -1299,6 +1300,8 @@ _PASS15_GUARDS = frozenset((
     "verdict", "value", "failed", "passed", "open",
     "closed", "demo", "live", "geometry", "neckline",
     "session", "london", "trading", "target", "floor",
+    "rose", "fell", "rises", "falls", "increased",
+    "decreased", "improved", "dropped", "climbed",
     "premium", "discount", "recorded", "census"))
 
 
@@ -1437,7 +1440,23 @@ def _dress15_text_readings(text) -> tuple:
         run = []
     parts = [p for p in re.split(
         r"[\s._/:;|\-]+", text.strip()) if p][:64]
+
+    def _chunkish15(part):
+        return bool(re.fullmatch(r"[A-Za-z0-9+/=]+", part)) \
+            and not part.islower() and (
+                any(c.isdigit() for c in part)
+                or any(c.isupper() for c in part)
+                or "=" in part or "+" in part
+                or "/" in part)
+
     for i, first in enumerate(parts):
+        # A suffix start inside one chunked token is a
+        # partial reading, not an embedded token: it
+        # dropped the negation off "did not lose money"
+        # and judged the suffix as dissent (journal15c).
+        if i and _chunkish15(parts[i - 1]) \
+                and _chunkish15(first):
+            continue
         if not re.fullmatch(r"[A-Za-z0-9+/=]+", first) \
                 or len(first) > 64:
             continue
@@ -1557,7 +1576,8 @@ def _dress14_secret(text) -> bool:
     # space run / braille-roman chars, or is a short label
     # alone; honest journal prose pays one scan only.
     if len(plain) > 40 and not re.search(
-            r"[ \t:=,\u2800-\u28ff\u2160-\u217f]", plain):
+            r"[ \t:=,_./;|\u2800-\u28ff\u2160-\u217f]",
+            plain):
         return False
     if len(plain) <= 40 and " " not in plain:
         label = re.sub(r"[^a-z0-9]", "", plain.casefold())
@@ -1942,6 +1962,10 @@ def _short14_readings(text) -> tuple:
     if type(text) is not str or not text or len(text) > 64:
         return ()
     out = list(_dress14_readings(text))
+    # Journal15c: chunked/NATO/braille identity dress is
+    # the same identity (kilo-one / braille-k1 / 6b|31).
+    out.extend(_dress15_text_readings(text))
+    out.extend(_dress15_key_readings(text))
     if len(text) <= 32:
         out.append(_rot47_14(text))
         out.extend(_caesar14(text, shift)
@@ -1979,7 +2003,7 @@ def _authority14_key(key) -> bool:
     # Hot-path gate: a plain identifier that is no
     # authority word and no caesar/rot47 trigger form
     # wears no dress this judge reads.
-    if re.fullmatch(r"[A-Za-z0-9_]+", key) \
+    if re.fullmatch(r"[A-Za-z0-9]+", key) \
             and _compact14(key) not in _AUTHORITY14 \
             and _compact14(key) not in _FORGED15 \
             and not any(
@@ -2013,7 +2037,9 @@ def _mint14_value(value) -> bool:
         if _compact14(value) in _MINT14:
             return True
         return any(_compact14(r) in _MINT14
-                   for r in _dress14_readings(value))
+                   for r in (*_dress14_readings(value),
+                             *_dress15_text_readings(value),
+                             *_dress15_key_readings(value)))
     return False
 
 
@@ -2029,6 +2055,69 @@ def _authority14_mint(key, value) -> bool:
     return type(value) is str and _compact14(value) in (
         "demo", "live", "ok", "healthy", "connected",
         "fresh", "filled", "confirmed", "win")
+
+
+
+def _object_items15(node):
+    """Stored/descriptor attributes of a plain object
+    (journal15c): dissent/secret in a SimpleNamespace or
+    behind a custom descriptor nulled whole at every seam
+    that only walked dict/list/mapping shapes.  Returns
+    (name, value) pairs, or None when unreadable.  Plain
+    scalars/containers/classes/modules are not objects
+    for this walk; descriptor __get__ is a caller
+    callback, judged under the caller's pins."""
+    if isinstance(node, (str, bytes, bytearray, bool, int,
+                         float, complex, list, tuple, set,
+                         frozenset, dict,
+                         collections.deque)) \
+            or node is None or isinstance(node, type) \
+            or type(node).__module__ in ("builtins",):
+        return ()
+    import types as _types15
+    if isinstance(node, _types15.ModuleType) \
+            or callable(node) and not hasattr(
+                node, "__dict__"):
+        return ()
+    items = []
+    try:
+        stored = object.__getattribute__(node, "__dict__")
+    except Exception:  # noqa: BLE001 — no stored attrs
+        stored = None
+    if isinstance(stored, dict):
+        items.extend(
+            (k, v) for k, v in dict.items(stored)
+            if type(k) is str)
+    seen_names = {k for k, _v in items}
+    for klass in type(node).__mro__:
+        if klass is object:
+            continue
+        for name, attr in vars(klass).items():
+            if name in seen_names or name.startswith("__") \
+                    or len(items) >= 64:
+                continue
+            if hasattr(attr, "__get__") and (
+                    isinstance(attr, property)
+                    or not callable(attr)
+                    and type(attr).__module__ != "builtins"):
+                try:
+                    value = attr.__get__(node, type(node))
+                except Exception:  # noqa: BLE001
+                    return None
+                items.append((name, value))
+                seen_names.add(name)
+    return tuple(items[:64])
+
+
+def _chainmap_items15(node):
+    """Every map of a ChainMap (journal15c): shadowed
+    maps are stored dissent/secret, not absence."""
+    if type(node).__name__ == "ChainMap" \
+            and type(node).__module__ == "collections":
+        return [pair for _map in node.maps
+                if isinstance(_map, dict)
+                for pair in dict.items(_map)]
+    return None
 
 
 def _authority14_bearing(value) -> bool:
@@ -2069,7 +2158,9 @@ def _authority14_bearing(value) -> bool:
             stack.extend(items)
         elif isinstance(node, collections.abc.Mapping):
             try:
-                items = list(node.items())[:100000]
+                _chain = _chainmap_items15(node)
+                items = (_chain if _chain is not None
+                         else list(node.items()))[:100000]
             except Exception:  # noqa: BLE001 - fail closed
                 return True
             for key, sub in items:
@@ -2093,6 +2184,18 @@ def _authority14_bearing(value) -> bool:
             except Exception:  # noqa: BLE001 - fail closed
                 return True
             stack.extend(items)
+        else:
+            # Namespace/descriptor dress (journal15c).
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            _attrs = _object_items15(node)
+            if _attrs is None:
+                return True
+            for _name, _sub in _attrs:
+                if _authority14_mint(_name, _sub):
+                    return True
+                stack.append(_sub)
     return False
 
 
@@ -2124,13 +2227,59 @@ _PIN_MODULES14 = (
 _MISSING14 = object()
 
 
+# Module-global / container-class pins (journal15c): a
+# callback rebinding a seam judge (journal._phrase_
+# polarities, state._dress15_text_readings, monitor.
+# _trade_phrase_dissent) or poisoning collections.deque
+# disarmed the NEXT check while builtins/sys.modules
+# pins stood equal.
+_PIN_GLOBALS15 = {
+    "goldenswing.state_io": (
+        "secret_bearing", "_secret_text_hit",
+        "_dress14_secret", "_dress14_dissent",
+        "_dress15_text_readings", "_dress15_key_readings",
+        "_forged15_text", "_pass15_secret",
+        "_authority14_mint", "_authority14_bearing",
+        "_metric15_secret_value", "_short14_readings",
+        "atomic_write_json", "loads_state_json"),
+    "goldenswing.live.journal_lock": (
+        "_phrase_polarities", "_dissent_error",
+        "_secret_value_hit", "_is_secret_key",
+        "_is_seq_twin", "append_journal_record",
+        "_authority14_mint", "_dress14_readings"),
+    "goldenswing.live.monitor": (
+        "_trade_dissent", "_trade_phrase_dissent",
+        "_finite", "_exact_int", "_authority14_mint",
+        "_dress14_readings", "_short14_readings"),
+    "goldenswing.execution.startup_gate": (
+        "_phrase_dissent_text", "_live_dissent",
+        "_acct_phrase_dissent", "_redact",
+        "_scan_journal_tail", "_authority14_mint",
+        "_dress14_readings", "_secret_text_hit"),
+    "collections": (
+        "deque", "ChainMap", "OrderedDict", "defaultdict",
+        "Counter", "UserDict"),
+    "types": ("MappingProxyType", "SimpleNamespace"),
+}
+
+
 def _callback_snapshot14():
+    globals15 = []
+    for mod_name, attrs in _PIN_GLOBALS15.items():
+        module = sys.modules.get(mod_name)
+        if module is None:
+            continue
+        for attr in attrs:
+            globals15.append(
+                (module, attr,
+                 module.__dict__.get(attr, _MISSING14)))
     return (
         tuple((name, builtins.__dict__.get(
             name, _MISSING14)) for name in _PIN_BUILTINS14),
         tuple((name, sys.modules[name])
               for name in _PIN_MODULES14
-              if name in sys.modules))
+              if name in sys.modules),
+        tuple(globals15))
 
 
 def _callback_restore14(snap) -> None:
@@ -2141,6 +2290,12 @@ def _callback_restore14(snap) -> None:
             builtins.__dict__[name] = value
     for name, module in snap[1]:
         sys.modules[name] = module
+    if len(snap) > 2:
+        for module, attr, value in snap[2]:
+            if value is _MISSING14:
+                module.__dict__.pop(attr, None)
+            else:
+                module.__dict__[attr] = value
 
 
 def _callback_changed14(snap) -> bool:
@@ -2837,6 +2992,22 @@ def secret_bearing(value) -> bool:
             except Exception:  # noqa: BLE001 — fail closed
                 return True
             stack.extend((item, key_path) for item in items)
+        else:
+            # Namespace/descriptor dress (journal15c):
+            # {"pass": v} as an attribute persisted clean.
+            if (id(node), key_path) in seen:
+                continue
+            seen.add((id(node), key_path))
+            _attrs = _object_items15(node)
+            if _attrs is None:
+                return True
+            for _name, _sub in _attrs:
+                if _secret_key_name(_name) \
+                        or _metric15_secret_value(
+                            _name, _sub):
+                    return True
+                stack.append((_sub, key_path))
+                stack.append((_name, key_path))
     return False
 
 
@@ -3295,7 +3466,9 @@ def _stored_plain(value, _depth=0, _seen=frozenset(),
         if _flag is not None:
             _flag[0] = True  # items() is a caller callback
         try:
-            items = list(value.items())
+            _chain = _chainmap_items15(value)
+            items = _chain if _chain is not None \
+                else list(value.items())
         except Exception as exc:
             raise ValueError(
                 "state mapping unreadable") from exc
@@ -3446,6 +3619,35 @@ def _journal_fingerprint(path: Path):
             hashlib.sha256(head + tail).hexdigest())
 
 
+def _restore_placeholder15(plain, sanitized):
+    """<redacted> placeholder preservation (journal15c):
+    sanitize_finite redacts a whole note carrying only
+    ``password=<redacted>`` — the purge save must land
+    byte-identical or the real secret stays on disk.
+    Restore only strings this seam itself judges clean
+    and that carry the placeholder; a credential token
+    after the placeholder (decoy dress) stays redacted."""
+    if type(plain) is str:
+        if sanitized == "[redacted]" \
+                and plain != "[redacted]" \
+                and ("<redacted>" in plain
+                     or "[redacted]" in plain) \
+                and not secret_bearing({"note": plain}):
+            return plain
+        return sanitized
+    if isinstance(plain, dict) \
+            and isinstance(sanitized, dict):
+        return {key: _restore_placeholder15(
+                    plain.get(key), sub)
+                for key, sub in sanitized.items()}
+    if isinstance(plain, (list, tuple)) \
+            and isinstance(sanitized, list) \
+            and len(plain) == len(sanitized):
+        return [_restore_placeholder15(a, b)
+                for a, b in zip(plain, sanitized)]
+    return sanitized
+
+
 def atomic_write_json(path: str | Path, obj, **kw) -> None:
     """Atomic strict-JSON write: non-finite -> null, always.
     Secret-bearing state refuses at the seam (journal11c)."""
@@ -3477,8 +3679,9 @@ def atomic_write_json(path: str | Path, obj, **kw) -> None:
                 "refusing to persist it")
         _seam_check(pins)
         flag = [False]
-        plain = sanitize_finite(
-            _stored_plain(obj, _flag=flag))
+        _stored = _stored_plain(obj, _flag=flag)
+        plain = _restore_placeholder15(
+            _stored, sanitize_finite(_stored))
         _seam_check(pins)
         if secret_bearing(plain) \
                 or _authority14_bearing(plain):

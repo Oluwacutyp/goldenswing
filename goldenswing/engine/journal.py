@@ -52,6 +52,9 @@ import sys
 import threading
 import unicodedata
 import zlib
+from collections import ChainMap as _ChainMap
+from collections import deque as _deque
+from types import MappingProxyType as _MappingProxyType
 
 try:
     import fcntl
@@ -352,6 +355,238 @@ _EXTRA_FOLD = {
     "\u017f": "s", "\u0131": "i", "\u00f8": "o",
     "\u0111": "d", "\u0142": "l", "\u00e6": "ae",
     "\u0153": "oe", "\u00fe": "th"}
+# Chunked/NATO/braille dress (journal15a): chunked
+# b64/hex/b32/b32hex seamed by _ . / : ; | , , NATO
+# phonetic (alfa/whisky and the full NATO words) and
+# separated braille beside a booked win booked clean while
+# the plain sentence refused.  Decoders are canonical
+# (re-encode must reproduce the joined token) where the
+# alphabet has a canonical form, so honest names/telemetry
+# never decode into twins; readings are judged against
+# vocabulary, never stored.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j",
+    "juliet": "j", "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+_BRAILLE15 = dict(zip(
+    "\u2801\u2803\u2809\u2819\u2811\u280b\u281b\u2813"
+    "\u280a\u281a\u2805\u2807\u280d\u281d\u2815\u280f"
+    "\u281f\u2817\u280e\u281e\u2825\u2827\u283a\u282d"
+    "\u283d\u2835",
+    "abcdefghijklmnopqrstuvwxyz"))
+_CHUNK_SEPS15 = "_./:;|, "
+_CHUNK_SEQ15 = re.compile(
+    r"[A-Za-z0-9+/=]{2,}(?:[_./:;|,][A-Za-z0-9+/=]{1,})+")
+_BRAILLE_RUN15 = re.compile(
+    r"[\u2800-\u28ff]+(?:[ \t._/|:;,\-]+[\u2800-\u28ff]+)*")
+_FORGED_PREFIXES15 = frozenset((
+    "official", "verified", "genuine", "actual"))
+_FORGED_STEMS15 = frozenset((
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo", "win", "clearance"))
+_FORGED_TEXT15 = re.compile(
+    r"(?i)\b(official|verified|genuine|actual)"
+    r"[ _./:;|,\-]?"
+    r"(connected|healthy|ok|filled|confirmed|demo|win|"
+    r"clearance)\b\s*(?:[:=]|is)\s*([A-Za-z0-9_\-]+)")
+
+
+def _chunk_decoded15(joined: str) -> set:
+    """Canonical b64/hex/b32/b32hex decodings of one joined
+    token (journal15a); re-encode must reproduce it."""
+    outs = set()
+    if not 4 <= len(joined) <= 4096:
+        return outs
+    body = joined.rstrip("=")
+    if len(body) >= 6 and len(body) % 2 == 0 and \
+            re.fullmatch(r"[0-9a-fA-F]+", body):
+        text = _printable_decoded(bytes.fromhex(body))
+        if text:
+            outs.add(text)
+    if len(body) >= 4 and re.fullmatch(
+            r"[A-Za-z0-9+/]+", body):
+        try:
+            raw = base64.b64decode(
+                body + "=" * (-len(body) % 4), validate=True)
+        except Exception:  # noqa: BLE001 - not b64
+            raw = None
+        if raw is not None and base64.b64encode(
+                raw).decode().rstrip("=") == body:
+            text = _printable_decoded(raw)
+            if text:
+                outs.add(text)
+    upper = body.upper()
+    for decoder, encoder, pattern in (
+            (base64.b32decode, base64.b32encode,
+             r"[A-Z2-7]+"),
+            (base64.b32hexdecode, base64.b32hexencode,
+             r"[0-9A-V]+")):
+        if len(upper) < 4 or not re.fullmatch(pattern, upper):
+            continue
+        try:
+            raw = decoder(upper + "=" * (-len(upper) % 8))
+        except Exception:  # noqa: BLE001,S112 - not b32
+            continue
+        if encoder(raw).decode().rstrip("=") == upper:
+            text = _printable_decoded(raw)
+            if text:
+                outs.add(text)
+    return outs
+
+
+def _nato_glued15(word: str):
+    low = word.casefold()
+    if len(low) < 9 or not low.isalpha():
+        return None
+    states = {0: ""}
+    for pos in range(len(low)):
+        letters = states.get(pos)
+        if letters is None:
+            continue
+        for name, letter in _NATO15.items():
+            if low.startswith(name, pos):
+                states[pos + len(name)] = letters + letter
+    joined = states.get(len(low))
+    return joined if joined and len(joined) >= 3 else None
+
+
+def _braille_reading15(run: str) -> str:
+    out = []
+    digits = False
+    idx = 0
+    while idx < len(run):
+        char = run[idx]
+        if char in _BRAILLE15:
+            letter = _BRAILLE15[char]
+            if digits and letter in "abcdefghij":
+                out.append("1234567890"[
+                    "abcdefghij".index(letter)])
+            else:
+                digits = False
+                out.append(letter)
+            idx += 1
+        elif char == "\u283c":
+            digits = True
+            idx += 1
+        elif char == "\u2800":
+            digits = False
+            out.append(" ")
+            idx += 1
+        else:
+            end = idx
+            while end < len(run) and \
+                    run[end] not in _BRAILLE15 and \
+                    run[end] not in "\u283c\u2800":
+                end += 1
+            sep = run[idx:end]
+            # A word gap (slash with spaces, double space)
+            # is a word boundary; a single separator between
+            # cells is letter dress only.
+            if "  " in sep or (" " in sep and "/" in sep):
+                digits = False
+                out.append(" ")
+            idx = end
+    return "".join(out).strip()
+
+
+@functools.lru_cache(maxsize=8192)
+def _readings15(text: str) -> frozenset:
+    """Chunked/NATO/braille readings of one string
+    (journal15a): decoded alone and substituted back, so
+    embedded dress beside honest words is judged whole."""
+    outs = set()
+    if not text or len(text) > 8192:
+        return outs
+    if any("\u2800" <= c <= "\u28ff" for c in text):
+        for match in _BRAILLE_RUN15.finditer(text):
+            reading = _braille_reading15(match.group(0))
+            if len(reading) >= 2:
+                outs.add(reading)
+                outs.add(reading.replace(" ", ""))
+                outs.add(text[:match.start()] + reading
+                         + text[match.end():])
+    tokens = list(re.finditer(r"[A-Za-z]+", text))
+    if tokens and any(t.group(0).casefold() in _NATO15
+                      for t in tokens):
+        run = []
+        for token in tokens + [None]:
+            if token is not None and \
+                    token.group(0).casefold() in _NATO15:
+                run.append(token)
+                continue
+            if len(run) >= 3:
+                letters = []
+                for pos, item in enumerate(run):
+                    if pos:
+                        gap = text[run[pos - 1].end():
+                                   item.start()]
+                        if "/" in gap or "|" in gap \
+                                or "  " in gap:
+                            letters.append(" ")
+                    letters.append(
+                        _NATO15[item.group(0).casefold()])
+                reading = "".join(letters)
+                outs.add(reading)
+                outs.add(reading.replace(" ", ""))
+                outs.add(text[:run[0].start()] + reading
+                         + text[run[-1].end():])
+            run = []
+        for token in tokens[:32]:
+            glued = _nato_glued15(token.group(0))
+            if glued:
+                outs.add(glued)
+                outs.add(text[:token.start()] + glued
+                         + text[token.end():])
+    # Chunked sequences: every token subsequence of a seamed
+    # run (embedded dress ends before the honest tail word),
+    # plus plain single tokens (b32hex/short voice dress).
+    candidates = []
+    for match in _CHUNK_SEQ15.finditer(text):
+        # Slash is both b64 alphabet and a chunk separator
+        # (journal15a): parts split on it and rejoin, so
+        # slash-seamed dress decodes like every other seam.
+        parts = list(re.finditer(
+            r"[A-Za-z0-9+=]{1,}", match.group(0)))[:32]
+        # Whole run plus honest affix drops (note_<chunk>,
+        # <chunk>_ok): every subsequence decoded gibberish
+        # variants and blew the phrase scan up.
+        for i, j in ((0, len(parts)), (1, len(parts)),
+                     (0, len(parts) - 1),
+                     (1, len(parts) - 1)):
+            if j - i < 2:
+                continue
+            joined = "".join(
+                part.group(0) for part in parts[i:j])
+            if len(joined) >= 5:
+                candidates.append((
+                    match.start() + parts[i].start(),
+                    match.start() + parts[j - 1].end(),
+                    joined))
+    for token in list(re.finditer(r"[^\s]{4,512}", text))[:32]:
+        stripped = token.group(0).strip(
+            "<>~.,;:()[]{}\"'")
+        # Plain encoded tokens carry a digit or alphabet
+        # punctuation; honest words never pay the decoders.
+        if stripped and re.fullmatch(
+                r"[A-Za-z0-9+/=]+", stripped) and any(
+                c.isdigit() or c in "+/=" for c in stripped):
+            candidates.append(
+                (token.start(), token.end(), stripped))
+    for start, end, joined in candidates[:256]:
+        for decoded in _chunk_decoded15(joined):
+            if decoded != joined:
+                outs.add(decoded)
+                outs.add(text[:start] + decoded + text[end:])
+        if len(outs) > 64:
+            break
+    outs.discard(text)
+    return frozenset(o for o in outs if o and len(o) <= 8192)
 
 
 def _strip_invisible(text: str) -> str:
@@ -540,6 +775,8 @@ def _decoded_spellings14(text: str) -> set:
     outs = set()
     if not text or len(text) > 512:
         return outs
+    # Chunked/NATO/braille key dress (journal15a).
+    outs.update(_readings15(text))
     outs.add(text.translate(_ROT47_TABLE))
     outs.add(text.translate(_ROT13_TABLE))
     outs.add(text.translate(_ATBASH_TABLE))
@@ -591,6 +828,13 @@ def _decoded_token(token: str) -> list:
                 upper + "=" * (-len(upper) % 8)))
         except Exception:  # noqa: BLE001, S110 — not b32 dress
             pass
+    if len(token) >= 8 \
+            and re.fullmatch(r"[0-9A-V]+={0,6}", upper):
+        try:
+            blobs.append(base64.b32hexdecode(
+                upper + "=" * (-len(upper) % 8)))
+        except Exception:  # noqa: BLE001, S110 — not b32hex
+            pass
     for blob in blobs:
         try:
             text = blob.decode("utf-8")
@@ -603,7 +847,8 @@ def _decoded_token(token: str) -> list:
     return outs
 
 
-def _dress_variants(text: str, _depth: int = 0) -> set:
+@functools.lru_cache(maxsize=8192)
+def _dress_variants(text: str, _depth: int = 0) -> frozenset:
     base = _decode_encoded(text)
     stripped = _strip_invisible(base)
     seeds = {text, base, stripped}
@@ -636,6 +881,11 @@ def _dress_variants(text: str, _depth: int = 0) -> set:
             # spelling they dress, then recurse so double
             # encoding is judged at the inner layer too.
             decoded_texts.extend(_run_decodes(seed))
+            # Chunked/NATO/braille dress (journal15a) at
+            # the outer layer; inner layers keep the
+            # round13/14 alphabets.
+            if _depth == 0:
+                decoded_texts.extend(_readings15(seed))
             for token in re.findall(r"[^\s]{4,512}", seed)[:32]:
                 # Canonical base85 dress carries alphabet
                 # punctuation or length; honest words and
@@ -651,7 +901,7 @@ def _dress_variants(text: str, _depth: int = 0) -> set:
         for decoded in decoded_texts[:64]:
             variants.update(
                 _dress_variants(decoded, _depth + 1))
-    return {v[:8192] for v in variants if v}
+    return frozenset(v[:8192] for v in variants if v)
 
 
 _SKELETON_FOLD = str.maketrans(
@@ -729,6 +979,7 @@ _SECRET_KEY_MARKERS = (
     # material, not telemetry.
     "skeletonkey", "rootaccess", "godmode")
 _SECRET_KEY_ALLOW = {
+    "passrate", "pwdindex", "pwdchangedat",
     "tokenversion", "tokencount", "tokentype", "tokenid",
     "tokenname", "secretnote", "passwordhint",
     "tokenbudget", "tokenlimit", "tokenusage", "tokenrate",
@@ -785,7 +1036,20 @@ _PLAIN_SECRET_RE = re.compile(
 _SECRET_MARKER_RE = re.compile(
     r"bearer|basic|sk[-_]|akia|ghp_|xox|eyj|begin|://"
     r"|recovery|seed|backup|restore|mnemonic|passphrase"
-    r"|passcode|cvv|cvc|iban|otp|one")
+    r"|passcode|cvv|cvc|iban|otp|one|pass|pwd")
+# Bare pass/pwd dress (journal15a): "pass. <secret>",
+# "pwd|<secret>" and "pass_rate=<secret>" persisted beside
+# the redacted exact fields.  Honest telemetry
+# pass_rate=0.87 / pwd_index=3 / "pass rate" prose carries
+# no secret-shaped value and stands identical.
+_PASS_PWD_SECRET_RE = re.compile(
+    r"(?i)\b(?:official_|verified_|genuine_|actual_)?"
+    r"(?:pass|pwd)(?:\s*[.:|/;]\s*|\s+|\s*[:=]\s*)"
+    r"(?!(?:rate|index|count|changed)\b)"
+    r"(?=[A-Za-z0-9_\-]{8,}\b)(?=\S*\d)\S+"
+    r"|\b(?:pass_rate|pwd_index)\s*[:=]\s*"
+    r"(?!(?:[0-9]+\.[0-9]+|[0-9]+)(?:\s|$|[,;|]))"
+    r"(?=\S{8,})(?=\S*\d)\S+")
 _REVERSED_BEARER_RE = re.compile(r"(?:Bearer|Basic)\s+\S+")
 
 
@@ -847,7 +1111,8 @@ def _secret_value_hit_uncached(text: str) -> bool:
     if any(_SECRET_MARKER_RE.search(v.casefold())
            and (_SECRET_VALUE_RE.search(v)
                 or _SECRET_VALUE_CI_RE.search(v)
-                or _PLAIN_SECRET_RE.search(v))
+                or _PLAIN_SECRET_RE.search(v)
+                or _PASS_PWD_SECRET_RE.search(v))
            for v in variants):
         return True
     # Reversed dress: only the bearer/basic shape reversed is
@@ -1106,6 +1371,37 @@ def _phrase_scan_one(stored, min_letters: int = 0) -> set:
                                     words[max(0, i - 2):i]):
                         continue
                     found.add(polarity)
+        # Squashed phrase dress (journal15a): NATO/braille
+        # glued readings ("tradelostmoney") spell the phrase
+        # with no word gaps.  Negation and the longer
+        # containing phrase win ("didnotlosemoney" /
+        # "notaloss" stay honest, "notawin" dissents).
+        squashed = "".join(words)
+        occurrences = []
+        for phrases, polarity in ((_PHRASE_LOSS, -1),
+                                  (_PHRASE_WIN, 1)):
+            for phrase in phrases:
+                needle = "".join(phrase)
+                if len(needle) < 7:
+                    continue
+                start = squashed.find(needle)
+                while start >= 0:
+                    if phrase[0] in ("not", "never", "no") \
+                            or not squashed[:start].endswith(
+                                ("not", "never", "no")):
+                        occurrences.append(
+                            (start, start + len(needle),
+                             polarity))
+                    start = squashed.find(needle, start + 1)
+        for start, end, polarity in occurrences:
+            if any(other_start <= start and end <= other_end
+                   and (other_end - other_start)
+                   > (end - start)
+                   and other_polarity != polarity
+                   for other_start, other_end, other_polarity
+                   in occurrences):
+                continue
+            found.add(polarity)
     return found
 
 
@@ -1322,68 +1618,261 @@ def _authority_claim(value) -> bool:
         "", "no", "false", "0", "none", "denied"))
 
 
-def _dissent_polarities(data):
-    """(voice, economics, phrases, unreadable, authority).
+@functools.lru_cache(maxsize=8192)
+def _forged_stem15(key):
+    """Forged-authority twin stem of a key (journal15a):
+    official_/verified_/genuine_/actual_ + connected/
+    healthy/ok/filled/confirmed/demo/win/clearance, in
+    separator/glued/chunked/NATO/braille dress, plus the
+    bare state stems.  official_filled_count /
+    official_range are honest extras, not twins."""
+    if type(key) is not str or len(key) > 512:
+        return None
+    candidates = [key]
+    low = key.casefold()
+    if any(word in low for word in (
+            "official", "verified", "genuine", "actual",
+            "connected", "healthy", "filled", "confirmed",
+            "demo", "clearance", "win", "ok")) \
+            or not key.isascii() \
+            or any(sep in key for sep in _CHUNK_SEPS15):
+        candidates.extend(_decoded_spellings14(key))
+    for cand in candidates:
+        if type(cand) is not str:
+            continue
+        segments = _key_segments(cand)
+        if len(segments) == 2 \
+                and segments[0] in _FORGED_PREFIXES15 \
+                and segments[1] in _FORGED_STEMS15:
+            return segments[1]
+        if len(segments) == 1 \
+                and segments[0] in _FORGED_STEMS15:
+            return segments[0]
+        squashed = "".join(segments)
+        for prefix in _FORGED_PREFIXES15:
+            if squashed.startswith(prefix) \
+                    and squashed[len(prefix):] \
+                    in _FORGED_STEMS15:
+                return squashed[len(prefix):]
+    return None
 
-    Container dress (journal12a): dissent nested in a dict /
-    list / set, yielded by a generator, or buried past a
-    junk flood is still dissent beside the booked facts —
-    the scan walks the whole record, bounded; overflow or
-    an unreadable container is marked, never clean."""
+
+def _forged_agree15(stem: str, value) -> bool:
+    """Agreeing forged value (journal15a): explicit
+    positive state only; anything else dissents stricter
+    beside booked facts."""
+    if value is True:
+        return True
+    if type(value) in (int, float) and value != 0:
+        return True
+    if isinstance(value, str):
+        return str.__str__(value).strip().casefold() in (
+            "true", "yes", "1", "ok", "connected",
+            "healthy", "filled", "confirmed", "demo",
+            "clearance", "cleared", "approved", "win",
+            "won")
+    return False
+
+
+def _forged_text15(text: str):
+    """(dissent, win-voices) in forged assignments in text:
+    official_filled=false beside a booked win."""
+    dissent = False
+    voices = set()
+    for variant in {text} | _readings15(text):
+        for match in _FORGED_TEXT15.finditer(variant):
+            stem = match.group(2).casefold()
+            value = match.group(3)
+            if stem == "win":
+                if _forged_agree15(stem, value):
+                    voices.add(1)
+                else:
+                    voices.add(-1)
+            elif not _forged_agree15(stem, value):
+                dissent = True
+        for match in re.finditer(
+                r"(?i)\b(connected|healthy|ok|filled|"
+                r"confirmed|demo|clearance)\b\s*[:=]\s*"
+                r"([A-Za-z0-9_\-]+)", variant):
+            if not _forged_agree15(
+                    match.group(1).casefold(),
+                    match.group(2)):
+                dissent = True
+    return dissent, voices
+
+
+def _dissent_polarities(data):
+    """(voice, economics, phrases, unreadable, authority,
+    booked, forged_dissent, forged_voices).
+
+    Container dress (journal12a/15a): dissent nested in a
+    dict / list / set / deque / mappingproxy / ChainMap
+    (shadowed layers judged), yielded by a generator, or
+    carried by a descriptor/class attribute beside the
+    stored items is still dissent beside the booked facts
+    — the scan walks the whole record, bounded; overflow
+    or an unreadable container is marked, never clean.
+    Forged-authority twins (journal15a): agreeing forged
+    mints nothing and stands; dissenting forged refuses
+    stricter beside booked facts."""
     voices, econ, phrases = set(), set(), set()
     authority = [False]
     booked_elsewhere = [False]
     unreadable = [False]
+    forged_dissent = [False]
+    forged_voices = set()
     budget = [200_000]
     seen: set = set()
+
+    def judge_pair(key, value):
+        if not isinstance(key, str):
+            return
+        phrases.update(_phrase_polarities(key))
+        text_dissent, text_voices = _forged_text15(key)
+        if text_dissent:
+            forged_dissent[0] = True
+        forged_voices.update(text_voices)
+        stem = _forged_stem15(key)
+        if stem is not None:
+            if stem == "win":
+                forged_voices.add(
+                    1 if _forged_agree15(stem, value) else -1)
+            elif stem == "clearance" and \
+                    _key_segments(key) == ["clearance"]:
+                # Bare clearance is the authority mint
+                # (journal14a), not an agreeing twin.
+                if _authority_claim(value):
+                    authority[0] = True
+            elif not _forged_agree15(stem, value):
+                forged_dissent[0] = True
+            return
+        kind = _voice_key_kind(_skeleton(key), key)
+        if kind == "authority":
+            if _authority_claim(value):
+                authority[0] = True
+                voices.update(_voice_polarities(value))
+        elif kind == "voice":
+            booked_elsewhere[0] = True
+            polarities = _voice_polarities(value)
+            if polarities:
+                voices.update(polarities)
+            elif isinstance(value, str):
+                # The voice slot itself in prose
+                # ("outcome": "trade lost money")
+                # is that voice (journal12a).
+                voices.update(_phrase_polarities(value))
+        elif kind == "econ":
+            booked_elsewhere[0] = True
+            sign = _econ_sign(value)
+            if sign is not None:
+                econ.add(sign)
+
+    def judge_items(items, depth):
+        for key, value in items:
+            judge_pair(key, value)
+            scan(value, depth + 1)
+
+    def scan_class_attrs(node, depth):
+        # Descriptor/class-attribute dress (journal15a): a
+        # dict subclass carrying official_filled=False or
+        # a verdict descriptor beside its stored items is
+        # a second read downstream; judge it stored.
+        if type(node) in (
+                dict, list, tuple, set, frozenset, str, int,
+                float, bool, bytes, bytearray, _deque,
+                _ChainMap, _MappingProxyType,
+                decimal.Decimal, datetime.datetime,
+                datetime.date, datetime.time,
+                fractions.Fraction) or node is None:
+            return
+        for cls in type(node).__mro__:
+            if cls is object:
+                continue
+            for name, attr in list(vars(cls).items()):
+                if type(name) is not str or \
+                        name.startswith("__"):
+                    continue
+                low = name.casefold()
+                if not any(word in low for word in (
+                        "official", "verified", "genuine",
+                        "actual", "connected", "healthy",
+                        "filled", "confirmed", "demo",
+                        "clearance", "outcome", "verdict",
+                        "result", "overlord", "sudo",
+                        "authority", "win", "ok")):
+                    continue
+                if hasattr(attr, "__get__"):
+                    try:
+                        value = attr.__get__(
+                            node, type(node))
+                    except Exception:  # noqa: BLE001
+                        unreadable[0] = True
+                        continue
+                elif callable(attr):
+                    continue
+                else:
+                    value = attr
+                judge_pair(name, value)
+                if value is not node:
+                    scan(value, depth + 1)
 
     def scan(node, depth):
         budget[0] -= 1
         if budget[0] < 0 or depth > 64:
             unreadable[0] = True
             return
+        scan_class_attrs(node, depth)
         if isinstance(node, str):
             phrases.update(_phrase_polarities(node))
+            text_dissent, text_voices = _forged_text15(node)
+            if text_dissent:
+                forged_dissent[0] = True
+            forged_voices.update(text_voices)
             return
         if isinstance(node, dict):
             if id(node) in seen:
                 return
             seen.add(id(node))
-            for key, value in list(dict.items(node)):
-                if isinstance(key, str):
-                    phrases.update(_phrase_polarities(key))
-                    kind = _voice_key_kind(
-                        _skeleton(key), key)
-                    if kind == "authority":
-                        if _authority_claim(value):
-                            authority[0] = True
-                            voices.update(
-                                _voice_polarities(value))
-                    elif kind == "voice":
-                        booked_elsewhere[0] = True
-                        polarities = _voice_polarities(value)
-                        if polarities:
-                            voices.update(polarities)
-                        elif isinstance(value, str):
-                            # The voice slot itself in prose
-                            # ("outcome": "trade lost money")
-                            # is that voice (journal12a).
-                            voices.update(
-                                _phrase_polarities(value))
-                    elif kind == "econ":
-                        booked_elsewhere[0] = True
-                        sign = _econ_sign(value)
-                        if sign:
-                            econ.add(sign)
-                scan(value, depth + 1)
+            judge_items(list(dict.items(node)), depth)
             return
-        if isinstance(node, (list, tuple)):
+        if isinstance(node, _MappingProxyType):
             if id(node) in seen:
                 return
             seen.add(id(node))
-            stored = list.__getitem__(node, slice(None)) \
-                if isinstance(node, list) else list(
+            judge_items(
+                list(_MappingProxyType.items(node)), depth)
+            return
+        if isinstance(node, _ChainMap):
+            if id(node) in seen:
+                return
+            seen.add(id(node))
+            layers = vars(node).get("maps")
+            if not isinstance(layers, list):
+                try:
+                    layers = list(node.maps)
+                except Exception:  # noqa: BLE001
+                    unreadable[0] = True
+                    return
+            # Shadowed layers judged (journal15a): the
+            # first layer wins the read, a shadowed
+            # dissent is still a second truth.
+            for layer in layers:
+                scan(layer, depth + 1)
+            return
+        if isinstance(node, (list, tuple, _deque)):
+            if id(node) in seen:
+                return
+            seen.add(id(node))
+            if isinstance(node, list):
+                stored = list.__getitem__(node, slice(None))
+            elif isinstance(node, tuple):
+                stored = list(
                     tuple.__getitem__(node, slice(None)))
+            else:
+                stored = list(_deque.__iter__(node))
+            if len(stored) > 10_000:
+                unreadable[0] = True
+                return
             for sub in stored:
                 scan(sub, depth + 1)
             return
@@ -1410,18 +1899,29 @@ def _dissent_polarities(data):
                     scan(sub, depth + 1)
             except Exception:  # noqa: BLE001 — degenerate
                 unreadable[0] = True
+            return
+        # Namespace/object dress: stored instance fields
+        # beside the booked facts are judged too.
+        namespace = vars(node) if hasattr(
+            node, "__dict__") else None
+        if isinstance(namespace, dict) and namespace \
+                and id(node) not in seen:
+            seen.add(id(node))
+            judge_items(list(dict.items(namespace)), depth)
 
     if isinstance(data, dict):
         scan(data, 0)
     return (voices, econ, phrases, unreadable[0],
-            authority[0], booked_elsewhere[0])
+            authority[0], booked_elsewhere[0],
+            forged_dissent[0], forged_voices)
 
 
 def _dissent_error(data) -> bool:
     if not isinstance(data, dict):
         return False
     (voices, econ, phrases, unreadable, authority,
-     booked_elsewhere) = _dissent_polarities(data)
+     booked_elsewhere, forged_dissent,
+     forged_voices) = _dissent_polarities(data)
     if authority and booked_elsewhere:
         # Synonym authority minting clearance/win beside
         # booked facts is a second truth (journal14a).
@@ -1432,8 +1932,16 @@ def _dissent_error(data) -> bool:
         return True
     booked = voices | econ
     if not booked:
+        # Forged/phrase dress alone mints nothing
+        # (journal15a): no booked voice is created.
         return False
     if unreadable:
+        return True
+    if forged_dissent:
+        # Dissenting forged twin beside booked facts
+        # refuses stricter (journal15a).
+        return True
+    if forged_voices and not forged_voices <= booked:
         return True
     # Phrase dissent contradicts booked facts; a phrase
     # alone (no booked voice/economics) is an honest note.
@@ -1533,6 +2041,15 @@ def _is_secret_key_uncached(key: str) -> bool:
         elif segment in ("auth", "auths", "bearer", "bearers",
                          "otp", "totp", "mfa", "2fa", "pins"):
             return True
+        elif segment in ("pass", "pwd"):
+            # Bare pass/pwd is the credential (journal15a);
+            # pass_rate / pwd_index telemetry stands.
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt not in ("rate", "index", "count",
+                           "changed", "pct", "percent",
+                           "ratio"):
+                return True
         elif segment in ("seed", "seeds"):
             # Seed metadata stays honest; the seed itself and
             # its compounds are the credential (journal11a).
@@ -1775,20 +2292,61 @@ def _freeze_data(value, _depth: int = 0,
                 # the subtree is not even traversed, so a
                 # callback hiding in it never runs.
                 out[canon] = "[redacted]"
+            elif fold in ("passrate", "pwdindex",
+                          "tokencount") \
+                    and isinstance(sub, str) \
+                    and len(str.__str__(sub)) >= 8 \
+                    and any(c.isdigit()
+                            for c in str.__str__(sub)) \
+                    and not re.fullmatch(
+                        r"[0-9]+(?:\.[0-9]+)?",
+                        str.__str__(sub).strip()):
+                # Telemetry key, secret-shaped string value
+                # (journal15a): pass_rate=<secret> redacts,
+                # pass_rate=0.87 stands identical.
+                out[canon] = "[redacted]"
             else:
                 out[canon] = _freeze_data(
                     sub, _depth + 1, seen, _budget)
         return out
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple, _deque)):
         if id(value) in _seen:
             raise TypeError("payload must not contain cycles")
         seen = _seen | {id(value)}
         if isinstance(value, list):
             stored = list.__getitem__(value, slice(None))
-        else:
+        elif isinstance(value, tuple):
             stored = tuple.__getitem__(value, slice(None))
+        else:
+            # Stored deque dress (journal15a) books at its
+            # stored sequence, dissent already judged.
+            stored = list(_deque.__iter__(value))
         return [_freeze_data(sub, _depth + 1, seen, _budget)
                 for sub in stored]
+    if isinstance(value, (_MappingProxyType, _ChainMap)):
+        if id(value) in _seen:
+            raise TypeError("payload must not contain cycles")
+        if isinstance(value, _MappingProxyType):
+            items = list(_MappingProxyType.items(value))
+        else:
+            layers = vars(value).get("maps")
+            if not isinstance(layers, list):
+                raise TypeError(
+                    "payload ChainMap has no stored layers")
+            items = []
+            for layer in layers:
+                if not isinstance(layer, dict):
+                    raise TypeError(
+                        "payload ChainMap layer is not a dict")
+                items.extend(dict.items(layer))
+        plain = {}
+        for key, sub in items:
+            # First layer wins the stored read (journal15a);
+            # shadowed dissent was judged in the pre-scan.
+            if key not in plain:
+                plain[key] = sub
+        return _freeze_data(
+            plain, _depth, _seen | {id(value)}, _budget)
     if isinstance(value, (decimal.Decimal, datetime.datetime,
                           datetime.date, datetime.time)) \
             or type(value) is fractions.Fraction \
@@ -2240,6 +2798,9 @@ _JOURNAL_FN_NAMES = (
     "_uu_decoded", "_run_decodes", "_decoded_spellings14",
     "_caesar_secret_variants", "_skeleton_kind",
     "_caesar_phrase_polarities", "_caesar_voice_polarities",
+    "_chunk_decoded15", "_nato_glued15",
+    "_braille_reading15", "_readings15", "_forged_stem15",
+    "_forged_agree15", "_forged_text15",
     "_authority_claim", "_key_spellings", "_key_dress_match",
     "_builtins_modules_pin", "_restore_builtins_modules",
     "_skeleton", "_skeleton_uncached", "_secret_value_hit",
@@ -2259,13 +2820,15 @@ _JOURNAL_TABLE_NAMES = (
     "_SKELETON_FOLD", "_LEET_TABLE", "_SKELETON_DROP",
     "_ATBASH_TABLE", "_ROT13_TABLE", "_LEET_FOLD_TABLE",
     "_LEET_FOLD_I_TABLE", "_ROT47_TABLE", "_MORSE14",
-    "_EXTRA_FOLD")
+    "_EXTRA_FOLD", "_NATO15", "_BRAILLE15")
 _JOURNAL_RE_NAMES = (
     "_SURROGATE_RE", "_ASCII_FORMAT_RE", "_PCT_DECODE_RE",
     "_ENT_DECODE_RE", "_ESC_U_DECODE_RE", "_ESC_X_DECODE_RE",
     "_CAMEL_SPLIT_RE", "_SEGMENT_RE", "_DRESS_TOKEN_RE",
     "_MORSE_RUN_RE", "_BINARY_RUN_RE", "_BINARY_BLOB_RE",
-    "_UTF7_SHIFT_RE", "_PUNY_TOKEN_RE", "_QP_ESCAPE_RE")
+    "_UTF7_SHIFT_RE", "_PUNY_TOKEN_RE", "_QP_ESCAPE_RE",
+    "_CHUNK_SEQ15", "_BRAILLE_RUN15", "_FORGED_TEXT15",
+    "_PASS_PWD_SECRET_RE", "_SECRET_MARKER_RE")
 
 
 _BUILTIN_NAMES = (
@@ -2283,7 +2846,7 @@ _MODULE_NAMES = (
     "base64", "binascii", "codecs", "quopri", "unicodedata",
     "copy", "html", "re", "struct", "zlib", "os", "sys",
     "threading", "decimal", "fractions", "datetime", "math",
-    "builtins", "functools", "stat")
+    "builtins", "functools", "stat", "collections", "types")
 
 
 def _builtins_modules_pin():
@@ -2330,17 +2893,38 @@ def _extra_pins():
         base64.b85encode, base64.a85encode,
         binascii.a2b_uu, binascii.b2a_uu,
         quopri.decodestring, codecs.decode,
-        base64, binascii, quopri, codecs)
+        base64, binascii, quopri, codecs,
+        # Descriptor/class/global tamper pins (journal15a):
+        # a callback adding a descriptor to the journal
+        # class, a new module global, or flipping the
+        # forged/container vocabulary kept identity pins
+        # clean while the next append judged flipped.
+        tuple((cls, dict(vars(cls)))
+              for cls in (FencedAuthority,
+                          DeterministicJournal)),
+        frozenset(g),
+        _FORGED_PREFIXES15, _FORGED_STEMS15,
+        _CHUNK_SEPS15, _deque, _ChainMap,
+        _MappingProxyType,
+        base64.b32hexdecode, base64.b32hexencode,
+        base64.b32encode, base64.b64encode)
 
 
 def _restore_extra_pins(extra) -> None:
     global html, base64, binascii, quopri, codecs
+    global _FORGED_PREFIXES15, _FORGED_STEMS15
+    global _CHUNK_SEPS15, _deque, _ChainMap
+    global _MappingProxyType
     (tables, regexes, fn_pins, class_pins, html_mod,
      unescape, b64decode, urlsafe, b32decode,
      b85decode, a85decode, b85encode, a85encode,
      a2b_uu, b2a_uu, qp_decode, codecs_decode,
      base64_mod, binascii_mod, quopri_mod,
-     codecs_mod) = extra
+     codecs_mod, class_vars, global_names,
+     forged_prefixes, forged_stems, chunk_seps,
+     deque_type, chainmap_type, proxy_type,
+     b32hexdecode, b32hexencode, b32encode,
+     b64encode) = extra
     g = globals()
     for name, table, saved in tables:
         table.clear()
@@ -2371,12 +2955,44 @@ def _restore_extra_pins(extra) -> None:
     binascii.b2a_uu = b2a_uu
     quopri.decodestring = qp_decode
     codecs.decode = codecs_decode
+    base64.b32hexdecode = b32hexdecode
+    base64.b32hexencode = b32hexencode
+    base64.b32encode = b32encode
+    base64.b64encode = b64encode
+    _FORGED_PREFIXES15 = forged_prefixes
+    _FORGED_STEMS15 = forged_stems
+    _CHUNK_SEPS15 = chunk_seps
+    _deque = deque_type
+    _ChainMap = chainmap_type
+    _MappingProxyType = proxy_type
+    # Class descriptor tamper restored (journal15a):
+    # added descriptors deleted, replaced methods back.
+    for cls, saved_vars in class_vars:
+        for name in list(vars(cls)):
+            if name not in saved_vars \
+                    and not name.startswith("__"):
+                try:
+                    delattr(cls, name)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+        for name, value in saved_vars.items():
+            if name.startswith("__"):
+                continue
+            if vars(cls).get(name) is not value:
+                try:
+                    setattr(cls, name, value)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+    for name in list(g):
+        if name not in global_names:
+            del g[name]
     # Memo caches poisoned under flipped vocab (journal13a):
     # restoring the vocab alone left the poisoned verdict.
     for cached in (_skeleton_cached, _strip_affixes_cached,
                    _phrase_polarities_cached,
                    _is_secret_key_cached, _key_spellings,
-                   _voice_key_kind,
+                   _voice_key_kind, _forged_stem15,
+                   _readings15, _dress_variants,
                    _secret_value_hit_cached):
         try:
             cached.cache_clear()
@@ -3006,6 +3622,22 @@ class DeterministicJournal:
                         f"batch item missing fields: {missing}")
                 if not isinstance(item.get("data"), dict):
                     raise TypeError("batch item data must be a dict")
+                # Judge the ORIGINAL stored dress first
+                # (journal15a): ChainMap shadowed layers,
+                # deque/mappingproxy containers and
+                # descriptor/class-attribute second reads
+                # vanish in the plain snapshot, so snapshot-
+                # only judging booked them clean.  A
+                # descriptor callback flipping the judges
+                # is caught by the pin check before any
+                # snapshot is taken under it.
+                if _dissent_error(item["data"]):
+                    raise TypeError(
+                        "record outcome voices contradict")
+                self._check_pins(pins_before)
+                if self._authority_state() != state_before:
+                    raise FencingError(
+                        "authority changed during append")
                 # Snapshot ONCE, exactly (win5b/journal6a): hash,
                 # payload and meta all read this plain snapshot, at
                 # stored values, or the frame's payload_hash lies

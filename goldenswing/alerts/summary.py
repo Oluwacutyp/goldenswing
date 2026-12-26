@@ -50,9 +50,13 @@ from ..execution.journal_audit import (
     _authority14_dissent,
     _csv_dup14_dissent,
     _encoded14_variants,
+    _joined15_dissent,
     _redact14_encoded,
     _register14_modules,
     _restore14_env,
+)
+from ..execution.journal_audit import (
+    _restore14_canonical as _restore15_ja,
 )
 
 
@@ -63,6 +67,7 @@ def _restore_canonical(_env14=_restore14_env) -> None:
     Canonical globals captured at import (module foot)
     are restored and caches cleared before grading."""
     _env14()
+    _restore15_ja()
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
@@ -695,6 +700,8 @@ def _local_phrase_dissent(value) -> bool:
         r"(?<=[a-z0-9])(?=[A-Z])", " ", r)
         for r in list(readings))
     for reading in readings:
+        if _joined15_dissent(reading):
+            return True
         if _dup_key_dissent(reading):
             return True
         text = _canon(reading.replace("_", " ")

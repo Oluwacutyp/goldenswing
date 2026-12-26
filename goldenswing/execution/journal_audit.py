@@ -46,6 +46,7 @@ from __future__ import annotations
 import base64
 import binascii
 import builtins as _builtins14
+import collections as _collections15
 import copy
 import datetime
 import decimal
@@ -304,7 +305,9 @@ _KEYWORDS14 = (
     "sudo", "sovereign", "superuser", "entitled",
     "godmode", "rootaccess", "skeletonkey", "clearance",
     "authority", "unbooked", "unknown", "refused",
-    "blocked", "stopped", "cancelled", "canceled")
+    "blocked", "stopped", "cancelled", "canceled",
+    "official", "verified", "genuine", "actual",
+    "connected", "healthy", "confirmed", "demo")
 _MORSE14 = {
     ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
     ".": "e", "..-.": "f", "--.": "g", "....": "h",
@@ -345,6 +348,157 @@ def _printable14(raw) -> str | None:
     return text
 
 
+# Round15 alphabets (journal15b): chunked b64/hex/b32/
+# b32hex seamed by _ . / : ; |, NATO alfa/whisky and
+# separated braille dissent beside a booked win read as
+# an ignorable note.  Canonical re-encode (re-chunked)
+# only; the keyword gate keeps honest encoded prose
+# honest.  Forged official_/verified_/genuine_/actual_
+# twins minting clearance/win/ok are a second voice
+# whatever value they claim.
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "space": " "}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_FORGED15_SQ = frozenset(
+    pre + suf
+    for pre in ("official", "verified", "genuine",
+                "actual")
+    for suf in ("clearance", "win", "ok", "filled",
+                "confirmed", "connected", "healthy",
+                "demo", "qualified", "eligible",
+                "ordered", "verdict", "outcome",
+                "profit", "green", "authorized",
+                "approved", "owner", "sender",
+                "execute", "ownerid", "isowner"))
+
+
+def _nato15_variant(text):
+    words = [w for w in re.split(
+        r"[\s\-_./:;|]+", text.casefold()) if w]
+    if len(words) < 2 or not all(
+            w in _NATO15 for w in words):
+        return None
+    return "".join(_NATO15[w] for w in words).strip()
+
+
+def _braille15_variant(text):
+    chars = [c for c in text
+             if c not in " \t\r\n-_./:;|"]
+    if len(chars) < 3 or not all(
+            c in _BRAILLE15 for c in chars):
+        return None
+    return "".join(_BRAILLE15[c] for c in chars)
+
+
+def _chunked15_variants(token):
+    """Canonical chunked/plain b64/hex/b32/b32hex."""
+    out = set()
+    if not token.isascii() or len(token) > 4096:
+        return out
+    forms = [(token, None, 0)]
+    for sep in ("_", ".", "/", ":", ";", "|"):
+        if sep not in token:
+            continue
+        parts = token.split(sep)
+        if len(parts) < 2 or not all(parts):
+            continue
+        width = len(parts[0])
+        if width not in (2, 4, 8) or not all(
+                len(p) == width for p in parts[:-1]) \
+                or len(parts[-1]) > width:
+            continue
+        forms.append(("".join(parts), sep, width))
+    for joined, sep, width in forms:
+        if len(joined) < 6:
+            continue
+        codecs = []
+        if re.fullmatch(r"[0-9a-fA-F]+", joined) \
+                and len(joined) % 2 == 0:
+            codecs.append(("hex", bytes.fromhex,
+                           lambda raw: raw.hex()))
+        if re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", joined):
+            codecs.append((
+                "b64",
+                lambda s: base64.b64decode(
+                    s + "=" * (-len(s) % 4), validate=True),
+                lambda raw: base64.b64encode(raw).decode()))
+        upper = joined.upper()
+        if re.fullmatch(r"[A-Z2-7]+={0,6}", upper):
+            codecs.append((
+                "b32",
+                lambda s: base64.b32decode(
+                    s.upper() + "=" * (-len(s) % 8)),
+                lambda raw: base64.b32encode(raw).decode()))
+        if re.fullmatch(r"[0-9A-V]+={0,6}", upper):
+            codecs.append((
+                "b32hex",
+                lambda s: base64.b32hexdecode(
+                    s.upper() + "=" * (-len(s) % 8)),
+                lambda raw: base64.b32hexencode(
+                    raw).decode()))
+        for _name, decoder, encoder in codecs:
+            try:
+                raw = decoder(joined)
+            except Exception:  # noqa: BLE001,S112
+                continue
+            canon = encoder(raw)
+            if sep is None:
+                if canon != joined and canon != upper \
+                        and canon != joined.lower():
+                    continue
+            else:
+                rechunked = sep.join(
+                    canon[i:i + width]
+                    for i in range(0, len(canon), width))
+                if rechunked != token and \
+                        rechunked != token.upper() and \
+                        rechunked != token.lower():
+                    continue
+            decoded = _printable14(raw)
+            if decoded:
+                out.add(decoded)
+    return out
+
+
+_JOINED15_LOSS = (
+    "notfilled", "neverfilled", "orderrejected",
+    "brokerrejected", "nofill", "lostmoney",
+    "setupisdead", "setupdead", "tradeisdead",
+    "notawin", "thiswasaloss", "thisisaloss",
+    "stopwashit", "stoppedout", "ordercancelled",
+    "ordercanceled", "fillfailed", "executionfailed",
+    "targetmissed", "noprofit", "closedred",
+    "endedred", "tradefailed", "unfilled")
+
+
+def _joined15_dissent(text) -> bool:
+    """Squashed dissent (journal15b): separated braille
+    and glued forged twins lose word boundaries; the
+    joined sentence is the same voice.  Honest
+    "not a loss" / "stop not hit" join to no loss."""
+    if not isinstance(text, str):
+        return False
+    squashed = _squash14(text)
+    if squashed in ("loss", "unfilled", "denied",
+                    "revoked"):
+        return True
+    if any(word in squashed for word in _FORGED15_SQ):
+        return True
+    return any(word in squashed
+               for word in _JOINED15_LOSS)
+
+
 def _encoded14_variants(text, _gate=True) -> set:
     if isinstance(text, str) and len(text) <= 8192:
         return set(_encoded14_variants_cached(
@@ -378,6 +532,14 @@ def _encoded14_variants_uncached(text, _gate=True) -> set:
         tok = tok.strip(",;:()[]{}\"'")
         if len(tok) >= 3 and tok != stripped:
             tokens.append(tok)
+    # Round15: NATO / braille / chunked alphabets.
+    for cand in (stripped, *tokens[1:]):
+        for decoded in (_nato15_variant(cand),
+                        _braille15_variant(cand)):
+            if decoded:
+                out.add(decoded)
+        out.update(_chunked15_variants(
+            cand.strip(",;:()[]{}\"'")))
     # Morse: letters space-separated, words by " / ".
     if re.fullmatch(r"[.\-/ ]+", stripped) \
             and "." in stripped and "-" in stripped:
@@ -514,7 +676,13 @@ def _authority14_dissent(key, value, _depth=0) -> bool:
     keys = {_squash14(key)}
     if isinstance(key, str):
         keys |= {_squash14(v) for v in
-                 _encoded14_variants(key)}
+                 _encoded14_variants(key, _gate=False)}
+    # Forged twin (journal15b): official_clearance /
+    # verified_win / genuine_ok beside the booked facts
+    # is a second voice whatever value it claims; honest
+    # official_session / actual_volume name no claim.
+    if keys & _FORGED15_SQ:
+        return True
     if not keys & _AUTHORITY14_SQ:
         return False
     if value is False:
@@ -551,6 +719,26 @@ def _authority14_dissent(key, value, _depth=0) -> bool:
                      else frozenset.__iter__(value))
         return any(_authority14_dissent(
             key, item, _depth + 1) for item in items[:64])
+    # Container dress (journal15b): deque/mappingproxy/
+    # ChainMap stored values are the same claim.
+    if isinstance(value, _collections15.deque):
+        items = [_collections15.deque.__getitem__(value, i)
+                 for i in range(min(
+                     _collections15.deque.__len__(value),
+                     64))]
+        return any(_authority14_dissent(
+            key, item, _depth + 1) for item in items)
+    if type(value) is _types14.MappingProxyType:
+        return any(_authority14_dissent(
+            key, item, _depth + 1)
+            for item in list(dict(value).values())[:64])
+    if isinstance(value, _collections15.ChainMap):
+        return any(_authority14_dissent(
+            key, item, _depth + 1)
+            for sub in list(value.maps)[:16]
+            for item in list(dict(sub).values())[:64]
+            if isinstance(sub, (dict,
+                                _types14.MappingProxyType)))
     return False
 
 
@@ -589,6 +777,50 @@ def _csv_dup14_dissent(text) -> bool:
     return False
 
 
+_PASS15_LABEL_RE = re.compile(
+    r"(?i)\b(?:official_|verified_|genuine_|actual_)?"
+    r"(?:pass_rate|pwd_index|token_count)\s*[:=]\s*"
+    r"([^\s,;|]+)")
+_PASS15_BARE_RE = re.compile(
+    r"(?i)\b(?:pass|pwd)(?:[._|:/;-]\s*|\s+)"
+    r"([A-Za-z0-9][A-Za-z0-9._\-]{5,})")
+
+
+def _pass15_secret_value(value: str) -> bool:
+    plain = value.strip("\"'()[]{}<>")
+    if re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)%?", plain):
+        return False
+    return plain.casefold() not in (
+        "rate", "index", "count", "the", "a", "to",
+        "rate=0.95")
+
+
+def _redact15_pass(text: str) -> str:
+    """Bare pass./pwd| and pass_rate=<secret> (journal15b)
+    are the credential in a separator dress; honest
+    pass_rate=0.95 / pwd_index=3 / token_count=5 stand."""
+    def labelled(match):
+        if not _pass15_secret_value(match.group(1)):
+            return match.group(0)
+        return match.group(0)[:match.start(1)
+                               - match.start()] \
+            + "<redacted>"
+
+    def bare(match):
+        value = match.group(1)
+        if not _pass15_secret_value(value) or not (
+                any(c.isdigit() for c in value)
+                and ("-" in value or "_" in value
+                     or len(value) >= 8)):
+            return match.group(0)
+        return match.group(0)[:match.start(1)
+                               - match.start()] \
+            + "<redacted>"
+
+    out = _PASS15_LABEL_RE.sub(labelled, text)
+    return _PASS15_BARE_RE.sub(bare, out)
+
+
 def _redact14_encoded(text: str) -> str:
     """Encoded secret dress never rides a render: a
     morse/binary/base85/rot47/caesar/UTF-7/punycode/uu/
@@ -596,7 +828,7 @@ def _redact14_encoded(text: str) -> str:
     phrase is the credential in another alphabet."""
     if not isinstance(text, str) or not text:
         return text
-    stored = str.__str__(text)
+    stored = _redact15_pass(str.__str__(text))
     for variant in _encoded14_variants(stored):
         if _SECRET14_RE.search(variant):
             return "<redacted>"
@@ -775,6 +1007,8 @@ def _secret_value_hit(text: str) -> bool:
     whole/embedded base64/base32/hex, rot13/atbash, leet and
     invisible respellings of a secret shape are the secret,
     not a spelling variant of a note."""
+    if _redact15_pass(text) != text:
+        return True
     variants = set()
     for variant in _dress_variants(text):
         variants.add(variant)
@@ -969,6 +1203,35 @@ def _phrase_scan_one(stored) -> set:
                                     words[max(0, i - 2):i]):
                         continue
                     found.add(polarity)
+        # Squashed dress (journal15b): separated braille
+        # loses word boundaries ("orderwasnotfilled");
+        # the squashed phrase is the same sentence, and
+        # a bare loss/unfilled token is that voice unless
+        # negated ("not a loss" stands).
+        squashed = "".join(words)
+        for phrases, polarity in ((_PHRASE_LOSS, -1),
+                                  (_PHRASE_WIN, 1)):
+            for phrase in phrases:
+                joined = "".join(phrase)
+                if len(joined) >= 7 and joined in squashed \
+                        and not squashed.startswith(
+                            ("nota", "nevera", "noa")):
+                    found.add(polarity)
+        # Forged phrase (journal15b): "official
+        # clearance" / "verified win" in a note is the
+        # forged twin in prose.
+        for _idx in range(len(words) - 1):
+            if words[_idx] + words[_idx + 1] \
+                    in _FORGED15_SQ:
+                found.add(-1)
+        if squashed in _FORGED15_SQ:
+            found.add(-1)
+        for idx, word in enumerate(words):
+            if word in ("loss", "unfilled", "denied",
+                        "revoked") and not any(
+                    w in ("not", "never", "no")
+                    for w in words[max(0, idx - 2):idx]):
+                found.add(-1)
     return found
 
 
@@ -1181,6 +1444,35 @@ def _dissent_polarities(data):
                 return
             for sub in stored:
                 scan(sub, depth + 1)
+            return
+        # Container dress (journal15b): deque /
+        # mappingproxy / ChainMap stored dissent --
+        # every ChainMap layer, shadowed ones included.
+        if isinstance(node, _collections15.deque):
+            if id(node) in seen:
+                return
+            seen.add(id(node))
+            count = _collections15.deque.__len__(node)
+            if count > 10_000:
+                unreadable[0] = True
+                return
+            for i in range(count):
+                scan(_collections15.deque.__getitem__(
+                    node, i), depth + 1)
+            return
+        if type(node) is _types14.MappingProxyType:
+            scan(dict(node), depth + 1)
+            return
+        if isinstance(node, _collections15.ChainMap):
+            if id(node) in seen:
+                return
+            seen.add(id(node))
+            for sub in list(node.maps)[:16]:
+                if isinstance(sub, (dict,
+                                    _types14.MappingProxyType)):
+                    scan(dict(sub), depth + 1)
+                else:
+                    unreadable[0] = True
             return
         if hasattr(node, "__next__") \
                 and hasattr(node, "__iter__"):

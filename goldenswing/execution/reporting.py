@@ -43,9 +43,13 @@ from .journal_audit import (
     _authority14_dissent,
     _csv_dup14_dissent,
     _encoded14_variants,
+    _joined15_dissent,
     _redact14_encoded,
     _register14_modules,
     _restore14_env,
+)
+from .journal_audit import (
+    _restore14_canonical as _restore15_ja,
 )
 
 
@@ -57,6 +61,7 @@ def _restore_canonical(_env14=_restore14_env) -> None:
     foot); any rebind is restored and label caches
     cleared before grading/rendering resumes."""
     _env14()
+    _restore15_ja()
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
@@ -357,6 +362,8 @@ def _phrase_dissent_uncached(stored: str) -> bool:
         r"(?<=[a-z0-9])(?=[A-Z])", " ", r)
         for r in list(readings))
     for reading in readings:
+        if _joined15_dissent(reading):
+            return True
         if _dup_key_dissent(reading):
             return True
         text = _canon(reading.replace("_", " ")
@@ -1045,7 +1052,7 @@ def _unbooked_row(row: dict) -> bool:
     for _key in ("r_net", "pnl_money"):
         _econ = row.get(_key)
         if isinstance(_econ, (dict, list, tuple, set,
-                              frozenset, collections.deque,
+                              frozenset, collections.deque, collections.ChainMap,
                               MappingProxyType)) or \
                 type(_econ).__name__ == "generator" or \
                 (type(_econ) is int
@@ -1282,7 +1289,7 @@ def _unbooked_row(row: dict) -> bool:
                     {_k: _text}):
                 return True
         if isinstance(_v, (dict, list, tuple, set,
-                           frozenset, collections.deque,
+                           frozenset, collections.deque, collections.ChainMap,
                            MappingProxyType)) or \
                 type(_v).__name__ == "generator":
             # Generator/set detail (risk12c) was dropped
@@ -1306,7 +1313,14 @@ def _unbooked_row(row: dict) -> bool:
                         and _claim_dissent(
                             _cur[0], _cur[1]):
                     return True
-                if isinstance(_cur, dict) or type(
+                if isinstance(_cur, collections.ChainMap):
+                    # Every layer (journal15b), shadowed
+                    # dissent included.
+                    _stack.extend(
+                        dict(_m) for _m in list(_cur.maps)[:16]
+                        if isinstance(_m, (dict,
+                                           MappingProxyType)))
+                elif isinstance(_cur, dict) or type(
                         _cur) is MappingProxyType:
                     # Nested wrapper claims (jrnl11b):
                     # {"detail": {"verdict": "loss"}} /
@@ -1355,7 +1369,7 @@ def _unbooked_row(row: dict) -> bool:
                                 return True
                         if isinstance(_nv, (
                                 dict, list, tuple, set,
-                                frozenset, collections.deque,
+                                frozenset, collections.deque, collections.ChainMap,
                                 MappingProxyType)):
                             _stack.append(_nv)
                 elif isinstance(_cur, str):
@@ -1442,6 +1456,25 @@ def _deep_plain(value, depth=0):
         # Unreadable depth is dissent risk, never clean
         # absence (jrnl12b junk-flood/container dress).
         return [{"needs_review": True}]
+    if isinstance(value, collections.ChainMap):
+        # Every layer plain (journal15b); a shadowed
+        # differing value is two voices.
+        plain = {}
+        for _map in list(value.maps)[:16]:
+            if not isinstance(_map, (dict,
+                                     MappingProxyType)):
+                plain["needs_review"] = True
+                continue
+            for k, v in dict.items(dict(_map)):
+                if not isinstance(k, str):
+                    continue
+                key = str.__str__(k)
+                item = _deep_plain(v, depth + 1)
+                if key in plain and plain[key] != item:
+                    plain["needs_review"] = True
+                elif key not in plain:
+                    plain[key] = item
+        return plain
     if isinstance(value, dict) or type(
             value) is MappingProxyType:
         plain = {}
@@ -3099,7 +3132,7 @@ def render_report_markdown(stats: dict, measured_oos: list[dict] | None,
         for t in trades[-10:]:
             r = _r_of(t)
             r_b = _bounded(r)
-            r_s = f"{r_b:+.2f}R" if r_b is not None else "R unknown"
+            r_s = f"{_fmt(r_b)}R" if r_b is not None else "R unknown"
             lines.append(
                 f"- {_md(t.get('closed_ts') or '?')} "
                 f"{_md(t.get('playbook', '?'))} "

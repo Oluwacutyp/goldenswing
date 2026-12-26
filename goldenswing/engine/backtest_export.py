@@ -190,9 +190,13 @@ from ..execution.journal_audit import (
     _authority14_dissent,
     _csv_dup14_dissent,
     _encoded14_variants,
+    _joined15_dissent,
     _redact14_encoded,
     _register14_modules,
     _restore14_env,
+)
+from ..execution.journal_audit import (
+    _restore14_canonical as _restore15_ja,
 )
 
 
@@ -203,6 +207,7 @@ def _restore_canonical(_env14=_restore14_env) -> None:
     globals captured at import (module foot) are
     restored before grading/rendering resumes."""
     _env14()
+    _restore15_ja()
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
@@ -847,7 +852,8 @@ def _check_row_truth(row: dict) -> None:
             for _reading13 in [_bare_text13] + list(
                     _encoded14_variants(
                         _bare_text13.strip())):
-                if _dup_key_dissent(_reading13) or \
+                if _joined15_dissent(_reading13) or \
+                        _dup_key_dissent(_reading13) or \
                         _phrase13.search(
                             _fold_secret_text(
                                 _reading13.replace(
@@ -927,6 +933,10 @@ def _check_row_truth(row: dict) -> None:
                     r"(?<=[a-z0-9])(?=[A-Z])", " ", _r13)
                     for _r13 in list(_readings13))
                 for _reading13 in _readings13:
+                    if _joined15_dissent(_reading13):
+                        raise ValueError(
+                            "trade row joined dissent "
+                            "contradicts the exported win")
                     if _dup_key_dissent(_reading13):
                         raise ValueError(
                             "trade row duplicate-key dissent "
@@ -1534,6 +1544,20 @@ def format_summary(summary: dict) -> str:
     return "\n".join(lines)
 
 
+def _hair15(v, signed=True):
+    """Exact hair (journal15b): 1.4999R never displays
+    1.50R on a trade line; precision grows until the
+    printed value is on the true side, exact stays."""
+    text = f"{v:+.2f}" if signed else f"{v:.2f}"
+    parsed = float(text)
+    if parsed != v and (
+            parsed == 0.0
+            or abs(parsed * 2 - round(parsed * 2)) < 1e-9
+            and abs(v * 2 - round(v * 2)) > 1e-9):
+        return format(v, "+.10g" if signed else ".10g")
+    return text
+
+
 def write_report(trades: list[dict], path: str | Path, *,
                  period: str = "", d1_bars: int | None = None,
                  d1_stale: bool = False) -> tuple[Path, dict]:
@@ -1600,11 +1624,11 @@ def write_report(trades: list[dict], path: str | Path, *,
                 (v for k, v in trade.items()
                  if _canon_key(k) == "pnl_money"), None)
         pnl_text = ("unknown" if pnl is None
-                    else f"{_finite(pnl, 'pnl'):+.2f}")
+                    else _hair15(_finite(pnl, 'pnl')))
         lines.append(
             f"{i}. {_one_line(trade.get('playbook', '?'))} "
             f"{_one_line(trade.get('direction', ''))} "
-            f"r={_finite(trade.get('r_net'), 'r_net'):+.2f}R "
+            f"r={_hair15(_finite(trade.get('r_net'), 'r_net'))}R "
             f"pnl={pnl_text} "
             f"({_one_line(trade.get('reason', ''))})")
     # Strict JSON: PF inf is the string "inf", never the invalid

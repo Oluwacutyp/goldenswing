@@ -40,8 +40,11 @@ from ..state_io import (
     append_jsonl, atomic_write_json, loads_state_json,
     read_state_text, _authority14_bearing,
     _authority14_mint, _callback_restore14,
-    _callback_snapshot14,
-    _dress14_readings, _short14_readings)
+    _callback_snapshot14, _chainmap_items15,
+    _dress14_readings, _dress15_key_readings,
+    _dress15_text_readings, _forged15_text,
+    _metric15_secret_value, _object_items15,
+    _short14_readings)
 from .preflight import (
     _authority_fields,
     _canon,
@@ -200,6 +203,8 @@ def _trade_phrase_dissent_plain(text, _depth=0) -> bool:
     _squashed = re.sub(r"[^a-z0-9]", "", _canon(text))
     if any(compound in _squashed for compound in (
             "tradelost", "positionlost", "orderlost",
+            "tradewaslost", "positionwaslost",
+            "orderwaslost", "tradeislost",
             "ordernotfilled", "tradenotfilled", "notfilled",
             "stillopen", "reviewpending", "pendingreview",
             "brokerrejected", "donottake", "needsreview",
@@ -212,8 +217,11 @@ def _trade_phrase_dissent_plain(text, _depth=0) -> bool:
     # Journal14c readings (morse/binary/base85/rot47/
     # caesar/UTF-7/punycode/uu/QP) judged as plain; an
     # encoded negation reads as the negation it is.
+    if _forged15_text(_orig14):
+        return True
     if _depth == 0:
-        for reading in _dress14_readings(_orig14):
+        for reading in (*_dress14_readings(_orig14),
+                        *_dress15_text_readings(_orig14)):
             if _trade_phrase_dissent_plain(reading, 1):
                 return True
     # Duplicate-key first-wins note dress (journal14c).
@@ -236,6 +244,17 @@ def _trade_phrase_dissent(text) -> bool:
 
 
 def _trade_dissent(d: dict) -> bool:
+    # Callback/descriptor pins (journal15c).
+    pins = _callback_snapshot14()
+    try:
+        result = _trade_dissent_inner(d)
+    finally:
+        changed = _callback_snapshot14() != pins
+        _callback_restore14(pins)
+    return result or changed
+
+
+def _trade_dissent_inner(d: dict) -> bool:
     """Second verdict / phrase dissent in a trade record;
     junk floods past the node cap fail closed."""
     stack = [(d, True)]
@@ -258,7 +277,9 @@ def _trade_dissent(d: dict) -> bool:
                     stack.append((value, False))
                     continue
                 if type(key) is str:
-                    if _authority14_mint(key, value):
+                    if _authority14_mint(key, value) \
+                            or _metric15_secret_value(
+                                key, value):
                         return True
                     low = key.strip().lower()
                     honest = low in _HONEST_TRADE_KEYS or \
@@ -272,14 +293,16 @@ def _trade_dissent(d: dict) -> bool:
                     # base64/rot13/reversed verdict key is
                     # that verdict slot.
                     for _variant in (
-                            (_encoded_variants(key)
+                            (tuple(_encoded_variants(key))
                              if len(key) <= 24 and (
                                  key.casefold()
                                  in _TRADE_KEY_DRESS
                                  or any(c in key
                                         for c in "=+/%&"))
                              else ())
-                            + _dress14_readings(key)):
+                            + _dress14_readings(key)
+                            + _dress15_key_readings(key)
+                            + _dress15_text_readings(key)):
                         _vparts = [
                             part for part in
                             _trade_key_parts(_variant)
@@ -312,7 +335,11 @@ def _trade_dissent(d: dict) -> bool:
                                    _canon(reading))
                             for reading in [value]
                             + _encoded_variants(value)
-                            + list(_dress14_readings(value))}
+                            + list(_dress14_readings(value))
+                            + list(_dress15_text_readings(
+                                value))
+                            + list(_dress15_key_readings(
+                                value))}
                         if compacts & _TRADE_DISSENT_VALUES \
                                 or _trade_phrase_dissent(
                                     value):
@@ -339,12 +366,24 @@ def _trade_dissent(d: dict) -> bool:
             if len(items) == 2 and type(items[0]) is str:
                 stack.append(({items[0]: items[1]}, False))
                 continue
+            if any(type(item) is str
+                   and item.strip().casefold() in (
+                       "loss", "lost", "losing", "unfilled",
+                       "rejected", "dead")
+                   for item in items):
+                # Bare verdict stored in a container
+                # (journal15c): deque(["loss"]) counted
+                # the win it contradicts.
+                return True
             stack.extend((item, False) for item in items)
         elif hasattr(node, "items") and hasattr(
                 node, "__getitem__"):
-            # Mapping dress (journal13c).
+            # Mapping dress (journal13c); ChainMap
+            # shadowed maps are stored dissent (15c).
             try:
-                items = list(node.items())[:10001]
+                _chain = _chainmap_items15(node)
+                items = (_chain if _chain is not None
+                         else list(node.items()))[:10001]
             except Exception:  # noqa: BLE001 — fail closed
                 return True
             if len(items) > 10000:
@@ -355,6 +394,13 @@ def _trade_dissent(d: dict) -> bool:
                 and (_trade_phrase_dissent(node)
                      or _secret_value_hit(node))):
             return True
+        elif not hasattr(node, "__iter__"):
+            # Namespace/descriptor dress (journal15c).
+            _attrs = _object_items15(node)
+            if _attrs is None:
+                return True
+            if _attrs:
+                stack.append((dict(_attrs), False))
         elif hasattr(node, "__iter__") and not isinstance(
                 node, (str, bytes, bytearray)):
             # Iterable/deque dress (journal13c).
@@ -365,6 +411,12 @@ def _trade_dissent(d: dict) -> bool:
                     if len(items) > 10000:
                         return True
             except Exception:  # noqa: BLE001 — fail closed
+                return True
+            if any(type(item) is str
+                   and item.strip().casefold() in (
+                       "loss", "lost", "losing", "unfilled",
+                       "rejected", "dead")
+                   for item in items):
                 return True
             stack.extend((item, False) for item in items)
     return False

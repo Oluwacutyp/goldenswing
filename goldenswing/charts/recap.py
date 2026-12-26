@@ -37,6 +37,7 @@ from ..execution.journal_audit import (
     _authority14_dissent,
     _csv_dup14_dissent,
     _encoded14_variants,
+    _joined15_dissent,
     _redact14_encoded,
     _register14_modules,
     _restore14_env,
@@ -302,7 +303,22 @@ def _readings14(text):
                         "idna"))
             except Exception:  # noqa: BLE001,S110 - not puny
                 pass
-    if any(c in raw for c in "+/=_") or any(
+    if any("\u2800" <= c <= "\u28ff" for c in raw) or (
+            len(_re14.split(r"[\s\-_./:;|]+",
+                            raw.casefold())) >= 2
+            and all(w in (
+                "alfa", "alpha", "bravo", "charlie",
+                "delta", "echo", "foxtrot", "golf",
+                "hotel", "india", "juliett", "kilo",
+                "lima", "mike", "november", "oscar",
+                "papa", "quebec", "romeo", "sierra",
+                "tango", "uniform", "victor", "whisky",
+                "whiskey", "xray", "yankee", "zulu",
+                "space")
+                for w in _re14.split(
+                    r"[\s\-_./:;|]+", raw.casefold())
+                if w)) or any(
+            c in raw for c in "+/=_") or any(
             len(t) >= 6 and any(c.isdigit() for c in t)
             and any(c.isalpha() for c in t)
             or len(t) >= 8 and any(c.isupper() for c in t)
@@ -405,10 +421,12 @@ def _dissent_text14(text):
         return False
     raw = str.__str__(text)
     if _dup14(raw) or _authority_text14(raw) \
-            or _secret_text14(raw):
+            or _secret_text14(raw) \
+            or _joined15_dissent(raw):
         return True
     return any(
         _phrase14(reading) or _authority_text14(reading)
+        or _joined15_dissent(reading)
         for reading in _readings14(raw))
 
 
@@ -507,7 +525,14 @@ def _scan14(node, _depth=0, _budget=None, _seen=None):
         for key, value in items:
             stem = _key14(key)
             if stem in _AUTHORITY14 \
-                    and value is not None:
+                    and value is not None and not (
+                        value is True or (
+                            isinstance(value, str)
+                            and _squash14(value) in (
+                                "win", "true", "yes",
+                                "granted", "ok"))):
+                # Agreeing authority mirror stands
+                # (journal14b); no-clearance dissents.
                 return True
             if stem in _RELAY14 and value is not None \
                     and value is not False and not (
@@ -666,6 +691,8 @@ def _phrase_dissent(value) -> bool:
         r"(?<=[a-z0-9])(?=[A-Z])", " ", r)
         for r in list(readings))
     for reading in readings:
+        if _joined15_dissent(reading):
+            return True
         if _dup_key_dissent(reading):
             return True
         text = _canon(reading.replace("_", " ")

@@ -56,8 +56,16 @@ from goldenswing.state_io import (
     _authority14_mint,
     _callback_restore14,
     _callback_snapshot14,
+    _chainmap_items15,
     _compact14,
     _dress14_readings,
+    _dress15_key_readings,
+    _dress15_text_readings,
+    _forged15_text,
+    _metric15_secret_value,
+    _object_items15,
+    _pass15_secret,
+    _restore_placeholder15,
     _short14_readings,
 )
 
@@ -197,7 +205,7 @@ _SECRET_KEY_EXACT = {
     "fencingtoken", "authorization", "credential", "credentials",
     "clientsecret", "sessionkey", "encryptionkey", "signingkey",
     "secretkey", "sharedsecret", "jwt", "cookie", "setcookie",
-    "seed", "pin", "recovery", "keyphrase",
+    "seed", "pin", "recovery", "keyphrase", "pass", "pwd",
     "cvv", "cvc", "iban",
 }
 # Compound shapes (journal9a): "api_key_value", "bearer_token"
@@ -342,6 +350,14 @@ def _secret_value_hit(text: str) -> bool:
     # caesar/UTF-7/punycode/uu/QP secret assignments are
     # the credential in another alphabet.
     variants.update(_dress14_readings(text.strip()))
+    # Journal15c: chunked/NATO/braille secret assignments
+    # and bare pass./pwd| / pass_rate=<secret> dress.
+    if _pass15_secret(text):
+        return True
+    for _reading in _dress15_text_readings(text.strip()):
+        if _pass15_secret(_reading):
+            return True
+        variants.add(_reading)
     if any(_SECRET_VALUE_RE.search(v)
            or _SECRET_VALUE_CI_RE.search(v)
            or _PLAIN_SECRET_RE.search(v) for v in variants):
@@ -406,6 +422,8 @@ _PHRASE_LOSS = (
     ("no", "fill"), ("lost", "money"), ("lose", "money"),
     ("losing", "money"), ("money", "lost"),
     ("trade", "lost"), ("lost", "the", "trade"),
+    ("trade", "was", "lost"), ("position", "was", "lost"),
+    ("order", "was", "lost"),
     ("setup", "is", "dead"), ("setup", "dead"),
     ("dead", "setup"), ("trade", "is", "dead"),
     ("do", "not", "record", "this", "as", "a", "win"),
@@ -563,8 +581,24 @@ def _phrase_polarities(text) -> set:
     # Journal14c readings judged as the plain sentence;
     # an encoded negation reads as the negation it is.
     variants.extend(_dress14_readings(stored.strip()))
+    # Journal15c chunked/NATO/braille phrases judged as
+    # the plain sentence; negations read as negations.
+    variants.extend(_dress15_text_readings(stored.strip()))
     for variant in variants:
         found |= _phrase_scan(variant.casefold())
+        # Squashed variant (journal15c): NATO/braille
+        # "tradelost" is the phrase with spaces eaten;
+        # a negated squash stands.
+        _vsquash = re.sub(r"[^a-z]", "", variant.casefold())
+        for phrases, polarity in ((_PHRASE_LOSS, -1),
+                                  (_PHRASE_WIN, 1)):
+            for phrase in phrases:
+                joined = "".join(phrase)
+                if joined in _vsquash and not any(
+                        neg + joined in _vsquash
+                        for neg in ("not", "never",
+                                    "didnot", "dont")):
+                    found.add(polarity)
     # Duplicate-key first-wins note dress (journal14c):
     # "outcome=win outcome=loss" is two verdicts, whichever
     # a first/last-wins reader collapses onto.
@@ -599,7 +633,9 @@ def _voice_polarity(value):
     if type(value) is not str:
         return None
     # Encoded verdict value dress (journal14c).
-    for reading in _dress14_readings(value):
+    for reading in (*_dress14_readings(value),
+                    *_dress15_text_readings(value),
+                    *_dress15_key_readings(value)):
         word = _compact14(reading)
         if word in _WIN_WORDS:
             return 1
@@ -675,6 +711,8 @@ def _dissent_polarities(data):
             unreadable[0] = True
             return
         if isinstance(node, str):
+            if _forged15_text(node):
+                authority[0] = True
             phrases.update(_phrase_polarities(node))
             return
         if isinstance(node, dict) or (
@@ -689,8 +727,10 @@ def _dissent_polarities(data):
                 return
             seen.add(id(node))
             try:
+                _chain = _chainmap_items15(node)
                 items = list(dict.items(node)) \
                     if isinstance(node, dict) \
+                    else _chain if _chain is not None \
                     else list(node.items())
             except Exception:  # noqa: BLE001 — unreadable
                 unreadable[0] = True
@@ -704,7 +744,10 @@ def _dissent_polarities(data):
                     if kind is None:
                         # Encoded voice/econ key dress
                         # (journal14c) is that slot.
-                        for _reading in _dress14_readings(key):
+                        for _reading in (
+                                *_dress14_readings(key),
+                                *_dress15_key_readings(key),
+                                *_dress15_text_readings(key)):
                             kind = _voice_key_kind(
                                 _compact14(_reading))
                             if kind is not None:
@@ -738,6 +781,14 @@ def _dissent_polarities(data):
                 scan({stored[0]: stored[1]}, depth + 1)
                 return
             for sub in stored:
+                if type(sub) is str and _skeleton(sub) in (
+                        _WIN_WORDS | _LOSS_WORDS | _BE_WORDS):
+                    # Bare verdict stored in a container
+                    # (journal15c): deque(["loss"]) beside
+                    # a booked win nulled whole.
+                    _pol = _voice_polarity(sub)
+                    if _pol is not None:
+                        voices.add(_pol)
                 scan(sub, depth + 1)
             return
         if isinstance(node, (set, frozenset)):
@@ -748,11 +799,33 @@ def _dissent_polarities(data):
                 unreadable[0] = True
                 return
             for sub in stored:
+                if type(sub) is str and _skeleton(sub) in (
+                        _WIN_WORDS | _LOSS_WORDS | _BE_WORDS):
+                    _pol = _voice_polarity(sub)
+                    if _pol is not None:
+                        voices.add(_pol)
                 scan(sub, depth + 1)
             return
         if isinstance(node, collections.deque):
             for sub in collections.deque.__iter__(node):
+                if type(sub) is str and _skeleton(sub) in (
+                        _WIN_WORDS | _LOSS_WORDS | _BE_WORDS):
+                    _pol = _voice_polarity(sub)
+                    if _pol is not None:
+                        voices.add(_pol)
                 scan(sub, depth + 1)
+            return
+        _attrs = _object_items15(node) \
+            if not hasattr(node, "__iter__") else ()
+        if _attrs is None:
+            unreadable[0] = True
+            return
+        if _attrs:
+            # Namespace/descriptor dress (journal15c).
+            if id(node) in seen:
+                return
+            seen.add(id(node))
+            scan(dict(_attrs), depth + 1)
             return
         if hasattr(node, "__iter__") \
                 and not isinstance(node, (str, bytes,
@@ -789,6 +862,19 @@ def _dissent_polarities(data):
 
 
 def _dissent_error(data) -> bool:
+    # Callback/descriptor pins (journal15c): a mapping/
+    # descriptor callback rebinding a seam judge or
+    # poisoning collections.deque is dissent, restored.
+    pins = _callback_snapshot14()
+    try:
+        result = _dissent_error_inner(data)
+    finally:
+        changed = _callback_snapshot14() != pins
+        _callback_restore14(pins)
+    return result or changed
+
+
+def _dissent_error_inner(data) -> bool:
     if not isinstance(data, dict):
         return False
     voices, econ, phrases, unreadable, authority = \
@@ -831,7 +917,9 @@ def _is_secret_key(key: str) -> bool:
     # Journal14c encoded key dress is the secret key it
     # spells (morse/binary/base85/rot47/caesar/UTF-7/
     # punycode/uu/QP "password").
-    for reading in _dress14_readings(key):
+    for reading in (*_dress14_readings(key),
+                    *_dress15_key_readings(key),
+                    *_dress15_text_readings(key)):
         compact = _compact14(reading)
         if compact in _SECRET_KEY_EXACT or any(
                 marker in compact
@@ -891,6 +979,15 @@ def _is_secret_key(key: str) -> bool:
             if nxt not in ("rate", "ratio", "pct", "percent",
                            "time", "period", "factor", "count"):
                 return True
+        elif segment in ("pass", "pwd"):
+            # Bare pass/pwd is the credential label
+            # (journal15c); pass_rate/pwd_index counters
+            # stand.
+            nxt = segments[idx + 1] \
+                if idx + 1 < len(segments) else None
+            if nxt not in ("rate", "index", "count",
+                           "total", "usage", "limit"):
+                return True
         elif segment == "pin":
             # pin_bar is an honest pattern fact; every other
             # pin compound (login_pin, pin_codes, bare pin)
@@ -932,7 +1029,9 @@ _SEQ_TWINS = {
 
 def _is_seq_twin(key: str) -> bool:
     # Journal14c encoded seq dress is the stamped voice.
-    for reading in _dress14_readings(key):
+    for reading in (*_dress14_readings(key),
+                    *_dress15_key_readings(key),
+                    *_dress15_text_readings(key)):
         if _compact14(reading) in _SEQ_TWINS:
             return True
     skeleton = _skeleton(key)
@@ -1734,8 +1833,10 @@ def _identity14(record) -> dict:
                 or not value.strip():
             continue
         compacts = {_compact14(key)}
-        compacts.update(_compact14(r)
-                        for r in _dress14_readings(key))
+        compacts.update(_compact14(r) for r in (
+            *_dress14_readings(key),
+            *_dress15_key_readings(key),
+            *_dress15_text_readings(key)))
         for compact in compacts:
             kind = _IDENTITY14.get(compact)
             if kind is None:
@@ -1758,8 +1859,10 @@ def _identity_payload14(record) -> dict:
             continue
         if type(key) is str:
             compacts = {_compact14(key)}
-            compacts.update(_compact14(r)
-                            for r in _dress14_readings(key))
+            compacts.update(_compact14(r) for r in (
+                *_dress14_readings(key),
+                *_dress15_key_readings(key),
+                *_dress15_text_readings(key)))
             if compacts & set(_IDENTITY14):
                 continue
         out[key] = value
@@ -1877,7 +1980,8 @@ def _count_and_check_seq(f, _wanted=None):
                         raise OSError(
                             "journal duplicate folded key forged")
                     seen_critical |= dress
-                    if _is_secret_key(nkey) \
+                    if _metric15_secret_value(nkey, nvalue) \
+                            or _is_secret_key(nkey) \
                             and nvalue != "[redacted]" \
                             and not (nkey == "fencing_token"
                                      and type(nvalue) is int
@@ -1887,6 +1991,14 @@ def _count_and_check_seq(f, _wanted=None):
                             "journal secret value forged")
                     stack.append(nvalue)
             elif isinstance(node, list):
+                if len(node) == 2 \
+                        and type(node[0]) is str and (
+                            _is_secret_key(node[0])
+                            or _metric15_secret_value(
+                                node[0], node[1])) \
+                        and node[1] != "[redacted]":
+                    raise OSError(
+                        "journal secret value forged")
                 stack.extend(node)
             elif isinstance(node, str) \
                     and _secret_value_hit(node):
@@ -2023,7 +2135,9 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             else:
                 callback_ran[0] = True
                 try:
-                    items = list(value.items())
+                    _chain = _chainmap_items15(value)
+                    items = _chain if _chain is not None \
+                        else list(value.items())
                 except Exception as exc:
                     raise TypeError(
                         "journal record mapping unreadable"
@@ -2052,8 +2166,11 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                 if depth == 0 and key not in (
                         "idempotency_key", "trade_id") and (
                         {_compact14(key)} | {
-                            _compact14(r) for r in
-                            _dress14_readings(key)}
+                            _compact14(r) for r in (
+                                *_dress14_readings(key),
+                                *_dress15_key_readings(key),
+                                *_dress15_text_readings(
+                                    key))}
                         ) & set(_IDENTITY14):
                     # Respelled identity key (journal14c):
                     # downstream exact-key readers would
@@ -2074,10 +2191,11 @@ def append_journal_record(journal_path: str, record: dict) -> int:
                     # a huge-int caller seq refused a record
                     # whose stamped form is honest.
                     out[key] = 0
-                elif _is_secret_key(key) and not (
-                        key == "fencing_token"
-                        and type(sub) is int
-                        and 0 <= sub <= 10 ** 12):
+                elif _metric15_secret_value(key, sub) or (
+                        _is_secret_key(key) and not (
+                            key == "fencing_token"
+                            and type(sub) is int
+                            and 0 <= sub <= 10 ** 12)):
                     # Secrets never reach the journal file (8a);
                     # the subtree is not traversed.  Exact
                     # fencing_token int is a generation
@@ -2093,6 +2211,17 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             stored = (list.__getitem__(value, slice(None))
                       if isinstance(value, list)
                       else tuple.__getitem__(value, slice(None)))
+            if len(stored) == 2 \
+                    and type(stored[0]) is str and (
+                        _is_secret_key(stored[0])
+                        or _metric15_secret_value(
+                            stored[0], stored[1])):
+                # Pair-tuple secret dress (journal15c):
+                # ("password", v) in a deque/set/list
+                # stored the credential verbatim.
+                return [plain(stored[0], depth + 1,
+                              path | {id(value)}),
+                        "[redacted]"]
             return [plain(sub, depth + 1, path | {id(value)})
                     for sub in stored]
         if isinstance(value, collections.deque):
@@ -2163,6 +2292,23 @@ def append_journal_record(journal_path: str, record: dict) -> int:
             raise TypeError(
                 "journal record value has no exact JSON form: "
                 f"{type(value).__name__}")
+        _attrs = _object_items15(value) \
+            if not hasattr(value, "__iter__") else ()
+        if _attrs is None:
+            raise TypeError(
+                "journal record object unreadable")
+        _public = [(k, v) for k, v in _attrs
+                   if not k.startswith("_")]
+        if _public:
+            # Namespace/descriptor dress (journal15c):
+            # stored attributes are the record, judged
+            # and stored as the mapping they spell —
+            # never nulled beside a clean win.
+            callback_ran[0] = True
+            if id(value) in path:
+                return None
+            return plain(dict(_public), depth + 1,
+                         path | {id(value)})
         if hasattr(value, "__iter__"):
             # Iterable dress (journal13c): yielded values
             # are the record; dissent inside a custom
@@ -2445,7 +2591,9 @@ def append_journal_record(journal_path: str, record: dict) -> int:
     # caller "seq" value before it is traversed, exactly as
     # serialize(0) did; swapping the int seq in the sanitized
     # copy keeps key position and every other byte identical.
-    sanitized = sanitize_finite({**snapshot, "seq": 0})
+    sanitized = _restore_placeholder15(
+        {**snapshot, "seq": 0},
+        sanitize_finite({**snapshot, "seq": 0}))
 
     def serialize(seq: int) -> str:
         line = json.dumps({**sanitized, "seq": seq},

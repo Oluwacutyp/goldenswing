@@ -162,8 +162,12 @@ _SECRET_DRESS_RE = re.compile(
     r"(?:[ _-]?phrase|[ _-]?words)\s*(?:[:=]|is)\s*\S+"
     r"|\bpass(?:phrase|code)\b\s*(?:[:=]|is)\s*\S+"
     r"|(?i:\b(?:official_|verified_|genuine_|actual_)?"
-    r"(?:pass|pwd)(?:\s*[:=]\s*|\s+is\s+|\s+)"
+    r"(?:pass|pwd)(?:\s*[.:|/;]\s*|\s*[:=]\s*|\s+is\s+|\s+)"
     r"(?!(?:rate|index|changed)\b)\S{4,})"
+    r"|(?i:\b(?:pass_rate|pwd_index)\s*[:=]\s*"
+    r"(?!(?:[0-9]+\.[0-9]+|[0-9]+)(?:\s|$|[,;|]))"
+    r"(?=\S{8,})(?=\S*\d)\S+)"
+    r"|(?i:\bbearer\s+(?=\S{12,})(?=\S*\d)\S+)"
     r"|\b(?:cvv|cvc)\b\s*(?:[:=]|is)?\s*\d{3,4}\b"
     r"|\biban\b\s*(?:[:=]|is)?\s*[A-Za-z]{2}\d{2}"
     r"(?:[ ]?[A-Za-z0-9]{4}){2,})")
@@ -531,7 +535,7 @@ _NATO_SEQ15 = re.compile(
     + "|".join(sorted(_NATO15, key=len, reverse=True))
     + r")){1,}\b")
 _CHUNK_SEQ15 = re.compile(
-    r"[A-Za-z0-9+/=]{2,}(?:[ _.\-/:;|][A-Za-z0-9+/=]{2,})+")
+    r"[A-Za-z0-9+/=]{2,}(?:[ _.\-/:;|,][A-Za-z0-9+/=]{2,})+")
 _PHRASE15 = (
     "still open", "not protected", "unprotected",
     "not filled", "unfilled", "not adopted", "unadopted",
@@ -541,8 +545,11 @@ _PHRASE15 = (
     "not cleared", "unresolved", "broker rejected")
 _SECRET15_RE = re.compile(
     r"(?i)\b(?:official_|verified_|genuine_|actual_)?"
-    r"(?:pass|pwd)(?:\s*[:=]\s*|\s+is\s+|\s+)"
-    r"(?!(?:rate|index|changed)\b)\S{4,}")
+    r"(?:pass|pwd)(?:\s*[.:|/;]\s*|\s*[:=]\s*|\s+is\s+|\s+)"
+    r"(?!(?:rate|index|changed)\b)\S{4,}"
+    r"|\b(?:pass_rate|pwd_index)\s*[:=]\s*"
+    r"(?!(?:[0-9]+\.[0-9]+|[0-9]+)(?:\s|$|[,;|]))"
+    r"(?=\S{8,})(?=\S*\d)\S+")
 _HONEST15 = frozenset((
     "pin_bar", "token_count", "fencing_token", "sweep_index",
     "planned_targets", "pass_rate", "pwd_index",
@@ -566,7 +573,7 @@ def _nato_glued15(word):
 
 
 def _chunk_decoded15(seq):
-    joined = "".join(c for c in seq if c not in " _.-/:;|")
+    joined = "".join(c for c in seq if c not in " _.-/:;|,")
     if not 4 <= len(joined) <= 512:
         return None
     body = joined.rstrip("=")
@@ -574,7 +581,9 @@ def _chunk_decoded15(seq):
             (base64.b64decode, base64.b64encode, 4,
              r"[A-Za-z0-9+/]+"),
             (base64.b32decode, base64.b32encode, 8,
-             r"[A-Z2-7]+")):
+             r"[A-Z2-7]+"),
+            (base64.b32hexdecode, base64.b32hexencode, 8,
+             r"[0-9A-V]+")):
         cand = body.upper() if pad == 8 else body
         if len(cand) < 4 or not re.fullmatch(pattern, cand):
             continue
@@ -609,7 +618,17 @@ def _readings15(text):
         return []
     out = []
     if any(c in _BRAILLE15 for c in text):
-        out.append("".join(_BRAILLE15.get(c, c) for c in text))
+        # Separated braille (journal15a): single separators
+        # between cells are letter dress, a word gap
+        # (" / " / double space) is a word boundary.
+        marked = text.replace(" / ", "\x00").replace(
+            "  ", "\x00")
+        reading = "".join(
+            _BRAILLE15.get(c, " " if c == "\x00" else
+                           "" if c in "._/|:;,-" else c)
+            for c in marked)
+        out.append(reading)
+        out.append(reading.replace(" ", ""))
     for match in _NATO_SEQ15.finditer(text):
         tokens = [t for t in re.split(
             r"[^A-Za-z]+", match.group(0)) if t]
@@ -626,15 +645,21 @@ def _readings15(text):
         out.append(plain)
     for match in _CHUNK_SEQ15.finditer(text):
         tokens = list(re.finditer(
-            r"[A-Za-z0-9+/=]{2,}", match.group(0)))
-        for i in range(len(tokens)):
+            r"[A-Za-z0-9+=]{2,}", match.group(0)))[:32]
+        # Whole run plus honest affix drops: embedded
+        # chunked dress ends before the honest tail word
+        # (journal15a), slash seams split/rejoin.
+        for i, j in ((0, len(tokens)), (1, len(tokens)),
+                     (0, len(tokens) - 1),
+                     (1, len(tokens) - 1)):
+            if j - i < 2:
+                continue
             start = match.start() + tokens[i].start()
-            dec = _chunk_decoded15(text[start:match.end()])
+            end = match.start() + tokens[j - 1].end()
+            dec = _chunk_decoded15(text[start:end])
             if dec:
-                out.append(text[:start] + dec
-                           + text[match.end():])
+                out.append(text[:start] + dec + text[end:])
                 out.append(dec)
-                break
     return out
 
 
@@ -673,7 +698,7 @@ def _phrase15(value) -> bool:
         if any(f" {phrase} " in low for phrase in _PHRASE15):
             return True
         squashed = low.replace(" ", "")
-        if any(phrase.replace(" ", "") == squashed
+        if any(phrase.replace(" ", "") in squashed
                for phrase in _PHRASE15):
             return True
     return False
@@ -1800,7 +1825,8 @@ def _claim_key(key) -> bool:
     # official_filled / verified_protected beside the exact
     # clearance is a second authority truth, in any dress.
     _flag15 = {"demo", "connected", "healthy", "ok",
-               "filled", "protected", "adopted"}
+               "filled", "protected", "adopted",
+               "confirmed", "win", "clearance"}
     _stripped15 = [part for part in parts
                    if part not in _AUTHORITY15]
     if set(_stripped15) & _flag15 and (
