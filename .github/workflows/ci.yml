@@ -50,6 +50,7 @@ jobs:
           tests/test_terminal_snapshot_archive.py
           tests/test_terminal_snapshot_retention.py
           tests/test_terminal_retention_audit.py
+          tests/test_terminal_continuity.py
           tests/test_rehearse_lifecycle.py
           tests/test_placement_risk_evidence.py
           tests/test_book_risk_evidence.py
