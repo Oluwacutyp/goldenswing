@@ -944,6 +944,31 @@ def _pinned16(fn):
     return wrapper
 
 
+def _unambiguous16(text):
+    """Plain + unambiguous readings only (canonical
+    encodings, NATO/morse/braille/punycode).  Ambiguous
+    transforms (caesar/reversed/atbash/rot13) are matched
+    only against closed vocabularies: as arbitrary-name
+    identities they make every honest name a twin of 25
+    others -- m1_ret20 beside w1_ret20, the producer's
+    own MTF vocabulary, collided on shift readings
+    neither column states."""
+    if type(text) is not str or not text:
+        return set()
+    out = {text}
+    frontier = {text}
+    for _ in range(2):
+        nxt = set()
+        for cand in frontier:
+            nxt |= _cheap16(cand)
+        nxt -= out
+        if not nxt:
+            break
+        out |= nxt
+        frontier = nxt
+    return out
+
+
 def _identity_compacts16(text):
     """Whole-identity compacts of a key: decoded whole
     spellings and segment recombinations, never lone
@@ -951,16 +976,16 @@ def _identity_compacts16(text):
     if type(text) is not str or not text or len(text) > 512:
         return set()
     out = {_compact16(text)}
-    out |= {_compact16(c) for c in _decode16(text)}
+    out |= {_compact16(c) for c in _unambiguous16(text)}
     tokens = [t for t in _re16.split(r"[_\s\-]+", text)
               if t]
     for split in range(1, len(tokens)):
         sides = []
         for part in (tokens[:split], tokens[split:]):
             opts = {_compact16("".join(part))}
-            opts |= {_compact16(c) for c in _decode16(
+            opts |= {_compact16(c) for c in _unambiguous16(
                 " ".join(part))}
-            opts |= {_compact16(c) for c in _decode16(
+            opts |= {_compact16(c) for c in _unambiguous16(
                 "_".join(part))}
             if all(t in _NATO16 for t in part):
                 opts.add("".join(_NATO16[t] for t in part))
