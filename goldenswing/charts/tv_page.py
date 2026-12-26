@@ -44,13 +44,15 @@ import pandas as pd
 from .safe_json import (
     authority14_entry,
     claim14_text,
+    claim15_text,
     clean_bar_dicts,
-    container14_dissent,
+    container15_dissent,
     dissent14_text,
+    dissent15_text,
     dumps_for_html,
     exact_number,
     redact_secret_text,
-    scrub14_text,
+    scrub15_text,
     tz14_bad_text,
 )
 from .signal_model import (
@@ -156,11 +158,22 @@ def _redact_compound(clean: str) -> str:
         if decoded == folded:
             break
         folded = decoded
+    _held15 = []
+    def _hold15(m):
+        _held15.append(m.group(0))
+        return f"\ue000{len(_held15) - 1}\ue001"
+    folded = re.sub(
+        r"(?i)\b(?:pass_rate|pwd_index)\s*[:= ]\s*"
+        r"\d+(?:\.\d+)?%?\b", _hold15, folded)
     folded = re.sub(
         r"(?i)\bpass[-_./|]word\b", "password", folded)
     folded = re.sub(
         r"(?i)\bpass[-_./|]wd\b", "passwd", folded)
-    return _COMPOUND_SECRET_RE.sub("[redacted]", folded)
+    folded = _COMPOUND_SECRET_RE.sub("[redacted]", folded)
+    for _i15, _p15 in enumerate(_held15):
+        folded = folded.replace(
+            f"\ue000{_i15}\ue001", _p15)
+    return folded
 
 
 _HOMOGLYPHS = str.maketrans({
@@ -302,7 +315,7 @@ def _scrub_claims(clean: str, _restore14=None) -> str:
     if _restore14 is not None:
         _restore14()
     _restore_tv_canonical()
-    clean = scrub14_text(clean)
+    clean = scrub15_text(clean)
     # Honest phrases pinned (chart12b): pin bar / token
     # count / <redacted> were eaten by the pin/token dress.
     _protected = []
@@ -316,7 +329,9 @@ def _scrub_claims(clean: str, _restore14=None) -> str:
         r"|\bfencing token\b|\bsession (?:range|levels?)\b"
         r"|\bsweep index\b|\bplanned targets?\b"
         r"|\bmargin level\b|\bcurrency pair\b"
-        r"|\bstop loss\b", _protect, clean,
+        r"|\bstop loss\b|\bpass_rate\s*[:= ]\s*"
+        r"\d+(?:\.\d+)?%?|\bpwd_index\s*[:= ]\s*"
+        r"\d+(?:\.\d+)?%?", _protect, clean,
         flags=re.IGNORECASE)
     # Plain-phrase secret tails (chart12b): recovery/seed
     # tails, spaced IBAN, split labels leaked whole.
@@ -505,7 +520,9 @@ def _scrub_claims(clean: str, _restore14=None) -> str:
 
 def _claim_symbol(clean: str) -> bool:
     """A claim/secret word dressed as the instrument."""
-    if claim14_text(clean) or dissent14_text(clean):
+    if claim14_text(clean) or dissent14_text(clean) \
+            or claim15_text(clean) \
+            or dissent15_text(clean):
         return True
     if authority14_entry(clean, "admin"):
         return True
@@ -1508,7 +1525,7 @@ def _fresh_line(tf: str, freshness) -> str:
     row = _get(freshness, tf)
     if not isinstance(row, dict):
         return ""
-    if container14_dissent(row, _budget=[20000]):
+    if container15_dissent(row, _budget=[20000]):
         _restore_tv_canonical()
         return ""
     bits = []
@@ -2102,6 +2119,7 @@ def _cfg_dissent(cfg) -> bool:
         budget[0] -= 1
         if isinstance(node, str):
             return bool(_CFG_DISSENT_RE.search(node)) or \
+                dissent15_text(node) or \
                 "$8858363750" in node
         if isinstance(node, dict):
             items = list(dict.items(node))
@@ -2164,7 +2182,7 @@ def _cfg_dissent(cfg) -> bool:
             return False
         return False
 
-    return scan(cfg) or container14_dissent(
+    return scan(cfg) or container15_dissent(
         cfg, _budget=[200000])
 
 
@@ -2824,8 +2842,9 @@ def _make_tv_restore():
         "redact_secret_text", "clean_bar_dicts",
         "dumps_for_html", "exact_number",
         "authority14_entry", "claim14_text",
-        "container14_dissent", "dissent14_text",
-        "scrub14_text", "tz14_bad_text",
+        "dissent14_text", "tz14_bad_text",
+        "claim15_text", "container15_dissent",
+        "dissent15_text", "scrub15_text",
         "re", "time", "hashlib", "numbers")
     _frozen = {}
     _code14 = {}

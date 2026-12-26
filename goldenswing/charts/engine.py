@@ -60,7 +60,8 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 
-from ._mpl import dissent14 as _dissent12
+from ._mpl import dissent15 as _dissent12
+from ._mpl import dissent15 as _dissent15
 from ._mpl import plt as _mpl
 from ._mpl import rect as _rect
 from ._mpl import scrub_claim_secret_text as _scrub10
@@ -553,6 +554,19 @@ def _boundary_fmt(v, digits=2):
     an integer boundary the value has not reached, one more
     digit carries the truth (chart9a)."""
     text = f"{v:.{digits}f}"
+    # floor hairs (chart15a): 1.4999 at 1dp dressed as the
+    # 1.5 floor, 0.4999 as 0.50 -- rounding UP onto a
+    # boundary (integer / half / trailing-zero) the value
+    # has not reached carries one more digit, never the
+    # boundary itself; an exact boundary keeps its form
+    while float(text) != v and abs(float(text)) > abs(v) \
+            and digits < 10 and (
+                float(text) == int(float(text))
+                or abs(float(text) * 2
+                       - round(float(text) * 2)) < 1e-12
+                or text.endswith("0")):
+        digits += 1
+        text = f"{v:.{digits}f}"
     while float(text) != v and float(text) == int(float(text)) \
             and digits < 6:
         # 99.9996 at 1dp -> "100.0", at 2dp still "100.00":
@@ -600,6 +614,9 @@ def _signal_snapshot(signal):
     def _copy_seq(v):
         if type(v) in (list, tuple):
             return list(v[:1000])
+        if type(v).__name__ == "deque" \
+                and type(v).__module__ == "collections":
+            return list(v)[:1000]
         if hasattr(v, "__next__") and hasattr(v, "__iter__"):
             # a generator consumed by the first reader hid its
             # dissent from every later one (chart10a)
@@ -622,7 +639,7 @@ def _signal_snapshot(signal):
               "live_context", "_dissent12")
     _dissent = bool(getattr(signal, "_dissent12", False)) \
         or _dissent12(signal, _known, budget=4096) \
-        or _dissent12(_kind) \
+        or _dissent15(_kind) \
         or _dissent12(
             _factors_raw if type(_factors_raw) in (list, tuple)
             else _factors, budget=100000)
@@ -738,6 +755,7 @@ def _align_state_ts(state, df, sig_i):
 
 _PIN_HELPERS12 = (
     "_text", "_mpl_safe", "_scrub10", "_dissent12",
+    "_dissent15",
     "_instrument", "_timeframe", "_fin", "_price",
     "_direction", "_score", "_boundary_fmt", "_fmt",
     "_annotation_lines", "_signal_snapshot",
@@ -772,7 +790,8 @@ def _pin_restore(fn):
         for _mod, _names in (
                 (_mpl_mod, ("_CLAIM10", "_SECRET10",
                             "scrub_claim_secret_text",
-                            "dissent12", "dissent14", "scrub14",
+                            "dissent12", "dissent14", "dissent15",
+                            "scrub14", "scrub15",
                             "twin_column12", "re", "base64",
                             "html", "unicodedata",
                             "rect", "fancy_box")),
@@ -780,12 +799,14 @@ def _pin_restore(fn):
                 (_shot_mod, ("_scrub10", "stamp_png_text",
                              "read_png_text")),
                 (_struct_mod, ("_text", "_dissent12",
-                               "_scrub10", "_twin_column12")),
+                               "_dissent15", "_scrub10",
+                               "_twin_column12")),
                 (_studies_mod, ("study_series", "study_levels",
-                                "_dissent12",
+                                "_dissent12", "_dissent15",
                                 "_twin_column12")),
                 (_tiles_mod, ("_text", "_scrub12", "_scrub14",
-                              "_fancy_box", "_rect"))):
+                              "_scrub15", "_fancy_box",
+                              "_rect"))):
             for _name in _names:
                 foreign.append((_mod, _name,
                                 getattr(_mod, _name, None)))

@@ -34,7 +34,8 @@ from fractions import Fraction
 import numpy as np
 import pandas as pd
 
-from ._mpl import dissent14 as _dissent12
+from ._mpl import dissent15 as _dissent12
+from ._mpl import dissent15 as _dissent15
 from ._mpl import scrub_claim_secret_text as _scrub10
 from ._mpl import twin_column12 as _twin_column12
 from .safe_json import redact_secret_text
@@ -142,6 +143,9 @@ def _exact_int(x):
 def _seq(x, cap):
     if type(x) in (list, tuple):
         return list(x[:cap])
+    if type(x).__name__ == "deque" \
+            and type(x).__module__ == "collections":
+        return list(x)[:cap]
     if type(x) in (set, frozenset):
         # a set of swings silently emptied hid dissent
         # (chart11a): materialize in swing order
@@ -400,7 +404,7 @@ def _clean_swings(swings, df):
     for s in _seq(swings, 20000):
         if not isinstance(s, SwingPoint):
             continue
-        if _dissent12(s, ("index", "ts", "price", "kind"),
+        if _dissent15(s, ("index", "ts", "price", "kind"),
                       budget=256):
             continue
         raw_kind = s.kind

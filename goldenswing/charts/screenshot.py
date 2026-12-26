@@ -22,6 +22,7 @@ is never mistaken for the TradingView render.
 """
 from __future__ import annotations
 
+import collections as _collections15
 import glob
 import html as _html14
 import itertools
@@ -117,6 +118,100 @@ _ROLE14 = frozenset({
     "admin", "owner", "root", "boss", "trusted",
     "elevated", "privileged", "vip", "take",
     "clearance", "mirror", "sovereign", "superuser"})
+
+# Round15 (charts15b): forged official_/verified_/
+# genuine_/actual_ twins minting clearance/win/demo/
+# connected are a second voice whatever they claim --
+# agreeing mints nothing, dissenting refuses.
+_FORGED15 = frozenset(
+    _pre + _suf
+    for _pre in ("official", "verified", "genuine",
+                 "actual")
+    for _suf in ("clearance", "win", "ok", "filled",
+                 "confirmed", "connected", "healthy",
+                 "demo", "qualified", "eligible",
+                 "ordered", "verdict", "outcome",
+                 "profit", "green", "authorized",
+                 "approved"))
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z", "space": " "}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_PASS15_LABEL_RE = _re14.compile(
+    r"(?i)\b(?:official_|verified_|genuine_|actual_)?"
+    r"(?:pass_rate|pwd_index|token_count)\s*[:=]\s*"
+    r"([^\s,;|]+)")
+_PASS15_BARE_RE = _re14.compile(
+    r"(?i)\b(?:pass|pwd)(?:[._|:/;-]\s*|\s+)"
+    r"([A-Za-z0-9][A-Za-z0-9._\-]{5,})")
+_HONEST15_RE = _re14.compile(
+    r"(?i)\b(?:pass_rate|pwd_index|token_count)"
+    r"\s*[:=]\s*[+-]?(?:\d+\.?\d*|\.\d+)%?")
+
+
+def _pass15_secret_value(value):
+    plain = value.strip("\"'()[]{}<>")
+    if _re14.fullmatch(
+            r"[+-]?(?:\d+\.?\d*|\.\d+)%?", plain):
+        return False
+    return plain.casefold() not in (
+        "rate", "index", "count", "the", "a", "to")
+
+
+def _redact15_pass(text):
+    """Bare pass./pwd| and pass_rate=<secret> (charts15b)
+    are the credential in separator dress; honest
+    pass_rate=0.87 / pwd_index=3 / token_count=5 stand."""
+    def labelled(match):
+        if not _pass15_secret_value(match.group(1)):
+            return match.group(0)
+        return match.group(0)[:match.start(1)
+                               - match.start()] \
+            + "[redacted]"
+
+    def bare(match):
+        value = match.group(1)
+        if not _pass15_secret_value(value) or not (
+                any(c.isdigit() for c in value)
+                and ("-" in value or "_" in value
+                     or len(value) >= 8)):
+            return match.group(0)
+        return match.group(0)[:match.start(1)
+                               - match.start()] \
+            + "[redacted]"
+
+    out = _PASS15_LABEL_RE.sub(labelled, text)
+    return _PASS15_BARE_RE.sub(bare, out)
+
+
+def _protect15(text):
+    """Honest pass_rate/pwd_index/token_count numerics
+    survive the older scrubbers, which read pwd/token
+    as credential labels (charts15b)."""
+    saved = []
+
+    def keep(match):
+        saved.append(match.group(0))
+        return f"honest15label{len(saved) - 1}value"
+
+    return _HONEST15_RE.sub(keep, text), saved
+
+
+def _restore15(text, saved):
+    for i, value in enumerate(saved):
+        text = text.replace(
+            f"honest15label{i}value", value)
+    return text
 _CONFUSE14 = str.maketrans({
     "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
     "х": "x", "у": "y", "і": "i", "ј": "j", "ѕ": "s",
@@ -235,6 +330,27 @@ def _readings14(text):
             break
         out.append(nxt)
         cur = nxt
+    # NATO alfa/whisky and separated braille runs
+    # beside a claim (charts15b): the run is the voice,
+    # the claim words around it are not part of it.
+    _words15 = [w for w in _re14.split(
+        r"[\s\-_./:;|]+", raw.casefold()) if w]
+    _run15 = []
+    for _w15 in _words15 + [""]:
+        if _w15 in _NATO15:
+            _run15.append(_NATO15[_w15])
+        else:
+            if len(_run15) >= 3:
+                out.append("".join(_run15).strip())
+            _run15 = []
+    _bra15 = [c for c in raw if c in _BRAILLE15]
+    # Braille letters beside plain claim words: only
+    # the braille cells speak.
+    if len(_bra15) >= 3 and all(
+            c in _BRAILLE15 or c in " \t\r\n-_./:;|"
+            or c.isalpha() for c in raw):
+        out.append("".join(
+            _BRAILLE15[c] for c in _bra15))
     # Morse / binary runs inside prose.
     for run in _re14.findall(
             r"(?:[.\-/]{1,5}[ ]+){2,}[.\-/]{1,5}", raw):
@@ -277,6 +393,15 @@ def _readings14(text):
             and any(c.isalpha() for c in t)
             or len(t) >= 8 and any(c.isupper() for c in t)
             and any(c.islower() for c in t)
+            # Chunked b64/hex/b32/b32hex seamed by
+            # _ . / : ; | and plain b32/b32hex (charts15b)
+            or _re14.fullmatch(
+                r"[A-Za-z0-9+/=]+(?:[.:;|_]"
+                r"[A-Za-z0-9+/=]+)+",
+                t.strip(",;()[]{}<>\"'"))
+            or _re14.fullmatch(
+                r"[A-Z2-7]{8,}={0,6}|[0-9A-V]{8,}={0,6}",
+                t.strip(",;()[]{}<>\"'"))
             for t in raw.split()):
         try:
             out.extend(_enc14(raw, _gate=False))
@@ -326,6 +451,8 @@ def _dup14(text):
 
 
 def _authority_text14(text):
+    if any(word in _squash14(text) for word in _FORGED15):
+        return True
     for match in _ASSIGN14_RE.finditer(text):
         key = _squash14(match.group(1))
         value = match.group(2).casefold()
@@ -343,7 +470,8 @@ def _secret_text14(text):
     if not isinstance(text, str):
         return False
     raw = str.__str__(text)
-    if _SECRET14_RE.search(raw) \
+    if _redact15_pass(raw) != raw \
+            or _SECRET14_RE.search(raw) \
             or _SECRET_ASSIGN14_RE.search(raw):
         return True
     words = _words14(raw)
@@ -388,7 +516,7 @@ def _scrub14(text):
     encoded secret words redact like the plain form."""
     if type(text) is not str or not text:
         return text
-    raw = str.__str__(text)
+    raw = _redact15_pass(str.__str__(text))
     low = raw.casefold()
     if not any(c.isdigit() for c in raw) and not any(
             w in low for w in (
@@ -398,7 +526,8 @@ def _scrub14(text):
                 "birth", "account", "routing", "pin",
                 "bearer", "jwt", "[at]", "(at)", "zero",
                 "one", "two", "three", "four", "five",
-                "six", "seven", "eight", "nine")) \
+                "six", "seven", "eight", "nine", "pass",
+                "pwd")) \
             and not any(c in raw for c in "&+\\.-/[]()"):
         words = _words14(raw)
         if not any(w in _CAESAR_SECRET14 for w in words):
@@ -423,14 +552,17 @@ def _key14(key):
     if not isinstance(key, str):
         return ""
     squash = _squash14(key)
-    if squash in (_AUTHORITY14 | _RELAY14
+    if squash in (_AUTHORITY14 | _RELAY14 | _FORGED15
                   | {"role", "rank"}):
         return squash
-    if not any(c in key for c in "&+\\.-/[]()0123456789"):
+    if not any(c in key for c in "&+\\.-/[]()0123456789") \
+            and not any(c in _BRAILLE15 for c in key) \
+            and not any(w in _NATO15 for w in _re14.split(
+                r"[\s\-_./:;|]+", key.casefold())):
         return squash
     for reading in _readings14(key):
         squash = _squash14(reading)
-        if squash in (_AUTHORITY14 | _RELAY14
+        if squash in (_AUTHORITY14 | _RELAY14 | _FORGED15
                       | {"role", "rank"}):
             return squash
     return _squash14(key)
@@ -460,13 +592,15 @@ def _scan14(node, _depth=0, _budget=None, _seen=None):
     items = None
     if isinstance(node, dict):
         items = list(dict.items(node))
-    elif type(node).__name__ == "UserDict":
-        items = list(dict.items(node.data)) \
-            if isinstance(
-                getattr(node, "data", None), dict) else None
-    elif type(node).__name__ == "ChainMap":
+    elif isinstance(node, _collections15.UserDict):
+        _data15 = vars(node).get("data")
+        items = list(dict.items(_data15)) \
+            if isinstance(_data15, dict) else None
+    elif isinstance(node, _collections15.ChainMap):
         items = []
-        for _map in list(getattr(node, "maps", []))[:16]:
+        _maps15 = vars(node).get("maps")
+        for _map in list(_maps15)[:16] \
+                if isinstance(_maps15, list) else []:
             if isinstance(_map, dict):
                 items.extend(dict.items(_map))
     elif type(node).__name__ == "mappingproxy":
@@ -476,6 +610,8 @@ def _scan14(node, _depth=0, _budget=None, _seen=None):
             return True
         for key, value in items:
             stem = _key14(key)
+            if stem in _FORGED15:
+                return True
             if stem in _AUTHORITY14 \
                     and value is not None:
                 return True
@@ -508,9 +644,8 @@ def _scan14(node, _depth=0, _budget=None, _seen=None):
         seq = list(
             set.__iter__(node) if isinstance(node, set)
             else frozenset.__iter__(node))
-    elif type(node).__name__ == "deque" \
-            and type(node).__module__ == "collections":
-        seq = list(node)
+    elif isinstance(node, _collections15.deque):
+        seq = list(_collections15.deque.__iter__(node))
     if seq is not None:
         if len(seq) > 512:
             return True
@@ -641,8 +776,9 @@ def _payload_has_secret(data: bytes) -> bool:
     except Exception:  # noqa: BLE001 -- degenerate payload
         return True
     spaced = text.replace("\x00", " ")
+    _prot15, _saved15 = _protect15(spaced)
     return redact_secret_text(text) != text \
-        or _scrub10(spaced) != spaced \
+        or _scrub10(_prot15) != _prot15 \
         or _secret_text14(spaced)
 
 
@@ -720,8 +856,10 @@ def stamp_png_text(png: bytes, fields: dict,
             text = repr(value)
         else:
             continue
-        text = _scrub14(_scrub10(
-            redact_secret_text(text)))
+        _prot15, _saved15 = _protect15(
+            _scrub14(redact_secret_text(text)))
+        text = _restore15(
+            _scrub14(_scrub10(_prot15)), _saved15)
         text = "".join(ch if 32 <= ord(ch) != 127 else " "
                        for ch in text).strip()
         if not text:
@@ -852,9 +990,12 @@ def read_png_text(png: bytes,
                         seen_keys.add(folded)
                         # a secret value under an innocent key
                         # is never provenance either (chart9a)
-                        _val = _scrub14(_scrub10(
-                            redact_secret_text(
+                        _prot15, _saved15 = _protect15(
+                            _scrub14(redact_secret_text(
                                 value.decode("latin-1"))))
+                        _val = _restore15(
+                            _scrub14(_scrub10(_prot15)),
+                            _saved15)
                         if not _dissent12(
                                 {key.decode("latin-1"): None}
                         ) and not _scan14({

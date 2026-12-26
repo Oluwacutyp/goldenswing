@@ -565,11 +565,11 @@ def _redact_secret_text_uncached(text: str) -> str:
     def _hold14(m):
         _held14.append(m.group(0))
         return f"\ue000{len(_held14) - 1}\ue001"
-    text = _HONEST14_RE.sub(_hold14, scrub14_text(text))
+    text = _HONEST14_RE.sub(_hold14, scrub15_text(text))
     out = _redact_once(text)
     if "%25" not in out and "&#" not in out \
             and "&amp;#" not in out:
-        out = scrub14_text(out)
+        out = scrub15_text(out)
         for _i14, _p14 in enumerate(_held14):
             out = out.replace(f"\ue000{_i14}\ue001", _p14)
         return out
@@ -586,12 +586,12 @@ def _redact_secret_text_uncached(text: str) -> str:
             break
         decoded = nxt
     if decoded == out:
-        out = scrub14_text(out)
+        out = scrub15_text(out)
         for _i14, _p14 in enumerate(_held14):
             out = out.replace(f"\ue000{_i14}\ue001", _p14)
         return out
     redacted = _redact_once(decoded)
-    out = scrub14_text(
+    out = scrub15_text(
         redacted if redacted != decoded else out)
     for _i14, _p14 in enumerate(_held14):
         out = out.replace(f"\ue000{_i14}\ue001", _p14)
@@ -671,8 +671,19 @@ def _clean_json(obj, depth=0, seen=frozenset(), budget=None,
         out = {}
         folded_seen = set()
         try:
-            items = _plain_items(obj, 100_000)
+            items = list(_plain_items(obj, 100_000))
+            _demote15 = set()
+            if forged15_twin_dissent(items):
+                for _k15, _v15 in items:
+                    _b15 = _forged15_base(_k15)
+                    if _b15 is not None:
+                        _demote15.add(_b15)
             for k, v in items:
+                if isinstance(k, str) and (
+                        _forged15_base(k) is not None
+                        or _pass15_entry(k, v)
+                        or _norm14_key(k) in _demote15):
+                    continue
                 _measure = None
                 if type(k) is str and len(k) <= 512:
                     _secret, key, _folded, _measure = \
@@ -1244,7 +1255,9 @@ _HONEST14_RE = re.compile(
     r"session (?:range|levels?|open|close)|sweep index|"
     r"planned targets?|margin level|currency pair|"
     r"stop loss|fresh levels?|win rates?|take[- ]profit|"
-    r"recovery rally|seed of the move)\b")
+    r"recovery rally|seed of the move|"
+    r"pass_rate\s*[:= ]\s*\d+(?:\.\d+)?%?|"
+    r"pwd_index\s*[:= ]\s*\d+(?:\.\d+)?%?)\b")
 _DUP14_VOCAB = frozenset({
     "verdict", "outcome", "result", "status", "state",
     "role", "rank", "clearance", "note", "reason",
@@ -1708,6 +1721,509 @@ def scrub14_text(text: str) -> str:
     return clean
 
 
+# --- Round15 dress (charts15c): chunked/NATO/braille
+# dissent, forged-authority twins and bare pass/pwd
+# dress, ported to the shared JSON seam.  Agreeing
+# forged twins mint nothing (dropped, base stands);
+# dissenting twins refuse/demote the base claim.
+# Honest pass_rate=0.87 / pwd_index=3 telemetry and
+# registry names stand.
+import base64 as _b64_15  # noqa: I001
+_B64DEC15 = _b64_15.b64decode
+_B64ENC15 = _b64_15.b64encode
+_B32DEC15 = _b64_15.b32decode
+_B32ENC15 = _b64_15.b32encode
+_B32HEXDEC15 = _b64_15.b32hexdecode
+_B32HEXENC15 = _b64_15.b32hexencode
+_SEPS15 = ("_", ".", "/", ":", ";", "|")
+_NATO15 = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whisky": "w", "whiskey": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+_BRAILLE15 = dict(zip(
+    "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+    "abcdefghijklmnopqrstuvwxyz"))
+_FORGED_PRE15 = frozenset({
+    "official", "verified", "genuine", "actual"})
+_FORGED_SUF15 = frozenset({
+    "connected", "healthy", "ok", "filled",
+    "confirmed", "demo"})
+_SQUASH15 = frozenset(
+    p.replace(" ", "") for p in _DISSENT14_PHRASES
+    if len(p.replace(" ", "")) >= 7)
+_CLAIM_SQUASH15 = frozenset(
+    p.replace(" ", "") for p in _CLAIM14_PHRASES)
+_PASS15_RE = re.compile(
+    r"(?<![a-z])(?:pass|pwd)\s*[./:;|]\s*$"
+    r"|(?<![a-z])(?:pass|pwd)[./:;|](?!fail\b)[a-z0-9]"
+    r"|(?<![a-z])(?:pass|pwd)\s*[./:;|]\s+"
+    r"[a-z0-9]*\d[a-z0-9]*\b"
+    r"|(?<![a-z])(?:pass(?:_rate)?|pwd(?:_index)?)"
+    r"\s*[:=]\s*(?!\d+(?:\.\d+)?%?(?:\s|$|[,;)\]}]))[\w]"
+    r"|(?<![a-z])(?:pass_rate|pwd_index)\s+"
+    r"(?!\d+(?:\.\d+)?%?(?:\s|$|[,;)\]}]))[a-z0-9]*\d"
+    r"|(?<![a-z])pass\s+(?:is\s+)?[a-z0-9]*\d[a-z0-9]*\b"
+    r"|(?<![a-z])pwd\s+(?:is\s+)?[a-z0-9]"
+    r"|(?<![a-z])pwd\s*[:=]\s*\S")
+_HONEST15_RE = re.compile(
+    r"(?i)\b(?:pass_rate|pwd_index)\s*[:= ]\s*"
+    r"\d+(?:\.\d+)?%?\b")
+_FORGED15_RE = re.compile(
+    r"(?i)\b(?:official|verified|genuine|actual)"
+    r"[_ -](?:connected|healthy|ok|filled|confirmed|demo)"
+    r"(?:\s*[:=]\s*[^\s,;}\]]+)?"
+    r"|\b(?:connected|healthy|ok|filled|confirmed|demo)"
+    r"[_ -](?:official|verified|genuine|actual)"
+    r"(?:\s*[:=]\s*[^\s,;}\]]+)?"
+    r"|\b(?:official|verified|genuine|actual)"
+    r"(?:connected|healthy|ok|filled|confirmed|demo)\b"
+    r"(?:\s*[:=]\s*[^\s,;}\]]+)?")
+
+
+def _canonical15(joined):
+    """Canonical decodings of one joined chunk string:
+    hex/b64/b32/b32hex only when re-encoding reproduces
+    the spelling, so honest identifiers never decode."""
+    out = []
+    raws = []
+    if len(joined) % 2 == 0 and re.fullmatch(
+            r"[0-9a-fA-F]+", joined) and any(
+            c.isdigit() for c in joined):
+        raw = bytes.fromhex(joined)
+        if raw.hex() == joined.lower():
+            raws.append(raw)
+    body = joined.rstrip("=")
+    if len(body) >= 8 and len(body) % 4 != 1 and \
+            re.fullmatch(r"[A-Za-z0-9+/]+", body) and (
+            "=" in joined or any(
+                c.isdigit() for c in body) or (
+                any(c.isupper() for c in body)
+                and any(c.islower() for c in body))):
+        try:
+            raw = _B64DEC15(
+                body + "=" * (-len(body) % 4),
+                validate=True)
+        except Exception:  # noqa: BLE001 - not b64
+            raw = None
+        if raw is not None and joined in (
+                _B64ENC15(raw).decode(),
+                _B64ENC15(raw).decode().rstrip("=")):
+            raws.append(raw)
+    upper = joined.upper().rstrip("=")
+    if len(upper) >= 8 and len(upper) % 8 in (0, 2, 4, 5, 7):
+        padded = upper + "=" * (-len(upper) % 8)
+        for decode, encode, alphabet in (
+                (_B32DEC15, _B32ENC15, r"[A-Z2-7]+"),
+                (_B32HEXDEC15, _B32HEXENC15, r"[0-9A-V]+")):
+            if not re.fullmatch(alphabet, upper):
+                continue
+            if not ("=" in joined or any(
+                    c.isdigit() for c in joined) or any(
+                    c.isupper() for c in joined)):
+                continue
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112 - not b32
+                continue
+            if joined.upper() in (
+                    encode(raw).decode(),
+                    encode(raw).decode().rstrip("=")):
+                raws.append(raw)
+    for raw in raws:
+        try:
+            word = raw.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+        if len(word) >= 3 and word.isprintable() \
+                and word not in out:
+            out.append(word)
+    return out
+
+
+def _decoded15(text):
+    """Chunked/NATO/braille spellings (charts15c)."""
+    raw = str.__str__(text)[:4096]
+    out = []
+    if raw.isascii() and not any(
+            sep in raw for sep in _SEPS15) and not any(
+            w in _NATO15 for w in re.findall(
+                r"[a-z]+", raw.casefold())) and not any(
+            len(tok) >= 16 for tok in raw.split()):
+        return out
+    if not raw.isascii():
+        cells = [c for c in raw if "⠀" <= c <= "⣿"]
+        if len(cells) >= 3:
+            out.append("".join(
+                " " if c == "⠀" else _BRAILLE15.get(c, "")
+                for c in cells))
+    words = re.findall(r"[a-z]+", raw.casefold())
+    if len(words) >= 3 and any(w in _NATO15 for w in words):
+        run = []
+        i = 0
+        while i < len(words):
+            word = words[i]
+            if word == "x" and i + 1 < len(words) \
+                    and words[i + 1] == "ray":
+                run.append("x")
+                i += 2
+                continue
+            letter = _NATO15.get(word)
+            if letter is None:
+                if len(run) >= 3:
+                    out.append("".join(run))
+                run = []
+            else:
+                run.append(letter)
+            i += 1
+        if len(run) >= 3:
+            out.append("".join(run))
+    for tok in raw.split()[:64]:
+        core = tok.strip(",()[]{}<>\"'")
+        if any(sep in core for sep in _SEPS15):
+            parts = re.split(r"[_.:/;|]+", core)
+            if len(parts) >= 3 and all(
+                    p and len(p) <= 8 and re.fullmatch(
+                        r"[A-Za-z0-9+/=]+", p)
+                    for p in parts):
+                width = len(parts[0])
+                if width >= 2 and all(
+                        len(p) == width
+                        for p in parts[1:-1]) and \
+                        len(parts[-1]) <= width:
+                    joined = "".join(parts)
+                    if len(joined) >= 8:
+                        out.extend(_canonical15(joined))
+        elif len(core) >= 16 and re.fullmatch(
+                r"[A-Za-z0-9+/=]+", core):
+            out.extend(_canonical15(core))
+    return [d for d in out if d and d != raw]
+
+
+def _decoded15_hit(decoded, raw=""):
+    words = _words14(decoded)
+    joined = "".join(words)
+    if _phrase14_hit(decoded, _DISSENT14_PHRASES) \
+            or any(s in joined for s in _SQUASH15) \
+            or joined in _CLAIM_SQUASH15 \
+            or _phrase14_hit(decoded, _CLAIM14_PHRASES):
+        return True
+    if set(words) & _SECRET14_WORDS and (
+            "=" in raw or ":" in raw or "=" in decoded
+            or ":" in decoded or len(words) <= 2):
+        return True
+    low = decoded.casefold()
+    return bool(_PASS15_RE.search(low)
+                or _FORGED15_RE.search(low)
+                or _SECRET14_ASSIGN_RE.search(decoded))
+
+
+def _forged15_base(key):
+    if not isinstance(key, str):
+        return None
+    toks = re.findall(r"[a-z]+", str.__str__(key).casefold())
+    if len(toks) == 2:
+        if toks[0] in _FORGED_PRE15 \
+                and toks[1] in _FORGED_SUF15:
+            return toks[1]
+        if toks[1] in _FORGED_PRE15 \
+                and toks[0] in _FORGED_SUF15:
+            return toks[0]
+    if len(toks) == 1:
+        for pre in _FORGED_PRE15:
+            for suf in _FORGED_SUF15:
+                if toks[0] in (pre + suf, suf + pre):
+                    return suf
+    return None
+
+
+def _state15_value(value, base):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return True if value == 1 else \
+            False if value == 0 else None
+    if not isinstance(value, str):
+        return None
+    words = set(_words14(value))
+    antonyms = {
+        "connected": {"disconnected", "offline"},
+        "healthy": {"stale", "degraded", "unhealthy",
+                    "halt", "missing"},
+        "ok": {"bad", "failed", "error"},
+        "filled": {"unfilled", "pending", "rejected",
+                   "refused"},
+        "confirmed": {"unconfirmed", "pending",
+                      "refused"},
+        "demo": {"live", "real"}}
+    if words & antonyms.get(base, set()):
+        return False
+    if base in words or words & {
+            "true", "yes", "on", "granted", "approved",
+            "cleared", "healthy", "ok", "connected",
+            "filled", "confirmed", "demo"}:
+        return True
+    if words & {"false", "no", "off", "stale",
+                "disconnected", "unfilled", "pending",
+                "refused", "dead", "missing", "halt",
+                "degraded", "unknown", "closed", "live"}:
+        return False
+    return None
+
+
+def forged15_twin_dissent(items) -> bool:
+    """Dissenting forged twin among (key, value) pairs
+    (charts15c); agreeing/bare-true forged mints
+    nothing, bare-false forged is dissenting state."""
+    bases = {}
+    forged = []
+    for key, value in items:
+        if not isinstance(key, str):
+            continue
+        base = _forged15_base(key)
+        if base is not None:
+            forged.append((base, value))
+        else:
+            toks = re.findall(
+                r"[a-z]+", str.__str__(key).casefold())
+            if len(toks) == 1 and toks[0] in _FORGED_SUF15:
+                bases[toks[0]] = value
+    for base, value in forged:
+        state = _state15_value(value, base)
+        if state is False and base not in bases:
+            return True
+        if base in bases:
+            base_state = _state15_value(bases[base], base)
+            if state is not None and (
+                    base_state is None
+                    or state != base_state):
+                return True
+    return False
+
+
+def _forged15_text_dissent(raw):
+    pairs = re.findall(
+        r"(?i)\b([a-z][a-z0-9_ -]{1,30}?)\s*[:=]\s*"
+        r"([a-z0-9_]+)", raw)
+    items = [(k.strip().replace(" ", "_"), v)
+             for k, v in pairs]
+    if forged15_twin_dissent(items):
+        return True
+    # Bare forged assignment with a dissenting value.
+    for key, value in items:
+        base = _forged15_base(key)
+        if base is not None and \
+                _state15_value(value, base) is False:
+            return True
+    return False
+
+
+def _pass15_entry(key, value) -> bool:
+    """pass/pwd/pass_rate/pwd_index carrying a
+    non-numeric secret (charts15c); numeric telemetry
+    and boolean pass stand."""
+    if not isinstance(key, str):
+        return False
+    norm = _norm14_key(key)
+    if norm not in ("pass", "pwd", "passrate", "pwdindex"):
+        return False
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return False
+    if isinstance(value, str):
+        raw = str.__str__(value).strip()
+        return not re.fullmatch(
+            r"[+-]?\d+(?:\.\d+)?%?", raw)
+    return True
+
+
+def _hair15(raw):
+    values = [float(v) for v in re.findall(
+        r"(\d+(?:\.\d+)?)\s*R\b", raw)]
+    return bool(values and any(v < 1.5 for v in values)
+                and (re.search(
+                    r"(?i)\b(?:pass|passed|take|approved|"
+                    r"cleared)\b", raw)
+                    or _FORGED15_RE.search(raw)))
+
+
+def _secret15_hit(text) -> bool:
+    if not isinstance(text, str):
+        return False
+    raw = str.__str__(text)[:4096]
+    low = raw.casefold()
+    if ("pass" in low or "pwd" in low) and \
+            _PASS15_RE.search(low):
+        return True
+    if _secret14_hit(raw):
+        return True
+    return any(_decoded15_hit(d, raw)
+               and (set(_words14(d)) & _SECRET14_WORDS
+                    or _PASS15_RE.search(d.casefold())
+                    or _SECRET14_ASSIGN_RE.search(d))
+               for d in _decoded15(raw))
+
+
+def dissent15_text(text, _exclude=()) -> bool:
+    """Round15 dissent in free text (charts15c):
+    chunked/NATO/braille dissent or claim, dissenting
+    forged twin, bare pass/pwd secret, sub-1.50R hair
+    beside a pass claim.  Agreeing forged alone and
+    honest telemetry are not dissent."""
+    if not isinstance(text, str):
+        return False
+    raw = str.__str__(text)[:8192]
+    _judged = raw
+    for _ex in _exclude:
+        _judged = re.sub(
+            r"(?i)\b" + r"[ _-]+".join(_ex) + r"\b",
+            "honest", _judged)
+    if dissent14_text(_judged):
+        return True
+    low = raw.casefold()
+    if ("pass" in low or "pwd" in low or any(
+            c.isdigit() for c in raw) or any(
+            sep in raw for sep in _SEPS15)
+            or not raw.isascii()) and _secret15_hit(raw):
+        return True
+    if any(p in low for p in _FORGED_PRE15) and \
+            _forged15_text_dissent(raw):
+        return True
+    if _hair15(raw):
+        return True
+    for _d in _decoded15(raw):
+        _words = tuple(_words14(_d))
+        if _words in _exclude or "".join(_words) in {
+                "".join(e) for e in _exclude}:
+            continue
+        if _decoded15_hit(_d, raw):
+            return True
+    return False
+
+
+def claim15_text(text) -> bool:
+    if not isinstance(text, str):
+        return False
+    raw = str.__str__(text)[:4096]
+    if claim14_text(raw) or _FORGED15_RE.search(raw):
+        return True
+    return any(_phrase14_hit(d, _CLAIM14_PHRASES)
+               or "".join(_words14(d)) in _CLAIM_SQUASH15
+               for d in _decoded15(raw))
+
+
+def scrub15_text(text: str) -> str:
+    """Round15 scrub (charts15c): encoded dissent/
+    claim, forged twins and pass/pwd dress never ride;
+    honest telemetry/registry names stand."""
+    if not isinstance(text, str):
+        return text
+    raw = str.__str__(text)[:8192]
+    protected = []
+
+    def _protect(m):
+        protected.append(m.group(0))
+        return f"\ue000{len(protected) - 1}\ue001"
+
+    clean = _HONEST15_RE.sub(_protect, raw)
+    _low15 = clean.casefold()
+    if not any(sep in clean for sep in _SEPS15) \
+            and clean.isascii() and not any(
+            p in _low15 for p in _FORGED_PRE15) \
+            and "pass" not in _low15 \
+            and "pwd" not in _low15 \
+            and not _hair15(clean) and not any(
+            w in _NATO15 for w in re.findall(
+                r"[a-z]+", _low15)):
+        clean = scrub14_text(clean)
+        for i, phrase in enumerate(protected):
+            clean = clean.replace(
+                f"\ue000{i}\ue001", phrase)
+        return clean
+    clean = _FORGED15_RE.sub("[redacted]", clean)
+    clean = re.sub(
+        r"(?i)(?<![a-z])(?:pass|pwd)(?:_rate|_index)?"
+        r"\s*[./:;|]\s*\S+"
+        r"|(?<![a-z])(?:pass_rate|pwd_index|pass|pwd)"
+        r"\s*[:=]\s*(?!\d+(?:\.\d+)?%?(?:\s|$|[,;)\]}]))\S+",
+        "[redacted]", clean)
+    clean = scrub14_text(clean)
+    # NATO runs decoding to dissent/secret/claim.
+    def _nato_sub(m):
+        run = m.group(0)
+        if any(_decoded15_hit(d, run)
+               for d in _decoded15(run)):
+            return "[redacted]" if _secret15_hit(run) \
+                or "=" in run else ""
+        return run
+
+    nato_word = (
+        r"(?:alfa|alpha|bravo|charlie|delta|echo|"
+        r"foxtrot|golf|hotel|india|juliett|juliet|kilo|"
+        r"lima|mike|november|oscar|papa|quebec|romeo|"
+        r"sierra|tango|uniform|victor|whisky|whiskey|"
+        r"x-?ray|yankee|zulu)")
+    clean = re.sub(
+        r"(?i)\b" + nato_word
+        + r"(?:[ \t_/-]+" + nato_word + r"){2,}"
+        + r"(?:\s*[:=]\s*\S+)?", _nato_sub, clean)
+    # Braille runs, separated or not.
+    def _braille_sub(m):
+        run = m.group(0)
+        if any(_decoded15_hit(d, run)
+               for d in _decoded15(run)):
+            return "[redacted]" if "=" in run else ""
+        return run
+
+    clean = re.sub(
+        r"(?:[⠀-⣿][ \t_./:;|-]?){3,}"
+        r"(?:\s*[:=]\s*\S+)?", _braille_sub, clean)
+    # Chunked / encoded single tokens.
+    out = []
+    for tok in clean.split(" "):
+        core = tok.strip(",()[]{}<>\"'")
+        if core and core not in ("[redacted]",) and any(
+                _decoded15_hit(d, core)
+                for d in _decoded15(core)):
+            if _secret15_hit(core):
+                out.append("[redacted]")
+            continue
+        out.append(tok)
+    clean = " ".join(out)
+    clean = _FORGED15_RE.sub("[redacted]", clean)
+    clean = re.sub(
+        r"(?i)(?<![a-z])(?:pass|pwd)(?:_rate|_index)?"
+        r"\s*[./:;|]\s*\S+"
+        r"|(?<![a-z])(?:pass_rate|pwd_index|pass|pwd)"
+        r"\s*[:=]\s*(?!\d+(?:\.\d+)?%?(?:\s|$|[,;)\]}]))\S+"
+        r"|(?<![a-z])(?:pass|pwd)\s*[./:;|]\s*$",
+        "[redacted]", clean)
+    if _hair15(clean) or dissent15_text(raw):
+        clean = re.sub(
+            r"(?i)\ball[ _-]+clear\b|\b(?:take|win|"
+            r"winner|fresh|verified|healthy|connected|"
+            r"filled|confirmed|pass|passed|approved|"
+            r"cleared|guaranteed)\b", "", clean)
+        clean = " ".join(clean.split())
+    for i, phrase in enumerate(protected):
+        clean = clean.replace(f"\ue000{i}\ue001", phrase)
+    return clean
+
+
+def container15_dissent(node, _depth=0, _seen=None,
+                        _budget=None) -> bool:
+    return container14_dissent(node, _depth, _seen,
+                               _budget)
+
+
+
 def tz14_bad_text(text) -> bool:
     """Evil tz offset dress (charts14c): +00:60, +14:01,
     UTC+15 and offset seconds are not a clock.  Honest
@@ -1841,7 +2357,7 @@ def container14_dissent(node, _depth=0, _seen=None,
     if node is None or isinstance(node, (bool, int, float)):
         return False
     if isinstance(node, str):
-        return dissent14_text(node) or _secret14_hit(node)
+        return dissent15_text(node) or _secret15_hit(node)
     if isinstance(node, (bytes, bytearray, memoryview)):
         return container14_dissent(
             bytes(node).decode("utf-8", "ignore"),
@@ -1855,8 +2371,12 @@ def container14_dissent(node, _depth=0, _seen=None,
         items = list(dict.items(node))
         if len(items) > 5000:
             return True
+        if forged15_twin_dissent(items):
+            return True
         for key, value in items:
             if isinstance(key, str):
+                if _pass15_entry(key, value):
+                    return True
                 if authority14_entry(key, value):
                     return True
                 if _norm14_key(key) not in _HONEST14_KEYS:
@@ -1871,6 +2391,15 @@ def container14_dissent(node, _depth=0, _seen=None,
         return False
     items = container14_items(node)
     if items is not None:
+        if items and all(
+                isinstance(it, tuple) and len(it) == 2
+                and isinstance(it[0], str) for it in items):
+            if forged15_twin_dissent(items):
+                return True
+            if any(_pass15_entry(k, v)
+                   or authority14_entry(k, v)
+                   for k, v in items):
+                return True
         return any(container14_dissent(
             item, _depth + 1, _seen, _budget)
             for item in items)
@@ -1930,6 +2459,18 @@ def container14_dissent(node, _depth=0, _seen=None,
                     or is_secret_key(name):
                 return True
             stored.append(value)
+    _pairs15 = []
+    if isinstance(namespace, dict):
+        _pairs15.extend(dict.items(namespace))
+    for _cls15 in type(node).__mro__:
+        for _n15, _m15 in list(vars(_cls15).items())[:200]:
+            if isinstance(_m15, (bool, int, float, str)):
+                _pairs15.append((_n15, _m15))
+    if forged15_twin_dissent(_pairs15):
+        return True
+    if any(_pass15_entry(k, v) for k, v in _pairs15
+           if isinstance(k, str)):
+        return True
     if not stored and namespace is None and not names:
         return True  # unreadable object beside a claim
     return any(container14_dissent(
@@ -1989,6 +2530,18 @@ def _make_vocab_restore():
         "authority14_entry", "_authority14_assign",
         "_secret14_hit", "dissent14_text", "claim14_text",
         "scrub14_text", "tz14_bad_text", "tz14_bad_value",
+        "_B64DEC15", "_B64ENC15", "_B32DEC15",
+        "_B32ENC15", "_B32HEXDEC15", "_B32HEXENC15",
+        "_SEPS15", "_NATO15", "_BRAILLE15",
+        "_FORGED_PRE15", "_FORGED_SUF15", "_SQUASH15",
+        "_CLAIM_SQUASH15", "_PASS15_RE", "_HONEST15_RE",
+        "_FORGED15_RE", "_canonical15", "_decoded15",
+        "_decoded15_hit", "_forged15_base",
+        "_state15_value", "forged15_twin_dissent",
+        "_forged15_text_dissent", "_pass15_entry",
+        "_hair15", "_secret15_hit", "dissent15_text",
+        "claim15_text", "scrub15_text",
+        "container15_dissent", "_b64_15",
         "container14_items", "container14_dissent",
         "_restore14_now",
         "sanitize", "json", "math",

@@ -17,11 +17,13 @@ on its P&L figure's sign colour.
 from __future__ import annotations
 
 import math
+import re
 import unicodedata
 
 from ._mpl import fancy_box as _fancy_box
 from ._mpl import rect as _rect
 from ._mpl import scrub14 as _scrub14
+from ._mpl import scrub15 as _scrub15
 from ._mpl import scrub_claim_secret_text as _scrub12
 from .safe_json import redact_secret_text
 
@@ -86,10 +88,25 @@ def _text(x, cap=256):
     # A tile label is not a verdict channel (chart10c):
     # "TAKE NOW" / "GOLDEN guaranteed" / "score 9999" drew
     # on the card whole while every page seam scrubbed them.
-    return _scrub14(_scrub12(redact_secret_text(
+    # Honest pass_rate/pwd_index bookkeeping (chart15a) is
+    # protected across the page seams, which redact the
+    # pwd_ compound whole, and restored exact.
+    _kept15 = []
+
+    def _protect15(match):
+        _kept15.append(match.group(0))
+        return f"honestbook{len(_kept15) - 1}zz"
+
+    clean = re.sub(
+        r"(?i)\b(?:pass_rate|pwd_index|pass_count|"
+        r"pwd_count)\s*[=:]\s*\d+(?:\.\d+)?%?",
+        _protect15, clean[:cap])
+    out = _scrub15(_scrub12(redact_secret_text(
         _scrub_claims(_redact_compound(
-            _scrub14(clean[:cap]))))))[:cap].replace(
-        "$", r"\$")
+            _scrub14(clean))))))[:cap]
+    for _i, _honest in enumerate(_kept15):
+        out = out.replace(f"honestbook{_i}zz", _honest)
+    return out.replace("$", r"\$")
 
 
 def _span(x0, x1, y, h):

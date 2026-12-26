@@ -31,11 +31,15 @@ from dataclasses import dataclass, field
 from types import MappingProxyType as _MappingProxyType
 
 from .safe_json import (
+    _forged15_base,
+    _pass15_entry,
     _secret14_hit,
     authority14_entry,
     container14_dissent,
     container14_items,
     dissent14_text,
+    dissent15_text,
+    forged15_twin_dissent,
     scrub14_text,
 )
 
@@ -748,6 +752,7 @@ def _safe_text(x, cap=256, _restore=None):
                      for r in _readings15(text))):
         return ""
     if text and (dissent14_text(text)
+                 or dissent15_text(text)
                  or _secret14_hit(text)
                  or "[redacted]" in scrub14_text(text)):
         return ""
@@ -1363,7 +1368,8 @@ def _is_secret_param_key(key) -> bool:
     frozen spec whole; a study param is geometry, never a
     credential carrier."""
     from .safe_json import is_secret_key
-    if is_secret_key(key) or authority14_entry(key, "admin"):
+    if is_secret_key(key) or authority14_entry(key, "admin") \
+            or _forged15_base(key) is not None:
         return True
     squash = _re.sub(r"[^a-z0-9]", "", _text(key).casefold())
     return squash in (
@@ -1390,10 +1396,17 @@ def _deep_copy(obj, depth=0, budget=None, seen=frozenset()):
             return None
         seen = seen | {id(obj)}
         out = {}
-        for k, v in list(dict.items(obj))[:256]:
+        _items15 = list(dict.items(obj))[:256]
+        _demote15 = {
+            _forged15_base(k) for k, _v in _items15
+            if _forged15_base(k) is not None} \
+            if forged15_twin_dissent(_items15) else set()
+        for k, v in _items15:
             if isinstance(k, str) \
                     and not _is_secret_param_key(k) \
                     and not authority14_entry(k, v) \
+                    and not _pass15_entry(k, v) \
+                    and _text(k).casefold() not in _demote15 \
                     and _text(k) not in out:
                 out[_text(k)] = _deep_copy(
                     v, depth + 1, budget, seen)
@@ -1449,10 +1462,17 @@ class StudySpec:
         # so a caller mutating its dict after construction
         # rewrote the frozen spec's geometry.
         clean_params = {}
-        for k, v in list(dict.items(params))[:64]:
+        _items15 = list(dict.items(params))[:64]
+        _demote15 = {
+            _forged15_base(k) for k, _v in _items15
+            if _forged15_base(k) is not None} \
+            if forged15_twin_dissent(_items15) else set()
+        for k, v in _items15:
             if isinstance(k, str) \
                     and not _is_secret_param_key(k) \
                     and not authority14_entry(k, v) \
+                    and not _pass15_entry(k, v) \
+                    and _text(k).casefold() not in _demote15 \
                     and _text(k) not in clean_params:
                 clean_params[_text(k)] = _deep_copy(v)
         object.__setattr__(self, "params", clean_params)
@@ -2662,7 +2682,9 @@ def _make_vocab_restore():
         "_time", "_unicodedata", "_records14",
         "_secret14_hit", "authority14_entry",
         "container14_dissent", "container14_items",
-        "dissent14_text", "scrub14_text")
+        "dissent14_text", "scrub14_text",
+        "_forged15_base", "_pass15_entry",
+        "dissent15_text", "forged15_twin_dissent")
     import builtins as _builtins14
     import sys as _sys14
     _frozen = {}

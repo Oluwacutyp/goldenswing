@@ -19,7 +19,8 @@ import unicodedata
 import numpy as np
 import pandas as pd
 
-from ._mpl import dissent14 as _dissent12
+from ._mpl import dissent15 as _dissent12
+from ._mpl import dissent15 as _dissent15
 from ._mpl import twin_column12 as _twin_column12
 from .safe_json import exact_number
 
@@ -525,10 +526,22 @@ def study_series(frame, kind: str, params: dict | None = None
             return None  # future bars are not a live study
     except Exception:  # noqa: BLE001
         return None
-    if type(params) is dict and _dissent12(
+    if params is not None and _dissent15(
             params, ("period", "mult", "fast", "slow",
                      "levels"), budget=4096):
         return None  # dissent/twin beside the study claim
+    if type(params).__name__ in ("mappingproxy", "ChainMap"):
+        # container stored params: plain snapshot of the
+        # stored layers (shadowed dissent already refused)
+        layers = [dict(params)] if type(
+            params).__name__ == "mappingproxy" else [
+                dict(layer) for layer in
+                vars(params).get("maps", [])
+                if isinstance(layer, dict)]
+        params = {}
+        for layer in layers:
+            for _k, _v in layer.items():
+                params.setdefault(_k, _v)
     if type(params) is dict and type(
             params.get("levels")) is dict and _level_twin(
             params["levels"]):

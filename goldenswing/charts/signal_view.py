@@ -49,7 +49,15 @@ from itertools import pairwise
 from ..reader import (
     session_timeframes as sessions,  # Step 3: DST-aware authority (was fixed-UTC sessions)
 )
-from .safe_json import clean_bar_rows, dumps_for_html
+from .safe_json import (
+    _forged15_base,
+    _pass15_entry,
+    clean_bar_rows,
+    container15_dissent,
+    dissent15_text,
+    dumps_for_html,
+    forged15_twin_dissent,
+)
 from .signal_model import (  # Step 7: one shared signal-view model
     chart_targets,
     effective_r,
@@ -1247,7 +1255,8 @@ def _phrase_dissent(text, _restore=None, _exclude=()):
         _restore(False)
     if not isinstance(text, str):
         return False
-    return _dissent_text13(text, _exclude)
+    return _dissent_text13(text, _exclude) or \
+        dissent15_text(text, _exclude)
 
 def _plain_secret(text):
     """Plain-phrase secrets (web12b): iban/cvv and spaced or
@@ -1600,6 +1609,10 @@ def _scan_dissent(node, depth, budget, _exclude=()):
                 exact.setdefault(canon, value)
                 if canon in ("total_r", "r", "expectancy"):
                     exact.setdefault("pnl", value)
+        if forged15_twin_dissent(items) or any(
+                _pass15_entry(k, v) for k, v in items
+                if isinstance(k, str)):
+            return True
         _is_candidate = {"entry", "stop", "target", "r"} <= {
             k for k, _v in items if isinstance(k, str)}
         for key, value in items:
@@ -1621,6 +1634,23 @@ def _scan_dissent(node, depth, budget, _exclude=()):
             return True  # junk flood is unreadable dissent
         return any(_scan_dissent(v, depth + 1, budget, _exclude)
                    for v in node)
+    if type(node).__name__ in (
+            "deque", "UserDict", "ChainMap",
+            "mappingproxy") or (
+            not isinstance(node, (list, tuple, set,
+                                  frozenset, dict, str,
+                                  bytes, bytearray))
+            and type(node).__module__ not in (
+                "numpy", "pandas", "datetime", "decimal",
+                "fractions", "pathlib")
+            and not hasattr(node, "__next__")):
+        if container15_dissent(node, _budget=[20000]):
+            return True
+        _record15 = _object_record14(node)
+        if _record15 is not None:
+            return _scan_dissent(
+                _record15, depth + 1, budget, _exclude)
+        return False
     if hasattr(node, "__next__") and hasattr(node, "__iter__"):
         count = 0
         try:
@@ -1682,7 +1712,14 @@ def _lifecycle_dissent(lifecycle, _restore=None):
                  "order_result", "order_state", "state",
                  "status", "halted", "veto", "kill_switch",
                  *_AUTHORITY14, *_RELAY14,
-                 *_SECRET_KEYS14):
+                 *_SECRET_KEYS14,
+                 "connected", "healthy", "ok", "filled",
+                 "confirmed", "demo",
+                 *(f"{p}_{s}" for p in (
+                     "official", "verified", "genuine",
+                     "actual") for s in (
+                     "connected", "healthy", "ok",
+                     "filled", "confirmed", "demo"))):
         if name not in node:
             try:
                 value = getattr(lifecycle, name, None)
@@ -2096,9 +2133,20 @@ def _safe_text(x, cap=256, _restore=None):
         _restore(False)
     text = _text(x, cap)
     if text and (_plain_secret(text)
-                 or _phrase_dissent(text)):
+                 or _phrase_dissent(text)
+                 or any(_forged15_base(tok) is not None
+                        for tok in _re.split(
+                            r"[^A-Za-z0-9_]+", text))):
         return ""
     _original = text
+    # Honest vocabulary (charts15c): token count / pin
+    # bar / fresh level / pass_rate telemetry is a
+    # measurement, never a secret claim.
+    text = _re.sub(
+        r"(?i)\b(?:token counts?|pin bars?|fresh levels?|"
+        r"win rates?|session range|pass_rate\s*[:= ]\s*"
+        r"\d+(?:\.\d+)?%?|pwd_index\s*[:= ]\s*"
+        r"\d+(?:\.\d+)?%?)\b", "honest", text)
     if "_" in text:
         text = _mask_honest_idents(text)
     # Respelled secrets fold too (chart7b): invisible/fullwidth/
@@ -2814,7 +2862,10 @@ def _verdict_dissent(node, depth=0, _restore=None) -> bool:
         _restore()
     if depth > 6:
         return True
-    return _scan_dissent(node, depth, [20000])
+    _dissent = _scan_dissent(node, depth, [20000])
+    if _restore is not None:
+        _restore()  # descriptor callback tamper (15c)
+    return _dissent
 
 
 def build_signal_view_html(*, frames, entry: float, stop: float,
@@ -3656,6 +3707,9 @@ def _make_vocab_restore():
         "_canon_key", "_twin_dissent", "_scan_dissent",
         "_fmt", "sessions", "clean_bar_rows",
         "dumps_for_html", "chart_targets", "effective_r",
+        "_forged15_base", "_pass15_entry",
+        "container15_dissent", "dissent15_text",
+        "forged15_twin_dissent",
         "panel_role", "score_text", "score_value",
         "_re", "_base64", "math", "unicodedata", "_time",
         "pairwise")
@@ -3665,6 +3719,17 @@ def _make_vocab_restore():
         _frozen[_name] = dict(_value) if isinstance(
             _value, dict) else _value
     _cap = globals()["_BARS_CAP"]
+    # Callback tamper (charts15c): builtins/sys.modules
+    # rebinding is repaired too.
+    import builtins as _builtins15
+    import sys as _sys15
+    _builtins15_snap = dict(vars(_builtins15))
+    _modules15_snap = {
+        k: v for k, v in _sys15.modules.items()
+        if k.startswith("goldenswing") or k in (
+            "builtins", "sys", "re", "json", "math",
+            "time", "unicodedata", "collections",
+            "base64", "datetime")}
 
     _funcs13 = {}
     for _name in _names + ('build_signal_view_html',):
@@ -3714,7 +3779,13 @@ def _make_vocab_restore():
         nonlocal _orig13
         _g = globals()
         if _g.get("_restore_vocab") is _restore \
-                and _fast13(_g, _full) and isinstance(
+                and _fast13(_g, _full) and all(
+                    vars(_builtins15).get(k) is v
+                    for k, v in _builtins15_snap.items()) \
+                and all(
+                    _sys15.modules.get(k) is v
+                    for k, v in _modules15_snap.items()) \
+                and isinstance(
                     _g.get("_BARS_CAP"), (int, float)) \
                 and not isinstance(_g.get("_BARS_CAP"), bool) \
                 and _g.get("_BARS_CAP") <= _cap:
@@ -3745,6 +3816,12 @@ def _make_vocab_restore():
         for _name, _value in _frozen.items():
             _g[_name] = dict(_value) if isinstance(
                 _value, dict) else _value
+        for _name, _value in _builtins15_snap.items():
+            if vars(_builtins15).get(_name) is not _value:
+                vars(_builtins15)[_name] = _value
+        for _name, _value in _modules15_snap.items():
+            if _sys15.modules.get(_name) is not _value:
+                _sys15.modules[_name] = _value
         _cur = _g.get("_BARS_CAP")
         if not isinstance(_cur, (int, float)) or \
                 isinstance(_cur, bool) or _cur > _cap:

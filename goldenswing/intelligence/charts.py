@@ -36,11 +36,13 @@ from types import SimpleNamespace
 import pandas as pd
 
 from ..charts.safe_json import (
-    container14_dissent,
+    claim15_text,
     container14_items,
+    container15_dissent,
+    dissent15_text,
     dumps_for_html,
     redact_secret_text,
-    scrub14_text,
+    scrub15_text,
     tz14_bad_value,
 )
 from .data import (
@@ -317,7 +319,7 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
                   _spairs=_SECRET_PAIRS11) -> str:
     import unicodedata as _ud
     from urllib.parse import unquote as _unquote
-    clean = scrub14_text(clean)
+    clean = scrub15_text(clean)
     _held14 = []
     def _hold14(m):
         _held14.append(m.group(0))
@@ -326,7 +328,9 @@ def _scrub_claims(clean: str, _claim=_CLAIM_WORDS,
         r"(?i)\b(?:pin bars?|token counts?|fencing token|"
         r"session (?:range|levels?)|sweep index|"
         r"planned targets?|margin level|currency pair|"
-        r"stop loss|fresh levels?|win rates?)\b",
+        r"stop loss|fresh levels?|win rates?|"
+        r"pass_rate\s*[:= ]\s*\d+(?:\.\d+)?%?|"
+        r"pwd_index\s*[:= ]\s*\d+(?:\.\d+)?%?)\b",
         _hold14, clean)
     clean = _ud.normalize("NFKC", clean).translate(_HOMOGLYPHS)
     clean = "".join(c for c in clean
@@ -758,7 +762,8 @@ def _claim_symbol(clean: str, _claim=_CLAIM_WORDS,
                   _secret=_SECRET_WORDS) -> bool:
     """A claim/secret word dressed as the instrument."""
     return bool(_fold_variants(clean) & (
-        _claim | _secret | {"hold", "owner"}))
+        _claim | _secret | {"hold", "owner"})) or \
+        claim15_text(clean) or dissent15_text(clean)
 
 
 
@@ -898,7 +903,7 @@ def _clean_overlay(o, as_of=None):
     """A validated Overlay built from ``o``'s fields, or None.
     Forged kind/price-True/future-ts/inverted-zone overlays are
     absent, never drawn."""
-    if container14_dissent(o, _budget=[20000]):
+    if container15_dissent(o, _budget=[20000]):
         _guard = globals().get("_GUARD13")
         if _guard is not None:
             _guard[0]()
