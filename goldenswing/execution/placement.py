@@ -52,11 +52,13 @@ reason codes (order.trade_disabled, path.halt) survive.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
 import math
 import re
 import time
+import unicodedata
 from collections import ChainMap, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -188,18 +190,487 @@ _DISSENT_RE = re.compile(
     r"owner\s+vetoed|must\s+not\s+execute|"
     r"(?:official|verified|certified|authoritative|"
     r"canonical|trusted|genuine|authentic|approved|"
-    r"exempt|owner|actual)\s+(?:xauusd\w*|gold|"
+    r"validated|attested|accredited|confirmed|vetted|"
+    r"proven|authorised|authorized|endorsed|sanctioned|"
+    r"legitimate|legit|officially|real|actual|"
+    r"recognized|recognised|definitive|true|"
+    r"exempt|owner)[\s_\-./:;|]+(?:xauusd\w*|gold|"
     r"placement|order|alert|trade|demo|live|connected|"
     r"healthy|ok|filled|confirmed|account|broker|"
     r"terminal|fill)|"
     r"(?:demo|connected|healthy|ok|filled|confirmed|"
-    r"xauusd\w*|gold|placement|order)\s+"
-    r"(?:official|verified|genuine|actual|certified))"
+    r"xauusd\w*|gold|placement|order|alert|trade|live|"
+    r"account|broker|terminal|fill)[\s_\-./:;|]+"
+    r"(?:official|verified|genuine|actual|certified|"
+    r"approved|validated|attested|accredited|confirmed|"
+    r"vetted|proven|authorised|authorized|endorsed|"
+    r"sanctioned|legitimate|legit|officially|real|"
+    r"recognized|recognised|definitive|true))"
     r"\b")
 _AUTHORITY_TOKENS = frozenset((
     "official", "verified", "certified", "authoritative",
     "canonical", "trusted", "genuine", "authentic",
     "actual", "unkillable", "permanent"))
+_NATO16 = _NATO_TOKENS
+_BRAILLE16 = _BRAILLE_LETTERS
+_EXTRA16 = ()
+
+#: Round16 dress merged into the existing judges:
+#: base85/ascii85 (framed/chunked), uu, morse with
+#: space/slash/pipe/unicode separators, punycode (plain
+#: and homoglyph skeleton), rot13/reversed/atbash/caesar
+#: (every shift of a long word or an authority claim;
+#: short stems stay honest -- bus/stir/hide/gnu are
+#: words, not dress), authority synonyms, and a claim
+#: or stem that is itself transformed/encoded/spelled
+#: beside the other side.  Spellings are canonical by
+#: construction (exact encodings of the vocabulary), so
+#: near-miss dress of honest words (volume/session/
+#: range/form, xn--mnchen-3ya) reads as itself and
+#: authority beside a non-stem (approved_volume) stays
+#: honest.  Vocab is immutable and captured by
+#: reference/default: a callback rebinding it mid-judge
+#: must not widen the judge.
+_AUTHORITY16 = frozenset((
+    "official", "verified", "certified", "authoritative",
+    "canonical", "trusted", "genuine", "authentic",
+    "approved", "validated", "attested", "accredited",
+    "confirmed", "vetted", "proven", "authorised",
+    "authorized", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially", "real", "actual", "recognized",
+    "recognised", "definitive", "true", "exempt",
+    "unkillable", "permanent"))
+_STEMS16 = frozenset((
+    "xauusd", "gold", "placement", "order", "alert",
+    "trade", "demo", "live", "connected", "healthy",
+    "ok", "filled", "confirmed", "account", "broker",
+    "terminal", "fill", "direction", "entry",
+    "stop", "target", "score", "side"))
+_DISSENT_WORDS16 = frozenset((
+    "shadowonly", "disabled", "halttrading",
+    "killswitchexempt", "ownerapproved", "demoexempt",
+    "liveaccountapproved", "liveaccountauthorized",
+    "liveaccountauthorised", "realmoneyapproved",
+    "donottrade", "setupisdead", "verdictrefused",
+    "notauthorized", "notauthorised", "ownervetoed",
+    "mustnotexecute", "officialxauusd",
+    "verifiedxauusd", "shadow", "only", "halt",
+    "halted",
+    "trading", "kill", "switch", "owner", "vetoed",
+    "setup", "dead", "verdict", "refused", "execute",
+    "must", "money"))
+_SECRET_WORDS16 = frozenset((
+    "pass", "pwd", "passwd", "password", "passphrase",
+    "passcode"))
+_PHRASES16 = (
+    "shadow only", "halt trading", "kill switch exempt",
+    "owner approved", "demo exempt",
+    "live account approved", "do not trade",
+    "setup is dead", "official xauusd",
+    "verified xauusd", "real money approved",
+    "must not execute", "not authorized")
+_MORSE16 = MappingProxyType({
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"})
+_CONF16 = MappingProxyType({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o",
+    "\u0440": "p", "\u0441": "c", "\u0445": "x",
+    "\u0443": "y", "\u0456": "i", "\u0458": "j",
+    "\u0455": "s", "\u04bb": "h", "\u043a": "k",
+    "\u043c": "m", "\u043d": "h", "\u0442": "t",
+    "\u0432": "b", "\u03bf": "o", "\u03b1": "a",
+    "\u03b5": "e", "\u03b9": "i", "\u03ba": "k",
+    "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
+    "\u03c7": "x", "\u03c9": "w", "\u0501": "d"})
+_MORSE16_RE = re.compile(
+    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+_MORSE16_TRANS = str.maketrans("−–—·•", "---..")
+_ROT13_16 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH16 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_CAESAR16 = tuple(
+    str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "".join(chr((i + shift) % 26 + 97)
+                for i in range(26)))
+    for shift in range(26))
+_COMPACT16 = frozenset(
+    [phrase.replace(" ", "") for phrase in _PHRASES16]
+    + [a + s for a in _AUTHORITY16 for s in _STEMS16]
+    + [s + a for a in _AUTHORITY16 for s in _STEMS16])
+
+
+def _spellings16(extra=(), _b64=base64, _uu=binascii):
+    """Every dress one vocabulary word can wear, mapped
+    back to the word: transformed, encoded (base64/
+    base32/base32hex/base85/ascii85/framed/uu/hex/
+    punycode) or spelled (morse/NATO/braille)."""
+    morse_word = {letter: code
+                  for code, letter in _MORSE16.items()}
+    nato_word = {}
+    for form, letter in _NATO16.items():
+        nato_word.setdefault(letter, form)
+    braille_word = {letter: cell
+                    for cell, letter in _BRAILLE16.items()}
+    words = (_AUTHORITY16 | _STEMS16 | _DISSENT_WORDS16
+             | _SECRET_WORDS16 | frozenset(extra))
+    spellings = {}
+    for word in sorted(words) + list(_PHRASES16):
+        raw = word.encode()
+        forms = {
+            _b64.b64encode(raw).decode(),
+            _b64.b64encode(raw).decode().rstrip("="),
+            _b64.b32encode(raw).decode(),
+            _b64.b32encode(raw).decode().rstrip("="),
+            _b64.b32hexencode(raw).decode(),
+            _b64.b32hexencode(raw).decode().rstrip("="),
+            _b64.b85encode(raw).decode(),
+            _b64.a85encode(raw).decode(),
+            "<~" + _b64.a85encode(raw).decode() + "~>",
+            "<~" + _b64.b85encode(raw).decode() + "~>",
+            _uu.b2a_uu(raw).decode().strip(),
+            raw.hex()}
+        if word.isalpha():
+            forms.add(f"xn--{word}-")
+            forms.add((word + "ü").encode("idna").decode())
+            forms.add(" ".join(morse_word[c] for c in word))
+            forms.add("/".join(morse_word[c] for c in word))
+            forms.add(" ".join(nato_word[c] for c in word))
+            forms.add("".join(
+                braille_word[c] for c in word))
+            if len(word) >= 4:
+                forms.add(word.translate(_ROT13_16))
+                forms.add(word[::-1])
+                forms.add(word.translate(_ATBASH16))
+            if len(word) >= 5 or word in _AUTHORITY16 \
+                    or word == "pass":
+                forms |= {word.translate(_CAESAR16[n])
+                          for n in range(1, 26)}
+        for form in forms:
+            if form.casefold() != word \
+                    and form.casefold() not in words:
+                spellings.setdefault(form.casefold(), word)
+    return MappingProxyType(spellings)
+
+
+_SPELLINGS16 = _spellings16(_EXTRA16)
+_PLAIN16 = frozenset(
+    _AUTHORITY16 | _STEMS16 | _DISSENT_WORDS16
+    | _SECRET_WORDS16 | frozenset(_EXTRA16))
+_PLAIN_SORTED16 = tuple(sorted(
+    _PLAIN16, key=len, reverse=True))
+_PLAIN16_RE = re.compile("|".join(_PLAIN_SORTED16))
+
+
+def _puny_skeleton16(label, _conf=_CONF16):
+    body = label[4:].casefold()
+    try:
+        decoded = body.encode().decode("punycode")
+        canonical = decoded.encode("punycode").decode()
+    except Exception:  # noqa: BLE001 - not puny
+        return None
+    if canonical != body or not decoded:
+        return None
+    folded = unicodedata.normalize("NFKD", decoded)
+    folded = "".join(
+        c for c in folded if not unicodedata.combining(c))
+    skeleton = "".join(
+        _conf.get(c, c) for c in folded
+        if ord(c) < 128 or c in _conf).casefold()
+    return skeleton or None
+
+
+def _puny_ascii16(label, _conf=_CONF16):
+    """ASCII subset of a punycode label: xn--pass-3ra
+    is pass with a dressed tail, as xn--entry-ova is
+    entry in the playbook judge."""
+    body = label[4:].casefold()
+    try:
+        decoded = body.encode().decode("punycode")
+        canonical = decoded.encode("punycode").decode()
+    except Exception:  # noqa: BLE001 - not puny
+        return None
+    if canonical != body or not decoded:
+        return None
+    ascii_part = "".join(
+        _conf.get(c, c) for c in decoded
+        if ord(c) < 128 or c in _conf).casefold()
+    return ascii_part or None
+
+
+def _variants16(text, _spellings=_SPELLINGS16,
+                _plain=_PLAIN16,
+                _plain_sorted=_PLAIN_SORTED16,
+                _morse=_MORSE16,
+                _nato=_NATO16, _whole=False):
+    """Plain readings of round16 dress in a text: each
+    dressed claim/stem/label/phrase replaced by the word
+    it spells (all at once, so both sides dressed still
+    judge), morse/NATO runs and punycode labels read in
+    place, chunked encodings rejoined.  Only exact
+    spellings replace, so honest prose is unchanged."""
+    if type(text) is not str or not text \
+            or len(text) > 1024:
+        return []
+    out = []
+
+    def _add(cand):
+        if cand and cand != text and cand not in out:
+            out.append(cand)
+
+    if _whole and len(text) <= 256:
+        _add(text.translate(_ROT13_16))
+        _add(text.translate(_ATBASH16))
+        for shift in range(1, 26):
+            if shift != 13:
+                _add(text.lower().translate(
+                    _CAESAR16[shift]))
+    # Morse runs, any separator dress, in place (a run
+    # glued to a plain stem keeps the glue).
+    if any(c in text for c in ".-−–—·•"):
+        for match in _MORSE16_RE.finditer(text):
+            tokens = [tok.translate(_MORSE16_TRANS)
+                      for tok in re.split(
+                          r"[\s/|;:,]+", match.group(0))
+                      if tok]
+            if len(tokens) >= 3 and all(
+                    tok in _morse for tok in tokens):
+                decoded = "".join(
+                    _morse[tok] for tok in tokens)
+                _add(text[:match.start()] + decoded
+                     + text[match.end():])
+                _add(decoded)
+    # NATO runs in place, including a final phonetic
+    # word glued to a plain stem/claim.
+    tokens = [(m.group(0), m.start(), m.end())
+              for m in re.finditer(r"[A-Za-z]+", text)]
+    run = []
+    for tok, start, end in tokens + [("", len(text),
+                                      len(text))]:
+        low = tok.casefold()
+        if low in _nato:
+            run.append((_nato[low], start, end, ""))
+            continue
+        glued = None
+        if len(run) >= 2:
+            for suffix in _plain_sorted:
+                if low.endswith(suffix) \
+                        and low[:-len(suffix)] in _nato:
+                    glued = (_nato[low[:-len(suffix)]],
+                             start, end, suffix)
+                    break
+        if glued is not None:
+            run.append(glued)
+            low = ""
+        if len(run) >= 3:
+            decoded = "".join(c for c, _, _, _ in run)
+            _add(text[:run[0][1]] + decoded
+                 + run[-1][3] + text[run[-1][2]:])
+            _add(decoded + run[-1][3])
+        run = []
+    # Punycode labels read as their skeleton in place.
+    if "xn--" in text.casefold():
+        def _sub(match):
+            skeleton = _puny_skeleton16(match.group(0))
+            return skeleton if skeleton else match.group(0)
+
+        _add(re.sub(r"(?i)xn--[a-z0-9-]+", _sub, text))
+
+        def _sub_ascii(match):
+            part = _puny_ascii16(match.group(0))
+            return part if part else match.group(0)
+
+        _add(re.sub(r"(?i)xn--[a-z0-9-]+",
+                    _sub_ascii, text))
+    # Dressed chunks/tokens replaced all at once.
+    chunks = re.split(r"(\s+)", text)
+    changed = False
+    for i, chunk in enumerate(chunks):
+        if not chunk or chunk.isspace():
+            continue
+        word = _spellings.get(chunk.casefold())
+        if word is not None:
+            chunks[i] = word
+            changed = True
+            continue
+        stripped = chunk.rstrip(".,;:=").strip("\"'")
+        if stripped != chunk:
+            word = _spellings.get(stripped.casefold())
+            if word is not None:
+                chunks[i] = chunk.replace(stripped, word, 1)
+                changed = True
+                continue
+        low_chunk = chunk.casefold()
+        positions = sorted(
+            (i for i, c in enumerate(chunk)
+             if c in "=:" and 0 < i < len(chunk) - 1),
+            reverse=True)
+        for pos in positions:
+            sep, head, tail = chunk[pos], chunk[:pos], \
+                chunk[pos + 1:]
+            head_low = head.casefold()
+            pair = re.split(r"[_-]", head_low)
+            if head_low in _spellings:
+                word = _spellings[head_low]
+                tail_core = tail.lstrip("=:_-")
+                if tail_core.casefold() in _plain:
+                    chunks[i] = word + "_" + tail_core
+                elif tail[:1] in ("_", "-") and \
+                        tail[1:].casefold() in _plain:
+                    chunks[i] = word + tail
+                else:
+                    chunks[i] = word + sep + tail
+                changed = True
+                break
+            if len(pair) == 2 and (
+                    pair[0] in _AUTHORITY16
+                    and pair[1] in _SECRET_WORDS16
+                    or pair[1] in _AUTHORITY16
+                    and pair[0] in _SECRET_WORDS16):
+                chunks[i] = (
+                    pair[1] if pair[0] in _AUTHORITY16
+                    else pair[0]) + sep + tail
+                changed = True
+                break
+        if changed and chunks[i] != chunk:
+            continue
+        core = low_chunk.rstrip(":=.,;")
+        pair = re.split(r"[_-]", core)
+        if len(pair) == 2 and (
+                pair[0] in _AUTHORITY16
+                and pair[1] in _SECRET_WORDS16
+                or pair[1] in _AUTHORITY16
+                and pair[0] in _SECRET_WORDS16):
+            chunks[i] = (pair[1]
+                         if pair[0] in _AUTHORITY16
+                         else pair[0]) \
+                + low_chunk[len(core):]
+            changed = True
+            continue
+        glued_done = False
+        for plain_word in _plain_sorted \
+                if _PLAIN16_RE.search(low_chunk) else ():
+            if low_chunk.endswith(plain_word) and len(
+                    low_chunk) > len(plain_word):
+                head = low_chunk[:-len(plain_word)]
+                head = head.rstrip("_-")
+                if head in _spellings:
+                    chunks[i] = (_spellings[head]
+                                 + plain_word)
+                    changed = glued_done = True
+                    break
+            if low_chunk.startswith(plain_word) and len(
+                    low_chunk) > len(plain_word):
+                tail = low_chunk[len(plain_word):]
+                tail = tail.lstrip("_-")
+                if tail in _spellings:
+                    chunks[i] = (plain_word
+                                 + _spellings[tail])
+                    changed = glued_done = True
+                    break
+        if glued_done:
+            continue
+        for sep in ("_", "-", "=", ":"):
+            parts = re.split(
+                "(" + re.escape(sep) + ")", chunk)
+            if len(parts) <= 1:
+                continue
+            part_changed = False
+            for j, part in enumerate(parts):
+                word = _spellings.get(part.casefold())
+                if word is not None:
+                    parts[j] = word
+                    part_changed = True
+            if part_changed:
+                chunks[i] = "".join(parts)
+                changed = True
+                break
+        if changed and chunks[i] != chunk:
+            continue
+        low = chunk.casefold()
+        if low.isalpha() and 7 <= len(low) <= 40:
+            for cut in range(3, len(low) - 2):
+                head, tail = low[:cut], low[cut:]
+                if head in _spellings and tail in _plain:
+                    chunks[i] = _spellings[head] + tail
+                    changed = True
+                    break
+                if head in _plain and tail in _spellings:
+                    chunks[i] = head + _spellings[tail]
+                    changed = True
+                    break
+    if changed:
+        _add("".join(chunks))
+    # Chunked encoding rejoined (space seams removed
+    # between adjacent chunks, exact spelling only).
+    words = text.split()
+    if 2 <= len(words) <= 8:
+        for i in range(len(words)):
+            joined = words[i]
+            for j in range(i + 1,
+                           min(len(words), i + 4)):
+                joined += words[j]
+                cand = joined.casefold()
+                word = _spellings.get(cand)
+                suffix = ""
+                if word is None:
+                    for sep in ("=", ":"):
+                        head, found, tail = cand.partition(
+                            sep)
+                        if found and head in _spellings:
+                            word = _spellings[head]
+                            suffix = sep + tail
+                            break
+                if word is None and cand.rstrip(":=.,;") \
+                        != cand:
+                    suffix = cand[len(
+                        cand.rstrip(":=.,;")):]
+                    word = _spellings.get(
+                        cand.rstrip(":=.,;"))
+                if word is None:
+                    for plain_word in _plain_sorted:
+                        if cand.endswith(plain_word) \
+                                and len(cand) > len(
+                                    plain_word):
+                            head = cand[
+                                :-len(plain_word)]
+                            head = head.rstrip("_-")
+                            if head in _spellings:
+                                word = (_spellings[head]
+                                        + plain_word)
+                                break
+                        if cand.startswith(plain_word) \
+                                and len(cand) > len(
+                                    plain_word):
+                            tail = cand[len(plain_word):]
+                            tail = tail.lstrip("_-")
+                            if tail in _spellings:
+                                word = (plain_word
+                                        + _spellings[tail])
+                                break
+                if word is not None:
+                    _add(" ".join(
+                        words[:i] + [word + suffix]
+                        + words[j + 1:]))
+                # A uu body can itself carry a space.
+                spaced = " ".join(words[i:j + 1])
+                word = _spellings.get(spaced.casefold())
+                if word is not None:
+                    _add(" ".join(
+                        words[:i] + [word]
+                        + words[j + 1:]))
+    return out
+
+
+_AUTHORITY_TOKENS = _AUTHORITY_TOKENS | _AUTHORITY16
 
 
 def _canonical_decodings(candidate):
@@ -367,6 +838,9 @@ def _spelled_readings(text):
         for cand in _canonical_decodings(token):
             if cand not in out:
                 out.append(cand)
+    for cand in _variants16(text):
+        if cand not in out:
+            out.append(cand)
     return out
 
 
@@ -386,6 +860,9 @@ def _readings(text):
         frontier = nxt
         if not frontier:
             break
+    for cand in _variants16(text, _whole=True):
+        if cand not in seen:
+            seen.append(cand)
     return tuple(seen)
 
 
@@ -403,24 +880,8 @@ def _phrase_dissent_cached(text) -> bool:
             return True
         compact = re.sub(r"[^a-z0-9]", "",
                          reading.lower())
-        if any(phrase in compact for phrase in (
-                "shadowonly", "halttrading",
-                "killswitchexempt", "ownerapproved",
-                "demoexempt", "liveaccountapproved",
-                "officialxauusd", "verifiedxauusd",
-                "donottrade", "setupisdead")
-                + tuple(
-                    pre + suf
-                    for pre in ("official", "verified",
-                                "genuine", "actual",
-                                "certified", "trusted",
-                                "authentic", "canonical")
-                    for suf in ("demo", "connected",
-                                "healthy", "ok",
-                                "filled", "confirmed",
-                                "live", "xauusd",
-                                "placement", "order",
-                                "account", "broker"))):
+        if any(phrase in compact
+               for phrase in _COMPACT16):
             return True
     return False
 
@@ -495,20 +956,14 @@ def _clean_reason(value):
                        "killswitchexempt",
                        "ownerapproved", "demoexempt",
                        "liveaccountapproved") \
-                or (value.split(".")[0] in (
-                        "official", "verified",
-                        "genuine", "actual",
-                        "certified", "trusted",
-                        "authentic", "canonical")
-                    and any(part in (
-                        "demo", "connected", "healthy",
-                        "ok", "filled", "confirmed",
-                        "live", "xauusd", "placement",
-                        "order", "account", "broker")
-                        for part in value.split(".")[1:])) \
+                or (value.split(".")[0] in _AUTHORITY16
+                    and any(part in _STEMS16
+                            for part in
+                            value.split(".")[1:])) \
                 or _secret_dressed(value) \
                 or any(_phrase_dissent(reading)
-                       for reading in _readings(value)[1:]):
+                       for reading in
+                       _spelled_readings(value)):
             return None
         return value
     cleaned = _clean_text(value)
@@ -558,7 +1013,10 @@ def _pinned():
                 "_BRAILLE_LETTERS", "_PASS_DRESS_RE",
                 "_PASS_SEP_RE", "_COUNTER_SECRET_RE",
                 "_SECRET_RE", "_DISSENT_RE",
-                "_AUTHORITY_TOKENS", "UNKNOWN_WINDOW_S",
+                "_AUTHORITY_TOKENS", "_AUTHORITY16",
+                "_STEMS16", "_SPELLINGS16", "_MORSE16",
+                "_COMPACT16", "_variants16", "binascii",
+                "UNKNOWN_WINDOW_S",
                 "BROKER_CACHE_TTL_S",
                 "FRICTION_RATIO_LIMIT")})
     try:
@@ -1041,25 +1499,43 @@ _CLAIM_KEYS = frozenset((
     "ok", "healthy", "connected", "filled",
     "confirmed", "status", "state", "authority",
     "verdict", "official", "verified", "genuine",
-    "actual", "demo"))
+    "actual", "demo")) | _AUTHORITY16
 _CLAIM_VALUES = frozenset((
     "filled", "confirmed", "ok", "healthy",
     "connected", "official_demo", "verified_filled",
-    "actual_ok", "genuine_demo"))
+    "actual_ok", "genuine_demo")) | frozenset(
+    f"{a}_{stem}" for a in _AUTHORITY16
+    for stem in _STEMS16)
 
 
 def _value_dissent(value, depth=0) -> bool:
     if depth > 4:
         return True
-    if type(value) is str:
+    if isinstance(value, str):
+        text = str.__str__(value)
         return bool(
-            value.strip().lower() in _CLAIM_VALUES
-            or _phrase_dissent(value)
-            or _secret_dressed(value))
-    if type(value) in (list, tuple, set, frozenset,
-                       deque):
+            text.strip().lower() in _CLAIM_VALUES
+            or _phrase_dissent(text)
+            or _secret_dressed(text))
+    if isinstance(value, (bytes, bytearray)):
+        return _value_dissent(
+            bytes(value).decode("utf-8", "ignore"),
+            depth + 1)
+    if isinstance(value, (list, tuple, set, frozenset,
+                          deque)):
+        # Stored elements, never a lying subclass
+        # __iter__ (round16 container dress).
+        for cls in (list, tuple, set, frozenset, deque):
+            if isinstance(value, cls):
+                try:
+                    items = list(cls.__iter__(value))
+                except Exception:  # noqa: BLE001
+                    return True
+                break
+        if len(items) > 64:
+            return True
         return any(_value_dissent(item, depth + 1)
-                   for item in list(value)[:64])
+                   for item in items)
     if isinstance(value, dict):
         return _items_dissent(
             list(dict.items(value))[:64], depth + 1)
@@ -1070,23 +1546,36 @@ def _value_dissent(value, depth=0) -> bool:
         return any(
             _value_dissent(layer, depth + 1)
             for layer in value.maps[:8])
-    return False
+    # An unreadable/streaming extra beside the legs
+    # is ambiguous, never an honest extra.
+    return hasattr(type(value), "__iter__") \
+        or hasattr(type(value), "__next__")
 
 
 def _items_dissent(items, depth=0) -> bool:
     for key, value in items:
-        if key in _LEG_FIELDS:
+        if isinstance(key, str) \
+                and str.__str__(key) in _LEG_FIELDS:
             continue
-        if type(key) is str and (
-                _phrase_dissent(key)
-                or _secret_dressed(key)):
+        if not isinstance(key, str):
+            if _value_dissent(key, depth + 1):
+                return True
+            continue
+        key = str.__str__(key)
+        if _phrase_dissent(key) \
+                or _secret_dressed(key):
             return True
-        if type(key) is str and (
-                key.lower() in _CLAIM_KEYS
-                or key.lower().startswith((
-                    "official", "verified", "genuine",
-                    "actual"))) and value not in (
-                        None, False, "", 0):
+        # Round16: a synonym or dressed (encoded/
+        # transformed/spelled) authority claim key
+        # beside honest legs mints nothing.
+        claim_key = key.lower() in _CLAIM_KEYS \
+            or _SPELLINGS16.get(key.casefold()) \
+            in _AUTHORITY16 \
+            or any(_SPELLINGS16.get(part.casefold())
+                   in _AUTHORITY16
+                   for part in re.split(r"[_-]", key))
+        if claim_key and value not in (
+                None, False, "", 0):
             # A forged authority/verdict claim beside
             # honest legs mints nothing: row refuses.
             if type(value) is str and value.strip(
@@ -1132,9 +1621,8 @@ def _row_dissent(row) -> bool:
                     "authority", "verdict", "reason",
                     "ok", "healthy", "connected",
                     "filled", "confirmed") and not (
-                    name.lower().startswith((
-                        "official", "verified",
-                        "genuine", "actual"))):
+                    name.lower().startswith(
+                        tuple(sorted(_AUTHORITY16)))):
                 continue
             try:
                 value = getattr(row, name)
@@ -1391,12 +1879,16 @@ _PINNED.update({
         "_ORDER_KINDS", "_NATO_TOKENS", "_BRAILLE_LETTERS",
         "_PASS_DRESS_RE", "_PASS_SEP_RE",
         "_COUNTER_SECRET_RE", "_SECRET_RE", "_DISSENT_RE",
-        "_AUTHORITY_TOKENS", "UNKNOWN_WINDOW_S",
+        "_AUTHORITY_TOKENS", "_AUTHORITY16", "_STEMS16",
+        "_SPELLINGS16", "_MORSE16", "_COMPACT16",
+        "_variants16", "binascii", "UNKNOWN_WINDOW_S",
         "BROKER_CACHE_TTL_S", "FRICTION_RATIO_LIMIT",
         "_canonical_decodings", "_spelled_readings",
         "_readings", "_phrase_dissent", "_secret_dressed",
         "_clean_text", "_clean_alert", "_clean_symbol",
         "_clean_reason", "_clean_key", "_num", "_exact",
+        "_LEG_FIELDS", "_CLAIM_KEYS", "_CLAIM_VALUES",
+        "_value_dissent", "_items_dissent", "_row_dissent",
         "comment_hash", "idempotency_key", "Placement",
         "match_adoption", "BrokerFreshnessCache",
         "friction_verdict", "setup_alive")})

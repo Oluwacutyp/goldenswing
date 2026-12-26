@@ -400,7 +400,8 @@ del _base, _i
 
 
 def _dress_normalize(text: str, _confuse=MappingProxyType(
-        dict(_CONFUSE))) -> str:
+        dict(_CONFUSE)),
+        _captured16=MappingProxyType(dict(_CONFUSE))) -> str:
     """Visible-text normal form (order13a): invisible tag
     characters decode to the ASCII they encode, bidi/format/
     variation-selector/soft-hyphen dress drops (joining the
@@ -412,6 +413,10 @@ def _dress_normalize(text: str, _confuse=MappingProxyType(
     # reads non-ASCII only) — the per-char category scans
     # and both normalizations were pure overhead on every
     # honest field name / broker message.
+    # Exec16b: an injected permissive canon cannot widen
+    # the fold -- only the captured table judges.
+    if _confuse is not _captured16:
+        _confuse = _captured16
     if type(text) is str and text.isascii():
         return text
     import unicodedata as _ud
@@ -457,15 +462,86 @@ _GEO14_KNOWN_FOLDS = frozenset({
     "takeprofit", "targets", "atr", "riskmoney",
     "alertid", "barindex", "magic", "isscalp", "islayer",
     "lots", "quantity", "equity", "balance",
+    # Exec16b: order-path stems in round16 dress (framed
+    # ascii85/uu/morse separators/punycode plain+homoglyph/
+    # reversed/atbash) rode beside a send because only
+    # geometry stems were known folds; authority words are
+    # known so a transformed authority beside a stem reads
+    # as the authority it spells.
+    "halted", "halt", "refused", "refusal", "vetoed",
+    "denied", "blocked", "paused", "disabled", "revoked",
+    "forbidden", "unfilled", "trademode", "accountmode",
+    "tradingmode", "accounttype", "environment", "demo",
+    "isdemo", "live", "islive", "real", "isreal", "ok",
+    "deal", "order", "state", "result", "execution",
+    "connected", "healthy", "confirmed", "accepted",
+    "executed", "placed", "done", "success", "failed",
+    "permission", "authority", "consent", "mandate",
+    "eligible", "allowlive", "autoexecute", "cantrade",
+    "tradingallowed", "ownerapproved", "approval",
+    "passphrase", "passcode", "pwd", "pass", "credential",
+    "credentials", "apikey", "price", "spread", "margin",
+    "marginfree", "leverage", "login", "server",
+    "official", "verified", "genuine", "actual", "trusted",
+    "canonical", "authoritative", "approved", "validated",
+    "attested", "accredited", "vetted", "proven",
+    "authorised", "authorized", "endorsed", "sanctioned",
+    "legitimate", "legit", "officially", "recognized",
+    "recognised", "certified", "authentic", "definitive",
+    "true",
 })
+# Exec16b authority synonyms beside a stem: the claim word
+# only dissents over a known stem (true_range /
+# verified_session / accredited_investor stay honest).
+_EXEC16_AUTHORITY = frozenset({
+    "official", "verified", "genuine", "actual", "trusted",
+    "canonical", "authoritative", "confirmed", "approved",
+    "validated", "attested", "accredited", "vetted",
+    "proven", "authorised", "authorized", "endorsed",
+    "sanctioned", "legitimate", "legit", "officially",
+    "real", "recognized", "recognised", "certified",
+    "authentic", "definitive", "true"})
+_EXEC16_SECRET_STEMS = frozenset({
+    "password", "passwd", "passphrase", "passcode", "pass",
+    "pwd", "secret", "token", "credential", "credentials",
+    "apikey"})
 
 
-def _geo14_known_fold(text):
+import functools as _functools_geo16
+
+
+@_functools_geo16.lru_cache(maxsize=2048)
+def _geo14_known_fold_cached(text):
+    return _geo14_known_fold_uncached(text)
+
+
+def _geo14_known_fold(text, _known=_GEO14_KNOWN_FOLDS,
+                      _captured16=_GEO14_KNOWN_FOLDS,
+                      _cached_fn=_geo14_known_fold_cached):
+    # Exec16b cache: twin/sizing scans fold the same
+    # field names on every judgement; injected canon
+    # bypasses the cache and can only widen.
+    if _known is _captured16 and isinstance(text, str) \
+            and len(text) <= 1024:
+        return _cached_fn(str.__str__(text))
+    return _geo14_known_fold_uncached(
+        text, _known, _captured16)
+
+
+def _geo14_known_fold_uncached(
+        text, _known=_GEO14_KNOWN_FOLDS,
+        _captured16=_GEO14_KNOWN_FOLDS):
     """Geo14b alphabets fold onto the known field/verdict
     they spell (morse/binary/base85/rot47/caesar/
     punycode/UTF-7/entity/upside/regional); unknown
     dress stays unknown -- a caesar rotation binds only
     when it spells a known word."""
+    # Exec16b: injected permissive canon can only widen
+    # the known set (tighten), never clear it.
+    try:
+        _known = _captured16 | frozenset(_known)
+    except Exception:  # noqa: BLE001 - junk canon
+        _known = _captured16
     import base64 as _b64_14
     import html as _html14
     import re as _re14
@@ -498,8 +574,30 @@ def _geo14_known_fold(text):
         except Exception:  # noqa: BLE001,S110 - unreadable class
             pass
     for tok in _re14.findall(r"xn--[A-Za-z0-9_-]+", raw):
+        # Exec16b punycode: plain xn--stem-, homoglyph
+        # skeleton and stem+ü (xn--stem-ova) dress; the
+        # idna reading keeps the homoglyph/ü, so also read
+        # the ASCII stem and the non-ASCII-stripped form.
+        _body14 = tok[4:]
+        if _body14.endswith("-"):
+            cands.append(_body14[:-1])
+        elif "-" in _body14:
+            cands.append(_body14.rsplit("-", 1)[0])
         try:
-            cands.append(tok.encode("ascii").decode("idna"))
+            _idna14 = tok.encode("ascii").decode("idna")
+            cands.append(_idna14)
+            # Homoglyph skeleton (exec16b): xn--fficial-
+            # spells official with a Cyrillic o; map the
+            # lookalikes before stripping non-ASCII.
+            _skel14 = _idna14.translate(str.maketrans({
+                "а": "a", "с": "c", "е": "e", "о": "o",
+                "р": "p", "х": "x", "у": "y", "і": "i",
+                "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d",
+                "ɡ": "g", "ⅼ": "l", "ｍ": "m", "ｎ": "n",
+                "ｔ": "t", "ｖ": "v", "ｗ": "w"}))
+            cands.append(_skel14)
+            cands.append("".join(
+                c for c in _skel14 if c.isascii()))
         except Exception:  # noqa: BLE001 - unreadable class
             try:
                 cands.append(tok[4:].encode(
@@ -514,11 +612,28 @@ def _geo14_known_fold(text):
         "--.-": "q", ".-.": "r", "...": "s", "-": "t",
         "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
         "-.--": "y", "--..": "z", "/": "_",
+        "..--.-": "_",
     }
     _toks14 = raw.split()
     if len(_toks14) >= 3 and all(
             t in _morse14 for t in _toks14):
         cands.append("".join(_morse14[t] for t in _toks14))
+    # Exec16b morse separators: slash/pipe/unicode dress
+    # (—/·) spells the same stem as space morse.
+    _morse_norm14 = raw.replace("—", "-").replace(
+        "–", "-").replace("−", "-").replace("·", ".")
+    _mtoks16 = [t for t in _re14.split(
+        r"[\s/|]+", _morse_norm14.strip()) if t]
+    if len(_mtoks16) >= 3 and all(
+            t in _morse14 for t in _mtoks16):
+        cands.append("".join(
+            _morse14[t] for t in _mtoks16))
+    # Exec16b reversed/atbash dress of a known stem.
+    cands.append(raw[::-1])
+    cands.append("".join(
+        chr(219 - ord(c)) if "a" <= c <= "z"
+        else chr(155 - ord(c)) if "A" <= c <= "Z" else c
+        for c in raw))
     if len(_toks14) >= 3 and all(
             _re14.fullmatch(r"[01]{8}", t) for t in _toks14):
         try:
@@ -537,10 +652,16 @@ def _geo14_known_fold(text):
             for c in raw
             for base in (97 if c.islower() else 65,)))
     for _tok14 in [raw] + _re14.findall(r"\S{4,}", raw)[:8]:
+        # Exec16b framed ascii85 (<~...~>) and bare uu
+        # lines spell the same stem as plain base85.
+        _bare14 = _tok14
+        if _bare14.startswith("<~") \
+                and _bare14.endswith("~>"):
+            _bare14 = _bare14[2:-2]
         for _dec14 in (_b64_14.b85decode,
                        _b64_14.a85decode):
             try:
-                _out14 = _dec14(_tok14.encode(
+                _out14 = _dec14(_bare14.encode(
                     "ascii", "strict")).decode(
                         "utf-8", "strict")
             except Exception:  # noqa: BLE001,S112 - not uu
@@ -549,6 +670,17 @@ def _geo14_known_fold(text):
                     c.isprintable() or c.isspace()
                     for c in _out14):
                 cands.append(_out14)
+        try:
+            import binascii as _uu14
+            _uu_out14 = _uu14.a2b_uu(
+                _bare14.encode("ascii", "strict")).decode(
+                    "utf-8", "strict")
+            if _uu_out14 and all(
+                    c.isprintable() or c.isspace()
+                    for c in _uu_out14):
+                cands.append(_uu_out14)
+        except Exception:  # noqa: BLE001,S110 - not uu
+            pass
     _up14 = str.maketrans(
         "ɐqɔpǝɟƃɥıɾʞlɯuodbɹsʇnʌʍxʎz",
         "abcdefghijklmnopqrstuvwxyz")
@@ -566,21 +698,276 @@ def _geo14_known_fold(text):
         folded = folded.translate(str.maketrans(
             {"0": "o", "1": "i", "3": "e", "4": "a",
              "5": "s", "7": "t"}))
-        if folded in _GEO14_KNOWN_FOLDS:
+        if folded in _known:
             return folded
     return None
+
+
+_EXEC16_NATO = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "whisky": "w", "xray": "x",
+    "yankee": "y", "zulu": "z"}
+import functools as _functools16
+
+
+@_functools16.lru_cache(maxsize=1024)
+def _exec16_stem_readings_cached(text):
+    return _exec16_stem_readings_uncached(text)
+
+
+def _exec16_stem_readings(
+        text, _cached_fn=_exec16_stem_readings_cached,
+        _captured16=_exec16_stem_readings_cached):
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8", "ignore")
+    if not isinstance(text, str) or not text:
+        return frozenset()
+    # Exec16b: injected permissive readings can only add.
+    real = _captured16(str.__str__(text)[:512])
+    if _cached_fn is _captured16:
+        return real
+    try:
+        return real | frozenset(
+            _cached_fn(str.__str__(text)[:512]))
+    except Exception:  # noqa: BLE001 - junk judge
+        return real
+
+
+def _exec16_stem_readings_uncached(
+        text, _known=_GEO14_KNOWN_FOLDS,
+        _authority=_EXEC16_AUTHORITY,
+        _geo_fn=_geo14_known_fold,
+        _captured16=(_GEO14_KNOWN_FOLDS,
+                     _EXEC16_AUTHORITY,
+                     _geo14_known_fold)):
+    """Compact stem readings of one key/text head (exec16b):
+    plain, dressed (geo14 alphabets), NATO/morse spelled,
+    and authority-stripped forms -- an authority synonym or
+    its transformed/encoded/NATO/morse dress beside a known
+    stem reads as that stem, while honest neighbours
+    (true_range, verified_session, pass_rate,
+    xn--mnchen-3ya) read as themselves.  Captured canon:
+    rebinding the module vocabularies cannot widen it."""
+    import re as _re16
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8", "ignore")
+    if not isinstance(text, str) or not text:
+        return frozenset()
+    # Exec16b: injected permissive canon can only tighten.
+    try:
+        _known = _captured16[0] | frozenset(_known)
+        _authority = _captured16[1] | frozenset(_authority)
+    except Exception:  # noqa: BLE001 - junk canon
+        _known, _authority = _captured16[0], _captured16[1]
+    _geo_inj16 = _geo_fn
+    _geo_real16 = _captured16[2]
+
+    def _geo_fn(value):
+        known = _geo_real16(value)
+        if known or _geo_inj16 is _geo_real16:
+            return known
+        try:
+            return _geo_inj16(value)
+        except Exception:  # noqa: BLE001 - junk judge
+            return None
+
+    raw = str.__str__(text)[:512]
+    out = set()
+
+    def _compact(value):
+        return "".join(
+            c for c in _dress_normalize(value).casefold()
+            if c.isalnum())
+
+    def _add(value):
+        if not value:
+            return
+        compact = _compact(value)
+        if compact:
+            out.add(compact)
+        known = _geo_fn(value)
+        if known:
+            out.add(known)
+
+    _add(raw)
+    # NATO-spelled runs (whole or beside a plain stem).
+    _words16 = _re16.findall(r"[a-z]+", raw.casefold())
+    _run16 = []
+    for _word16 in _words16 + [""]:
+        if _word16 in _EXEC16_NATO:
+            _run16.append(_EXEC16_NATO[_word16])
+        else:
+            if len(_run16) >= 3:
+                _add("".join(_run16))
+            _run16 = []
+    # Morse runs beside a plain stem/authority word.
+    _morse16 = {
+        ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+        ".": "e", "..-.": "f", "--.": "g", "....": "h",
+        "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+        "--": "m", "-.": "n", "---": "o", ".--.": "p",
+        "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+        "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+        "-.--": "y", "--..": "z", "..--.-": "_"}
+    _mnorm16 = raw.replace("—", "-").replace(
+        "–", "-").replace("−", "-").replace("·", ".")
+    _mrun16 = []
+    for _mtok16 in _re16.split(
+            r"[\s/|]+", _mnorm16.strip()) + [""]:
+        if _mtok16 in _morse16:
+            _mrun16.append(_morse16[_mtok16])
+        else:
+            if len(_mrun16) >= 3:
+                _add("".join(_mrun16))
+            _mrun16 = []
+    # Parts beside separators: a known stem part counts
+    # only beside an authority part (transformed authority
+    # + plain stem, plain authority + dressed stem);
+    # honest compounds (direction_score, session_direction)
+    # keep their own reading.
+    _parts16 = [p for p in _re16.split(
+        r"[\s_./:;|=]+", raw) if p]
+    _part_readings16 = []
+    for _part16 in _parts16[:16]:
+        _readings16 = {_compact(_part16)}
+        _pknown16 = _geo_fn(_part16)
+        if _pknown16:
+            _readings16.add(_pknown16)
+        _part_readings16.append(_readings16)
+    if out & _authority or any(
+            r & _authority for r in _part_readings16):
+        for _readings16 in _part_readings16:
+            out |= {r for r in _readings16
+                    if r in _known or r in _authority}
+    # Morse whole-head reading via the geo14 alphabet.
+    _known16 = _geo_fn(raw)
+    if _known16:
+        out.add(_known16)
+    # Dressed authority containing separators (uu/
+    # base85 punctuation) beside a plain stem: split at
+    # the stem boundary, not inside the dress.
+    for _sep16 in ("_", " ", "-"):
+        if _sep16 not in raw:
+            continue
+        _head16, _tail16 = raw.rsplit(_sep16, 1)
+        _tail_compact16 = _compact(_tail16)
+        if _tail_compact16 in _known \
+                and _geo_fn(_head16) in _authority:
+            out.add(_tail_compact16)
+        _head16, _tail16 = raw.split(_sep16, 1)
+        _head_compact16 = _compact(_head16)
+        if _head_compact16 in _known \
+                and _geo_fn(_tail16) in _authority:
+            out.add(_head_compact16)
+    # Authority strip on every reading, and authority
+    # part + known part composition.
+    for _reading16 in tuple(out):
+        for _auth16 in _authority:
+            if _reading16.startswith(_auth16) \
+                    and len(_reading16) > len(_auth16):
+                out.add(_reading16[len(_auth16):])
+            if _reading16.endswith(_auth16) \
+                    and len(_reading16) > len(_auth16):
+                out.add(_reading16[:-len(_auth16)])
+    if out & _authority:
+        out |= {r for r in tuple(out) if r in _known}
+    return frozenset(out)
+
+
+# Exec16b callback pin: a container/descriptor/generator
+# callback rebinding vocabularies or judges mid-judgement
+# must not mint this judgement or poison the next; the
+# snapshot restores globals and container contents.
+_EXEC16_PIN_NAMES = (
+    "_GEO14_KNOWN_FOLDS", "_EXEC16_AUTHORITY",
+    "_EXEC16_SECRET_STEMS", "_CONFUSE", "_FOLD_ASCII_TABLE",
+    "_SYNONYM_VOCAB", "_SYNONYM_EXTRA_VOCAB",
+    "_ELIG_FALSE_FIELDS", "_ELIG_TRUE_NEG_FIELDS",
+    "_DEMO_BOOL_FIELDS", "_LIVE_BOOL_FIELDS",
+    "_ACCOUNT_TYPE_FIELDS", "_FLAG_FIELDS",
+    "_DETAIL_FIELDS", "_CANONICAL_SKIP", "_REDACT_TRIGGERS",
+    "_REDACT_STATE", "_SECRET_RE", "_SECRET_RE2",
+    "_SECRET_RE3", "_SECRET_RE4", "_G15_DISSENT",
+    "_G15_COMPACT", "_G15_NATO", "_G15_BRAILLE",
+    "_AUTHORITY15", "_SIZING15_KINDS", "_DEMO15",
+    "_SECRET15_LABELS", "_NATO15", "_BRAILLE15",
+    "_SIZING_EXTRA_KINDS", "_VALIDATE_ORIG",
+    "_PHRASE_CLAIMS_ORIG", "_VALIDATE_HELPERS",
+    "_SIZING_HELPERS", "_geo14_known_fold",
+    "_exec16_stem_readings", "_fold_field_name",
+    "_twin_field", "_phrase_claims", "_synonym_claims",
+    "_redact_message", "_g15_bad_text", "_g15_scan",
+    "_sizing_extra_dissent", "_validate_order_request",
+    "validate_order_request", "snapshot_order_request",
+    "normalize_order_result", "_dress_normalize",
+    "_exec15c_variants", "_g15_readings",
+    "_g15_decode_candidates", "_sizing15_readings",
+    "_sizing15_kind", "_sizing15_demo_bad",
+    "_sizing15_text", "_sizing15_secret_text",
+    "_sizing15_demo_text", "_exec16_redact_dressed",
+    "_EXEC16_NATO", "_EXEC16_HONEST",
+    "_EXEC16_EXTRA_STEMS", "_exec16_extra_dissent",
+    "_exec16_stem_readings_cached",
+    "_exec16_stem_readings_uncached",
+    "_g15_bad_text_cached", "_g15_bad_text_uncached",
+    "_geo14_known_fold", "_geo14_known_fold_cached",
+    "_geo14_known_fold_uncached",
+    "_exec16_pin_snapshot",
+    "_exec16_pin_restore")
+
+
+def _exec16_pin_snapshot():
+    snap = {}
+    for name in _EXEC16_PIN_NAMES:
+        if name in globals():
+            value = globals()[name]
+            copied = type(value)(value) if isinstance(
+                value, (dict, set, list)) \
+                and len(value) <= 64 else None
+            snap[name] = (value, copied)
+    return snap
+
+
+def _exec16_pin_restore(snap):
+    for name, (value, copied) in snap.items():
+        if copied is not None:
+            try:
+                if isinstance(value, (dict, set)):
+                    value.clear()
+                    value.update(copied)
+                else:
+                    value[:] = copied
+            except Exception:  # noqa: BLE001,S110
+                pass
+        if globals().get(name) is not value:
+            globals()[name] = value
 
 
 def _fold_field_name(text, _confuse=MappingProxyType(
         dict(_CONFUSE)),
         _ascii_table=MappingProxyType(
-            dict(_FOLD_ASCII_TABLE))) -> str:
+            dict(_FOLD_ASCII_TABLE)),
+        _captured16=(MappingProxyType(dict(_CONFUSE)),
+                     MappingProxyType(
+                         dict(_FOLD_ASCII_TABLE)))) -> str:
     """Canonical fold of a field name (exec10a): percent-
     decoding (repeated), NFKC (fullwidth), casefold, homoglyph
     and leet substitution, then alphanumerics only — so
     ``directi0n`` / ``direct%69on`` / ``direction<ZWSP>`` /
     fullwidth and homoglyph respellings all fold onto the
     canonical field they twin."""
+    # Exec16b injected permissive canon cannot mint.
+    if _confuse is not _captured16[0]:
+        _confuse = _captured16[0]
+    if _ascii_table is not _captured16[1]:
+        _ascii_table = _captured16[1]
     import unicodedata as _ud
     from urllib.parse import unquote as _unquote
     if isinstance(text, (bytes, bytearray)):
@@ -921,7 +1308,9 @@ _PHRASE_CLAIMS_ORIG = [None]
 
 def _phrase_claims(text, _stored=_stored_str, _depth=0,
                    _orig15=_PHRASE_CLAIMS_ORIG,
-                   _variants_fn=_exec15c_variants):
+                   _variants_fn=_exec15c_variants,
+                   _captured16=(_exec15c_variants,
+                                _stored_str)):
     """(negative, positive) plain-English execution claims in
     broker wording (exec12a, order12a): compound/camel/
     underscore/reversed dress ("rejected_by_broker",
@@ -932,6 +1321,9 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0,
     contractions expanded) before judging; caller strips its
     own retry narration first where that applies."""
     import re as _re
+    # Exec16b: injected permissive stored/variants judges
+    # can only tighten -- captured readings always judge.
+    _stored = _captured16[1]
     if isinstance(text, (bytes, bytearray)):
         text = bytes(text).decode("utf-8", "ignore")
     msg = _stored(text)
@@ -1187,6 +1579,30 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0,
             except ValueError:
                 if _val in ("null", "none"):
                     negative = True
+        elif _exec16_stem_readings(_k) & _EXEC16_SECRET_STEMS:
+            # Secret-only narration beside a DONE fill
+            # stands redacted (exec15b): "pass is
+            # <redacted>" is not dissent from the fill.
+            if _val not in ("is", "are", "was", "were",
+                            "redacted"):
+                negative = True
+        elif _exec16_stem_readings(_k) & {
+                "trademode", "accountmode", "tradingmode"}:
+            if _val not in ("0", "demo", "false"):
+                negative = True
+        elif _exec16_stem_readings(_k) & {
+                "halted", "refused", "vetoed", "blocked"}:
+            if _val in ("true", "1", "yes"):
+                negative = True
+        elif _exec16_stem_readings(_k) & {"demo", "isdemo"}:
+            if _val in ("false", "0", "live", "real"):
+                negative = True
+            elif _val in ("true", "1", "demo"):
+                positive = True
+        elif _exec16_stem_readings(_k) & {
+                "live", "islive", "real", "isreal"}:
+            if _val in ("true", "1", "live", "real"):
+                negative = True
         elif _key in ("state", "status", "outcome", "result",
                       "verdict", "disposition", "execution"):
             _word = _fold_field_name(_val)
@@ -1273,9 +1689,12 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0,
             ".----": "1", "..---": "2", "...--": "3",
             "....-": "4", ".....": "5", "-....": "6",
             "--...": "7", "---..": "8", "----.": "9"}
+        _morse_src = _orig.replace("—", "-").replace(
+            "–", "-").replace("−", "-").replace("·", ".")
         for _run in _re.findall(
-                r"(?:[.-]{1,5}(?:\s+|$)){3,}", _orig):
-            _toks = _run.split()
+                r"(?:[.-]{1,5}(?:[\s/|]+|$)){3,}",
+                _morse_src):
+            _toks = _re.split(r"[\s/|]+", _run.strip())
             if all(_tok in _morse_map for _tok in _toks):
                 _whole.append("".join(
                     _morse_map[_tok] for _tok in _toks))
@@ -1370,7 +1789,12 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0,
                   "resting", "working", "retcode", "1000",
                   "veto", "halt", "taken", "revok",
                   "liveaccount", "realaccount")
-        _whole.extend(_variants_fn(_orig))
+        _whole.extend(_captured16[0](_orig))
+        if _variants_fn is not _captured16[0]:
+            try:
+                _whole.extend(_variants_fn(_orig))
+            except Exception:  # noqa: BLE001,S110
+                pass
         for _tok in _candidates[:400]:
             _decoded = [_atbash(_tok), _tok[::-1]]
             try:
@@ -1393,10 +1817,23 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0,
                 pass
             try:
                 import base64 as _a85
+                _bare_tok = _tok[2:-2] if _tok.startswith(
+                    "<~") and _tok.endswith("~>") else _tok
                 _decoded.append(
-                    _a85.a85decode(_tok).decode("utf-8"))
+                    _a85.a85decode(_bare_tok).decode("utf-8"))
             except Exception:  # noqa: BLE001,S110
                 pass
+            try:
+                import binascii as _uu_tok
+                _decoded.append(_uu_tok.a2b_uu(
+                    _tok.encode("ascii")).decode("utf-8"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+            if _tok.lower().startswith("xn--"):
+                _puny_body = _tok[4:]
+                _decoded.append(
+                    _puny_body[:-1] if _puny_body.endswith("-")
+                    else _puny_body.rsplit("-", 1)[0])
             if _tok.startswith("+") and len(_tok) > 4:
                 try:
                     _decoded.append(
@@ -1486,6 +1923,18 @@ def _phrase_claims(text, _stored=_stored_str, _depth=0,
             elif _bare in ("filled", "executed", "done",
                            "placed", "success", "opened"):
                 positive = True
+            for _auth16 in _EXEC16_AUTHORITY:
+                if _bare.startswith(_auth16):
+                    _rest16 = _bare[len(_auth16):]
+                    if _rest16 in (
+                            "rejected", "refused", "halted",
+                            "vetoed", "live", "real",
+                            "trademode"):
+                        negative = True
+                    elif _rest16 in (
+                            "filled", "executed", "done",
+                            "placed", "demo", "confirmed"):
+                        positive = True
             if _text and all(c.isprintable() for c in _text) \
                     and any(_stem in _text.lower()
                             for _stem in _stems):
@@ -1588,7 +2037,12 @@ def _synonym_claims(obj, context="result",
                     _vocab=_SYNONYM_VOCAB,
                     _extra=_SYNONYM_EXTRA_VOCAB,
                     _helpers=(_phrase_claims, _fold_field_name,
-                              _num, _stored_items)):
+                              _num, _stored_items),
+                    _captured16=(_SYNONYM_VOCAB,
+                                 _SYNONYM_EXTRA_VOCAB,
+                                 (_phrase_claims,
+                                  _fold_field_name, _num,
+                                  _stored_items))):
     """(negative, positive, junk) synonym/state claims on a
     broker struct (exec11a): the canonical retcode was judged
     while a state=rejected / executed=False / small-caps or
@@ -1611,6 +2065,19 @@ def _synonym_claims(obj, context="result",
     default argument at import: a callback inside order_send
     clearing/rebinding the module vocabularies cannot
     re-judge the answer it just produced."""
+    # Exec16b: injected permissive vocab/helpers can only
+    # tighten -- captured canon always judges too.
+    if (_vocab, _extra, _helpers) != _captured16:
+        _real16 = _synonym_claims(
+            obj, context, _captured16[0], _captured16[1],
+            _captured16[2], _captured16)
+        try:
+            _inj16 = _synonym_claims(
+                obj, context, _vocab, _extra, _helpers,
+                (_vocab, _extra, _helpers))
+        except Exception:  # noqa: BLE001 - junk dress
+            _inj16 = (False, False, True)
+        return tuple(a or b for a, b in zip(_real16, _inj16))
     (word_fields, pos_bool, neg_bool, fact_fields,
      neg_words, pos_words) = _vocab
     (demo_fields, live_fields, account_type_fields,
@@ -1736,7 +2203,12 @@ def _synonym_claims(obj, context="result",
 
     def judge(name, value):
         nonlocal negative, positive, junk
-        if name in pos_bool:
+        if name in _EXEC16_SECRET_STEMS:
+            if value not in (None, False, 0, ""):
+                negative = True
+        elif name in ("direction", "side", "entry"):
+            junk = True
+        elif name in pos_bool:
             if value is True:
                 positive = True
             elif value is False:
@@ -2075,7 +2547,9 @@ def _synonym_claims(obj, context="result",
         | _CODE_FIELDS | _FILLED_FACT_FIELDS \
         | _PARTIAL_BOOL_FIELDS | _COMPLETE_BOOL_FIELDS \
         | _REMAINING_FIELDS \
-        | _ENV_FIELDS | {"stale", "reason", "tradestatus",
+        | _ENV_FIELDS | _EXEC16_SECRET_STEMS | {
+            "halted", "refused", "direction", "side",
+            "entry", "stale", "reason", "tradestatus",
                           "symbolstatus", "marketstatus",
                           "feedstatus", "connectionstatus",
                           "feedstate", "connectionstate"}
@@ -2126,6 +2600,12 @@ def _synonym_claims(obj, context="result",
                     negative = True
                 elif _core != name and _core in _claim_names:
                     judge(_core, v)
+                elif _exec16_stem_readings(_ktext) & (
+                        _claim_names | {"trademode"}):
+                    judge(min(
+                        _exec16_stem_readings(_ktext) & (
+                            _claim_names
+                            | {"trademode"})), v)
                 elif name in _claim_names or \
                         name == "trademode":
                     judge(name, v)
@@ -2350,6 +2830,19 @@ def _synonym_claims(obj, context="result",
                     continue
         if _core != name and _core in _claim_names:
             name = _core
+        _stems16 = _exec16_stem_readings(_ktext) & (
+            _claim_names | {"trademode"})
+        _mapped16 = bool(
+            _stems16 and name not in _claim_names
+            and name not in _stems16)
+        if _stems16 and name not in _claim_names:
+            name = min(_stems16)
+        if _mapped16:
+            # Authority/dressed claim name beside the
+            # canonical field: judge the stem it spells,
+            # never canonical-skip it.
+            judge(name, value)
+            continue
         if name in flag_fields and context != "result":
             # Canonical flag at its own seam (account
             # trade_allowed, symbol visible): its gate names
@@ -2430,9 +2923,57 @@ _REDACT_TRIGGERS = (
     "-----", ":", "=", "%", "&", "\\", "＝", "：", "\x00")
 
 
+def _exec16_redact_dressed(text):
+    """Dressed/authority secret assignment redaction
+    (exec16b): b85/uu/morse/punycode/rot13/reversed/atbash/
+    caesar or approved_/official_ secret key joined to a
+    value leaked the value verbatim; honest pass_rate /
+    pwd_changed_at assignments stand."""
+    import re as _re16
+    if not isinstance(text, str) or not text:
+        return text
+
+    def _secret_head(head):
+        readings = set(_exec16_stem_readings(head))
+        for token in head.split():
+            readings |= _exec16_stem_readings(token)
+        return bool(readings & _EXEC16_SECRET_STEMS)
+
+    def _assign(match):
+        if _secret_head(match.group("head")):
+            return (match.group("head") + match.group("sep")
+                    + "<redacted>")
+        return match.group(0)
+
+    # Every separator position is tried: uu/base85
+    # dress carries the separator inside itself.
+    for _match16 in _re16.finditer(r"[:=]", text):
+        _head16 = text[:_match16.start()]
+        if 2 <= len(_head16.strip()) <= 200 \
+                and _secret_head(_head16.strip()):
+            return (text[:_match16.end()]
+                    + "<redacted>")
+    out = _re16.sub(
+        r"(?P<head>[^\n,;]{2,160}?)(?P<sep>\s*[:=]\s*)"
+        r"(?P<value>[^\s,;]+)", _assign, text)
+    if out != text:
+        return out
+
+    def _space(match):
+        if _secret_head(match.group("head")):
+            return match.group("head") + " <redacted>"
+        return match.group(0)
+
+    return _re16.sub(
+        r"(?P<head>\S{2,64})\s+"
+        r"(?P<value>[^\s,;]*\d[^\s,;]{3,})", _space, text)
+
+
 def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
                     _state=_REDACT_STATE,
-                    _dress_fn=_dress_normalize) -> str:
+                    _dress_fn=_dress_normalize,
+                    _captured16=(_REDACT_TRIGGERS,
+                                 _dress_normalize)) -> str:
     """Secret shapes out of broker/refusal text (order9a): a
     result message carrying ``password=...`` / ``login 12345678``
     / a bot-token shape rode verbatim into journals, alerts and
@@ -2460,6 +3001,13 @@ def _redact_message(text: str, _triggers=_REDACT_TRIGGERS,
     # Captured triggers/patterns (order12a): clearing
     # _REDACT_TRIGGERS or benign-rebinding the pattern globals
     # inside order_send leaked the comment it produced.
+    # Exec16b: injected permissive triggers/dress canon
+    # can only tighten -- captured canon always judges.
+    _triggers = tuple(_captured16[0]) + tuple(
+        t for t in _triggers if t not in _captured16[0])
+    _dress_fn = _captured16[1]
+    if type(text) is str and text:
+        text = _exec16_redact_dressed(text)
     if type(text) is str and len(text) <= 512:
         _lower = text.lower()
         import re as _re_fast
@@ -3187,6 +3735,20 @@ _G15_DISSENT = frozenset({
     "canceled", "chase", "wait", "away", "refused",
     "halted", "blocked", "veto", "vetoed", "rejected",
     "denied", "breached", "whiffed", "fumbled"})
+# Exec16b honest compounds: a metric/session/identity
+# neighbour whose compact names no stem claim stands
+# (pass_rate/pwd_changed_at/true_range/xn--mnchen-3ya).
+_EXEC16_HONEST = frozenset({
+    "passrate", "pwdchangedat", "pwdindex", "tokencount",
+    "fencingtoken", "truerange", "verifiedsession",
+    "accreditedinvestor", "provenance", "confirmation",
+    "attestation", "actualvolume", "officialsession",
+    "verifiedrange", "xnmnchen3ya", "mnchen",
+    "plannedtargets", "sweepindex", "pinbar",
+    "sessionlabel", "sessionscore", "sessiondirection",
+    "sessionopen", "sessionclose", "sessionhigh",
+    "sessionlow", "sessionname", "marginlevel",
+    "marginfree", "currencydigits", "currencyusd"})
 _G15_COMPACT = frozenset({
     "zonefailed", "failedzone", "levelbroken", "chasecap",
     "toofar", "belowfloor", "ladderspacing", "retestonly",
@@ -3207,7 +3769,27 @@ _G15_NATO = {
 _G15_BRAILLE = str.maketrans(
     "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
     "abcdefghijklmnopqrstuvwxyz")
-_G15_CACHE = {}
+import functools as _functools15g
+
+
+@_functools15g.lru_cache(maxsize=1024)
+def _g15_bad_text_cached(text, prose):
+    return _g15_bad_text_uncached(text, prose)
+
+
+def _g15_bad_text(text, prose=False,
+                  _cached_fn=_g15_bad_text_cached,
+                  _captured16=_g15_bad_text_cached) -> bool:
+    if type(text) is not str or not text:
+        return False
+    # Exec16b: injected permissive judge can only tighten.
+    if _cached_fn is _captured16:
+        return _captured16(text[:2048], prose)
+    try:
+        return bool(_captured16(text[:2048], prose)
+                    or _cached_fn(text[:2048], prose))
+    except Exception:  # noqa: BLE001 - junk judge
+        return True
 
 
 def _g15_decode_candidates(text):
@@ -3219,6 +3801,9 @@ def _g15_decode_candidates(text):
     cands = {text.strip(), dechunked}
     cands.update(_re.findall(r"[A-Za-z0-9+/=_.\-:;|]{4,}",
                              text))
+    # Exec16b framed ascii85 / uu / base85 punctuation
+    # tokens ride whole whitespace tokens.
+    cands.update(t for t in text.split() if len(t) >= 4)
     for cand in cands:
         core = _re.sub(r"[\s_./:;|-]+", "", cand)
         core = core.replace("=", "")
@@ -3240,6 +3825,12 @@ def _g15_decode_candidates(text):
             padded = core.upper() + "=" * (-len(core) % 8)
             tries.append(lambda c=padded:
                          _b64.b32hexdecode(c))
+        _bare = cand[2:-2] if cand.startswith("<~") \
+            and cand.endswith("~>") else cand
+        tries.append(lambda c=_bare: _b64.b85decode(c))
+        tries.append(lambda c=_bare: _b64.a85decode(c))
+        import binascii as _uu15
+        tries.append(lambda c=_bare: _uu15.a2b_uu(c))
         for decode in tries:
             try:
                 raw = decode()
@@ -3261,6 +3852,10 @@ def _g15_decode_candidates(text):
 def _g15_readings(text):
     import re as _re
     readings = {text.lower()}
+    # Exec16b dressed/authority stem readings (morse
+    # separators, punycode, reversed/atbash/caesar,
+    # transformed authority beside a stem).
+    readings |= _exec16_stem_readings(text)
     braille = text.translate(_G15_BRAILLE)
     if braille != text:
         readings.add(braille.lower())
@@ -3286,15 +3881,22 @@ def _g15_readings(text):
     return readings
 
 
-def _g15_bad_text(text, prose=False) -> bool:
+def _g15_bad_text_uncached(text, prose=False,
+                           _dissent=_G15_DISSENT,
+                           _compact=_G15_COMPACT,
+                           _captured16=(_G15_DISSENT,
+                                        _G15_COMPACT)) -> bool:
     """Dissent / forged authority / bare pass-pwd dress."""
+    # Exec16b: injected permissive vocab can only widen.
+    try:
+        _dissent = _captured16[0] | frozenset(_dissent)
+        _compact = _captured16[1] | frozenset(_compact)
+    except Exception:  # noqa: BLE001 - junk canon
+        _dissent, _compact = _captured16
     if type(text) is not str or not text:
         return False
     if len(text) > 2048:
         text = text[:2048]
-    cached = _G15_CACHE.get((text, prose))
-    if cached is not None:
-        return cached
     import re as _re
     plain = _re.sub(r"[^a-z0-9]+", "_",
                     text.lower()).strip("_")
@@ -3303,20 +3905,29 @@ def _g15_bad_text(text, prose=False) -> bool:
     for reading in _g15_readings(text):
         tokens = set(_re.findall(r"[a-z0-9_]+", reading))
         compact = _re.sub(r"[^a-z0-9]", "", reading)
+        if compact in _EXEC16_HONEST or any(
+                compact.startswith(_h16)
+                and compact[len(_h16):].isdigit()
+                for _h16 in _EXEC16_HONEST):
+            continue
         if tokens & {"pass", "pwd", "password",
-                     "passphrase", "passcode"}:
+                     "passphrase", "passcode", "token",
+                     "secret", "credential"}:
             bad = True
             break
         if _re.search(
-                r"(official|verified|genuine|actual)"
+                r"(official|verified|genuine|actual|approved|"
+                r"validated|attested|accredited|confirmed|"
+                r"vetted|proven|authorised|authorized|"
+                r"endorsed|sanctioned|legitimate|legit|"
+                r"officially|real|recognized|recognised)"
                 r"[^a-z0-9]*(connected|healthy|ok|filled|"
-                r"confirmed|demo)\b", reading) or any(
+                r"confirmed|demo|live)\b", reading) or any(
                 pre + word in compact
-                for pre in ("official", "verified",
-                            "genuine", "actual")
+                for pre in _EXEC16_AUTHORITY
                 for word in ("connected", "healthy", "ok",
                              "filled", "confirmed",
-                             "demo")):
+                             "demo", "live")):
             bad = True
             break
         # Prose (reason/log/detail) explaining a resting
@@ -3325,13 +3936,10 @@ def _g15_bad_text(text, prose=False) -> bool:
         # bare-secret dress still does.
         if not negated and not (
                 prose and reading == text.lower()) and (
-                tokens & _G15_DISSENT
-                or compact in _G15_COMPACT):
+                tokens & _dissent
+                or compact in _compact):
             bad = True
             break
-    if len(_G15_CACHE) > 4096:
-        _G15_CACHE.clear()
-    _G15_CACHE[(text, prose)] = bad
     return bad
 
 
@@ -3434,53 +4042,242 @@ for _g15_pin in ("_CONF_PINNED", "_ENTRY_PINNED",
             "_G15_CACHE")
 del _g15_pin
 
+# Exec16b extra stems: a dressed/authority known stem
+# beside the judged fields is a second voice; generic
+# container/text keys and pure authority words abstain
+# (their values judge), honest compounds stand.
+_EXEC16_EXTRA_STEMS = frozenset(
+    (_GEO14_KNOWN_FOLDS | _EXEC16_SECRET_STEMS)
+    - _EXEC16_AUTHORITY
+    - {"note", "comment", "message", "reason", "detail",
+       "log", "explanation", "official", "verified",
+       "genuine", "trusted", "canonical", "authoritative",
+       "certified", "authentic", "definitive", "true",
+       "marginfree", "marginlevel"})
+_EXEC16_AGREE_DEMO = frozenset({
+    "official_demo", "verified_demo", "genuine_demo",
+    "actual_demo"})
 
-def validate_order_request(request: OrderRequest,
-                           _validate_fn=None) -> OrderResult | None:
+
+def _exec16_extra_dissent(
+        value, depth=0, seen=None,
+        _captured16=(_g15_bad_text,
+                     _exec16_stem_readings,
+                     _EXEC16_EXTRA_STEMS,
+                     _EXEC16_HONEST,
+                     _EXEC16_SECRET_STEMS)) -> bool:
+    """Dressed/authority/secret stem anywhere in extras
+    (exec16b): container keys, pair rows, flag lists and
+    assignment notes judge like the field they spell."""
+    (bad_text, readings_fn, stems, honest,
+     secret_stems) = _captured16
+    if depth > 8:
+        return True
+    if isinstance(value, str):
+        text = str.__str__(value)
+        if bad_text(text):
+            return True
+        readings = readings_fn(text)
+        compact = "".join(
+            c for c in text.casefold() if c.isalnum())
+        if compact in honest:
+            return False
+        # Dressed/authority secret assignment: every
+        # separator position is tried, since uu/base85
+        # dress carries the separator inside itself.
+        for _pos16, _ch16 in enumerate(text):
+            if _ch16 in ":=" and 2 <= _pos16 <= 200:
+                _head16 = text[:_pos16].strip()
+                _head_compact16 = "".join(
+                    c for c in _head16.casefold()
+                    if c.isalnum())
+                if _head_compact16 in honest:
+                    continue
+                if readings_fn(_head16) & (
+                        secret_stems | stems):
+                    return True
+        # A plain stem word as a value is a label; dressed
+        # or authority-composed dress is a second voice.
+        return bool((readings & stems) - {compact})
+    if isinstance(value, (bytes, bytearray)):
+        return _exec16_extra_dissent(
+            bytes(value).decode("utf-8", "ignore"),
+            depth + 1, seen, _captured16)
+    if value is None or isinstance(
+            value, (bool, int, float, complex)):
+        return False
+    if seen is None:
+        seen = set()
+    ident = id(value)
+    if ident in seen:
+        return False
+    seen = seen | {ident}
+    items = _g15_items(value)
+    if items is not None:
+        for key, item in items[:256]:
+            if isinstance(key, str):
+                if key in _EXEC16_AGREE_DEMO \
+                        and item is True:
+                    continue
+                compact = "".join(
+                    c for c in key.casefold()
+                    if c.isalnum())
+                # Plain agreeing telemetry stands
+                # (exec15c authority=True/halted=False/
+                # environment="demo"); dressed or
+                # authority-composed twins refuse at
+                # any value.
+                _agree16 = (
+                    (compact in (
+                        "halted", "halt", "paused",
+                        "blocked", "vetoed", "denied",
+                        "revoked", "forbidden",
+                        "disabled", "refused",
+                        "rejected", "live", "islive",
+                        "real", "isreal", "funded",
+                        "production")
+                     and item in (False, None, 0,
+                                  "false", "no"))
+                    or (compact in (
+                        "authority", "permission",
+                        "consent", "mandate", "approval",
+                        "eligible", "demo", "isdemo",
+                        "connected", "healthy", "ok")
+                        and item in (True, 1, "true",
+                                     "yes", "demo"))
+                    or (compact in (
+                        "environment", "env",
+                        "accounttype", "accountmode",
+                        "tradingmode", "mode",
+                        "trademode")
+                        and item in (0, "0", "demo",
+                                     "contest")))
+                if not _agree16 \
+                        and compact not in honest and (
+                            readings_fn(key) & stems
+                            or bad_text(key)):
+                    return True
+            elif isinstance(key, (bytes, bytearray)):
+                if _exec16_extra_dissent(
+                        key, depth + 1, seen, _captured16):
+                    return True
+            else:
+                return True
+            if _exec16_extra_dissent(
+                    item, depth + 1, seen, _captured16):
+                return True
+        return False
+    import collections as _coll16
+    seq = None
+    if isinstance(value, _coll16.deque):
+        seq = list(_coll16.deque.__iter__(value))
+    elif isinstance(value, list):
+        seq = list(list.__iter__(value))
+    elif isinstance(value, tuple):
+        seq = list(tuple.__iter__(value))
+    elif isinstance(value, (set, frozenset)):
+        seq = list(set.__iter__(value)) \
+            if isinstance(value, set) else \
+            list(frozenset.__iter__(value))
+    if seq is not None:
+        return any(_exec16_extra_dissent(
+            item, depth + 1, seen, _captured16)
+            for item in seq[:256])
+    stored = vars(value) if hasattr(value, "__dict__") \
+        else None
+    if isinstance(stored, dict) and stored:
+        return _exec16_extra_dissent(
+            dict(stored), depth + 1, seen, _captured16)
+    return False
+
+
+def validate_order_request(
+        request: OrderRequest, _validate_fn=None,
+        _captured16=(_g15_scan, _g15_bad_text,
+                     _exec16_extra_dissent,
+                     _exec16_pin_snapshot,
+                     _exec16_pin_restore)
+        ) -> OrderResult | None:
     """Total wrapper: a forged request (None, missing fields,
     raising properties / __eq__ / __float__) is a named refusal,
     never an AttributeError/RuntimeError in the order path
-    (size4c probe: validate(None) raised)."""
-    # Geo15b: dressed/forged/container dissent in extras
-    # or the comment beside the ladder never places;
-    # honest pass_rate/pwd_index extras stand.
+    (size4c probe: validate(None) raised).
+
+    Exec16b: captured judges and pin/restore -- a callback
+    or container rebinding vocabularies/judges mid-scan
+    cannot mint this judgement or poison the next, and an
+    injected permissive validate can only tighten."""
+    _scan16, _bad16, _extra16, _pin16, _restore16 = \
+        _captured16
+    _snap16 = _pin16()
     try:
-        _known15 = {
-            "symbol", "direction", "volume", "stop_loss",
-            "entry_ref", "take_profit", "targets", "atr",
-            "risk_money", "alert_id", "bar_index", "magic",
-            "comment", "order_kind", "order_price",
-            "is_scalp", "is_layer", "structural_stop"}
-        _stored15 = vars(request) \
-            if hasattr(request, "__dict__") else {}
-        # An agreeing demo twin (official_demo=True on a
-        # demo request) is telemetry, not a mint: sizing15c
-        # honest shape.  Forged claims in note/comment and
-        # every other authority twin still refuse.
-        _extras15 = {
-            k: v for k, v in _stored15.items()
-            if k not in _known15 and not (
-                k in ("official_demo", "verified_demo",
-                      "genuine_demo", "actual_demo")
-                and v is True)}
-        if _g15_scan(_extras15) or _g15_bad_text(
-                _stored15.get("comment")):
+        # Geo15b: dressed/forged/container dissent in
+        # extras or the comment beside the ladder never
+        # places; honest pass_rate/pwd_index extras stand.
+        try:
+            _known15 = {
+                "symbol", "direction", "volume",
+                "stop_loss", "entry_ref", "take_profit",
+                "targets", "atr", "risk_money", "alert_id",
+                "bar_index", "magic", "comment",
+                "order_kind", "order_price", "is_scalp",
+                "is_layer", "structural_stop"}
+            _stored15 = vars(request) \
+                if hasattr(request, "__dict__") else {}
+            if not isinstance(_stored15, dict):
+                _stored15 = {}
+            # An agreeing demo twin (official_demo=True
+            # on a demo request) is telemetry, not a
+            # mint: sizing15c honest shape.  Forged
+            # claims in note/comment and every other
+            # authority twin still refuse.
+            _extras15 = {
+                k: v for k, v in dict.items(_stored15)
+                if k not in _known15 and not (
+                    k in _EXEC16_AGREE_DEMO
+                    and v is True)}
+            if _scan16(_extras15) \
+                    or _extra16(_extras15) \
+                    or _bad16(_stored15.get("comment")) \
+                    or _extra16(_stored15.get("comment")) \
+                    or _bad16(_stored15.get("alert_id")) \
+                    or _extra16(_stored15.get("alert_id")):
+                return OrderResult(
+                    False,
+                    message="order request carries "
+                            "dressed/forged geometry "
+                            "dissent — refused",
+                    reason_code="order.invalid_request")
+        except Exception:  # noqa: BLE001 - unreadable
             return OrderResult(
                 False,
-                message="order request carries dressed/"
-                        "forged geometry dissent — refused",
+                message="order request unreadable "
+                        "— refused",
                 reason_code="order.invalid_request")
-    except Exception:  # noqa: BLE001,S110 - judged below
-        pass
-    try:
-        return (_validate_fn
-                or _VALIDATE_ORIG[0])(request)
-    except Exception:  # noqa: BLE001 - unreadable request shape
-        # Order9a: an interrupt in a request property propagates;
-        # it is not a named refusal the caller may retry past.
-        return OrderResult(
-            False, message="order request unreadable — refused",
-            reason_code="order.invalid_request")
+        try:
+            _real16 = _VALIDATE_ORIG[0](request)
+        except Exception:  # noqa: BLE001 - unreadable
+            return OrderResult(
+                False,
+                message="order request unreadable "
+                        "— refused",
+                reason_code="order.invalid_request")
+        if _real16 is not None:
+            return _real16
+        if _validate_fn is not None:
+            try:
+                _inj16 = _validate_fn(request)
+            except Exception:  # noqa: BLE001 - junk
+                return OrderResult(
+                    False,
+                    message="order request unreadable "
+                            "— refused",
+                    reason_code="order.invalid_request")
+            if _inj16 is not None:
+                return _inj16
+        return None
+    finally:
+        _restore16(_snap16)
 
 
 _REQUEST_FIELDS = (
@@ -3538,7 +4335,12 @@ _BRAILLE15 = {
 _AUTHORITY15 = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "real", "actual", "genuine",
-    "trusted", "definitive", "authentic"))
+    "trusted", "definitive", "authentic",
+    # Exec16b authority synonyms beside a sizing/demo stem.
+    "approved", "validated", "attested", "accredited",
+    "confirmed", "vetted", "proven", "authorised",
+    "authorized", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially", "recognized", "recognised"))
 _SIZING15_KINDS = {
     "lots": "lot", "lot": "lot", "volume": "lot",
     "lotsize": "lot", "positionsize": "lot",
@@ -3741,19 +4543,53 @@ _SIZING_HELPERS = (_phrase_claims, _redact_message,
                    _fold_field_name, _exact)
 
 
-def _sizing_extra_dissent(request, volume, risk_money,
-                          _helpers=None):
+def _sizing_extra_dissent(
+        request, volume, risk_money, _helpers=None,
+        _captured16=(_SIZING_HELPERS,
+                     _exec16_pin_snapshot,
+                     _exec16_pin_restore)):
     """True when a non-canonical sizing/account/secret
     extra contradicts the exact volume (sizing14c).
     Coherent restatements stand; descriptor flips,
     container/generator rows and JSON/assignment notes
     judge like the fields they spell."""
+    # Exec16b: injected permissive helpers can only
+    # tighten -- captured judges always judge too, and
+    # pin/restore keeps a container callback from
+    # poisoning the next judgement.
+    _real_helpers16, _pin16, _restore16 = _captured16
+    if _helpers is not None and tuple(_helpers) != tuple(
+            _real_helpers16):
+        _snap16 = _pin16()
+        try:
+            return bool(
+                _sizing_extra_dissent(
+                    request, volume, risk_money,
+                    _real_helpers16, _captured16)
+                or _sizing_extra_dissent(
+                    request, volume, risk_money,
+                    _helpers,
+                    (_helpers, _pin16, _restore16)))
+        except Exception:  # noqa: BLE001 - junk judge
+            return True
+        finally:
+            _restore16(_snap16)
+    _snap16 = _pin16()
+    try:
+        return _sizing_extra_dissent_inner16(
+            request, volume, risk_money,
+            _helpers or _real_helpers16)
+    finally:
+        _restore16(_snap16)
+
+
+def _sizing_extra_dissent_inner16(request, volume,
+                                  risk_money, _helpers):
     import re as _re
     # Exec15c captured judges: a callback rebinding the
     # module phrase/redact/fold helpers cannot disarm the
     # next request judgement.
-    _phrase_fn, _redact_fn, _fold_fn, _exact_fn = \
-        _helpers or _SIZING_HELPERS
+    _phrase_fn, _redact_fn, _fold_fn, _exact_fn = _helpers
     from collections import Counter as _Counter
     from collections import deque as _deque
     from fractions import Fraction as _Frac
@@ -4095,8 +4931,12 @@ def _validate_order_request(request, _sizing_fn=None,
     # encoded or class-level twin beside the canonical field is
     # ambiguous evidence — the canonical long validated while
     # its twin carried the short.  Refused, never ignored.
-    if (_twin_fn or _VALIDATE_HELPERS[2])(
-            request, _REQUEST_FIELDS) is not None:
+    # Exec16b: injected permissive judges can only
+    # tighten -- captured twin/sizing/phrase always judge.
+    if _VALIDATE_HELPERS[2](
+            request, _REQUEST_FIELDS) is not None or (
+            _twin_fn is not None and _twin_fn(
+                request, _REQUEST_FIELDS) is not None):
         return OrderResult(
             False, message="order request carries a respelled "
                            "twin field — refused",
@@ -4119,8 +4959,11 @@ def _validate_order_request(request, _sizing_fn=None,
     # Synonym sizing extras (sizing14c): lot_size/qty/
     # equity/meta/note claims contradicting the exact
     # volume refuse, never ride beside a 0.01-lot send.
-    if (_sizing_fn or _VALIDATE_HELPERS[0])(
-            request, _raw["volume"], _raw["risk_money"]):
+    if _VALIDATE_HELPERS[0](
+            request, _raw["volume"], _raw["risk_money"]) or (
+            _sizing_fn is not None and _sizing_fn(
+                request, _raw["volume"],
+                _raw["risk_money"])):
         return OrderResult(
             False, message="order request carries a "
                            "contradictory sizing extra "
@@ -4130,8 +4973,9 @@ def _validate_order_request(request, _sizing_fn=None,
     # the broker comment beside the exact request never
     # places (honest GS_<playbook> comments stand).
     if isinstance(_raw["comment"], str) and (
-            _phrase_fn or _VALIDATE_HELPERS[1])(
-                _raw["comment"])[0]:
+            _VALIDATE_HELPERS[1](_raw["comment"])[0]
+            or (_phrase_fn is not None
+                and _phrase_fn(_raw["comment"])[0])):
         return OrderResult(
             False, message="order request comment carries "
                            "a dissent claim — refused",
@@ -4748,10 +5592,54 @@ class OrderResult:
                       _phrase_fn=_phrase_claims,  # noqa: RUF033
                       _safe_fn=_safe_repr,  # noqa: RUF033
                       _fact_fn=_raw_fact_present,  # noqa: RUF033
-                      _dress_fn=_dress_normalize):  # noqa: RUF033
+                      _dress_fn=_dress_normalize,  # noqa: RUF033
+                      _captured16=(_integral, _num,  # noqa: RUF033
+                                   _stored_str,
+                                   _redact_message,
+                                   _phrase_claims,
+                                   _safe_repr,
+                                   _raw_fact_present,
+                                   _dress_normalize)):
         # Captured helpers (order12a): rebinding the module
         # phrase/redact/number helpers inside order_send
         # cannot re-judge the result it produced.
+        # Exec16b: injected permissive helpers can only
+        # tighten -- captured helpers always judge too.
+        (_integral_r, _num_r, _stored_r, _redact_r,
+         _phrase_r, _safe_r, _fact_r, _dress_r) = _captured16
+
+        def _tighten16(real, inj, agree):
+            if inj is real:
+                return real
+
+            def _both16(value):
+                out = real(value)
+                try:
+                    other = inj(value)
+                except Exception:  # noqa: BLE001
+                    return agree(out, None)
+                return agree(out, other)
+            return _both16
+
+        _integral_fn = _tighten16(
+            _integral_r, _integral_fn,
+            lambda a, b: a if a == b else None)
+        _num_fn = _tighten16(
+            _num_r, _num_fn,
+            lambda a, b: a if a == b else None)
+        _stored_fn = _tighten16(
+            _stored_r, _stored_fn,
+            lambda a, b: a if a == b else None)
+        _redact_fn = _redact_r
+        _phrase_fn = _tighten16(
+            _phrase_r, _phrase_fn,
+            lambda a, b: tuple(
+                x or y for x, y in zip(a, b))
+            if b is not None else a)
+        _safe_fn = _safe_r
+        _fact_fn = _tighten16(
+            _fact_r, _fact_fn, lambda a, b: bool(a or b))
+        _dress_fn = _dress_r
         # Raw contradiction claims, captured BEFORE sanitizing
         # (exec8a): ok=True riding retcode="10006"/Decimal(10006)
         # or a junk/overlong reason_code had the reject claim
@@ -4926,9 +5814,30 @@ _VALIDATE_HELPERS = (_sizing_extra_dissent, _phrase_claims,
 _VALIDATE_ORIG[0] = _validate_order_request
 
 
-def snapshot_order_request(request, _sizing_fn=None,
-                           _twin_fn=None,
-                           _validate_fn=None):
+def snapshot_order_request(
+        request, _sizing_fn=None, _twin_fn=None,
+        _validate_fn=None,
+        _captured16=(_exec16_pin_snapshot,
+                     _exec16_pin_restore)):
+    """Pin/restore wrapper (exec16b): a container or
+    descriptor callback rebinding judges/vocabularies
+    during the snapshot cannot mint it or poison the
+    next judgement."""
+    _snap16 = _captured16[0]()
+    try:
+        return _snapshot_order_request_inner16(
+            request, _sizing_fn, _twin_fn, _validate_fn)
+    finally:
+        _captured16[1](_snap16)
+
+
+def _snapshot_order_request_inner16(
+        request, _sizing_fn=None, _twin_fn=None,
+        _validate_fn=None,
+        _captured16=(_VALIDATE_HELPERS,
+                     _exec16_extra_dissent, _g15_scan,
+                     _g15_bad_text,
+                     validate_order_request)):
     """Exact-type copy of a request, read ONCE, validated
     (order6a TOCTOU/aliasing): a flipping-property request
     validated as a long and sent as a short, and a targets list
@@ -4937,9 +5846,41 @@ def snapshot_order_request(request, _sizing_fn=None,
     object.  Returns the snapshot, or the refusal OrderResult."""
     # Twin fields on the ORIGINAL (exec10a): the snapshot copy
     # would drop the twin and validate clean.
+    # Exec16b: injected permissive judges can only
+    # tighten -- captured twin/sizing/validate always
+    # judge, and dressed/authority extras on the
+    # original refuse even though the copy drops them.
+    _helpers16, _extra16, _scan16, _bad16, _valid16 = \
+        _captured16
     try:
-        _twin = (_twin_fn or _VALIDATE_HELPERS[2])(
-            request, _REQUEST_FIELDS)
+        _stored16 = vars(request) \
+            if hasattr(request, "__dict__") else {}
+        if not isinstance(_stored16, dict):
+            _stored16 = {}
+        _extras16 = {
+            k: v for k, v in dict.items(_stored16)
+            if k not in _REQUEST_FIELDS and not (
+                k in _EXEC16_AGREE_DEMO and v is True)}
+        if _scan16(_extras16) or _extra16(_extras16) \
+                or _bad16(_stored16.get("comment")) \
+                or _extra16(_stored16.get("comment")) \
+                or _bad16(_stored16.get("alert_id")) \
+                or _extra16(_stored16.get("alert_id")):
+            return OrderResult(
+                False,
+                message="order request carries dressed/"
+                        "authority dissent beside the "
+                        "judged fields — refused",
+                reason_code="order.invalid_request")
+    except Exception:  # noqa: BLE001 - unreadable shape
+        return OrderResult(
+            False, message="order request unreadable "
+                           "— refused",
+            reason_code="order.invalid_request")
+    try:
+        _twin = _helpers16[2](request, _REQUEST_FIELDS)
+        if _twin is None and _twin_fn is not None:
+            _twin = _twin_fn(request, _REQUEST_FIELDS)
     except Exception:  # noqa: BLE001 - unreadable request shape
         _twin = "unreadable"
     if _twin is not None:
@@ -4948,9 +5889,13 @@ def snapshot_order_request(request, _sizing_fn=None,
                            "twin field — refused",
             reason_code="order.invalid_request")
     try:
-        _extra14 = (_sizing_fn or _VALIDATE_HELPERS[0])(
+        _extra14 = _helpers16[0](
             request, getattr(request, "volume", None),
             getattr(request, "risk_money", 0.0))
+        if not _extra14 and _sizing_fn is not None:
+            _extra14 = _sizing_fn(
+                request, getattr(request, "volume", None),
+                getattr(request, "risk_money", 0.0))
     except Exception:  # noqa: BLE001 - unreadable shape
         _extra14 = True
     if _extra14:
@@ -5032,17 +5977,49 @@ def snapshot_order_request(request, _sizing_fn=None,
         order_price=raw["order_price"],
         is_scalp=raw["is_scalp"], is_layer=raw["is_layer"],
         structural_stop=raw["structural_stop"])
-    refusal = (_validate_fn or _VALIDATE_ORIG[0])(
-        raw_request)
+    refusal = _valid16(raw_request)
+    if refusal is None and _validate_fn is not None:
+        try:
+            refusal = _validate_fn(raw_request)
+        except Exception:  # noqa: BLE001 - junk judge
+            refusal = OrderResult(
+                False, message="order request unreadable "
+                               "— refused",
+                reason_code="order.invalid_request")
     if refusal is not None:
         return refusal
-    refusal = (_validate_fn or _VALIDATE_ORIG[0])(snap)
+    refusal = _valid16(snap)
+    if refusal is None and _validate_fn is not None:
+        try:
+            refusal = _validate_fn(snap)
+        except Exception:  # noqa: BLE001 - junk judge
+            refusal = OrderResult(
+                False, message="order request unreadable "
+                               "— refused",
+                reason_code="order.invalid_request")
     return refusal if refusal is not None else snap
 
 
 def normalize_order_result(
-        res, _twin_fn=_twin_field, _synonym_fn=_synonym_claims,
-        _stored_fn=_stored_str) -> OrderResult:
+        res, _twin_fn=None, _synonym_fn=None,
+        _stored_fn=None,
+        _captured16=(_exec16_pin_snapshot,
+                     _exec16_pin_restore)) -> OrderResult:
+    """Pin/restore wrapper (exec16b); injected permissive
+    twin/synonym judges can only tighten."""
+    _snap16 = _captured16[0]()
+    try:
+        return _normalize_order_result_inner16(
+            res, _twin_fn, _synonym_fn, _stored_fn)
+    finally:
+        _captured16[1](_snap16)
+
+
+def _normalize_order_result_inner16(
+        res, _twin_fn=None, _synonym_fn=None,
+        _stored_fn=None,
+        _captured16=(_twin_field, _synonym_claims,
+                     _stored_str)) -> OrderResult:
     """Exact OrderResult from whatever the executor returned,
     read once (order6a forged result: ok="false"/1 read as
     success at `if not res.ok`, ok=True with ticket="7001"/NaN
@@ -5063,16 +6040,32 @@ def normalize_order_result(
     # beside the canonical field is ambiguous evidence — the
     # canonical DONE claim booked a clean TAKE while its twin
     # carried the reject.
-    if _twin_fn(res, ("ok", "ticket", "price", "volume",
-                         "message", "retcode", "reason_code",
-                         "bid", "ask")) is not None:
+    _twin_real16, _syn_real16, _stored_real16 = _captured16
+    _twin_fields16 = ("ok", "ticket", "price", "volume",
+                      "message", "retcode", "reason_code",
+                      "bid", "ask")
+    try:
+        _twin16 = _twin_real16(res, _twin_fields16)
+        if _twin16 is None and _twin_fn is not None:
+            _twin16 = _twin_fn(res, _twin_fields16)
+    except Exception:  # noqa: BLE001 - unreadable shape
+        _twin16 = "unreadable"
+    if _twin16 is not None:
         return OrderResult(
             False,
             message="executor result carries a "
                     "respelled twin field — "
                     "outcome unknown, reconcile",
             reason_code="order.result_unreadable")
-    _neg, _pos, _junk = _synonym_fn(res)
+    _neg, _pos, _junk = _syn_real16(res)
+    if _synonym_fn is not None:
+        try:
+            _inj16 = _synonym_fn(res)
+            _neg = _neg or _inj16[0]
+            _pos = _pos or _inj16[1]
+            _junk = _junk or _inj16[2]
+        except Exception:  # noqa: BLE001 - junk judge
+            _junk = True
     try:
         ok = getattr(res, "ok", None)
         # Bare shapes (order8a): no ok claim at all (NS(),
@@ -5102,7 +6095,12 @@ def normalize_order_result(
         _ticket_raw = getattr(res, "ticket", None)
         _price_raw = getattr(res, "price", 0.0)
         _volume_raw = getattr(res, "volume", 0.0)
-        message = _stored_fn(getattr(res, "message", ""))
+        message = _stored_real16(
+            getattr(res, "message", ""))
+        if _stored_fn is not None and _stored_fn(
+                getattr(res, "message", "")) is None \
+                and message:
+            _junk = True
         _retcode_raw = getattr(res, "retcode", None)
         _reason_raw = getattr(res, "reason_code", None)
         _bid_raw = getattr(res, "bid", None)
@@ -5133,7 +6131,7 @@ def normalize_order_result(
             "ticket": lambda: getattr(res, "ticket", None),
             "price": lambda: getattr(res, "price", 0.0),
             "volume": lambda: getattr(res, "volume", 0.0),
-            "message": lambda: _stored_fn(
+            "message": lambda: _stored_real16(
                 getattr(res, "message", "")),
             "retcode": lambda: getattr(res, "retcode", None),
             "reason_code": lambda: getattr(

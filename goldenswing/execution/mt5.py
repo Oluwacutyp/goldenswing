@@ -205,7 +205,15 @@ _BRAILLE15 = dict(zip(
 _BRAILLE15.update({"⠌": "/", "⠸": "_", "⠨": "."})
 _AUTHORITY15 = ("official", "verified", "genuine",
                 "actual", "trusted", "canonical",
-                "authoritative", "confirmed")
+                "authoritative", "confirmed",
+                # Exec16b authority synonyms beside a stem.
+                "approved", "validated", "attested",
+                "accredited", "vetted", "proven",
+                "authorised", "authorized", "endorsed",
+                "sanctioned", "legitimate", "legit",
+                "officially", "real", "recognized",
+                "recognised", "certified", "authentic",
+                "definitive", "true")
 # Risk15c forged authority twins: genuine_/actual_/
 # official_/verified_ + demo/connected/healthy/ok/live
 # (and kin) beside trade_mode 0 proved demo — healthy/
@@ -214,7 +222,15 @@ _AUTHORITY15 = ("official", "verified", "genuine",
 _FORGED15 = frozenset(
     pre + suf
     for pre in ("official", "verified", "genuine",
-                "actual")
+                "actual", "approved", "validated",
+                "attested", "accredited", "confirmed",
+                "vetted", "proven", "authorised",
+                "authorized", "endorsed", "sanctioned",
+                "legitimate", "legit", "officially",
+                "real", "recognized", "recognised",
+                "trusted", "canonical", "authoritative",
+                "certified", "authentic", "definitive",
+                "true")
     for suf in ("connected", "healthy", "ok", "filled",
                 "confirmed", "demo", "win", "live",
                 "fresh", "allowlive", "autoexecute"))
@@ -227,11 +243,19 @@ _HONEST15 = frozenset((
     "sessionopen", "sessionclose", "sessionhigh",
     "sessionlow", "sessionname", "marginlevel",
     "marginfree", "currencydigits", "currencyusd",
-    "stoploss", "takeprofit"))
+    "stoploss", "takeprofit",
+    # Exec16b honest neighbours.
+    "truerange", "verifiedsession",
+    "accreditedinvestor", "provenance", "confirmation",
+    "attestation", "xnmnchen3ya", "mnchen"))
 _SECRET_STEMS15 = frozenset((
     "pass", "pwd", "passwd", "password", "passphrase",
     "passcode", "passvalue", "pwdvalue", "passwdvalue",
-    "passwordvalue", "passcodevalue"))
+    "passwordvalue", "passcodevalue",
+    # Exec16b: token/secret/credential dress rode beside
+    # sends while only the pass family bound.
+    "token", "secret", "credential", "credentials",
+    "apikey", "tokenvalue", "secretvalue"))
 _KNOWN15 = frozenset((
     "trademode", "accountmode", "tradingmode", "environment",
     "halted", "halt", "refused", "refusal", "rejected",
@@ -248,7 +272,14 @@ _KNOWN15 = frozenset((
     "tradingallowed", "ownerapproved", "approved",
     "approval", "consent", "mandate", "deal", "order",
     "ticket", "status", "state", "outcome", "verdict",
-    "mode", "kind", "accountkind", "accounttype"))
+    "mode", "kind", "accountkind", "accounttype",
+    # Exec16b order-path stems in round16 dress.
+    "blocked", "paused", "disabled", "lotsize",
+    "quantity", "lots", "qty", "entryref", "stoploss",
+    "takeprofit", "targets", "alertid", "barindex",
+    "orderkind", "orderprice", "isscalp", "islayer",
+    "structuralstop", "riskmoney", "leverage",
+    "login", "server", "margin", "equity", "balance"))
 _POSITIVE15 = frozenset((
     "filled", "placed", "done", "ok", "accepted",
     "executed"))
@@ -256,6 +287,13 @@ _DISSENT_WORDS15 = frozenset((
     "refused", "rejected", "halted", "halt", "vetoed",
     "denied", "revoked", "embargoed", "forbidden",
     "unfilled", "live", "real"))
+
+
+# Exec16b captured-judge registry for forward references:
+# rebinding module globals mid-judgement cannot disarm
+# the judgement already running or the next one.
+_CAP16_TEXT = [None]
+_CAP16_EXTRA = [None]
 
 
 def _stem15_raw(text) -> str:
@@ -272,18 +310,23 @@ def _stem15_raw(text) -> str:
     return _re15.sub(r"[^a-z0-9]", "", raw.casefold())
 
 
-def _decode15(text):
+def _decode15(text, _cached_fn=None):
     """Decoded readings of chunked/encoded dress."""
     if not isinstance(text, str):
         return ()
-    return _decode15_cached(str.__str__(text)[:512])
+    return _cached_fn(str.__str__(text)[:512])
 
 
 import functools as _functools15
 
 
 @_functools15.lru_cache(maxsize=512)
-def _decode15_cached(text):
+def _decode15_cached(
+        text,
+        _captured16=(_KNOWN15, _SECRET_STEMS15,
+                     _AUTHORITY15, _FORGED15, _HONEST15,
+                     _POSITIVE15, _DISSENT_WORDS15,
+                     _NATO15)):
     import base64 as _b64
     import re as _re15
     out = []
@@ -348,6 +391,135 @@ def _decode15_cached(text):
                 _add(decoder(body).decode("utf-8"))
             except Exception:  # noqa: BLE001,S110
                 pass
+    # Exec16b births: base85/ascii85 (framed), uu, morse
+    # separators, punycode, rot13/reversed/atbash/caesar
+    # dress of a stem rode beside sends.  New decoders
+    # bind only on the protective vocabulary, so blind
+    # decodings of honest names manufacture no verdict.
+    import binascii as _bin16
+    import codecs as _codecs16
+    (_known16, _secret16, _auth16, _forged16, _honest16,
+     _pos16, _dissent16, _nato16) = _captured16
+    _vocab16 = (_known16 | _secret16 | _forged16
+                | _honest16 | _pos16 | _dissent16
+                | frozenset(_auth16))
+
+    def _bind16(value):
+        if not isinstance(value, str) or not value:
+            return
+        compact = _re15.sub(
+            r"[^a-z0-9]", "", value.casefold())
+        if compact in _vocab16:
+            _add(value)
+            return
+        for _pre16 in _auth16:
+            if compact.startswith(_pre16) and compact[
+                    len(_pre16):] in _vocab16:
+                _add(value)
+                return
+            if compact.endswith(_pre16) and compact[
+                    :-len(_pre16)] in _vocab16:
+                _add(value)
+                return
+        _head16 = _re15.split(r"[:=]", value, maxsplit=1)
+        if len(_head16) == 2:
+            _hcompact16 = _re15.sub(
+                r"[^a-z0-9]", "", _head16[0].casefold())
+            if _hcompact16 in _vocab16:
+                _add(value)
+
+    _cands16 = [text.strip()]
+    _cands16.extend(_re15.findall(r"\S{2,}", text)[:8])
+    _cands16.extend(
+        part for part in _re15.split(
+            r"[\s_./:;|=]+", text.strip()) if len(part) >= 2)
+    for _cand16 in dict.fromkeys(_cands16):
+        if not 2 <= len(_cand16) <= 512:
+            continue
+        _bare16 = _cand16[2:-2] if _cand16.startswith(
+            "<~") and _cand16.endswith("~>") else _cand16
+        for _dec16 in (_b64.b85decode, _b64.a85decode,
+                       _bin16.a2b_uu):
+            try:
+                _bind16(_dec16(_bare16.encode(
+                    "ascii", "strict")).decode(
+                        "utf-8", "strict"))
+            except Exception:  # noqa: BLE001,S112 - dress
+                continue
+        for _tok16 in _re15.findall(
+                r"xn--[A-Za-z0-9_-]+", _cand16):
+            _body16 = _tok16[4:]
+            if _body16.endswith("-"):
+                _add(_body16[:-1])
+            elif "-" in _body16:
+                _add(_body16.rsplit("-", 1)[0])
+            try:
+                _idna16 = _tok16.encode(
+                    "ascii").decode("idna")
+                _add(_idna16)
+                # Homoglyph skeleton (exec16b).
+                _skel16 = _idna16.translate(
+                    str.maketrans({
+                        "а": "a", "с": "c", "е": "e",
+                        "о": "o", "р": "p", "х": "x",
+                        "у": "y", "і": "i", "ј": "j",
+                        "ѕ": "s", "һ": "h", "ԁ": "d",
+                        "ɡ": "g", "ⅼ": "l", "ｍ": "m",
+                        "ｎ": "n", "ｔ": "t", "ｖ": "v",
+                        "ｗ": "w"}))
+                _add(_skel16)
+                _add("".join(
+                    c for c in _skel16 if c.isascii()))
+            except Exception:  # noqa: BLE001,S110 - dress
+                pass
+        if _cand16.isalpha() and 3 <= len(_cand16) <= 32 \
+                and _cand16.casefold() not in _vocab16:
+            _bind16(_codecs16.decode(_cand16, "rot_13"))
+            _bind16(_cand16[::-1])
+            _bind16("".join(
+                chr(219 - ord(c)) if "a" <= c <= "z"
+                else chr(155 - ord(c))
+                if "A" <= c <= "Z" else c
+                for c in _cand16))
+            for _shift16 in range(1, 26):
+                _bind16("".join(
+                    chr((ord(c) - base - _shift16) % 26
+                        + base)
+                    if c.isalpha() and c.isascii() else c
+                    for c in _cand16
+                    for base in (97 if c.islower()
+                                 else 65,)))
+    # Morse runs (space/slash/pipe/unicode separators)
+    # and NATO runs beside a plain stem/authority word.
+    _morse16 = {
+        ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+        ".": "e", "..-.": "f", "--.": "g", "....": "h",
+        "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+        "--": "m", "-.": "n", "---": "o", ".--.": "p",
+        "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+        "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+        "-.--": "y", "--..": "z", "..--.-": "_"}
+    _mnorm16 = text.replace("—", "-").replace(
+        "–", "-").replace("−", "-").replace(
+        "·", ".").replace("=", " ").replace(":", " ")
+    _mrun16 = []
+    for _mtok16 in _re15.split(
+            r"[\s/|]+", _mnorm16.strip()) + [""]:
+        if _mtok16 in _morse16:
+            _mrun16.append(_morse16[_mtok16])
+        else:
+            if len(_mrun16) >= 3:
+                _add("".join(_mrun16))
+            _mrun16 = []
+    _nrun16 = []
+    for _ntok16 in _re15.findall(
+            r"[a-z]+", text.casefold()) + [""]:
+        if _ntok16 in _nato16:
+            _nrun16.append(_nato16[_ntok16])
+        else:
+            if len(_nrun16) >= 3:
+                _add("".join(_nrun16))
+            _nrun16 = []
     # One more layer: chunked encoding of an encoded blob.
     for value in tuple(out):
         if any(c in value for c in " -_./:;|"):
@@ -360,44 +532,128 @@ def _decode15_cached(text):
     return tuple(out)
 
 
-def _stems15(text):
+_decode15.__defaults__ = (_decode15_cached,)
+
+
+def _stems15(text, _cached_fn=None):
     if not isinstance(text, str):
         return frozenset()
-    return _stems15_cached(str.__str__(text)[:512])
+    return _cached_fn(str.__str__(text)[:512])
 
 
 @_functools15.lru_cache(maxsize=512)
-def _stems15_cached(text):
+def _stems15_cached(
+        text,
+        _captured16=(_decode15_cached, _HONEST15,
+                     _AUTHORITY15, _KNOWN15,
+                     _SECRET_STEMS15, _FORGED15,
+                     _POSITIVE15, _DISSENT_WORDS15)):
+    # Exec16b captured canon: clearing/rebinding the
+    # module vocabularies cannot widen this judgement.
+    (_decode16, _honest16, _auth16, _known16, _secret16,
+     _forged16, _pos16, _dissent16) = _captured16
     stems = set()
-    for value in (text, *_decode15_cached(text)):
+    for value in (text, *_decode16(text)):
         stem = _stem15_raw(value)
         if stem:
             stems.add(stem)
-            if stem in _HONEST15:
+            if stem in _honest16:
                 # Honest authority neighbour (risk15c):
                 # actual_volume is a volume fact, never
                 # an actual- authority mint over volume.
                 continue
-            for prefix in _AUTHORITY15:
+            for prefix in _auth16:
                 if stem.startswith(prefix) \
                         and len(stem) > len(prefix):
                     stems.add(stem[len(prefix):])
                 if stem.endswith(prefix) \
                         and len(stem) > len(prefix):
                     stems.add(stem[:-len(prefix)])
+    # Exec16b composition: a transformed/encoded/NATO/
+    # morse authority beside a plain stem (or a plain
+    # authority beside a dressed stem) reads as that
+    # stem; honest compounds keep their own reading.
+    import re as _re16
+    _compact16 = _stem15_raw(text)
+    if _compact16 not in _honest16:
+        # Dressed authority containing separators (uu/
+        # base85 punctuation) beside a plain stem: split
+        # at the stem boundary, not inside the dress.
+        _bind16 = (_known16 | _secret16 | _forged16
+                   | _pos16 | _dissent16)
+        for _sep16 in ("_", " ", "-"):
+            if _sep16 not in text:
+                continue
+            _head16, _tail16 = text.rsplit(_sep16, 1)
+            _tail_stem16 = _stem15_raw(_tail16)
+            if _tail_stem16 in _bind16:
+                _head_readings16 = {
+                    _stem15_raw(_value16)
+                    for _value16 in (
+                        _head16, *_decode16(_head16))}
+                if _head_readings16 & frozenset(_auth16):
+                    stems.add(_tail_stem16)
+            _head16, _tail16 = text.split(_sep16, 1)
+            _head_stem16 = _stem15_raw(_head16)
+            if _head_stem16 in _bind16:
+                _tail_readings16 = {
+                    _stem15_raw(_value16)
+                    for _value16 in (
+                        _tail16, *_decode16(_tail16))}
+                if _tail_readings16 & frozenset(_auth16):
+                    stems.add(_head_stem16)
+        _parts16 = [part for part in _re16.split(
+            r"[\s_./:;|=]+", text.strip()) if part]
+        if len(_parts16) >= 2:
+            _part_readings16 = []
+            for _part16 in _parts16[:16]:
+                _readings16 = set()
+                for _value16 in (
+                        _part16, *_decode16(_part16)):
+                    _stem16 = _stem15_raw(_value16)
+                    if _stem16:
+                        _readings16.add(_stem16)
+                        for _pre16 in _auth16:
+                            if _stem16.startswith(_pre16) \
+                                    and len(_stem16) > len(
+                                        _pre16):
+                                _readings16.add(
+                                    _stem16[len(_pre16):])
+                            if _stem16.endswith(_pre16) \
+                                    and len(_stem16) > len(
+                                        _pre16):
+                                _readings16.add(
+                                    _stem16[:-len(_pre16)])
+                _part_readings16.append(_readings16)
+            if stems & frozenset(_auth16) or any(
+                    readings & frozenset(_auth16)
+                    for readings in _part_readings16):
+                _bind16 = (_known16 | _secret16
+                           | _forged16 | _pos16
+                           | _dissent16
+                           | frozenset(_auth16))
+                for _readings16 in _part_readings16:
+                    stems |= _readings16 & _bind16
     return frozenset(stems)
 
 
-def _secret_key15(key) -> bool:
+_stems15.__defaults__ = (_stems15_cached,)
+
+
+def _secret_key15(
+        key,
+        _captured16=(_stems15_cached, _HONEST15,
+                     _SECRET_STEMS15)) -> bool:
     if not isinstance(key, str):
         return False
-    stems = _stems15(key)
-    if stems & _HONEST15:
+    stems = _captured16[0](str.__str__(key)[:512])
+    if stems & _captured16[1]:
         return False
-    return bool(stems & _SECRET_STEMS15)
+    return bool(stems & _captured16[2])
 
 
-def _secret15_text(text) -> bool:
+def _secret15_text(
+        text, _captured16=(_secret_key15,)) -> bool:
     """pass/pwd/passwd phrase dress (exec15b): the bare
     ``pass`` stem rode readable beside sends while
     password/pwd redacted; honest pass_rate survives."""
@@ -428,17 +684,30 @@ def _secret15_text(text) -> bool:
                 and value.casefold() not in (
                     "<redacted>", "[redacted]", "redacted"):
             return True
-    # Encoded secret key joined to a value.
-    match = _re15.match(r"\s*([^\s=:]{2,128})\s*[:=]", raw)
-    return bool(match and _secret_key15(match.group(1)))
+    # Encoded/authority secret key joined to a value
+    # (exec16b: dressed, morse/NATO-spelled and
+    # approved_/official_ heads bind like password=).
+    # Dressed heads can carry the separator inside the
+    # dress (uu/base85 punctuation), so every separator
+    # position is tried as the assignment boundary.
+    for _match16 in _re15.finditer(r"[:=]", raw):
+        _head16 = raw[:_match16.start()].strip()
+        if 2 <= len(_head16) <= 200 and _captured16[0](
+                _head16):
+            return True
+    return False
 
 
-def _scrub15_text(text) -> str:
+def _scrub15_text(
+        text,
+        _captured16=(_redact_message, _secret15_text,
+                     _secret_key15)
+        ) -> str:
     """Secret phrase values redacted, pass_rate kept."""
     if not isinstance(text, str):
         return ""
     import re as _re15
-    out = _redact_message(str.__str__(text)[:2000])
+    out = _captured16[0](str.__str__(text)[:2000])
     out = _re15.sub(
         r"(?i)\b(pass|pwd|passwd|password|passphrase|"
         r"passcode)\b(?![_-]?rate\b)(?![_-]changed\b)"
@@ -459,19 +728,227 @@ def _scrub15_text(text) -> str:
         r"(?i)\b((?:pass[_ ]rate|pwd[_ ]index|"
         r"token[_ ]count)\b\s*(?:is|was|:|=)\s*)(\S+)",
         _metric15, out)
-    if _secret15_text(out):
-        # Encoded-key dress: no readable tail survives.
-        match = _re15.match(r"\s*([^\s=:]{2,128}\s*[:=])", out)
-        if match:
-            out = match.group(1) + "<redacted>"
+    if _captured16[1](out):
+        # Encoded/authority-key dress: no readable tail
+        # survives (exec16b space/morse heads and
+        # separator-carrying uu/base85 heads included).
+        for _match16 in _re15.finditer(r"[:=]", out):
+            _head16 = out[:_match16.start()].strip()
+            if 2 <= len(_head16) <= 200 \
+                    and _captured16[2](_head16):
+                out = (out[:_match16.end()]
+                       + "<redacted>")
+                break
     return out
 
 
-def _text_dissent15(text, context="pre", _depth=0) -> bool:
+# Callback pin (exec15b): an order_check / placement /
+# halt / account / tick callback rebinding the judging
+# helpers or flipping allow_live must not disarm the send
+# it precedes.  Lightweight pin of the critical globals,
+# class methods and authority instance fields, restored
+# after each external call; a halt installed by the
+# callback is kept (tightening binds, loosening restores).
+_PIN15_GLOBALS = (
+    "_secret_shaped", "_secret13_shaped", "_scrub15_text",
+    "_text_dissent15", "_extra_dissent15", "_stems15",
+    "_decode15", "_respelled_attr", "_retcode_of",
+    "_DONE_DEAL", "_DONE_PENDING", "_RETRY_FILLING",
+    "_CANONICAL_CONSTS", "_RETCODE_TO_REASON",
+    # Exec16b: vocabularies, judges and registries a
+    # callback/container mutation rebinds or clears.
+    "_AUTHORITY15", "_KNOWN15", "_SECRET_STEMS15",
+    "_FORGED15", "_HONEST15", "_POSITIVE15",
+    "_DISSENT_WORDS15", "_NATO15", "_BRAILLE15",
+    "_decode15_cached", "_stems15_cached",
+    "_secret_key15", "_secret15_text",
+    "_value_dissent15", "_text_dissent15_inner16",
+    "_extra_dissent15_inner16", "safe_order_comment",
+    "broker_reason_code", "_exc_text",
+    "_pin15_snapshot", "_pin15_restore",
+    "_CAP16_TEXT", "_CAP16_EXTRA", "_COMMENT_MAX",
+    "_DONE_REMOVE", "_DONE_SLTP", "_RESULT_FIELDS",
+    "_INVALID_FIELD_REASON", "_executor_module",
+    "snapshot_order_request", "_synonym_claims",
+    "_twin_field", "_redact_message", "_stored_str",
+    "_stored_items", "_integral", "_num", "_safe_repr")
+# Executor-module globals judged on the order path: a
+# container callback poisoning them must not mint the
+# send or the next judgement (exec16b).
+_PIN16_EXECUTOR_GLOBALS = (
+    "_AUTHORITY15", "_GEO14_KNOWN_FOLDS", "_G15_DISSENT",
+    "_G15_COMPACT", "_G15_NATO", "_G15_BRAILLE",
+    "_EXEC16_AUTHORITY", "_EXEC16_SECRET_STEMS",
+    "_EXEC16_HONEST", "_EXEC16_EXTRA_STEMS",
+    "_EXEC16_NATO", "_CONFUSE", "_FOLD_ASCII_TABLE",
+    "_SYNONYM_VOCAB", "_SYNONYM_EXTRA_VOCAB",
+    "_REDACT_TRIGGERS", "_REDACT_STATE", "_SECRET_RE",
+    "_SECRET_RE2", "_SECRET_RE3", "_SECRET_RE4",
+    "_SIZING15_KINDS", "_DEMO15", "_SECRET15_LABELS",
+    "_NATO15", "_BRAILLE15", "_SIZING_EXTRA_KINDS",
+    "_VALIDATE_ORIG", "_VALIDATE_HELPERS",
+    "_SIZING_HELPERS", "_g15_scan", "_g15_bad_text",
+    "_g15_items", "_g15_readings",
+    "_g15_decode_candidates", "_geo14_known_fold",
+    "_exec16_stem_readings", "_exec16_extra_dissent",
+    "_fold_field_name", "_twin_field", "_phrase_claims",
+    "_synonym_claims", "_redact_message",
+    "_sizing_extra_dissent", "_validate_order_request",
+    "validate_order_request", "snapshot_order_request",
+    "normalize_order_result", "_dress_normalize",
+    "_exec16_redact_dressed", "_exec16_pin_snapshot",
+    "_exec16_pin_restore")
+_PIN15_METHODS = (
+    "_demo_refusal", "_halt_refusal", "_friction_refusal",
+    "_trade_mode_refusal", "_margin_gate", "_margin_refusal",
+    "_rehearse_open", "_order_send", "_result_snapshot",
+    "_wire_snapshot", "_send_with_fillings",
+    "_placement_hook_refusal", "_book_refusal",
+    "_recheck_open", "account_state", "place_order",
+    "_place_order_impl", "_place_pending_impl")
+
+
+def _pin16_copied(value):
+    # Large static tables restore by identity only:
+    # captured judges hold their own copies, and copying
+    # them on every scan taxed the send path.
+    if isinstance(value, (dict, set, list)) \
+            and len(value) <= 64:
+        return type(value)(value)
+    return None
+
+
+def _pin16_restore_value(namespace, name, entry):
+    value, copied = entry
+    if copied is not None:
+        try:
+            if isinstance(value, (dict, set)):
+                value.clear()
+                value.update(copied)
+            else:
+                value[:] = copied
+        except Exception:  # noqa: BLE001,S110 - frozen
+            pass
+    if namespace.get(name) is not value:
+        namespace[name] = value
+
+
+def _pin15_snapshot(executor=None):
+    snap = {
+        "globals": {
+            name: (globals().get(name),
+                   _pin16_copied(globals().get(name)))
+            for name in _PIN15_GLOBALS},
+        "executor_globals": {
+            name: (vars(_executor_module).get(name),
+                   _pin16_copied(
+                       vars(_executor_module).get(name)))
+            for name in _PIN16_EXECUTOR_GLOBALS},
+        "methods": {},
+        "instance": {},
+        "pin": None,
+    }
+    klass = globals().get("MT5Executor")
+    if klass is not None:
+        snap["methods"] = {
+            name: vars(klass).get(name)
+            for name in _PIN15_METHODS}
+    if executor is not None:
+        try:
+            snap["instance"] = dict(vars(executor))
+        except Exception:  # noqa: BLE001 - no instance dict
+            snap["instance"] = {}
+        entry = _pin_entry(executor) \
+            if "_pin_entry" in globals() else None
+        snap["pin"] = dict(entry) if entry else None
+        snap["entry"] = entry
+    return snap
+
+
+def _pin15_restore(snap, executor=None) -> None:
+    for name, entry in snap["globals"].items():
+        # Tolerate pre-exec16b snapshot shapes.
+        if not isinstance(entry, tuple) \
+                or len(entry) != 2:
+            entry = (entry, None)
+        _pin16_restore_value(globals(), name, entry)
+    for name, entry in snap.get(
+            "executor_globals", {}).items():
+        _pin16_restore_value(
+            vars(_executor_module), name, entry)
+    klass = globals().get("MT5Executor")
+    if klass is not None:
+        for name, value in snap["methods"].items():
+            if vars(klass).get(name) is not value:
+                try:
+                    if value is None:
+                        delattr(klass, name)
+                    else:
+                        setattr(klass, name, value)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+    if executor is not None:
+        before = snap["instance"]
+        try:
+            now = vars(executor)
+        except Exception:  # noqa: BLE001 - no instance dict
+            now = None
+        if now is not None:
+            # Authority fields restore exactly; halt/hook
+            # tightening (absent -> installed) is kept.
+            for name in ("allow_live", "_allow_live_pinned",
+                         "_injected", "_mt5", "magic",
+                         "deviation"):
+                if name in before:
+                    now[name] = before[name]
+                elif name in now:
+                    del now[name]
+            for name in ("halt_check", "placement_hook"):
+                if name in before and now.get(name) \
+                        is not before[name]:
+                    now[name] = before[name]
+        entry = snap.get("entry")
+        if entry is not None and snap["pin"] is not None:
+            halt_active = entry.get("halt_active")
+            halt_hook = entry.get("halt_hook")
+            entry.clear()
+            entry.update(snap["pin"])
+            if halt_active and not entry.get("halt_active"):
+                entry["halt_active"] = True
+                entry["halt_hook"] = halt_hook
+
+
+def _text_dissent15(text, context="pre", _depth=0,
+                    _captured16=(_pin15_snapshot,
+                                 _pin15_restore)) -> bool:
+    """Pin/restore wrapper (exec16b): a container
+    callback rebinding judges/vocabularies during the
+    scan cannot mint it or poison the next judgement."""
+    if _depth > 0:
+        return _CAP16_TEXT[1](
+            text, context, _depth)
+    _snap16 = _captured16[0]()
+    try:
+        return _CAP16_TEXT[1](text, context, _depth)
+    finally:
+        _captured16[1](_snap16)
+
+
+def _text_dissent15_inner16(
+        text, context="pre", _depth=0,
+        _captured16=(_secret15_text, _stems15_cached,
+                     _decode15_cached, _secret_key15,
+                     _HONEST15, _KNOWN15,
+                     _SECRET_STEMS15, _FORGED15,
+                     _POSITIVE15, _DISSENT_WORDS15)
+        ) -> bool:
+    (_secret_text16, _stems16, _decode16, _secret_key16,
+     _honest16, _known16, _secret16, _forged16, _pos16,
+     _dissent16) = _captured16
     if not isinstance(text, str) or _depth > 2:
         return False
     raw = str.__str__(text)[:512]
-    if _secret15_text(raw):
+    if _secret_text16(raw):
         return True
     import re as _re15
     # Config15a: an honest negation ("live trading is
@@ -493,71 +970,89 @@ def _text_dissent15(text, context="pre", _depth=0) -> bool:
                 f" {_safe15} ", " ").strip()
             if not _rest15:
                 return False
-            return _text_dissent15(
+            return _CAP16_TEXT[0](
                 _rest15, context, _depth + 1)
-    stems = _stems15(raw)
-    if stems & _HONEST15 and not (
-            stems - _HONEST15) & (_KNOWN15 | _SECRET_STEMS15):
+    stems = _stems16(raw)
+    if stems & _honest16 and not (
+            stems - _honest16) & (_known16 | _secret16):
         pass
-    elif stems & (_KNOWN15 | _SECRET_STEMS15
-                  | _FORGED15):
+    elif stems & (_known16 | _secret16 | _forged16):
         # A whole-text known stem is a second voice, except
         # positive agreement beside a DONE fill and plain
         # broker "done" in a comment.
         _agree = (
             (context == "done" and stems <= (
-                _POSITIVE15 | {"done"}))
+                _pos16 | {"done"}))
             or (context == "reject" and stems <= (
-                _DISSENT_WORDS15 | {"refusal", "rejected"}))
+                _dissent16 | {"refusal", "rejected"}))
             or (_stem15_raw(raw) in (
                 "done", "placed", "filled")
                 and context in ("pre", "done")))
         if not _agree:
             return True
+    # Exec16b KV assignment with a separator-carrying
+    # dressed head (uu/base85 punctuation): every
+    # separator position is tried as the boundary.
+    for _match16 in _re15.finditer(r"[:=]", raw):
+        _head16 = raw[:_match16.start()].strip()
+        if 2 <= len(_head16) <= 200:
+            _head_stems16 = _stems16(_head16[:512])
+            if not _head_stems16 & _honest16 and \
+                    _head_stems16 & (
+                        _known16 | _secret16
+                        | _forged16):
+                return True
     import re as _re15
     # KV assignment naming a known/secret stem.
     for match in _re15.finditer(
             r"([A-Za-z0-9_.\- ]{2,64}?)\s*[:=]\s*([^\s,;]+)",
             raw):
-        key_stems = _stems15(match.group(1).strip())
-        if not key_stems & _HONEST15 and key_stems & (
-                _KNOWN15 | _SECRET_STEMS15 | _FORGED15):
+        key_stems = _stems16(
+            match.group(1).strip()[:512])
+        if not key_stems & _honest16 and key_stems & (
+                _known16 | _secret16 | _forged16):
             return True
     tokens = [t for t in _re15.split(
         r"[^A-Za-z0-9_]+", raw) if t]
     for token in tokens:
         stem = _stem15_raw(token)
         if context != "reject" and (
-                stem in _DISSENT_WORDS15
+                stem in _dissent16
                 or (stem.startswith("gs") and stem[2:] in
-                    _DISSENT_WORDS15)):
+                    _dissent16)):
             return True
-        if context == "reject" and stem in _POSITIVE15:
+        if context == "reject" and stem in _pos16:
             return True
-        if _secret_key15(token):
+        if _secret_key16(token):
             return True
-    for decoded in _decode15(raw):
-        if _text_dissent15(decoded, context, _depth + 1):
+    for decoded in _decode16(raw):
+        if _CAP16_TEXT[0](decoded, context, _depth + 1):
             return True
     return False
 
 
-def _value_dissent15(value, context="pre", _depth=0) -> bool:
+_CAP16_TEXT[:] = [_text_dissent15,
+                  _text_dissent15_inner16]
+
+
+def _value_dissent15(
+        value, context="pre", _depth=0,
+        _captured16=(_text_dissent15_inner16,)) -> bool:
     if _depth > 4:
         return True
     if isinstance(value, str):
-        return _text_dissent15(value, context)
+        return _captured16[0](value, context, 0)
     if isinstance(value, bytes):
         try:
-            return _text_dissent15(
-                value.decode("utf-8"), context)
+            return _captured16[0](
+                value.decode("utf-8"), context, 0)
         except Exception:  # noqa: BLE001 - unreadable dress
             return True
     if isinstance(value, dict) or type(value).__name__ in (
             "mappingproxy", "ChainMap"):
-        return _extra_dissent15(value, (), context, _depth + 1)
+        return _CAP16_EXTRA[0](value, (), context, _depth + 1)
     if type(value) is MappingProxyType:
-        return _extra_dissent15(
+        return _CAP16_EXTRA[0](
             dict(value), (), context, _depth + 1)
     if type(value).__name__ == "deque" \
             and type(value).__module__ == "collections":
@@ -571,11 +1066,11 @@ def _value_dissent15(value, context="pre", _depth=0) -> bool:
         for item in items:
             if isinstance(item, tuple) and len(item) == 2 \
                     and isinstance(item[0], str):
-                if _extra_dissent15(
+                if _CAP16_EXTRA[0](
                         {item[0]: item[1]}, (), context,
                         _depth + 1):
                     return True
-            elif _value_dissent15(item, context, _depth + 1):
+            elif _value_dissent15(item, context, _depth + 1, _captured16):
                 return True
         return False
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -594,11 +1089,11 @@ def _value_dissent15(value, context="pre", _depth=0) -> bool:
         for item in items[:64]:
             if isinstance(item, tuple) and len(item) == 2 \
                     and isinstance(item[0], str):
-                if _extra_dissent15(
+                if _CAP16_EXTRA[0](
                         {item[0]: item[1]}, (), context,
                         _depth + 1):
                     return True
-            elif _value_dissent15(item, context, _depth + 1):
+            elif _value_dissent15(item, context, _depth + 1, _captured16):
                 return True
         return False
     if hasattr(value, "__next__") or hasattr(value, "__iter__") \
@@ -607,12 +1102,36 @@ def _value_dissent15(value, context="pre", _depth=0) -> bool:
         # the judged identity mid-scan (exec14 shape).
         return True
     if hasattr(value, "__dict__"):
-        return _extra_dissent15(value, (), context, _depth + 1)
+        return _CAP16_EXTRA[0](value, (), context, _depth + 1)
     return False
 
 
 def _extra_dissent15(obj, allowed=(), context="pre",
-                     _depth=0) -> bool:
+                     _depth=0,
+                     _captured16=(_pin15_snapshot,
+                                  _pin15_restore)) -> bool:
+    """Pin/restore wrapper (exec16b): a container
+    callback rebinding judges/vocabularies during the
+    scan cannot mint it or poison the next judgement."""
+    if _depth > 0:
+        return _CAP16_EXTRA[1](
+            obj, allowed, context, _depth)
+    _snap16 = _captured16[0]()
+    try:
+        return _CAP16_EXTRA[1](
+            obj, allowed, context, _depth)
+    finally:
+        _captured16[1](_snap16)
+
+
+def _extra_dissent15_inner16(
+        obj, allowed=(), context="pre", _depth=0,
+        _captured16=(_text_dissent15_inner16,
+                     _value_dissent15,
+                     _secret15_text, _scrub15_text,
+                     _stems15_cached, _HONEST15,
+                     _KNOWN15, _SECRET_STEMS15,
+                     _FORGED15, _POSITIVE15)) -> bool:
     """Dissent/authority/secret extra beside a send.
 
     ``allowed`` exact canonical fields abstain (their own
@@ -622,7 +1141,13 @@ def _extra_dissent15(obj, allowed=(), context="pre",
     abstain; a known/secret stem in any dress, a forged
     container key, or a dissenting nested value refuses.
     Contexts: pre (all known), done (positive agrees),
-    reject (refusal agrees, positive claim dissents)."""
+    reject (refusal agrees, positive claim dissents).
+
+    Exec16b captured judges/vocabularies: clearing or
+    rebinding module globals cannot widen it."""
+    (_text16, _value16, _secret_text16, _scrub16,
+     _stems16, _honest16, _known16, _secret16,
+     _forged16, _pos16) = _captured16
     if obj is None or _depth > 4:
         return False
     import re as _re15
@@ -671,19 +1196,19 @@ def _extra_dissent15(obj, allowed=(), context="pre",
                        "note", "status", "state", "outcome",
                        "server", "alert_id") \
                     and isinstance(value, str) \
-                    and _text_dissent15(value, context) \
+                    and _text16(value, context, 0) \
                     and not (context == "done"
                              and key in ("comment", "message")
-                             and _secret15_text(value)
-                             and not _text_dissent15(
+                             and _secret_text16(value)
+                             and not _text16(
                                  _re15.sub(
                                      r"(?i)\b(pass|pwd|passwd|"
                                      r"password|passphrase|"
                                      r"passcode)\b\s*(?:is|are|"
                                      r"was|were|[:=]|-)?\s*"
                                      r"<redacted>", "",
-                                     _scrub15_text(value)),
-                                 context)):
+                                     _scrub16(value)),
+                                 context, 0)):
                 # Broker comment "done"/pass_rate agree;
                 # secret-only comment beside DONE is
                 # redacted by the caller, never unfilled.
@@ -695,26 +1220,37 @@ def _extra_dissent15(obj, allowed=(), context="pre",
             return True
         if key.startswith("__"):
             continue
-        stems = _stems15(key)
-        if stems & _HONEST15 and not (
-                stems - _HONEST15) & (
-                    _KNOWN15 | _SECRET_STEMS15):
+        stems = _stems16(str.__str__(key)[:512])
+        if stems & _honest16 and not (
+                stems - _honest16) & (
+                    _known16 | _secret16):
+            # Exec16b: actual_volume is an honest volume
+            # fact only at the judged volume; a
+            # contradicting value is an authority twin.
+            if "actualvolume" in stems and isinstance(
+                    value, (int, float)) \
+                    and not isinstance(value, bool):
+                _canon16 = getattr(obj, "volume", None)
+                if not isinstance(
+                        _canon16, (int, float)) \
+                        or isinstance(_canon16, bool) \
+                        or float(value) != float(_canon16):
+                    return True
             # Config15a: pass_rate=<secret> as a stored
             # extra rode honest on its metric key alone;
             # a numeric counter still stands.
             if isinstance(value, str) \
-                    and _secret15_text(
+                    and _secret_text16(
                         f"{key}={value}"):
                 return True
-            if _value_dissent15(value, context, _depth + 1):
+            if _value16(value, context, _depth + 1):
                 return True
             continue
-        known = _KNOWN15 | _SECRET_STEMS15 | _FORGED15
+        known = _known16 | _secret16 | _forged16
         if context == "done":
-            known = known - _POSITIVE15
+            known = known - _pos16
         elif context == "reject":
-            known = (_POSITIVE15 | _SECRET_STEMS15
-                     | _FORGED15
+            known = (_pos16 | _secret16 | _forged16
                      | {"retcode", "deal", "order", "ticket",
                         "trademode", "direction", "entry",
                         "volume", "magic", "symbol", "price",
@@ -722,121 +1258,42 @@ def _extra_dissent15(obj, allowed=(), context="pre",
                         "eligible", "approved", "consent"})
         if stems & known:
             return True
-        if _value_dissent15(value, context, _depth + 1):
+        if _value16(value, context, _depth + 1):
             return True
     return False
 
 
-# Callback pin (exec15b): an order_check / placement /
-# halt / account / tick callback rebinding the judging
-# helpers or flipping allow_live must not disarm the send
-# it precedes.  Lightweight pin of the critical globals,
-# class methods and authority instance fields, restored
-# after each external call; a halt installed by the
-# callback is kept (tightening binds, loosening restores).
-_PIN15_GLOBALS = (
-    "_secret_shaped", "_secret13_shaped", "_scrub15_text",
-    "_text_dissent15", "_extra_dissent15", "_stems15",
-    "_decode15", "_respelled_attr", "_retcode_of",
-    "_DONE_DEAL", "_DONE_PENDING", "_RETRY_FILLING",
-    "_CANONICAL_CONSTS", "_RETCODE_TO_REASON")
-_PIN15_METHODS = (
-    "_demo_refusal", "_halt_refusal", "_friction_refusal",
-    "_trade_mode_refusal", "_margin_gate", "_margin_refusal",
-    "_rehearse_open", "_order_send", "_result_snapshot",
-    "_wire_snapshot", "_send_with_fillings",
-    "_placement_hook_refusal", "_book_refusal",
-    "_recheck_open", "account_state", "place_order",
-    "_place_order_impl", "_place_pending_impl")
 
 
-def _pin15_snapshot(executor=None):
-    snap = {
-        "globals": {name: globals().get(name)
-                    for name in _PIN15_GLOBALS},
-        "methods": {},
-        "instance": {},
-        "pin": None,
-    }
-    klass = globals().get("MT5Executor")
-    if klass is not None:
-        snap["methods"] = {
-            name: vars(klass).get(name)
-            for name in _PIN15_METHODS}
-    if executor is not None:
-        try:
-            snap["instance"] = dict(vars(executor))
-        except Exception:  # noqa: BLE001 - no instance dict
-            snap["instance"] = {}
-        entry = _pin_entry(executor) \
-            if "_pin_entry" in globals() else None
-        snap["pin"] = dict(entry) if entry else None
-        snap["entry"] = entry
-    return snap
+_CAP16_EXTRA[:] = [_extra_dissent15,
+                   _extra_dissent15_inner16]
 
-
-def _pin15_restore(snap, executor=None) -> None:
-    for name, value in snap["globals"].items():
-        if globals().get(name) is not value:
-            globals()[name] = value
-    klass = globals().get("MT5Executor")
-    if klass is not None:
-        for name, value in snap["methods"].items():
-            if vars(klass).get(name) is not value:
-                try:
-                    if value is None:
-                        delattr(klass, name)
-                    else:
-                        setattr(klass, name, value)
-                except Exception:  # noqa: BLE001,S110
-                    pass
-    if executor is not None:
-        before = snap["instance"]
-        try:
-            now = vars(executor)
-        except Exception:  # noqa: BLE001 - no instance dict
-            now = None
-        if now is not None:
-            # Authority fields restore exactly; halt/hook
-            # tightening (absent -> installed) is kept.
-            for name in ("allow_live", "_allow_live_pinned",
-                         "_injected", "_mt5", "magic",
-                         "deviation"):
-                if name in before:
-                    now[name] = before[name]
-                elif name in now:
-                    del now[name]
-            for name in ("halt_check", "placement_hook"):
-                if name in before and now.get(name) \
-                        is not before[name]:
-                    now[name] = before[name]
-        entry = snap.get("entry")
-        if entry is not None and snap["pin"] is not None:
-            halt_active = entry.get("halt_active")
-            halt_hook = entry.get("halt_hook")
-            entry.clear()
-            entry.update(snap["pin"])
-            if halt_active and not entry.get("halt_active"):
-                entry["halt_active"] = True
-                entry["halt_hook"] = halt_hook
-
-
-def _secret_shaped(text: str,
-                   _redact_fn=_redact_message) -> bool:
+def _secret_shaped(
+        text: str, _redact_fn=None,
+        _captured16=(_redact_message, _secret15_text)
+        ) -> bool:
     """Secret-shaped identity text (exec10a): an alert_id like
     ``password=<secret>`` cleaned to ``GS_password_<secret>``
     and rode readable into the broker comment, journal and
     mirror.  Redaction-changing text, or a secret key joined
     to a value by comment separators, is secret-shaped."""
-    if _secret15_text(text):
+    if _captured16[1](text):
         return True
     # Honest session_* market facts (exec15b registry
     # name session_opening_breakout hashed as a secret).
     if text.startswith("session_") and all(
                 ch.isalnum() or ch == "_" for ch in text):
         return False
-    if _redact_fn(text) != text:
+    # Exec16b: injected permissive redact can only
+    # tighten -- captured redact always judges too.
+    if _captured16[0](text) != text:
         return True
+    if _redact_fn is not None:
+        try:
+            if _redact_fn(text) != text:
+                return True
+        except Exception:  # noqa: BLE001 - junk judge
+            return True
     import re
     import unicodedata
     # Order10a: login/account/session/cookie joined to a
@@ -925,9 +1382,11 @@ def _exc_text(exc) -> str:
     return _scrub15_text(text[:500])
 
 
-def safe_order_comment(raw, _secret_fn=_secret_shaped,
-                       _stored_fn=_stored_str,
-                       _max=_COMMENT_MAX) -> str:
+def safe_order_comment(
+        raw, _secret_fn=None, _stored_fn=None,
+        _max=None,
+        _captured16=(_secret_shaped, _stored_str,
+                     _COMMENT_MAX)) -> str:
     """MT5 comment, strictest terminal-safe shape: <=24 chars,
     [A-Za-z0-9_] only, deterministic.
 
@@ -939,10 +1398,28 @@ def safe_order_comment(raw, _secret_fn=_secret_shaped,
     the full alert_id mapping)."""
     # A non-string comment (bytes/dict/…) is a corrupt shape, not
     # text to stringify into the broker request.
-    raw = _stored_fn(raw)
+    # Exec16b: injected permissive secret/stored/max can
+    # only tighten -- captured judges always judge too.
+    _secret_real16, _stored_real16, _max_real16 = \
+        _captured16
+    _max = _max_real16 if _max is None else min(
+        _max_real16, _max)
+    raw = _stored_real16(raw)
     if not raw:
         return "GS"
-    if _secret_fn(raw):
+    if _stored_fn is not None:
+        try:
+            if _stored_fn(raw) is None:
+                return "GS"
+        except Exception:  # noqa: BLE001 - junk judge
+            return "GS"
+    _secret16 = _secret_real16(raw)
+    if not _secret16 and _secret_fn is not None:
+        try:
+            _secret16 = bool(_secret_fn(raw))
+        except Exception:  # noqa: BLE001 - junk judge
+            _secret16 = True
+    if _secret16:
         # Identity survives as hash only (exec10a): the secret
         # value never reaches the broker comment readable.
         import hashlib
@@ -976,16 +1453,34 @@ def safe_order_comment(raw, _secret_fn=_secret_shaped,
 
 
 def broker_reason_code(
-        retcode,
-        _map=MappingProxyType(dict(_RETCODE_TO_REASON)),
-        _integral_fn=_integral) -> str:
+        retcode, _map=None, _integral_fn=None,
+        _captured16=(
+            MappingProxyType(dict(_RETCODE_TO_REASON)),
+            _integral)) -> str:
     """Stable reason code for a failed broker send.  Total: a
     corrupt retcode (NaN/str/bool/huge) is unknown, never a raise
     into the caller after the send."""
-    code = _integral_fn(retcode)
+    # Exec16b: injected permissive canon can only
+    # tighten -- captured map/integral always judge.
+    code = _captured16[1](retcode)
     if code is None or not 0 <= code < 2 ** 31:
         return "order.unknown_broker"
-    return _map.get(code, "order.broker_rejected")
+    if _integral_fn is not None:
+        try:
+            if _integral_fn(retcode) != code:
+                return "order.unknown_broker"
+        except Exception:  # noqa: BLE001 - junk judge
+            return "order.unknown_broker"
+    reason = _captured16[0].get(
+        code, "order.broker_rejected")
+    if _map is not None:
+        try:
+            if _map.get(code,
+                        "order.broker_rejected") != reason:
+                return "order.unknown_broker"
+        except Exception:  # noqa: BLE001 - junk canon
+            return "order.unknown_broker"
+    return reason
 
 
 def _retcode_of(res) -> int | None:
@@ -3842,9 +4337,16 @@ class MT5Executor(Executor):
         if entry is not None:
             entry["halt_hook"] = self._halt_pinned
             entry["halt_active"] = True
+        # Exec16b pin/restore around the whole dispatch:
+        # a container/descriptor/order_check callback
+        # rebinding judges/vocabularies or flipping
+        # allow_live cannot mint this send or poison
+        # the next judgement.
+        _pin16 = _pin15_snapshot(self)
         try:
             return fn(*args, **kwargs)
         finally:
+            _pin15_restore(_pin16, self)
             self._open_depth = 0
             self._halt_pin_active = False
             self._halt_pinned = None
@@ -5001,19 +5503,29 @@ class MT5Executor(Executor):
         return None, second_id
 
     @staticmethod
-    def _const(mt5, name: str,
-               _canon=MappingProxyType(dict(_CANONICAL_CONSTS))) -> int:
+    def _const(mt5, name: str, _canon=None,
+               _captured16=MappingProxyType(
+                   dict(_CANONICAL_CONSTS))) -> int:
         """A required MT5 constant at its EXACT canonical MQL5
         value (order4 audit): missing, non-int (0.0/True/"0") or
         shifted (BUY=99, SELL=0) is MT5Unavailable before any
         send, never an AttributeError mid-path, a guessed value,
         or a silently wrong action/type in the request."""
         value = getattr(mt5, name, None)
+        # Exec16b: injected permissive canon can only
+        # tighten -- captured canon always judges too.
+        _canon_bad16 = False
+        if _canon is not None:
+            try:
+                _canon_bad16 = _canon.get(name) != value
+            except Exception:  # noqa: BLE001 - junk canon
+                _canon_bad16 = True
         if type(value) is not int \
-                or _canon.get(name) != value:
+                or _captured16.get(name) != value \
+                or _canon_bad16:
             raise MT5Unavailable(
                 f"MetaTrader5.{name} is {_safe_repr(value)}, not the "
-                f"canonical {_safe_repr(_canon.get(name))}")
+                f"canonical {_safe_repr(_captured16.get(name))}")
         return value
 
     #: The constants this executor actually builds requests /
@@ -5576,39 +6088,74 @@ class MT5Executor(Executor):
 
     @staticmethod
     def _result_snapshot(
-            res, _twin_fn=_respelled_attr,
-            _retcode_fn=_retcode_of,
-            _identity_fn=_identity_int,
-            _strict_fn=_strict_num, _comment_fn=_res_comment,
-            _synonym_fn=_synonym_claims,
-            _fields=frozenset(_RESULT_FIELDS)):
+            res, _twin_fn=None, _retcode_fn=None,
+            _identity_fn=None, _strict_fn=None,
+            _comment_fn=None, _synonym_fn=None,
+            _fields=None,
+            _captured16=(_respelled_attr, _retcode_of,
+                         _identity_int, _strict_num,
+                         _res_comment, _synonym_claims,
+                         frozenset(_RESULT_FIELDS))):
         """Fill facts ONCE (exec7a TOCTOU): a flipping result
         validated DONE/7001/2000.3 and booked 9999/1500.0 on
         the re-reads.  Raising properties propagate to the
         mid-send unknown-outcome handler (exec9a)."""
         from types import SimpleNamespace as _NS
+        # Exec16b: injected permissive judges can only
+        # tighten -- captured judges always judge too.
+        (_twin_r, _retcode_r, _identity_r, _strict_r,
+         _comment_r, _synonym_r, _fields_r) = _captured16
+        _fields = _fields_r if _fields is None else (
+            _fields_r | frozenset(_fields))
+
+        def _agree16(real, inj, value):
+            out = real(value)
+            if inj is None:
+                return out
+            try:
+                return out if inj(value) == out else None
+            except Exception:  # noqa: BLE001 - junk
+                return None
 
         def _snap_id(name):
             raw_id = getattr(res, name, None)
-            ident = _identity_fn(raw_id)
+            ident = _agree16(
+                _identity_r, _identity_fn, raw_id)
             if ident is not None:
                 return ident
             # Present-but-corrupt id stays corrupt
             # (sentinel), never absent-with-fallback.
             return None if raw_id is None else -1
 
-        _twin = _twin_fn(res, _fields)
+        _twin = _twin_r(res, _fields)
+        if _twin is None and _twin_fn is not None:
+            try:
+                _twin = _twin_fn(res, _fields)
+            except Exception:  # noqa: BLE001 - junk
+                _twin = "unreadable"
+        _syn16 = _synonym_r(res)
+        if _synonym_fn is not None:
+            try:
+                _inj16 = _synonym_fn(res)
+                _syn16 = tuple(
+                    a or b for a, b in zip(_syn16, _inj16))
+            except Exception:  # noqa: BLE001 - junk
+                _syn16 = (True, True, True)
         _snap = _NS(
             retcode=None if _twin is not None
-            else _retcode_fn(res),
+            else _agree16(_retcode_r, _retcode_fn, res),
             order=_snap_id("order"),
             deal=_snap_id("deal"),
-            price=_strict_fn(getattr(res, "price", None)),
-            volume=_strict_fn(getattr(res, "volume", None)),
-            comment=_comment_fn(res),
+            price=_agree16(
+                _strict_r, _strict_fn,
+                getattr(res, "price", None)),
+            volume=_agree16(
+                _strict_r, _strict_fn,
+                getattr(res, "volume", None)),
+            comment=_comment_r(res),
             # Synonym/state claims (exec11a), read once with
             # the fill facts they may contradict.
-            synonym=_synonym_fn(res))
+            synonym=_syn16)
         # Exec15b: encoded/authority/container dissent
         # beside DONE is unknown; a positive claim beside
         # a reject is unknown (never a filling retry).
@@ -5637,14 +6184,16 @@ class MT5Executor(Executor):
 
         _readers = {
             "retcode": lambda: None if _twin is not None
-            else _retcode_fn(res),
+            else _agree16(_retcode_r, _retcode_fn, res),
             "order": lambda: _snap_id("order"),
             "deal": lambda: _snap_id("deal"),
-            "price": lambda: _strict_fn(
+            "price": lambda: _agree16(
+                _strict_r, _strict_fn,
                 getattr(res, "price", None)),
-            "volume": lambda: _strict_fn(
+            "volume": lambda: _agree16(
+                _strict_r, _strict_fn,
                 getattr(res, "volume", None)),
-            "comment": lambda: _comment_fn(res)}
+            "comment": lambda: _comment_r(res)}
         if any(_descriptor(name)
                and read() != getattr(_snap, name)
                for name, read in _readers.items()):
@@ -5653,8 +6202,10 @@ class MT5Executor(Executor):
         return _snap
 
     @staticmethod
-    def _wire_snapshot(request,
-                       _secret_fn=_secret_shaped) -> dict:
+    def _wire_snapshot(
+            request, _secret_fn=None,
+            _captured16=(_secret_shaped,
+                         _text_dissent15)) -> dict:
         """The exact dict that may reach order_send (exec9a):
         plain stored keys/values only, per-action key set,
         exact int/float/str types, sane ranges, GTC only,
@@ -5762,7 +6313,16 @@ class MT5Executor(Executor):
                                  out["comment"]):
                 refuse("comment", "is not strict alnum+underscore "
                                   "<=24")
-            if _secret_fn(out["comment"]) or _text_dissent15(
+            # Exec16b: injected permissive secret judge
+            # can only tighten.
+            _secret16 = _captured16[0](out["comment"])
+            if not _secret16 and _secret_fn is not None:
+                try:
+                    _secret16 = bool(
+                        _secret_fn(out["comment"]))
+                except Exception:  # noqa: BLE001
+                    _secret16 = True
+            if _secret16 or _captured16[1](
                     out["comment"]):
                 refuse("comment", "is secret/dissent-shaped "
                                   "— never sent readable to "

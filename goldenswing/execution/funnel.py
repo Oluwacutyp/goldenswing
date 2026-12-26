@@ -692,6 +692,7 @@ def _redact_secrets_plain(text):
     stand (a count is not a credential)."""
     if not isinstance(text, str):
         return text
+    text = _exec16_secret_redact(text)
     # Contact/credential shapes (jrnl13b): email, phone
     # dress, ssh public-key line, 2fa code, Digest
     # response, session cookie and seed-words tails.
@@ -2082,6 +2083,380 @@ def _exec15c_variants(text):
     return out
 
 
+# --- exec16c: round16 births (base85/ascii85 framed and
+# chunked, uu, morse slash/pipe/unicode separators,
+# punycode plain/homoglyph, caesar, NATO) and authority
+# synonyms beside a claim stem.  Decodings only ever bind
+# against dissent/secret vocabulary downstream, so honest
+# telemetry (pass_rate, true_range, xn--mnchen-3ya,
+# pwd_changed_at, official_volume) stands.
+_EXEC16_AUTHORITY = (
+    "validated", "attested", "accredited", "confirmed",
+    "vetted", "proven", "endorsed", "sanctioned",
+    "legitimate", "legit", "officially", "official",
+    "approved", "authorized", "authorised", "verified",
+    "genuine", "actual", "trusted", "certified",
+    "authoritative", "canonical", "authentic",
+    "definitive")
+_EXEC16_SECRET_WORDS = (
+    "token", "password", "passwd", "secret", "apikey",
+    "auth", "credential", "credentials", "privatekey",
+    "passphrase", "passcode", "bearer", "cookie",
+    "sessionkey", "accesskey", "authkey", "pwd", "pass")
+_EXEC16_CAESAR = tuple(
+    str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "".join(chr((i - shift) % 26 + 97)
+                for i in range(26))
+        + "".join(chr((i - shift) % 26 + 65)
+                  for i in range(26)))
+    for shift in range(1, 26))
+
+
+def _exec16_variants(text, _light=False):
+    """Decoded readings of round16 dress, bounded."""
+    import base64 as _b64
+    import binascii as _bin
+    if not isinstance(text, str) or not text \
+            or len(text) > 4096:
+        return []
+    text = str.__str__(text)
+    out, seen = [], set()
+
+    def add(value):
+        if isinstance(value, bytes):
+            try:
+                value = value.decode("utf-8", "strict")
+            except Exception:  # noqa: BLE001 - gibberish
+                return
+        if value and len(value) >= 3 and value not in seen \
+                and all(c.isprintable() or c.isspace()
+                        for c in value):
+            seen.add(value)
+            out.append(value)
+
+    for match in re.finditer(r"<~(.+?)~>", text, re.DOTALL):
+        try:
+            add(_b64.a85decode(
+                match.group(0).encode(), adobe=True))
+        except Exception:  # noqa: BLE001,S110 - not framed
+            pass
+        inner = re.sub(r"\s+", "", match.group(1))
+        for dec in (_b64.b85decode, _b64.a85decode):
+            try:
+                add(dec(inner.encode()))
+            except Exception:  # noqa: BLE001,S110
+                pass
+    toks = text.split()
+    cands = [text]
+    # Underscore-joined encoded segments decode alone
+    # (base85 authority beside "_halted").
+    cands.extend(
+        seg for seg in re.split(r"[\s_]+", text)
+        if len(seg) >= 5)
+    for _i16, _c16 in enumerate(text):
+        if _c16 == "_":
+            if _i16 >= 5:
+                cands.append(text[:_i16])
+            if len(text) - _i16 - 1 >= 5:
+                cands.append(text[_i16 + 1:])
+    _join16 = len(toks) >= 3 and all(
+        len(t) <= 6 for t in toks[:32]) and any(
+        any(not c.isalnum() for c in t) or any(
+            c.isdigit() for c in t) for t in toks[:32])
+    for i in range(min(len(toks), 32) if _join16 else 0):
+        joined = ""
+        for j in range(i, min(len(toks), i + 10)):
+            joined += toks[j]
+            if len(joined) > 1024:
+                break
+            cands.append(joined)
+    for cand in dict.fromkeys(cands):
+        compact = re.sub(r"\s+", "", cand)
+        if 5 <= len(compact) <= 1024 and (
+                len(compact) >= 7 or any(
+                    not c.isalpha() for c in compact)):
+            for dec in (_b64.b85decode, _b64.a85decode):
+                try:
+                    add(dec(compact.encode(
+                        "ascii", "strict")))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            for raw in (cand, compact):
+                try:
+                    add(_bin.a2b_uu(raw.encode()))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+        for tok in re.findall(
+                r"xn--[A-Za-z0-9=+_-]+", cand, re.IGNORECASE):
+            try:
+                add(tok.encode("ascii").decode("idna"))
+            except Exception:  # noqa: BLE001,S110
+                pass
+            core = tok[4:].rstrip("-")
+            if core:
+                add(core.replace("-", "_"))
+                add(core)
+    norm = text.translate(str.maketrans({
+        "·": ".", "•": ".", "∙": ".",
+        "−": "-", "–": "-", "—": "-"}))
+    morse = {
+        ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+        ".": "e", "..-.": "f", "--.": "g", "....": "h",
+        "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+        "--": "m", "-.": "n", "---": "o", ".--.": "p",
+        "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+        "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+        "-.--": "y", "--..": "z"}
+    for run in re.findall(
+            r"[.\-]+(?:\s*[/|]\s*[.\-]+|\s+[.\-]+)+",
+            norm):
+        parts = [p for p in re.split(r"[\s/|]+", run) if p]
+        if len(parts) >= 3 and all(p in morse for p in parts):
+            add("".join(morse[p] for p in parts))
+    nato = {
+        "alfa": "a", "alpha": "a", "bravo": "b",
+        "charlie": "c", "delta": "d", "echo": "e",
+        "foxtrot": "f", "golf": "g", "hotel": "h",
+        "india": "i", "juliett": "j", "juliet": "j",
+        "kilo": "k", "lima": "l", "mike": "m",
+        "november": "n", "oscar": "o", "papa": "p",
+        "quebec": "q", "romeo": "r", "sierra": "s",
+        "tango": "t", "uniform": "u", "victor": "v",
+        "whiskey": "w", "whisky": "w", "xray": "x",
+        "yankee": "y", "zulu": "z"}
+    run = []
+    for word in re.findall(r"[a-z]+", text.lower()) + [""]:
+        if word in nato:
+            run.append(nato[word])
+        else:
+            if len(run) >= 3:
+                add("".join(run))
+            run = []
+    add(text[::-1])
+    add(text.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "zyxwvutsrqponmlkjihgfedcba"
+        "ZYXWVUTSRQPONMLKJIHGFEDCBA")))
+    add(text.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "nopqrstuvwxyzabcdefghijklm"
+        "NOPQRSTUVWXYZABCDEFGHIJKLM")))
+    if not _light and len(text) <= 512 and any(
+            c.isalpha() for c in text):
+        for _table16 in _EXEC16_CAESAR:
+            add(text.translate(_table16))
+    return out
+
+
+def _exec16_compact(text):
+    folded = str.__str__(text).lower().translate(
+        str.maketrans({
+            "а": "a", "с": "c", "е": "e", "о": "o",
+            "р": "p", "х": "x", "у": "y", "і": "i",
+            "ј": "j", "ѕ": "s", "һ": "h", "к": "k",
+            "м": "m", "т": "t", "в": "b", "н": "h"}))
+    return re.sub(r"[^a-z0-9]", "", folded)
+
+
+def _exec16_authority_plain(text, stems):
+    """Authority beside stem, plain adjacency/fused only."""
+    stem_set = frozenset(stems)
+    tokens = re.findall(r"[a-z]+", text.lower())
+    for i, tok in enumerate(tokens):
+        if tok in _EXEC16_AUTHORITY:
+            neighbours = tokens[max(0, i - 1):i] \
+                + tokens[i + 1:i + 2]
+            if any(n in stem_set for n in neighbours):
+                return True
+    if len(tokens) > 2:
+        return False
+    compact = _exec16_compact(text)
+    for auth in _EXEC16_AUTHORITY:
+        if compact.startswith(auth) \
+                and compact[len(auth):] in stem_set:
+            return True
+        if compact.endswith(auth) \
+                and compact[:-len(auth)] in stem_set:
+            return True
+    return False
+
+
+def _exec16_authority_claim(text, stems):
+    """Authority synonym beside a claim stem: adjacent,
+    fused, affixed, or transformed/encoded/NATO authority
+    beside the stem.  Authority over honest telemetry
+    (validated_volume) names no stem and stands."""
+    if not isinstance(text, str) or not text:
+        return False
+    if _exec16_authority_plain(text, stems):
+        return True
+    stem_set = frozenset(stems)
+    tokens = re.findall(r"[a-z]+", text.lower())
+    _signal16 = (
+        any(not c.isalnum() and c not in " _-"
+            for c in text)
+        or any(c.isdigit() for c in text)
+        or any(t in stem_set or t in _EXEC16_AUTHORITY
+               for t in tokens)
+        or sum(1 for t in tokens if len(t) >= 4) >= 2)
+    if not _signal16:
+        return False
+    _orig_tokens16 = frozenset(tokens)
+    for cand in _exec16_variants(text, _light=True):
+        lowered = cand.lower()
+        if any(w in lowered for w in _EXEC16_AUTHORITY) \
+                and _exec16_authority_plain(cand, stems):
+            return True
+        # Decoded authority beside a plain stem, or a
+        # decoded stem beside plain authority (NATO/morse
+        # authority, uu identity beside validated).
+        _compact16 = _exec16_compact(cand)
+        if _compact16 in _EXEC16_AUTHORITY \
+                and _orig_tokens16 & stem_set:
+            return True
+        if _compact16 in stem_set \
+                and _orig_tokens16 & frozenset(
+                    _EXEC16_AUTHORITY):
+            return True
+    # Encoded authority token beside a plain stem token
+    # (base85/uu/punycode/caesar "official" + "_halted").
+    tokens = [t for t in re.split(r"[\s_]+", text) if t]
+    readings = []
+    for tok in tokens[:16]:
+        got = {_exec16_compact(tok)}
+        for variant in _exec16_variants(tok, _light=True):
+            got.add(_exec16_compact(variant))
+        if tok.isalpha() and len(tok) >= 4:
+            for _table16 in _EXEC16_CAESAR:
+                got.add(_exec16_compact(
+                    tok.translate(_table16)))
+        readings.append(got)
+    for i, got in enumerate(readings):
+        # Only an ENCODED authority token binds here; a
+        # plain authority word was adjacency-judged above
+        # (confirmed breakout live on demo stands).
+        if _exec16_compact(tokens[i]) in _EXEC16_AUTHORITY:
+            continue
+        if got & frozenset(_EXEC16_AUTHORITY):
+            for j in (i - 1, i + 1):
+                if 0 <= j < len(readings) \
+                        and readings[j] & stem_set:
+                    return True
+    return False
+
+def _exec16_secret_hit(text):
+    """A secret assignment in round16 dress."""
+    if not isinstance(text, str) or not text \
+            or len(text) > 4096:
+        return False
+    for cand in [text] + _exec16_variants(text, _light=True):
+        folded = cand.lower().translate(str.maketrans({
+            "а": "a", "с": "c", "е": "e", "о": "o",
+            "р": "p", "х": "x", "у": "y", "і": "i"}))
+        if re.search(
+                r"\b(?:token|password|passwd|secret|"
+                r"api[_-]?key|auth|credential|private[_-]?key|"
+                r"passphrase|passcode|bearer|cookie|pwd|pass)"
+                r"\s*[:=]\s*\S+", folded):
+            return True
+        compact = _exec16_compact(cand)
+        for word in _EXEC16_SECRET_WORDS:
+            if compact.startswith(word) \
+                    and len(compact) >= len(word) + 4 \
+                    and cand != text:
+                return True
+    return False
+
+
+def _exec16_secret_redact(text):
+    """Redact round16 secret dress; honest text stands."""
+    if not isinstance(text, str) or not text \
+            or len(text) > 4096:
+        return text
+    text = str.__str__(text)
+    # Encoded label=value (punycode/base85/ascii85-framed/
+    # uu/caesar/morse/NATO label beside the value).
+    def _label_sub(match):
+        label = match.group(1)
+        readings = {_exec16_compact(label)}
+        for variant in _exec16_variants(label):
+            readings.add(_exec16_compact(variant))
+        if readings & frozenset(_EXEC16_SECRET_WORDS):
+            return "<redacted>"
+        return match.group(0)
+
+    out = re.sub(
+        r"((?:[A-Za-z]+\s+){2,}[A-Za-z]+|"
+        r"(?:[.\-]+\s*[/|]\s*|[.\-]+\s+){2,}[.\-]+|"
+        r"[^\s=]{2,80})\s*=\s*\S+",
+        _label_sub, text)
+    if out != text:
+        text = out
+    # Encoded label carrying its own "=" (base85 "token"
+    # is bZ={AZU): every split point is a label reading.
+    _pieces16 = []
+    for _tok16 in text.split(" "):
+        if "=" in _tok16 and len(_tok16) >= 8:
+            _parts16 = _tok16.split("=")
+            for _k16 in range(1, len(_parts16)):
+                _label16 = "=".join(_parts16[:_k16])
+                _read16 = {_exec16_compact(_label16)}
+                for _v16 in _exec16_variants(_label16):
+                    _read16.add(_exec16_compact(_v16))
+                if _read16 & frozenset(
+                        _EXEC16_SECRET_WORDS):
+                    _tok16 = "<redacted>"
+                    break
+        _pieces16.append(_tok16)
+    text = " ".join(_pieces16)
+    # Encoded payload, whole or embedded window.
+    # Signal gate: honest prose pays no window scan.
+    _nato_words = {
+        "alfa", "alpha", "bravo", "charlie", "delta",
+        "echo", "foxtrot", "golf", "hotel", "india",
+        "juliett", "juliet", "kilo", "lima", "mike",
+        "november", "oscar", "papa", "quebec", "romeo",
+        "sierra", "tango", "uniform", "victor", "whiskey",
+        "whisky", "xray", "yankee", "zulu"}
+    if not ("<~" in text or "xn--" in text.lower()
+            or re.search(r"[.\-]{2,}\s*[/| ]\s*[.\-]", text)
+            or sum(1 for w in re.findall(r"[a-z]+", text.lower())
+                   if w in _nato_words) >= 3
+            or any(len(t) >= 10 and any(
+                not c.isalnum() for c in t)
+                for t in text.split())
+            or sum(1 for t in text.split()
+                   if len(t) <= 6 and any(
+                       not c.isalnum() for c in t)) >= 3):
+        return text
+    spans = [(m.start(), m.end())
+             for m in re.finditer(r"\S+", text)]
+    if not spans or len(spans) > 128:
+        return text
+    if len(spans) <= 24 and _exec16_secret_hit(text):
+        return "<redacted>"
+    pieces, i, changed = [], 0, False
+    while i < len(spans):
+        hit_end = None
+        for j in range(i, min(len(spans), i + 24)):
+            window = text[spans[i][0]:spans[j][1]]
+            if len(window) > 512:
+                break
+            if _exec16_secret_hit(window):
+                hit_end = j
+        if hit_end is None:
+            pieces.append(text[spans[i][0]:spans[i][1]])
+            i += 1
+        else:
+            pieces.append("<redacted>")
+            changed = True
+            i = hit_end + 1
+    return " ".join(pieces) if changed else text
+
 def _decoded_text_candidates(p: str) -> list:
     """Bounded decodings of encoded dissent dress
     (census13b): rot13/atbash/reversed whole text, and
@@ -2187,6 +2562,8 @@ def _decoded_text_candidates(p: str) -> list:
             for c in p))
     out.extend(_encoded14_variants(p))
     out.extend(_exec15c_variants(p))
+    # Exec16c round16 births join the same candidates.
+    out.extend(_exec16_variants(p, _light=True))
     if "=" in p:
         try:
             out.append(_quopri.decodestring(
@@ -2286,6 +2663,12 @@ def _roster_claim_cached(p: str) -> bool:
 def _phrase_dissent_uncached(p: str) -> bool:
     if _csv_dup14_dissent(p):
         return True
+    if _exec16_authority_claim(p, (
+            "halted", "live", "demo", "eligible",
+            "authority", "real", "filled", "approved",
+            "connected", "healthy", "ok", "confirmed",
+            "vetoed", "rejected")):
+        return True
     if _phrase_dissent_plain(p):
         return True
     return any(cand != p and _phrase_dissent_plain(cand)
@@ -2316,6 +2699,16 @@ _SEGMENT_END_RE = re.compile(r"[.\n;:!?()\[\]]")
 
 def _phrase_dissent_plain(p: str) -> bool:
     if _joined15_dissent(p):
+        return True
+    # Exec16c authority synonyms beside a claim stem
+    # (validated_halted / validated live / validated demo
+    # beside a fill minted ordered); authority over honest
+    # telemetry (validated_volume) stands.
+    if _exec16_authority_plain(p, (
+            "halted", "live", "demo", "eligible",
+            "authority", "real", "filled", "approved",
+            "connected", "healthy", "ok", "confirmed",
+            "vetoed", "rejected")):
         return True
     text = _phrase_normalized(p)
     # Key=value dress (reader14b): segment splitting on
@@ -2783,9 +3176,9 @@ def _dissent_key_uncached(key):
     if isinstance(key, str) and str.__str__(key).strip(
             ).casefold() in ("reasons", "refusal_reasons"):
         return "code"
-    folded = _fold_key(key)
-    if not folded:
-        return None
+    folded = _fold_key(key) or ""
+    # Exec16c: a morse/encoded key folds to nothing; its
+    # decoded candidates below still judge it.
     # Exec13b infix affix twin: x_status_x beside a fill
     # minted ordered (affix stripping only saw the ends).
     _segs = [_fold_key(seg) for seg in re.split(
@@ -3070,6 +3463,18 @@ def _refusal_beside_fill(dec: dict) -> bool:
                 if budget[0] <= 0:
                     return True  # key flood = unreadable
                 if _authority14_dissent(key, value):
+                    return True
+                # Exec16c authority-synonym twin key beside
+                # a fill is the forged claim itself.
+                if value is not None and isinstance(
+                        key, str) and _exec16_authority_claim(
+                            key, (
+                                "halted", "live", "demo",
+                                "eligible", "authority",
+                                "real", "filled", "approved",
+                                "connected", "healthy", "ok",
+                                "confirmed", "vetoed",
+                                "rejected")):
                     return True
                 kind = _dissent_key(key)
                 # Plain-phrase dissent (census12b): a
