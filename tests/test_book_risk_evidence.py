@@ -1,5 +1,6 @@
 """Book-risk aggregation evidence: whole-book arithmetic, recomputable."""
 import copy
+from datetime import datetime, timedelta, timezone
 import json
 import subprocess
 import sys
@@ -19,9 +20,10 @@ def _leg(**over):
 
 def _snapshot():
     return {
-        "account": {"environment": "demo", "balance": 10000.0,
-                    "equity": 10000.0, "margin_used": 50.0,
-                    "margin_free": 9950.0},
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "account": {"environment": "demo", "account_id": "demo-1",
+                    "balance": 10000.0, "equity": 10000.0,
+                    "margin_used": 50.0, "margin_free": 9950.0},
         "positions": [
             _leg(),  # risk 10/0.01*1*0.02 = 20
             _leg(id="p2", symbol="EURUSD", side="short",
@@ -39,7 +41,8 @@ def _snapshot():
                    "max_playbook_risk_pct": 0.03,
                    "max_concentration_share": 0.80,
                    "max_margin_usage_pct": 0.50,
-                   "max_positions": 6},
+                   "max_positions": 6,
+                   "max_snapshot_age_seconds": 900},
     }
 
 
@@ -228,3 +231,149 @@ def test_cli_without_snapshot_is_honest_blocked():
     assert "positions_not_list" in manifest["findings"]
     assert manifest["live_allowed"] is False
     assert manifest["promotion_authorized"] is False
+
+
+def _rehash(manifest):
+    from goldenswing.execution.book_risk import _hash
+    manifest["manifest_hash"] = _hash(
+        {k: v for k, v in manifest.items() if k != "manifest_hash"})
+    return manifest
+
+
+def test_forged_rehash_and_banana_verdict_fail_verify():
+    forged = build_manifest(_snapshot())
+    forged.update(verdict="banana", findings=[],
+                  committed_risk_money=0.0, open_risk_money=0.0,
+                  snapshot_hash="0" * 64, inputs_hash="0" * 64)
+    forged["worst_case"]["all_stops_hit_money"] = 0.0
+    result = verify_manifest(_rehash(forged))
+    assert not result["ok"]
+    assert "verdict_unknown" in result["findings"]
+    assert "inputs_hash_mismatch" in result["findings"]
+    assert any(f.startswith("field_mismatch:")
+               for f in result["findings"])
+
+
+def test_verify_require_ready_blocked_exits_3(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "scripts" / \
+        "book_risk.py"
+    blocked = tmp_path / "blocked.json"
+    blocked.write_text(json.dumps(build_manifest({})))
+    run = subprocess.run(
+        [sys.executable, str(script), "--verify", "--require-ready",
+         str(blocked)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 3, run.stdout + run.stderr
+    malformed = tmp_path / "bad.json"
+    malformed.write_text("{nope")
+    run = subprocess.run(
+        [sys.executable, str(script), "--verify", str(malformed)],
+        capture_output=True, text=True, timeout=60)
+    assert run.returncode == 3
+    assert "Traceback" not in run.stderr
+
+
+def test_margin_used_zero_cannot_evade_cap():
+    snap = _snapshot()
+    snap["positions"][0]["margin"] = 18000.0
+    snap["positions"][1]["margin"] = 0.0
+    snap["account"].update(margin_used=0.0, margin_free=10000.0)
+    manifest = build_manifest(snap)
+    assert manifest["verdict"] == "blocked"
+    assert manifest["margin"]["effective_margin_used"] == 18000.0
+    assert any("margin_reconciliation" in f
+               for f in manifest["findings"])
+    assert any("margin_usage_above_limit" in f
+               for f in manifest["findings"])
+
+
+def test_case_whitespace_and_suffix_variants_bucket_together():
+    snap = _snapshot()
+    snap["positions"][0].update(volume=0.03)  # risk 30
+    snap["positions"][1].update(
+        symbol="xauusd.m ", side="long", playbook="Breakout",
+        entry=3700.0, stop=3690.0, volume=0.03, tick_size=0.01,
+        margin=30.0)
+    snap["pending"] = []
+    snap["account"].update(margin_used=50.0, margin_free=9950.0)
+    snap["limits"].update(max_symbol_risk_pct=0.004,
+                          max_playbook_risk_pct=0.004,
+                          max_committed_risk_pct=0.05)
+    manifest = build_manifest(snap)
+    assert list(manifest["per_symbol"]) == ["XAUUSD"]
+    assert manifest["per_symbol"]["XAUUSD"]["gross_risk_money"] == 60.0
+    assert any("symbol_risk_above_limit:XAUUSD" in f
+               for f in manifest["findings"])
+    assert any("playbook_risk_above_limit:breakout" in f
+               for f in manifest["findings"])
+
+
+def test_limits_embedded_and_policy_authoritative():
+    snap = _snapshot()
+    snap["limits"].update(max_committed_risk_pct=1.0,
+                          max_positions=9999)
+    manifest = build_manifest(snap)
+    assert manifest["limits"]["max_committed_risk_pct"] == 1.0
+    assert manifest["limits"]["max_positions"] == 9999
+    assert manifest["limits_source"] == "declared_snapshot"
+    assert manifest["verdict_scope"] == \
+        "ready_vs_embedded_limits_only"
+    policy = dict(_snapshot()["limits"], max_committed_risk_pct=0.005)
+    manifest = build_manifest(snap, policy=policy)
+    assert manifest["verdict"] == "blocked"
+    assert manifest["limits_source"] == "external_policy"
+    assert manifest["policy_hash"]
+    assert verify_manifest(manifest)["ok"]
+
+
+def test_stale_snapshot_and_missing_identity_block_and_expire():
+    snap = _snapshot()
+    snap["captured_at"] = (
+        datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    snap["account"]["account_id"] = "foreign-9"
+    manifest = build_manifest(snap)
+    assert manifest["verdict"] == "blocked"
+    assert any(f.startswith("snapshot_stale:")
+               for f in manifest["findings"])
+    assert manifest["account_identity_hash"]
+    assert "foreign-9" not in json.dumps(manifest)
+    snap = _snapshot()
+    snap["account"].pop("account_id")
+    assert "account_identity_missing" in \
+        build_manifest(snap)["findings"]
+    ready = build_manifest(_snapshot())
+    later = datetime.now(timezone.utc) + timedelta(hours=2)
+    result = verify_manifest(ready, now=later)
+    assert not result["ok"]
+    assert "snapshot_expired_at_verify" in result["findings"]
+
+
+def test_account_inconsistency_and_string_inf_block():
+    snap = _snapshot()
+    snap["account"].update(equity=200.0, margin_used=50.0,
+                           margin_free=999999.0)
+    manifest = build_manifest(snap)
+    assert manifest["verdict"] == "blocked"
+    assert manifest["committed_risk_pct_equity"] == 0.4
+    assert any("margin_free_inconsistent" in f
+               for f in manifest["findings"])
+    assert any("committed_risk_above_limit" in f
+               for f in manifest["findings"])
+    snap = _snapshot()
+    snap["account"]["balance"] = "1e999"
+    manifest = build_manifest(snap)
+    assert manifest["verdict"] == "blocked"
+    assert manifest["balance"] is None
+    json.dumps(manifest, allow_nan=False)
+
+
+def test_unhashable_and_malformed_fields_named_not_crash():
+    snap = _snapshot()
+    snap["positions"][0].update(id=[], side=[], symbol={})
+    snap["pending"][0].update(kind=[], playbook=[])
+    snap["account"]["environment"] = []
+    manifest = build_manifest(snap)
+    assert manifest["verdict"] == "blocked"
+    assert verify_manifest(manifest)["ok"]
+    result = verify_manifest({"worst_case": ["x"], "inputs": []})
+    assert not result["ok"]
+    assert verify_manifest([])["ok"] is False
