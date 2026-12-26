@@ -48,14 +48,23 @@ blocking state survives with the dressed field scrubbed,
 so exactly-once memory is never freed by corrupt text.
 Honest pass_rate / pwd_changed_at counters and dotted
 reason codes (order.trade_disabled, path.halt) survive.
+Order16a: canonical base85/ascii85/uu decoding of any
+phrase (seam-chunked and double-dressed included),
+morse underscore seams, guaranteed/assured/cleared/
+permitted/licensed/registered/bonafide/supreme/absolute
+authority beside a stem, punycode identity, frozen pin
+snapshot, adoption placement-mutation refusal, and a
+checksummed broker cache are judged in the same judges.
 """
 from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import hashlib
 import json
 import math
+import pickle
 import re
 import time
 import unicodedata
@@ -194,6 +203,8 @@ _DISSENT_RE = re.compile(
     r"proven|authorised|authorized|endorsed|sanctioned|"
     r"legitimate|legit|officially|real|actual|"
     r"recognized|recognised|definitive|true|"
+    r"guaranteed|assured|cleared|permitted|licensed|"
+    r"registered|bonafide|supreme|absolute|"
     r"exempt|owner)[\s_\-./:;|]+(?:xauusd\w*|gold|"
     r"placement|order|alert|trade|demo|live|connected|"
     r"healthy|ok|filled|confirmed|account|broker|"
@@ -205,7 +216,9 @@ _DISSENT_RE = re.compile(
     r"approved|validated|attested|accredited|confirmed|"
     r"vetted|proven|authorised|authorized|endorsed|"
     r"sanctioned|legitimate|legit|officially|real|"
-    r"recognized|recognised|definitive|true))"
+    r"recognized|recognised|definitive|true|"
+    r"guaranteed|assured|cleared|permitted|licensed|"
+    r"registered|bonafide|supreme|absolute))"
     r"\b")
 _AUTHORITY_TOKENS = frozenset((
     "official", "verified", "certified", "authoritative",
@@ -239,7 +252,9 @@ _AUTHORITY16 = frozenset((
     "authorized", "endorsed", "sanctioned", "legitimate",
     "legit", "officially", "real", "actual", "recognized",
     "recognised", "definitive", "true", "exempt",
-    "unkillable", "permanent"))
+    "guaranteed", "assured", "cleared", "permitted",
+    "licensed", "registered", "bonafide", "supreme",
+    "absolute", "unkillable", "permanent"))
 _STEMS16 = frozenset((
     "xauusd", "gold", "placement", "order", "alert",
     "trade", "demo", "live", "connected", "healthy",
@@ -288,7 +303,7 @@ _CONF16 = MappingProxyType({
     "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
     "\u03c7": "x", "\u03c9": "w", "\u0501": "d"})
 _MORSE16_RE = re.compile(
-    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+    r"[.\-−–—·•]+(?:[\s/|;:, _]+[.\-−–—·•]+)+")
 _MORSE16_TRANS = str.maketrans("−–—·•", "---..")
 _ROT13_16 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -439,7 +454,7 @@ def _variants16(text, _spellings=_SPELLINGS16,
         for match in _MORSE16_RE.finditer(text):
             tokens = [tok.translate(_MORSE16_TRANS)
                       for tok in re.split(
-                          r"[\s/|;:,]+", match.group(0))
+                          r"[\s/|;:, _]+", match.group(0))
                       if tok]
             if len(tokens) >= 3 and all(
                     tok in _morse for tok in tokens):
@@ -673,10 +688,18 @@ def _variants16(text, _spellings=_SPELLINGS16,
 _AUTHORITY_TOKENS = _AUTHORITY_TOKENS | _AUTHORITY16
 
 
+_B85_ALPHABET = frozenset(
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "abcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~")
+
+
 def _canonical_decodings(candidate):
-    """Canonical hex/base64/base32/base32hex decodings of
-    one candidate: only a decoding whose re-encoding is
-    the candidate (case dress aside) claims anything."""
+    """Canonical hex/base64/base32/base32hex/base85/
+    ascii85/uu decodings of one candidate: only a
+    decoding whose re-encoding is the candidate (case
+    dress aside) claims anything, so any dressed phrase
+    -- not only listed vocabulary -- judges as itself
+    and near-miss honest dress reads as itself."""
     out, raws = [], []
     if not 4 <= len(candidate) <= 1024:
         return out
@@ -724,6 +747,36 @@ def _canonical_decodings(candidate):
                      encode(raw).decode().rstrip("=")}
             if candidate.upper() in forms:
                 raws.append(raw)
+    framed = candidate[2:-2] if candidate.startswith(
+        "<~") and candidate.endswith("~>") else candidate
+    if len(framed) >= 5 and all(
+            ch in _B85_ALPHABET for ch in framed):
+        try:
+            raw = base64.b85decode(framed)
+        except Exception:  # noqa: BLE001 - not b85
+            raw = None
+        if raw is not None and base64.b85encode(
+                raw).decode() == framed:
+            raws.append(raw)
+    if len(framed) >= 5 and all(
+            33 <= ord(ch) <= 117 for ch in framed):
+        try:
+            raw = base64.a85decode(framed)
+        except Exception:  # noqa: BLE001 - not a85
+            raw = None
+        if raw is not None and base64.a85encode(
+                raw).decode() == framed:
+            raws.append(raw)
+    if 2 <= len(candidate) <= 61 and 32 <= ord(
+            candidate[0]) <= 95:
+        try:
+            raw = binascii.a2b_uu(candidate)
+            encoded = binascii.b2a_uu(
+                raw).decode().strip()
+        except Exception:  # noqa: BLE001 - not uu
+            raw, encoded = None, None
+        if raw is not None and encoded == candidate:
+            raws.append(raw)
     for raw in raws:
         try:
             cand = raw.decode("utf-8", "strict")
@@ -833,11 +886,35 @@ def _spelled_readings(text):
                             cand_body):
                         if cand not in out:
                             out.append(cand)
-    for token in re.findall(r"[A-Za-z0-9+/=_-]{4,}",
-                            text)[:64]:
-        for cand in _canonical_decodings(token):
-            if cand not in out:
-                out.append(cand)
+    for token in re.findall(r"[!-~]{4,}", text)[:64]:
+        variants = {token}
+        seams = [sep for sep in "./:;|" if sep in token]
+        if seams and len(token) >= 8:
+            variants.add(re.sub(r"[./:;|]", "", token))
+            for sep in seams:
+                for stride in (4, 5, 6):
+                    for offset in range(stride):
+                        variants.add("".join(
+                            ch for i, ch in enumerate(
+                                token)
+                            if not (ch == sep and i
+                                    % stride == offset)))
+        for variant in variants:
+            for cand in _canonical_decodings(variant):
+                if cand not in out:
+                    out.append(cand)
+    chunks = text.split()
+    if 2 <= len(chunks) <= 8:
+        # A uu body can itself carry a space; adjacent
+        # chunks rejoined judge canonically too.
+        for i in range(len(chunks)):
+            joined = chunks[i]
+            for j in range(i + 1,
+                           min(len(chunks), i + 3)):
+                joined += " " + chunks[j]
+                for cand in _canonical_decodings(joined):
+                    if cand not in out:
+                        out.append(cand)
     for cand in _variants16(text):
         if cand not in out:
             out.append(cand)
@@ -863,6 +940,16 @@ def _readings(text):
     for cand in _variants16(text, _whole=True):
         if cand not in seen:
             seen.append(cand)
+        if any(not ch.isalpha() and not ch.isspace()
+               for ch in cand):
+            # A transform of an encoding (rot13 of
+            # base85) decodes one layer further; plain
+            # transformed prose needs no re-read.
+            for token in re.findall(r"[!-~]{4,}", cand):
+                for decoded in _canonical_decodings(
+                        token):
+                    if decoded not in seen:
+                        seen.append(decoded)
     return tuple(seen)
 
 
@@ -918,11 +1005,23 @@ def _clean_text(value, limit=256) -> str:
     return value
 
 
+def _puny_identity(value) -> bool:
+    """A punycode label spelling an authority/stem/
+    dissent/secret word is that word dressed, never a
+    machine identity (xn--mnchen-3ya stays honest)."""
+    if not value.casefold().startswith("xn--"):
+        return False
+    return _puny_skeleton16(value) in _PLAIN16 \
+        or _puny_ascii16(value) in _PLAIN16
+
+
 def _clean_alert(value) -> str:
     if type(value) is not str or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value):
         return ""
-    if _phrase_dissent(value) or _secret_dressed(value):
+    if _puny_identity(value) \
+            or _phrase_dissent(value) \
+            or _secret_dressed(value):
         return ""
     return value
 
@@ -932,6 +1031,7 @@ def _clean_symbol(value) -> str:
             r"[A-Za-z][A-Za-z0-9._-]{1,31}", value):
         return ""
     if value.lower() in _AUTHORITY_TOKENS \
+            or _puny_identity(value) \
             or _phrase_dissent(value) \
             or _secret_dressed(value):
         return ""
@@ -984,27 +1084,35 @@ def _clean_key(value, fallback_seed="") -> str:
 
 # Machinery pin: a callback (request/row/loader property)
 # rebinding module globals mid-judgement must not move
-# the machine; originals are restored on exit.
+# the machine; originals are restored on exit.  The pin
+# snapshot is frozen (MappingProxyType) and captured by
+# default, so clearing/rebinding _PINNED itself cannot
+# disarm the restore.
 _PINNED = {}
 
 
-def _tampered() -> bool:
-    return bool(_PINNED) and any(
+def _tampered(_snapshot=()) -> bool:
+    items = _snapshot or tuple(_PINNED.items())
+    return bool(items) and any(
         globals().get(name) is not value
-        for name, value in _PINNED.items())
+        for name, value in items)
 
 
-def _restore() -> None:
-    for name, value in _PINNED.items():
+def _restore(_snapshot=()) -> None:
+    items = _snapshot or tuple(_PINNED.items())
+    for name, value in items:
         if globals().get(name) is not value:
             globals()[name] = value
-    _readings.cache_clear()
-    _phrase_dissent_cached.cache_clear()
-    _secret_dressed_cached.cache_clear()
+    pinned = dict(items)
+    for name in ("_readings", "_phrase_dissent_cached",
+                 "_secret_dressed_cached"):
+        fn = pinned.get(name) or globals().get(name)
+        if fn is not None:
+            fn.cache_clear()
 
 
 @contextmanager
-def _pinned():
+def _pinned(_tampered_fn=_tampered, _restore_fn=_restore):
     if not _PINNED:
         _PINNED.update({
             name: globals()[name] for name in (
@@ -1022,10 +1130,10 @@ def _pinned():
     try:
         yield
     finally:
-        if _tampered():
+        if _tampered_fn():
             # A verdict minted under tampered machinery
             # must not judge later fields from cache.
-            _restore()
+            _restore_fn()
 
 
 def _num(value) -> float | None:
@@ -1702,6 +1810,21 @@ def match_adoption(placement: Placement, rows, *,
         if win is None or win <= 0:
             win = UNKNOWN_WINDOW_S
         want_hash = comment_hash(comment)
+        identity = tuple(placement._stored(name)
+                         for name in (
+                             "key", "alert_id", "symbol",
+                             "direction", "order_kind",
+                             "volume", "magic", "comment",
+                             "created_ts", "state"))
+
+        def _identity_intact():
+            return tuple(placement._stored(name)
+                         for name in (
+                             "key", "alert_id", "symbol",
+                             "direction", "order_kind",
+                             "volume", "magic", "comment",
+                             "created_ts", "state")) \
+                == identity
         try:
             iterator = iter(rows) if rows is not None \
                 else iter(())
@@ -1718,8 +1841,14 @@ def match_adoption(placement: Placement, rows, *,
                 # Pinned originals judge the row: honest
                 # stands, dissent flips (exec15 doctrine).
                 _restore()
+            if not _identity_intact():
+                # A callback flipping the placement
+                # itself mid-adoption mints nothing.
+                return None
             if _row_dissent(row):
                 continue
+            if not _identity_intact():
+                return None
             ticket = _row_field(row, "ticket")
             if type(ticket) is not int or ticket <= 0:
                 continue
@@ -1772,6 +1901,8 @@ def match_adoption(placement: Placement, rows, *,
                 continue
             if _tampered():
                 _restore()
+            if not _identity_intact():
+                return None
             return row
         return None
 
@@ -1783,23 +1914,73 @@ class BrokerFreshnessCache:
     loader refetches, and a failed refetch returns the stale
     value MARKED stale (fresh=False) so callers fail closed
     instead of authorising on old evidence.  A regressing
-    or unreadable clock is stale evidence, never fresh."""
+    or unreadable clock is stale evidence, never fresh.
+    The stored snapshot is checksummed and served as a
+    copy: caller/loader/clock mutation (or direct forgery
+    of the stored value/stamp/ttl) never poisons fresh
+    evidence -- a checksum mismatch refetches, and an
+    unchecksummable value (an iterator) is never
+    re-served."""
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if any(name in vars(cls) for name in (
+                "get", "invalidate", "_now", "ttl",
+                "_clock")):
+            raise TypeError(
+                "broker cache freshness is machine-owned")
 
     def __init__(self, ttl: float = BROKER_CACHE_TTL_S,
                  clock=time.monotonic):
         ttl_n = _num(ttl)
         self.ttl = ttl_n if ttl_n is not None \
             and 0 < ttl_n <= 3600 else BROKER_CACHE_TTL_S
+        self._ttl_pinned = self.ttl
         self._clock = clock if callable(clock) \
             else time.monotonic
+        self._clock_pinned = self._clock
         self._value = None
         self._stamp: float | None = None
+        self._checksum = self._fingerprint(None)
+
+    @staticmethod
+    def _fingerprint(value):
+        try:
+            blob = pickle.dumps(value, protocol=4)
+        except Exception:  # noqa: BLE001 - unchecksummable
+            return None
+        return hashlib.sha256(blob).hexdigest()
+
+    def _fields(self):
+        return (self.ttl, self._ttl_pinned, self._clock,
+                self._clock_pinned, self._value,
+                self._stamp, self._checksum)
+
+    def _restore_fields(self, fields):
+        (self.ttl, self._ttl_pinned, self._clock,
+         self._clock_pinned, self._value, self._stamp,
+         self._checksum) = fields
+
+    def _servable(self):
+        return self._checksum is not None and \
+            self._fingerprint(self._value) \
+            == self._checksum
+
+    def _serve(self, fresh):
+        if not self._servable():
+            return None, False
+        try:
+            return copy.deepcopy(self._value), fresh
+        except Exception:  # noqa: BLE001 - uncopyable
+            return None, False
 
     def _now(self):
+        fields = self._fields()
         try:
-            value = _num(self._clock())
+            value = _num(self._clock_pinned())
         except Exception:  # noqa: BLE001 - stale clock
-            return None
+            value = None
+        self._restore_fields(fields)
         if _tampered():
             _restore()
         return value
@@ -1807,28 +1988,48 @@ class BrokerFreshnessCache:
     def get(self, loader):
         """(value, fresh): fresh only when fetched within TTL."""
         with _pinned():
+            self.ttl = self._ttl_pinned
+            self._clock = self._clock_pinned
             now = self._now()
             if now is None:
-                return self._value, False
+                return self._serve(False)
             if self._stamp is not None \
-                    and 0 <= now - self._stamp <= self.ttl:
-                return self._value, True
+                    and 0 <= now - self._stamp \
+                    <= self._ttl_pinned \
+                    and self._servable():
+                return self._serve(True)
+            fields = self._fields()
             try:
                 value = loader()
             except Exception:  # noqa: BLE001 - stale, marked
-                return self._value, False
+                self._restore_fields(fields)
+                return self._serve(False)
+            self._restore_fields(fields)
             if _tampered():
                 _restore()
             stamp = self._now()
             if stamp is None or stamp < now:
-                return self._value, False
-            self._value = value
+                return self._serve(False)
+            try:
+                snapshot = copy.deepcopy(value)
+                checksum = self._fingerprint(snapshot)
+            except Exception:  # noqa: BLE001 - uncopyable
+                snapshot, checksum = value, None
+            if checksum is None:
+                # Fresh now, never re-served: an iterator
+                # or unchecksummable book refetches.
+                self._value, self._stamp = value, stamp
+                self._checksum = None
+                return value, True
+            self._value = snapshot
             self._stamp = stamp
-            return value, True
+            self._checksum = checksum
+            return self._serve(True)
 
     def invalidate(self) -> None:
         self._value = None
         self._stamp = None
+        self._checksum = self._fingerprint(None)
 
 
 def friction_verdict(*, spread, stop_distance) -> tuple[bool, str]:
@@ -1881,7 +2082,11 @@ _PINNED.update({
         "_COUNTER_SECRET_RE", "_SECRET_RE", "_DISSENT_RE",
         "_AUTHORITY_TOKENS", "_AUTHORITY16", "_STEMS16",
         "_SPELLINGS16", "_MORSE16", "_COMPACT16",
-        "_variants16", "binascii", "UNKNOWN_WINDOW_S",
+        "_variants16", "binascii", "copy", "pickle",
+        "_B85_ALPHABET",
+        "_PLAIN16",
+        "_puny_identity", "_puny_skeleton16",
+        "_puny_ascii16", "UNKNOWN_WINDOW_S",
         "BROKER_CACHE_TTL_S", "FRICTION_RATIO_LIMIT",
         "_canonical_decodings", "_spelled_readings",
         "_readings", "_phrase_dissent", "_secret_dressed",
@@ -1892,3 +2097,9 @@ _PINNED.update({
         "comment_hash", "idempotency_key", "Placement",
         "match_adoption", "BrokerFreshnessCache",
         "friction_verdict", "setup_alive")})
+_PINNED = MappingProxyType(_PINNED)
+_PIN_SNAPSHOT = tuple(_PINNED.items()) + (
+    ("_PINNED", _PINNED), ("_tampered", _tampered),
+    ("_restore", _restore), ("_pinned", _pinned))
+_tampered.__defaults__ = (_PIN_SNAPSHOT,)
+_restore.__defaults__ = (_PIN_SNAPSHOT,)

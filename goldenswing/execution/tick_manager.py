@@ -50,7 +50,10 @@ Design (two-phase, execution-safe):
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import functools
+import hashlib
 import math
 import re
 import threading
@@ -58,6 +61,7 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 from decimal import ROUND_FLOOR, Decimal
+from types import MappingProxyType
 
 from ..backtest.harness import ExitConfig
 from .executor import OrderRequest
@@ -119,10 +123,16 @@ _BRAILLE15 = {
         [1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13,
          29, 21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61,
          53])}
+# Order16c authority synonyms join the order15c set,
+# longest first so officially/legitimate strip whole
+# before official/legit can leave a residue stem.
 _AUTHORITY15 = (
-    "official", "authoritative", "verified", "certified",
-    "canonical", "actual", "genuine", "trusted",
-    "definitive", "authentic")
+    "authoritative", "legitimate", "sanctioned",
+    "definitive", "authorized", "authorised",
+    "officially", "canonical", "certified", "validated",
+    "attested", "endorsed", "approved", "official",
+    "verified", "authentic", "genuine", "trusted",
+    "actual", "legit")
 
 
 def _decode15(text: str) -> str:
@@ -187,11 +197,13 @@ def _canon(value, *, separators: bool = True) -> str:
     _cache_key = (_plain, bool(separators)) \
         if len(_plain) <= 256 else None
     if _cache_key is not None:
-        _cached = _CANON_CACHE.get(_cache_key)
+        # Order16c: checksummed entries only — a plain
+        # poisoned verdict recomputes whole.
+        _cached = _cache_get16(_CANON_CACHE, _cache_key)
         if _cached is not None:
             return _cached
     current = unicodedata.normalize(
-        "NFKD", _decode15(_plain))
+        "NFKD", _decode16(_plain))
     # Fixpoint over the WHOLE transform (battery53, same
     # shape as entry_gates._canon_text): a leet fold can put
     # a neighbour in word position ("S1@T1") AND separator
@@ -232,14 +244,27 @@ def _canon(value, *, separators: bool = True) -> str:
             if _cache_key is not None:
                 if len(_CANON_CACHE) >= 4096:
                     _CANON_CACHE.clear()
-                _CANON_CACHE[_cache_key] = folded
+                _CANON_CACHE[_cache_key] = _cache_entry16(
+                    _cache_key, folded)
             return folded
         current = folded
     if _cache_key is not None:
         if len(_CANON_CACHE) >= 4096:
             _CANON_CACHE.clear()
-        _CANON_CACHE[_cache_key] = current
+        _CANON_CACHE[_cache_key] = _cache_entry16(
+            _cache_key, current)
     return current
+
+
+_FLAG_FALSE16 = frozenset(w.replace("i", "l")
+                          for w in (
+    "0", "false", "no", "off", "not", "never", "disabled",
+    "disconnected", "unhealthy", "notok", "nottaken",
+    "notfilled", "rejected", "failed"))
+_FLAG_TRUE16 = frozenset(w.replace("i", "l")
+                         for w in (
+    "1", "true", "yes", "on", "ok", "taken", "filled",
+    "healthy", "connected", "enabled"))
 
 
 def _flag(value, default: bool = True) -> bool:
@@ -252,14 +277,9 @@ def _flag(value, default: bool = True) -> bool:
         word = _canon(value)
         # Order15c: chunked/NATO/braille false decodes in
         # _canon; dissent words mean themselves too.
-        if word in ("0", "false", "no", "off", "not",
-                    "never", "disabled", "disconnected",
-                    "unhealthy", "notok", "nottaken",
-                    "notfilled", "rejected", "failed"):
+        if word in _FLAG_FALSE16:
             return False
-        if word in ("1", "true", "yes", "on", "ok",
-                    "taken", "filled", "healthy",
-                    "connected", "enabled"):
+        if word in _FLAG_TRUE16:
             return True
     return default
 
@@ -304,7 +324,7 @@ def layer_identity(value) -> str:
     # digits fold to ASCII, and numeric parts lose leading
     # zeros / integral ".00" dress — "t.01", "t/1" and "t-1"
     # are one consumed trigger, never three layers.
-    text = _canon(_decode15(str.__str__(value)),
+    text = _canon(_decode16(str.__str__(value)),
                   separators=False)
     out = []
     i = 0
@@ -382,14 +402,514 @@ _FALSE15 = frozenset((
     "notconnected", "notdemo", "down", "degraded"))
 _DEMO_BAD15 = _FALSE15 | {"live", "real", "production",
                           "prod", "funded"}
+_AUTH_RE16 = "|".join(_AUTHORITY15)
 _SECRET_TEXT15 = re.compile(
-    r"(?i)\b(pass|pwd|password|passwd|passphrase|"
+    r"(?i)\b(?:(?:" + _AUTH_RE16 + r")[_-]?)?"
+    r"(pass|pwd|password|passwd|passphrase|"
     r"passcode|secret|token|api[_-]?key)\b"
     r"(\s*[:=]\s*|\s+)([A-Za-z0-9][A-Za-z0-9_\-]{5,})")
 _ASSIGN15 = re.compile(
-    r"(?i)\b(taken|filled|ok|demo|connected|healthy|"
+    r"(?i)\b(?:(?:" + _AUTH_RE16 + r")[_-]?)?"
+    r"(taken|filled|ok|demo|connected|healthy|"
     r"status|state|result|outcome|verdict|halted|blocked)"
     r"\s*[:=]\s*([A-Za-z0-9_\-]+)")
+
+
+# Order16c births merged into the order15c judges: uu /
+# morse / punycode / reversed / atbash / caesar / base85 /
+# ascii85 / rot13 dress of every word these seams judge
+# (flag, playbook, layer, stem, secret, action, plan),
+# authority synonyms and transformed/NATO/morse authority
+# beside a stem.  Only exact spellings of the bounded
+# vocabulary decode, so honest pass_rate / official_volume
+# / real_volume / true_range / xn--mnchen-3ya and near-miss
+# dress of volume/session/range read as themselves.
+_PLAIN16 = frozenset(_AUTHORITY15) | _STEM15 | _SECRET15 \
+    | _FALSE15 | _DEMO_BAD15 | frozenset((
+        "true", "yes", "on", "enabled", "partial",
+        "partialtier", "trail", "breakeven", "profitlock",
+        "chandelier", "narrativetrail", "external",
+        "modifysl", "layerstop", "scalpcap", "stophit",
+        "close", "earned", "touch", "layer", "hotscalp",
+        "manual", "qmm5", "funding", "structure",
+        "acceptance", "bemode"))
+_EXTRA16 = ("tp1_r", "tp1_pct", "tp2_r", "tp2_pct",
+            "tp3_r", "tp3_pct")
+_HONEST16 = frozenset((
+    "volume", "session", "range", "form", "rate", "index",
+    "count", "through", "word", "words", "mnchen",
+    "passrate", "officialvolume", "realvolume",
+    "truerange"))
+_MORSE16 = MappingProxyType({
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"})
+_ROT13_16 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH16 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_CAESAR16 = tuple(
+    str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "".join(chr((i + shift) % 26 + 97)
+                for i in range(26)))
+    for shift in range(26))
+
+
+def _spellings16():
+    """Every birth dress of one judged word, mapped back
+    to the word.  Caesar binds only long words (short
+    stems stay honest); rot13/reversed/atbash from four
+    letters.  Exact-case and unambiguous casefold maps:
+    base85 is case-sensitive and a casefold collision
+    must never decode to the wrong word."""
+    morse_word = {letter: code
+                  for code, letter in _MORSE16.items()}
+    nato_word = {}
+    for form, letter in _NATO15.items():
+        nato_word.setdefault(letter, form)
+    braille_word = {letter: cell
+                    for cell, letter in _BRAILLE15.items()}
+    words = _PLAIN16 | frozenset(_EXTRA16)
+    exact, folded, ambiguous = {}, {}, set()
+    for word in sorted(words):
+        raw = word.encode()
+        b85 = base64.b85encode(raw).decode()
+        a85 = base64.a85encode(raw).decode()
+        forms = {
+            b85, a85, "<~" + a85 + "~>", "<~" + b85 + "~>",
+            binascii.b2a_uu(raw).decode().strip()}
+        if word.isalpha():
+            forms.add(f"xn--{word}-")
+            forms.add((word + "ü").encode("idna").decode())
+            forms.add(" ".join(morse_word[c] for c in word))
+            forms.add("/".join(morse_word[c] for c in word))
+            forms.add(" ".join(nato_word[c] for c in word))
+            forms.add("".join(
+                braille_word[c] for c in word))
+        if len(word) >= 4:
+            forms.add(word.translate(_ROT13_16))
+            forms.add(word[::-1])
+            forms.add(word.translate(_ATBASH16))
+        if len(word) >= 5 or word in _AUTHORITY15 \
+                or word == "pass":
+            forms |= {word.translate(_CAESAR16[n])
+                      for n in range(1, 26)}
+        for form in forms:
+            low = form.casefold()
+            if low == word or low in words \
+                    or low in _HONEST16:
+                continue
+            exact.setdefault(form, word)
+            if low in folded and folded[low] != word:
+                ambiguous.add(low)
+            else:
+                folded.setdefault(low, word)
+    for low in ambiguous:
+        folded.pop(low, None)
+    return MappingProxyType(exact), MappingProxyType(folded)
+
+
+_SPELLINGS16, _SPELLINGS_CF16 = _spellings16()
+
+
+def _spelling16(chunk):
+    word = _SPELLINGS16.get(chunk)
+    if word is None:
+        word = _SPELLINGS_CF16.get(chunk.casefold())
+    return word
+
+
+_COMPOSITES16 = frozenset(
+    [auth + stem for auth in _AUTHORITY15
+     for stem in _STEM15 | _SECRET15]
+    + [stem + auth for auth in _AUTHORITY15
+       for stem in _STEM15 | _SECRET15])
+
+
+def _composite16(word):
+    """Authority+stem/secret (either order) plain reading."""
+    if word in _PLAIN16 or word in _COMPOSITES16:
+        return word
+    return None
+
+
+def _transformed16(chunk):
+    """Rot13/atbash/reversed/caesar of a whole composite
+    (officialfilled) — exact spellings already cover the
+    single judged words."""
+    low = chunk.casefold()
+    if not low.isalpha() or len(low) < 9:
+        return None
+    cands = [low.translate(_ROT13_16),
+             low.translate(_ATBASH16), low[::-1]]
+    cands += [low.translate(_CAESAR16[n])
+              for n in range(1, 26) if n != 13]
+    for cand in cands:
+        if _composite16(cand) is not None:
+            return cand
+    return None
+
+
+def _encoded16(chunk):
+    """Base85/ascii85/uu of a whole composite, accepted
+    only when it spells a judged word/composite."""
+    bare = chunk[2:-2] if chunk.startswith("<~") \
+        and chunk.endswith("~>") else chunk
+    if len(bare) < 8 or bare.isalpha():
+        return None
+    for decode in (base64.b85decode, base64.a85decode,
+                   binascii.a2b_uu):
+        try:
+            out = decode(bare).decode("utf-8")
+        except Exception:  # noqa: BLE001,S112 - not dress
+            continue
+        if _composite16(out.casefold()) is not None:
+            return out.casefold()
+    return None
+
+
+def _puny16(label):
+    body = label[4:].casefold()
+    match = re.fullmatch(r"([a-z]+)-[a-z]*(\d+)", body)
+    if match and match.group(1) in _PLAIN16:
+        return match.group(1) + match.group(2)
+    if body.endswith("-") \
+            and _composite16(body[:-1]) is not None:
+        return body[:-1]
+    try:
+        decoded = body.encode().decode("punycode")
+        canonical = decoded.encode("punycode").decode()
+    except Exception:  # noqa: BLE001 - not punycode
+        return label
+    if canonical != body or not decoded:
+        return label
+    ascii_part = "".join(
+        _CONFUSABLES.get(c, c) for c in decoded
+        if ord(c) < 128 or c in _CONFUSABLES).casefold()
+    if _composite16(ascii_part) is not None:
+        return ascii_part
+    folded = unicodedata.normalize("NFKD", decoded)
+    skeleton = "".join(
+        _CONFUSABLES.get(c, c) for c in folded
+        if not unicodedata.combining(c)
+        and (ord(c) < 128 or c in _CONFUSABLES)).casefold()
+    if _composite16(skeleton) is not None:
+        return skeleton
+    return label
+
+
+_MORSE_RUN16 = re.compile(
+    r"[.\-—·•]+(?:[\s/|;:,]+[.\-—·•]+)+")
+
+
+def _morse_text16(text):
+    def _sub(match):
+        tokens = [tok.translate(
+            str.maketrans("—·•", "-.."))
+            for tok in re.split(r"[\s/|;:,]+", match.group(0))
+            if tok]
+        if len(tokens) >= 2 and all(
+                tok in _MORSE16 for tok in tokens):
+            decoded = "".join(_MORSE16[tok] for tok in tokens)
+            if _composite16(decoded) is not None:
+                return decoded
+        return match.group(0)
+
+    return _MORSE_RUN16.sub(_sub, text)
+
+
+def _chunk16(chunk):
+    """One whitespace chunk in any birth dress read as
+    the plain word/composite it spells; honest chunks
+    return themselves."""
+    if not chunk or len(chunk) > 128:
+        return chunk
+    word = _spelling16(chunk)
+    if word is not None:
+        return word
+    low = chunk.casefold()
+    if _composite16(low) is not None:
+        return chunk
+    # Plain identifier fast path (config/request keys
+    # every tick): only a dressed part or a long alpha
+    # composite can decode; everything else is itself.
+    if chunk.replace("_", "").isalnum() and (
+            ("_" in chunk and not any(
+                _spelling16(part)
+                for part in chunk.split("_") if part)) or (
+                "_" not in chunk
+                and not (chunk.isalpha() and len(chunk) >= 9)
+                and not any(_spelling16(chunk[:pos])
+                            and chunk[pos:].isdigit()
+                            for pos in range(1, len(chunk))))):
+        return chunk
+    for pos, char in enumerate(chunk):
+        if char in "=:" and pos:
+            word = _spelling16(chunk[:pos])
+            if word is not None:
+                return word + char + _chunk16(chunk[pos + 1:])
+    for sep in ("=", ":"):
+        if sep in chunk:
+            head, _, tail = chunk.partition(sep)
+            if head and tail and (
+                    _spelling16(head) is not None
+                    or _composite16(head.casefold())
+                    is not None):
+                return _chunk16(head) + sep + _chunk16(tail)
+            break
+    stripped = chunk.strip("\"'()[]{}")
+    core = stripped.rstrip(".,;")
+    if core != chunk:
+        decoded = _chunk16(core)
+        if decoded != core:
+            return chunk.replace(core, decoded, 1)
+    word = _transformed16(chunk) or _encoded16(chunk)
+    if word is not None:
+        return word
+    # Glued dress: dressed authority beside a plain stem,
+    # plain authority beside a dressed stem, dressed word
+    # glued to a digit (layer1) — every split position.
+    for pos in range(1, len(chunk)):
+        head = chunk[:pos].rstrip("_-")
+        tail = chunk[pos:].lstrip("_-")
+        if not head or not tail:
+            continue
+        head_word = _spelling16(head)
+        tail_word = _spelling16(tail)
+        head_plain = re.sub(r"[^a-z0-9]", "",
+                            head.casefold())
+        tail_plain = re.sub(r"[^a-z0-9]", "",
+                            tail.casefold())
+        sep = "_" if "_" in chunk[pos - 1:pos + 1] else ""
+        if head_word is not None and (
+                tail.isdigit()
+                or _composite16(tail_plain) is not None):
+            return head_word + sep + tail
+        if tail_word is not None and (
+                _composite16(head_plain) is not None):
+            return head + sep + tail_word
+        if head_word is not None and tail_word is not None:
+            return head_word + sep + tail_word
+    parts = re.split(r"([_\-./|;:]+)", chunk)
+    if len(parts) > 1:
+        changed = False
+        for i, part in enumerate(parts):
+            word = _spelling16(part) if part else None
+            if word is not None:
+                parts[i] = word
+                changed = True
+        if changed:
+            return "".join(parts)
+    return chunk
+
+
+def _merge16(joined, first_len):
+    """Chunked-encoding rejoin only: exact spelling,
+    encoded composite, spelling before =value, or a
+    spelling spanning the seam glued to a digit/stem.
+    Plain word + dressed word across a space never merges
+    (trail <dressed password> stays two words)."""
+    word = _spelling16(joined)
+    if word is not None:
+        return word
+    for pos, char in enumerate(joined):
+        if char == "=" and pos:
+            word = _spelling16(joined[:pos])
+            if word is not None:
+                return word + "=" + _chunk16(joined[pos + 1:])
+    word = _encoded16(joined)
+    if word is not None:
+        return word
+    for pos in range(1, len(joined)):
+        head = joined[:pos].rstrip("_-")
+        tail = joined[pos:].lstrip("_-")
+        if not head or not tail:
+            continue
+        word = _spelling16(head)
+        if word is not None and pos > first_len and (
+                tail.isdigit()
+                or _composite16(re.sub(
+                    r"[^a-z0-9]", "", tail.casefold()))
+                is not None):
+            return word + (
+                "_" if joined[pos:].startswith("_")
+                else "") + tail
+        tail_word = _spelling16(tail)
+        if tail_word is not None and pos < first_len and \
+                _composite16(re.sub(
+                    r"[^a-z0-9]", "", head.casefold())) \
+                is not None:
+            return head + (
+                "_" if joined[pos:].startswith("_")
+                else "") + tail_word
+    return None
+
+
+def _decode16(text):
+    """Birth dress decoded in place inside the existing
+    judges: braille/NATO (order15c), morse runs, punycode
+    labels, chunked encodings rejoined, dressed chunks."""
+    if not isinstance(text, str):
+        return text
+    plain = str.__str__(text)
+    if not plain or len(plain) > 4096:
+        return plain
+    word = _spelling16(plain.strip())
+    if word is not None:
+        return word
+    if plain.replace("_", "").isalnum() \
+            and not (plain.isalpha() and len(plain) >= 9):
+        return _chunk16(plain)
+    # Braille/NATO runs decode in place (order15c), so
+    # <NATO filled>=false keeps its assignment seam;
+    # concatenated NATO (no seams) decodes whole.
+    out = re.sub(
+        r"[\u2800-\u28ff]+",
+        lambda m: "".join(
+            _BRAILLE15.get(c, "") for c in m.group(0))
+        or m.group(0), plain)
+    out = _NATO_SEQ15.sub(
+        lambda m: "".join(
+            _NATO15[t.casefold()] for t in
+            re.split(r"[^A-Za-z]+", m.group(0)) if t), out)
+    if out == plain and plain.isalpha() and len(plain) >= 9:
+        out = _decode15(plain)
+    if any(c in out for c in ".-—·•"):
+        out = _morse_text16(out)
+    if "xn--" in out.casefold():
+        out = re.sub(r"(?i)xn--[a-z0-9-]+",
+                     lambda m: _puny16(m.group(0)), out)
+    tokens = re.split(r"(\s+)", out)
+    chunks = [t for t in tokens if t and not t.isspace()]
+    if len(chunks) >= 2:
+        # Chunked encoding: adjacent chunks rejoined spell
+        # one judged word (exact spelling/glued/composite).
+        merged, i = [], 0
+        while i < len(chunks):
+            joined = chunks[i]
+            hit = None
+            for j in range(i + 1, min(len(chunks), i + 4)):
+                joined += chunks[j]
+                decoded = _merge16(joined, len(chunks[i]))
+                if decoded is not None:
+                    hit = (j, decoded)
+                    break
+            if hit is not None:
+                merged.append(hit[1])
+                i = hit[0] + 1
+            else:
+                merged.append(_chunk16(chunks[i]))
+                i += 1
+        out = " ".join(merged)
+        out = re.sub(r"\blayer (\d+)\b", r"layer\1", out)
+        return out
+    return _chunk16(out.strip()) \
+        if out.strip() != out else _chunk16(out)
+
+
+def _cache_entry16(key, value):
+    """Key-bound checksummed canon-cache entry (order16c):
+    a poisoned verdict fails validation and recomputes."""
+    return (value, hashlib.blake2b(
+        repr(key).encode() + repr(value).encode(),
+        digest_size=16).digest())
+
+
+def _cache_get16(cache, key):
+    try:
+        entry = cache.get(key)
+    except Exception:  # noqa: BLE001 - hostile cache
+        return None
+    if type(entry) is tuple and len(entry) == 2 \
+            and isinstance(entry[0], str) \
+            and entry[1] == hashlib.blake2b(
+                repr(key).encode()
+                + repr(entry[0]).encode(),
+                digest_size=16).digest():
+        return entry[0]
+    return None
+
+
+# Callback pin/restore (order16c): a descriptor/generator
+# callback rebinding the judges/vocab or poisoning the
+# canon cache mid-scan minted the verdict that followed.
+# Pin before any callback zone, restore after it (and
+# immediately after each descriptor read inside a scan).
+_PIN_NAMES16 = (
+    "_AUTHORITY15", "_STEM15", "_SECRET15", "_FALSE15",
+    "_DEMO_BAD15", "_PLAIN16", "_SPELLINGS16",
+    "_SPELLINGS_CF16", "_NATO15", "_BRAILLE15",
+    "_CONFUSABLES", "_LEET", "_SECRET_TEXT15",
+    "_ASSIGN15", "_NATO_SEQ15", "_CANON_CACHE",
+    "_decode15", "_decode16", "_canon", "_flag", "_pb",
+    "layer_identity", "_reading15", "_value_bad15",
+    "_decode_text15", "_text_bad15", "_redact15",
+    "_redact_deep15", "_dissent15", "_forged_via15",
+    "_clean_tiers", "_cache_entry16", "_cache_get16",
+    "_pin16", "_restore16", "_restore_current16",
+    "_fin", "_pos_fin", "_integral", "_direction",
+    "_symbol_ok", "_cfg_num", "_clean_targets", "_price",
+    "_volume", "_cfg_cap", "_playbooks", "_ticket",
+    "_is_true", "_plan_get")
+
+
+_PIN_STACK16 = []
+
+
+def _pin16():
+    saved = {name: globals()[name] for name in _PIN_NAMES16
+             if name in globals()}
+    pin = (saved, dict(_CANON_CACHE))
+    _PIN_STACK16.append(pin)
+    return pin
+
+
+def _restore16(pin):
+    saved, cache = pin
+    globals().update(saved)
+    try:
+        _CANON_CACHE.clear()
+        _CANON_CACHE.update(cache)
+    except Exception:  # noqa: BLE001 - cache rebound away
+        globals()["_CANON_CACHE"] = dict(cache)
+    for i in range(len(_PIN_STACK16) - 1, -1, -1):
+        if _PIN_STACK16[i] is pin:
+            del _PIN_STACK16[i]
+            break
+
+
+def _restore_current16():
+    """Restore the innermost pin without popping it: call
+    right after a callback zone (descriptor/getattr read)
+    inside a pinned entry point, before the next judge."""
+    if _PIN_STACK16:
+        saved, cache = _PIN_STACK16[-1]
+        globals().update(saved)
+        try:
+            _CANON_CACHE.clear()
+            _CANON_CACHE.update(cache)
+        except Exception:  # noqa: BLE001 - cache rebound
+            globals()["_CANON_CACHE"] = dict(cache)
+
+
+def _pinned16(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        pin = _pin16()
+        restore = _restore16
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            restore(pin)
+
+    return wrapper
 
 
 def _reading15(name) -> str:
@@ -399,7 +919,7 @@ def _reading15(name) -> str:
     if not isinstance(name, str):
         return ""
     word = re.sub(r"[^a-z0-9]", "",
-                  _decode15(str.__str__(name)).casefold())
+                  _decode16(str.__str__(name)).casefold())
     for prefix in _AUTHORITY15:
         if word.startswith(prefix) and len(word) > len(prefix):
             return word[len(prefix):]
@@ -430,21 +950,14 @@ def _value_bad15(stem: str, value) -> bool:
 _NATO_SEQ15 = re.compile(
     r"(?i)\b(?:" + "|".join(sorted(_NATO15)) + r")"
     r"(?:[ \-_./:;|]+(?:" + "|".join(sorted(_NATO15))
-    + r")){2,}\b")
+    + r")){2,}(?![A-Za-z])")
 
 
 def _decode_text15(text: str) -> str:
     """Encoded labels inside free text decoded in place,
-    so ``<NATO filled>=false`` judges as filled=false."""
-    out = re.sub(
-        r"[\u2800-\u28ff]+",
-        lambda m: "".join(
-            _BRAILLE15.get(c, "") for c in m.group(0))
-        or m.group(0), text)
-    return _NATO_SEQ15.sub(
-        lambda m: "".join(
-            _NATO15[t.casefold()] for t in
-            re.split(r"[^A-Za-z]+", m.group(0)) if t), out)
+    so ``<NATO filled>=false`` judges as filled=false.
+    Order16c: every birth dress decodes here too."""
+    return _decode16(text)
 
 
 def _text_bad15(text: str) -> bool:
@@ -512,11 +1025,17 @@ def _redact_deep15(value, depth=0):
     return value
 
 
-def _dissent15(value, _depth=0, _budget=None, _seen=None):
+def _fp16(budget, value, items):
+    budget[2].append((id(value), type(value).__name__,
+                      tuple(items[:64])))
+
+
+def _dissent_scan15(value, _depth=0, _budget=None,
+                    _seen=None):
     """True when stored extras deny taken/filled/ok (or
     carry secret/callback dress) in any container."""
     if _budget is None:
-        _budget, _seen = [4096], set()
+        _budget, _seen = [4096, False, [], None], set()
     if _depth > 8 or _budget[0] <= 0:
         return True
     _budget[0] -= 1
@@ -541,11 +1060,18 @@ def _dissent15(value, _depth=0, _budget=None, _seen=None):
             type_name = "dict"
         if type_name == "ChainMap":
             maps = vars(value).get("maps") or []
-            return any(_dissent15(dict(m), _depth + 1,
+            return any(_dissent_scan15(dict(m), _depth + 1,
                                   _budget, _seen)
                        for m in list(maps)[:50]
                        if isinstance(m, dict))
         if isinstance(value, dict):
+            _fp16(_budget, value, [
+                (repr(k)[:32],
+                 repr(v)[:32] if isinstance(
+                     v, (str, bytes, bool, int, float,
+                         type(None)))
+                 else type(v).__name__)
+                for k, v in list(dict.items(value))])
             for key, item in list(dict.items(value))[:1000]:
                 stem = _reading15(key)
                 if stem in _SECRET15 and item not in (
@@ -553,7 +1079,7 @@ def _dissent15(value, _depth=0, _budget=None, _seen=None):
                     return True
                 if stem in _STEM15 and _value_bad15(stem, item):
                     return True
-                if _dissent15(item, _depth + 1,
+                if _dissent_scan15(item, _depth + 1,
                               _budget, _seen):
                     return True
             return False
@@ -567,11 +1093,19 @@ def _dissent15(value, _depth=0, _budget=None, _seen=None):
                 if isinstance(value, set) \
                 else list(frozenset.__iter__(value))
         elif type_name == "deque":
+            _budget[1] = True
             rows = list(value)
+            if _budget[3] is not None:
+                _restore16(_budget[3])
         elif type_name == "Counter":
             rows = list(dict.values(value))
         if rows is not None:
-            return any(_dissent15(row, _depth + 1,
+            _fp16(_budget, value, [
+                repr(r)[:32] if isinstance(
+                    r, (str, bytes, bool, int, float,
+                        type(None)))
+                else type(r).__name__ for r in rows])
+            return any(_dissent_scan15(row, _depth + 1,
                                   _budget, _seen)
                        for row in rows[:1000])
         # Descriptor dissent: a property spelling a stem (or
@@ -584,10 +1118,23 @@ def _dissent15(value, _depth=0, _budget=None, _seen=None):
                 if stem not in _STEM15 \
                         and stem not in _SECRET15:
                     continue
+                _budget[1] = True
                 try:
                     claimed = member.__get__(value, klass)
                 except Exception:  # noqa: BLE001 - lying desc
                     return True
+                finally:
+                    # Order16c: the descriptor callback may
+                    # have rebound judges/vocab or poisoned
+                    # the cache; restore before judging on.
+                    if _budget[3] is not None:
+                        _restore16(_budget[3])
+                _fp16(_budget, value, [(
+                    name,
+                    repr(claimed)[:64] if isinstance(
+                        claimed, (str, bytes, bool, int,
+                                  float, type(None)))
+                    else type(claimed).__name__)])
                 if stem in _SECRET15 and claimed not in (
                         None, "", "<redacted>"):
                     return True
@@ -595,13 +1142,43 @@ def _dissent15(value, _depth=0, _budget=None, _seen=None):
                     return True
         stored = getattr(value, "__dict__", None)
         if isinstance(stored, dict):
-            return _dissent15(stored, _depth + 1,
+            return _dissent_scan15(stored, _depth + 1,
                               _budget, _seen)
         return False
     except Exception:  # noqa: BLE001 - hostile container
         return True
     finally:
         _seen.discard(oid)
+
+
+def _dissent15(value):
+    """Pin/restore + rescan-until-stable wrapper (order16c):
+    a callback rebinding judges/vocab, poisoning the canon
+    cache, mutating an already-scanned container or
+    flipping a descriptor after its first read never mints
+    the verdict; entries it planted are restored away."""
+    pin = _pin16()
+    restore = _restore16
+    scan = _dissent_scan15
+    try:
+        previous, stable = None, 0
+        for _round in range(5):
+            budget = [4096, False, [], pin]
+            if scan(value, 0, budget, set()):
+                return True
+            if not budget[1]:
+                return False
+            fingerprint = tuple(budget[2])
+            if fingerprint == previous:
+                stable += 1
+                if stable >= 2:
+                    return False
+            else:
+                stable = 0
+            previous = fingerprint
+        return True
+    finally:
+        restore(pin)
 
 
 def _forged_via15(via) -> bool:
@@ -675,7 +1252,7 @@ def _playbooks(value) -> tuple:
     return ()
 
 
-def _clean_tiers(raw) -> tuple:
+def _clean_tiers_body(raw) -> tuple:
     """(trigger_R, fraction) tiers, degenerate entries absent:
     trigger finite >= 0, fraction in (0, 1], ascending trigger.
 
@@ -684,6 +1261,8 @@ def _clean_tiers(raw) -> tuple:
     dissent/secret/callback row anywhere in the schedule
     corrupts the WHOLE schedule (no partial banks off a
     ladder whose own rows deny the fill)."""
+    _dissent = _dissent15
+
     def _is_num(v):
         return isinstance(v, (int, float, Decimal)) \
             or type(v).__name__ == "Fraction"
@@ -746,24 +1325,24 @@ def _clean_tiers(raw) -> tuple:
         if isinstance(item, (list, tuple)) \
                 or type(item).__name__ == "deque":
             row = list(item)
-            if len(row) > 2 and _dissent15(row[2:]):
+            if len(row) > 2 and _dissent(row[2:]):
                 return ()
             if len(row) != 2:
-                if _dissent15(item):
+                if _dissent(item):
                     return ()
                 continue
             trig_raw, frac_raw = row
         elif isinstance(item, dict) \
                 or type(item).__name__ in (
                     "mappingproxy", "ChainMap"):
-            if _dissent15(item):
+            if _dissent(item):
                 return ()
             continue
         else:
             try:
                 trig_raw, frac_raw = item
             except Exception:  # noqa: BLE001
-                if _dissent15(item):
+                if _dissent(item):
                     return ()
                 continue
 
@@ -791,6 +1370,22 @@ def _clean_tiers(raw) -> tuple:
             out.append((trig, frac))
             total += frac
     return tuple(out)
+
+
+def _clean_tiers(raw) -> tuple:
+    """Order16c: a generator/custom iterable ladder is a
+    callback zone — pin judges/vocab/cache around it and
+    restore after; plain containers judge direct."""
+    if raw is None or isinstance(raw, (list, tuple, dict)) \
+            or type(raw).__name__ in (
+                "deque", "mappingproxy", "ChainMap"):
+        return _clean_tiers_body(raw)
+    pin = _pin16()
+    restore = _restore16
+    try:
+        return _clean_tiers_body(raw)
+    finally:
+        restore(pin)
 
 
 #: Standing broker volume grid (Exness gold: 0.01 step).  A tier
@@ -1403,6 +1998,7 @@ class TickManager:
 
     # ------------------------------------------------------------ lifecycle
     @staticmethod
+    @_pinned16
     def planned_stop(request: OrderRequest,
                      exits: ExitConfig | None = None) -> float:
         """Broker SL for a new order: the BUFFERED structural stop.
@@ -1418,7 +2014,9 @@ class TickManager:
             return 0.0
         ex = exits if isinstance(exits, ExitConfig) else ExitConfig()
         d = _direction(getattr(request, "direction", None))
+        _restore_current16()
         sl = _price(getattr(request, "stop_loss", None))
+        _restore_current16()
         if d is None or sl is None:
             return 0.0
         # Side/magnitude against the entry reference when one is
@@ -1461,6 +2059,7 @@ class TickManager:
         return out if out is not None else 0.0
 
     @_locked
+    @_pinned16
     def open(self, *, ticket: int, request: OrderRequest,
              fill_price: float, entry_bar: int,
              broker_sl: float | None = None,
@@ -1536,6 +2135,9 @@ class TickManager:
                 is True)
         except Exception:  # noqa: BLE001 - unreadable request
             _req_playbook = ""
+        # Order16c: snapshot getters are a callback zone;
+        # restore judges/vocab/cache before booking on.
+        _restore_current16()
         pos = self._stepper.open(ticket=ticket, request=request,
                                  fill_price=fill_price,
                                  entry_bar=entry_bar)
@@ -1655,6 +2257,7 @@ class TickManager:
 
     # --------------------------------------------- narrative plan wiring
     @_locked
+    @_pinned16
     def attach_narrative_plan(self, ticket: int, plan: dict, *,
                               atr: float = 0.0,
                               choch_extreme: float | None = None,
@@ -1688,6 +2291,7 @@ class TickManager:
             return False
         if _dissent15(plan):
             return False
+        _restore_current16()
         _keys = [_reading15(k) for k in dict.keys(plan)
                  if isinstance(k, str)]
         if _keys and all(k in _STEM15 for k in _keys):
@@ -3373,6 +3977,7 @@ class TickManager:
         return actions
 
     @_locked
+    @_pinned16
     def apply(self, ticket: int, action: TickAction) -> None:
         """Commit an action after the executor reported success.
 
@@ -3396,6 +4001,7 @@ class TickManager:
             # applied after it banked volume nobody held.
             return
         kind = getattr(action, "kind", None)
+        _restore_current16()
         if not isinstance(kind, str):
             return  # lying-__eq__ kind (exec6c)
         # Order15c encoded kind/reason reads as the plain
@@ -3406,6 +4012,7 @@ class TickManager:
                 "scalpcap": "scalp_cap",
                 "stophit": "stop_hit"}.get(kind, kind)
         reason = getattr(action, "reason", "")
+        _restore_current16()
         reason = _reading15(reason) \
             if isinstance(reason, str) else ""
         reason = {"profitlock": "profit_lock",

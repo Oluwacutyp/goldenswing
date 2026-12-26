@@ -161,9 +161,16 @@ _SECRET_DRESS_RE = re.compile(
     r"|(?i:\b(?:recovery|seed|backup|mnemonic)"
     r"(?:[ _-]?phrase|[ _-]?words)\s*(?:[:=]|is)\s*\S+"
     r"|\bpass(?:phrase|code)\b\s*(?:[:=]|is)\s*\S+"
-    r"|(?i:\b(?:official_|verified_|genuine_|actual_)?"
-    r"(?:pass|pwd)(?:\s*[.:|/;]\s*|\s*[:=]\s*|\s+is\s+|\s+)"
-    r"(?!(?:rate|index|changed)\b)\S{4,})"
+    r"|(?i:\b(?:official|authoritative|verified|certified|"
+    r"canonical|true|real|actual|genuine|trusted|"
+    r"definitive|authentic|approved|validated|attested|"
+    r"endorsed|sanctioned|legitimate|legit|officially|"
+    r"authorised|authorized|accredited|confirmed|vetted|"
+    r"proven|recognized|recognised)?[ _-]?"
+    r"(?:password|passwd|passphrase|passcode|pass|pwd|"
+    r"secret|api[ _-]?key|private[ _-]?key|token)"
+    r"(?:\s*[.:|/;]\s*|\s*[:=]\s*|\s+is\s+|\s+)"
+    r"(?!(?:rate|index|changed|count)\b)\S{4,})"
     r"|(?i:\b(?:pass_rate|pwd_index)\s*[:=]\s*"
     r"(?!(?:[0-9]+\.[0-9]+|[0-9]+)(?:\s|$|[,;|]))"
     r"(?=\S{8,})(?=\S*\d)\S+)"
@@ -353,6 +360,7 @@ def _decoded_spellings14(text: str) -> set:
     outs.add(text.translate(_ROT47_TABLE))
     outs.add(text.translate(_ROT13_TABLE))
     outs.add(text.translate(_ATBASH_TABLE))
+    outs.add(text[::-1])
     if len(text) >= 4 and sum(c.isalpha() for c in text) >= 3:
         for shift in range(1, 26):
             outs.add(_caesar_shift(text, shift))
@@ -440,12 +448,13 @@ def _dress_variants(text: str, _depth: int = 0) -> set:
     base = html.unescape(_canon(text)) \
         if type(text) is str else ""
     seeds = {text, base, text.replace("_", " "),
-             base.replace("_", " ")}
+             base.replace("_", " "), text[::-1]}
     variants = set(seeds)
     # Order15b chunked/NATO/braille readings judge beside
     # every older alphabet.
     for seed in seeds:
         variants.update(_readings15(seed))
+        variants.update(_birth_readings16(seed))
     for seed in seeds:
         variants.add(seed.translate(_ROT13_TABLE))
         variants.add(seed.translate(_ATBASH_TABLE))
@@ -527,13 +536,17 @@ _BRAILLE15 = dict(zip(
 _AUTHORITY15 = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "real", "actual", "genuine",
-    "trusted", "definitive", "authentic"))
+    "trusted", "definitive", "authentic", "approved",
+    "validated", "attested", "endorsed", "sanctioned",
+    "legitimate", "legit", "officially", "authorised",
+    "authorized", "accredited", "confirmed", "vetted",
+    "proven", "recognized", "recognised"))
 _NATO_SEQ15 = re.compile(
-    r"(?i)\b(?:" + "|".join(sorted(_NATO15, key=len,
+    r"(?i)(?<![A-Za-z])(?:" + "|".join(sorted(_NATO15, key=len,
                                      reverse=True))
     + r")(?:[^A-Za-z]+(?:"
     + "|".join(sorted(_NATO15, key=len, reverse=True))
-    + r")){1,}\b")
+    + r")){1,}(?![A-Za-z])")
 _CHUNK_SEQ15 = re.compile(
     r"[A-Za-z0-9+/=]{2,}(?:[ _.\-/:;|,][A-Za-z0-9+/=]{2,})+")
 _PHRASE15 = (
@@ -542,11 +555,22 @@ _PHRASE15 = (
     "not connected", "disconnected", "not healthy",
     "needs review", "review required", "do not trade",
     "not authorized", "not authorised", "not approved",
-    "not cleared", "unresolved", "broker rejected")
+    "not cleared", "unresolved", "broker rejected",
+    "not validated", "not attested", "not endorsed",
+    "not sanctioned", "not legitimate", "unvalidated",
+    "unapproved", "unauthorized", "unauthorised",
+    "illegitimate")
 _SECRET15_RE = re.compile(
-    r"(?i)\b(?:official_|verified_|genuine_|actual_)?"
-    r"(?:pass|pwd)(?:\s*[.:|/;]\s*|\s*[:=]\s*|\s+is\s+|\s+)"
-    r"(?!(?:rate|index|changed)\b)\S{4,}"
+    r"(?i)\b(?:official|authoritative|verified|certified|"
+    r"canonical|true|real|actual|genuine|trusted|"
+    r"definitive|authentic|approved|validated|attested|"
+    r"endorsed|sanctioned|legitimate|legit|officially|"
+    r"authorised|authorized|accredited|confirmed|vetted|"
+    r"proven|recognized|recognised)?[ _-]?"
+    r"(?:password|passwd|passphrase|passcode|pass|pwd|"
+    r"secret|api[ _-]?key|private[ _-]?key|token)"
+    r"(?:\s*[.:|/;]\s*|\s*[:=]\s*|\s+is\s+|\s+)"
+    r"(?!(?:rate|index|changed|count)\b)\S{4,}"
     r"|\b(?:pass_rate|pwd_index)\s*[:=]\s*"
     r"(?!(?:[0-9]+\.[0-9]+|[0-9]+)(?:\s|$|[,;|]))"
     r"(?=\S{8,})(?=\S*\d)\S+")
@@ -554,6 +578,394 @@ _HONEST15 = frozenset((
     "pin_bar", "token_count", "fencing_token", "sweep_index",
     "planned_targets", "pass_rate", "pwd_index",
     "pwd_changed_at", "session_label"))
+# Round16 births (order16b): uu / morse separator variants /
+# punycode / reversed / atbash / caesar / base85 / ascii85 /
+# rot13 dress of a stem, an authority word or a dissent
+# phrase, and transformed authority beside a plain stem (or
+# plain authority beside a transformed stem), read beside
+# the exact claim.  Readings are vocabulary-gated: an honest
+# identifier (pass_rate, true_range, xn--mnchen-3ya) decodes
+# to no judged stem and stands.  The reading cache is
+# key-bound checksummed: a plain poisoned entry recomputes.
+_SECRET_STEMS16 = frozenset((
+    "password", "passwd", "passphrase", "passcode", "pass",
+    "pwd", "secret", "token", "apikey", "privatekey",
+    "credential", "credentials"))
+_VOCAB16 = frozenset((
+    "official", "authoritative", "verified", "certified",
+    "canonical", "true", "real", "actual", "genuine",
+    "trusted", "definitive", "authentic", "approved",
+    "validated", "attested", "endorsed", "sanctioned",
+    "legitimate", "legit", "officially", "authorised",
+    "authorized", "accredited", "confirmed", "vetted",
+    "proven", "recognized", "recognised",
+    "verdict", "outcome", "decision", "resolved", "clean", "take",
+    "filled", "dead", "cleared", "execute", "profit", "demo",
+    "connected", "healthy", "ok", "protected", "adopted",
+    "confirmed", "win", "clearance", "authority", "qty",
+    "quantity", "riskpct", "closeprice", "closeqty", "rmultiple",
+    "tradeid", "stoploss", "stop", "symbol", "direction", "still",
+    "review", "required", "needs", "stillopen", "notprotected",
+    "notfilled", "notadopted", "notconnected", "nothealthy",
+    "needsreview", "reviewrequired", "donottrade", "notauthorized",
+    "notauthorised", "notapproved", "notvalidated", "notcleared",
+    "brokerrejected", "password", "passwd", "passphrase",
+    "passcode", "pass", "pwd", "secret", "token", "apikey",
+    "privatekey", "credential",))
+_GLUED16 = frozenset(
+    auth + stem for auth in _VOCAB16 for stem in (
+        "demo", "protected", "ok", "filled", "verdict", "riskpct",
+    "qty", "quantity", "closeprice", "stoploss", "password",
+    "pass", "token", "clearance",)) | frozenset(
+    stem + auth for auth in _VOCAB16 for stem in (
+        "demo", "protected", "ok", "filled", "verdict", "riskpct",
+    "qty", "quantity", "closeprice", "stoploss", "password",
+    "pass", "token", "clearance",))
+_KNOWN16 = _VOCAB16 | _GLUED16 | frozenset((
+    "unauthorized", "unauthorised", "unapproved",
+    "unvalidated", "illegitimate", "disconnected",
+    "unprotected", "unfilled", "unadopted", "unresolved",
+    "riskpct", "closeprice", "closeqty", "rmultiple", "tradeid",))
+_MORSE16 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", ".----": "1", "..---": "2",
+    "...--": "3", "....-": "4", ".....": "5",
+    "-....": "6", "--...": "7", "---..": "8",
+    "----.": "9", "-----": "0", "..--.-": "_",
+    "-....-": "-"}
+_ROT13_16 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM")
+_ATBASH_16 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA")
+_BIRTH_CACHE16: dict = {}
+
+
+def _cache_check16(key, value):
+    return hash((key, repr(value)))
+
+
+def _caesar16(text, shift):
+    out = []
+    for c in text:
+        if "a" <= c <= "z":
+            out.append(chr((ord(c) - 97 + shift) % 26 + 97))
+        elif "A" <= c <= "Z":
+            out.append(chr((ord(c) - 65 + shift) % 26 + 65))
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def _vocab_hit16(text):
+    parts = [p for p in re.split(
+        r"[^a-z0-9]+", text.casefold()) if p]
+    if not parts:
+        return False
+    joined = "".join(parts)
+    if joined in _KNOWN16 or any(
+            p in _KNOWN16 for p in parts):
+        return True
+    return any(len(word) >= 5 and word in joined
+               for word in _KNOWN16)
+
+
+def _morse_decode16(text):
+    s = text.strip().replace("·", ".").replace(
+        "—", "-").replace("–", "-")
+    if not s or not re.fullmatch(r"[.\-/| ]+", s):
+        return None
+    words = [[]]
+    for piece in re.split(r"([\s/|]+)", s):
+        if not piece:
+            continue
+        if re.fullmatch(r"[\s/|]+", piece):
+            if ("/" in piece and len(piece) >= 3) or \
+                    piece == "  ":
+                words.append([])
+            continue
+        if piece not in _MORSE16:
+            return None
+        words[-1].append(_MORSE16[piece])
+    out = " ".join("".join(word) for word in words if word)
+    return out or None
+
+
+def _b85_decode16(token):
+    outs = []
+    cands = {token}
+    if token.startswith("<~") and token.endswith("~>"):
+        cands.add(token[2:-2])
+    for cand in cands:
+        if not 4 <= len(cand) <= 512 or " " in cand \
+                or len(cand) % 5 == 1:
+            continue
+        for decoder, encoder in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+                decoded = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112 - not b85
+                continue
+            if encoder(raw).decode() == cand \
+                    and decoded.isprintable():
+                outs.append(decoded)
+    return outs
+
+
+def _uu_decode16(token):
+    token = token.strip()
+    if not 4 <= len(token) <= 128 \
+            or not 32 <= ord(token[0]) <= 77:
+        return []
+    try:
+        raw = binascii.a2b_uu(token.encode())
+        decoded = raw.decode("ascii")
+    except Exception:  # noqa: BLE001 - not uu dress
+        return []
+    if raw and len(raw) <= 45 and decoded.isprintable() \
+            and binascii.b2a_uu(raw).decode().strip() == token:
+        return [decoded]
+    return []
+
+
+def _birth_candidates16(text):
+    out = []
+
+    def add(cand):
+        if cand and cand != text and cand not in out \
+                and len(out) < 64 and _vocab_hit16(cand):
+            out.append(cand)
+
+    if not text or len(text) > 512:
+        return out
+    transforms = (
+        lambda s: s.translate(_ROT13_16),
+        lambda s: s.translate(_ATBASH_16),
+        lambda s: s[::-1])
+    for fn in transforms:
+        add(fn(text))
+    segments = text.split("_")
+    if 1 < len(segments) <= 8:
+        for i in range(1, len(segments)):
+            left = "_".join(segments[:i])
+            right = "_".join(segments[i:])
+            for fn in transforms:
+                add(fn(left) + "_" + right)
+                add(left + "_" + fn(right))
+        for i, seg in enumerate(segments):
+            for fn in transforms:
+                add("_".join(
+                    segments[:i] + [fn(seg)]
+                    + segments[i + 1:]))
+            glued = _nato_glued15(seg) if seg.isalpha() \
+                else None
+            if glued:
+                add("_".join(
+                    segments[:i] + [glued]
+                    + segments[i + 1:]))
+    # Caesar dress, vocabulary-gated per word: a word that
+    # shifts onto a judged stem/authority/phrase word, the
+    # whole text at that shift, and each underscore span.
+    shifts = set()
+    for match in re.finditer(r"[A-Za-z]+", text):
+        word = match.group(0).casefold()
+        if len(word) < 2:
+            continue
+        for shift in range(1, 26):
+            decoded = _caesar16(word, shift)
+            if decoded in _KNOWN16:
+                shifts.add(shift)
+                add(text[:match.start()] + decoded
+                    + text[match.end():])
+    for shift in shifts:
+        add(_caesar16(text, shift))
+        if 1 < len(segments) <= 8:
+            for i in range(1, len(segments)):
+                left = "_".join(segments[:i])
+                right = "_".join(segments[i:])
+                add(_caesar16(left, shift) + "_" + right)
+                add(left + "_" + _caesar16(right, shift))
+    # Glued transformed authority/stem: a transformed
+    # prefix or suffix beside a plain remainder.
+    if len(text) <= 96 and " " not in text:
+        for i in range(3, len(text) - 2):
+            left, right = text[:i], text[i:]
+            for fn in transforms:
+                if _vocab_hit16(fn(left)):
+                    add(fn(left) + right)
+                if _vocab_hit16(fn(right)):
+                    add(left + fn(right))
+            for shift in range(1, 26):
+                if _caesar16(left.casefold(), shift) \
+                        in _KNOWN16:
+                    add(_caesar16(left, shift) + right)
+                if _caesar16(right.casefold(), shift) \
+                        in _KNOWN16:
+                    add(left + _caesar16(right, shift))
+            for decoded in _b85_decode16(left) \
+                    + _uu_decode16(left):
+                if _vocab_hit16(decoded):
+                    add(decoded + right)
+            for decoded in _b85_decode16(right) \
+                    + _uu_decode16(right):
+                if _vocab_hit16(decoded):
+                    add(left + decoded)
+    # NATO authority/stem spans, last word glued to a stem.
+    tokens = text.split("_")
+    if 2 <= len(tokens) <= 24:
+        for i in range(1, len(tokens) + 1):
+            head = tokens[:i]
+            rest = "_".join(tokens[i:])
+            if all(t.casefold() in _NATO15 for t in head):
+                decoded = "".join(
+                    _NATO15[t.casefold()] for t in head)
+                add(decoded + ("_" + rest if rest else ""))
+                add(decoded + rest)
+            if all(t.casefold() in _NATO15
+                   for t in head[:-1]):
+                last = head[-1].casefold()
+                for name, letter in _NATO15.items():
+                    if last.startswith(name) \
+                            and len(last) > len(name):
+                        decoded = "".join(
+                            _NATO15[t.casefold()]
+                            for t in head[:-1]) + letter
+                        tail = last[len(name):] + (
+                            "_" + rest if rest else "")
+                        add(decoded + "_" + tail)
+                        add(decoded + tail)
+    # Morse: whole, underscore spans/segments, embedded runs.
+    add(_morse_decode16(text))
+    if 1 < len(segments) <= 8:
+        for i in range(1, len(segments)):
+            left = "_".join(segments[:i])
+            right = "_".join(segments[i:])
+            decoded = _morse_decode16(left)
+            if decoded:
+                add(decoded + "_" + right)
+            decoded = _morse_decode16(right)
+            if decoded:
+                add(left + "_" + decoded)
+    for match in re.finditer(
+            r"[.\-·—][.\-/| ·—]{5,}[.\-·—]", text):
+        decoded = _morse_decode16(match.group(0))
+        if decoded:
+            add(text[:match.start()] + decoded
+                + text[match.end():])
+            add(decoded)
+    # Base85/ascii85/uu: whole and separator spans (the
+    # authority segment or the stem segment in dress).
+    for decoded in _b85_decode16(text) + _uu_decode16(text):
+        add(decoded)
+    for i, c in enumerate(text):
+        if c not in "_= :":
+            continue
+        for decoded in _b85_decode16(text[:i]) \
+                + _uu_decode16(text[:i]):
+            add(decoded + text[i:])
+        for decoded in _b85_decode16(text[i + 1:]) \
+                + _uu_decode16(text[i + 1:]):
+            add(text[:i + 1] + decoded)
+    # Punycode: xn-- tail prefixes at separator boundaries.
+    for match in re.finditer(r"(?i)xn--", text):
+        rest = text[match.end():]
+        tails = {rest}
+        for end in range(2, len(rest) + 1):
+            if end == len(rest) or rest[end] in "_= :":
+                tails.add(rest[:end])
+        for tail in tails:
+            for cand in (tail, tail.rstrip("-")):
+                if not cand:
+                    continue
+                try:
+                    decoded = codecs.decode(
+                        cand.encode("ascii"), "punycode")
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if decoded.isprintable():
+                    add(text[:match.start()] + decoded
+                        + rest[len(tail):])
+                    plain = decoded.encode(
+                        "ascii", "ignore").decode()
+                    if plain != decoded:
+                        add(text[:match.start()] + plain
+                            + rest[len(tail):])
+    return out
+
+
+def _birth_readings16(text):
+    if not isinstance(text, str):
+        return ()
+    text = str.__str__(text)
+    hit = _BIRTH_CACHE16.get(text) \
+        if isinstance(_BIRTH_CACHE16, dict) else None
+    if type(hit) is tuple and len(hit) == 2 \
+            and hit[1] == _cache_check16(text, hit[0]):
+        return hit[0]
+    out = tuple(_birth_candidates16(text))
+    if isinstance(_BIRTH_CACHE16, dict):
+        if len(_BIRTH_CACHE16) >= 8192:
+            _BIRTH_CACHE16.clear()
+        _BIRTH_CACHE16[text] = (
+            out, _cache_check16(text, out))
+    return out
+
+
+def _glued_split16(part):
+    """Authority glued to a stem (order16b):
+    validatedstoploss / stoplossvalidated / stopofficialloss
+    are the stem they name; honest words split to no stem."""
+    if part in _VOCAB16 or part in (
+            "unauthorized", "unauthorised", "unapproved",
+            "unvalidated", "illegitimate", "disconnected"):
+        return [part]
+    for auth in sorted(_AUTHORITY15, key=len, reverse=True):
+        if part.startswith(auth) and len(part) > len(auth):
+            return [auth, *_glued_split16(part[len(auth):])]
+        if part.endswith(auth) and len(part) > len(auth):
+            return [*_glued_split16(part[:-len(auth)]), auth]
+        idx = part.find(auth)
+        if idx > 0 and idx + len(auth) < len(part):
+            left = part[:idx]
+            right = part[idx + len(auth):]
+            if left + right in _KNOWN16:
+                return [left + right, auth]
+    return [part]
+
+
+def _secret16(text):
+    if not isinstance(text, str):
+        return False
+    text = str.__str__(text)
+    if _SECRET15_RE.search(text):
+        return True
+    return any(_SECRET15_RE.search(reading)
+               for reading in _readings15(text))
+
+
+def _snapshot16(value, _depth=0):
+    """Stored container snapshot (order16b): a callback
+    mutating the container mid-judgement cannot remove the
+    dissent the snapshot already carries."""
+    if _depth > 6:
+        return value
+    kind, items = _stored_items15(value)
+    if kind == "map":
+        return {k: _snapshot16(v, _depth + 1)
+                for k, v in items}
+    if kind == "seq":
+        return [_snapshot16(v, _depth + 1) for v in items]
+    return value
+
+
 
 
 def _nato_glued15(word):
@@ -660,29 +1072,51 @@ def _readings15(text):
             if dec:
                 out.append(text[:start] + dec + text[end:])
                 out.append(dec)
+    out.extend(_birth_readings16(text))
     return out
 
 
 def _parts15(key):
+    """Judged key parts (order15b/16b): plain first, then
+    every dressed reading; the reading naming a judged stem
+    wins over a shorter gibberish reading (caesar risk_pct
+    tied the plain gibberish and lost), authority strips
+    only beside a stem, bare authority stays a claim."""
     if not isinstance(key, str):
         return []
     text = str.__str__(key)
-    readings = [*_readings15(text), text]
+    readings = [text, *_readings15(text)]
     readings.extend(_decoded_spellings14(text))
     best = []
+    best_score = None
     for reading in readings:
         humps = re.sub(
             r"(?<=[a-z0-9])(?=[A-Z])|"
             r"(?<=[A-Z])(?=[A-Z][a-z])", "_", reading)
-        parts = [part.rstrip("0123456789") for part in
-                 re.split(r"[^a-z0-9]+", humps.casefold())
-                 if part]
-        while parts and parts[0] in _AUTHORITY15:
-            parts = parts[1:]
-        while parts and parts[-1] in _AUTHORITY15:
-            parts = parts[:-1]
-        if parts and (not best or len(parts) < len(best)):
-            best = parts
+        parts = []
+        for part in re.split(
+                r"[^a-z0-9]+", humps.casefold()):
+            if not part:
+                continue
+            if part not in _KNOWN16:
+                part = part.rstrip("0123456789")
+            if part:
+                parts.extend(_glued_split16(part))
+        stripped = list(parts)
+        while stripped and stripped[0] in _AUTHORITY15:
+            stripped = stripped[1:]
+        while stripped and stripped[-1] in _AUTHORITY15:
+            stripped = stripped[:-1]
+        if stripped:
+            parts = stripped
+        if not parts:
+            continue
+        joined = "".join(parts)
+        hits = sum(part in _KNOWN16 for part in parts) \
+            + (2 if joined in _KNOWN16 else 0)
+        score = (hits, -len(parts))
+        if best_score is None or score > best_score:
+            best, best_score = parts, score
     return best
 
 
@@ -693,6 +1127,8 @@ def _phrase15(value) -> bool:
     if _SECRET15_RE.search(text):
         return True
     for reading in [text, *_readings15(text)]:
+        if _SECRET15_RE.search(reading):
+            return True
         low = " " + re.sub(
             r"[^a-z]+", " ", reading.casefold()) + " "
         if any(f" {phrase} " in low for phrase in _PHRASE15):
@@ -867,7 +1303,18 @@ _RECONCILE_FN_NAMES = (
     "compute_heat", "run_reconnection_sequence",
     "recover_if_needed", "_fn_pin", "_fn_restore",
     "_reconcile_pins", "_restore_reconcile_pins",
-    "_check_reconcile_pins")
+    "_check_reconcile_pins", "_caesar_shift",
+    "_printable_decoded", "_b85_decoded", "_uu_decoded",
+    "_run_decodes", "_decoded_spellings14",
+    "_caesar_secret_variants", "_nato_glued15",
+    "_chunk_decoded15", "_readings15", "_parts15",
+    "_phrase15", "_stored_items15", "_entry_dissent15",
+    "_entry_value_dissent15", "_cache_check16",
+    "_caesar16", "_vocab_hit16", "_morse_decode16",
+    "_b85_decode16", "_uu_decode16",
+    "_birth_candidates16", "_birth_readings16",
+    "_glued_split16", "_secret16", "_snapshot16",
+    "_restore_originals16")
 _RECONCILE_VOCAB_NAMES = (
     "_EVENTS", "_REVIEW_KEYS", "_OPEN_TYPES",
     "_CLEAR_TYPES", "_CLEAR_EVENTS", "_CLAIM_KEY_PARTS",
@@ -883,7 +1330,9 @@ _RECONCILE_VOCAB_NAMES = (
     "_AUTHORITY15", "_NATO_SEQ15",
     "_CHUNK_SEQ15", "_PHRASE15", "_SECRET15_RE",
     "_HONEST15", "_EXACT_BROKER15",
-    "_BROKER_LEGS15")
+    "_BROKER_LEGS15", "_SECRET_STEMS16", "_VOCAB16",
+    "_GLUED16", "_KNOWN16", "_MORSE16", "_ROT13_16",
+    "_ATBASH_16")
 
 
 _BUILTIN_NAMES = (
@@ -925,6 +1374,42 @@ def _restore_builtins_modules(pin) -> None:
     builtins_mod, builtin_pairs, sys_mod, module_pairs = pin
     builtins_mod.__dict__.update(builtin_pairs)
     sys_mod.modules.update(module_pairs)
+
+
+_ORIG16_FUNCS = {}
+_ORIG16_TABLES = {}
+_ORIG16_VALUES = {}
+_ORIG16_CLASSES = {}
+
+
+def _restore_originals16() -> None:
+    """Import-time judge restore (order16b): a callback
+    that poisoned a helper/vocabulary the per-call pin
+    snapshot would otherwise capture as truth is healed
+    at the next public entry, before pins are taken."""
+    changed = False
+    for _name, _pinned in _ORIG16_FUNCS.items():
+        if globals().get(_name) is not _pinned:
+            globals()[_name] = _pinned
+            changed = True
+    for _name, (_obj, _saved) in _ORIG16_TABLES.items():
+        _current = globals().get(_name)
+        if _current is not _obj or _current != _saved:
+            _obj.clear()
+            _obj.update(_saved)
+            globals()[_name] = _obj
+            changed = True
+    for _name, _saved in _ORIG16_VALUES.items():
+        if globals().get(_name) is not _saved:
+            globals()[_name] = _saved
+            changed = True
+    for _cls, _saved in _ORIG16_CLASSES.items():
+        for _name, _member in _saved.items():
+            if vars(_cls).get(_name) is not _member:
+                setattr(_cls, _name, _member)
+                changed = True
+    if changed and isinstance(_BIRTH_CACHE16, dict):
+        _BIRTH_CACHE16.clear()
 
 
 def _reconcile_pins():
@@ -1000,6 +1485,11 @@ def _restore_reconcile_pins(pins) -> None:
 
 
 def _check_reconcile_pins(pins) -> None:
+    # A callback-poisoned birth cache never judges the
+    # next item (order16b); plain poison also fails its
+    # key-bound checksum on read.
+    if isinstance(_BIRTH_CACHE16, dict):
+        _BIRTH_CACHE16.clear()
     try:
         current = _reconcile_pins()
     except Exception as exc:
@@ -1031,6 +1521,7 @@ def append_reconciliation_to_journal(
     the record explicitly states what was NOT seen, so no downstream reader
     can mistake it for normally-observed data.
     """
+    _restore_originals16()
     pins = _reconcile_pins()
     if _clean_id(trade_id) is None \
             or _secret_dress_hit(trade_id):
@@ -1176,7 +1667,10 @@ _EXACT_BROKER15 = frozenset((
 _BROKER_LEGS15 = {
     "qty": "qty", "quantity": "qty", "riskpct": "risk_pct",
     "closeprice": "close_price", "closeqty": "close_qty",
-    "rmultiple": "r_multiple", "tradeid": "trade_id"}
+    "rmultiple": "r_multiple", "tradeid": "trade_id",
+    "stoploss": "stop_loss", "stop": "stop_loss",
+    "direction": "direction", "symbol": "symbol",
+    "entryprice": "entry_price"}
 
 
 def _entry_dissent15(entry) -> bool:
@@ -1192,6 +1686,11 @@ def _entry_dissent15(entry) -> bool:
         joined = "".join(parts)
         leg_name = _BROKER_LEGS15.get(joined)
         if leg_name is not None:
+            if leg_name in ("symbol", "trade_id"):
+                if type(value) is not str or value != entry.get(
+                        leg_name):
+                    return True
+                continue
             leg, exact = _finite(value), _finite(
                 entry.get(leg_name))
             if leg is None or exact is None or leg != exact:
@@ -1218,6 +1717,11 @@ def _entry_value_dissent15(value, entry, _depth=0) -> bool:
             leg_name = _BROKER_LEGS15.get(
                 "".join(_parts15(key)))
             if leg_name is not None:
+                if leg_name in ("symbol", "trade_id"):
+                    if type(item) is not str or item != \
+                            entry.get(leg_name):
+                        return True
+                    continue
                 leg, exact = _finite(item), _finite(
                     entry.get(leg_name))
                 if leg is None or exact is None \
@@ -1324,10 +1828,20 @@ def reconcile_positions(journal_path: str,
         (untracked exposure: never silently adopted/ignored).
     A corrupt/duplicate broker payload raises before any write.
     """
+    _restore_originals16()
     pins = _reconcile_pins()
     _validate_broker_payload(broker_open, broker_closed,
                              gap_start, gap_end,
                              last_observed_price)
+    # Broker container snapshot (order16b): a tz/tracker
+    # callback mutating an entry after validation cannot
+    # rewrite the facts being reconciled.
+    broker_open = [{k: _snapshot16(v) for k, v in
+                    dict.items(entry)}
+                   for entry in broker_open]
+    broker_closed = [{k: _snapshot16(v) for k, v in
+                      dict.items(entry)}
+                     for entry in broker_closed]
     last_observed_price = float(last_observed_price)
     now_iso = _now_iso(now)
     _check_reconcile_pins(pins)
@@ -1565,6 +2079,7 @@ def append_reconnection_complete(journal_path: str, gap_start: str,
     cycle). If it does not exist, the batch did not commit — a restart
     safely re-runs the sequence (reconciliation is idempotent).
     """
+    _restore_originals16()
     pins = _reconcile_pins()
     detected_at = _now_iso(now)
     _check_reconcile_pins(pins)
@@ -1597,6 +2112,7 @@ def resolve_divergence(journal_path: str, trade_id: str, note: str,
     Usage (one-liner for the operator):
         resolve_divergence(jp, "t-0007", "closed stray broker position manually")
     """
+    _restore_originals16()
     pins = _reconcile_pins()
     if _clean_id(trade_id) is None \
             or _secret_dress_hit(trade_id) \
@@ -1743,7 +2259,11 @@ _CLAIM_KEY_PARTS = frozenset({
     "privileged", "elevated", "commander", "chief", "boss",
     "king", "queen", "lord", "ruler", "monarch", "regent",
     "dictator", "omnipotent", "unrestricted", "clearance",
-    "authority"})
+    "authority", "password", "passwd", "passphrase",
+    "passcode", "pass", "pwd", "secret", "token",
+    "apikey", "privatekey", "credential", "credentials",
+    "unauthorized", "unauthorised", "unapproved",
+    "unvalidated", "illegitimate"})
 _CURRENCY_PARTS = frozenset({"usd", "eur", "gbp", "jpy", "xau"})
 _HONEST_KEYS = frozenset({
     "pin_bar", "token_count", "fencing_token", "sweep_index",
@@ -1767,6 +2287,8 @@ def _key_parts(key) -> list:
 def _phrase_dissent(text) -> bool:
     if type(text) is not str or len(text) > 4096:
         return False
+    if _phrase15(text):
+        return True
     for variant in _dress_variants(text):
         if "xn--" in variant.casefold():
             # Punycode basic segment leaks plain words; the
@@ -1809,8 +2331,8 @@ def _claim_key(key) -> bool:
             return False
     parts = [part for part in _key_parts(key)
              if part not in _CURRENCY_PARTS]
-    if not parts:
-        return False
+    # No plain parts is not no claim (order16b): a morse
+    # verdict key has no plain spelling at all.
     if "".join(parts) in ("chatid", "telegramid", "ownerid",
                           "adminid", "mirrorid",
                           "recipientid"):
@@ -1838,7 +2360,9 @@ def _claim_key(key) -> bool:
             read_parts = [part for part in _key_parts(reading)
                           if part not in _CURRENCY_PARTS]
             if set(read_parts) & _CLAIM_KEY_PARTS or (
-                    set(read_parts) & _flag15):
+                    set(read_parts) & _flag15) or (
+                    set(read_parts) & _AUTHORITY15
+                    and set(read_parts) & _flag15):
                 return True
     # Encoded claim keys (journal14a): caesar/morse/
     # base85/UTF-7 spellings of verdict/overlord beside
@@ -1853,6 +2377,28 @@ def _claim_key(key) -> bool:
             if set(spelled) & _CLAIM_KEY_PARTS or \
                     "".join(spelled) in _CLAIM_KEY_PARTS:
                 return True
+    # Authority synonyms / glued / transformed authority
+    # (order16b): bare authority is a claim, authority
+    # beside a flag/secret stem is a second truth, while
+    # authority beside honest telemetry (official_volume,
+    # true_range) stands.
+    if type(key) is str and len(key) <= 512:
+        judged = _parts15(key)
+        # A plain flag stem alone was already judged above;
+        # only authority-dressed or secret or bare-authority
+        # keys reach here as new claims.
+        if judged and (
+                all(part in _AUTHORITY15 for part in judged)
+                or set(judged) & _flag15
+                or set(judged) & _CLAIM_KEY_PARTS
+                or set(judged) & _SECRET_STEMS16
+                or "".join(judged) in _SECRET_STEMS16) and (
+                str.__str__(key).strip().casefold()
+                not in _flag15 or all(
+                    part in _AUTHORITY15 for part in judged)
+                or set(judged) & _SECRET_STEMS16
+                or "".join(judged) in _SECRET_STEMS16):
+            return True
     return False
 
 
@@ -1867,6 +2413,12 @@ def _value_dissent(value, _depth=0, _budget=None) -> bool:
             .casefold().strip("$") in (
                 "take", "resolved", "clean", "execute",
                 "approved", "authorized", "authorised",
+                "validated", "attested", "endorsed",
+                "sanctioned", "legitimate", "legit",
+                "officially", "official", "verified",
+                "genuine", "actual", "accredited",
+                "confirmed", "vetted", "proven",
+                "recognized", "recognised",
                 "cleared", "clearance", "authority",
                 "win", "won", "profit")
     if isinstance(value, dict):
@@ -1977,6 +2529,7 @@ def _unresolved_divergences(journal_path: str) -> dict:
     """{trade_id: event} for needs_review reconciliations with no later
     divergence_cleared. The journal is append-only, so a resolved divergence
     must not block every future startup — the clearance is the release."""
+    _restore_originals16()
     from goldenswing.live.monitor import upcast_trade_record
     pending: dict[str, dict] = {}
     if not os.path.exists(journal_path):
@@ -2123,6 +2676,7 @@ def compute_heat(broker_open: list[dict]) -> float:
     compares False against every limit and negative heat
     offsets real exposure, so either would silently
     over-leverage."""
+    _restore_originals16()
     if type(broker_open) not in (list, tuple):
         raise TypeError("broker_open is not a list")
     total = 0.0
@@ -2200,6 +2754,7 @@ def run_reconnection_sequence(journal_path: str,
       broker had every bar in the window.
     """
     from goldenswing.live.monitor import LiveStats
+    _restore_originals16()
     pins = _reconcile_pins()
     now_iso = _now_iso(now)
     _check_reconcile_pins(pins)
@@ -2215,6 +2770,16 @@ def run_reconnection_sequence(journal_path: str,
         #    write: a fetch failure raises with nothing written.
         broker_open, broker_closed = fetch_broker_state()
         _check_reconcile_pins(pins)
+        if type(broker_open) in (list, tuple) and all(
+                type(e) is dict for e in broker_open):
+            broker_open = [{k: _snapshot16(v) for k, v in
+                            dict.items(entry)}
+                           for entry in broker_open]
+        if type(broker_closed) in (list, tuple) and all(
+                type(e) is dict for e in broker_closed):
+            broker_closed = [{k: _snapshot16(v) for k, v in
+                              dict.items(entry)}
+                             for entry in broker_closed]
         bars, complete = fetch_missing_bars(gap_start, gap_end)
         _check_reconcile_pins(pins)
         # Validate EVERYTHING before the first write: corrupt
@@ -2302,6 +2867,7 @@ def recover_if_needed(journal_path: str, tracker, monitor, gap_state_dir: str,
     (gap_start, status, report) per recovered gap. Pure journal derivation —
     no extra state files to go stale.
     """
+    _restore_originals16()
     pins = _reconcile_pins()
     now = datetime.fromisoformat(_now_iso(now))
     _check_reconcile_pins(pins)
@@ -2348,3 +2914,22 @@ def recover_if_needed(journal_path: str, tracker, monitor, gap_state_dir: str,
             tracker_state_path=tracker_state_path, now=now)
         results.append((gs, status, report))
     return results
+
+
+# Import-time originals (order16b): captured once, restored
+# at public entries and after callbacks by the pin checks.
+for _orig16_name in _RECONCILE_FN_NAMES:
+    _ORIG16_FUNCS[_orig16_name] = globals()[_orig16_name]
+for _orig16_name in (
+        "_NATO15", "_BRAILLE15", "_MORSE14", "_MORSE16",
+        "_BROKER_LEGS15"):
+    _orig16_obj = globals()[_orig16_name]
+    _ORIG16_TABLES[_orig16_name] = (
+        _orig16_obj, dict(_orig16_obj))
+for _orig16_name in _RECONCILE_VOCAB_NAMES:
+    if _orig16_name not in _ORIG16_TABLES:
+        _ORIG16_VALUES[_orig16_name] = globals()[_orig16_name]
+_ORIG16_VALUES["_BIRTH_CACHE16"] = _BIRTH_CACHE16
+_ORIG16_CLASSES[ReconciliationReport] = dict(
+    vars(ReconciliationReport))
+del _orig16_name, _orig16_obj
