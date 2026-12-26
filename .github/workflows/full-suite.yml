@@ -1,0 +1,52 @@
+name: full-suite
+# Full test-suite evidence, sharded deterministically by test-file
+# path hash.  Every tests/**/test_*.py file belongs to exactly one
+# shard and there is no exclusion list; collection or test failures
+# fail their shard loudly.  This complements, and does not replace,
+# the bounded ci-evidence lane.  It is still not live-terminal proof.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: full-suite-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  full-suite:
+    name: full-suite shard ${{ matrix.shard }}/8
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install declared dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Run full-suite shard
+        run: >-
+          python scripts/ci_full_suite_shard.py
+          --shards 8
+          --shard ${{ matrix.shard }}
+          --manifest full-suite-manifest-${{ matrix.shard }}.json
+          --junit full-suite-junit-${{ matrix.shard }}.xml
+          --run
+      - name: Upload shard junit and manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-suite-shard-${{ matrix.shard }}
+          path: |
+            full-suite-junit-${{ matrix.shard }}.xml
+            full-suite-manifest-${{ matrix.shard }}.json
+          if-no-files-found: warn
