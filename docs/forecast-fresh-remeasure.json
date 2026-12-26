@@ -1,0 +1,180 @@
+{
+  "artifact": "forecast-fresh-remeasure-v1",
+  "gate_set_version": "p5-gates-v1",
+  "fresh_start": "2026-12-12 00:00:00+00:00",
+  "block_bars": 168,
+  "horizon": 24,
+  "threshold": 0.6,
+  "variant_order": [
+    "expanding_all",
+    "trend_matched",
+    "vol_matched",
+    "trend_vol_matched"
+  ],
+  "selection_rule": "first predeclared variant passing all gates; never best score, never flipped",
+  "sources": [
+    {
+      "timeframe": "H1",
+      "path": "data/OANDA_XAU_USD_H1_20241001_20261012.csv",
+      "sha256": "d8a0f77345c5029dffb1f30afa835789b40f8659ee53f18893ec3903cbe9d570",
+      "rows": 11987,
+      "start": "2024-10-01 00:00:00+00:00",
+      "end": "2026-10-11 23:00:00+00:00"
+    },
+    {
+      "timeframe": "M15",
+      "path": "data/OANDA_XAU_USD_M15_20241001_20261012.csv",
+      "sha256": "cc15a7579938866cc4c80cc6b80080e54ac75a87a357567fced4c4cb7f7e6510",
+      "rows": 47923,
+      "start": "2024-10-01 00:00:00+00:00",
+      "end": "2026-10-11 23:45:00+00:00"
+    },
+    {
+      "timeframe": "M5",
+      "path": "data/OANDA_XAU_USD_M5_20260401_20261012.csv",
+      "sha256": "2db7b60b14a583a0591624fe18b62bc44a0a8d1b2138dd69aed13293fe57bc32",
+      "rows": 37656,
+      "start": "2026-04-01 00:00:00+00:00",
+      "end": "2026-10-11 23:55:00+00:00"
+    }
+  ],
+  "frames_used": [
+    "M5",
+    "M15",
+    "H1"
+  ],
+  "frames_missing_from_full_stack": [
+    "H4",
+    "D1"
+  ],
+  "feature_rows": 3134,
+  "feature_columns": [
+    "m5_ret1",
+    "m5_ret5",
+    "m5_ret20",
+    "m5_atr_n",
+    "m5_atr_pct",
+    "m5_trend",
+    "m5_pos",
+    "m5_range_pos",
+    "m5_body",
+    "m15_ret1",
+    "m15_ret5",
+    "m15_ret20",
+    "m15_atr_n",
+    "m15_atr_pct",
+    "m15_trend",
+    "m15_pos",
+    "m15_range_pos",
+    "m15_body",
+    "h1_ret1",
+    "h1_ret5",
+    "h1_ret20",
+    "h1_atr_n",
+    "h1_atr_pct",
+    "h1_trend",
+    "h1_pos",
+    "h1_range_pos",
+    "h1_body",
+    "swing_range_pos_120",
+    "swing_range_pos_240",
+    "swing_range_pos_480",
+    "dist_swing_low_atr",
+    "range_width_atr_480",
+    "x_trend_agree"
+  ],
+  "feature_span": [
+    "2026-04-01 06:00:00+00:00",
+    "2026-10-12 00:00:00+00:00"
+  ],
+  "blocks_evaluated": 0,
+  "fresh_rows_graded": 0,
+  "variants": {
+    "expanding_all": {
+      "n_scored": 0,
+      "abstained": 0,
+      "auc_up": null,
+      "auc_dn": null,
+      "ece_up": null,
+      "ece_dn": null,
+      "fired": 0,
+      "hit_rate": null,
+      "live_allowed": false,
+      "blockers": [
+        "out_of_sample",
+        "calibration",
+        "friction",
+        "stability"
+      ]
+    },
+    "trend_matched": {
+      "n_scored": 0,
+      "abstained": 0,
+      "auc_up": null,
+      "auc_dn": null,
+      "ece_up": null,
+      "ece_dn": null,
+      "fired": 0,
+      "hit_rate": null,
+      "live_allowed": false,
+      "blockers": [
+        "out_of_sample",
+        "calibration",
+        "friction",
+        "stability"
+      ]
+    },
+    "vol_matched": {
+      "n_scored": 0,
+      "abstained": 0,
+      "auc_up": null,
+      "auc_dn": null,
+      "ece_up": null,
+      "ece_dn": null,
+      "fired": 0,
+      "hit_rate": null,
+      "live_allowed": false,
+      "blockers": [
+        "out_of_sample",
+        "calibration",
+        "friction",
+        "stability"
+      ]
+    },
+    "trend_vol_matched": {
+      "n_scored": 0,
+      "abstained": 0,
+      "auc_up": null,
+      "auc_dn": null,
+      "ece_up": null,
+      "ece_dn": null,
+      "fired": 0,
+      "hit_rate": null,
+      "live_allowed": false,
+      "blockers": [
+        "out_of_sample",
+        "calibration",
+        "friction",
+        "stability"
+      ]
+    }
+  },
+  "live_variant": null,
+  "live_allowed": false,
+  "status": "inconclusive_zero_blocks",
+  "causal_audit": {
+    "status": "pass",
+    "cut": "2026-07-07 19:00:00+00:00",
+    "rows_compared": 1568,
+    "max_abs_diff": 0.0,
+    "regime_labels_unchanged": true,
+    "method": "scale every bar opening after the cut by 1.05; past feature rows and regime labels must be identical"
+  },
+  "evidence_level": "repo-data causal audit + fresh block count; not a gate measurement until complete fresh blocks exist",
+  "limits": [
+    "Unmeasured gate values are null, never invented.",
+    "Zero complete fresh blocks measures nothing; the forecast stays blocked.",
+    "Frames missing from the full MTF stack are named; a partial-stack verdict is not the live-stack measurement.",
+    "Absent spread stays unknown and refuses at the friction gate; it is never read as zero friction."
+  ]
+}
