@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Placement-risk manifest CLI: snapshot in, verdict out, nothing placed.
+
+Malformed input is an honest blocked manifest / failed verification,
+never a traceback.  ``--require-ready`` exits 3 unless the verdict is
+``evidence_ready`` -- in verify mode too, and only when verification
+itself passes.
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from goldenswing.execution.placement_risk import (  # noqa: E402
+    build_manifest, verify_manifest)
+
+
+def _load(path):
+    """(data, error_finding); unreadable/malformed JSON never crashes."""
+    if not path:
+        return {}, None
+    try:
+        return json.loads(Path(path).read_text()), None
+    except (OSError, ValueError):
+        return None, "input_unreadable_or_malformed_json"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("snapshot", nargs="?",
+                        help="JSON snapshot path; omit for blocked manifest")
+    parser.add_argument("--verify", action="store_true",
+                        help="verify a manifest file instead of building")
+    parser.add_argument("--require-ready", action="store_true",
+                        help="exit 3 unless verdict is evidence_ready")
+    args = parser.parse_args()
+    data, error = _load(args.snapshot)
+    if args.verify:
+        if error:
+            result = {"ok": False, "findings": [error], "verdict": None}
+        else:
+            result = verify_manifest(data)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        if not result["ok"]:
+            return 3
+        if args.require_ready and result["verdict"] != "evidence_ready":
+            return 3
+        return 0
+    # Malformed input still yields an organ-built, verifiable blocked
+    # manifest naming the failure as an extra field.
+    manifest = build_manifest(
+        data if error is None else {"extra_fields": [error]})
+    print(json.dumps(manifest, indent=2, sort_keys=True))
+    if args.require_ready and manifest["verdict"] != "evidence_ready":
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
