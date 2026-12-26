@@ -28,6 +28,7 @@ This module closes that gap without inventing numbers:
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 from pathlib import Path
 
@@ -74,14 +75,16 @@ def load_repo_frames(root) -> tuple[dict, list[dict]]:
     frames, sources = {}, []
     for tf, rel in REPO_SOURCES.items():
         path = root / rel
+        # Hash exactly the bytes parsed, read once.
         raw = path.read_bytes()
-        frame = pd.read_csv(path, parse_dates=["ts"])
+        frame = pd.read_csv(io.BytesIO(raw), parse_dates=["ts"])
         frame = frame.set_index("ts").sort_index()
         frames[tf] = frame
         sources.append({
             "timeframe": tf,
             "path": rel,
             "sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": len(raw),
             "rows": int(len(frame)),
             "start": str(frame.index.min()),
             "end": str(frame.index.max()),
