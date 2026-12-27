@@ -323,6 +323,7 @@ def _vocab_snapshot():
                      "_uu_reading16", "_puny_readings16",
                      "_morse_runs16", "_nato_runs16",
                      "_authority_spellings16", "_caesar16",
+                     "_dechunk16", "_inner16",
                      "_safe_error_text_ss",
                      "clean_text", "duplicate_json_keys",
                      "facts_keys_ok", "format_text_ok",
@@ -534,7 +535,13 @@ _AUTHORITY15 = frozenset((
     "approved", "validated", "attested", "accredited",
     "confirmed", "vetted", "proven", "authorised",
     "authorized", "endorsed", "sanctioned", "legitimate",
-    "legit", "officially", "real", "actual"))
+    "legit", "officially", "real", "actual",
+    # Round17 synonyms: accepted/ratified/licensed/
+    # registered/notarized/witnessed/sealed/stamped
+    # beside a stem claims the same forged authority;
+    # beside volume/agent/envelope it stays honest.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped"))
 _DRESS_STEMS15 = frozenset((
     "direction", "side", "dir", "direction2",
     "signal_direction", "order_direction", "position_side",
@@ -595,8 +602,9 @@ _AUTHORITY_RE16 = (
     r"authorised|authorized|sanctioned|definitive|"
     r"validated|attested|confirmed|endorsed|official|"
     r"verified|canonical|certified|authentic|approved|"
-    r"genuine|trusted|vetted|proven|actual|legit|true|"
-    r"real")
+    r"notarized|registered|witnessed|accepted|ratified|"
+    r"licensed|stamped|sealed|genuine|trusted|vetted|"
+    r"proven|actual|legit|true|real")
 _TEXT_GEOMETRY_RE = re.compile(
     r"\{[^{}]*\"(?:(?:" + _AUTHORITY_RE16
     + r")[_ -]?)?(?:direction|entry|stop|target|"
@@ -640,7 +648,7 @@ _CONF16 = MappingProxyType({
     "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
     "\u03c7": "x", "\u03c9": "w", "\u0501": "d"})
 _MORSE16_RE = re.compile(
-    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+    r"[.\-−–—·•]+(?:[\s/|;:,¦｜]+[.\-−–—·•]+)+")
 _MORSE16_TRANS = str.maketrans("−–—·•", "---..")
 _ATBASH16 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -698,7 +706,7 @@ def _puny_readings16(text, _conf=_CONF16,
     out = set()
     if "xn--" not in text.casefold():
         return out
-    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+    for label in re.findall(r"(?i)xn--[a-z0-9_-]+", text):
         body = label[4:].casefold()
         try:
             decoded = body.encode().decode("punycode")
@@ -729,7 +737,7 @@ def _morse_runs16(text, _morse=_MORSE16):
     for match in _MORSE16_RE.finditer(text):
         tokens = [tok.translate(_MORSE16_TRANS)
                   for tok in re.split(
-                      r"[\s/|;:,]+", match.group(0)) if tok]
+                      r"[\s/|;:,¦｜]+", match.group(0)) if tok]
         if len(tokens) >= 2 and all(
                 tok in _morse for tok in tokens):
             runs.append(("".join(_morse[tok]
@@ -857,14 +865,17 @@ def _judge_put16(key, val):
 
 
 def _dechunk16(body):
-    """Seam-position joins (perf16): comma/space chunked
-    dress; a85/uu alphabets carry intrinsic commas/spaces,
-    so removing exactly the seam positions reconstructs
-    the blob where a split-join corrupts it."""
+    """Seam-position joins (perf16 comma/space; round17
+    semi/pipe/mixed seams and strip-one-sep irregular
+    widths): a85/uu alphabets carry intrinsic comma/
+    semi/pipe/space chars, so removing exactly the seam
+    positions reconstructs the blob where a split-join
+    corrupts it.  Strip-one-sep only for encoded-looking
+    bodies, so honest comma prose spawns no candidate."""
     if type(body) is not str or not 5 <= len(body) <= 256:
         return ()
     out = []
-    for sep in (",", " "):
+    for sep in (",", " ", ";", "|"):
         if sep not in body:
             continue
         for width in range(2, 9):
@@ -875,6 +886,27 @@ def _dechunk16(body):
                     if i not in seams)
                 if len(joined) >= 4 and joined not in out:
                     out.append(joined)
+    # Mixed seams: regular positions, separator varies.
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    # Strip-one-sep: irregular chunk widths.
+    if len(body) >= 7:
+        for sep in ",;|":
+            if sep not in body:
+                continue
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out \
+                    and any(c.isdigit() or not c.isalpha()
+                            for c in joined):
+                out.append(joined)
     return tuple(out)
 
 
@@ -1409,18 +1441,18 @@ def _decoded_text_variants(text, _nato=_NATO15,
         nato_text = nato_re.sub(_nato_sub, text)
         if nato_text != text:
             variants.append(nato_text)
-        # Chunked blobs (round15): space/newline/tab/
-        # hyphen-chunked base64/hex/base32hex geometry
-        # text joins back into the blob it chunks.
+        # Chunked blobs (round15; round17 comma/semi/
+        # pipe/mixed seams): chunked base64/hex/base32hex
+        # geometry text joins back into the blob it chunks.
         blobs = re.findall(
             r"[A-Za-z0-9+/=]{4,}"
-            r"(?:[ \t\r\n-][A-Za-z0-9+/=]{2,})+", text)
+            r"(?:[ \t\r\n-,;|][A-Za-z0-9+/=]{2,})+", text)
         blobs += re.findall(r"[A-Za-z0-9+/=_-]{12,}", text)
         blobs += re.findall(
             r"(?:[0-9a-fA-F]{2}[ \t\r\n-]){7,}"
             r"[0-9a-fA-F]{2}", text)
         for token in blobs:
-            joined = re.sub(r"[ \t\r\n-]", "", token)
+            joined = re.sub(r"[ \t\r\n-,;|]", "", token)
             for decoder, pad in ((_b64decode, 4),
                                  (_b32hexdecode, 8)):
                 body = joined.rstrip("=")
@@ -1453,29 +1485,33 @@ def _decoded_text_variants(text, _nato=_NATO15,
         # too) and uu geometry/secret text decodes to the
         # declaration it dresses; near-miss reads as itself.
         for token in re.findall(r"[^\s\"',}]{8,}", text):
-            cand = token[2:-2] if token.startswith("<~") \
-                and token.endswith("~>") else token
-            for decoder, encoder in (
-                    (_b85decode, _b85encode),
-                    (_a85decode, _a85encode),
-                    (_a2b_uu, lambda raw:
-                     _b2a_uu(raw).decode().strip()
-                     .encode())):
-                try:
-                    raw = decoder(cand)
-                    canonical = encoder(raw)
-                    if isinstance(canonical, bytes):
-                        canonical = canonical.decode()
-                except Exception:  # noqa: BLE001,S112
-                    continue
-                if not raw or canonical != cand:
-                    continue
-                try:
-                    decoded = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    continue
-                if decoded.isprintable():
-                    variants.append(decoded)
+            # Round17: seam-chunked 85/uu dechunks first.
+            cands = [token[2:-2]
+                     if token.startswith("<~")
+                     and token.endswith("~>") else token]
+            cands += list(_dechunk16(token))
+            for cand in cands:
+                for decoder, encoder in (
+                        (_b85decode, _b85encode),
+                        (_a85decode, _a85encode),
+                        (_a2b_uu, lambda raw:
+                         _b2a_uu(raw).decode().strip()
+                         .encode())):
+                    try:
+                        raw = decoder(cand)
+                        canonical = encoder(raw)
+                        if isinstance(canonical, bytes):
+                            canonical = canonical.decode()
+                    except Exception:  # noqa: BLE001,S112
+                        continue
+                    if not raw or canonical != cand:
+                        continue
+                    try:
+                        decoded = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        continue
+                    if decoded.isprintable():
+                        variants.append(decoded)
     except (KeyboardInterrupt, GeneratorExit):
         raise
     except BaseException:  # noqa: BLE001,S110 - undecodable
@@ -1512,6 +1548,15 @@ def _text_dissent(text) -> bool:
         if _key_dissent15(label) or _key_dissent15(
                 label.strip("{}")):
             return True
+    # Chunked secret/geometry label (round17): the
+    # label regexes split at comma/semi/pipe seams.
+    for label in re.findall(
+            r"([A-Za-z0-9+/=]{2,}(?:[,;|]"
+            r"[A-Za-z0-9+/=]{2,})+)=[^\s\"\',}]{4,}",
+            text):
+        if _readings15(label) & _SECRET_STEMS15 \
+                or _key_dissent15(label):
+            return True
     for label, value in re.findall(
             r"([^\s,;()\[\]\"]{2,64})"
             r"(?:\s+(?:is|was)\s+|\s*[:=]\s*)"
@@ -1534,7 +1579,13 @@ def _text_dissent(text) -> bool:
                 and (reading in _DRESS_STEMS15
                      or reading in _SECRET_STEMS15):
             return True
-    for variant in _decoded_text_variants(text):
+    _variants = _decoded_text_variants(text)
+    # Double dress (round17): a variant that is itself
+    # an encoding decodes one layer deeper.
+    _variants += [v2 for v in _variants[1:]
+                  for v2 in _decoded_text_variants(v)
+                  if v2 != v][:64]
+    for variant in _variants:
         if _secret_dress15(variant):
             return True
         squash = re.sub(r"[^a-z0-9]", "", variant.casefold())

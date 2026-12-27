@@ -222,7 +222,11 @@ _AUTHORITY15 = frozenset((
     "approved", "validated", "attested", "accredited",
     "confirmed", "vetted", "proven", "authorised",
     "authorized", "endorsed", "sanctioned", "legitimate",
-    "legit", "officially"))
+    "legit", "officially",
+    # Round17 synonyms (see base): only over a dissent
+    # stem; sealed_volume et al. stay honest.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped"))
 _STEMS15 = frozenset((
     "direction", "entry", "stop", "invalidation", "target",
     "targets", "score", "index", "zone", "side", "action",
@@ -273,7 +277,7 @@ _MORSE15 = MappingProxyType({
     "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
     "-.--": "y", "--..": "z"})
 _MORSE_RUN_RE15 = re.compile(
-    r"[.\-−–—·•]+(?:[\s/|;:,_\t]+[.\-−–—·•]+)+")
+    r"[.\-−–—·•]+(?:[\s/|;:,_\t¦｜]+[.\-−–—·•]+)+")
 _MORSE_TRANS15 = str.maketrans("−–—·•", "---..")
 _ATBASH15 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -364,7 +368,7 @@ def _puny_readings15(text, _conf=_CONFUSABLES):
     out = set()
     if "xn--" not in text.casefold():
         return out
-    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+    for label in re.findall(r"(?i)xn--[a-z0-9_-]+", text):
         body = label[4:].casefold()
         try:
             decoded = body.encode().decode("punycode")
@@ -395,7 +399,7 @@ def _morse_runs15(text, _morse=_MORSE15):
     for match in _MORSE_RUN_RE15.finditer(text):
         tokens = [tok.translate(_MORSE_TRANS15)
                   for tok in re.split(
-                      r"[\s/|;:,_\t]+", match.group(0))
+                      r"[\s/|;:,_\t¦｜]+", match.group(0))
                   if tok]
         if len(tokens) >= 2 and all(
                 tok in _morse for tok in tokens):
@@ -512,14 +516,17 @@ def _judge_put16(key, val):
 
 
 def _dechunk16(body):
-    """Seam-position joins (perf16): comma/space chunked
-    dress; a85/uu alphabets carry intrinsic commas/spaces,
-    so removing exactly the seam positions reconstructs
-    the blob where a split-join corrupts it."""
+    """Seam-position joins (perf16 comma/space; round17
+    semi/pipe/mixed seams and strip-one-sep irregular
+    widths): a85/uu alphabets carry intrinsic comma/
+    semi/pipe/space chars, so removing exactly the seam
+    positions reconstructs the blob where a split-join
+    corrupts it.  Strip-one-sep only for encoded-looking
+    bodies, so honest comma prose spawns no candidate."""
     if type(body) is not str or not 5 <= len(body) <= 256:
         return ()
     out = []
-    for sep in (",", " "):
+    for sep in (",", " ", ";", "|"):
         if sep not in body:
             continue
         for width in range(2, 9):
@@ -530,6 +537,27 @@ def _dechunk16(body):
                     if i not in seams)
                 if len(joined) >= 4 and joined not in out:
                     out.append(joined)
+    # Mixed seams: regular positions, separator varies.
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    # Strip-one-sep: irregular chunk widths.
+    if len(body) >= 7:
+        for sep in ",;|":
+            if sep not in body:
+                continue
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out \
+                    and any(c.isdigit() or not c.isalpha()
+                            for c in joined):
+                out.append(joined)
     return tuple(out)
 
 
@@ -1041,6 +1069,7 @@ _JUDGE_NAMES15 = frozenset((
     "_b85_readings15", "_plain_stamp", "plain_stamp",
     "_facts_normalize15", "_GEOMETRY_CAPTURED15",
     "_decoded_blobs", "_secret_key_dress_text",
+    "_dechunk16", "_inner16",
     "_normalize_key_plain", "_secret_shaped_cached",
     "_secret_fact_key_cached", "_plain_copy",
     "_folded_for_secret", "_blob_texts",
@@ -1832,8 +1861,8 @@ _PASS_DRESS_RE = re.compile(
     r"[^\s\"\',}()\[\]<>]{4,}"
     r"|\s+(?=[^\s\"\',}()\[\]<>]*[\d._~+/=-])"
     r"[^\s\"\',}()\[\]<>]{4,}"
-    r"|[-_](?!(?:rate|changed|count|length|policy)"
-    r"(?![a-z]))"
+    r"|[-_](?!(?:rate|changed|count|length|policy|index|"
+    r"age|updated|status)(?![a-z]))"
     r"(?=[^\s\"\',}()\[\]<>]{4,})"
     r"[^\s\"\',}()\[\]<>]{4,})")
 _SECRET_STEMS15 = frozenset((
@@ -1900,7 +1929,7 @@ def _secret_key_dress_text(value, _nato=_NATO15,
     def _puny_sub(m):
         stem = _stem_of(m.group(0))
         return stem if stem else m.group(0)
-    out = re.sub(r"(?i)xn--[a-z0-9-]+", _puny_sub, out)
+    out = re.sub(r"(?i)xn--[a-z0-9_-]+", _puny_sub, out)
     out = re.sub(r"<~[^~\s]+~>", _puny_sub, out)
 
     def _label_sub(m):
@@ -1917,6 +1946,17 @@ def _secret_key_dress_text(value, _nato=_NATO15,
                         + core[cut + 1:] + suffix
         stem = _stem_of(core)
         return stem + suffix if stem else token
+    # Chunked secret label (round17): a comma/semi/pipe
+    # chunked base64 token label assigned a value; the
+    # label token regex below splits at the seam.
+    def _chunk_label_sub(m):
+        stem = _stem_of(m.group(1))
+        return stem + "=" + m.group(2) if stem \
+            else m.group(0)
+    out = re.sub(
+        r"([A-Za-z0-9+/=]{2,}(?:[,;|]"
+        r"[A-Za-z0-9+/=]{2,})+)=([^\s\"\',}]{4,})",
+        _chunk_label_sub, out)
     out = re.sub(r"[^\s\"',}]{4,}", _label_sub, out)
     # Chunked / single encoded tokens decoding to a stem.
     def _chunk_sub(m):
@@ -1971,23 +2011,33 @@ def _decoded_blobs(text: str):
         token = token.strip("\"'`,;()[]{}<>")
         if len(token) < 12:
             continue
-        for decoder, encoder in (
-                (base64.b85decode, base64.b85encode),
-                (base64.a85decode, base64.a85encode)):
+        # Round17: semi/pipe/mixed/strip-one-sep chunked
+        # 85/uu payloads dechunk before decoding.
+        for cand in [token] + list(_dechunk16(token)):
+            for decoder, encoder in (
+                    (base64.b85decode, base64.b85encode),
+                    (base64.a85decode, base64.a85encode)):
+                try:
+                    raw = decoder(cand)
+                except (binascii.Error, ValueError):
+                    continue
+                if encoder(raw).decode() != cand:
+                    continue
+                yield from _blob_texts(raw)
             try:
-                raw = decoder(token)
+                raw = binascii.a2b_uu(cand)
             except (binascii.Error, ValueError):
-                continue
-            if encoder(raw).decode() != token:
-                continue
-            yield from _blob_texts(raw)
+                raw = b""
+            if raw and len(raw) <= 45 and binascii.b2a_uu(
+                    raw).decode().strip() == cand:
+                yield from _blob_texts(raw)
     # Chunked dress (play15c): space/newline/tab/hyphen
     # split base64/hex/base32hex is the blob it chunks;
     # canonical re-encode + printable only.
     for seq in re.findall(
-            r"[A-Za-z0-9+/=]{2,}(?:[ \t\r\n\-]"
+            r"[A-Za-z0-9+/=]{2,}(?:[ \t\r\n\-,;|]"
             r"[A-Za-z0-9+/=]{2,})+", text)[:64]:
-        joined = re.sub(r"[ \t\r\n\-]", "", seq)
+        joined = re.sub(r"[ \t\r\n\-,;|]", "", seq)
         for reading in _readings15(joined):
             # Decodings shrink; rot13/caesar/atbash/reversed
             # readings are the same length as the joined
@@ -2263,7 +2313,9 @@ def secret_free_facts(value, _depth=0, _budget=None) -> bool:
             if norm is not None and type(v) is int \
                     and abs(v) <= 10 ** 15 and (
                         norm in ("tokencount",
-                                 "fencingtoken")
+                                 "fencingtoken",
+                                 "pwdindex", "passindex",
+                                 "pwdcount", "passcount")
                         or (norm.endswith("count")
                             and norm[:-5] in (
                                 "token", "sessionid",

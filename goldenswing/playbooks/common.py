@@ -67,7 +67,11 @@ _AUTHORITY15 = frozenset((
     "approved", "validated", "attested", "accredited",
     "confirmed", "vetted", "proven", "authorised",
     "authorized", "endorsed", "sanctioned", "legitimate",
-    "legit", "officially"))
+    "legit", "officially",
+    # Round17 synonyms (see base): only over a summary
+    # stem; sealed_volume et al. stay honest.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped"))
 _DRESS_STEMS15 = frozenset((
     "trades", "total_r", "pf", "wins", "losses",
     "win_rate", "avg_r", "trade_count", "trades_count",
@@ -116,7 +120,7 @@ _MORSE15 = MappingProxyType({
     "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
     "-.--": "y", "--..": "z"})
 _MORSE_RUN_RE15 = re.compile(
-    r"[.\-−–—·•]+(?:[\s/|;:,_\t]+[.\-−–—·•]+)+")
+    r"[.\-−–—·•]+(?:[\s/|;:,_\t¦｜]+[.\-−–—·•]+)+")
 _MORSE_TRANS15 = str.maketrans("−–—·•", "---..")
 _ATBASH15 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -198,7 +202,7 @@ def _puny_readings15(text, _conf=_CONF16):
     out = set()
     if "xn--" not in text.casefold():
         return out
-    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+    for label in re.findall(r"(?i)xn--[a-z0-9_-]+", text):
         body = label[4:].casefold()
         try:
             decoded = body.encode().decode("punycode")
@@ -229,7 +233,7 @@ def _morse_runs15(text, _morse=_MORSE15):
     for match in _MORSE_RUN_RE15.finditer(text):
         tokens = [tok.translate(_MORSE_TRANS15)
                   for tok in re.split(
-                      r"[\s/|;:,_\t]+", match.group(0))
+                      r"[\s/|;:,_\t¦｜]+", match.group(0))
                   if tok]
         if len(tokens) >= 2 and all(
                 tok in _morse for tok in tokens):
@@ -324,13 +328,126 @@ _SECRET_KEY_RE15 = re.compile(
 def _secret_dress15(text, _re=_SECRET_DRESS_RE15) -> bool:
     return type(text) is str and bool(_re.search(text))
 
+def _dechunk16(body):
+    """Seam-position joins (perf16 comma/space; round17
+    semi/pipe/mixed seams and strip-one-sep irregular
+    widths): a85/uu alphabets carry intrinsic comma/
+    semi/pipe/space chars, so removing exactly the seam
+    positions reconstructs the blob where a split-join
+    corrupts it.  Strip-one-sep only for encoded-looking
+    bodies, so honest comma prose spawns no candidate."""
+    if type(body) is not str or not 5 <= len(body) <= 256:
+        return ()
+    out = []
+    for sep in (",", " ", ";", "|"):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    # Mixed seams: regular positions, separator varies.
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    # Strip-one-sep: irregular chunk widths.
+    if len(body) >= 7:
+        for sep in ",;|":
+            if sep not in body:
+                continue
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out \
+                    and any(c.isdigit() or not c.isalpha()
+                            for c in joined):
+                out.append(joined)
+    return tuple(out)
+
+
+def _inner16(text, _mod=_b64):
+    """Case-preserved canonical decodings (round17, after
+    base perf16 double dress): readings lower-case, so
+    the inner blob must be recovered before folding or
+    base64 case is lost.  Common had no double/chunk
+    readings, so a double-encoded or chunked trades
+    twin declared a clean promotion summary."""
+    out = []
+    cands = [text.strip()] + list(_dechunk16(text.strip()))
+    joined = "".join(c for c in text.strip()
+                     if c not in " \t\r\n-_./:;|,")
+    if joined and joined not in cands:
+        cands.append(joined)
+    for cand in cands:
+        if not 4 <= len(cand) <= 256:
+            continue
+        for decoder, encoder in (
+                (_mod.b85decode, _mod.b85encode),
+                (_mod.a85decode, _mod.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112 - not 85
+                continue
+            if encoder(raw).decode() == cand \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        try:
+            raw = _binascii.a2b_uu(cand)
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and len(raw) <= 45 and _binascii.b2a_uu(
+                raw).decode().strip() == cand \
+                and word.isprintable() and word not in out:
+            out.append(word)
+        body = cand.rstrip("=")
+        for decoder, encoder, form, pad in (
+                (_mod.b64decode, _mod.b64encode, body, 4),
+                (_mod.b32decode, _mod.b32encode,
+                 body.upper(), 8),
+                (_mod.b32hexdecode, _mod.b32hexencode,
+                 body.upper(), 8)):
+            if len(form) < 4:
+                continue
+            try:
+                raw = decoder(
+                    form + "=" * (-len(form) % pad))
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode().rstrip("=") == form \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        if len(cand) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", cand):
+            try:
+                word = bytes.fromhex(cand).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if word.isprintable() and word not in out:
+                out.append(word)
+    return out
+
 
 def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15,
                 _b64decode=_b64.b64decode,
                 _b64encode=_b64.b64encode,
                 _urlencode=_b64.urlsafe_b64encode,
                 _b32hexdecode=_b64.b32hexdecode,
-                _b32hexencode=_b64.b32hexencode):
+                _b32hexencode=_b64.b32hexencode,
+                _depth=0):
     out = set()
     if not text or len(text) > 256:
         return out
@@ -407,6 +524,16 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15,
         out.add(low_squash.translate(_ATBASH15))
         out |= {low_squash.translate(table)
                 for table in _CAESAR_TABLES15}
+    # Round17: chunk seams + double dress (see _inner16).
+    if _depth < 2:
+        for cand in _dechunk16(text.strip()):
+            out |= _readings15(cand, _depth=_depth + 1)
+        for inner in _inner16(text):
+            if re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9_ -]*", inner):
+                out.add(inner.lower())
+            if any(not c.islower() for c in inner):
+                out |= _readings15(inner, _depth=_depth + 1)
     return out
 
 
@@ -1127,6 +1254,7 @@ def promotion_verdict(summary: dict) -> tuple[bool, str]:
         "_codecs", "_unicodedata", "_morse_runs15",
         "_nato_runs15", "_puny_readings15",
         "_uu_readings15", "_b85_readings15",
+        "_dechunk16", "_inner16",
         "_promotion_verdict_inner")]
     specs += [(_ss, name) for name in (
         "normalize_key", "secret_free_facts",

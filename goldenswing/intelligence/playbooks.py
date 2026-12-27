@@ -64,8 +64,10 @@ from ..execution.playbook_registry import (
     PLAYBOOK_NAMES,
     _b85_readings,
     _canonical_decodings,
+    _label_readings,
     _morse_runs_digits,
     _puny_readings,
+    _seam_joined,
     _uu_readings,
     spec_for,
     trigger_tf_of,
@@ -114,8 +116,20 @@ def _redact_text(v):
     # pass_rate / true_range / xn--mnchen-3ya /
     # official_volume stand whole.
     whole = text.strip()
-    for reading in set(_canonical_decodings(whole)) \
-            | _uu_readings(whole) | _b85_readings(whole):
+    # Round17: chunked (seam-joined) and double-encoded
+    # payloads decode one layer deeper before judging.
+    _whole_readings = set(_canonical_decodings(whole)) \
+        | _uu_readings(whole) | _b85_readings(whole)
+    for joined in _seam_joined(whole):
+        _whole_readings |= set(
+            _canonical_decodings(joined)) \
+            | _uu_readings(joined) | _b85_readings(joined)
+    for reading in list(_whole_readings):
+        _whole_readings |= set(
+            _canonical_decodings(reading)) \
+            | _uu_readings(reading) \
+            | _b85_readings(reading)
+    for reading in _whole_readings:
         plain = re.sub(r"[^a-z0-9=]", "", reading.casefold())
         if any(plain.startswith((stem + "=", stem + ":"))
                for stem in _SECRET_STEMS16):
@@ -142,9 +156,12 @@ def _redact_text(v):
                     or not seg[i + 1:].strip("=:;,"):
                 continue
             label = seg[:i].strip(".,;()[]{}\"'")
+            # Round17: double/chunked/transformed label
+            # readings beside the single-layer dress.
             readings = _puny_readings(label) \
                 | _uu_readings(label) \
-                | _b85_readings(label)
+                | _b85_readings(label) \
+                | _label_readings(label)
             if any(re.sub(r"[^a-z]", "", r.casefold())
                    in _SECRET_STEMS16 for r in readings):
                 redacted = "[redacted]"

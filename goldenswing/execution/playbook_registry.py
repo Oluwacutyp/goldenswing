@@ -696,7 +696,13 @@ _FORGED_AUTHORITY_WORDS = frozenset({
     # qm_m5); beside volume/range/session they stay
     # honest prose, judged against the identity only.
     "authenticated", "real", "true", "valid",
-    "recognized", "recognised"})
+    "recognized", "recognised",
+    # Round17 synonyms: accepted/ratified/licensed/
+    # registered/notarized/witnessed/sealed/stamped
+    # beside a census identity claims the same forged
+    # authority; beside volume/range/shape honest.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped"})
 #: Fused-authority prefilters (play16c): a token can
 #: only wear a forged prefix/suffix if its first/last
 #: four letters match one — the clause scan stays
@@ -1018,7 +1024,12 @@ _AUTHORITY_TOKENS = frozenset({
     # Census16a: authenticated/valid/recognized/
     # recognised twins declared beside the exact names.
     "authenticated", "valid", "recognized",
-    "recognised"})
+    "recognised",
+    # Round17 synonyms (see _FORGED_AUTHORITY_WORDS):
+    # judged against the declared remainder only, so
+    # sealed_volume / accepted_volume stand.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped"})
 _AUTHORITY_PHRASES = (
     ("no", "kill"), ("kill", "exempt"),
     ("always", "live"), ("kill", "switch", "exempt"),
@@ -1593,7 +1604,7 @@ _MORSE_CODES = MappingProxyType({
     "....-": "4", ".....": "5", "-....": "6",
     "--...": "7", "---..": "8", "----.": "9"})
 _MORSE_RUN_RE = re.compile(
-    r"[.\-−–—·•]+(?:[\s/|;:,_]+[.\-−–—·•]+)+")
+    r"[.\-−–—·•]+(?:[\s/|;:,_¦｜]+[.\-−–—·•]+)+")
 _MORSE_TRANS = str.maketrans("−–—·•", "---..")
 
 
@@ -1606,7 +1617,7 @@ def _morse_runs_digits(text: str) -> list:
     for match in _MORSE_RUN_RE.finditer(text):
         tokens = [tok.translate(_MORSE_TRANS)
                   for tok in re.split(
-                      r"[\s/|;:,_]+", match.group(0)) if tok]
+                      r"[\s/|;:,_¦｜]+", match.group(0)) if tok]
         if len(tokens) >= 2 and all(
                 tok in _MORSE_CODES for tok in tokens):
             runs.append(("".join(_MORSE_CODES[tok]
@@ -1692,7 +1703,7 @@ def _puny_readings(text: str) -> set:
     out = set()
     if "xn--" not in text.casefold():
         return out
-    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+    for label in re.findall(r"(?i)xn--[a-z0-9_-]+", text):
         body = label[4:].casefold()
         try:
             decoded = body.encode().decode("punycode")
@@ -1897,7 +1908,27 @@ def _seam_joined(segment: str) -> set:
     out = set()
     if not 5 <= len(segment) <= 512:
         return out
-    for sep in "_./:;|":
+    # Round17: comma seams, mixed seams and strip-one-
+    # sep irregular widths (encoded-looking only, so a
+    # snake name / honest ratio claims nothing).
+    for sep in ",;|":
+        if sep in segment:
+            joined = segment.replace(sep, "")
+            if joined != segment and any(
+                    ch.isdigit() or not ch.isalpha()
+                    for ch in joined):
+                out.add(joined)
+    for width in range(1, 9):
+        seams = list(range(width, len(segment), width + 1))
+        if len(seams) >= 2 and all(
+                segment[i] in ",;|_./:" for i in seams) \
+                and len({segment[i] for i in seams}) > 1:
+            joined = "".join(
+                ch for i, ch in enumerate(segment)
+                if i not in seams)
+            if joined != segment:
+                out.add(joined)
+    for sep in "_./:;|,":
         if segment.count(sep) < 2:
             continue
         for width in range(1, 9):
@@ -2109,7 +2140,7 @@ def _decoded_texts_uncached(text: str) -> tuple:
             + text[match.end():])
     if "xn--" in text.casefold():
         for match in re.finditer(
-                r"(?i)xn--[a-z0-9-]+", text):
+                r"(?i)xn--[a-z0-9_-]+", text):
             for reading in _puny_readings(match.group(0)):
                 for form in (reading,
                              reading.replace("-", "_")):
@@ -2267,7 +2298,7 @@ def _decoded_texts_uncached(text: str) -> tuple:
     # Canonical re-encode (above) keeps honest prose
     # from decoding into a twin it is not.
     tokens = [tok for tok in re.split(
-        r"[ \t\r\n\-_./:;|]+", text.strip()) if tok]
+        r"[ \t\r\n\-_./:;|,]+", text.strip()) if tok]
     if len(tokens) >= 2:
         for i, start in enumerate(tokens[:64]):
             if not 2 <= len(start) <= 64 or not re.fullmatch(
@@ -2424,6 +2455,22 @@ def _phrase_dissent_inner(text, _depth: int, _seen: dict,
                 [_caesar(w, shift) for w in words])
                for shift in range(1, 26) if shift != 13):
             return True
+        # Caesar head+tail (round17): a caesar authority
+        # beside a caesar identity is the same forged
+        # claim; only shifts landing a word on an
+        # authority word are judged, so honest prose
+        # pays no 25-shift scan.
+        if _depth == 0:
+            shifts = {
+                shift for w in words
+                if len(w) >= 4 and w.isalpha()
+                for shift in range(1, 26)
+                if shift != 13 and _caesar(w, shift)
+                in _FORGED_AUTHORITY_WORDS}
+            if any(_forged_authority_prose(
+                    _caesar(folded, shift), own_name)
+                    for shift in shifts):
+                return True
         # NATO / phonetic dress: the letters spelled
         # out join into the phrase they name.  A run
         # embedded in prose ("note delta india ...")
