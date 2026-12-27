@@ -212,7 +212,11 @@ def main(argv=None) -> int:
             RecursionError, MemoryError) as exc:
         print(f"cannot verify: {exc}", file=sys.stderr)
         return 2
+    _env = (report.get("export_identity") or {}).get(
+        "account", {}).get("environment")
     print(f"fit={report['fit_for_remeasure']} "
+          f"account_environment="
+          f"{_env if _env in ('demo', 'real', 'contest') else None} "
           f"fresh_h1={report['recomputed']['fresh_h1_rows']} "
           f"potential_blocks="
           f"{report['recomputed']['potential_complete_blocks']} "

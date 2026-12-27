@@ -296,6 +296,7 @@ def _consistent_live():
         "demo_key_id": None, "demo_gap_seconds": None,
         "demo_max_gap_seconds": None,
         "demo_identity_change_declared": [],
+        "account_environment": "demo",
         "capture_authenticity_proven": False,
         "claim_scope":
             "consistency_only_not_capture_authenticity",

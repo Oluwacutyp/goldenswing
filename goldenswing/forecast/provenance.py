@@ -366,7 +366,8 @@ class ProvenanceToken:
                  "_demo_bundle_hash", "_demo_captured_at",
                  "_demo_key_id", "_demo_gap_seconds",
                  "_demo_max_gap_seconds",
-                 "_demo_identity_change_declared", "_frozen")
+                 "_demo_identity_change_declared",
+                 "_account_environment", "_frozen")
 
     def __init__(self, sentinel, kind, sources, manifest_hash,
                  verification_hash, bundle_hash,
@@ -377,7 +378,8 @@ class ProvenanceToken:
                  demo_captured_at=None, demo_key_id=None,
                  demo_gap_seconds=None,
                  demo_max_gap_seconds=None,
-                 demo_identity_change_declared=()):
+                 demo_identity_change_declared=(),
+                 account_environment=None):
         if sentinel is not _SENTINEL:
             raise TypeError("provenance tokens are minted, "
                             "not constructed")
@@ -419,6 +421,18 @@ class ProvenanceToken:
         self._demo_max_gap_seconds = demo_max_gap_seconds
         self._demo_identity_change_declared = tuple(
             demo_identity_change_declared or ())
+        # Account environment, explicit slot from each
+        # minter (export: bound identity demo/real/contest;
+        # live: verdict environment after the real pin;
+        # never derived from kind -- a loosened mint gate
+        # must fail closed, not mislabel). The persisted
+        # label dropped it, so a demo-account fit export
+        # and a real-account one were indistinguishable
+        # downstream except via hashes nobody can recompute
+        # from the artifact. Inside the attestation it is
+        # auditable without echoing login/server.
+        self._account_environment = account_environment \
+            if account_environment in _ENVIRONMENTS else None
         object.__setattr__(self, "_frozen", True)
 
     def __setattr__(self, name, value):
@@ -457,6 +471,14 @@ class ProvenanceToken:
     def key_id(self):
         """Key generation that bound this token, or None."""
         return self._key_id
+
+    @property
+    def account_environment(self):
+        """Bound account environment or None.
+
+        demo/real/contest for export tokens, real for live
+        tokens (explicit slot, not kind-derived)."""
+        return self._account_environment
 
     @property
     def demo_first(self):
@@ -537,6 +559,7 @@ class ProvenanceToken:
                 self._demo_max_gap_seconds,
             "demo_identity_change_declared": list(
                 self._demo_identity_change_declared),
+            "account_environment": self._account_environment,
             "capture_authenticity_proven": False,
             "claim_scope":
                 "consistency_only_not_capture_authenticity",
@@ -675,6 +698,8 @@ def mint_export_provenance(report, frames=None) \
         _SENTINEL, "mt5_export_verified", sources,
         manifest_hash, stated, None,
         export_identity=identity_block,
+        account_environment=identity_block["account"]
+        ["environment"],
         frame_sources=bound_frames,
         key_id=identity_block["key_id"],
         frame_rows=[len(frames[tf]) for tf in MTF_TFS],
@@ -972,7 +997,8 @@ def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
         demo_gap_seconds=_gap,
         demo_max_gap_seconds=_max_gap,
         demo_identity_change_declared=sorted(
-            o.split(":", 1)[1] for o in _declared)), None)
+            o.split(":", 1)[1] for o in _declared),
+        account_environment=verdict["environment"]), None)
 
 def mint_live_provenance(verdict, frames, *, symbol):
     token, _reason = mint_live_provenance_diagnosed(

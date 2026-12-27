@@ -1,6 +1,6 @@
 """Runbook demo-field operator walk.
 
-The 25-key provenance label names the authorising demo,
+The 26-key provenance label names the authorising demo,
 but the operator walk could not see it: CLI summaries
 printed kind/verified only, the runner's bundle env vars
 were undocumented, a declared identity-change waiver had

@@ -151,11 +151,11 @@ python scripts/forecast_fresh_pipeline.py \
   --check-provenance <artifact.json>
 ```
 
-Exit 0 = current 25-key provenance verified (state +
+Exit 0 = current 26-key provenance verified (state +
 payload-clean + attestation under the signing key
 generation; `gate_live` in the printed verdict is the
 deep gate's own answer, never the stated live claim);
-exit 3 = not verified — legacy 17-key/partial label
+exit 3 = not verified — legacy 17/25-key/partial label
 (re-run to re-mint, never relabel; a recomputing legacy
 attestation does not upgrade the shape), honest fixture
 (measurement only), key absent/short/rotated, attestation
@@ -164,7 +164,9 @@ usage/unreadable/unparseable (duplicate JSON keys,
 non-finite constants, symlinks and >1MB files refuse).
 The verdict binds to the exact bytes (`artifact_sha256`)
 and echoes no artifact strings beyond closed
-vocabularies. Capture authenticity stays unproven in
+vocabularies; the verdict names `account_environment`
+(demo/real/contest export, real live, null fixture).
+Capture authenticity stays unproven in
 every outcome; forecast BLOCKED until the gate passes
 on fresh blocks.
 
@@ -305,12 +307,18 @@ on fresh blocks.
   step 8), never in a pipeline/remeasure artifact. The
   pipeline and remeasure
   summary lines print `provenance`, `verified`,
-  `demo_scope` and `demo_identity_change_declared`
-  (pipeline also `demo_gap_seconds`). Export/fixture runs
-  must read `demo_scope=None` with an empty declared
-  list; a live label must name its demo scope and any
-  declared identity-change fields on that line, matching
-  the artifact's 25-key provenance block and the
+  `demo_scope`, `demo_identity_change_declared` and
+  `account_environment` (pipeline also
+  `demo_gap_seconds`); ingest/verify summaries print
+  `account_environment` too. Export runs must read
+  `demo_scope=None`, an empty declared list, and the
+  bound account environment (`demo`/`real`/`contest`) —
+  a demo-account fit export must never read as a
+  real-account one; fixture runs read
+  `account_environment=None`; a live label must name its
+  demo scope and any declared identity-change fields on
+  that line with `account_environment=real`, matching
+  the artifact's 26-key provenance block and the
   terminal verdict's `demo_first`. If the summary and
-  artifact disagree, or the block is a legacy 17-key
+  artifact disagree, or the block is a legacy 17/25-key
   label, treat the run as unverified and re-mint.

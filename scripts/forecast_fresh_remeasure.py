@@ -218,7 +218,9 @@ def main(argv=None) -> int:
           f"demo_gap_seconds={_prov.get('demo_gap_seconds')} "
           f"demo_max_gap_seconds="
           f"{_prov.get('demo_max_gap_seconds')} "
-          f"captured_at={_prov.get('captured_at')}")
+          f"captured_at={_prov.get('captured_at')} "
+          f"account_environment="
+          f"{_prov.get('account_environment')}")
     if args.out is None:
         print(text)
     return 0

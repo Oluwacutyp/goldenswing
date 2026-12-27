@@ -303,6 +303,7 @@ def _provenance_state(provenance, evaluated=None) -> dict:
                   "demo_gap_seconds": None,
                   "demo_max_gap_seconds": None,
                   "demo_identity_change_declared": [],
+                  "account_environment": None,
                   "capture_authenticity_proven": False,
                   "claim_scope":
                       "consistency_only_not_capture_authenticity",
@@ -327,6 +328,7 @@ def _provenance_verified_state(state) -> bool:
             "demo_captured_at", "demo_key_id",
             "demo_gap_seconds", "demo_max_gap_seconds",
             "demo_identity_change_declared",
+            "account_environment",
             "capture_authenticity_proven", "claim_scope",
             "attestation_hmac"}:
         return False
@@ -363,9 +365,20 @@ def _provenance_verified_state(state) -> bool:
         and state.get("demo_gap_seconds") is None
         and state.get("demo_max_gap_seconds") is None
         and state.get("demo_identity_change_declared") == [])
+    # Account environment recomputes by kind: an export
+    # label names the bound account environment
+    # (demo/real/contest -- a demo-account fit export must
+    # never read as a real-account one); a live label
+    # states exactly real (the mint pin, surfaced -- a
+    # demo/contest/null live label refuses). Exact set
+    # membership only: respellings refuse.
     if kind == "mt5_export_verified":
-        demo_ok = _demo_nulls
+        demo_ok = _demo_nulls and state.get(
+            "account_environment") in (
+                "demo", "real", "contest")
     elif kind == "mt5_live":
+        if state.get("account_environment") != "real":
+            return False
         _gap = state.get("demo_gap_seconds")
         _max_gap = state.get("demo_max_gap_seconds")
         _declared = state.get(
@@ -2612,6 +2625,7 @@ def _payload_clean(state) -> bool:
             "demo_bundle_reverified_bound",
             "demo_bundle_reverified_"
             "identity_change_declared"},
+        "account_environment": {"demo", "real", "contest"},
         "label": {"verified", "fixture_or_unverified"},
         "claim_scope": {
             "consistency_only_not_capture_authenticity"},
@@ -2700,6 +2714,7 @@ def _payload_clean(state) -> bool:
                        "demo_gap_seconds",
                        "demo_max_gap_seconds",
                        "demo_identity_change_declared",
+                       "account_environment",
                        "capture_authenticity_proven",
                        "claim_scope", "attestation_hmac"},
         "variants": {spec["name"] for spec in VARIANTS},
@@ -3181,6 +3196,7 @@ PROVENANCE_CHECK_FINDINGS = frozenset({
     "provenance_not_object",
     "provenance_key_set",
     "legacy_17key_no_demo_binding",
+    "legacy_25key_no_account_environment",
     "legacy_partial_provenance_label",
     "provenance_not_verified_fixture",
     "fixture_block_not_canonical",
@@ -3197,7 +3213,7 @@ PROVENANCE_CHECK_FINDINGS = frozenset({
     "live_claim_gate_refused",
 })
 
-_PROVENANCE_25_KEYS = frozenset({
+_PROVENANCE_26_KEYS = frozenset({
     "verified", "kind", "label", "source_count",
     "sources_sha256", "frame_sources_sha256",
     "cap_timestamp", "evaluated_frame_sources_sha256",
@@ -3206,19 +3222,28 @@ _PROVENANCE_25_KEYS = frozenset({
     "captured_at", "demo_scope", "demo_bundle_hash",
     "demo_captured_at", "demo_key_id", "demo_gap_seconds",
     "demo_max_gap_seconds", "demo_identity_change_declared",
+    "account_environment",
     "capture_authenticity_proven", "claim_scope",
     "attestation_hmac"})
-# Pre-demo-binding label: the 25-key block minus the eight
+# Pre-export-environment label: the 26-key block minus
+# account_environment. It names the authorising demo but
+# not the account environment, so a demo-account
+# fit export reads exactly like a real-account one; it
+# refuses here exactly as every consumer refuses it.
+_LEGACY_25_KEYS = _PROVENANCE_26_KEYS - {
+    "account_environment"}
+# Pre-demo-binding label: the 26-key block minus the eight
 # captured/demo fields. It names no authorising demo, so a
 # declared identity-change waiver is invisible in it; it
 # refuses here exactly as every consumer refuses it. An
 # attestation that still recomputes over a legacy payload
 # proves only key-holder production of that old shape --
 # it never upgrades the label, and no dual-accept exists.
-_LEGACY_17_KEYS = _PROVENANCE_25_KEYS - {
+_LEGACY_17_KEYS = _PROVENANCE_26_KEYS - {
     "captured_at", "demo_scope", "demo_bundle_hash",
     "demo_captured_at", "demo_key_id", "demo_gap_seconds",
-    "demo_max_gap_seconds", "demo_identity_change_declared"}
+    "demo_max_gap_seconds", "demo_identity_change_declared",
+    "account_environment"}
 _ARTIFACT_ROOT_KEYS = frozenset({
     "fresh_start", "block_bars", "blocks_evaluated",
     "fresh_rows_graded", "variants", "live_variant",
@@ -3228,10 +3253,13 @@ _ARTIFACT_ROOT_KEYS = frozenset({
 _CHECK_REMEDIES = {
     "legacy_17key_no_demo_binding":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "25key_provenance_never_relabel_legacy",
+        "26key_provenance_never_relabel_legacy",
+    "legacy_25key_no_account_environment":
+        "re_run_pipeline_or_remeasure_to_mint_current_"
+        "26key_provenance_never_relabel_legacy",
     "legacy_partial_provenance_label":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "25key_provenance_never_relabel_legacy",
+        "26key_provenance_never_relabel_legacy",
     "provenance_not_verified_fixture":
         "mint_fit_export_or_live_terminal_provenance_"
         "then_re_run_measurement_only_until_then",
@@ -3258,13 +3286,13 @@ def check_provenance_artifact(payload, key=None) -> dict:
 
     The standalone door the runbook lacked: given only the
     artifact JSON (no export, no re-evaluation, no minting),
-    name exactly what its provenance is -- current 25-key
+    name exactly what its provenance is -- current 26-key
     verified (state + payload-clean + attestation under the
     signing key generation), honest fixture/unverified,
-    legacy 17-key/partial label refused, or inconsistent --
+    legacy 17/25-key/partial label refused, or inconsistent --
     with closed findings and a remedy. Findings and echoed
     fields carry no artifact strings beyond closed
-    vocabularies (kind/demo_scope) and the non-secret
+    vocabularies (kind/demo_scope/account_environment) and the non-secret
     key_id fingerprint: a secret-shaped extra key or value
     is a finding, never an echo. ``verified`` is True only
     for the current shape attested under the presented key;
@@ -3276,6 +3304,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
 
     def _result(classification, verified=False, kind=None,
                 key_id=None, demo_scope=None,
+                account_environment=None,
                 claimed_live=None, gate_live=False,
                 attestation_valid=False):
         remedy = "re_run_from_the_bundle"
@@ -3292,6 +3321,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
             "kind": kind,
             "key_id": key_id,
             "demo_scope": demo_scope,
+            "account_environment": account_environment,
             "stated_live_claim": claimed_live,
             "attestation_valid": attestation_valid,
             "gate_live": gate_live,
@@ -3355,6 +3385,10 @@ def check_provenance_artifact(payload, key=None) -> dict:
             "demo_bundle_reverified_bound",
             "demo_bundle_reverified_"
             "identity_change_declared") else None
+    account_environment = prov.get(
+        "account_environment") if prov.get(
+            "account_environment") in (
+                "demo", "real", "contest") else None
     nested_live = False
     variants = payload.get("variants")
     if type(variants) is dict:
@@ -3375,9 +3409,19 @@ def check_provenance_artifact(payload, key=None) -> dict:
             findings.append("live_claim_gate_refused")
         return _result("legacy_17key_refused", kind=kind,
                        key_id=key_id, demo_scope=demo_scope,
+                       account_environment=account_environment,
                        claimed_live=claimed_live)
-    if prov_keys != _PROVENANCE_25_KEYS:
-        if prov_keys < _PROVENANCE_25_KEYS \
+    if prov_keys == _LEGACY_25_KEYS:
+        findings.append(
+            "legacy_25key_no_account_environment")
+        if live_claim:
+            findings.append("live_claim_gate_refused")
+        return _result("legacy_25key_refused", kind=kind,
+                       key_id=key_id, demo_scope=demo_scope,
+                       account_environment=account_environment,
+                       claimed_live=claimed_live)
+    if prov_keys != _PROVENANCE_26_KEYS:
+        if prov_keys < _PROVENANCE_26_KEYS \
                 and prov.get("verified") is True:
             findings.append(
                 "legacy_partial_provenance_label")
@@ -3386,6 +3430,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
             return _result("legacy_partial_label_refused",
                            kind=kind, key_id=key_id,
                            demo_scope=demo_scope,
+                       account_environment=account_environment,
                            claimed_live=claimed_live)
         findings.append("provenance_key_set")
         if live_claim:
@@ -3393,6 +3438,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
         return _result("unverified_or_inconsistent",
                        kind=kind, key_id=key_id,
                        demo_scope=demo_scope,
+                       account_environment=account_environment,
                        claimed_live=claimed_live)
     if kind == "fixture_or_unverified":
         eval_hashes = prov.get(
@@ -3443,6 +3489,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
             and prov.get("demo_max_gap_seconds") is None
             and prov.get("demo_identity_change_declared")
             == []
+            and prov.get("account_environment") is None
             and prov.get("capture_authenticity_proven")
             is False
             and prov.get("claim_scope") ==
@@ -3467,10 +3514,12 @@ def check_provenance_artifact(payload, key=None) -> dict:
             return _result("fixture_or_unverified",
                            kind=kind, key_id=key_id,
                            demo_scope=demo_scope,
+                       account_environment=account_environment,
                            claimed_live=claimed_live)
         return _result("unverified_or_inconsistent",
                        kind=kind, key_id=key_id,
                        demo_scope=demo_scope,
+                       account_environment=account_environment,
                        claimed_live=claimed_live)
     # Verified kinds (or a kind outside the vocabulary,
     # which the state check refuses by name below).
@@ -3527,12 +3576,14 @@ def check_provenance_artifact(payload, key=None) -> dict:
         return _result("unverified_or_inconsistent",
                        kind=kind, key_id=key_id,
                        demo_scope=demo_scope,
+                       account_environment=account_environment,
                        claimed_live=claimed_live,
                        gate_live=gate_live,
                        attestation_valid=attestation_valid)
     return _result("verified_current", verified=True,
                    kind=kind, key_id=key_id,
                    demo_scope=demo_scope,
+                       account_environment=account_environment,
                    claimed_live=claimed_live,
                    gate_live=gate_live,
                    attestation_valid=attestation_valid)

@@ -442,7 +442,7 @@ def runbook() -> dict:
          "GS_FORECAST_ALLOW_DEMO_IDENTITY_CHANGE=1 exactly. "
          "Compare the verdict demo_first fields (scope, "
          "demo_bundle_hash, demo_captured_at, demo_key_id, "
-         "gap/max-gap) with the journaled 25-key provenance "
+         "gap/max-gap) with the journaled 26-key provenance "
          "demo_* fields; a declared scope must name its "
          "declared fields. Legacy 17-key labels refuse: "
          "re-verify and re-mint, never relabel. Mint refusal "

@@ -6,7 +6,7 @@ and then dropped it: token state (17 keys) named the real
 bundle but not the demo hash/capture/key/scope/window, so
 a declared identity-change waiver was invisible in every
 downstream record and two live tokens differing only in
-their demo were indistinguishable. State is now 25 keys;
+their demo were indistinguishable. State is now 26 keys;
 export/fixture labels carry nulls/empty and a demo dressed
 onto them, a legacy 17-key label, or a gap/scope/key-
 inconsistent live label refuses verified state.
@@ -112,7 +112,7 @@ def _state(token=None):
 def test_live_token_state_binds_exact_demo():
     token = _token()
     state = _state(token)
-    assert len(state) == 25
+    assert len(state) == 26
     assert state["captured_at"] == CAPTURED.isoformat()
     assert state["demo_scope"] == \
         "demo_bundle_reverified_bound"
@@ -124,7 +124,12 @@ def test_live_token_state_binds_exact_demo():
     assert state["demo_gap_seconds"] == 3600
     assert state["demo_max_gap_seconds"] == 86400
     assert state["demo_identity_change_declared"] == []
+    assert state["account_environment"] == "real"
     assert _provenance_verified_state(state) is True
+    for env in ("demo", "contest", None):
+        mutant = {**copy.deepcopy(state),
+                  "account_environment": env}
+        assert _provenance_verified_state(mutant) is False
     assert _payload_clean({"provenance": state}) is True
     # demo_first property is a copy: mutating it must not
     # move the token.
@@ -197,7 +202,8 @@ def test_demo_mutants_and_legacy_refuse_verified_state():
         "captured_at", "demo_scope", "demo_bundle_hash",
         "demo_captured_at", "demo_key_id",
         "demo_gap_seconds", "demo_max_gap_seconds",
-        "demo_identity_change_declared")}
+        "demo_identity_change_declared",
+        "account_environment")}
     assert len(legacy) == 17
     assert _provenance_verified_state(legacy) is False
     # Payload-clean: invented scope/declared/hash strings
@@ -213,7 +219,7 @@ def test_demo_mutants_and_legacy_refuse_verified_state():
 
 def test_export_and_fixture_carry_no_demo():
     zeroed = _provenance_state(None)
-    assert len(zeroed) == 25
+    assert len(zeroed) == 26
     assert zeroed["demo_scope"] is None
     assert zeroed["demo_bundle_hash"] is None
     assert zeroed["demo_identity_change_declared"] == []
@@ -240,7 +246,7 @@ def test_script_token_binds_demo_fields():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     token = _token()
-    assert len(module._unverified_provenance()) == 25
+    assert len(module._unverified_provenance()) == 26
     assert module._token_binds(token, token.state()) is True
     # Transplanted demo beside the same token refuses.
     transplanted = {**token.state(),

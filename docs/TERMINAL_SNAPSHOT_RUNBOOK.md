@@ -192,7 +192,7 @@ trading decision. Where this runbook disagrees with
    and owed when minting fails; silence plus a fixture
    label is not a pass. After a gate evaluation, check
    the journaled `forecast_fresh_gate` payload's
-   25-key `provenance`: `demo_scope`,
+   26-key `provenance`: `demo_scope`,
    `demo_bundle_hash`, `demo_captured_at`, `demo_key_id`,
    `demo_gap_seconds`, `demo_max_gap_seconds` and
    `demo_identity_change_declared` must match the step-6
@@ -205,7 +205,9 @@ trading decision. Where this runbook disagrees with
    `captured_at`; compare capture *instants*, not
    strings (canonical UTC respelling is expected). The
    CLI summary line (stderr) prints them; a declared-change scope with an empty declared
-   list, or any legacy 17-key label, is refused state —
+   list, an `account_environment` other than `real`
+   on the live label, or any legacy 17/25-key label, is refused
+   state —
    re-verify and re-mint, never relabel. Forecast stays
    BLOCKED / `live_allowed=false` until the gate passes.
    Force re-evaluation: the gate otherwise re-runs only on
