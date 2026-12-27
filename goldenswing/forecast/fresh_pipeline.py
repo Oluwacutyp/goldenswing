@@ -88,7 +88,92 @@ PROVENANCE_VERIFIED_KINDS = ("mt5_live", "mt5_export_verified")
 _HEX64 = _re16.compile(r"^[0-9a-f]{64}$")
 
 
-def _provenance_state(provenance) -> dict:
+def _cap_timestamp_valid(value) -> bool:
+    """Canonical UTC ISO cap or None; respellings refuse."""
+    if value is None:
+        return True
+    if type(value) is not str:
+        return False
+    try:
+        cap = pd.Timestamp(value)
+    except Exception:  # noqa: BLE001
+        return False
+    return cap.tzinfo is not None \
+        and cap.tz_convert("UTC").isoformat() == value \
+        and cap <= pd.Timestamp.now(tz="UTC") \
+        + pd.Timedelta(seconds=60)
+
+
+def _evaluated_record(frames, cap) -> dict:
+    """Cap + evaluated (post-cap) frame hashes/rows, MTF
+    order. Partial/empty stack records empty lists: a
+    partial tape is never dressed as the full stack."""
+    from .provenance import MTF_TFS, frame_sources
+    sources = frame_sources(frames)
+    if sources is None:
+        return {"cap_timestamp":
+                    cap.isoformat() if cap is not None else None,
+                "evaluated_frame_sources_sha256": [],
+                "evaluated_rows": []}
+    return {"cap_timestamp":
+                cap.isoformat() if cap is not None else None,
+            "evaluated_frame_sources_sha256":
+                [s["sha256"] for s in sources],
+            "evaluated_rows":
+                [int(len(frames[tf])) for tf in MTF_TFS]}
+
+
+def cap_frames(frames, now):
+    """(capped_frames, cap_or_None): bars CLOSED by ``now``.
+
+    Shared by evaluate_frames and remeasure so the verdict,
+    causal audit and feature span all describe one tape.
+    Future decision clock refuses (it would uncap future
+    bars and grade outcomes that have not happened)."""
+    from .mtf import TF_MINUTES
+    if type(frames) is not dict:
+        raise ValueError(
+            "evaluate_frames: frames is not a TF mapping")
+    if now is None:
+        return frames, None
+    if isinstance(now, (bool, int, float, np.bool_,
+                        np.integer, np.floating)) \
+            or (isinstance(now, str) and type(now) is not str):
+        raise ValueError(
+            "evaluate_frames: now is not a timestamp")
+    try:
+        cap = pd.Timestamp(now)
+    except Exception as exc:
+        raise ValueError(
+            "evaluate_frames: now is not a timestamp") from exc
+    if pd.isna(cap):
+        raise ValueError(
+            "evaluate_frames: now is not a timestamp")
+    if cap.tzinfo is None:
+        cap = cap.tz_localize("UTC")
+    cap = cap.tz_convert("UTC")
+    if cap > pd.Timestamp.now(tz="UTC") \
+            + pd.Timedelta(seconds=60):
+        raise ValueError(
+            "evaluate_frames: now is in the future")
+    capped = {}
+    for tf, frame in frames.items():
+        minutes = TF_MINUTES.get(tf)
+        if frame is None or len(frame) == 0 \
+                or minutes is None \
+                or not isinstance(frame.index,
+                                  pd.DatetimeIndex):
+            capped[tf] = frame
+            continue
+        idx = frame.index
+        if idx.tz is None:
+            idx = idx.tz_localize("UTC")
+        keep = idx + pd.Timedelta(minutes=minutes) <= cap
+        capped[tf] = frame[np.asarray(keep)]
+    return capped, cap
+
+
+def _provenance_state(provenance, evaluated=None) -> dict:
     """Closed provenance label for a verdict.
 
     Only an opaque ProvenanceToken minted by export_verify
@@ -97,11 +182,20 @@ def _provenance_state(provenance) -> dict:
     unverified: measurement only, live blocked.
     """
     from .provenance import ProvenanceToken
+    ev = evaluated if type(evaluated) is dict else {}
     unverified = {"verified": False,
                   "kind": "fixture_or_unverified",
                   "label": "fixture_or_unverified",
                   "source_count": 0, "sources_sha256": [],
-                  "frame_sources_sha256": [], "key_id": None,
+                  "frame_sources_sha256": [],
+                  "cap_timestamp": ev.get("cap_timestamp"),
+                  "evaluated_frame_sources_sha256": list(
+                      ev.get(
+                          "evaluated_frame_sources_sha256")
+                      or []),
+                  "evaluated_rows": list(
+                      ev.get("evaluated_rows") or []),
+                  "key_id": None,
                   "manifest_hash": None,
                   "verification_hash": None,
                   "bundle_hash": None,
@@ -111,7 +205,7 @@ def _provenance_state(provenance) -> dict:
                   "attestation_hmac": None}
     if type(provenance) is not ProvenanceToken:
         return unverified
-    return provenance.state()
+    return provenance.state(evaluated=evaluated)
 
 
 def _provenance_verified_state(state) -> bool:
@@ -120,6 +214,9 @@ def _provenance_verified_state(state) -> bool:
     if type(state) is not dict or set(state) != {
             "verified", "kind", "label", "source_count",
             "sources_sha256", "frame_sources_sha256",
+            "cap_timestamp",
+            "evaluated_frame_sources_sha256",
+            "evaluated_rows",
             "key_id", "manifest_hash",
             "verification_hash", "bundle_hash",
             "capture_authenticity_proven", "claim_scope",
@@ -127,6 +224,10 @@ def _provenance_verified_state(state) -> bool:
         return False
     hashes = state.get("sources_sha256")
     frame_hashes = state.get("frame_sources_sha256")
+    eval_hashes = state.get(
+        "evaluated_frame_sources_sha256")
+    eval_rows = state.get("evaluated_rows")
+    cap = state.get("cap_timestamp")
     kind = state.get("kind")
     binding = state.get("verification_hash") \
         if kind == "mt5_export_verified" \
@@ -151,6 +252,17 @@ def _provenance_verified_state(state) -> bool:
         and type(state.get("key_id")) is str \
         and bool(_re16.fullmatch(
             r"gsik1-[0-9a-f]{16}", state["key_id"])) \
+        and type(eval_hashes) is list \
+        and len(eval_hashes) == 5 \
+        and len(set(eval_hashes)) == len(eval_hashes) \
+        and all(type(h) is str and _HEX64.match(h)
+                for h in eval_hashes) \
+        and type(eval_rows) is list and len(eval_rows) == 5 \
+        and all(type(r) is int and 0 < r <= 5_000_000
+                for r in eval_rows) \
+        and eval_rows == sorted(eval_rows, reverse=True) \
+        and _cap_timestamp_valid(cap) \
+        and (cap is not None or eval_hashes == frame_hashes) \
         and (kind != "mt5_live"
              or hashes == frame_hashes) \
         and type(state.get("manifest_hash")) is str \
@@ -2363,7 +2475,10 @@ def _payload_clean(state) -> bool:
                  "evidence_level"},
         "provenance": {"verified", "kind", "label",
                        "source_count", "sources_sha256",
-                       "frame_sources_sha256", "key_id",
+                       "frame_sources_sha256",
+                       "cap_timestamp",
+                       "evaluated_frame_sources_sha256",
+                       "evaluated_rows", "key_id",
                        "manifest_hash", "verification_hash",
                        "bundle_hash",
                        "capture_authenticity_proven",
@@ -2444,11 +2559,15 @@ def _payload_clean(state) -> bool:
                            and walk(v, key, depth + 1, "chunk")
                            for v in value)
             if key in ("sources_sha256",
-                       "frame_sources_sha256"):
+                       "frame_sources_sha256",
+                       "evaluated_frame_sources_sha256"):
                 return bool(value) and all(
                     type(v) is str
                     and _re.fullmatch(r"[0-9a-f]{64}", v)
                     for v in value)
+            if key == "evaluated_rows":
+                return len(value) == 5 and all(
+                    type(v) is int and v > 0 for v in value)
             return False
         if type(value) is bool:
             return key in ("live_allowed", "verified",
@@ -2493,6 +2612,9 @@ def _payload_clean(state) -> bool:
         if key == "key_id":
             return bool(_re.fullmatch(
                 r"gsik1-[0-9a-f]{16}", value))
+        if key == "cap_timestamp":
+            return _cap_timestamp_valid(value) \
+                and value is not None
         if key == "gate_set_version":
             return value == GATE_SET_VERSION
         return False
@@ -2549,6 +2671,24 @@ def fresh_gate_live(state) -> bool:
         (pd.Timestamp.now(tz="UTC") - FRESH_START)
         / pd.Timedelta(hours=BLOCK_BARS)) + 1
     if blocks > max(1, _max_blocks):
+        return False
+    # Cap bound: a live claim must name the decision clock
+    # that capped the tape (uncapped could grade future
+    # bars), the evaluated H1 rows must cover the graded
+    # rows plus their label horizon, and the cap must be
+    # late enough that the graded blocks' label windows
+    # had closed by then. Consistency only: a key holder
+    # can still sign a cherry-picked cap; recording it
+    # makes that auditable, not impossible.
+    _prov = state["provenance"]
+    _cap_raw = _prov.get("cap_timestamp")
+    if _cap_raw is None:
+        return False
+    _cap = pd.Timestamp(_cap_raw)
+    if _prov["evaluated_rows"][2] < graded + HORIZON:
+        return False
+    if _cap < FRESH_START + pd.Timedelta(
+            hours=blocks * BLOCK_BARS + HORIZON):
         return False
     if "block_bars" in state \
             and _exact_count(state.get("block_bars")) != BLOCK_BARS:
@@ -2985,7 +3125,8 @@ def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
                          regimes=None, fit_predict=None,
                          fresh_start=FRESH_START,
                          block_bars=BLOCK_BARS,
-                         provenance=None) -> dict:
+                         provenance=None,
+                         evaluated=None) -> dict:
     if not _vocab_intact():
         raise ValueError(
             "evaluate_fresh: verdict vocabulary is not intact")
@@ -3178,7 +3319,7 @@ def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
             and block_bars == BLOCK_BARS
     except Exception:  # noqa: BLE001 — junk start is not fresh
         predeclared = False
-    prov = _provenance_state(provenance)
+    prov = _provenance_state(provenance, evaluated)
     # Provenance gate: gate arithmetic on fixture/unverified
     # tape is a measurement, never a live promotion. A live
     # verdict must also carry an identity-key HMAC
@@ -3201,13 +3342,18 @@ def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
             "fixture_or_unverified: measurement only, "
             "live blocked"),
     }
-    if live_variant is not None:
+    if prov["verified"]:
+        # Sign blocked-but-verified payloads too: the cap /
+        # evaluated record is only tamper-evident inside
+        # the attestation. Without the key a live claim
+        # still blocks exactly as before.
         from .provenance import sign_payload
         attestation = sign_payload(payload)
         if attestation is None:
-            payload["live_variant"] = None
-            payload["live_allowed"] = False
-            payload["status"] = "blocked"
+            if live_variant is not None:
+                payload["live_variant"] = None
+                payload["live_allowed"] = False
+                payload["status"] = "blocked"
         else:
             payload["provenance"] = {
                 **prov, "attestation_hmac": attestation}
@@ -3344,43 +3490,13 @@ def evaluate_frames(frames: dict, now=None,
         # claim on the clock, never a skipped unknown.
         raise ValueError(
             "evaluate_frames: frames is not a TF mapping")
-    if now is not None:
-        if isinstance(now, (bool, int, float, np.bool_,
-                            np.integer, np.floating)) \
-                or (isinstance(now, str)
-                    and type(now) is not str):
-            raise ValueError(
-                "evaluate_frames: now is not a timestamp")
-        try:
-            cap = pd.Timestamp(now)
-        except Exception as exc:
-            raise ValueError(
-                "evaluate_frames: now is not a timestamp") from exc
-        if pd.isna(cap):
-            raise ValueError(
-                "evaluate_frames: now is not a timestamp")
-        if cap.tzinfo is None:
-            cap = cap.tz_localize("UTC")
-        if cap > pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=1):
-            # A future decision clock uncaps future bars and
-            # grades outcomes that have not happened.
-            raise ValueError(
-                "evaluate_frames: now is in the future")
-        capped = {}
-        for tf, frame in frames.items():
-            minutes = TF_MINUTES.get(tf)
-            if frame is None or len(frame) == 0 \
-                    or minutes is None \
-                    or not isinstance(frame.index,
-                                      pd.DatetimeIndex):
-                capped[tf] = frame
-                continue
-            idx = frame.index
-            if idx.tz is None:
-                idx = idx.tz_localize("UTC")
-            keep = idx + pd.Timedelta(minutes=minutes) <= cap
-            capped[tf] = frame[np.asarray(keep)]
-        frames = capped
+    frames, cap = cap_frames(frames, now)
+    evaluated = _evaluated_record(frames, cap)
+    if type(provenance) is ProvenanceToken and not \
+            evaluated["evaluated_frame_sources_sha256"]:
+        # Cap emptied (or stack incomplete): no evaluated
+        # tape to name, provenance fails closed.
+        provenance = None
     X = build_mtf_frame(frames)
     h1_close = mtf_mod.close_stamped_frames(frames)["H1"]
     atr = mtf_mod._atr(h1_close)
@@ -3412,7 +3528,7 @@ def evaluate_frames(frames: dict, now=None,
         atr.reindex(X.index))
     return _evaluate_fresh_core(
         X, y_up, y_dn, atr_row, spread_row, regimes=regimes,
-        provenance=provenance)
+        provenance=provenance, evaluated=evaluated)
 
 
 def fresh_block_count(h1_index, now=None) -> int:

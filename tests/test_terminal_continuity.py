@@ -112,7 +112,7 @@ def _hash(value):
 
 
 _BINDING_KEYS = ("manifest_hash", "manifest_binding_hash",
-                 "receipt_binding_hmac")
+                 "receipt_binding_hmac", "key_id")
 
 
 def rehash(kept):
@@ -142,6 +142,7 @@ def rehash(kept):
     receipt["manifest_binding_hash"] = _hash({
         "receipt_hash": receipt["receipt_hash"],
         "manifest_hash": manifest["manifest_hash"]})
+    receipt["key_id"] = manifest.get("key_id")
     receipt["receipt_binding_hmac"] = hmac.new(
         KEY.encode(),
         f"receipt:{receipt['receipt_hash']}"

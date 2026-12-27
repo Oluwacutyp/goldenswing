@@ -81,6 +81,13 @@ def _honest_gate():
                 "sources_sha256": [c * 64 for c in "abcde"],
                 "frame_sources_sha256":
                     [c * 64 for c in "12345"],
+                "cap_timestamp": __import__(
+                    "datetime").datetime.now(
+                    __import__("datetime").timezone.utc
+                    ).isoformat(),
+                "evaluated_frame_sources_sha256":
+                    [c * 64 for c in "6789a"],
+                "evaluated_rows": [10000, 5000, 1000, 300, 100],
                 "key_id": __import__(
                     "goldenswing.forecast.provenance",
                     fromlist=["identity_key_id"]

@@ -829,21 +829,61 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
         findings.append(
             "limits are not the producer limits")
     prov = artifact.get("provenance")
-    from .fresh_pipeline import _provenance_verified_state
+    from .fresh_pipeline import (
+        _cap_timestamp_valid, _provenance_verified_state)
     prov_verified = _provenance_verified_state(prov)
-    unverified = {
-        "verified": False, "kind": "fixture_or_unverified",
-        "label": "fixture_or_unverified", "source_count": 0,
-        "sources_sha256": [], "frame_sources_sha256": [],
-        "key_id": None, "manifest_hash": None,
-        "verification_hash": None, "bundle_hash": None,
-        "capture_authenticity_proven": False,
-        "claim_scope":
-            "consistency_only_not_capture_authenticity",
-        "attestation_hmac": None}
-    if not prov_verified and prov != unverified:
+    # Unverified label: exact closed shape, but the cap /
+    # evaluated record names whatever tape was graded
+    # (5 hashes/rows for a full stack, empty for partial).
+    def _unverified_shape(value) -> bool:
+        if type(value) is not dict or set(value) != {
+                "verified", "kind", "label", "source_count",
+                "sources_sha256", "frame_sources_sha256",
+                "cap_timestamp",
+                "evaluated_frame_sources_sha256",
+                "evaluated_rows", "key_id", "manifest_hash",
+                "verification_hash", "bundle_hash",
+                "capture_authenticity_proven", "claim_scope",
+                "attestation_hmac"}:
+            return False
+        eval_hashes = value["evaluated_frame_sources_sha256"]
+        eval_rows = value["evaluated_rows"]
+        return value["verified"] is False \
+            and value["kind"] == "fixture_or_unverified" \
+            and value["label"] == "fixture_or_unverified" \
+            and value["source_count"] == 0 \
+            and value["sources_sha256"] == [] \
+            and value["frame_sources_sha256"] == [] \
+            and _cap_timestamp_valid(value["cap_timestamp"]) \
+            and type(eval_hashes) is list \
+            and len(eval_hashes) in (0, 5) \
+            and len(set(eval_hashes)) == len(eval_hashes) \
+            and all(type(h) is str and len(h) == 64 and all(
+                c in "0123456789abcdef" for c in h)
+                for h in eval_hashes) \
+            and type(eval_rows) is list \
+            and len(eval_rows) == len(eval_hashes) \
+            and all(type(r) is int and r > 0
+                    for r in eval_rows) \
+            and value["key_id"] is None \
+            and value["manifest_hash"] is None \
+            and value["verification_hash"] is None \
+            and value["bundle_hash"] is None \
+            and value["capture_authenticity_proven"] is False \
+            and value["claim_scope"] == \
+            "consistency_only_not_capture_authenticity" \
+            and value["attestation_hmac"] is None
+    if not prov_verified and not _unverified_shape(prov):
         findings.append(
             "provenance is not the producer provenance label")
+    if prov_verified:
+        # Shape alone never verified a forged label here:
+        # the attestation (covering cap/evaluated record)
+        # must verify under the identity key.
+        from .provenance import verify_payload_attestation
+        if not verify_payload_attestation(artifact):
+            findings.append(
+                "provenance attestation does not verify")
     if prov_verified:
         stated = sorted(
             src.get("sha256") for src in artifact.get("sources")
@@ -854,6 +894,57 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
             findings.append(
                 "provenance sources hashes do not match the "
                 "stated MTF sources")
+    # Cap/evaluated bounds, mirroring fresh_gate_live:
+    # signed nonsense (cap before blocks close, evaluated
+    # rows below graded+horizon) is not live-consistent,
+    # and an unverified evaluated record must fit inside
+    # the stated sources / feature span it claims.
+    if type(prov) is dict:
+        _eval_rows = prov.get("evaluated_rows")
+        _cap_raw = prov.get("cap_timestamp")
+        if artifact.get("live_allowed") is True \
+                and _cap_raw is None:
+            findings.append(
+                "live claim without a cap timestamp")
+        if blocks and type(_eval_rows) is list \
+                and len(_eval_rows) == 5:
+            if _eval_rows[2] < blocks * BLOCK_BARS + HORIZON:
+                findings.append(
+                    "evaluated H1 rows do not cover graded "
+                    "rows plus horizon")
+            if _cap_raw is not None:
+                try:
+                    import pandas as _pd
+                    _cap = _pd.Timestamp(_cap_raw)
+                    if _cap < FRESH_START + _pd.Timedelta(
+                            hours=blocks * BLOCK_BARS
+                            + HORIZON):
+                        findings.append(
+                            "cap timestamp precedes graded "
+                            "block label close")
+                except Exception:  # noqa: BLE001
+                    findings.append(
+                        "cap timestamp is not a timestamp")
+        if type(_eval_rows) is list and len(_eval_rows) == 5:
+            _src_rows = {
+                s.get("timeframe"): s.get("rows")
+                for s in artifact.get("sources") or []
+                if isinstance(s, dict)}
+            for _tf, _rows in zip(
+                    ("M5", "M15", "H1", "H4", "D1"),
+                    _eval_rows):
+                if _tf in _src_rows and type(
+                        _src_rows[_tf]) is int and \
+                        _rows > _src_rows[_tf]:
+                    findings.append(
+                        "evaluated rows exceed stated "
+                        f"{_tf} source rows")
+            if set(_src_rows) != {
+                    "M5", "M15", "H1", "H4", "D1"} and \
+                    not prov_verified:
+                findings.append(
+                    "evaluated record stated over a "
+                    "partial-stack source set")
     if blocks is not None:
         want_evidence = (
             "" if prov_verified else "fixture_or_unverified: ") \
@@ -1048,10 +1139,12 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
     recomputed = None
     if frames is not None:
         from .remeasure import remeasure
-        fresh = remeasure(frames, sources,
+        _cap = prov.get("cap_timestamp") \
+            if type(prov) is dict else None
+        fresh = remeasure(frames, sources, now=_cap,
                           provenance=provenance) \
             if provenance is not None else \
-            remeasure(frames, sources)
+            remeasure(frames, sources, now=_cap)
         recomputed = _safe_hash(fresh, findings,
                                 "recomputed artifact")
         # Exact means every key: fresh_start, threshold,

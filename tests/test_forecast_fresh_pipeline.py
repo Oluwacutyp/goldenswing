@@ -214,10 +214,17 @@ def test_vote_blocked_until_fresh_gate_passes():
     X, y_up, y_dn, atr, spread = _frame()
     from goldenswing.forecast.fresh_pipeline import (
         _evaluate_fresh_core)
+    import datetime as _dt
     honest = _evaluate_fresh_core(
         X, y_up, y_dn, atr, spread,
         fit_predict=_perfect_fit,
-        provenance=VERIFIED_PROVENANCE)
+        provenance=VERIFIED_PROVENANCE,
+        evaluated={
+            "cap_timestamp": _dt.datetime.now(
+                _dt.timezone.utc).isoformat(),
+            "evaluated_frame_sources_sha256":
+                VERIFIED_PROVENANCE.frame_source_hashes,
+            "evaluated_rows": [10000, 5000, 1000, 300, 100]})
     assert honest["live_allowed"] is True
     b = forecast_block(ranks=hot, direction=1, horizon=24,
                        fresh=True, book_view=_trusted_book(),

@@ -64,7 +64,8 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from goldenswing.execution.terminal_evidence import (
-    _hash, build_manifest, identity_key_bytes, verify_manifest)
+    KEY_ID_RE, _hash, build_manifest, identity_key_bytes,
+    identity_key_id, verify_manifest)
 
 SCHEMA = "goldenswing-terminal-snapshot-producer/1"
 MAX_BOOK_ROWS = 10_000
@@ -87,7 +88,7 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 # Receipt fields filled in after the manifest exists; the receipt
 # hash binds the core receipt without them (no circular hash).
 _RECEIPT_BINDING_KEYS = ("manifest_hash", "manifest_binding_hash",
-                         "receipt_binding_hmac")
+                         "receipt_binding_hmac", "key_id")
 
 
 def _receipt_hash(receipt) -> str:
@@ -428,6 +429,7 @@ def capture_snapshot(mt5=None, *, symbol, now=None, initialize=False,
         "manifest_hash": None,
         "manifest_binding_hash": None,
         "receipt_binding_hmac": None,
+        "key_id": None,
     }
     receipt["receipt_hash"] = _receipt_hash(receipt)
     return snapshot, receipt
@@ -469,6 +471,7 @@ def produce_manifest(mt5=None, *, symbol, identity_key=None, now=None,
         "receipt_hash": receipt["receipt_hash"],
         "manifest_hash": manifest["manifest_hash"]})
     key_bytes, _key_finding = identity_key_bytes(identity_key)
+    receipt["key_id"] = identity_key_id(key_bytes)
     receipt["receipt_binding_hmac"] = hmac.new(
         key_bytes,
         f"receipt:{receipt['receipt_hash']}"
@@ -552,11 +555,32 @@ def verify_pair(receipt, manifest, *, identity_key=None,
         findings.append("proof_with_producer_findings")
     verification = verify_manifest(manifest, now=now)
     findings += [f"manifest:{f}" for f in verification["findings"]]
+    # Labels must agree exactly: both absent/None is
+    # legacy unknown generation; both equal well-formed
+    # is labelled. Mixed/garbage labels never pass as
+    # current generation (receipt label is bound via
+    # agreement with the manifest label, whose hash the
+    # binding HMAC covers).
+    _labels = (receipt.get("key_id"), manifest.get("key_id"))
+    if _labels[0] != _labels[1] or (
+            _labels[0] is not None and not (
+                isinstance(_labels[0], str)
+                and KEY_ID_RE.match(_labels[0]))):
+        findings.append("identity_key_id_label_mismatch")
     authenticated = False
     if identity_key is not None:
         key_bytes, key_finding = identity_key_bytes(identity_key)
         if key_finding is not None:
             findings.append(key_finding)
+        elif any(label is not None and label
+                 != identity_key_id(key_bytes)
+                 for label in (receipt.get("key_id"),
+                               manifest.get("key_id"))):
+            # Rotation named by label before any HMAC
+            # comparison: generation change, not tamper
+            # and not identity change. Re-capture owed.
+            findings.append(
+                "identity_key_generation_mismatch")
         else:
             expected = hmac.new(
                 key_bytes,
@@ -568,6 +592,13 @@ def verify_pair(receipt, manifest, *, identity_key=None,
                 authenticated = True
             else:
                 findings.append("receipt_binding_hmac_mismatch")
+                if receipt.get("key_id") is None and \
+                        manifest.get("key_id") is None:
+                    # Legacy unlabelled: rotation vs tamper
+                    # vs wrong key is indistinguishable.
+                    findings.append(
+                        "identity_key_generation_"
+                        "unknown_legacy")
     findings = sorted(set(findings))
     return {"ok": not findings, "findings": findings,
             "authenticated": authenticated, "proof_level": proof}

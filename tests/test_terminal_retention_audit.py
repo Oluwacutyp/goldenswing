@@ -115,7 +115,7 @@ def _hash(value):
 # producer_receipt_hash and the receipt carries manifest_hash /
 # manifest_binding_hash / receipt_binding_hmac.
 _RECEIPT_BINDING_KEYS = {"manifest_hash", "manifest_binding_hash",
-                         "receipt_binding_hmac"}
+                         "receipt_binding_hmac", "key_id"}
 
 
 def _receipt_hash(receipt):
@@ -151,6 +151,7 @@ def forged_live(at, trade_mode=0, login=123456, server="Broker"):
     receipt["manifest_binding_hash"] = _hash({
         "receipt_hash": receipt["receipt_hash"],
         "manifest_hash": manifest["manifest_hash"]})
+    receipt["key_id"] = manifest.get("key_id")
     receipt["receipt_binding_hmac"] = hmac.new(
         KEY.encode(),
         f"receipt:{receipt['receipt_hash']}"

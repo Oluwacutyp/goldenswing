@@ -72,8 +72,12 @@ def test_causal_audit_passes_on_repo_frames():
 
 def test_remeasure_reproduces_committed_artifact():
     frames, sources = rm.load_repo_frames(ROOT)
-    fresh = rm.remeasure(frames, sources)
     committed = _artifact()
+    # Recompute at the recorded cap: the artifact names
+    # the decision clock that capped its tape.
+    fresh = rm.remeasure(
+        frames, sources,
+        now=committed["provenance"]["cap_timestamp"])
     assert fresh["provenance"]["label"] == \
         "fixture_or_unverified"
     assert fresh["evidence_level"].startswith(

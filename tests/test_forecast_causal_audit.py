@@ -157,7 +157,8 @@ def test_recomputation_compares_every_key(monkeypatch):
     artifact = _json("forecast-fresh-remeasure.json")
     monkeypatch.setattr(
         rm, "remeasure",
-        lambda frames, sources=None: copy.deepcopy(artifact))
+        lambda frames, sources=None, now=None,
+        provenance=None: copy.deepcopy(artifact))
     for tamper in (
             lambda a: a.update(threshold=0.1),
             lambda a: a.update(
@@ -257,8 +258,8 @@ def _consistent_live():
     each residual test below breaks exactly one leg of it
     and must fail named."""
     artifact = _json("forecast-fresh-remeasure.json")
-    artifact["blocks_evaluated"] = 3
-    artifact["fresh_rows_graded"] = 3 * 168
+    artifact["blocks_evaluated"] = 1
+    artifact["fresh_rows_graded"] = 168
     artifact["evidence_level"] = (
         "prequential fresh-window gate measurement on the "
         "frames named above")
@@ -274,13 +275,22 @@ def _consistent_live():
         "label": "verified", "source_count": 5,
         "sources_sha256": hashes,
         "frame_sources_sha256": [c * 64 for c in "12345"],
-        "key_id": "gsik1-" + "0" * 16,
+        "cap_timestamp": __import__(
+            "datetime").datetime.now(
+            __import__("datetime").timezone.utc).isoformat(),
+        "evaluated_frame_sources_sha256":
+            [c * 64 for c in "6789a"],
+        "evaluated_rows": [100000, 50000, 10000, 3000, 1000],
+        "key_id": __import__(
+            "goldenswing.forecast.provenance",
+            fromlist=["identity_key_id"]
+        ).identity_key_id("t" * 40),
         "manifest_hash": "f" * 64,
         "verification_hash": "0" * 64, "bundle_hash": None,
         "capture_authenticity_proven": False,
         "claim_scope":
             "consistency_only_not_capture_authenticity",
-        "attestation_hmac": "1" * 64}
+        "attestation_hmac": None}
     artifact["frames_used"] = ["M5", "M15", "H1", "H4", "D1"]
     artifact["frames_missing_from_full_stack"] = []
     artifact["feature_columns"] = ca._expected_columns(
@@ -289,12 +299,20 @@ def _consistent_live():
     artifact["live_allowed"] = True
     artifact["live_variant"] = "expanding_all"
     for name, entry in artifact["variants"].items():
-        entry["n_scored"] = 3 * 168
+        entry["n_scored"] = 168
         entry["abstained"] = 0
     artifact["variants"]["expanding_all"].update(
         fired=100, auc_up=0.99, auc_dn=0.99, ece_up=0.0,
         ece_dn=0.0, hit_rate=0.99, blockers=[],
         live_allowed=True)
+    # Honesty bound is a key holder's consistent claim:
+    # attestation must really verify over the artifact.
+    import os
+    os.environ["GS_TERMINAL_IDENTITY_KEY"] = "t" * 40
+    from goldenswing.forecast.provenance import sign_payload
+    artifact["provenance"]["attestation_hmac"] = \
+        sign_payload(artifact)
+    assert artifact["provenance"]["attestation_hmac"]
     return artifact
 
 

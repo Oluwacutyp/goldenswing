@@ -110,10 +110,20 @@ same `--manifest` + `--identity` pair applies to
   attestations and verdict attestations — they refuse by
   label, never relabel. After rotation: re-ingest (rebind
   identity under the new key), re-verify, re-measure.
-  Terminal-snapshot identity HMACs are not yet key_id
-  labelled, so a rotation also reads as an identity change
-  there — rebind/re-capture terminal evidence in the same
-  rotation, and never compare HMACs across generations.
+  Terminal-snapshot identity HMACs carry the same key_id
+  label (manifest + receipt binding + runbook verdict), so
+  rotation reads as a named generation change there too,
+  never an identity change; legacy unlabelled bundles are
+  unknown generation. Re-capture terminal evidence in the
+  same rotation, and never compare HMACs across
+  generations. A live verdict from a rotated-out
+  generation refuses to mint provenance.
+- Every persisted verdict/artifact names the evaluated
+  tape: `cap_timestamp` (decision clock), per-timeframe
+  `evaluated_frame_sources_sha256` and `evaluated_rows`
+  after the cap, inside the attestation HMAC. Bound
+  (uncapped) frame hashes alone never describe a capped
+  grading; recomputation replays the recorded cap.
 - The export token is bound to canonical hashes of the
   exact frames parsed from the verified bundle bytes, per
   timeframe; evaluating swapped or TF-permuted frames

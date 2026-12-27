@@ -103,7 +103,7 @@ def _hash(value):
 
 
 _BINDING_KEYS = ("manifest_hash", "manifest_binding_hash",
-                 "receipt_binding_hmac")
+                 "receipt_binding_hmac", "key_id")
 
 
 def rehash(kept):
@@ -132,6 +132,7 @@ def rehash(kept):
     receipt["manifest_binding_hash"] = _hash({
         "receipt_hash": receipt["receipt_hash"],
         "manifest_hash": manifest["manifest_hash"]})
+    receipt["key_id"] = manifest.get("key_id")
     receipt["receipt_binding_hmac"] = hmac.new(
         KEY.encode(),
         f"receipt:{receipt['receipt_hash']}"
@@ -564,6 +565,7 @@ def test_receipt_binding_fields_exact():
     assert "receipt_binding_mismatch:manifest_binding_hash" in \
         verdict["inconsistent_findings"]
     kept = bundle()
+    kept["receipt"]["key_id"] = kept["manifest"].get("key_id")
     kept["receipt"]["receipt_binding_hmac"] = "b" * 64
     verdict = verify_bundle(kept, now=NOW, identity_key=KEY)
     assert "receipt_binding_mismatch:receipt_binding_hmac" in \

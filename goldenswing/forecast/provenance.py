@@ -325,6 +325,7 @@ class ProvenanceToken:
     """Opaque capability; constructible only via the minters."""
 
     __slots__ = ("_kind", "_sources", "_frame_sources",
+                 "_frame_rows",
                  "_manifest_hash", "_verification_hash",
                  "_bundle_hash", "_export_identity", "_key_id",
                  "_frozen")
@@ -332,7 +333,7 @@ class ProvenanceToken:
     def __init__(self, sentinel, kind, sources, manifest_hash,
                  verification_hash, bundle_hash,
                  export_identity=None, frame_sources=None,
-                 key_id=None):
+                 key_id=None, frame_rows=None):
         if sentinel is not _SENTINEL:
             raise TypeError("provenance tokens are minted, "
                             "not constructed")
@@ -350,6 +351,7 @@ class ProvenanceToken:
         self._frame_sources = tuple(
             (s["timeframe"], s["sha256"])
             for s in (frame_sources or ()))
+        self._frame_rows = tuple(frame_rows or ())
         self._key_id = key_id
         object.__setattr__(self, "_frozen", True)
 
@@ -397,8 +399,18 @@ class ProvenanceToken:
             [b["sha256"] for b in bound] == \
             self.frame_source_hashes
 
-    def state(self, attestation_hmac=None) -> dict:
-        """Persisted provenance label (unsigned unless HMAC)."""
+    def state(self, attestation_hmac=None,
+              evaluated=None) -> dict:
+        """Persisted provenance label (unsigned unless HMAC).
+
+        ``evaluated`` names the tape actually graded after
+        the decision-clock cap (cap timestamp, per-TF
+        hashes, per-TF rows); absent it, the bound uncapped
+        frames are named with a null cap. The label is
+        inside the attestation HMAC, so cap/hashes/rows
+        cannot be restated after signing.
+        """
+        ev = evaluated if type(evaluated) is dict else None
         return {
             "verified": True,
             "kind": self._kind,
@@ -406,6 +418,14 @@ class ProvenanceToken:
             "source_count": len(self._sources),
             "sources_sha256": self.source_hashes,
             "frame_sources_sha256": self.frame_source_hashes,
+            "cap_timestamp":
+                ev.get("cap_timestamp") if ev else None,
+            "evaluated_frame_sources_sha256": list(
+                ev.get("evaluated_frame_sources_sha256") or []
+                if ev else self.frame_source_hashes),
+            "evaluated_rows": list(
+                ev.get("evaluated_rows") or []
+                if ev else self._frame_rows),
             # Export tokens carry the binding generation;
             # live tokens are labelled by the signing key
             # present when the verdict is persisted.
@@ -552,7 +572,8 @@ def mint_export_provenance(report, frames=None) \
         manifest_hash, stated, None,
         export_identity=identity_block,
         frame_sources=bound_frames,
-        key_id=identity_block["key_id"])
+        key_id=identity_block["key_id"],
+        frame_rows=[len(frames[tf]) for tf in MTF_TFS])
 
 
 def mint_live_provenance(verdict, frames, *, symbol):
@@ -574,6 +595,13 @@ def mint_live_provenance(verdict, frames, *, symbol):
             or "receipt_binding_hmac_unverified" in (
                 verdict.get("owed") or []):
         return None
+    # Generation: a verdict captured under a rotated-out
+    # key must refuse, never mint relabelled with the
+    # current env key. Unlabelled verdicts cannot prove
+    # their generation and refuse too.
+    if verdict.get("key_id") is None \
+            or verdict.get("key_id") != identity_key_id():
+        return None
     sources = frame_sources(frames)
     manifest_hash = _hex(verdict.get("manifest_hash"))
     bundle_hash = _hex(verdict.get("bundle_hash"))
@@ -583,7 +611,8 @@ def mint_live_provenance(verdict, frames, *, symbol):
     return ProvenanceToken(
         _SENTINEL, "mt5_live", sources, manifest_hash, None,
         bundle_hash, frame_sources=sources,
-        key_id=identity_key_id())
+        key_id=verdict["key_id"],
+        frame_rows=[len(frames[tf]) for tf in MTF_TFS])
 
 
 def _canonical_payload(payload) -> bytes | None:
@@ -612,6 +641,9 @@ def sign_payload(payload, key=None):
         return None
     prov["attestation_hmac"] = None
     body.pop("trigger_blocks", None)
+    # Optional content-identity stamp added after signing
+    # must not break the attestation it sits beside.
+    body.pop("artifact_hash", None)
     canonical = _canonical_payload(body)
     if canonical is None:
         return None

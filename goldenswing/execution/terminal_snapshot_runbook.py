@@ -59,8 +59,8 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from goldenswing.execution.terminal_evidence import (
-    MAX_AGE_SECONDS, build_manifest, identity_key_bytes,
-    verify_manifest)
+    KEY_ID_RE, MAX_AGE_SECONDS, build_manifest,
+    identity_key_bytes, identity_key_id, verify_manifest)
 from goldenswing.execution.terminal_snapshot import (
     MAX_BOOK_ROWS, MAX_OFFSET_SECONDS, SCHEMA as RECEIPT_SCHEMA)
 
@@ -84,12 +84,15 @@ _RECEIPT_KEYS = {
     "positions_count", "orders_count", "snapshot_hash",
     "live_allowed", "promotion_authorized", "receipt_hash",
     "manifest_hash", "manifest_binding_hash",
-    "receipt_binding_hmac"}
+    "receipt_binding_hmac", "key_id"}
 # Pair-binding fields (#15): required receipt keys, excluded
 # from receipt_hash (which binds the core receipt; no circular
 # hash), cross-checked both ways against the manifest.
 _BINDING_KEYS = {"manifest_hash", "manifest_binding_hash",
-                 "receipt_binding_hmac"}
+                 "receipt_binding_hmac", "key_id"}
+# Legacy receipts predate key_id: unknown generation,
+# dual-accepted exactly like legacy manifests.
+_LEGACY_RECEIPT_KEYS = _RECEIPT_KEYS - {"key_id"}
 _INVARIANT_KEYS = {"sent", "external_send", "deleted"}
 _OPTIONAL_RECEIPT_KEYS = _INVARIANT_KEYS
 _SNAPSHOT_KEYS = {"source", "captured_at", "terminal", "account",
@@ -160,7 +163,7 @@ _KNOWN_FINDING_BASES = {
     "account_field_raised", "symbol_field_raised",
     "tick_field_raised", "positions_field_raised",
     "orders_field_raised", "positions_iteration_raised",
-    "orders_iteration_raised"}
+    "orders_iteration_raised", "identity_key_id_malformed"}
 
 
 def _canonical(value) -> str:
@@ -352,7 +355,7 @@ def runbook() -> dict:
 _SAFE_PATH_KEYS = {
     "manifest", "receipt", "snapshot", "terminal", "account",
     "symbol", "tick", "positions", "orders", "findings",
-    "calls_made", "producer_findings"}
+    "calls_made", "producer_findings", "key_id"}
 
 
 def _safe_segment(key):
@@ -612,7 +615,9 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
 
     # --- receipt binding --------------------------------------
     if receipt:
-        missing_keys = _RECEIPT_KEYS - set(receipt)
+        missing_keys = _RECEIPT_KEYS - set(receipt) \
+            if "key_id" in receipt else \
+            _LEGACY_RECEIPT_KEYS - set(receipt)
         unknown_keys = [k for k in receipt
                         if k not in _RECEIPT_KEYS
                         and k not in _OPTIONAL_RECEIPT_KEYS]
@@ -640,6 +645,14 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 "manifest_hash": manifest.get("manifest_hash")}):
             inconsistent.append(
                 "receipt_binding_mismatch:manifest_binding_hash")
+        _labels = (receipt.get("key_id"),
+                   manifest.get("key_id"))
+        if _labels[0] != _labels[1] or (
+                _labels[0] is not None and not (
+                    isinstance(_labels[0], str)
+                    and KEY_ID_RE.match(_labels[0]))):
+            inconsistent.append(
+                "identity_key_id_label_mismatch")
         if identity_key is None:
             owed.append("receipt_binding_hmac_unverified")
         else:
@@ -647,6 +660,14 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 identity_key)
             if _key_finding is not None:
                 blocked.append(_key_finding.split(":", 1)[0])
+            elif any(label is not None and label
+                     != identity_key_id(_key_bytes)
+                     for label in (receipt.get("key_id"),
+                                   manifest.get("key_id"))):
+                # Rotation: blocked named generation
+                # change, never inconsistent/tamper.
+                blocked.append(
+                    "identity_key_generation_mismatch")
             else:
                 _expected_hmac = hmac.new(
                     _key_bytes,
@@ -891,8 +912,70 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
             elif rebuilt != manifest:
                 differing = [k for k in set(rebuilt) | set(manifest)
                              if rebuilt.get(k) != manifest.get(k)]
-                inconsistent.append(
-                    f"manifest_recompute_mismatch:{len(differing)}")
+                _manifest_label = manifest.get("key_id")
+                _gen_mismatch = _manifest_label is not None \
+                    and isinstance(_manifest_label, str) \
+                    and KEY_ID_RE.match(_manifest_label) \
+                    and rebuilt.get("key_id") \
+                    != _manifest_label
+                _legacy = "key_id" not in manifest
+                if _gen_mismatch or _legacy:
+                    # Excuse ONLY identity subfields + label
+                    # + hash: balance/environment/build or
+                    # any other terminal/account field
+                    # differing is tamper, never rotation.
+                    # Legacy: rebuilt adds the label; its
+                    # identity HMACs must still equal the
+                    # manifest's (same key, unknown label).
+                    _rest = []
+                    for k in differing:
+                        if k in ("key_id", "manifest_hash"):
+                            continue
+                        if k in ("terminal", "account"):
+                            _sub = "server_hmac" \
+                                if k == "terminal" \
+                                else "login_hmac"
+                            _a = rebuilt.get(k) \
+                                if isinstance(
+                                    rebuilt.get(k), dict) \
+                                else {}
+                            _b = manifest.get(k) \
+                                if isinstance(
+                                    manifest.get(k), dict) \
+                                else {}
+                            _diff_sub = [
+                                s for s in set(_a) | set(_b)
+                                if _a.get(s) != _b.get(s)]
+                            if _legacy:
+                                _diff_sub = [
+                                    s for s in _diff_sub]
+                            else:
+                                _diff_sub = [
+                                    s for s in _diff_sub
+                                    if s != _sub]
+                            if _diff_sub:
+                                _rest.append(k)
+                            continue
+                        _rest.append(k)
+                    if _rest:
+                        inconsistent.append(
+                            "manifest_recompute_mismatch:"
+                            f"{len(_rest)}")
+                    elif _gen_mismatch and \
+                            "identity_key_generation_mismatch" \
+                            not in blocked:
+                        blocked.append(
+                            "identity_key_generation_"
+                            "mismatch")
+                    elif _legacy and not _rest:
+                        proof_scope = "snapshot_recomputed"
+                        owed.append(
+                            "identity_key_generation_"
+                            "unknown_legacy")
+                else:
+                    inconsistent.append(
+                        "manifest_recompute_mismatch:"
+                        f"{len(differing)}")
             else:
                 proof_scope = "snapshot_recomputed"
 
@@ -959,6 +1042,18 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 if isinstance(demo_manifest.get("symbol"), dict) \
                 else {}
             binding_ok = True
+            _demo_key_id = demo_manifest.get("key_id")
+            _real_key_id = manifest.get("key_id")
+            _demo_gen_mismatch = _demo_key_id is not None \
+                and _real_key_id is not None \
+                and _demo_key_id != _real_key_id
+            if _demo_gen_mismatch:
+                # Key change is not account change:
+                # allow_demo_identity_change never covers
+                # it; re-capture demo under the new key.
+                blocked.append(
+                    "demo_binding_key_generation_mismatch")
+                binding_ok = False
             for field, demo_value, real_value in (
                     ("symbol", demo_symbol.get("name"),
                      manifest_symbol),
@@ -975,7 +1070,10 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                         f"demo_binding_field_absent:{field}")
                     binding_ok = False
                 elif demo_value != real_value:
-                    if allow_demo_identity_change and field in (
+                    if _demo_gen_mismatch and field in (
+                            "server_hmac", "login_hmac"):
+                        pass  # named above, not identity
+                    elif allow_demo_identity_change and field in (
                             "server_hmac", "login_hmac"):
                         owed.append(
                             "demo_identity_change_declared:"
@@ -1088,6 +1186,9 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         if isinstance(receipt.get("snapshot_hash"), str)
         and _HEX64.match(receipt["snapshot_hash"]) else None,
         "bundle_hash": bundle_hash,
+        "key_id": manifest.get("key_id")
+        if isinstance(manifest.get("key_id"), str)
+        and KEY_ID_RE.match(manifest["key_id"]) else None,
         "demo_first": {"required": demo_required,
                        "satisfied": demo_satisfied,
                        "scope": demo_scope,

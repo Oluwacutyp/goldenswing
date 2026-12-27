@@ -129,7 +129,8 @@ def _verdict(**over):
             "consistency_only_not_capture_authenticity",
         "symbol": "XAUUSD",
         "owed": ["capture_authenticity_owed"],
-        "manifest_hash": "f" * 64, "bundle_hash": "0" * 64}
+        "manifest_hash": "f" * 64, "bundle_hash": "0" * 64,
+        "key_id": identity_key_id(IDENTITY_KEY)}
     verdict.update(over)
     return verdict
 
@@ -176,8 +177,19 @@ def test_attestation_requires_key_and_binds_payload(monkeypatch):
 
 
 def test_export_token_bound_to_evaluated_frames():
-    frames = _frames()
-    token = mint_export_provenance(_report(), frames)
+    frames = {}
+    for tf, freq, periods in (
+            ("M5", "5min", 864), ("M15", "15min", 288),
+            ("H1", "h", 72), ("H4", "4h", 18),
+            ("D1", "D", 3)):
+        frames[tf] = pd.DataFrame(
+            {"open": 2650.0, "high": 2651.0, "low": 2649.0,
+             "close": 2650.5, "spread": 20.0},
+            index=pd.date_range(
+                "2026-12-01", periods=periods, freq=freq,
+                tz="UTC"))
+    token = mint_export_provenance(
+        _report(frame_sources=frame_sources(frames)), frames)
     assert token is not None
     assert token.frames_bound(frames) is True
     state = token.state()
@@ -284,3 +296,75 @@ def test_token_immutable_and_identity_copy():
     block = token.export_identity
     block["symbol"]["point"] = 0.01
     assert token.export_identity["symbol"]["point"] == 0.001
+
+
+def test_cap_evaluated_record_and_tamper():
+    # Cap names the graded tape: future bars change the
+    # bound hashes, never the evaluated record.
+    from goldenswing.forecast.fresh_pipeline import (
+        cap_frames, evaluate_frames, fresh_gate_live)
+    from goldenswing.forecast.provenance import frame_sha256
+    frames = {}
+    for tf, freq, periods in (
+            ("M5", "5min", 864), ("M15", "15min", 288),
+            ("H1", "h", 72), ("H4", "4h", 18),
+            ("D1", "D", 3)):
+        frames[tf] = pd.DataFrame(
+            {"open": 2650.0, "high": 2651.0, "low": 2649.0,
+             "close": 2650.5, "spread": 20.0},
+            index=pd.date_range(
+                "2026-12-01", periods=periods, freq=freq,
+                tz="UTC"))
+    token = mint_export_provenance(
+        _report(frame_sources=frame_sources(frames)), frames)
+    assert token is not None
+    cap = "2026-12-02T05:00:00+00:00"
+    capped, cap_ts = cap_frames(frames, cap)
+    out = evaluate_frames(frames, now=cap, provenance=token)
+    prov = out["provenance"]
+    assert prov["cap_timestamp"] == cap
+    assert prov["evaluated_rows"] == [
+        len(capped[tf])
+        for tf in ("M5", "M15", "H1", "H4", "D1")]
+    assert prov["evaluated_frame_sources_sha256"] == [
+        frame_sha256(tf, capped[tf])
+        for tf in ("M5", "M15", "H1", "H4", "D1")]
+    assert prov["evaluated_frame_sources_sha256"] != \
+        prov["frame_sources_sha256"]
+    # Blocked-but-verified payload is attested; tampering
+    # cap/hashes/rows breaks attestation and live check.
+    assert verify_payload_attestation(out) is True
+    for mutate in (
+            lambda p: p.update(
+                cap_timestamp="2026-12-02T06:00:00+00:00"),
+            lambda p: p["evaluated_rows"].__setitem__(2, 999),
+            lambda p: p[
+                "evaluated_frame_sources_sha256"
+            ].__setitem__(0, "0" * 64)):
+        import copy
+        forged = copy.deepcopy(out)
+        mutate(forged["provenance"])
+        assert verify_payload_attestation(forged) is False
+        assert fresh_gate_live(forged) is False
+    # Uncapped verified label: cap null, evaluated == bound.
+    state = token.state()
+    assert state["cap_timestamp"] is None
+    assert state["evaluated_frame_sources_sha256"] == \
+        state["frame_sources_sha256"]
+    assert state["evaluated_rows"] == \
+        [864, 288, 72, 18, 3]
+
+
+def test_mint_live_refuses_rotated_or_unlabelled_verdict():
+    frames = _frames()
+    assert mint_live_provenance(
+        _verdict(key_id=identity_key_id("x" * 40)),
+        frames, symbol="XAUUSD") is None
+    unlabelled = _verdict()
+    del unlabelled["key_id"]
+    assert mint_live_provenance(
+        unlabelled, frames, symbol="XAUUSD") is None
+    token = mint_live_provenance(
+        _verdict(), frames, symbol="XAUUSD")
+    assert token is not None
+    assert token.key_id == identity_key_id(IDENTITY_KEY)

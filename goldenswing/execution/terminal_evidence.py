@@ -49,7 +49,11 @@ echo raw snapshot values.  ``promotion_authorized`` and
 ``live_allowed`` are always False -- forecast/execution gates own
 that decision.
 
-Schema /2 embeds the sanitised book rows and ``built_at`` so counts,
+Identity HMACs are labelled with ``key_id`` (non-secret
+key-generation fingerprint, same scheme as forecast
+provenance): rotation reads as a named generation change,
+never an identity change. Legacy unlabelled manifests
+verify as unknown generation. Schema /2 embeds the sanitised book rows and ``built_at`` so counts,
 hashes, and age are bindable at verify time, and carries
 ``producer_receipt_hash``; /1 manifests fail named (schema/keys
 mismatch) rather than verifying on trust.  Books over
@@ -90,7 +94,12 @@ _TOP_KEYS = {"schema", "proof_level", "source", "captured_at",
              "positions_count", "orders_count", "positions_hash",
              "orders_hash", "findings", "live_allowed",
              "promotion_authorized", "producer_receipt_hash",
-             "manifest_hash"}
+             "key_id", "manifest_hash"}
+# Legacy manifests (pre-key_id) verify as unknown
+# generation: consistency proof loses/gains nothing, and
+# stripping the label only demotes a bundle to legacy.
+_LEGACY_TOP_KEYS = _TOP_KEYS - {"key_id"}
+KEY_ID_RE = re.compile(r"^gsik1-[0-9a-f]{16}\Z")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 # Declared build findings that explain an unbound identity at verify
 # time (the manifest carries only HMACs, never the cause).
@@ -185,6 +194,24 @@ def identity_key_bytes(key):
         return None, (f"identity_key_too_short:{len(raw)}"
                       f"<{MIN_IDENTITY_KEY_BYTES}")
     return raw, None
+
+
+def identity_key_id(key_bytes):
+    """Non-secret fingerprint naming the key generation.
+
+    Identical scheme/domain to forecast provenance
+    (``gsik1-`` + 16 hex of SHA-256 over a labelled
+    domain string and the key) so export and terminal
+    identities name the same generation. Duplicated
+    here, not imported: execution must not pull the
+    forecast stack. A cross-test pins equality.
+    """
+    if not isinstance(key_bytes, (bytes, bytearray)) \
+            or len(key_bytes) < MIN_IDENTITY_KEY_BYTES:
+        return None
+    digest = hashlib.sha256(
+        b"gs-identity-key-id-v1:" + key_bytes).hexdigest()
+    return f"gsik1-{digest[:16]}"
 
 
 def _identity_hmac(key_bytes, label, value):
@@ -590,6 +617,10 @@ def build_manifest(snapshot, *, now=None, identity_key=None,
         "promotion_authorized": False,
         "producer_receipt_hash":
             producer_receipt_hash if receipt_hash_valid else None,
+        # Generation label for both identity HMACs: set
+        # whenever the key is valid (even if login/server
+        # missing), None iff the key itself was refused.
+        "key_id": identity_key_id(key_bytes),
     }
     body["manifest_hash"] = _hash(body)
     return body
@@ -622,14 +653,19 @@ def verify_manifest(manifest, *, now=None) -> dict:
     """
     if not isinstance(manifest, dict):
         return {"ok": False, "findings": ["manifest_not_object"],
-                "proof_level": None}
+                "proof_level": None, "key_id": None}
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
     findings: list[str] = []       # structural, never coverable
     field: list[str] = []          # re-derived field problems
-    if set(manifest) != _TOP_KEYS:
+    if set(manifest) not in (_TOP_KEYS, _LEGACY_TOP_KEYS):
         findings.append("manifest_keys_mismatch")
+    key_id = manifest.get("key_id")
+    if key_id is not None and not (
+            isinstance(key_id, str)
+            and KEY_ID_RE.match(key_id)):
+        field.append("identity_key_id_malformed")
     if manifest.get("schema") != SCHEMA:
         findings.append("schema_mismatch")
     if manifest.get("promotion_authorized") is not False:
@@ -804,4 +840,6 @@ def verify_manifest(manifest, *, now=None) -> dict:
         findings += field
     findings = sorted(set(findings))
     return {"ok": not findings, "findings": findings,
-            "proof_level": proof}
+            "proof_level": proof,
+            "key_id": key_id if isinstance(key_id, str)
+            and KEY_ID_RE.match(key_id) else None}

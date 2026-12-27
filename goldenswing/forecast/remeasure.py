@@ -39,6 +39,7 @@ import pandas as pd
 
 from .fresh_pipeline import (
     _provenance_state,
+    cap_frames,
     BLOCK_BARS,
     FRESH_START,
     HORIZON,
@@ -244,9 +245,14 @@ def remeasure(frames: dict, sources: list[dict] | None = None,
         if type(provenance) is not ProvenanceToken \
                 or not provenance.frames_bound(frames):
             provenance = None
-    audit = causal_audit(frames)
+    # Cap once: verdict, causal audit, feature rows/span
+    # and frames_used all describe the evaluated tape,
+    # never the uncapped tape beside a capped verdict.
+    capped, _cap = cap_frames(frames, now)
+    audit = causal_audit(capped)
     result = evaluate_frames(frames, now=now,
                              provenance=provenance)
+    frames = capped
     X = build_mtf_frame(frames)
     blocks = int(result["blocks_evaluated"])
     variants = {}
@@ -275,7 +281,7 @@ def remeasure(frames: dict, sources: list[dict] | None = None,
         status = "live" if live else "blocked"
     used = [tf for tf in MTF_TFS
             if frames.get(tf) is not None and len(frames[tf])]
-    return {
+    artifact = {
         "artifact": ARTIFACT_SCHEMA,
         "gate_set_version": GATE_SET_VERSION,
         "fresh_start": str(FRESH_START),
@@ -324,3 +330,19 @@ def remeasure(frames: dict, sources: list[dict] | None = None,
             "false; only verified provenance may pass.",
         ],
     }
+    if artifact["provenance"]["verified"]:
+        # Attestation binds THIS artifact (cap/evaluated
+        # record included), not only the gate payload:
+        # causal verification checks it here. No key =
+        # attestation stays None and live stays blocked.
+        from .provenance import sign_payload
+        attestation = sign_payload(artifact)
+        if attestation is not None:
+            artifact["provenance"] = {
+                **artifact["provenance"],
+                "attestation_hmac": attestation}
+        elif artifact["live_allowed"]:
+            artifact["live_allowed"] = False
+            artifact["live_variant"] = None
+            artifact["status"] = "blocked"
+    return artifact

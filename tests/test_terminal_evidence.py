@@ -58,7 +58,7 @@ _Tick = namedtuple("Tick", "bid ask time")
 _Position = namedtuple(
     "Position", "ticket symbol type volume price_open sl tp magic")
 _RECEIPT_BINDING_KEYS = {"manifest_hash", "manifest_binding_hash",
-                         "receipt_binding_hmac"}
+                         "receipt_binding_hmac", "key_id"}
 
 
 class _FakeMT5:
@@ -122,6 +122,7 @@ def _bound_live_pair(captured_at=NOW, built_at=NOW,
     receipt["manifest_binding_hash"] = _hash({
         "receipt_hash": receipt["receipt_hash"],
         "manifest_hash": manifest["manifest_hash"]})
+    receipt["key_id"] = manifest.get("key_id")
     receipt["receipt_binding_hmac"] = hmac.new(
         KEY.encode(),
         f"receipt:{receipt['receipt_hash']}"
@@ -585,3 +586,46 @@ def test_script_input_errors_named_exit3_and_empty_env_missing():
                 set(manifest["findings"])
             assert manifest["live_allowed"] is False
             assert manifest["promotion_authorized"] is False
+
+
+def test_key_id_labels_rotation_and_legacy():
+    from goldenswing.execution.terminal_evidence import (
+        identity_key_id as terminal_key_id)
+    from goldenswing.forecast.provenance import (
+        identity_key_id as forecast_key_id)
+    pair = _bound_live_pair()
+    manifest, receipt = pair["manifest"], pair["receipt"]
+    # Same generation name across systems for same key.
+    assert manifest["key_id"] == forecast_key_id(KEY)
+    assert manifest["key_id"] == terminal_key_id(KEY.encode())
+    # Receipt from capture is unlabelled until produce
+    # binds it; pair verification under the same key ok.
+    assert verify_pair(receipt, manifest, identity_key=KEY,
+                       now=NOW)["ok"] is True
+    # Rotated key: named generation mismatch, not tamper.
+    rotated = verify_pair(
+        receipt, manifest, identity_key="r" * 40, now=NOW)
+    assert rotated["ok"] is False
+    assert rotated["findings"] == [
+        "identity_key_generation_mismatch"]
+    # Legacy unlabelled manifest verifies as unknown
+    # generation (consistency only, nothing gained).
+    legacy = {k: v for k, v in manifest.items()
+              if k != "key_id"}
+    legacy["manifest_hash"] = _hash(
+        {k: v for k, v in legacy.items()
+         if k != "manifest_hash"})
+    verdict = verify_manifest(legacy, now=NOW)
+    assert verdict["ok"] is True
+    assert verdict["key_id"] is None
+    # Malformed label is a named finding, never echoed raw.
+    forged = dict(manifest, key_id="gsik1-XYZ")
+    forged["manifest_hash"] = _hash(
+        {k: v for k, v in forged.items()
+         if k != "manifest_hash"})
+    verdict = verify_manifest(forged, now=NOW)
+    assert verdict["ok"] is False
+    assert "identity_key_id_malformed" in verdict["findings"]
+    # Unkeyed build: label None beside unbound HMACs.
+    unkeyed = build_manifest(_snapshot(), now=NOW)
+    assert unkeyed["key_id"] is None
