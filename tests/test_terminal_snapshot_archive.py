@@ -884,3 +884,57 @@ def test_demo_expiry_gates_first_real_not_later_continuity():
     verdict = audit_archive(bundles, now=NOW + timedelta(days=31),
                             identity_key=KEY)
     assert verdict["status"] == "complete"
+
+
+def test_archive_key_id_labelling_and_rotation_grouping():
+    from goldenswing.execution.terminal_evidence import (
+        identity_key_id)
+    bundles = demo_real_archive()
+    index = build_archive_index(
+        bundles, created_at=NOW + timedelta(hours=3),
+        identity_key=KEY)
+    label = identity_key_id(KEY.encode())
+    assert [e["key_id"] for e in index["entries"]] == [label] * 2
+    verdict = audit_archive(
+        bundles, index=index, now=NOW + timedelta(hours=3),
+        identity_key=KEY)
+    assert verdict["status"] == "complete"
+    assert verdict["continuity"]["demo"]["key_ids"] == [label]
+    assert [e["key_id"] for e in verdict["entries"]] == [label] * 2
+    # Legacy index (no key_id, chain rehashed) dual-accepted.
+    legacy = copy.deepcopy(index)
+    prev = None
+    for entry in legacy["entries"]:
+        del entry["key_id"]
+        entry["prev_entry_hash"] = prev
+        entry["entry_hash"] = _hash(
+            {k: v for k, v in entry.items()
+             if k != "entry_hash"})
+        prev = entry["entry_hash"]
+    legacy["head_entry_hash"] = prev
+    legacy["index_hash"] = _hash(
+        {k: v for k, v in legacy.items() if k != "index_hash"})
+    verdict = audit_archive(
+        bundles, index=legacy, now=NOW + timedelta(hours=3),
+        identity_key=KEY)
+    assert verdict["status"] == "complete", verdict["findings"]
+    # Transplanted label mismatches the bundle by name.
+    forged = copy.deepcopy(index)
+    forged["entries"][0]["key_id"] = identity_key_id(
+        b"x" * 40)
+    prev = None
+    for entry in forged["entries"]:
+        entry["prev_entry_hash"] = prev
+        entry["entry_hash"] = _hash(
+            {k: v for k, v in entry.items()
+             if k != "entry_hash"})
+        prev = entry["entry_hash"]
+    forged["head_entry_hash"] = prev
+    forged["index_hash"] = _hash(
+        {k: v for k, v in forged.items() if k != "index_hash"})
+    verdict = audit_archive(
+        bundles, index=forged, now=NOW + timedelta(hours=3),
+        identity_key=KEY)
+    assert verdict["status"] == "inconsistent"
+    assert any("key_id_mismatch" in f
+               for f in verdict["inconsistent_findings"])

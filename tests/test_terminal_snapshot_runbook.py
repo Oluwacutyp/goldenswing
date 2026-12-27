@@ -792,3 +792,24 @@ def test_cli_garbage_runbook_combo_and_env_pattern(tmp_path=None):
                str(receipt), "--identity-key-env",
                "GS_OTHER_IDENTITY_KEY")
     assert run.returncode == 3  # accepted name; stale bundle
+
+
+def test_verdict_hmac_signed_only_by_matching_key():
+    from goldenswing.execution.terminal_snapshot_runbook import (
+        verdict_hmac)
+    kept = bundle()
+    verdict = verify_bundle(kept, now=NOW, identity_key=KEY)
+    assert verdict["verdict_hmac"] == verdict_hmac(
+        verdict, KEY.encode())
+    assert "verdict_hmac_unverified" not in verdict["owed"]
+    tampered = copy.deepcopy(verdict)
+    tampered["symbol"] = "EURUSD"
+    assert verdict_hmac(tampered, KEY.encode()) != \
+        verdict["verdict_hmac"]
+    unsigned = verify_bundle(kept, now=NOW)
+    assert unsigned["verdict_hmac"] is None
+    assert "verdict_hmac_unverified" in unsigned["owed"]
+    rotated = verify_bundle(
+        kept, now=NOW, identity_key="x" * 40)
+    assert rotated["verdict_hmac"] is None
+    assert "verdict_hmac_unverified" in rotated["owed"]

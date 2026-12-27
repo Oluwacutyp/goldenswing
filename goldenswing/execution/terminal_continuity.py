@@ -137,6 +137,8 @@ _SEVERITY_RANK = {"info": 0, "warning": 1, "critical": 2}
 _ARCHIVE_SUPERSEDED_PREFIXES = (
     "account_identity_changed_in_archive",
     "server_identity_changed_in_archive",
+    "identity_key_generation_changed_in_archive",
+    "identity_key_generation_unknown_in_archive",
     "symbol_changed_in_archive",
     "demo_before_first_real_missing",
     "demo_not_strictly_before_first_real")
@@ -678,8 +680,23 @@ def monitor_continuity(bundles, *, index=None,
                                if isinstance(r["environment"], str)}):
         scoped = [r for r in records
                   if r["environment"] == environment]
-        login_changes = _transitions(scoped, "login_hmac")
-        server_changes = _transitions(scoped, "server_hmac")
+        generations = sorted({r["key_id"] for r in scoped
+                              if r.get("key_id")})
+        unlabelled = sum(1 for r in scoped
+                         if not r.get("key_id"))
+        generation_changes = _transitions(scoped, "key_id")
+        # HMAC drift only within one generation: rotation
+        # rewrites every HMAC and is located as a generation
+        # transition, never as account/server drift.
+        login_changes = []
+        server_changes = []
+        for generation in generations or [None]:
+            gen = [r for r in scoped
+                   if r.get("key_id") == generation]
+            login_changes += _transitions(gen, "login_hmac")
+            server_changes += _transitions(gen, "server_hmac")
+        login_changes.sort(key=lambda c: c["to_sequence"])
+        server_changes.sort(key=lambda c: c["to_sequence"])
         identity[environment] = {
             "bundles": len(scoped),
             "distinct_login_hmacs": len(
@@ -687,8 +704,27 @@ def monitor_continuity(bundles, *, index=None,
             "distinct_server_hmacs": len(
                 {r["server_hmac"] for r in scoped
                  if r["server_hmac"]}),
+            "key_ids": generations,
+            "distinct_key_ids": len(generations),
+            "unlabelled_key_id_bundles": unlabelled,
+            "key_id_transitions": generation_changes,
             "login_transitions": login_changes,
             "server_transitions": server_changes}
+        for change in generation_changes:
+            blocked.append(
+                "identity_key_generation_transition:"
+                f"{environment}:entry_{change['from_sequence']}"
+                f"->entry_{change['to_sequence']}")
+            alert("critical",
+                  "identity_key_generation_transition",
+                  (change["from_sequence"],
+                   change["to_sequence"]))
+        if generations and unlabelled:
+            blocked.append(
+                "identity_key_generation_unknown:"
+                f"{environment}")
+            alert("critical",
+                  "identity_key_generation_unknown")
         for change in login_changes:
             blocked.append(
                 "account_identity_drift:"

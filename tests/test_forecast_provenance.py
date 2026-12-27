@@ -4,6 +4,7 @@ claims refused, persisted live payloads HMAC-attested.
 Forecast stays BLOCKED without all of it."""
 import copy
 import hashlib
+import hmac
 import json
 
 import pandas as pd
@@ -121,7 +122,11 @@ def _frames():
 
 
 def _verdict(**over):
+    # Key-holder-signed verdict, as verify_bundle emits:
+    # verdict_hmac over the body under its own domain.
     verdict = {
+        "schema":
+            "goldenswing-terminal-snapshot-runbook-verdict/1",
         "status": "complete", "ok": True,
         "require_live": True, "proof_level": "live_terminal",
         "capture_authenticity_proven": False,
@@ -129,9 +134,23 @@ def _verdict(**over):
             "consistency_only_not_capture_authenticity",
         "symbol": "XAUUSD",
         "owed": ["capture_authenticity_owed"],
+        "findings": [], "inconsistent_findings": [],
+        "blocked_findings": [],
+        "live_allowed": False,
+        "promotion_authorized": False, "sent": False,
+        "external_send": False, "deleted": False,
         "manifest_hash": "f" * 64, "bundle_hash": "0" * 64,
         "key_id": identity_key_id(IDENTITY_KEY)}
     verdict.update(over)
+    if "verdict_hmac" not in over:
+        body = {k: v for k, v in verdict.items()
+                if k not in ("verdict_hash", "verdict_hmac")}
+        verdict["verdict_hmac"] = hmac.new(
+            IDENTITY_KEY.encode(),
+            b"terminal-runbook-verdict-v1:" + json.dumps(
+                body, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=True, default=str).encode(),
+            hashlib.sha256).hexdigest()
     return verdict
 
 
@@ -368,3 +387,39 @@ def test_mint_live_refuses_rotated_or_unlabelled_verdict():
         _verdict(), frames, symbol="XAUUSD")
     assert token is not None
     assert token.key_id == identity_key_id(IDENTITY_KEY)
+
+
+def test_mint_live_refuses_forged_verdict_dict():
+    # Copyable shape + public key_id mints nothing: the
+    # verdict HMAC is the authority, tampering any field
+    # after signing refuses, stripping refuses.
+    frames = _frames()
+    forged = _verdict(verdict_hmac="0" * 64)
+    assert mint_live_provenance(
+        forged, frames, symbol="XAUUSD") is None
+    tampered = _verdict()
+    tampered["symbol"] = "XAUUSD"
+    tampered["bundle_hash"] = "1" * 64
+    assert mint_live_provenance(
+        tampered, frames, symbol="XAUUSD") is None
+    stripped = _verdict()
+    del stripped["verdict_hmac"]
+    assert mint_live_provenance(
+        stripped, frames, symbol="XAUUSD") is None
+    assert mint_live_provenance(
+        _verdict(live_allowed=True), frames,
+        symbol="XAUUSD") is None
+
+
+def test_max_cap_age_policy():
+    from goldenswing.forecast.fresh_pipeline import (
+        MAX_CAP_AGE_SECONDS, _cap_age_ok)
+    assert MAX_CAP_AGE_SECONDS == (168 + 24) * 3600
+    now = pd.Timestamp.now(tz="UTC")
+    assert _cap_age_ok(now)
+    assert _cap_age_ok(
+        now - pd.Timedelta(seconds=MAX_CAP_AGE_SECONDS - 60))
+    assert not _cap_age_ok(
+        now - pd.Timedelta(seconds=MAX_CAP_AGE_SECONDS + 3600))
+    assert not _cap_age_ok(now + pd.Timedelta(seconds=3600))
+    assert not _cap_age_ok(None)

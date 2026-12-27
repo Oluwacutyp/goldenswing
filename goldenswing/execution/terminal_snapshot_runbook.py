@@ -40,7 +40,9 @@ Honesty bound: manifest/receipt hashes are unkeyed checksums and
 both ways (manifest ``producer_receipt_hash``, receipt
 ``manifest_hash``/``manifest_binding_hash``) and, when a valid
 >=32-byte identity key is supplied, ``receipt_binding_hmac`` is
-checked -- a forger without the key fails that check, while a
+checked and the verdict itself is HMAC-signed
+(``verdict_hmac``, own domain) so a copied public
+``key_id`` label cannot mint live provenance -- a forger without the key fails that check, while a
 forger holding the key (or a verifier given no key, named owed)
 is still only consistency, never capture authenticity.  This verifier
 proves consistency, freshness, read-only call shape, demo-first
@@ -179,6 +181,33 @@ def _hash(value):
     except (TypeError, ValueError, RecursionError, MemoryError,
             OverflowError):
         return None
+
+
+VERDICT_HMAC_DOMAIN = b"terminal-runbook-verdict-v1:"
+
+
+def verdict_hmac(verdict, key_bytes):
+    """Key-holder HMAC over the whole verdict body.
+
+    Excludes ``verdict_hash`` (unkeyed checksum) and
+    ``verdict_hmac`` itself. A hand-built verdict dict
+    copying the public ``key_id`` label cannot forge
+    this without the identity key; forecast
+    ``mint_live_provenance`` re-derives it under the
+    same domain (cross-test pinned). Still consistency
+    only: the signer is the verifier, not the terminal.
+    """
+    if not isinstance(verdict, dict) or not key_bytes:
+        return None
+    body = {k: v for k, v in verdict.items()
+            if k not in ("verdict_hash", "verdict_hmac")}
+    try:
+        canonical = _canonical(body).encode()
+    except (TypeError, ValueError, RecursionError,
+            MemoryError, OverflowError):
+        return None
+    return hmac.new(key_bytes, VERDICT_HMAC_DOMAIN + canonical,
+                    hashlib.sha256).hexdigest()
 
 
 def _cap(findings):
@@ -1214,6 +1243,19 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         "sent": False,
         "external_send": False,
         "deleted": False,
+        "verdict_hmac": None,
     }
+    _sign_key, _sign_finding = (None, "identity_key_missing") \
+        if identity_key is None else identity_key_bytes(
+            identity_key)
+    if _sign_key is None or verdict["key_id"] != \
+            identity_key_id(_sign_key):
+        # No key, or a rotated/unlabelled bundle: the
+        # verdict is not signed under a generation it
+        # does not name.
+        _sign_key = None
+        verdict["owed"] = _cap(
+            verdict["owed"] + ["verdict_hmac_unverified"])
+    verdict["verdict_hmac"] = verdict_hmac(verdict, _sign_key)
     verdict["verdict_hash"] = _hash(verdict)
     return verdict

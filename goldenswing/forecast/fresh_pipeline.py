@@ -85,6 +85,30 @@ VARIANTS = (
 )
 
 PROVENANCE_VERIFIED_KINDS = ("mt5_live", "mt5_export_verified")
+# Max cap age for a LIVE claim: one complete block plus
+# its label horizon. Older than that, a newer complete
+# block exists ungraded and the signed cap is a
+# cherry-picked decision clock, however consistent.
+# Blocked/measurement payloads and historical
+# remeasure artifacts are unaffected: history stays
+# auditable/reproducible at its stated cap, only the
+# live trust decision (fresh_gate_live) expires.
+MAX_CAP_AGE_SECONDS = (BLOCK_BARS + HORIZON) * 3600
+
+
+def _cap_age_ok(cap) -> bool:
+    """Cap within [now-MAX_CAP_AGE, now+60s skew]."""
+    if cap is None:
+        return False
+    try:
+        cap = pd.Timestamp(cap)
+    except Exception:  # noqa: BLE001
+        return False
+    if pd.isna(cap) or cap.tzinfo is None:
+        return False
+    age = (pd.Timestamp.now(tz="UTC")
+           - cap.tz_convert("UTC")).total_seconds()
+    return -60 <= age <= MAX_CAP_AGE_SECONDS
 _HEX64 = _re16.compile(r"^[0-9a-f]{64}$")
 
 
@@ -2689,6 +2713,8 @@ def fresh_gate_live(state) -> bool:
         return False
     if _cap < FRESH_START + pd.Timedelta(
             hours=blocks * BLOCK_BARS + HORIZON):
+        return False
+    if not _cap_age_ok(_cap):
         return False
     if "block_bars" in state \
             and _exact_count(state.get("block_bars")) != BLOCK_BARS:

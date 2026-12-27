@@ -20,7 +20,9 @@ rather than failed evidence.  This module is that layer:
   tampering), then checks the archive-level facts a single
   bundle cannot see: demo-before-first-real chronology (strictly
   earlier, re-verified at its capture), duplicate bundles and
-  hash collisions, per-environment login/server HMAC continuity,
+  hash collisions, per-environment login/server HMAC continuity grouped by
+  identity-key generation (``key_id`` on every index entry;
+  rotation blocks by name, never as identity change),
   symbol continuity, capture gaps and retention bounds when the
   caller declares them, and -- when an index is supplied --
   exact index/bundle agreement (missing, unindexed, edited, or
@@ -67,7 +69,8 @@ import math
 import re
 from datetime import datetime, timezone
 
-from goldenswing.execution.terminal_evidence import MAX_AGE_SECONDS
+from goldenswing.execution.terminal_evidence import (
+    KEY_ID_RE, MAX_AGE_SECONDS)
 from goldenswing.execution.terminal_snapshot_runbook import (
     verify_bundle)
 
@@ -96,7 +99,11 @@ _ENTRY_KEYS = {
     "source", "symbol", "bundle_path", "login_hmac",
     "server_hmac", "bundle_hash", "manifest_hash",
     "receipt_hash", "snapshot_hash", "has_snapshot",
-    "status_at_capture", "prev_entry_hash", "entry_hash"}
+    "status_at_capture", "key_id", "prev_entry_hash",
+    "entry_hash"}
+# Legacy index entries predate key_id: unknown generation,
+# dual-accepted like legacy manifests/receipts.
+_LEGACY_ENTRY_KEYS = _ENTRY_KEYS - {"key_id"}
 _FALSE_FLAGS = ("live_allowed", "promotion_authorized", "sent",
                 "external_send", "deleted")
 _SECRET_KEY_PARTS = ("password", "passwd", "secret", "token",
@@ -210,6 +217,20 @@ def _demo_binding(demo, record, max_demo_age_seconds,
     binding field on either side is a named reason, not a pass.
     """
     reasons = []
+    # Generation mismatch is rotation, not identity change:
+    # allow_demo_identity_change never covers it, and an
+    # unlabelled side cannot prove its generation.
+    if (demo.get("key_id") is None
+            or record.get("key_id") is None) and (
+            demo.get("login_hmac") != record.get("login_hmac")
+            or demo.get("server_hmac")
+            != record.get("server_hmac")):
+        # Matching HMACs already prove one generation;
+        # differing HMACs under an unlabelled side cannot
+        # distinguish account change from rotation.
+        reasons.append("demo_proof_unbound:key_generation_absent")
+    elif demo["key_id"] != record["key_id"]:
+        reasons.append("demo_proof_key_generation_mismatch")
     age = int((record["captured"] - demo["captured"])
               .total_seconds())
     if age > max_demo_age_seconds:
@@ -273,6 +294,9 @@ def _verify_all(bundles, *, identity_key, audit_now,
             "server_hmac": terminal.get("server_hmac")
             if isinstance(terminal.get("server_hmac"), str)
             and _HEX64.match(terminal["server_hmac"]) else None,
+            "key_id": manifest.get("key_id")
+            if isinstance(manifest.get("key_id"), str)
+            and KEY_ID_RE.match(manifest["key_id"]) else None,
         })
     staged.sort(key=lambda r: (
         r["captured"] is None,
@@ -415,6 +439,7 @@ def _entry(record, prev_entry_hash):
         "snapshot_hash": verdict.get("snapshot_hash"),
         "has_snapshot": record["has_snapshot"],
         "status_at_capture": verdict["status"],
+        "key_id": record.get("key_id"),
         "prev_entry_hash": prev_entry_hash,
     }
     entry["entry_hash"] = _hash(entry)
@@ -604,8 +629,12 @@ def _audit_index(index, records, audit_now):
         if not isinstance(entry, dict):
             inconsistent.append(f"{label}_not_object")
             continue
-        if set(entry) != _ENTRY_KEYS:
+        if set(entry) not in (_ENTRY_KEYS, _LEGACY_ENTRY_KEYS):
             inconsistent.append(f"{label}_keys_mismatch")
+        if "key_id" in entry and entry["key_id"] is not None \
+                and not (isinstance(entry["key_id"], str)
+                         and KEY_ID_RE.match(entry["key_id"])):
+            inconsistent.append(f"{label}_key_id_malformed")
         if entry.get("sequence") != position:
             inconsistent.append(f"{label}_sequence_mismatch")
         if entry.get("prev_entry_hash") != prev:
@@ -661,7 +690,10 @@ def _audit_index(index, records, audit_now):
                       "source", "symbol", "bundle_path",
                       "login_hmac", "server_hmac", "manifest_hash",
                       "receipt_hash", "snapshot_hash",
-                      "has_snapshot", "status_at_capture"):
+                      "has_snapshot", "status_at_capture",
+                      "key_id"):
+            if field == "key_id" and "key_id" not in entry:
+                continue  # legacy entry: unknown generation
             if entry.get(field) != expected[field]:
                 inconsistent.append(
                     f"index_entry_{entry.get('sequence')}"
@@ -851,16 +883,43 @@ def audit_archive(bundles, *, index=None, now=None,
         logins = {r["login_hmac"] for r in scoped if r["login_hmac"]}
         servers = {r["server_hmac"] for r in scoped
                    if r["server_hmac"]}
+        generations = sorted({r["key_id"] for r in scoped
+                              if r.get("key_id")})
+        unlabelled = sum(1 for r in scoped
+                         if not r.get("key_id"))
         continuity[environment] = {
             "bundles": len(scoped),
             "distinct_login_hmacs": len(logins),
-            "distinct_server_hmacs": len(servers)}
-        if len(logins) > 1:
+            "distinct_server_hmacs": len(servers),
+            "key_ids": generations,
+            "distinct_key_ids": len(generations),
+            "unlabelled_key_id_bundles": unlabelled}
+        # Identity HMACs are generation-scoped: rotation
+        # changes every HMAC without changing the account.
+        # Drift is judged within a generation; spanning
+        # generations (or mixing unlabelled) blocks by its
+        # own name, never as identity change.
+        if len(generations) > 1:
             blocked.append(
-                f"account_identity_changed_in_archive:{environment}")
-        if len(servers) > 1:
+                "identity_key_generation_changed_in_archive:"
+                f"{environment}")
+        if generations and unlabelled:
             blocked.append(
-                f"server_identity_changed_in_archive:{environment}")
+                "identity_key_generation_unknown_in_archive:"
+                f"{environment}")
+        for generation in generations or [None]:
+            gen = [r for r in scoped
+                   if r.get("key_id") == generation]
+            if len({r["login_hmac"] for r in gen
+                    if r["login_hmac"]}) > 1:
+                blocked.append(
+                    "account_identity_changed_in_archive:"
+                    f"{environment}")
+            if len({r["server_hmac"] for r in gen
+                    if r["server_hmac"]}) > 1:
+                blocked.append(
+                    "server_identity_changed_in_archive:"
+                    f"{environment}")
     symbols = sorted({base for base in
                       (_symbol_base(r["symbol"]) for r in records)
                       if base})
@@ -931,6 +990,7 @@ def audit_archive(bundles, *, index=None, now=None,
             "symbol": record["symbol"],
             "status_at_capture": record["verdict"]["status"],
             "proof_scope": record["verdict"].get("proof_scope"),
+            "key_id": record.get("key_id"),
             "bundle_hash": record["verdict"].get("bundle_hash"),
             "bundle_path": record.get("bundle_path"),
             "has_snapshot": record["has_snapshot"],

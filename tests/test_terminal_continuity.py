@@ -1126,3 +1126,17 @@ def test_bundle_paths_bound_and_claim_scope_forgery_named():
         assert verdict["sent"] is False
         assert verdict["external_send"] is False
         assert verdict["deleted"] is False
+
+
+def test_continuity_identity_key_id_grouping():
+    from goldenswing.execution.terminal_evidence import (
+        identity_key_id)
+    bundles = hourly_bundles()
+    receipt = monitor(bundles)
+    label = identity_key_id(KEY.encode())
+    for env in ("demo", "real"):
+        block = receipt["identity"]["environments"][env]
+        assert block["key_ids"] == [label]
+        assert block["distinct_key_ids"] == 1
+        assert block["key_id_transitions"] == []
+        assert block["unlabelled_key_id_bundles"] == 0

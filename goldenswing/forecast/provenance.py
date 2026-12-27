@@ -593,7 +593,18 @@ def mint_live_provenance(verdict, frames, *, symbol):
             or "capture_authenticity_owed" not in (
                 verdict.get("owed") or []) \
             or "receipt_binding_hmac_unverified" in (
-                verdict.get("owed") or []):
+                verdict.get("owed") or []) \
+            or verdict.get("schema") != \
+            "goldenswing-terminal-snapshot-runbook-verdict/1" \
+            or verdict.get("live_allowed") is not False \
+            or verdict.get("promotion_authorized") is not False \
+            or verdict.get("sent") is not False \
+            or verdict.get("external_send") is not False \
+            or verdict.get("deleted") is not False \
+            or verdict.get("findings") not in ([], None) \
+            or verdict.get("inconsistent_findings") \
+            not in ([], None) \
+            or verdict.get("blocked_findings") not in ([], None):
         return None
     # Generation: a verdict captured under a rotated-out
     # key must refuse, never mint relabelled with the
@@ -601,6 +612,31 @@ def mint_live_provenance(verdict, frames, *, symbol):
     # their generation and refuse too.
     if verdict.get("key_id") is None \
             or verdict.get("key_id") != identity_key_id():
+        return None
+    # Verdict HMAC: shape + public key_id label are
+    # copyable; only the key holder who ran verify_bundle
+    # can sign the verdict body (own domain, canonical
+    # form identical to terminal_snapshot_runbook).
+    _raw = identity_key_bytes()
+    _claimed = _hex(verdict.get("verdict_hmac"))
+    if _raw is None or _claimed is None:
+        return None
+    _body = {k: v for k, v in verdict.items()
+             if k not in ("verdict_hash", "verdict_hmac")}
+    try:
+        _canonical = json.dumps(
+            _body, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True, default=str).encode()
+    except (TypeError, ValueError, RecursionError,
+            MemoryError, OverflowError):
+        return None
+    _expected = hmac.new(
+        _raw, b"terminal-runbook-verdict-v1:" + _canonical,
+        hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(_expected, _claimed):
+        return None
+    if "verdict_hmac_unverified" in (verdict.get("owed")
+                                     or []):
         return None
     sources = frame_sources(frames)
     manifest_hash = _hex(verdict.get("manifest_hash"))
