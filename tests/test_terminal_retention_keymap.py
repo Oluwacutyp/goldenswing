@@ -1637,3 +1637,109 @@ def test_legacy_policy_class_survives_delivery_watch_vocab():
     # Arbitrary suffix never collapse-accepted.
     assert rotation_finding_class(
         f"{finding}:secret_shaped_suffix") is None
+
+
+def test_legacy_policy_watch_baseline_not_absorbed():
+    # Delivery-complete receipt naming the legacy class in
+    # warnings: watch baseline blocks as new_finding instead
+    # of absorbing it as a fresh monitor start.
+    from goldenswing.execution.terminal_health_alert_delivery \
+        import normalize_delivery_policy
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch import (
+            watch_health_alert_delivery)
+    finding = ("receipt_legacy_policy_allow_demo_identity_"
+               "change_unbound")
+    receipt = {
+        "schema":
+            "goldenswing-terminal-health-alert-delivery/1",
+        "status": "blocked", "ok": False,
+        "audited_at": NOW.isoformat(),
+        "policy": normalize_delivery_policy(),
+        "identity_key_present": False,
+        "identity_key_id": None,
+        "alert": {"action": "notify_owner",
+                  "severity": "warning",
+                  "escalation_level": 1,
+                  "fingerprint": "a" * 64,
+                  "alert_hash": "b" * 64},
+        "delivery": {"state": "undelivered",
+                     "required": True,
+                     "delivery_proven": False,
+                     "trust":
+                         "hash_bound_declared_not_proven",
+                     "record_count": 0,
+                     "valid_record_count": 0,
+                     "fixture_record_count": 0,
+                     "delivered_count": 0,
+                     "accepted_count": 0,
+                     "failed_count": 0,
+                     "entries": []},
+        "acknowledgement": {"present": False,
+                            "active": False,
+                            "expired": False,
+                            "condition_fixed": False,
+                            "ack_is_not_fixed": True},
+        "reasons": [], "findings": [finding],
+        "inconsistent_findings": [],
+        "blocked_findings": [finding],
+        "warnings": [finding],
+        "owed": ["receipt_remint_owed"],
+        "deleted": False, "sent": False,
+        "external_send": False,
+        "execution": {"deleted": False, "executed": False,
+                      "sent": False,
+                      "external_send": False},
+        "claim_scope":
+            "consistency_only_not_capture_authenticity",
+        "capture_authenticity_proven": False,
+        "honesty_bound": "consistency only",
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    receipt["delivery_audit_hash"] = _hash(receipt)
+    watch = watch_health_alert_delivery(
+        receipt, None, now=NOW + timedelta(minutes=5))
+    assert watch["status"] == "blocked", watch
+    assert watch["primary_event"] == "new_finding", watch
+    assert finding in watch["blocked_findings"]
+    assert watch["live_allowed"] is False
+
+
+def test_demo_relabel_clone_does_not_clear_latest_gate():
+    # Non-key-holder relabels a cloned old demo to the
+    # active key_id, bumps captured_at, rehashes unkeyed
+    # checksums: archive goes inconsistent on binding
+    # HMACs AND the latest-record recapture naming survives.
+    bundles, _ = rotated_archive()
+    demo_old, demo_new, real_new = bundles
+    proof = demo_rebind_proof(demo_old, real_new)
+    clone = copy.deepcopy(demo_old)
+    active_kid = demo_new["manifest"]["key_id"]
+    clone["manifest"]["key_id"] = active_kid
+    clone["receipt"]["key_id"] = active_kid
+    later = (NOW + timedelta(hours=3)).isoformat()
+    clone["manifest"]["captured_at"] = later
+    clone["receipt"]["captured_at"] = later
+    if "snapshot" in clone:
+        clone["snapshot"]["captured_at"] = later
+    clone["manifest"]["manifest_hash"] = _hash({
+        k: v for k, v in clone["manifest"].items()
+        if k != "manifest_hash"})
+    clone["receipt"]["manifest_hash"] = \
+        clone["manifest"]["manifest_hash"]
+    clone["receipt"]["manifest_binding_hash"] = _hash({
+        "receipt_hash": clone["receipt"]["receipt_hash"],
+        "manifest_hash": clone["manifest"]["manifest_hash"]})
+    verdict = audit_archive(
+        [demo_old, real_new, clone],
+        now=NOW + timedelta(hours=4),
+        identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[proof],
+        allow_demo_identity_change=True)
+    assert verdict["status"] == "inconsistent", \
+        verdict["findings"]
+    assert "archive_latest_record_not_active_generation:demo" \
+        in verdict["blocked_findings"], verdict["findings"]
+    assert verdict["live_allowed"] is False

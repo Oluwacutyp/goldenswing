@@ -1056,3 +1056,34 @@ def test_legacy_policy_current_health_not_quiet():
     assert decided["escalation_level"] >= 1
     assert decided["action"] != "no_action"
     assert decided["live_allowed"] is False
+
+
+def test_legacy_policy_alert_never_ack_or_dedupe_suppressed():
+    bundles = hourly_bundles()
+    receipt = score(bundles)
+    legacy = copy.deepcopy(receipt)
+    del legacy["policy"]["allow_demo_identity_change"]
+    legacy["health_hash"] = _hash({
+        k: v for k, v in legacy.items()
+        if k != "health_hash"})
+    decided = evaluate([legacy], bundles)
+    fingerprint = decided["current"]["fingerprint"]
+    # Fingerprint differs from the unstripped receipt's.
+    plain = evaluate([receipt], bundles)
+    assert fingerprint != plain["current"]["fingerprint"]
+    # Ack against the legacy fingerprint itself: refused.
+    now = NOW + timedelta(hours=3, minutes=5)
+    ack = {"fingerprint": fingerprint,
+           "actor_digest": "a" * 64,
+           "acked_at": (now - timedelta(minutes=1)).isoformat(),
+           "expires_at": (now + timedelta(hours=1)).isoformat()}
+    acked = evaluate([legacy], bundles,
+                     acknowledgements=[ack])
+    assert acked["action"] != "acknowledged_suppressed"
+    assert acked["notification"]["suppressed"] is False
+    assert "legacy_policy_breaks_through_ack" in \
+        acked["reasons"]
+    # Prior duplicate within renotify window: not suppressed.
+    again = evaluate([legacy], bundles, prior_alert=decided)
+    assert again["action"] != "suppressed_duplicate"
+    assert again["notification"]["suppressed"] is False

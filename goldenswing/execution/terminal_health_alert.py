@@ -414,12 +414,20 @@ def evaluate_health_alert(health_receipts, bundles, *,
             blocked.append("current_health_receipt_stale")
             owed.append("fresh_health_score")
             reasons.append("stale_current_receipt_escalates")
-    fingerprint = _hash({
+    _fingerprint_body = {
         "status": current_status, "health_grade": grade,
         "weakest_components": weakest,
         "findings": recomputed["findings"] if recomputed else [],
         "warnings": recomputed["warnings"] if recomputed else [],
-    })
+    }
+    if "health_receipt_remint_owed" in owed:
+        # Legacy-policy blocked current breaks ack/dedupe
+        # matching against the unstripped receipt: the
+        # fingerprint itself carries the legacy class.
+        # (Key absent otherwise: non-legacy fingerprints
+        # are byte-identical to before.)
+        _fingerprint_body["legacy_policy_receipt"] = True
+    fingerprint = _hash(_fingerprint_body)
 
     if policy["require_history"] and not valid_priors:
         blocked.append("prior_health_history_required_missing")
@@ -555,6 +563,7 @@ def evaluate_health_alert(health_receipts, bundles, *,
                 recovery = False
             reasons.append("prior_alert_invalid_pages")
         elif level >= 1 and not recovery \
+                and "health_receipt_remint_owed" not in owed \
                 and prior_fingerprint == fingerprint \
                 and level <= prior_level \
                 and policy["renotify_after_seconds"] > 0:
@@ -623,7 +632,14 @@ def evaluate_health_alert(health_receipts, bundles, *,
                 })
         if ack_summary["active"] and level >= 1 \
                 and not suppressed:
-            if level == 3 \
+            if "health_receipt_remint_owed" in owed:
+                # Legacy-policy current never ack-suppresses,
+                # even against its own fingerprint.
+                warnings.append(
+                    "acknowledgement_cannot_suppress_"
+                    "legacy_policy_receipt")
+                reasons.append("legacy_policy_breaks_through_ack")
+            elif level == 3 \
                     and not policy["ack_can_suppress_page"]:
                 warnings.append(
                     "acknowledgement_cannot_suppress_page")

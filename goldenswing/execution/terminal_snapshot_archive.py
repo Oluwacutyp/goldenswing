@@ -1030,6 +1030,18 @@ def audit_archive(bundles, *, index=None, now=None,
                      if _r.get("proof_level")
                      == "live_terminal"]
             _pool = _live or _labelled
+            # A relabelled clone (active key_id label, bumped
+            # capture, rehashed checksums) verifies
+            # inconsistent on the binding HMACs; it must not
+            # clear the latest-record naming by becoming
+            # latest.  Inconsistent-verdict records never
+            # count as latest current evidence.
+            _consistent_pool = [
+                _r for _r in _pool
+                if (_r.get("verdict") or {}).get("status")
+                != "inconsistent"]
+            if _consistent_pool:
+                _pool = _consistent_pool
             _latest = _pool[-1]
             _tied_kids = {
                 _r["key_id"] for _r in _pool
