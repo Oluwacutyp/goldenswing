@@ -103,7 +103,8 @@ def _hash(value):
 
 
 _BINDING_KEYS = ("manifest_hash", "manifest_binding_hash",
-                 "receipt_binding_hmac", "key_id")
+                 "receipt_binding_hmac", "key_id",
+                 "receipt_binding_version")
 
 
 def rehash(kept):
@@ -132,9 +133,11 @@ def rehash(kept):
         "receipt_hash": receipt["receipt_hash"],
         "manifest_hash": manifest["manifest_hash"]})
     receipt["key_id"] = manifest.get("key_id")
+    receipt["receipt_binding_version"] = \
+        2 if receipt["key_id"] is not None else 1
     receipt["receipt_binding_hmac"] = hmac.new(
         KEY.encode(),
-        f"receipt-v2:{receipt['key_id']}:{receipt['receipt_hash']}"
+        f"goldenswing-terminal-receipt-binding-v2:{receipt['key_id']}:{receipt['receipt_hash']}"
         f":{manifest['manifest_hash']}".encode(),
         hashlib.sha256).hexdigest()
     return kept
@@ -258,7 +261,7 @@ def test_duplicate_bundle_blocks_and_collision_inconsistent():
         "manifest_hash": kept["manifest"]["manifest_hash"]})
     other["receipt"]["receipt_binding_hmac"] = hmac.new(
         KEY.encode(),
-        f"receipt-v2:{other['receipt']['key_id']}:{other['receipt']['receipt_hash']}"
+        f"goldenswing-terminal-receipt-binding-v2:{other['receipt']['key_id']}:{other['receipt']['receipt_hash']}"
         f":{kept['manifest']['manifest_hash']}".encode(),
         hashlib.sha256).hexdigest()
     verdict = audit_archive([kept, other], now=NOW,

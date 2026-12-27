@@ -461,3 +461,21 @@ def test_stale_tape_fresh_cap_never_live():
     assert not _tape_lag_ok(
         (pd.Timestamp(closes[2])
          - pd.Timedelta(hours=2)).isoformat(), closes)
+
+
+def test_cap_plus_lag_composition_bounded():
+    # Cap 150h old (inside 192h) + last bar 90h behind cap
+    # (inside 96h) composed to a 240h-old tape: not live.
+    from goldenswing.forecast.fresh_pipeline import (
+        MAX_LIVE_TAPE_AGE_SECONDS, _cap_age_ok,
+        _live_tape_fresh, _tape_lag_ok)
+    assert MAX_LIVE_TAPE_AGE_SECONDS == (168 + 24) * 3600
+    now = pd.Timestamp.now(tz="UTC")
+    cap = now - pd.Timedelta(hours=150)
+    closes = [(cap - pd.Timedelta(hours=90)).isoformat()] * 5
+    assert _cap_age_ok(cap) and _tape_lag_ok(cap, closes)
+    assert not _live_tape_fresh(cap, closes)
+    fresh_cap = now - pd.Timedelta(hours=100)
+    fresh_closes = [(fresh_cap
+                     - pd.Timedelta(hours=90)).isoformat()] * 5
+    assert _live_tape_fresh(fresh_cap, fresh_closes)

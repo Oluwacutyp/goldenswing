@@ -131,15 +131,23 @@ same `--manifest` + `--identity` pair applies to
   the recorded cap. A live claim expires with its cap
   and its tape: producer, remeasure artifact (variant
   level too), causal verifier and `fresh_gate_live` all
-  refuse a cap older than one block plus horizon (192h)
-  or a last bar (any timeframe) lagging the cap by more
-  than 96h, so neither a cherry-picked decision clock
-  nor a fresh clock over a stale/Franken tape can keep
-  a PASS live. Historical numbers at a stated cap stay
-  reproducible; only the live statement ages out. The
-  receipt `key_id` is inside its own binding-HMAC domain
-  (`receipt-v2:<key_id>:...`); legacy unlabelled receipts
-  keep the v1 domain as unknown generation.
+  refuse a cap older than one block plus horizon (192h),
+  a last bar (any timeframe) lagging the cap by more
+  than 96h, or a last bar older than 192h at check time
+  (cap+lag cannot compose to a ~12-day-old tape), so
+  neither a cherry-picked decision clock nor a fresh
+  clock over a stale/Franken tape can keep a PASS live.
+  Historical numbers at a stated cap stay reproducible;
+  only the live statement ages out. The receipt carries
+  `receipt_binding_version` (2 iff labelled, 1 iff
+  unlabelled; a labelled receipt without a stated
+  version blocks by name) and its `key_id` is inside
+  the full binding-HMAC domain
+  (`goldenswing-terminal-receipt-binding-v2:<key_id>:...`);
+  legacy unlabelled receipts keep the v1 domain as
+  unknown generation. Snapshot recompute normalizes
+  only a valid in-window `built_at`/`age_seconds`
+  difference (named owed), never findings.
 - The export token is bound to canonical hashes of the
   exact frames parsed from the verified bundle bytes, per
   timeframe; evaluating swapped or TF-permuted frames

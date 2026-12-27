@@ -58,7 +58,8 @@ _Tick = namedtuple("Tick", "bid ask time")
 _Position = namedtuple(
     "Position", "ticket symbol type volume price_open sl tp magic")
 _RECEIPT_BINDING_KEYS = {"manifest_hash", "manifest_binding_hash",
-                         "receipt_binding_hmac", "key_id"}
+                         "receipt_binding_hmac", "key_id",
+                         "receipt_binding_version"}
 
 
 class _FakeMT5:
@@ -123,9 +124,11 @@ def _bound_live_pair(captured_at=NOW, built_at=NOW,
         "receipt_hash": receipt["receipt_hash"],
         "manifest_hash": manifest["manifest_hash"]})
     receipt["key_id"] = manifest.get("key_id")
+    receipt["receipt_binding_version"] = \
+        2 if receipt["key_id"] is not None else 1
     receipt["receipt_binding_hmac"] = hmac.new(
         KEY.encode(),
-        f"receipt-v2:{receipt['key_id']}:{receipt['receipt_hash']}"
+        f"goldenswing-terminal-receipt-binding-v2:{receipt['key_id']}:{receipt['receipt_hash']}"
         f":{manifest['manifest_hash']}".encode(),
         "sha256").hexdigest()
     return {"manifest": manifest, "receipt": receipt,

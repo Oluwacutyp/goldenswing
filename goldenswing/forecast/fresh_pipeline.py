@@ -100,6 +100,12 @@ MAX_CAP_AGE_SECONDS = (BLOCK_BARS + HORIZON) * 3600
 # old blocks as if current. 96h covers a weekend plus a
 # holiday; older tape is measurement, never live.
 MAX_TAPE_LAG_SECONDS = 96 * 3600
+# Combined cap+lag bound: cap age (192h) plus tape lag
+# (96h) composed to a ~12-day-old last bar still live.
+# The last evaluated bar itself must be no older than
+# one block plus horizon at check time, so the live
+# tape age is 192h however cap and lag split it.
+MAX_LIVE_TAPE_AGE_SECONDS = MAX_CAP_AGE_SECONDS
 
 
 def _tape_lag_ok(cap, last_closes) -> bool:
@@ -140,6 +146,25 @@ def _cap_age_ok(cap) -> bool:
     age = (pd.Timestamp.now(tz="UTC")
            - cap.tz_convert("UTC")).total_seconds()
     return -60 <= age <= MAX_CAP_AGE_SECONDS
+
+
+def _live_tape_fresh(cap, last_closes) -> bool:
+    """All live freshness bounds composed: cap age, tape
+    lag behind cap, and last-bar age at check time
+    (cap+lag cannot compose past MAX_LIVE_TAPE_AGE)."""
+    if not _cap_age_ok(cap) or not _tape_lag_ok(
+            cap, last_closes):
+        return False
+    try:
+        closes = [pd.Timestamp(c) for c in last_closes]
+    except Exception:  # noqa: BLE001
+        return False
+    now = pd.Timestamp.now(tz="UTC")
+    return all(-60 <= (now - c.tz_convert("UTC"))
+               .total_seconds()
+               <= MAX_LIVE_TAPE_AGE_SECONDS for c in closes)
+
+
 _HEX64 = _re16.compile(r"^[0-9a-f]{64}$")
 
 
@@ -2764,9 +2789,7 @@ def fresh_gate_live(state) -> bool:
     if _cap < FRESH_START + pd.Timedelta(
             hours=blocks * BLOCK_BARS + HORIZON):
         return False
-    if not _cap_age_ok(_cap):
-        return False
-    if not _tape_lag_ok(
+    if not _live_tape_fresh(
             _cap, _prov.get("evaluated_last_bar_close")):
         return False
     if "block_bars" in state \
@@ -3406,8 +3429,7 @@ def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
     # the measurement stands and live stays blocked.
     live_variant = select_live(variants) \
         if predeclared and prov["verified"] \
-        and _cap_age_ok(prov.get("cap_timestamp")) \
-        and _tape_lag_ok(
+        and _live_tape_fresh(
             prov.get("cap_timestamp"),
             prov.get("evaluated_last_bar_close")) else None
     payload = {

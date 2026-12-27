@@ -64,8 +64,8 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from goldenswing.execution.terminal_evidence import (
-    KEY_ID_RE, _hash, build_manifest, identity_key_bytes,
-    identity_key_id, verify_manifest)
+    KEY_ID_RE, MIN_IDENTITY_KEY_BYTES, _hash, build_manifest,
+    identity_key_bytes, identity_key_id, verify_manifest)
 
 SCHEMA = "goldenswing-terminal-snapshot-producer/1"
 MAX_BOOK_ROWS = 10_000
@@ -88,26 +88,61 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 # Receipt fields filled in after the manifest exists; the receipt
 # hash binds the core receipt without them (no circular hash).
 _RECEIPT_BINDING_KEYS = ("manifest_hash", "manifest_binding_hash",
-                         "receipt_binding_hmac", "key_id")
+                         "receipt_binding_hmac", "key_id",
+                         "receipt_binding_version")
+RECEIPT_BINDING_VERSIONS = (1, 2)
+
+
+def receipt_binding_version_ok(version, key_id) -> bool:
+    """Version/label consistency, exact types only.
+
+    v2 iff a well-formed key_id; v1 iff key_id is None;
+    absent version (None here) is legacy only when also
+    unlabelled -- a labelled receipt must state v2, so
+    the old labelled-v1 dual-accept is closed."""
+    if key_id is None:
+        return version is None or (type(version) is int
+                                   and version == 1)
+    return type(version) is int and version == 2 and \
+        isinstance(key_id, str) and bool(KEY_ID_RE.match(key_id))
 
 
 def receipt_binding_hmac(key_bytes, receipt_hash,
-                         manifest_hash, key_id) -> str:
-    """Receipt binding HMAC, own domain naming key_id.
+                         manifest_hash, key_id,
+                         version=None) -> str:
+    """Receipt binding HMAC, full own domain naming key_id.
 
-    Labelled receipts sign ``receipt-v2:<key_id>:...`` so
-    the generation label is inside the HMAC, not only
-    agreed with the manifest label beside it: relabelling
-    a receipt to another generation breaks the HMAC even
-    if the manifest label is relabelled to match. Legacy
-    unlabelled (key_id None) keeps the v1 domain --
-    unknown generation, dual-accepted, never upgraded."""
-    if key_id is None:
+    v2 signs ``goldenswing-terminal-receipt-binding-v2:
+    <key_id>:<receipt_hash>:<manifest_hash>`` so the
+    generation label and version are inside the HMAC,
+    not only agreed beside it: relabelling breaks it
+    even if the manifest label is relabelled to match.
+    Legacy unlabelled v1 keeps its short domain --
+    unknown generation, dual-accepted, never upgraded.
+    Inputs are validated (key >=32 bytes, hex64 hashes,
+    well-formed key_id, version/label consistent);
+    anything else raises ValueError, never signs junk."""
+    if not isinstance(key_bytes, (bytes, bytearray)) or \
+            len(key_bytes) < MIN_IDENTITY_KEY_BYTES:
+        raise ValueError("receipt_binding_key_invalid")
+    for _h in (receipt_hash, manifest_hash):
+        if not isinstance(_h, str) or not _HEX64.match(_h):
+            raise ValueError("receipt_binding_hash_invalid")
+    if version is None:
+        version = 2 if key_id is not None else 1
+    if not receipt_binding_version_ok(version, key_id):
+        raise ValueError("receipt_binding_version_invalid")
+    if version == 2 and key_id != identity_key_id(
+            bytes(key_bytes)):
+        # The label must name this key's generation;
+        # the helper never mints cross-generation bindings.
+        raise ValueError("receipt_binding_key_id_foreign")
+    if version == 1:
         msg = f"receipt:{receipt_hash}:{manifest_hash}"
     else:
-        msg = (f"receipt-v2:{key_id}:{receipt_hash}"
-               f":{manifest_hash}")
-    return hmac.new(key_bytes, msg.encode(),
+        msg = ("goldenswing-terminal-receipt-binding-v2:"
+               f"{key_id}:{receipt_hash}:{manifest_hash}")
+    return hmac.new(bytes(key_bytes), msg.encode(),
                     hashlib.sha256).hexdigest()
 
 
@@ -450,6 +485,7 @@ def capture_snapshot(mt5=None, *, symbol, now=None, initialize=False,
         "manifest_binding_hash": None,
         "receipt_binding_hmac": None,
         "key_id": None,
+        "receipt_binding_version": 1,
     }
     receipt["receipt_hash"] = _receipt_hash(receipt)
     return snapshot, receipt
@@ -492,10 +528,13 @@ def produce_manifest(mt5=None, *, symbol, identity_key=None, now=None,
         "manifest_hash": manifest["manifest_hash"]})
     key_bytes, _key_finding = identity_key_bytes(identity_key)
     receipt["key_id"] = identity_key_id(key_bytes)
+    receipt["receipt_binding_version"] = \
+        2 if receipt["key_id"] is not None else 1
     receipt["receipt_binding_hmac"] = receipt_binding_hmac(
         key_bytes, receipt["receipt_hash"],
-        manifest["manifest_hash"],
-        receipt["key_id"]) if key_bytes is not None else None
+        manifest["manifest_hash"], receipt["key_id"],
+        receipt["receipt_binding_version"]) \
+        if key_bytes is not None else None
     verification = verify_manifest(manifest, now=now)
     pair = verify_pair(receipt, manifest,
                        identity_key=identity_key, now=now)
@@ -586,6 +625,10 @@ def verify_pair(receipt, manifest, *, identity_key=None,
                 isinstance(_labels[0], str)
                 and KEY_ID_RE.match(_labels[0]))):
         findings.append("identity_key_id_label_mismatch")
+    if not receipt_binding_version_ok(
+            receipt.get("receipt_binding_version"),
+            receipt.get("key_id")):
+        findings.append("receipt_binding_version_mismatch")
     authenticated = False
     if identity_key is not None:
         key_bytes, key_finding = identity_key_bytes(identity_key)
@@ -601,12 +644,17 @@ def verify_pair(receipt, manifest, *, identity_key=None,
             findings.append(
                 "identity_key_generation_mismatch")
         else:
-            expected = receipt_binding_hmac(
-                key_bytes, receipt_hash, manifest_hash,
-                receipt.get("key_id"))
+            try:
+                expected = receipt_binding_hmac(
+                    key_bytes, receipt_hash, manifest_hash,
+                    receipt.get("key_id"),
+                    receipt.get("receipt_binding_version"))
+            except ValueError:
+                expected = None
             claimed = receipt.get("receipt_binding_hmac")
-            if isinstance(claimed, str) and hmac.compare_digest(
-                    claimed, expected):
+            if expected is not None and isinstance(claimed, str) \
+                    and _HEX64.match(claimed) \
+                    and hmac.compare_digest(claimed, expected):
                 authenticated = True
             else:
                 findings.append("receipt_binding_hmac_mismatch")
@@ -618,5 +666,8 @@ def verify_pair(receipt, manifest, *, identity_key=None,
                         "identity_key_generation_"
                         "unknown_legacy")
     findings = sorted(set(findings))
+    # Authenticated means the pair verified, not merely
+    # that an HMAC matched beside other findings.
     return {"ok": not findings, "findings": findings,
-            "authenticated": authenticated, "proof_level": proof}
+            "authenticated": authenticated and not findings,
+            "proof_level": proof}

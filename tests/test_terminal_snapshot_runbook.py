@@ -103,7 +103,8 @@ def _hash(value):
 
 
 _BINDING_KEYS = ("manifest_hash", "manifest_binding_hash",
-                 "receipt_binding_hmac", "key_id")
+                 "receipt_binding_hmac", "key_id",
+                 "receipt_binding_version")
 
 
 def rehash(kept):
@@ -133,9 +134,11 @@ def rehash(kept):
         "receipt_hash": receipt["receipt_hash"],
         "manifest_hash": manifest["manifest_hash"]})
     receipt["key_id"] = manifest.get("key_id")
+    receipt["receipt_binding_version"] = \
+        2 if receipt["key_id"] is not None else 1
     receipt["receipt_binding_hmac"] = hmac.new(
         KEY.encode(),
-        f"receipt-v2:{receipt['key_id']}:{receipt['receipt_hash']}"
+        f"goldenswing-terminal-receipt-binding-v2:{receipt['key_id']}:{receipt['receipt_hash']}"
         f":{manifest['manifest_hash']}".encode(),
         hashlib.sha256).hexdigest()
     return kept
@@ -840,3 +843,142 @@ def test_receipt_key_id_inside_hmac_domain():
     assert "receipt_binding_hmac_mismatch" in pair["findings"] \
         or "identity_key_generation_mismatch" in \
         pair["findings"]
+
+
+def test_receipt_binding_version_field_and_helper_validation():
+    from goldenswing.execution.terminal_snapshot import (
+        receipt_binding_hmac, receipt_binding_version_ok,
+        verify_pair)
+    kept = bundle()
+    receipt, manifest = kept["receipt"], kept["manifest"]
+    assert receipt["receipt_binding_version"] == 2
+    assert receipt_binding_version_ok(2, receipt["key_id"])
+    assert receipt_binding_version_ok(1, None)
+    assert receipt_binding_version_ok(None, None)
+    # Labelled without a stated version: dual-accept closed.
+    assert not receipt_binding_version_ok(None, receipt["key_id"])
+    assert not receipt_binding_version_ok(1, receipt["key_id"])
+    assert not receipt_binding_version_ok(2, None)
+    assert not receipt_binding_version_ok(True, None)
+    assert not receipt_binding_version_ok("2", receipt["key_id"])
+    for bad in (
+            (b"short", receipt["receipt_hash"],
+             manifest["manifest_hash"], receipt["key_id"], 2),
+            (KEY.encode(), "junk", manifest["manifest_hash"],
+             receipt["key_id"], 2),
+            (KEY.encode(), receipt["receipt_hash"], None,
+             receipt["key_id"], 2),
+            (KEY.encode(), receipt["receipt_hash"],
+             manifest["manifest_hash"], "gsik1-junk", 2),
+            (KEY.encode(), receipt["receipt_hash"],
+             manifest["manifest_hash"], receipt["key_id"], 1),
+            ("not-bytes-key-material-32-chars!!",
+             receipt["receipt_hash"], manifest["manifest_hash"],
+             receipt["key_id"], 2)):
+        try:
+            receipt_binding_hmac(*bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(bad)
+    # Full domain: the old short receipt-v2 string differs.
+    old = hmac.new(
+        KEY.encode(),
+        f"receipt-v2:{receipt['key_id']}:"
+        f"{receipt['receipt_hash']}:"
+        f"{manifest['manifest_hash']}".encode(),
+        hashlib.sha256).hexdigest()
+    assert old != receipt["receipt_binding_hmac"]
+    # Stripping the version from a labelled receipt blocks
+    # by name in both verifiers, never legacy-upgraded.
+    stripped = copy.deepcopy(kept)
+    del stripped["receipt"]["receipt_binding_version"]
+    pair = verify_pair(stripped["receipt"],
+                       stripped["manifest"],
+                       identity_key=KEY, now=NOW)
+    assert not pair["ok"] and not pair["authenticated"]
+    assert "receipt_binding_version_mismatch" in pair["findings"]
+    verdict = verify_bundle(stripped, now=NOW, identity_key=KEY)
+    assert verdict["status"] == "inconsistent"
+    assert "receipt_binding_version_mismatch" in \
+        verdict["inconsistent_findings"]
+
+
+def test_recompute_built_at_normalization_bounded():
+    # Manifest built 600s after capture (inside the 900s
+    # window, age consistent): recompute at captured_at
+    # differs only built_at/age_seconds/hash -> normalized,
+    # named owed, snapshot_recomputed.
+    kept = bundle(with_snapshot=True)
+    manifest = kept["manifest"]
+    built = NOW + timedelta(seconds=600)
+    manifest["built_at"] = built.isoformat()
+    manifest["age_seconds"] = 600
+    manifest["manifest_hash"] = _hash(
+        {k: v for k, v in manifest.items()
+         if k != "manifest_hash"})
+    kept["receipt"]["manifest_hash"] = manifest["manifest_hash"]
+    kept["receipt"]["manifest_binding_hash"] = _hash({
+        "receipt_hash": kept["receipt"]["receipt_hash"],
+        "manifest_hash": manifest["manifest_hash"]})
+    kept["receipt"]["receipt_binding_hmac"] = hmac.new(
+        KEY.encode(),
+        "goldenswing-terminal-receipt-binding-v2:"
+        f"{kept['receipt']['key_id']}:"
+        f"{kept['receipt']['receipt_hash']}:"
+        f"{manifest['manifest_hash']}".encode(),
+        hashlib.sha256).hexdigest()
+    verdict = verify_bundle(
+        kept, now=NOW + timedelta(seconds=600),
+        identity_key=KEY)
+    assert verdict["proof_scope"] == "snapshot_recomputed"
+    assert "recompute_built_at_normalized" in verdict["owed"]
+    assert not any(f.startswith("manifest_recompute_mismatch")
+                   for f in verdict["inconsistent_findings"])
+    # Inconsistent age is never normalized away.
+    kept["manifest"]["age_seconds"] = 5
+    kept["manifest"]["manifest_hash"] = _hash(
+        {k: v for k, v in kept["manifest"].items()
+         if k != "manifest_hash"})
+    verdict = verify_bundle(
+        kept, now=NOW + timedelta(seconds=600),
+        identity_key=KEY)
+    assert verdict["status"] == "inconsistent"
+
+
+def test_claimed_hmac_non_ascii_named_not_crash():
+    from goldenswing.execution.terminal_snapshot import verify_pair
+    for junk in ("é" * 64, "\ud800" * 64):
+        kept = bundle()
+        kept["receipt"]["receipt_binding_hmac"] = junk
+        pair = verify_pair(kept["receipt"], kept["manifest"],
+                           identity_key=KEY, now=NOW)
+        assert not pair["ok"] and not pair["authenticated"]
+        assert "receipt_binding_hmac_mismatch" in pair["findings"]
+        verdict = verify_bundle(kept, now=NOW, identity_key=KEY)
+        assert verdict["status"] == "inconsistent"
+
+
+def test_authenticated_requires_clean_pair():
+    from goldenswing.execution.terminal_snapshot import verify_pair
+    kept = bundle()
+    del kept["receipt"]["receipt_binding_version"]
+    pair = verify_pair(kept["receipt"], kept["manifest"],
+                       identity_key=KEY, now=NOW)
+    assert not pair["ok"] and pair["authenticated"] is False
+    kept = bundle()
+    pair = verify_pair(
+        kept["receipt"], kept["manifest"], identity_key=KEY,
+        now=NOW + timedelta(seconds=10000))
+    assert not pair["ok"] and pair["authenticated"] is False
+
+
+def test_short_key_with_snapshot_blocked_not_inconsistent():
+    kept = bundle(with_snapshot=True)
+    verdict = verify_bundle(kept, now=NOW, identity_key="short")
+    assert verdict["status"] == "blocked"
+    assert not any(f.startswith("manifest_recompute_mismatch")
+                   for f in verdict["inconsistent_findings"])
+    verdict = verify_bundle(
+        bundle(), now=NOW, identity_key=bytearray(KEY.encode()))
+    assert verdict["status"] == "complete"

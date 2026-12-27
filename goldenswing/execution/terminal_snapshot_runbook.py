@@ -64,7 +64,8 @@ from goldenswing.execution.terminal_evidence import (
     KEY_ID_RE, MAX_AGE_SECONDS, build_manifest,
     identity_key_bytes, identity_key_id, verify_manifest)
 from goldenswing.execution.terminal_snapshot import (
-    MAX_BOOK_ROWS, MAX_OFFSET_SECONDS, SCHEMA as RECEIPT_SCHEMA)
+    MAX_BOOK_ROWS, MAX_OFFSET_SECONDS, SCHEMA as RECEIPT_SCHEMA,
+    receipt_binding_version_ok)
 
 SCHEMA = "goldenswing-terminal-snapshot-runbook-verdict/1"
 RUNBOOK_SCHEMA = "goldenswing-terminal-snapshot-runbook/1"
@@ -86,15 +87,19 @@ _RECEIPT_KEYS = {
     "positions_count", "orders_count", "snapshot_hash",
     "live_allowed", "promotion_authorized", "receipt_hash",
     "manifest_hash", "manifest_binding_hash",
-    "receipt_binding_hmac", "key_id"}
+    "receipt_binding_hmac", "key_id",
+    "receipt_binding_version"}
 # Pair-binding fields (#15): required receipt keys, excluded
 # from receipt_hash (which binds the core receipt; no circular
 # hash), cross-checked both ways against the manifest.
 _BINDING_KEYS = {"manifest_hash", "manifest_binding_hash",
-                 "receipt_binding_hmac", "key_id"}
-# Legacy receipts predate key_id: unknown generation,
-# dual-accepted exactly like legacy manifests.
-_LEGACY_RECEIPT_KEYS = _RECEIPT_KEYS - {"key_id"}
+                 "receipt_binding_hmac", "key_id",
+                 "receipt_binding_version"}
+# Legacy receipts predate key_id and the version field:
+# unknown generation, dual-accepted exactly like legacy
+# manifests. A labelled receipt must state version 2.
+_LEGACY_RECEIPT_KEYS = _RECEIPT_KEYS - {
+    "key_id", "receipt_binding_version"}
 _INVARIANT_KEYS = {"sent", "external_send", "deleted"}
 _OPTIONAL_RECEIPT_KEYS = _INVARIANT_KEYS
 _SNAPSHOT_KEYS = {"source", "captured_at", "terminal", "account",
@@ -530,8 +535,11 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
     if not isinstance(require_live, bool):
         raise ValueError("require_live must be a bool")
     if identity_key is not None and not isinstance(
-            identity_key, (str, bytes)):
-        raise ValueError("identity_key must be str, bytes or None")
+            identity_key, (str, bytes, bytearray)):
+        raise ValueError(
+            "identity_key must be str, bytes or None")
+    if isinstance(identity_key, bytearray):
+        identity_key = bytes(identity_key)
     if not isinstance(allow_demo_identity_change, bool):
         raise ValueError(
             "allow_demo_identity_change must be a bool")
@@ -644,9 +652,16 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
 
     # --- receipt binding --------------------------------------
     if receipt:
-        missing_keys = _RECEIPT_KEYS - set(receipt) \
-            if "key_id" in receipt else \
-            _LEGACY_RECEIPT_KEYS - set(receipt)
+        # Canonical legacy/unkeyed shapes agree with
+        # verify_pair: key_id absent-or-None with version
+        # absent-or-1 needs only the legacy key set;
+        # labelled/v2 receipts need the full set.
+        _legacy_shape = receipt.get("key_id") is None and \
+            receipt_binding_version_ok(
+                receipt.get("receipt_binding_version"), None)
+        missing_keys = _LEGACY_RECEIPT_KEYS - set(receipt) \
+            if _legacy_shape else \
+            _RECEIPT_KEYS - set(receipt)
         unknown_keys = [k for k in receipt
                         if k not in _RECEIPT_KEYS
                         and k not in _OPTIONAL_RECEIPT_KEYS]
@@ -682,6 +697,11 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     and KEY_ID_RE.match(_labels[0]))):
             inconsistent.append(
                 "identity_key_id_label_mismatch")
+        if not receipt_binding_version_ok(
+                receipt.get("receipt_binding_version"),
+                receipt.get("key_id")):
+            inconsistent.append(
+                "receipt_binding_version_mismatch")
         if identity_key is None:
             owed.append("receipt_binding_hmac_unverified")
         else:
@@ -700,13 +720,19 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
             else:
                 from goldenswing.execution.terminal_snapshot \
                     import receipt_binding_hmac
-                _expected_hmac = receipt_binding_hmac(
-                    _key_bytes, receipt.get("receipt_hash"),
-                    manifest.get("manifest_hash"),
-                    receipt.get("key_id"))
+                try:
+                    _expected_hmac = receipt_binding_hmac(
+                        _key_bytes, receipt.get("receipt_hash"),
+                        manifest.get("manifest_hash"),
+                        receipt.get("key_id"),
+                        receipt.get("receipt_binding_version"))
+                except ValueError:
+                    _expected_hmac = None
                 _claimed_hmac = receipt.get(
                     "receipt_binding_hmac")
-                if not isinstance(_claimed_hmac, str) or not \
+                if _expected_hmac is None or not isinstance(
+                        _claimed_hmac, str) or not \
+                        _HEX64.match(_claimed_hmac) or not \
                         hmac.compare_digest(_claimed_hmac,
                                             _expected_hmac):
                     inconsistent.append(
@@ -909,8 +935,18 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
             if not isinstance(rows, list) \
                     or len(rows) != manifest.get(f"{label}_count"):
                 inconsistent.append(f"snapshot_{label}_count_mismatch")
-        if identity_key is None:
+        _recompute_key, _recompute_finding = (None, None) \
+            if identity_key is None else identity_key_bytes(
+                identity_key)
+        if identity_key is None or _recompute_key is None:
+            # A refused (short/invalid) key blocks named;
+            # recomputing with it would misread the
+            # divergence as tamper-class inconsistency.
             owed.append("identity_recompute_owed")
+            if _recompute_finding is not None:
+                _base = _recompute_finding.split(":", 1)[0]
+                if _base not in blocked:
+                    blocked.append(_base)
         elif captured is not None:
             try:
                 rebuilt = build_manifest(
@@ -948,8 +984,37 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     and KEY_ID_RE.match(_manifest_label) \
                     and rebuilt.get("key_id") \
                     != _manifest_label
-                _legacy = "key_id" not in manifest
-                if _gen_mismatch or _legacy:
+                _legacy = manifest.get("key_id") is None
+                # Recompute expiry normalization: rebuilt is
+                # built at captured_at, the manifest may
+                # legitimately be built up to MAX_AGE later.
+                # Excuse ONLY built_at/age_seconds (and the
+                # hash they move) when the stated build
+                # timing is itself valid and consistent;
+                # a stale/future/inconsistent build time, or
+                # any findings difference, is never excused.
+                _built = _parse_time(manifest.get("built_at"))
+                _age = manifest.get("age_seconds")
+                _timing_ok = _built is not None and \
+                    captured is not None and \
+                    -60 <= (_built - captured).total_seconds() \
+                    <= MAX_AGE_SECONDS and type(_age) is int \
+                    and abs(_age - int(
+                        (_built - captured).total_seconds())) <= 1
+                if _timing_ok and set(differing) & {
+                        "built_at", "age_seconds"}:
+                    differing = [k for k in differing if k not in
+                                 ("built_at", "age_seconds",
+                                  "manifest_hash")]
+                    owed.append(
+                        "recompute_built_at_normalized")
+                if not differing:
+                    proof_scope = "snapshot_recomputed"
+                    if _legacy:
+                        owed.append(
+                            "identity_key_generation_"
+                            "unknown_legacy")
+                elif _gen_mismatch or _legacy:
                     # Excuse ONLY identity subfields + label
                     # + hash: balance/environment/build or
                     # any other terminal/account field

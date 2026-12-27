@@ -835,7 +835,8 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
     prov = artifact.get("provenance")
     from .fresh_pipeline import (
         _cap_age_ok, _cap_timestamp_valid,
-        _provenance_verified_state, _tape_lag_ok)
+        _live_tape_fresh, _provenance_verified_state,
+        _tape_lag_ok)
     prov_verified = _provenance_verified_state(prov)
     # Unverified label: exact closed shape, but the cap /
     # evaluated record names whatever tape was graded
@@ -930,6 +931,15 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
             findings.append(
                 "live claim over a stale tape "
                 "(last bar lag)")
+        if artifact.get("live_allowed") is True and \
+                _cap_age_ok(_cap_raw) and _tape_lag_ok(
+                    _cap_raw, prov.get(
+                        "evaluated_last_bar_close")) and not \
+                _live_tape_fresh(_cap_raw, prov.get(
+                    "evaluated_last_bar_close")):
+            findings.append(
+                "live claim over an aged tape "
+                "(cap+lag composition)")
         if blocks and type(_eval_rows) is list \
                 and len(_eval_rows) == 5:
             if _eval_rows[2] < blocks * BLOCK_BARS + HORIZON:
@@ -1101,11 +1111,9 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
     if set(variants) != set(order):
         findings.append("variants do not match the predeclared "
                         "set")
-    _demoted = type(prov) is dict and not (
-        _cap_age_ok(prov.get("cap_timestamp"))
-        and _tape_lag_ok(
-            prov.get("cap_timestamp"),
-            prov.get("evaluated_last_bar_close")))
+    _demoted = type(prov) is dict and not _live_tape_fresh(
+        prov.get("cap_timestamp"),
+        prov.get("evaluated_last_bar_close"))
     if _demoted:
         for _n, _e in variants.items():
             if isinstance(_e, dict) and \

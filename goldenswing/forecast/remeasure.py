@@ -38,9 +38,8 @@ import numpy as np
 import pandas as pd
 
 from .fresh_pipeline import (
-    _cap_age_ok,
+    _live_tape_fresh,
     _provenance_state,
-    _tape_lag_ok,
     cap_frames,
     BLOCK_BARS,
     FRESH_START,
@@ -274,10 +273,9 @@ def remeasure(frames: dict, sources: list[dict] | None = None,
             "blockers": list(verdict["blockers"]),
         }
     _prov = result["provenance"]
-    _fresh = _cap_age_ok(_prov.get("cap_timestamp")) \
-        and _tape_lag_ok(
-            _prov.get("cap_timestamp"),
-            _prov.get("evaluated_last_bar_close"))
+    _fresh = _live_tape_fresh(
+        _prov.get("cap_timestamp"),
+        _prov.get("evaluated_last_bar_close"))
     live = bool(result["live_allowed"]) and blocks > 0 \
         and audit["status"] == "pass" and _fresh
     if not _fresh:
