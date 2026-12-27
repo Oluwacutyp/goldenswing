@@ -557,6 +557,32 @@ class ExnessPaperExecutor(PaperExecutor):
                     _key_dissent(k, v)
                     or _value_dissent(v, depth + 1)
                     for k, v in entries)
+            # Sizing17b: a nested object beside the book
+            # (meta={"b": NS(sealed_leverage=2)}) hid its
+            # stored/descriptor claims from the container
+            # walk; judge them like top-level attrs.
+            if value is not None and not isinstance(
+                    value, (bool, int, float, bytes,
+                            bytearray)):
+                stored = getattr(value, "__dict__", None)
+                if isinstance(stored, dict) and any(
+                        _key_dissent(k, v)
+                        or _value_dissent(v, depth + 1)
+                        for k, v in list(
+                            dict.items(stored))[:64]):
+                    return True
+                for klass in type(value).__mro__:
+                    if klass is object:
+                        continue
+                    for k, attr in list(
+                            vars(klass).items())[:64]:
+                        if k.startswith("__") or callable(
+                                attr) or isinstance(
+                                attr, (classmethod,
+                                       staticmethod)):
+                            continue
+                        if _key_dissent(k, None):
+                            return True
             return False
 
         try:

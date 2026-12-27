@@ -148,14 +148,19 @@ _AUTHORITY15 = (
     # second identities that re-fired dedup and hid caps.
     "approved", "valldated", "authorlsed", "authorlzed",
     "attested", "endorsed", "sanctloned", "legltlmate",
-    "leglt", "offlclally", "true", "real")
+    "leglt", "offlclally", "true", "real",
+    # Round17 synonyms in canon form (sizing17b).
+    "accepted", "ratlfled", "llcensed", "reglstered",
+    "notarlzed", "wltnessed", "sealed", "stamped")
 _AUTHORITY_PLAIN16 = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "true", "real", "actual", "genuine",
     "trusted", "definitive", "authentic", "approved",
     "validated", "authorised", "authorized", "attested",
     "endorsed", "sanctioned", "legitimate", "legit",
-    "officially"))
+    "officially", "accepted", "ratified", "licensed",
+    "registered", "notarized", "witnessed", "sealed",
+    "stamped"))
 _MORSE16 = {
     ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
     ".": "e", "..-.": "f", "--.": "g", "....": "h",
@@ -170,6 +175,145 @@ _ATBASH16 = str.maketrans(
 _ROT13_16 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyz",
     "nopqrstuvwxyzabcdefghijklm")
+
+
+# Round17 seam dress (sizing17b): comma/space/semicolon/
+# pipe/mixed seams chunked around b85/a85/uu/b64/hex/b32
+# bodies (strip-one-separator beside an intrinsic separator
+# char, double/mixed-codec dress) respelled stems, authority
+# and secret assignments past every round16 decode.  Seam
+# positions only, canonical re-encode downstream, so honest
+# comma prose and telemetry spawn no reading that binds.
+def _combinations17(items, size):
+    if size == 0:
+        yield ()
+        return
+    for i in range(len(items) - size + 1):
+        for rest in _combinations17(
+                items[i + 1:], size - 1):
+            yield (items[i],) + rest
+
+
+def _dechunk17(body):
+    if type(body) is not str or not 5 <= len(body) <= 512:
+        return ()
+    out = []
+    for sep in (",", " ", ";", "|"):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    if len(body) >= 7:
+        for sep in ",;|":
+            if sep not in body:
+                continue
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out \
+                    and any(c.isdigit() or not c.isalpha()
+                            for c in joined):
+                out.append(joined)
+            positions = [i for i, c in enumerate(body)
+                         if c == sep]
+            if 2 <= len(positions) <= 6 \
+                    and len(body) <= 64 and any(
+                        c.isdigit() or not c.isalpha()
+                        for c in body):
+                for drop in range(1, len(positions)):
+                    for combo in _combinations17(
+                            positions, drop):
+                        joined = "".join(
+                            c for i, c in enumerate(body)
+                            if i not in combo)
+                        if len(joined) >= 4 \
+                                and joined not in out:
+                            out.append(joined)
+    return tuple(out)
+
+
+def _inner17(text):
+    """Case-preserved canonical decodings (sizing17b):
+    the inner blob of double dress is recovered before
+    any folding loses base64 case.  Canonical re-encode
+    only; honest words decode to gibberish binding no
+    sizing vocabulary."""
+    out = []
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return out
+    cands = [text.strip()] + list(_dechunk17(text.strip()))
+    joined = "".join(c for c in text.strip()
+                     if c not in " \t\r\n-_./:;|,")
+    if joined and joined not in cands:
+        cands.append(joined)
+    for cand in cands:
+        if not 4 <= len(cand) <= 512:
+            continue
+        for decoder, encoder in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode() == cand \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        try:
+            raw = binascii.a2b_uu(cand)
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and len(raw) <= 45 and binascii.b2a_uu(
+                raw).decode().strip() == cand \
+                and word.isprintable() and word not in out:
+            out.append(word)
+        body = cand.rstrip("=")
+        for decoder, encoder, form, pad in (
+                (base64.b64decode, base64.b64encode, body, 4),
+                (base64.b32decode, base64.b32encode,
+                 body.upper(), 8),
+                (base64.b32hexdecode, base64.b32hexencode,
+                 body.upper(), 8)):
+            if len(form) < 4:
+                continue
+            try:
+                raw = decoder(
+                    form + "=" * (-len(form) % pad))
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode().rstrip("=") == form \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        if len(cand) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", cand):
+            try:
+                word = bytes.fromhex(cand).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if word.isprintable() and word not in out:
+                out.append(word)
+    return out
+
 
 
 def _transform_readings16(text):
@@ -192,7 +336,7 @@ def _morse_reading16(text):
     norm = text.translate(str.maketrans({
         "·": ".", "•": ".", "∙": ".",
         "−": "-", "–": "-", "—": "-"}))
-    tokens = [t for t in re.split(r"[\s/|;:,]+", norm)
+    tokens = [t for t in re.split(r"[\s/|;:,¦｜]+", norm)
               if t]
     if len(tokens) >= 2 and all(
             t in _MORSE16 for t in tokens):
@@ -230,13 +374,31 @@ def _decoded_word16(text):
     identity, re-encode-verified so honest names never
     decode into a twin they are not."""
     plain = text.strip()
-    if not plain or len(plain) > 128:
+    if not plain or len(plain) > 512:
+        return None
+    # Round17 chunked/double dress (sizing17b): seam-
+    # joined inner readings, canonical re-encode only.
+    if any(c.isdigit() for c in plain) or any(
+            c in ",;|/+=<>$&%#@!~`^()[]{}:*" for c in plain) \
+            or (any(c.isupper() for c in plain)
+                and any(c.islower() for c in plain)):
+        for _word17 in _inner17(plain):
+            for _deep17 in [_word17] + _inner17(_word17):
+                if _deep17 and _deep17 != plain and all(
+                        c.isalpha() or c in "_ "
+                        for c in _deep17):
+                    return _deep17
+    if len(plain) > 128:
         return None
     morse = _morse_reading16(plain)
     if morse:
         return morse
     puny = _puny_skeleton16(plain)
-    if puny and puny.isalpha():
+    if puny and all(c.isalpha() or c in "_ "
+                    for c in puny):
+        # Sizing17b: homoglyph identity with an
+        # underscore (xn--ht_scalp-nbh is hot_scalp)
+        # canonicalises to the identity it dresses.
         return puny
     candidates = []
     try:
@@ -424,6 +586,20 @@ def _nato_reading15(text):
 #: same playbook/session words per candidate.  Bounded
 #: cache keyed on the exact plain text.
 _CANON_TEXT_CACHE: dict = {}
+import hashlib as _hashlib17
+import secrets as _secrets17
+
+_CANON_SEAL17 = _secrets17.token_bytes(32)
+
+
+def _canon_seal17(key, value, _seal=_CANON_SEAL17,
+                  _blake=_hashlib17.blake2b):
+    # Sealed per-process cache (sizing17b): a planted
+    # plain/old-checksum canon entry recomputes, never
+    # widens identity past dedup/caps.
+    return _blake(repr(key).encode()
+                  + repr(value).encode(),
+                  digest_size=16, key=_seal).digest()
 
 
 def _canon_text(text: str) -> str:
@@ -445,8 +621,10 @@ def _canon_text(text: str) -> str:
     _cache_key = _plain if len(_plain) <= 256 else None
     if _cache_key is not None:
         _cached = _CANON_TEXT_CACHE.get(_cache_key)
-        if _cached is not None:
-            return _cached
+        if type(_cached) is tuple and len(_cached) == 2 \
+                and _cached[1] == _canon_seal17(
+                    _cache_key, _cached[0]):
+            return _cached[0]
     # Enclosed-alphanumeric letters with no NFKD fold
     # (sizing14b): negative-circled / negative-squared /
     # regional / parenthesized spellings were fresh
@@ -511,13 +689,16 @@ def _canon_text(text: str) -> str:
             if _cache_key is not None:
                 if len(_CANON_TEXT_CACHE) >= 4096:
                     _CANON_TEXT_CACHE.clear()
-                _CANON_TEXT_CACHE[_cache_key] = folded
+                _CANON_TEXT_CACHE[_cache_key] = (
+                    folded,
+                    _canon_seal17(_cache_key, folded))
             return folded
         current = folded
     if _cache_key is not None:
         if len(_CANON_TEXT_CACHE) >= 4096:
             _CANON_TEXT_CACHE.clear()
-        _CANON_TEXT_CACHE[_cache_key] = current
+        _CANON_TEXT_CACHE[_cache_key] = (
+            current, _canon_seal17(_cache_key, current))
     return current
 
 
@@ -551,6 +732,10 @@ def _decoded_text_variants(text: str, _depth=0) -> set:
     _decoded16 = _decoded_word16(plain)
     if _decoded16:
         out.add(_decoded16)
+        # Double dress: the inner blob decodes again.
+        _deep17 = _decoded_word16(_decoded16)
+        if _deep17:
+            out.add(_deep17)
     out |= _transform_readings16(plain)
     if _depth < 2:
         _stem16 = _authority_stem16(plain)
@@ -564,7 +749,7 @@ def _decoded_text_variants(text: str, _depth=0) -> set:
     # Chunked encoded dress (sizing15b): separators
     # _ . / : ; | inside the blob join before decoding;
     # hex dress decodes too.
-    joined = re.sub(r"[\s\-_\/.:;|]+", "", plain)
+    joined = re.sub(r"[\s\-_\/.:;|,]+", "", plain)
     candidates = []
     if joined and joined != compact:
         # The joined form decodes in its own right; the

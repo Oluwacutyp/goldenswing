@@ -970,7 +970,9 @@ _SIZING15_ASSIGN_RE = re.compile(
     r"trusted|definitive|authentic|approved|"
     r"validated|attested|endorsed|sanctioned|"
     r"legitimate|legit|officially|authorised|"
-    r"authorized)?"
+    r"authorized|accepted|ratified|licensed|"
+    r"registered|notarized|witnessed|sealed|"
+    r"stamped)?"
     r"(lotsize|positionsize|fixedlots|fixedlot|lots|lot|"
     r"volume|qty|quantity|vol|riskpct|riskpercent|"
     r"riskpercentage)\s*[:=]\s*"
@@ -1173,12 +1175,19 @@ _BRAILLE15 = _S16Proxy(dict(_BRAILLE15))
 _SIZING16_SYNONYMS = frozenset((
     "approved", "validated", "attested", "endorsed",
     "sanctioned", "legitimate", "legit", "officially",
-    "authorised", "authorized"))
+    "authorised", "authorized",
+    # Round17 synonyms (sizing17c): sealed/accepted/
+    # registered beside a sizing stem claim forged
+    # authority; sealed_volume et al. stay telemetry.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped"))
 _SIZING16_TELEMETRY_AUTH = frozenset((
     "official", "approved", "validated", "verified",
     "real", "true", "legit", "legitimate", "officially",
     "attested", "endorsed", "sanctioned", "authorised",
-    "authorized", "tick"))
+    "authorized", "tick", "accepted", "ratified",
+    "licensed", "registered", "notarized", "witnessed",
+    "sealed", "stamped"))
 _SIZING16_CONF = _S16Proxy({
     "\u0430": "a", "\u0435": "e", "\u043e": "o",
     "\u0440": "p", "\u0441": "c", "\u0445": "x",
@@ -1210,7 +1219,9 @@ _SIZING16_AUTH_ALT = (
     "actual|genuine|trusted|definitive|authentic|approved|"
     "validated|attested|endorsed|sanctioned|legitimate|"
     "legit|officially|authorised|authorized|accredited|"
-    "confirmed|vetted|proven|recognized|recognised")
+    "confirmed|vetted|proven|recognized|recognised|"
+    "accepted|ratified|licensed|registered|notarized|"
+    "witnessed|sealed|stamped")
 _SIZING16_SECRET_RE = re.compile(
     r"(?i)\b(?:(?:" + _SIZING16_AUTH_ALT + r")[\s_-]*)?"
     r"(passrate|pwdindex|password|passwd|passphrase|"
@@ -1339,6 +1350,30 @@ def _sizing16_encoded_readings(text):
     """Canonical uu/base85/ascii85/base64 readings of the
     whole text or one separator segment, target-bound."""
     out = set()
+    # Round17 chunked/double dress (sizing17c): seam-
+    # joined inner readings of the whole text and of
+    # head/tail at an underscore seam (space-chunked
+    # authority beside a stem splits inside itself).
+    if len(text) <= 512:
+        _heads17 = [text.strip()]
+        for _i17, _c17 in enumerate(text):
+            if _c17 == "_" and 3 <= _i17 < len(text) - 2:
+                _heads17 += [text[:_i17], text[_i17 + 1:]]
+        for _head17 in _heads17:
+            if not (any(c.isdigit() for c in _head17)
+                    or any(c in ",;|/+=<>$&%#@!~`^()[]{}:*"
+                           for c in _head17)
+                    or (any(c.isupper() for c in _head17)
+                        and any(c.islower()
+                                for c in _head17))):
+                continue
+            for _word17 in _inner17(_head17):
+                if _word17.isalpha() and _word17.isascii():
+                    out.add(_word17.casefold())
+                for _deep17 in _inner17(_word17):
+                    if _deep17.isalpha() \
+                            and _deep17.isascii():
+                        out.add(_deep17.casefold())
     candidates = [text.strip()]
     candidates += [seg for seg in re.split(r"[\s_]+", text)
                    if seg]
@@ -1398,7 +1433,7 @@ def _sizing16_readings(name, _spellings=_SIZING16_SPELLINGS,
         out.add(_spellings[joined])
     if joined in _targets:
         out.add(joined)
-    for seg in re.split(r"[\s_\-./:;|]+", low):
+    for seg in re.split(r"[\s_\-./:;|,]+", low):
         if not seg:
             continue
         word = _spellings.get(seg)
@@ -1416,6 +1451,11 @@ def _sizing16_readings(name, _spellings=_SIZING16_SPELLINGS,
             out.add(tail)
         if tail in _spellings and head in _targets:
             out.add(head)
+            out.add(_spellings[tail])
+        # Transformed head+tail twins (sizing17c):
+        # caesar authority beside a caesar stem.
+        if head in _spellings and tail in _spellings:
+            out.add(_spellings[head])
             out.add(_spellings[tail])
     for reading in _sizing16_puny_readings(text):
         word = re.sub(r"[^a-z0-9]", "", reading.casefold())
@@ -1474,9 +1514,13 @@ def _sizing16_decode_text(text):
             _sizing16_morse_runs(out)):
         if reading in _SIZING16_TARGETS:
             out = out[:start] + reading + out[end:]
+    _puny_labels17 = set(
+        re.findall(r"(?i)xn--[a-z0-9_-]+", out))
+    _puny_labels17 |= {
+        _lab17.split("_")[0]
+        for _lab17 in list(_puny_labels17)}
     for label in sorted(
-            set(re.findall(r"(?i)xn--[a-z0-9_-]+", out)),
-            key=len, reverse=True):
+            _puny_labels17, key=len, reverse=True):
         for reading in _sizing16_puny_readings(label):
             word = re.sub(
                 r"[^a-z0-9]", "", reading.casefold())
@@ -1496,6 +1540,203 @@ def _sizing16_decode_text(text):
                     hit + "_" + word[len(hit):], out,
                     flags=re.IGNORECASE)
                 break
+            if word in _SIZING16_AUTHORITY:
+                # Puny authority segment beside a plain
+                # stem (xn--fficial-8ig_password=...).
+                out = re.sub(
+                    re.escape(label), word, out,
+                    flags=re.IGNORECASE)
+                break
+    # Round17 chunked/double labels in text (sizing17c):
+    # a seam-chunked or double-encoded token, or chunked
+    # head before "=", decodes to the claim it spells;
+    # honest telemetry tokens decode to no target.
+    def _chunk17_sub(match):
+        token = match.group(0)
+        if len(token) > 512 or not (
+                any(c.isdigit() for c in token)
+                or any(c in ",;|/+=<>$&%#@!~`^()[]{}:*"
+                       for c in token)):
+            return token
+        head, eq, tail = token.partition("=")
+        if eq and "_" in head and re.fullmatch(
+                r"[A-Za-z0-9_-]+", head):
+            # Plain compound label (margin_used=10,
+            # xn--fficial-8ig_password=...): the segment
+            # judges own it; chunk decoding a plain head
+            # mints a stem (margin) or erases the claim.
+            return token
+        # Sizing17c: the assignment seam may be the
+        # encoding's own padding (double dress
+        # ``WTtTYVA==5``) or the chunked body may need
+        # its padding restored (chunked secret
+        # assignment); try every head spelling, and a
+        # decoded assignment is the claim it spells.
+        _cands17 = [token]
+        if eq:
+            _cands17 += [head, head + "=", head + "==",
+                         token.rsplit("=", 1)[0]]
+            # Base32 padding dress (chunked sealed
+            # ONSW,C3DF,MQ==,====_lots=5).
+            _cands17 += [head + "=" * _n17
+                         for _n17 in range(3, 9)]
+        # Strip-one-seam-type beside an intrinsic
+        # separator (Ci=E,: is a85 lots + colon seam).
+        _cands17 += [cand.replace(sep, "")
+                     for cand in list(_cands17)
+                     for sep in ",;|:" if sep in cand]
+        if eq and "_" in head:
+            # Chunked authority beside a plain stem
+            # with no assignment seam in the dress
+            # (F(Jc;rARk_lots=5).
+            _cands17.append(head.rsplit("_", 1)[0])
+        for cand in _cands17:
+            for word in _inner17(cand):
+                for deep in [word] + _inner17(word):
+                    low = deep.casefold()
+                    _val17 = token.rsplit("=", 1)[1] \
+                        if eq else ""
+                    if low in _SIZING16_TARGETS:
+                        if eq and "_" in head and \
+                                head.rsplit("_", 1)[1] \
+                                .casefold() in (
+                                    _SIZING16_TARGETS) \
+                                and low in (
+                                    _SIZING16_AUTHORITY):
+                            return (
+                                low + "_"
+                                + head.rsplit("_", 1)[1]
+                                .casefold()
+                                + "=" + _val17)
+                        if eq and tail.startswith("_"):
+                            # Chunked authority beside a
+                            # plain stem tail
+                            # (b7f&,{Wn=_lots=5).
+                            return low + tail
+                        _stem_tail17 = re.search(
+                            r"(_[a-z]+=[^=]+)$", token)
+                        if eq and _stem_tail17 and low \
+                                in _SIZING16_AUTHORITY:
+                            return low + _stem_tail17.group(1)
+                        return low + (
+                            "=" + _val17 if eq else "")
+                    if eq and low in (
+                            "pass", "pwd", "password",
+                            "passwd", "secret", "token"):
+                        return low + "=" + _val17
+                    _lab17 = re.match(
+                        r"(?i)([a-z][a-z0-9_]*)\s*[:=]",
+                        deep)
+                    if _lab17 and (
+                            _lab17.group(1).casefold()
+                            in _SIZING16_TARGETS or (
+                                _lab17.group(1).casefold(
+                                ).split("_")[0]
+                                in _SIZING16_AUTHORITY
+                                and "".join(
+                                    _lab17.group(1).casefold(
+                                    ).split("_")[1:])
+                                in _SIZING16_TARGETS)):
+                        return deep
+        return token
+
+    # Sizing17c: mixed-seam chunked dress split by
+    # spaces too (chunked secret assignment across
+    # tokens); join bounded encoded-looking windows
+    # and decode the assignment they spell.  Honest
+    # comma prose spawns no window (no digit/mixed
+    # case beside a seam).
+    _spans17 = [(m.group(), m.start(), m.end())
+                for m in re.finditer(r"[^\s]+", out)]
+    _joined17 = []
+    _i17 = 0
+    while _i17 < len(_spans17):
+        _hit17 = None
+        for _w17 in range(7, 1, -1):
+            _win17 = _spans17[_i17:_i17 + _w17]
+            if len(_win17) < _w17:
+                continue
+            _body17 = "".join(t for t, _a, _b in _win17)
+            if len(_body17) > 512 or not any(
+                    c in ",;|" for c in _body17) or not (
+                    any(c.isdigit() for c in _body17)
+                    or (any(c.isupper() for c in _body17)
+                        and any(c.islower()
+                                for c in _body17))):
+                continue
+            if "=" in _body17:
+                _bhead17, _bval17 = _body17.rsplit(
+                    "=", 1)
+                if "_" in _bhead17:
+                    # Space-chunked authority beside a
+                    # plain stem (&<V5 A;&5 D_lots=5).
+                    _bauth17, _bstem17 = _bhead17.rsplit(
+                        "_", 1)
+                    if _bstem17.casefold() in (
+                            _SIZING16_TARGETS):
+                        for _word17 in _inner17(_bauth17):
+                            for _deep17 in (
+                                    [_word17]
+                                    + _inner17(_word17)):
+                                if _deep17.casefold() in (
+                                        _SIZING16_AUTHORITY):
+                                    _hit17 = (
+                                        _w17,
+                                        _deep17.casefold()
+                                        + "_"
+                                        + _bstem17.casefold()
+                                        + "=" + _bval17)
+                                    break
+                            if _hit17:
+                                break
+                    if _hit17:
+                        break
+                for _word17 in _inner17(_bhead17):
+                    for _deep17 in [_word17] + _inner17(
+                            _word17):
+                        if _deep17.casefold() in (
+                                _SIZING16_TARGETS):
+                            _hit17 = (
+                                _w17,
+                                _deep17.casefold()
+                                + "=" + _bval17)
+                            break
+                    if _hit17:
+                        break
+                if _hit17:
+                    break
+            for _word17 in _inner17(_body17):
+                for _deep17 in [_word17] + _inner17(
+                        _word17):
+                    _lab17 = re.match(
+                        r"(?i)([a-z][a-z0-9_]*)\s*[:=]",
+                        _deep17)
+                    if _lab17 and (
+                            _lab17.group(1).casefold()
+                            in _SIZING16_TARGETS or (
+                                _lab17.group(1).casefold(
+                                ).split("_")[0]
+                                in _SIZING16_AUTHORITY
+                                and "".join(
+                                    _lab17.group(1).casefold(
+                                    ).split("_")[1:])
+                                in _SIZING16_TARGETS)):
+                        _hit17 = (_w17, _deep17)
+                        break
+                if _hit17:
+                    break
+            if _hit17:
+                break
+        if _hit17:
+            _joined17.append(_hit17[1])
+            _i17 += _hit17[0]
+        else:
+            _joined17.append(_spans17[_i17][0])
+            _i17 += 1
+    if len(_joined17) != len(_spans17):
+        out = " ".join(_joined17)
+    out = re.sub(r"[^\s]+", _chunk17_sub, out)
+
     def _segment_sub(match):
         token = match.group(0)
         parts = token.split("_")
@@ -1545,6 +1786,10 @@ def _sizing16_decode_text(text):
             if tail in _SIZING16_SPELLINGS \
                     and head in _SIZING16_TARGETS:
                 return head + _SIZING16_SPELLINGS[tail]
+            if head in _SIZING16_SPELLINGS \
+                    and tail in _SIZING16_SPELLINGS:
+                return (_SIZING16_SPELLINGS[head]
+                        + _SIZING16_SPELLINGS[tail])
         return token
 
     out = re.sub(r"[A-Za-z]{3,}", _token_sub, out)
@@ -3118,6 +3363,23 @@ def _exec16_variants(text, _light=False, _depth=0):
                 add(_word17)
                 for _deep17 in _inner17(_word17):
                     add(_deep17)
+        # Space-chunked authority/stem beside its twin
+        # (sizing17b): the seam splits inside the chunked
+        # segment, so head/tail at "_" judge whole.
+        for _pos17 in range(3, min(len(text), 200)):
+            if text[_pos17] != "_":
+                continue
+            for _cand17 in (text[:_pos17],
+                            text[_pos17 + 1:]):
+                if len(_cand17) < 5:
+                    continue
+                for _word17 in _inner17(_cand17):
+                    add(_word17)
+                    add(text.replace(_cand17, _word17, 1))
+                    for _deep17 in _inner17(_word17):
+                        add(_deep17)
+                        add(text.replace(
+                            _cand17, _deep17, 1))
         for _pos17 in range(4, min(len(text), 200)):
             if text[_pos17] != "=":
                 continue

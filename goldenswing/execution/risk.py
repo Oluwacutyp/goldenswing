@@ -2372,6 +2372,23 @@ def _exec16_variants(text, _light=False, _depth=0):
                 add(_word17)
                 for _deep17 in _inner17(_word17):
                     add(_deep17)
+        # Space-chunked authority/stem beside its twin
+        # (sizing17b): the seam splits inside the chunked
+        # segment, so head/tail at "_" judge whole.
+        for _pos17 in range(3, min(len(text), 200)):
+            if text[_pos17] != "_":
+                continue
+            for _cand17 in (text[:_pos17],
+                            text[_pos17 + 1:]):
+                if len(_cand17) < 5:
+                    continue
+                for _word17 in _inner17(_cand17):
+                    add(_word17)
+                    add(text.replace(_cand17, _word17, 1))
+                    for _deep17 in _inner17(_word17):
+                        add(_deep17)
+                        add(text.replace(
+                            _cand17, _deep17, 1))
         for _pos17 in range(4, min(len(text), 200)):
             if text[_pos17] != "=":
                 continue
