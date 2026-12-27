@@ -275,7 +275,17 @@ def score_terminal_health(bundles, *, index=None,
                           rebind_proofs=None, bundle_paths=None,
                           before_bundle_paths=None,
                        expected_index_hash=None,
-                       index_anchor=None) -> dict:
+                       index_anchor=None,
+                       prev_index_anchor=None,
+                       expected_before_index_hash=None,
+                       before_index_anchor=None,
+                       prev_before_index_anchor=None,
+                       expected_audit_index_hash=None,
+                       audit_index_anchor=None,
+                       prev_audit_index_anchor=None,
+                       expected_retention_index_hash=None,
+                       retention_index_anchor=None,
+                       prev_retention_index_anchor=None) -> dict:
     """Grade terminal evidence health at one instant.
 
     Read-only, send-free.  Continuity and archive verdicts are
@@ -311,7 +321,19 @@ def score_terminal_health(bundles, *, index=None,
         bundle_paths=bundle_paths,
         before_bundle_paths=before_bundle_paths,
         expected_index_hash=expected_index_hash,
-        index_anchor=index_anchor)
+        index_anchor=index_anchor,
+        prev_index_anchor=prev_index_anchor,
+        expected_before_index_hash=expected_before_index_hash,
+        before_index_anchor=before_index_anchor,
+        prev_before_index_anchor=prev_before_index_anchor,
+        expected_audit_index_hash=expected_audit_index_hash,
+        audit_index_anchor=audit_index_anchor,
+        prev_audit_index_anchor=prev_audit_index_anchor,
+        expected_retention_index_hash=
+        expected_retention_index_hash,
+        retention_index_anchor=retention_index_anchor,
+        prev_retention_index_anchor=
+        prev_retention_index_anchor)
     archive = audit_archive(
         bundles if isinstance(bundles, (list, tuple)) else [],
         index=index, now=now, identity_key=identity_key,
@@ -324,7 +346,8 @@ def score_terminal_health(bundles, *, index=None,
             "allow_demo_identity_change"],
         bundle_paths=bundle_paths,
         expected_index_hash=expected_index_hash,
-        index_anchor=index_anchor)
+        index_anchor=index_anchor,
+        prev_index_anchor=prev_index_anchor)
     inconsistent += continuity["inconsistent_findings"]
     blocked += continuity["blocked_findings"]
     warnings = list(continuity["warnings"])
@@ -826,6 +849,11 @@ def score_terminal_health(bundles, *, index=None,
             "bundle_count": archive["bundle_count"],
             "demo_first": archive.get("demo_first"),
             "index_anchor": archive.get("index_anchor"),
+            **({"index_anchors":
+                continuity["archive"]["index_anchors"]}
+               if isinstance(continuity.get("archive"), dict)
+               and "index_anchors" in continuity["archive"]
+               else {}),
             "owed": sorted(set(archive.get("owed", []))),
             "notes": archive.get("notes", []),
         },
@@ -871,7 +899,17 @@ def verify_terminal_health(receipt, bundles, *, index=None,
                           rebind_proofs=None, bundle_paths=None,
                            before_bundle_paths=None,
                        expected_index_hash=None,
-                       index_anchor=None) -> dict:
+                       index_anchor=None,
+                       prev_index_anchor=None,
+                       expected_before_index_hash=None,
+                       before_index_anchor=None,
+                       prev_before_index_anchor=None,
+                       expected_audit_index_hash=None,
+                       audit_index_anchor=None,
+                       prev_audit_index_anchor=None,
+                       expected_retention_index_hash=None,
+                       retention_index_anchor=None,
+                       prev_retention_index_anchor=None) -> dict:
     """Recompute a health receipt; compare exact, never upgrade.
 
     Recomputation happens at the receipt's own ``scored_at``
@@ -975,7 +1013,19 @@ def verify_terminal_health(receipt, bundles, *, index=None,
                 bundle_paths=bundle_paths,
                 before_bundle_paths=before_bundle_paths,
         expected_index_hash=expected_index_hash,
-        index_anchor=index_anchor)
+        index_anchor=index_anchor,
+        prev_index_anchor=prev_index_anchor,
+        expected_before_index_hash=expected_before_index_hash,
+        before_index_anchor=before_index_anchor,
+        prev_before_index_anchor=prev_before_index_anchor,
+        expected_audit_index_hash=expected_audit_index_hash,
+        audit_index_anchor=audit_index_anchor,
+        prev_audit_index_anchor=prev_audit_index_anchor,
+        expected_retention_index_hash=
+        expected_retention_index_hash,
+        retention_index_anchor=retention_index_anchor,
+        prev_retention_index_anchor=
+        prev_retention_index_anchor)
         except (ValueError, OverflowError, RecursionError,
                 MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid:{exc}")

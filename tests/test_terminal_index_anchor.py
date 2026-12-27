@@ -154,6 +154,7 @@ def test_anchor_cli_mint_verify_and_archive_cli(tmp_path):
     mint = subprocess.run(
         [sys.executable, "scripts/terminal_index_anchor.py",
          "mint", "--index", str(index_path),
+         "--role", "current",
          "--anchor-source", "git",
          "--anchored-at",
          (NOW + timedelta(hours=6)).isoformat(),
@@ -164,6 +165,7 @@ def test_anchor_cli_mint_verify_and_archive_cli(tmp_path):
     verify = subprocess.run(
         [sys.executable, "scripts/terminal_index_anchor.py",
          "verify", "--index", str(index_path),
+         "--role", "current",
          "--anchor", str(anchor_path)],
         cwd=ROOT, capture_output=True, text=True, env=env)
     assert verify.returncode == 0, verify.stderr
@@ -184,3 +186,253 @@ def test_anchor_cli_mint_verify_and_archive_cli(tmp_path):
     verdict = json.loads(bad.stdout)
     assert "index_anchor_mismatch" in verdict["findings"]
     assert verdict["ok"] is False
+
+
+def test_role_bound_anchor_refuses_wrong_slot():
+    bundles, index = _archive()
+    grown_bundles, grown = _archive(extra=1)
+    before = build_index_anchor(
+        index, anchored_at=NOW + timedelta(hours=6),
+        role="before", now=NOW + timedelta(hours=7))
+    assert before["schema"].endswith("/2")
+    assert before["role"] == "before"
+    assert before["prev_anchor_hash"] is None
+    # Prefix-shaped before anchor in current slot: blocked.
+    verdict = verify_index_anchor(
+        grown, before, role="current",
+        now=NOW + timedelta(hours=7))
+    assert verdict["declared_match"] is False
+    assert "index_anchor_role_mismatch" in verdict["findings"]
+    # Exact in its own slot.
+    verdict = verify_index_anchor(
+        index, before, role="before",
+        now=NOW + timedelta(hours=7))
+    assert verdict["declared_match"] is True
+    assert verdict["scope"] == "exact"
+    assert verdict["anchored"] is False
+    # Historical slot refuses prefix growth.
+    verdict = verify_index_anchor(
+        grown, before, role="before",
+        now=NOW + timedelta(hours=7))
+    assert verdict["declared_match"] is False
+    assert "index_anchor_mismatch" in verdict["findings"]
+    # Legacy /1 in a per-role slot: named blocked.
+    legacy = build_index_anchor(
+        index, anchored_at=NOW + timedelta(hours=6),
+        now=NOW + timedelta(hours=7))
+    assert legacy["schema"].endswith("/1")
+    verdict = verify_index_anchor(
+        index, legacy, role="before",
+        now=NOW + timedelta(hours=7))
+    assert verdict["declared_match"] is False
+    assert "index_anchor_role_unbound_legacy_not_actionable" \
+        in verdict["findings"]
+    # /1 current still declares, remint owed by name.
+    audit = _audit(bundles, index, index_anchor=legacy)
+    assert audit["index_anchor"]["declared_match"] is True
+    assert "external_anchor_remint_v2_owed" in audit["owed"]
+
+
+def test_prev_chain_link_presentation_and_fork():
+    from goldenswing.execution.terminal_snapshot_archive import (
+        verify_anchor_chain)
+    bundles, index = _archive()
+    grown_bundles, grown = _archive(extra=1)
+    first = build_index_anchor(
+        index, anchored_at=NOW + timedelta(hours=6),
+        role="current", schema_v2=True,
+        now=NOW + timedelta(hours=7))
+    second = build_index_anchor(
+        grown, anchored_at=NOW + timedelta(hours=6, minutes=30),
+        role="current", prev_anchor=first,
+        now=NOW + timedelta(hours=7))
+    assert second["prev_anchor_hash"] == first["anchor_hash"]
+    # Bound prev without predecessor presented: blocked.
+    verdict = verify_index_anchor(
+        grown, second, role="current",
+        now=NOW + timedelta(hours=7))
+    assert verdict["declared_match"] is False
+    assert verdict["chain_status"] == "unbound"
+    assert "index_anchor_prev_presentation_owed" \
+        in verdict["findings"]
+    verdict = verify_index_anchor(
+        grown, second, role="current", prev_anchor=first,
+        now=NOW + timedelta(hours=7))
+    assert verdict["declared_match"] is True
+    assert verdict["chain_status"] == "verified"
+    assert verdict["anchored"] is False
+    chain = verify_anchor_chain(
+        [first, second], role="current",
+        now=NOW + timedelta(hours=7))
+    assert chain["declared_match"] is True
+    assert chain["anchored"] is False
+    assert chain["chain_length"] == 2
+    # Fork: two successors binding the same prev.
+    fork = build_index_anchor(
+        grown, anchored_at=NOW + timedelta(hours=6, minutes=45),
+        role="current", prev_anchor=first,
+        anchor_source="git", now=NOW + timedelta(hours=7))
+    chain = verify_anchor_chain(
+        [first, second, fork], role="current",
+        now=NOW + timedelta(hours=7))
+    assert chain["declared_match"] is False
+    assert any("anchor_chain_fork" in f
+               or "anchor_chain_link_break" in f
+               for f in chain["findings"])
+    # Same-index replay successor refused at mint.
+    with pytest.raises(ValueError):
+        build_index_anchor(
+            index, anchored_at=NOW + timedelta(hours=6, minutes=10),
+            role="current", prev_anchor=first,
+            now=NOW + timedelta(hours=7))
+    # Cross-role prev refused.
+    with pytest.raises(ValueError):
+        build_index_anchor(
+            grown, anchored_at=NOW + timedelta(hours=6, minutes=30),
+            role="before", prev_anchor=first,
+            now=NOW + timedelta(hours=7))
+
+
+def test_anchor_cli_role_required_and_chain(tmp_path):
+    bundles, index = _archive()
+    index_path = tmp_path / "index.json"
+    index_path.write_text(json.dumps(index))
+    anchor_path = tmp_path / "anchor.json"
+    env = dict(os.environ, GS_TERMINAL_IDENTITY_KEY=KEY)
+    no_role = subprocess.run(
+        [sys.executable, "scripts/terminal_index_anchor.py",
+         "mint", "--index", str(index_path),
+         "--anchored-at",
+         (NOW + timedelta(hours=6)).isoformat(),
+         "--out", str(anchor_path)],
+        cwd=ROOT, capture_output=True, text=True, env=env)
+    assert no_role.returncode == 2
+    mint = subprocess.run(
+        [sys.executable, "scripts/terminal_index_anchor.py",
+         "mint", "--index", str(index_path),
+         "--role", "before", "--anchor-source", "git",
+         "--anchored-at",
+         (NOW + timedelta(hours=6)).isoformat(),
+         "--out", str(anchor_path)],
+        cwd=ROOT, capture_output=True, text=True, env=env)
+    assert mint.returncode == 0, mint.stderr
+    record = json.loads(anchor_path.read_text())
+    assert record["role"] == "before"
+    assert record["schema"].endswith("/2")
+    wrong = subprocess.run(
+        [sys.executable, "scripts/terminal_index_anchor.py",
+         "verify", "--index", str(index_path),
+         "--role", "current",
+         "--anchor", str(anchor_path)],
+        cwd=ROOT, capture_output=True, text=True, env=env)
+    assert wrong.returncode == 3
+    assert "index_anchor_role_mismatch" in wrong.stdout
+    chain = subprocess.run(
+        [sys.executable, "scripts/terminal_index_anchor.py",
+         "chain", "--role", "before",
+         "--anchor", str(anchor_path)],
+        cwd=ROOT, capture_output=True, text=True, env=env)
+    assert chain.returncode == 0, chain.stderr
+    assert json.loads(chain.stdout)["anchored"] is False
+
+
+def test_watch_anchor_summary_and_regression():
+    import hashlib
+    from goldenswing.execution.\
+        terminal_health_alert_delivery import (
+            normalize_delivery_policy)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch import (
+            _sanitize_finding, watch_health_alert_delivery)
+    assert _sanitize_finding(
+        "alert_verify:current_verify:archive:"
+        "index_anchor_role_mismatch") == \
+        "index_anchor_role_mismatch"
+    assert _sanitize_finding(
+        "before:index_anchor_mismatch") == \
+        "index_anchor_mismatch"
+
+    def receipt(at, anchors, findings=()):
+        body = {
+            "schema":
+                "goldenswing-terminal-health-alert-delivery/1",
+            "status": "blocked" if findings else "complete",
+            "ok": not findings,
+            "audited_at": at.isoformat(),
+            "policy": normalize_delivery_policy(),
+            "identity_key_present": False,
+            "identity_key_id": None,
+            "alert": {"action": "notify_owner",
+                      "severity": "warning",
+                      "escalation_level": 1,
+                      "fingerprint": "a" * 64,
+                      "alert_hash": "b" * 64,
+                      "index_anchors": anchors},
+            "delivery": {"state": "not_required",
+                         "required": False,
+                         "delivery_proven": False,
+                         "trust":
+                             "hash_bound_declared_not_proven",
+                         "record_count": 0,
+                         "valid_record_count": 0,
+                         "fixture_record_count": 0,
+                         "delivered_count": 0,
+                         "accepted_count": 0,
+                         "failed_count": 0,
+                         "entries": []},
+            "acknowledgement": {"present": False,
+                                "active": False,
+                                "expired": False,
+                                "condition_fixed": False,
+                                "ack_is_not_fixed": True},
+            "reasons": [], "findings": list(findings),
+            "inconsistent_findings": [],
+            "blocked_findings": list(findings),
+            "warnings": [], "owed": [],
+            "deleted": False, "sent": False,
+            "external_send": False,
+            "execution": {"deleted": False,
+                          "executed": False,
+                          "sent": False,
+                          "external_send": False},
+            "claim_scope":
+                "consistency_only_not_capture_authenticity",
+            "capture_authenticity_proven": False,
+            "honesty_bound": "consistency only",
+            "live_allowed": False,
+            "promotion_authorized": False,
+        }
+        body["delivery_audit_hash"] = hashlib.sha256(
+            json.dumps(body, sort_keys=True,
+                       separators=(",", ":")).encode()
+        ).hexdigest()
+        return body
+
+    exact = {"current": {"anchored": False,
+                         "declared_match": True,
+                         "scope": "exact",
+                         "chain_status": "genesis"}}
+    prefix = {"current": {"anchored": False,
+                          "declared_match": True,
+                          "scope": "prefix",
+                          "chain_status": "genesis"}}
+    previous = receipt(NOW, exact)
+    current = receipt(NOW + timedelta(hours=1), prefix)
+    watch = watch_health_alert_delivery(
+        current, previous, now=NOW + timedelta(hours=2))
+    assert watch["current"]["index_anchors"] == prefix
+    assert "new_finding" in watch["events"], watch
+    assert any(r.startswith("index_anchor_regression")
+               for r in watch["reasons"])
+    assert watch["live_allowed"] is False
+    # Forged anchored=true summary is inconsistent.
+    forged = receipt(NOW + timedelta(hours=1), {
+        "current": {"anchored": True,
+                    "declared_match": True,
+                    "scope": "exact",
+                    "chain_status": "genesis"}})
+    watch = watch_health_alert_delivery(
+        forged, None, now=NOW + timedelta(hours=2))
+    assert watch["status"] == "inconsistent", watch
+    assert any("index_anchors_invalid" in f
+               for f in watch["findings"])

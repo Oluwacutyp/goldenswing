@@ -80,6 +80,16 @@ from goldenswing.execution.terminal_snapshot_runbook import (
 SCHEMA = "goldenswing-terminal-snapshot-archive-audit/1"
 INDEX_SCHEMA = "goldenswing-terminal-snapshot-archive-index/1"
 ANCHOR_SCHEMA = "goldenswing-terminal-index-anchor/1"
+ANCHOR_SCHEMA_V2 = "goldenswing-terminal-index-anchor/2"
+# Closed index-role vocabulary. ``current`` is the live
+# archive index; ``before`` the pre-prune index a retention
+# plan was made against; ``audit`` the index as it stood
+# when a retention audit ran; ``retention`` the rebuilt
+# post-prune index a retention audit verifies. A /2 anchor
+# binds its role so a before/audit/retention anchor can
+# never be presented as the current anchor (or vice versa)
+# and silently discharge the wrong owed.
+ANCHOR_ROLES = {"current", "before", "audit", "retention"}
 ANCHOR_SOURCES = {"operator_record", "git",
                   "timestamp_service", "email", "chat",
                   "other_external"}
@@ -89,6 +99,7 @@ _ANCHOR_KEYS = {
     "anchor_source", "honesty_bound", "anchor_hash",
     "live_allowed", "promotion_authorized", "sent",
     "external_send", "deleted"}
+_ANCHOR_KEYS_V2 = _ANCHOR_KEYS | {"role", "prev_anchor_hash"}
 _ANCHOR_HONESTY = (
     "Anchor record binds index_hash/head/entry_count/"
     "index_created_at for recording somewhere the "
@@ -97,6 +108,18 @@ _ANCHOR_HONESTY = (
     "kept; externality is operator-asserted when the "
     "record or its index_hash is presented from that "
     "external place. Capture authenticity unproven.")
+_ANCHOR_HONESTY_V2 = (
+    "Anchor record binds role/index_hash/head/entry_count/"
+    "index_created_at/prev_anchor_hash for recording "
+    "somewhere the archive writer cannot rewrite. The "
+    "record itself is unkeyed and proves nothing about "
+    "where it was kept; externality is operator-asserted "
+    "when the record or its index_hash is presented from "
+    "that external place. prev_anchor_hash chains this "
+    "anchor to the previous anchor of the same role; a "
+    "fork or omission in that chain is detectable only "
+    "against the externally kept sequence. Capture "
+    "authenticity unproven.")
 MAX_ARCHIVE_BUNDLES = 1000
 MAX_DEMO_AGE_SECONDS = 7 * 86400
 MAX_POLICY_SECONDS = 158112000  # 5 leap years; bounds never overflow
@@ -1066,90 +1089,49 @@ def verified_index_entries(index, *, now=None):
     return entries
 
 
-def build_index_anchor(index, *, anchored_at=None,
-                       anchor_source="operator_record",
-                       now=None) -> dict:
-    """Anchor record for recording an index externally.
+def _anchor_record_findings(anchor, *, now):
+    """Shape/hash/vocab findings for one anchor record.
 
-    The record binds index_hash/head/entry_count/
-    index_created_at so the operator can publish or file
-    it somewhere the archive writer cannot rewrite (git,
-    timestamp service, email, chat, operator record).
-    Minting refuses an unverifiable index, an unknown
-    source, and an anchored_at before the index existed
-    or in the future. The record is unkeyed: kept beside
-    the archive it proves nothing; presented from the
-    external place it makes omission/backdating of the
-    anchored prefix detectable.
-    """
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        raise ValueError("now must be timezone-aware")
-    anchored_at = anchored_at or now
-    if anchored_at.tzinfo is None:
-        raise ValueError("anchored_at must be timezone-aware")
-    if anchor_source not in ANCHOR_SOURCES:
-        raise ValueError("anchor_source_outside_closed_vocab")
-    entries = verified_index_entries(index, now=now)
-    created = _parse_time(index.get("created_at"))
-    if created is None or anchored_at < created:
-        raise ValueError("anchor_before_index_created")
-    if (anchored_at - now).total_seconds() > 60:
-        raise ValueError("anchor_in_future")
-    if not entries:
-        raise ValueError("anchor_empty_index_refused")
-    anchor = {
-        "schema": ANCHOR_SCHEMA,
-        "index_hash": index["index_hash"],
-        "head_entry_hash": index["head_entry_hash"],
-        "entry_count": index["entry_count"],
-        "index_created_at": index["created_at"],
-        "anchored_at": _iso(anchored_at),
-        "anchor_source": anchor_source,
-        "honesty_bound": _ANCHOR_HONESTY,
-        "live_allowed": False,
-        "promotion_authorized": False,
-        "sent": False,
-        "external_send": False,
-        "deleted": False,
-    }
-    anchor["anchor_hash"] = _hash(anchor)
-    return anchor
-
-
-def verify_index_anchor(index, anchor, *, now=None) -> dict:
-    """Judge an anchor record against a presented index.
-
-    ``scope`` is ``exact`` (presented index is the
-    anchored index), ``prefix`` (presented index grew
-    append-only past the anchored head; omission inside
-    the anchored prefix is detectable, entries after it
-    are unanchored), or ``none`` with named findings.
-    Externality of storage is operator-asserted by
-    presentation, never proven here.
-    """
-    now = now or datetime.now(timezone.utc)
-    result = {"anchored": False, "declared_match": False,
-              "externality": "declared_not_proven",
-              "scope": "none",
-              "anchored_entry_count": None,
-              "anchored_through_sequence": None,
-              "anchor_source": None, "anchored_at": None,
-              "findings": []}
-    findings = result["findings"]
+    Judges the record alone (no index): closed keys per
+    schema, honesty bound, false flags, anchor_hash,
+    field shapes, role/prev shapes on /2, times. Returns
+    (findings, anchored_at, index_created)."""
+    findings = []
     if not isinstance(anchor, dict):
-        findings.append("index_anchor_not_object")
-        return result
+        return ["index_anchor_not_object"], None, None
     scan: list[str] = []
     _scan_index(anchor, "anchor", 0, [0], scan)
     findings += [f.replace("index", "anchor", 1)
                  for f in scan]
-    if set(anchor) != _ANCHOR_KEYS:
-        findings.append("index_anchor_keys_mismatch")
-    if anchor.get("schema") != ANCHOR_SCHEMA:
+    schema = anchor.get("schema")
+    if schema == ANCHOR_SCHEMA:
+        if set(anchor) != _ANCHOR_KEYS:
+            findings.append("index_anchor_keys_mismatch")
+        if anchor.get("honesty_bound") != _ANCHOR_HONESTY:
+            findings.append(
+                "index_anchor_honesty_bound_mismatch")
+    elif schema == ANCHOR_SCHEMA_V2:
+        if set(anchor) != _ANCHOR_KEYS_V2:
+            findings.append("index_anchor_keys_mismatch")
+        if anchor.get("honesty_bound") != _ANCHOR_HONESTY_V2:
+            findings.append(
+                "index_anchor_honesty_bound_mismatch")
+        if anchor.get("role") not in ANCHOR_ROLES:
+            findings.append(
+                "index_anchor_role_outside_closed_vocab")
+        prev_hash = anchor.get("prev_anchor_hash")
+        if prev_hash is not None and not (
+                isinstance(prev_hash, str)
+                and _HEX64.match(prev_hash)):
+            findings.append(
+                "index_anchor_prev_anchor_hash_malformed")
+        if prev_hash is not None and prev_hash == \
+                anchor.get("anchor_hash"):
+            findings.append("index_anchor_prev_is_self")
+    else:
         findings.append("index_anchor_schema_mismatch")
-    if anchor.get("honesty_bound") != _ANCHOR_HONESTY:
-        findings.append("index_anchor_honesty_bound_mismatch")
+        if set(anchor) not in (_ANCHOR_KEYS, _ANCHOR_KEYS_V2):
+            findings.append("index_anchor_keys_mismatch")
     for flag in _FALSE_FLAGS:
         if anchor.get(flag) is not False:
             findings.append(f"index_anchor_{flag}_claimed")
@@ -1167,7 +1149,6 @@ def verify_index_anchor(index, anchor, *, now=None) -> dict:
     if isinstance(count, bool) or not isinstance(count, int) \
             or not 1 <= count <= MAX_ARCHIVE_BUNDLES:
         findings.append("index_anchor_entry_count_malformed")
-        count = None
     if anchor.get("anchor_source") not in ANCHOR_SOURCES:
         findings.append(
             "index_anchor_source_outside_closed_vocab")
@@ -1175,16 +1156,282 @@ def verify_index_anchor(index, anchor, *, now=None) -> dict:
     index_created = _parse_time(anchor.get("index_created_at"))
     if anchored_at is None:
         findings.append("index_anchor_anchored_at_invalid")
+    elif anchor.get("anchored_at") != _iso(anchored_at):
+        findings.append("index_anchor_anchored_at_noncanonical")
     elif (anchored_at - now).total_seconds() > 60:
         findings.append("index_anchor_in_future")
     if index_created is None:
         findings.append("index_anchor_index_created_at_invalid")
+    elif anchor.get("index_created_at") != _iso(index_created):
+        findings.append(
+            "index_anchor_index_created_at_noncanonical")
     elif anchored_at is not None \
             and anchored_at < index_created:
         findings.append("index_anchor_before_index_created")
-    if findings:
+    return sorted(set(findings)), anchored_at, index_created
+
+
+def build_index_anchor(index, *, anchored_at=None,
+                       anchor_source="operator_record",
+                       role="current", prev_anchor=None,
+                       prev_anchor_hash=None,
+                       schema_v2=False,
+                       now=None) -> dict:
+    """Anchor record for recording an index externally.
+
+    The record binds index_hash/head/entry_count/
+    index_created_at so the operator can publish or file
+    it somewhere the archive writer cannot rewrite (git,
+    timestamp service, email, chat, operator record).
+    Minting refuses an unverifiable index, an unknown
+    source, and an anchored_at before the index existed
+    or in the future. The record is unkeyed: kept beside
+    the archive it proves nothing; presented from the
+    external place it makes omission/backdating of the
+    anchored prefix detectable.
+
+    ``role`` names which index this anchors (current /
+    before / audit / retention). The default current
+    role with no predecessor mints the legacy /1 record
+    byte-identically; any other role, or a predecessor,
+    mints /2 binding role + ``prev_anchor_hash`` (the
+    previous same-role anchor's hash, or None for the
+    genesis anchor of that role). ``prev_anchor`` is the
+    predecessor record itself: it is shape/hash judged,
+    must carry the same role (a /1 predecessor is the
+    current role by definition), must not postdate this
+    anchor, and must not anchor this same index state
+    again -- re-anchoring an unchanged index is a replay,
+    not a chain link. ``prev_anchor_hash`` alone binds a
+    predecessor hash the operator kept externally; when
+    both are supplied they must agree.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    anchored_at = anchored_at or now
+    if anchored_at.tzinfo is None:
+        raise ValueError("anchored_at must be timezone-aware")
+    if anchor_source not in ANCHOR_SOURCES:
+        raise ValueError("anchor_source_outside_closed_vocab")
+    if role not in ANCHOR_ROLES:
+        raise ValueError("anchor_role_outside_closed_vocab")
+    if prev_anchor_hash is not None and not (
+            isinstance(prev_anchor_hash, str)
+            and _HEX64.match(prev_anchor_hash)):
+        raise ValueError("prev_anchor_hash_malformed")
+    entries = verified_index_entries(index, now=now)
+    created = _parse_time(index.get("created_at"))
+    if created is None or anchored_at < created:
+        raise ValueError("anchor_before_index_created")
+    if (anchored_at - now).total_seconds() > 60:
+        raise ValueError("anchor_in_future")
+    if not entries:
+        raise ValueError("anchor_empty_index_refused")
+    if prev_anchor is not None:
+        prev_findings, prev_anchored_at, _ = \
+            _anchor_record_findings(prev_anchor, now=now)
+        if prev_findings:
+            raise ValueError(
+                "prev_anchor_invalid:" + ",".join(prev_findings))
+        prev_role = prev_anchor.get("role", "current") \
+            if prev_anchor.get("schema") == ANCHOR_SCHEMA_V2 \
+            else "current"
+        if prev_role != role:
+            raise ValueError("prev_anchor_role_mismatch")
+        if prev_anchored_at is None \
+                or prev_anchored_at > anchored_at:
+            raise ValueError("prev_anchor_after_anchor")
+        if prev_anchor.get("index_hash") == index["index_hash"] \
+                and prev_anchor.get("head_entry_hash") \
+                == index["head_entry_hash"] \
+                and prev_anchor.get("entry_count") \
+                == index["entry_count"]:
+            raise ValueError("prev_anchor_same_index_replay")
+        if prev_anchor_hash is not None and prev_anchor_hash \
+                != prev_anchor["anchor_hash"]:
+            raise ValueError("prev_anchor_hash_disagreement")
+        # Lineage monotonicity: outside the retention
+        # rebuild (a pruned index legitimately shrinks and
+        # breaks prefix), a successor anchors an append-only
+        # growth of the predecessor's index -- a divergent
+        # fork omitting a bundle breaks the prefix head.
+        if role != "retention":
+            if index["entry_count"] \
+                    < prev_anchor["entry_count"]:
+                raise ValueError(
+                    "prev_anchor_entry_count_regresses")
+            if entries[prev_anchor["entry_count"] - 1][
+                    "entry_hash"] \
+                    != prev_anchor["head_entry_hash"]:
+                raise ValueError(
+                    "prev_anchor_not_prefix_of_index")
+        prev_created = _parse_time(
+            prev_anchor.get("index_created_at"))
+        if prev_created is not None and created < prev_created:
+            raise ValueError(
+                "prev_anchor_index_created_regresses")
+        prev_anchor_hash = prev_anchor["anchor_hash"]
+    anchor = {
+        "schema": ANCHOR_SCHEMA,
+        "index_hash": index["index_hash"],
+        "head_entry_hash": index["head_entry_hash"],
+        "entry_count": index["entry_count"],
+        "index_created_at": index["created_at"],
+        "anchored_at": _iso(anchored_at),
+        "anchor_source": anchor_source,
+        "honesty_bound": _ANCHOR_HONESTY,
+        "live_allowed": False,
+        "promotion_authorized": False,
+        "sent": False,
+        "external_send": False,
+        "deleted": False,
+    }
+    if schema_v2 or role != "current" \
+            or prev_anchor_hash is not None \
+            or prev_anchor is not None:
+        anchor["schema"] = ANCHOR_SCHEMA_V2
+        anchor["honesty_bound"] = _ANCHOR_HONESTY_V2
+        anchor["role"] = role
+        anchor["prev_anchor_hash"] = prev_anchor_hash
+    anchor["anchor_hash"] = _hash(anchor)
+    if prev_anchor_hash is not None and prev_anchor_hash \
+            == anchor["anchor_hash"]:
+        raise ValueError("prev_anchor_is_self")
+    return anchor
+
+
+def verify_index_anchor(index, anchor, *, now=None,
+                        role="current", prev_anchor=None,
+                        expected_prev_anchor_hash=None) -> dict:
+    """Judge an anchor record against a presented index.
+
+    ``scope`` is ``exact`` (presented index is the
+    anchored index), ``prefix`` (presented index grew
+    append-only past the anchored head; omission inside
+    the anchored prefix is detectable, entries after it
+    are unanchored), or ``none`` with named findings.
+    Externality of storage is operator-asserted by
+    presentation, never proven here.
+
+    ``role`` is the role the caller is judging (default
+    current). A /2 anchor for another role mismatches by
+    name; a legacy /1 anchor carries no role, so it is
+    actionable only for the current role -- presented
+    for before/audit/retention it blocks as role-unbound
+    legacy (re-mint /2 owed), never silently discharges
+    a per-role owed. ``chain_status`` is ``genesis``
+    (no predecessor bound), ``verified`` (predecessor
+    record presented and agrees: hash, same role, not
+    after this anchor, not the same index state), or
+    ``unbound`` (a prev_anchor_hash is bound but no
+    predecessor was presented -- the chain link is owed
+    presentation, named, never claimed verified). A
+    presented predecessor that disagrees, or an
+    ``expected_prev_anchor_hash`` that disagrees, is a
+    finding and no declared match.
+    """
+    now = now or datetime.now(timezone.utc)
+    if role not in ANCHOR_ROLES:
+        raise ValueError("anchor_role_outside_closed_vocab")
+    result = {"anchored": False, "declared_match": False,
+              "externality": "declared_not_proven",
+              "scope": "none", "role": role,
+              "anchor_role": None,
+              "prev_anchor_hash": None,
+              "chain_status": "none",
+              "anchored_entry_count": None,
+              "anchored_through_sequence": None,
+              "anchor_source": None, "anchored_at": None,
+              "findings": []}
+    findings, anchored_at, _created = \
+        _anchor_record_findings(anchor, now=now)
+    findings = list(findings)
+    if not isinstance(anchor, dict):
         result["findings"] = sorted(set(findings))
         return result
+    is_v2 = anchor.get("schema") == ANCHOR_SCHEMA_V2
+    anchor_role = anchor.get("role") if is_v2 else "current"
+    result["anchor_role"] = anchor_role \
+        if anchor_role in ANCHOR_ROLES else None
+    result["prev_anchor_hash"] = anchor.get(
+        "prev_anchor_hash") if is_v2 else None
+    if not is_v2 and role != "current":
+        findings.append(
+            "index_anchor_role_unbound_legacy_not_actionable")
+    elif is_v2 and anchor_role in ANCHOR_ROLES \
+            and anchor_role != role:
+        findings.append("index_anchor_role_mismatch")
+    # Chain link judgement.
+    bound_prev = anchor.get("prev_anchor_hash") if is_v2 \
+        else None
+    if expected_prev_anchor_hash is not None:
+        if not isinstance(expected_prev_anchor_hash, str) \
+                or not _HEX64.match(expected_prev_anchor_hash):
+            findings.append(
+                "index_anchor_prev_anchor_hash_malformed")
+        elif bound_prev != expected_prev_anchor_hash:
+            findings.append("index_anchor_prev_disagreement")
+    if prev_anchor is not None:
+        prev_findings, prev_anchored_at, _ = \
+            _anchor_record_findings(prev_anchor, now=now)
+        if prev_findings:
+            findings.append("index_anchor_prev_invalid")
+        prev_role = prev_anchor.get("role") \
+            if isinstance(prev_anchor, dict) and \
+            prev_anchor.get("schema") == ANCHOR_SCHEMA_V2 \
+            else "current"
+        if prev_role != role:
+            findings.append("index_anchor_prev_role_mismatch")
+        if not isinstance(prev_anchor, dict) \
+                or prev_anchor.get("anchor_hash") != bound_prev:
+            findings.append("index_anchor_prev_disagreement")
+        if prev_anchored_at is not None \
+                and anchored_at is not None \
+                and prev_anchored_at > anchored_at:
+            findings.append("index_anchor_prev_after_anchor")
+        if isinstance(prev_anchor, dict) \
+                and prev_anchor.get("index_hash") \
+                == anchor.get("index_hash") \
+                and prev_anchor.get("head_entry_hash") \
+                == anchor.get("head_entry_hash") \
+                and prev_anchor.get("entry_count") \
+                == anchor.get("entry_count"):
+            findings.append("index_anchor_prev_same_index_replay")
+        if isinstance(prev_anchor, dict) \
+                and isinstance(prev_anchor.get("entry_count"), int) \
+                and isinstance(anchor.get("entry_count"), int) \
+                and role != "retention" \
+                and anchor["entry_count"] \
+                < prev_anchor["entry_count"]:
+            findings.append(
+                "index_anchor_prev_entry_count_regresses")
+        _prev_created = _parse_time(
+            prev_anchor.get("index_created_at")) \
+            if isinstance(prev_anchor, dict) else None
+        _created = _parse_time(anchor.get("index_created_at"))
+        if _prev_created is not None and _created is not None \
+                and _created < _prev_created:
+            findings.append(
+                "index_anchor_prev_index_created_regresses")
+        result["chain_status"] = "verified" \
+            if not findings else "none"
+    elif bound_prev is not None:
+        # A bound prev hash with no predecessor record
+        # presented proves no chain link: blocked by
+        # name, never a declared match on hash alone.
+        findings.append(
+            "index_anchor_prev_presentation_owed")
+        result["chain_status"] = "unbound"
+    else:
+        result["chain_status"] = "genesis"
+    if findings:
+        result["chain_status"] = "none" \
+            if result["chain_status"] == "verified" \
+            else result["chain_status"]
+        result["findings"] = sorted(set(findings))
+        return result
+    count = anchor["entry_count"]
     try:
         entries = verified_index_entries(index, now=now)
     except (ValueError, TypeError):
@@ -1197,9 +1444,24 @@ def verify_index_anchor(index, anchor, *, now=None) -> dict:
         and index.get("entry_count") == count \
         and index.get("created_at") \
         == anchor["index_created_at"]
-    prefix = len(entries) >= count \
+    # Prefix scope is current-role only, and only for a
+    # genuinely grown index: an equal-count non-exact
+    # index (rebuilt/relabelled, same head) mismatches,
+    # and a historical before/audit/retention anchor
+    # judges its exact index or nothing.
+    prefix = role == "current" and len(entries) > count \
         and entries[count - 1]["entry_hash"] \
         == anchor["head_entry_hash"]
+    if prev_anchor is not None and role != "retention" \
+            and isinstance(prev_anchor, dict) \
+            and isinstance(prev_anchor.get("entry_count"), int) \
+            and 1 <= prev_anchor["entry_count"] <= len(entries) \
+            and entries[prev_anchor["entry_count"] - 1][
+                "entry_hash"] \
+            != prev_anchor.get("head_entry_hash"):
+        findings.append("index_anchor_prev_not_prefix_of_index")
+        result["findings"] = sorted(set(findings))
+        return result
     if not exact and not prefix:
         findings.append("index_anchor_mismatch")
         result["findings"] = sorted(set(findings))
@@ -1221,6 +1483,274 @@ def verify_index_anchor(index, anchor, *, now=None) -> dict:
         "findings": [],
     })
     return result
+
+
+def verify_anchor_chain(anchors, *, role="current",
+                        now=None) -> dict:
+    """Judge an ordered same-role anchor sequence.
+
+    The chain the operator kept externally, presented in
+    order: genesis first (prev_anchor_hash None; a legacy
+    /1 record may open only the current-role chain),
+    every later anchor binding its predecessor's hash,
+    anchored_at non-decreasing, no duplicate anchor, no
+    fork (two anchors binding the same predecessor), no
+    same-index replay link. Fork/omission against the
+    *kept* sequence stays operator-asserted -- this
+    proves the presented sequence is one coherent chain,
+    never that it is the whole kept sequence.
+    """
+    now = now or datetime.now(timezone.utc)
+    if role not in ANCHOR_ROLES:
+        raise ValueError("anchor_role_outside_closed_vocab")
+    result = {"anchored": False, "declared_match": False,
+              "externality": "declared_not_proven",
+              "role": role, "chain_length": 0,
+              "head_anchor_hash": None,
+              "genesis_anchor_hash": None, "findings": []}
+    findings = result["findings"]
+    if not isinstance(anchors, (list, tuple)) or not anchors:
+        findings.append("anchor_chain_empty")
+        return result
+    if len(anchors) > MAX_ARCHIVE_BUNDLES:
+        findings.append("anchor_chain_too_large")
+        return result
+    seen_hashes = set()
+    seen_prevs = set()
+    prev = None
+    prev_anchored_at = None
+    for position, anchor in enumerate(anchors):
+        record_findings, anchored_at, _ = \
+            _anchor_record_findings(anchor, now=now)
+        findings += [f"anchor_{position}:{f}"
+                     for f in record_findings]
+        if not isinstance(anchor, dict):
+            continue
+        is_v2 = anchor.get("schema") == ANCHOR_SCHEMA_V2
+        anchor_role = anchor.get("role") if is_v2 \
+            else "current"
+        if not is_v2 and role != "current":
+            findings.append(
+                f"anchor_{position}:index_anchor_role_"
+                "unbound_legacy_not_actionable")
+        elif anchor_role != role:
+            findings.append(
+                f"anchor_{position}:index_anchor_role_mismatch")
+        bound_prev = anchor.get("prev_anchor_hash") \
+            if is_v2 else None
+        if position == 0:
+            if bound_prev is not None:
+                findings.append(
+                    "anchor_chain_genesis_prev_bound")
+        else:
+            if bound_prev != prev.get("anchor_hash"):
+                findings.append(
+                    f"anchor_{position}:anchor_chain_link_break")
+            if bound_prev in seen_prevs:
+                findings.append(
+                    f"anchor_{position}:anchor_chain_fork")
+            if prev_anchored_at is not None \
+                    and anchored_at is not None \
+                    and anchored_at < prev_anchored_at:
+                findings.append(
+                    f"anchor_{position}:anchor_chain_"
+                    "anchored_at_regresses")
+            if anchor.get("index_hash") \
+                    == prev.get("index_hash") \
+                    and anchor.get("head_entry_hash") \
+                    == prev.get("head_entry_hash") \
+                    and anchor.get("entry_count") \
+                    == prev.get("entry_count"):
+                findings.append(
+                    f"anchor_{position}:anchor_chain_"
+                    "same_index_replay")
+        if bound_prev is not None:
+            seen_prevs.add(bound_prev)
+        anchor_hash = anchor.get("anchor_hash")
+        if isinstance(anchor_hash, str):
+            if anchor_hash in seen_hashes:
+                findings.append(
+                    f"anchor_{position}:anchor_chain_duplicate")
+            seen_hashes.add(anchor_hash)
+        prev = anchor
+        prev_anchored_at = anchored_at
+    result["chain_length"] = len(anchors)
+    if isinstance(anchors[0], dict):
+        result["genesis_anchor_hash"] = \
+            anchors[0].get("anchor_hash")
+    if isinstance(anchors[-1], dict):
+        result["head_anchor_hash"] = \
+            anchors[-1].get("anchor_hash")
+    result["findings"] = sorted(set(findings))
+    result["declared_match"] = not result["findings"]
+    return result
+
+
+def judge_role_anchor(index, *, role="current",
+                      expected_index_hash=None,
+                      index_anchor=None, prev_index_anchor=None,
+                      now=None):
+    """Judge one role's anchor inputs against its index.
+
+    Returns (verdict, blocked_findings, owed). ``verdict``
+    is the receipt-ready summary (anchored always False:
+    declared match is not proven external keeping).
+    Supplying an anchor/expected-hash for a role whose
+    index is absent blocks by name -- an anchor input is
+    never silently dropped. A declared match owes
+    provenance (and refresh on prefix tail, chain
+    presentation on an unbound prev link); no anchor
+    input owes the external anchor for that role.
+    """
+    now = now or datetime.now(timezone.utc)
+    if role not in ANCHOR_ROLES:
+        raise ValueError("anchor_role_outside_closed_vocab")
+    verdict = {"anchored": False, "declared_match": False,
+               "externality": "none", "scope": "none",
+               "role": role, "anchor_role": None,
+               "prev_anchor_hash": None,
+               "chain_status": "none",
+               "anchored_entry_count": None,
+               "anchored_through_sequence": None,
+               "tail_unanchored_count": None,
+               "anchor_source": None, "anchored_at": None,
+               "expected_index_hash": expected_index_hash,
+               "actual_index_hash":
+                   index.get("index_hash")
+                   if isinstance(index, dict)
+                   and isinstance(index.get("index_hash"), str)
+                   else None,
+               "findings": []}
+    blocked: list[str] = []
+    owed: list[str] = []
+    supplied = expected_index_hash is not None \
+        or index_anchor is not None \
+        or prev_index_anchor is not None
+    if not supplied:
+        if index is not None:
+            owed.append(
+                "external_index_anchor_owed"
+                if role == "current" else
+                f"external_{role}_index_anchor_owed")
+        verdict["externality"] = "none"
+        return verdict, blocked, owed
+    if index is None:
+        blocked.append(
+            "index_anchor_without_index"
+            if role == "current" else
+            f"{role}_index_anchor_without_index")
+        verdict["findings"] = list(blocked)
+        return verdict, blocked, owed
+    if expected_index_hash is not None and (
+            not isinstance(expected_index_hash, str)
+            or not _HEX64.match(expected_index_hash)):
+        blocked.append(
+            "index_anchor_malformed"
+            if role == "current" else
+            f"{role}_index_anchor_malformed")
+        verdict["findings"] = list(blocked)
+        return verdict, blocked, owed
+    if index_anchor is not None:
+        anchor_verdict = verify_index_anchor(
+            index, index_anchor, now=now, role=role,
+            prev_anchor=prev_index_anchor)
+        verdict.update({
+            k: anchor_verdict[k] for k in (
+                "declared_match", "externality", "scope",
+                "anchor_role", "prev_anchor_hash",
+                "chain_status", "anchored_entry_count",
+                "anchored_through_sequence", "anchor_source",
+                "anchored_at", "findings")})
+        if expected_index_hash is not None and (
+                not isinstance(index_anchor, dict)
+                or index_anchor.get("index_hash")
+                != expected_index_hash):
+            blocked.append(
+                "index_anchor_disagreement"
+                if role == "current" else
+                f"{role}_index_anchor_disagreement")
+            verdict["declared_match"] = False
+            verdict["scope"] = "none"
+        elif not anchor_verdict["declared_match"]:
+            blocked += [
+                f if role == "current" else f"{role}:{f}"
+                for f in anchor_verdict["findings"]] or [
+                "index_anchor_mismatch"
+                if role == "current" else
+                f"{role}_index_anchor_mismatch"]
+    elif prev_index_anchor is not None:
+        # A predecessor presented without its anchor: the
+        # chain input is never silently dropped.
+        blocked.append(
+            "index_anchor_prev_without_anchor"
+            if role == "current" else
+            f"{role}_index_anchor_prev_without_anchor")
+        verdict["findings"] = list(blocked)
+        return verdict, blocked, owed
+    else:
+        # Expected hash only: exact agreement or mismatch.
+        try:
+            entries = verified_index_entries(index, now=now)
+        except (ValueError, TypeError):
+            entries = None
+        if entries is None:
+            blocked.append(
+                "index_anchor_index_unverifiable"
+                if role == "current" else
+                f"{role}_index_anchor_index_unverifiable")
+        elif index.get("index_hash") != expected_index_hash:
+            blocked.append(
+                "index_anchor_mismatch"
+                if role == "current" else
+                f"{role}_index_anchor_mismatch")
+        else:
+            verdict.update({
+                "declared_match": True,
+                "externality": "declared_not_proven",
+                "scope": "exact", "anchor_role": role,
+                "chain_status": "genesis",
+                "anchored_entry_count": len(entries),
+                "anchored_through_sequence":
+                    len(entries) - 1 if entries else None,
+                "anchor_source": "operator_record"
+                if role == "current"
+                else "declared_hash_only"})
+    if verdict["declared_match"]:
+        entry_count = index.get("entry_count") \
+            if isinstance(index, dict) else None
+        if isinstance(entry_count, int) \
+                and verdict["anchored_entry_count"] is not None:
+            verdict["tail_unanchored_count"] = \
+                entry_count - verdict["anchored_entry_count"]
+        owed.append("external_anchor_provenance_owed")
+        if index_anchor is None and role != "current":
+            # Hash-only per-role input carries no role/
+            # prev/source/time binding: named weaker.
+            owed.append(
+                f"external_{role}_anchor_record_owed")
+        if isinstance(index_anchor, dict) and \
+                index_anchor.get("schema") == ANCHOR_SCHEMA:
+            owed.append("external_anchor_remint_v2_owed")
+        if verdict["scope"] == "prefix":
+            owed.append(
+                "external_index_anchor_refresh_owed"
+                if role == "current" else
+                f"external_{role}_index_anchor_refresh_owed")
+        if verdict["chain_status"] == "unbound":
+            owed.append(
+                "external_anchor_chain_presentation_owed"
+                if role == "current" else
+                f"external_{role}_anchor_chain_"
+                "presentation_owed")
+    elif index is not None and not blocked:
+        owed.append(
+            "external_index_anchor_owed"
+            if role == "current" else
+            f"external_{role}_index_anchor_owed")
+    verdict["findings"] = sorted(set(
+        verdict["findings"] + blocked)) \
+        if role == "current" else verdict["findings"]
+    return verdict, sorted(set(blocked)), sorted(set(owed))
 
 
 def _adjacency_consumer_check(proof, index, *, now):
@@ -1422,7 +1952,8 @@ def audit_archive(bundles, *, index=None, now=None,
                   max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
                   allow_demo_identity_change=False,
                   expected_index_hash=None,
-                  index_anchor=None) -> dict:
+                  index_anchor=None,
+                  prev_index_anchor=None) -> dict:
     """Audit a kept archive of terminal snapshot bundles.
 
     Read-only.  ``max_gap_seconds`` / ``max_retention_seconds``
@@ -1895,61 +2426,21 @@ def audit_archive(bundles, *, index=None, now=None,
     # proves is exact/prefix agreement, and only then is
     # the anchor owed discharged. A mismatch blocks by
     # name; it never silently degrades to unanchored.
-    anchor_verdict = {"anchored": False,
-                      "declared_match": False,
-                      "externality": "none", "scope": "none",
-                      "anchored_entry_count": None,
-                      "anchored_through_sequence": None,
-                      "anchor_source": None,
-                      "anchored_at": None, "findings": []}
-    if expected_index_hash is not None \
-            or index_anchor is not None:
-        if index is None:
-            blocked.append("index_anchor_without_index")
-        elif expected_index_hash is not None and (
-                not isinstance(expected_index_hash, str)
-                or not _HEX64.match(expected_index_hash)):
-            blocked.append("index_anchor_malformed")
-        elif index_anchor is not None:
-            anchor_verdict = verify_index_anchor(
-                index, index_anchor, now=now)
-            if expected_index_hash is not None and (
-                    not isinstance(index_anchor, dict)
-                    or index_anchor.get("index_hash")
-                    != expected_index_hash):
-                blocked.append("index_anchor_disagreement")
-                anchor_verdict = dict(
-                    anchor_verdict, declared_match=False,
-                    scope="none")
-            elif not anchor_verdict["declared_match"]:
-                blocked += anchor_verdict["findings"] or [
-                    "index_anchor_mismatch"]
-        elif index_summary.get("index_hash") \
-                != expected_index_hash:
-            blocked.append("index_anchor_mismatch")
-        elif index_inconsistent:
-            blocked.append("index_anchor_index_inconsistent")
-        else:
-            anchor_verdict = {
-                "anchored": False, "declared_match": True,
-                "externality": "declared_not_proven",
-                "scope": "exact",
-                "anchored_entry_count":
-                    index_summary.get("entry_count"),
-                "anchored_through_sequence": (
-                    index_summary["entry_count"] - 1
-                    if index_summary.get("entry_count")
-                    else None),
-                "anchor_source": "operator_record",
-                "anchored_at": None, "findings": []}
-        if anchor_verdict["declared_match"] \
-                and index_inconsistent:
-            # Anchor agreement with an index that disagrees
-            # with the bundles anchors nothing usable.
-            blocked.append("index_anchor_index_inconsistent")
-            anchor_verdict = dict(anchor_verdict,
-                                  declared_match=False,
-                                  scope="none")
+    anchor_verdict, _anchor_blocked, _anchor_owed = \
+        judge_role_anchor(
+            index, role="current",
+            expected_index_hash=expected_index_hash,
+            index_anchor=index_anchor,
+            prev_index_anchor=prev_index_anchor, now=now)
+    blocked += _anchor_blocked
+    if anchor_verdict["declared_match"] \
+            and index_inconsistent:
+        # Anchor agreement with an index that disagrees
+        # with the bundles anchors nothing usable.
+        blocked.append("index_anchor_index_inconsistent")
+        anchor_verdict = dict(anchor_verdict,
+                              declared_match=False,
+                              scope="none")
     if index is None:
         if require_index:
             blocked.append("archive_index_required_missing")
@@ -1964,10 +2455,7 @@ def audit_archive(bundles, *, index=None, now=None,
         notes.append(
             "index_anchor_declared_match_externality_"
             "not_proven:" + anchor_verdict["scope"])
-        owed.append("external_anchor_provenance_owed")
-        if anchor_verdict["scope"] == "prefix":
-            owed.append(
-                "external_index_anchor_refresh_owed")
+        owed += _anchor_owed
     else:
         owed.append("external_index_anchor_owed")
         notes.append("index_created_at_self_declared_no_anchor")
@@ -2075,7 +2563,8 @@ def audit_archive(bundles, *, index=None, now=None,
                          "re-hashed index can backdate it to "
                          "any time at/after the last capture",
             } if expected_index_hash is None
-            and index_anchor is None else {
+            and index_anchor is None
+            and prev_index_anchor is None else {
                 "anchored": False,
                 "declared_match":
                     anchor_verdict["declared_match"],
@@ -2095,6 +2584,11 @@ def audit_archive(bundles, *, index=None, now=None,
                 "anchor_source":
                     anchor_verdict["anchor_source"],
                 "anchored_at": anchor_verdict["anchored_at"],
+                "role": anchor_verdict["role"],
+                "anchor_role": anchor_verdict["anchor_role"],
+                "prev_anchor_hash":
+                    anchor_verdict["prev_anchor_hash"],
+                "chain_status": anchor_verdict["chain_status"],
                 "expected_index_hash": expected_index_hash,
                 "actual_index_hash":
                     index_summary.get("index_hash"),

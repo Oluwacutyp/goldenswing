@@ -1213,3 +1213,83 @@ def test_legacy_policy_receipt_blocked_never_tamper():
     assert verdict["status"] == "inconsistent"
     assert "receipt_policy_mismatch" in \
         verdict["inconsistent_findings"]
+
+
+def test_per_role_anchors_before_audit_retention():
+    from goldenswing.execution.terminal_snapshot_archive import (
+        build_index_anchor)
+    bundles = demo_real_middle()
+    before_index = build_archive_index(
+        bundles, created_at=NOW + timedelta(hours=4),
+        identity_key=KEY)
+    before_anchor = build_index_anchor(
+        before_index, anchored_at=NOW + timedelta(hours=5),
+        role="before", now=PLAN_NOW)
+    plan = plan_retention(
+        bundles, index=before_index, now=PLAN_NOW,
+        policy=POLICY, identity_key=KEY,
+        before_index_anchor=before_anchor)
+    assert plan["status"] == "complete", plan["findings"]
+    remaining = [bundles[0], bundles[2], bundles[3]]
+    rebuilt = build_archive_index(
+        remaining, created_at=PLAN_NOW + timedelta(hours=1),
+        identity_key=KEY)
+    audit_anchor = build_index_anchor(
+        rebuilt, anchored_at=PLAN_NOW + timedelta(hours=2),
+        role="audit", now=AUDIT_NOW)
+    retention_anchor = build_index_anchor(
+        rebuilt, anchored_at=PLAN_NOW + timedelta(hours=2),
+        role="retention", now=AUDIT_NOW)
+    audit = audit_retention(
+        plan, bundles, remaining, before_index=before_index,
+        current_index=rebuilt, now=AUDIT_NOW, identity_key=KEY,
+        before_index_anchor=before_anchor,
+        retention_index_anchor=retention_anchor)
+    assert audit["status"] == "complete", audit["findings"]
+    assert audit["index"]["index_anchors"]["before"][
+        "declared_match"] is True
+    assert audit["index"]["index_anchors"]["retention"][
+        "anchored"] is False
+    receipt = monitor_continuity(
+        remaining, index=rebuilt, retention_plan=plan,
+        retention_audit=audit, before_bundles=bundles,
+        before_index=before_index, audit_index=rebuilt,
+        now=AUDIT_NOW + HOUR, identity_key=KEY,
+        before_index_anchor=before_anchor,
+        audit_index_anchor=audit_anchor,
+        retention_index_anchor=retention_anchor)
+    anchors = receipt["archive"]["index_anchors"]
+    assert anchors["before"]["declared_match"] is True
+    assert anchors["audit"]["declared_match"] is True
+    assert anchors["retention"]["declared_match"] is True
+    assert all(v["anchored"] is False
+               for v in anchors.values()
+               if isinstance(v, dict))
+    assert "external_before_index_anchor_owed" \
+        not in receipt["owed"]
+    assert "external_audit_index_anchor_owed" \
+        not in receipt["owed"]
+    assert "external_anchor_provenance_owed" in receipt["owed"]
+    # Only-current anchor discharges only current owed.
+    current_anchor = build_index_anchor(
+        rebuilt, anchored_at=PLAN_NOW + timedelta(hours=2),
+        role="current", schema_v2=True, now=AUDIT_NOW)
+    receipt2 = monitor_continuity(
+        remaining, index=rebuilt, retention_plan=plan,
+        retention_audit=audit, before_bundles=bundles,
+        before_index=before_index, audit_index=rebuilt,
+        now=AUDIT_NOW + HOUR, identity_key=KEY,
+        index_anchor=current_anchor)
+    assert "external_before_index_anchor_owed" \
+        in receipt2["owed"]
+    assert "external_audit_index_anchor_owed" \
+        in receipt2["owed"]
+    # Same anchor object aliased across roles blocks.
+    receipt3 = monitor_continuity(
+        remaining, index=rebuilt, now=AUDIT_NOW + HOUR,
+        identity_key=KEY, index_anchor=before_anchor,
+        before_index=before_index,
+        before_index_anchor=before_anchor)
+    assert any("index_anchor_aliased_across_roles" in f
+               for f in receipt3["findings"])
+    assert receipt3["live_allowed"] is False

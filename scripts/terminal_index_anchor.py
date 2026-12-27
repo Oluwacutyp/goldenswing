@@ -2,20 +2,26 @@
 """Mint/verify an external anchor record for an archive index.
 
     python scripts/terminal_index_anchor.py mint \
-        --index archive-index.json --anchor-source git \
-        --out index-anchor.json
-    # record index-anchor.json (or its index_hash) somewhere
-    # the archive writer cannot rewrite, then later:
+        --index archive-index.json --role current \
+        --anchor-source git --out index-anchor.json
+    # record index-anchor.json somewhere the archive
+    # writer cannot rewrite, then later:
     python scripts/terminal_index_anchor.py verify \
-        --index archive-index.json --anchor index-anchor.json
+        --index archive-index.json --role current \
+        --anchor index-anchor.json
+    # chained successor: mint --prev-anchor <previous>
+    # and verify --prev-anchor <previous>; whole kept
+    # sequence: chain --role current --anchor a1 --anchor a2
 
-The record binds index_hash/head/entry_count/created_at.
-It is unkeyed and proves nothing kept beside the archive;
-externality is operator-asserted by recording it externally
-and presenting it from there. Verify scope exact|prefix:
-a grown append-only index still anchors its prefix.
-Exit 0 = minted/anchored, 3 = not anchored, 2 = usage.
-live_allowed stays false; capture authenticity unproven.
+Mint always emits the /2 record binding role +
+prev_anchor_hash (--role is required: no default role
+to confuse). Verify scope exact (before/audit/retention)
+or exact|prefix (current grown append-only). A bound
+prev link without the predecessor record presented
+blocks by name. Exit 0 = minted / declared match,
+3 = no declared match, 2 = usage. Declared match is
+never proven external keeping: anchored stays false,
+live_allowed stays false, capture authenticity unproven.
 """
 from __future__ import annotations
 
@@ -32,7 +38,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from goldenswing.execution.terminal_snapshot_archive import (  # noqa: E402
-    ANCHOR_SOURCES, build_index_anchor, verify_index_anchor)
+    ANCHOR_ROLES, ANCHOR_SOURCES, build_index_anchor,
+    verify_anchor_chain, verify_index_anchor)
 
 MAX_INPUT_BYTES = 5_000_000
 
@@ -168,6 +175,13 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="mode", required=True)
     mint = sub.add_parser("mint", allow_abbrev=False)
     mint.add_argument("--index", required=True)
+    mint.add_argument("--role", required=True,
+                      choices=sorted(ANCHOR_ROLES),
+                      help="which index slot this anchors")
+    mint.add_argument("--prev-anchor", default=None,
+                      metavar="PATH",
+                      help="previous same-role anchor record "
+                           "JSON to chain from")
     mint.add_argument("--anchor-source",
                       default="operator_record",
                       choices=sorted(ANCHOR_SOURCES))
@@ -179,12 +193,46 @@ def main(argv=None) -> int:
                            "resolve to the index")
     verify = sub.add_parser("verify", allow_abbrev=False)
     verify.add_argument("--index", required=True)
+    verify.add_argument("--role", required=True,
+                        choices=sorted(ANCHOR_ROLES))
     verify.add_argument("--anchor", required=True)
+    verify.add_argument("--prev-anchor", default=None,
+                        metavar="PATH",
+                        help="predecessor anchor record JSON "
+                             "(required when the anchor "
+                             "binds a prev link)")
     verify.add_argument("--expected-index-hash", default=None,
                         help="externally recorded index_hash; "
                              "must agree with the anchor")
+    chain = sub.add_parser("chain", allow_abbrev=False)
+    chain.add_argument("--role", required=True,
+                       choices=sorted(ANCHOR_ROLES))
+    chain.add_argument("--anchor", action="append",
+                       required=True, metavar="PATH",
+                       help="anchor record JSON in kept "
+                            "order (repeatable)")
     args = parser.parse_args(argv)
     try:
+        if args.mode == "chain":
+            anchors = []
+            for path in args.anchor:
+                record = _read_json(path)
+                if not isinstance(record, dict):
+                    raise InputRefused(
+                        f"anchor_not_object:{path}")
+                anchors.append(record)
+            verdict = verify_anchor_chain(
+                anchors, role=args.role)
+            print(json.dumps(verdict, indent=2,
+                             sort_keys=True))
+            print(f"chain_declared_match="
+                  f"{verdict['declared_match']} "
+                  f"anchored={verdict['anchored']} "
+                  f"length={verdict['chain_length']} "
+                  f"findings={verdict['findings']} "
+                  "external_chain_head_owed",
+                  file=sys.stderr)
+            return 0 if verdict["declared_match"] else 3
         index = _read_json(args.index)
         if not isinstance(index, dict):
             raise InputRefused("index_not_object")
@@ -196,20 +244,34 @@ def main(argv=None) -> int:
                 if anchored_at.tzinfo is None:
                     raise InputRefused(
                         "anchored_at_must_be_tz_aware")
+            prev_anchor = None
+            if args.prev_anchor:
+                prev_anchor = _read_json(args.prev_anchor)
+                if not isinstance(prev_anchor, dict):
+                    raise InputRefused(
+                        "prev_anchor_not_object:"
+                        f"{args.prev_anchor}")
             anchor = build_index_anchor(
                 index, anchored_at=anchored_at,
-                anchor_source=args.anchor_source)
+                anchor_source=args.anchor_source,
+                role=args.role, prev_anchor=prev_anchor,
+                schema_v2=True)
             if args.out:
-                if Path(args.out).resolve() == \
-                        Path(args.index).resolve():
+                if Path(args.out).resolve() in (
+                        Path(args.index).resolve(),
+                        Path(args.prev_anchor).resolve()
+                        if args.prev_anchor else None):
                     raise InputRefused("out_resolves_to_input")
                 _write_atomic(args.out, anchor)
             else:
                 print(json.dumps(anchor, indent=2,
                                  sort_keys=True))
-            print(f"anchor index_hash={anchor['index_hash']} "
+            print(f"anchor role={anchor['role']} "
+                  f"index_hash={anchor['index_hash']} "
                   f"head={anchor['head_entry_hash']} "
                   f"entries={anchor['entry_count']} "
+                  f"prev_anchor_hash="
+                  f"{anchor['prev_anchor_hash']} "
                   f"source={anchor['anchor_source']} "
                   "record_externally_owed", file=sys.stderr)
             return 0
@@ -221,7 +283,15 @@ def main(argv=None) -> int:
             print("blocked: index_anchor_disagreement",
                   file=sys.stderr)
             return 3
-        verdict = verify_index_anchor(index, anchor)
+        prev_anchor = None
+        if args.prev_anchor:
+            prev_anchor = _read_json(args.prev_anchor)
+            if not isinstance(prev_anchor, dict):
+                raise InputRefused(
+                    f"prev_anchor_not_object:{args.prev_anchor}")
+        verdict = verify_index_anchor(
+            index, anchor, role=args.role,
+            prev_anchor=prev_anchor)
         print(json.dumps(verdict, indent=2, sort_keys=True))
         print(f"declared_match={verdict['declared_match']} "
               f"anchored={verdict['anchored']} "

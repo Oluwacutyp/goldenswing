@@ -408,6 +408,21 @@ def _add_common(parser):
                         default="GS_TERMINAL_PREV_IDENTITY_KEY",
                         help="env var holding retired identity "
                              "key (verify-old only)")
+    parser.add_argument("--expected-before-index-hash",
+                        default=None)
+    parser.add_argument("--before-index-anchor", default=None,
+                        metavar="PATH",
+                        help="before-role /2 anchor record JSON")
+    parser.add_argument("--prev-before-index-anchor",
+                        default=None, metavar="PATH")
+    parser.add_argument("--expected-retention-index-hash",
+                        default=None)
+    parser.add_argument("--retention-index-anchor",
+                        default=None, metavar="PATH",
+                        help="retention-role /2 anchor JSON "
+                             "for the rebuilt current index")
+    parser.add_argument("--prev-retention-index-anchor",
+                        default=None, metavar="PATH")
     parser.add_argument("--out", default=None,
                         help="output JSON path (default stdout)")
 
@@ -426,11 +441,19 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     excluded = {Path(p).resolve() for p in (
         args.plan, args.before_index, args.current_index,
+        args.before_index_anchor,
+        args.prev_before_index_anchor,
+        args.retention_index_anchor,
+        args.prev_retention_index_anchor,
         args.out, getattr(args, "receipt", None)) if p}
     try:
         _refuse_out_over_input(
             args,
             [args.plan, args.before_index, args.current_index,
+             args.before_index_anchor,
+             args.prev_before_index_anchor,
+             args.retention_index_anchor,
+             args.prev_retention_index_anchor,
              getattr(args, "receipt", None)]
             + list(args.before_bundle or [])
             + list(args.current_bundle or []),
@@ -456,6 +479,23 @@ def main(argv=None) -> int:
                 and not isinstance(current_index, dict):
             raise InputRefused(
                 f"current_index_not_object:{args.current_index}")
+        def _anchor(path, label):
+            value = _read_json(path) if path else None
+            if value is not None \
+                    and not isinstance(value, dict):
+                raise InputRefused(f"{label}_not_object:{path}")
+            return value
+        before_anchor = _anchor(
+            args.before_index_anchor, "before_index_anchor")
+        prev_before_anchor = _anchor(
+            args.prev_before_index_anchor,
+            "prev_before_index_anchor")
+        retention_anchor = _anchor(
+            args.retention_index_anchor,
+            "retention_index_anchor")
+        prev_retention_anchor = _anchor(
+            args.prev_retention_index_anchor,
+            "prev_retention_index_anchor")
         receipt = None
         if args.mode == "verify":
             receipt = _read_json(args.receipt)
@@ -534,7 +574,16 @@ def main(argv=None) -> int:
                     if args.max_demo_age_seconds is not None
                     else MAX_DEMO_AGE_SECONDS),
                 allow_demo_identity_change=(
-                    args.allow_demo_identity_change))
+                    args.allow_demo_identity_change),
+                expected_before_index_hash=
+                args.expected_before_index_hash,
+                before_index_anchor=before_anchor,
+                prev_before_index_anchor=prev_before_anchor,
+                expected_retention_index_hash=
+                args.expected_retention_index_hash,
+                retention_index_anchor=retention_anchor,
+                prev_retention_index_anchor=
+                prev_retention_anchor)
         else:
             result = verify_retention_audit(
                 receipt, plan, before, current,
@@ -551,7 +600,16 @@ def main(argv=None) -> int:
                     if args.max_demo_age_seconds is not None
                     else MAX_DEMO_AGE_SECONDS),
                 allow_demo_identity_change=(
-                    args.allow_demo_identity_change))
+                    args.allow_demo_identity_change),
+                expected_before_index_hash=
+                args.expected_before_index_hash,
+                before_index_anchor=before_anchor,
+                prev_before_index_anchor=prev_before_anchor,
+                expected_retention_index_hash=
+                args.expected_retention_index_hash,
+                retention_index_anchor=retention_anchor,
+                prev_retention_index_anchor=
+                prev_retention_anchor)
     except (ValueError, OverflowError, RecursionError,
             MemoryError) as exc:
         print(f"usage: {exc}", file=sys.stderr)

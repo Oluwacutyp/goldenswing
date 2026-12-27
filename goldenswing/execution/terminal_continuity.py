@@ -88,7 +88,7 @@ from goldenswing.execution.terminal_retention_audit import (
 from goldenswing.execution.terminal_snapshot_archive import (
     MAX_ARCHIVE_BUNDLES, _scan_index, _symbol_base,
     _verify_all, audit_archive, gate_rebind_proofs,
-    rebind_covers)
+    judge_role_anchor, rebind_covers)
 from goldenswing.execution.terminal_snapshot_retention import (
     SCHEMA as PLAN_SCHEMA, verify_retention_plan)
 
@@ -353,7 +353,17 @@ def monitor_continuity(bundles, *, index=None,
                        rebind_proofs=None, bundle_paths=None,
                        before_bundle_paths=None,
                        expected_index_hash=None,
-                       index_anchor=None) -> dict:
+                       index_anchor=None,
+                       prev_index_anchor=None,
+                       expected_before_index_hash=None,
+                       before_index_anchor=None,
+                       prev_before_index_anchor=None,
+                       expected_audit_index_hash=None,
+                       audit_index_anchor=None,
+                       prev_audit_index_anchor=None,
+                       expected_retention_index_hash=None,
+                       retention_index_anchor=None,
+                       prev_retention_index_anchor=None) -> dict:
     """Monitor capture continuity over archive + retention chain.
 
     Read-only, send-free.  ``index`` is the current archive
@@ -442,7 +452,8 @@ def monitor_continuity(bundles, *, index=None,
             "allow_demo_identity_change"],
         bundle_paths=bundle_paths,
         expected_index_hash=expected_index_hash,
-        index_anchor=index_anchor)
+        index_anchor=index_anchor,
+        prev_index_anchor=prev_index_anchor)
     for finding in archive["inconsistent_findings"]:
         inconsistent.append(f"archive:{finding}")
     for finding in archive["blocked_findings"]:
@@ -524,6 +535,97 @@ def monitor_continuity(bundles, *, index=None,
                     and audited_at < planned_at:
                 inconsistent.append(
                     "retention_audit_predates_plan")
+    # --- Per-role anchors: before/audit indexes judged
+    # in their own slots, exact scope, role-bound /2.
+    # The current anchor's declared match discharges only
+    # the current owed; before/audit owed are per-role.
+    _role_anchor_inputs = {
+        "current": index_anchor,
+        "before": before_index_anchor,
+        "audit": audit_index_anchor,
+        "retention": retention_index_anchor}
+    _seen_anchor_hashes = {}
+    for _role, _anchor in _role_anchor_inputs.items():
+        if isinstance(_anchor, dict) and isinstance(
+                _anchor.get("anchor_hash"), str):
+            if _anchor["anchor_hash"] in _seen_anchor_hashes:
+                blocked.append(
+                    "index_anchor_aliased_across_roles:"
+                    + _seen_anchor_hashes[
+                        _anchor["anchor_hash"]]
+                    + "+" + _role)
+            else:
+                _seen_anchor_hashes[
+                    _anchor["anchor_hash"]] = _role
+    before_anchor_verdict, _b_blocked, _b_owed = \
+        judge_role_anchor(
+            before_index, role="before",
+            expected_index_hash=expected_before_index_hash,
+            index_anchor=before_index_anchor,
+            prev_index_anchor=prev_before_index_anchor,
+            now=now)
+    audit_anchor_verdict, _a_blocked, _a_owed = \
+        judge_role_anchor(
+            audit_index if audit_index is not None else index,
+            role="audit",
+            expected_index_hash=expected_audit_index_hash,
+            index_anchor=audit_index_anchor,
+            prev_index_anchor=prev_audit_index_anchor,
+            now=now)
+    # Temporal binding: a before anchor minted after the
+    # plan, or an audit anchor minted after the audit,
+    # proves nothing about the state at that moment.
+    for _verdict, _bound, _name in (
+            (before_anchor_verdict, planned_at,
+             "before_index_anchor_postdates_plan"),
+            (audit_anchor_verdict, audited_at,
+             "audit_index_anchor_postdates_audit")):
+        _anchored_at = _parse_time(_verdict.get("anchored_at"))
+        if _verdict["declared_match"] and _bound is not None \
+                and _anchored_at is not None \
+                and _anchored_at > _bound:
+            blocked.append(_name)
+            _verdict["declared_match"] = False
+            _verdict["scope"] = "none"
+    retention_anchor_verdict, _r_blocked, _r_owed = \
+        judge_role_anchor(
+            audit_index if audit_index is not None else index,
+            role="retention",
+            expected_index_hash=
+            expected_retention_index_hash,
+            index_anchor=retention_index_anchor,
+            prev_index_anchor=prev_retention_index_anchor,
+            now=now)
+    blocked += _b_blocked + _a_blocked
+    if any(v is not None for v in (
+            expected_retention_index_hash,
+            retention_index_anchor,
+            prev_retention_index_anchor)):
+        blocked += _r_blocked
+        owed += _r_owed
+    # Per-role owed only where the role index is in play:
+    # before index supplied, or audit index supplied /
+    # retention audit present (audit-time index is then
+    # the current index by the documented fallback).
+    if before_index is not None:
+        owed += _b_owed
+    if audit_index is not None or audit is not None:
+        owed += _a_owed
+    _index_anchors = None
+    if any(v is not None for v in (
+            expected_index_hash, index_anchor,
+            prev_index_anchor, expected_before_index_hash,
+            before_index_anchor, prev_before_index_anchor,
+            expected_audit_index_hash, audit_index_anchor,
+            prev_audit_index_anchor,
+            expected_retention_index_hash,
+            retention_index_anchor,
+            prev_retention_index_anchor)):
+        _index_anchors = {
+            "current": archive.get("index_anchor"),
+            "before": before_anchor_verdict,
+            "audit": audit_anchor_verdict,
+            "retention": retention_anchor_verdict}
     added_since_audit: list[str] = []
     if remaining is not None:
         for bundle_hash in sorted((remaining - current_counter)
@@ -597,7 +699,18 @@ def monitor_continuity(bundles, *, index=None,
                     rebind_proofs=_all_rebind_proofs,
                     before_bundle_paths=before_bundle_paths,
                     current_bundle_paths=audit_time_paths
-                    if bundle_paths is not None else None)
+                    if bundle_paths is not None else None,
+                    expected_before_index_hash=
+                    expected_before_index_hash,
+                    before_index_anchor=before_index_anchor,
+                    prev_before_index_anchor=
+                    prev_before_index_anchor,
+                    expected_retention_index_hash=
+                    expected_retention_index_hash,
+                    retention_index_anchor=
+                    retention_index_anchor,
+                    prev_retention_index_anchor=
+                    prev_retention_index_anchor)
                 recompute_status = f"verified_{verdict['status']}"
                 audit_verified_complete = \
                     verdict["status"] == "complete"
@@ -622,7 +735,12 @@ def monitor_continuity(bundles, *, index=None,
                 identity_key=identity_key,
                 identity_keys=identity_keys,
                 rebind_proofs=rebind_proofs,
-                bundle_paths=before_bundle_paths)
+                bundle_paths=before_bundle_paths,
+                expected_before_index_hash=
+                expected_before_index_hash,
+                before_index_anchor=before_index_anchor,
+                prev_before_index_anchor=
+                prev_before_index_anchor)
             recompute_status = f"plan_verified_{verdict['status']}"
             for finding in verdict["inconsistent_findings"]:
                 inconsistent.append(
@@ -1082,6 +1200,8 @@ def monitor_continuity(bundles, *, index=None,
             "verdict_hash": archive["verdict_hash"],
             "index": archive["index"],
             "index_anchor": archive.get("index_anchor"),
+            **({"index_anchors": _index_anchors}
+               if _index_anchors is not None else {}),
             "demo_first": archive["demo_first"],
             "findings": archive["findings"],
             "notes": archive.get("notes", []),
@@ -1129,7 +1249,17 @@ def verify_continuity(receipt, bundles, *, index=None,
                       rebind_proofs=None, bundle_paths=None,
                       before_bundle_paths=None,
                        expected_index_hash=None,
-                       index_anchor=None) -> dict:
+                       index_anchor=None,
+                       prev_index_anchor=None,
+                       expected_before_index_hash=None,
+                       before_index_anchor=None,
+                       prev_before_index_anchor=None,
+                       expected_audit_index_hash=None,
+                       audit_index_anchor=None,
+                       prev_audit_index_anchor=None,
+                       expected_retention_index_hash=None,
+                       retention_index_anchor=None,
+                       prev_retention_index_anchor=None) -> dict:
     """Recompute a continuity receipt; compare exact, never upgrade.
 
     Recomputation happens at the receipt's own ``monitored_at``
@@ -1216,7 +1346,19 @@ def verify_continuity(receipt, bundles, *, index=None,
                 bundle_paths=bundle_paths,
                 before_bundle_paths=before_bundle_paths,
         expected_index_hash=expected_index_hash,
-        index_anchor=index_anchor)
+        index_anchor=index_anchor,
+        prev_index_anchor=prev_index_anchor,
+        expected_before_index_hash=expected_before_index_hash,
+        before_index_anchor=before_index_anchor,
+        prev_before_index_anchor=prev_before_index_anchor,
+        expected_audit_index_hash=expected_audit_index_hash,
+        audit_index_anchor=audit_index_anchor,
+        prev_audit_index_anchor=prev_audit_index_anchor,
+        expected_retention_index_hash=
+        expected_retention_index_hash,
+        retention_index_anchor=retention_index_anchor,
+        prev_retention_index_anchor=
+        prev_retention_index_anchor)
         except (ValueError, OverflowError, RecursionError,
                 MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid:{exc}")

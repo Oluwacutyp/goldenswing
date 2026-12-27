@@ -104,7 +104,7 @@ from goldenswing.execution.terminal_health_alert_delivery_watch_delivery import 
     DELIVERY_STATES, SCHEMA as WATCH_DELIVERY_SCHEMA,
     normalize_watch_delivery_policy)
 from goldenswing.execution.terminal_health_alert_delivery import (
-    rotation_finding_class)
+    ANCHOR_FINDING_CLASSES, rotation_finding_class)
 from goldenswing.execution.terminal_snapshot_archive import (
     _scan_index)
 

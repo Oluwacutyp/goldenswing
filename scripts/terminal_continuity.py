@@ -428,6 +428,41 @@ def _add_common(parser):
                         metavar="PATH",
                         help="anchor record JSON retrieved "
                              "from external keeping")
+    parser.add_argument("--prev-index-anchor", default=None,
+                        metavar="PATH",
+                        help="previous current-role anchor "
+                             "record JSON (chain link)")
+    parser.add_argument("--expected-before-index-hash",
+                        default=None,
+                        help="externally recorded before "
+                             "index_hash (declared, weaker "
+                             "than a /2 anchor record)")
+    parser.add_argument("--before-index-anchor", default=None,
+                        metavar="PATH",
+                        help="before-role /2 anchor record JSON")
+    parser.add_argument("--prev-before-index-anchor",
+                        default=None, metavar="PATH",
+                        help="previous before-role anchor JSON")
+    parser.add_argument("--expected-audit-index-hash",
+                        default=None,
+                        help="externally recorded audit "
+                             "index_hash (declared hash only)")
+    parser.add_argument("--audit-index-anchor", default=None,
+                        metavar="PATH",
+                        help="audit-role /2 anchor record JSON")
+    parser.add_argument("--prev-audit-index-anchor",
+                        default=None, metavar="PATH",
+                        help="previous audit-role anchor JSON")
+    parser.add_argument("--expected-retention-index-hash",
+                        default=None,
+                        help="externally recorded retention "
+                             "index_hash (declared hash only)")
+    parser.add_argument("--retention-index-anchor",
+                        default=None, metavar="PATH",
+                        help="retention-role /2 anchor JSON")
+    parser.add_argument("--prev-retention-index-anchor",
+                        default=None, metavar="PATH",
+                        help="previous retention-role anchor JSON")
     parser.add_argument("--out", default=None,
                         help="output JSON path (default stdout)")
 
@@ -505,7 +540,12 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
     excluded = {Path(p).resolve() for p in (
-        args.index, args.index_anchor, args.plan,
+        args.index, args.index_anchor,
+        args.prev_index_anchor, args.before_index_anchor,
+        args.prev_before_index_anchor,
+        args.audit_index_anchor, args.prev_audit_index_anchor,
+        args.retention_index_anchor,
+        args.prev_retention_index_anchor, args.plan,
         args.audit_receipt,
         args.before_index, args.audit_index, args.out,
         getattr(args, "receipt", None),
@@ -513,7 +553,12 @@ def main(argv=None) -> int:
     try:
         _refuse_out_over_input(
             args,
-            [args.index, args.index_anchor, args.plan,
+            [args.index, args.index_anchor,
+        args.prev_index_anchor, args.before_index_anchor,
+        args.prev_before_index_anchor,
+        args.audit_index_anchor, args.prev_audit_index_anchor,
+        args.retention_index_anchor,
+        args.prev_retention_index_anchor, args.plan,
         args.audit_receipt,
              args.before_index, args.audit_index,
              getattr(args, "receipt", None)]
@@ -564,7 +609,31 @@ def main(argv=None) -> int:
         before_bundle_paths=before_labels,
         expected_index_hash=args.expected_index_hash,
         index_anchor=_read_optional(
-            args.index_anchor, "index_anchor"))
+            args.index_anchor, "index_anchor"),
+        prev_index_anchor=_read_optional(
+            args.prev_index_anchor, "prev_index_anchor"),
+        expected_before_index_hash=
+        args.expected_before_index_hash,
+        before_index_anchor=_read_optional(
+            args.before_index_anchor, "before_index_anchor"),
+        prev_before_index_anchor=_read_optional(
+            args.prev_before_index_anchor,
+            "prev_before_index_anchor"),
+        expected_audit_index_hash=
+        args.expected_audit_index_hash,
+        audit_index_anchor=_read_optional(
+            args.audit_index_anchor, "audit_index_anchor"),
+        prev_audit_index_anchor=_read_optional(
+            args.prev_audit_index_anchor,
+            "prev_audit_index_anchor"),
+        expected_retention_index_hash=
+        args.expected_retention_index_hash,
+        retention_index_anchor=_read_optional(
+            args.retention_index_anchor,
+            "retention_index_anchor"),
+        prev_retention_index_anchor=_read_optional(
+            args.prev_retention_index_anchor,
+            "prev_retention_index_anchor"))
     try:
         if args.mode == "monitor":
             result = monitor_continuity(current, **common)

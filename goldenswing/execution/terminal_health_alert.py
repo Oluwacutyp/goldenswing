@@ -263,7 +263,17 @@ def evaluate_health_alert(health_receipts, bundles, *,
                           rebind_proofs=None, bundle_paths=None,
                           before_bundle_paths=None,
                        expected_index_hash=None,
-                       index_anchor=None) -> dict:
+                       index_anchor=None,
+                       prev_index_anchor=None,
+                       expected_before_index_hash=None,
+                       before_index_anchor=None,
+                       prev_before_index_anchor=None,
+                       expected_audit_index_hash=None,
+                       audit_index_anchor=None,
+                       prev_audit_index_anchor=None,
+                       expected_retention_index_hash=None,
+                       retention_index_anchor=None,
+                       prev_retention_index_anchor=None) -> dict:
     """Decide alert severity/escalation; send nothing, ever.
 
     ``health_receipts`` is oldest-to-latest; the last is the
@@ -369,7 +379,19 @@ def evaluate_health_alert(health_receipts, bundles, *,
         rebind_proofs=rebind_proofs, bundle_paths=bundle_paths,
         before_bundle_paths=before_bundle_paths,
         expected_index_hash=expected_index_hash,
-        index_anchor=index_anchor)
+        index_anchor=index_anchor,
+        prev_index_anchor=prev_index_anchor,
+        expected_before_index_hash=expected_before_index_hash,
+        before_index_anchor=before_index_anchor,
+        prev_before_index_anchor=prev_before_index_anchor,
+        expected_audit_index_hash=expected_audit_index_hash,
+        audit_index_anchor=audit_index_anchor,
+        prev_audit_index_anchor=prev_audit_index_anchor,
+        expected_retention_index_hash=
+        expected_retention_index_hash,
+        retention_index_anchor=retention_index_anchor,
+        prev_retention_index_anchor=
+        prev_retention_index_anchor)
     recomputed = None
     verify_status = None
     if receipts:
@@ -701,6 +723,26 @@ def evaluate_health_alert(health_receipts, bundles, *,
             "score_bps": score_bps,
             "weakest_components": weakest,
             "fingerprint": fingerprint,
+            **({"index_anchors": {
+                role: {
+                    "anchored": False,
+                    "declared_match": bool(
+                        (verdict or {}).get("declared_match")),
+                    "scope": (verdict or {}).get("scope")
+                    if (verdict or {}).get("scope") in (
+                        "exact", "prefix", "none") else "none",
+                    "chain_status":
+                    (verdict or {}).get("chain_status")
+                    if (verdict or {}).get("chain_status") in (
+                        "genesis", "verified", "unbound",
+                        "none") else "none"}
+                for role, verdict in
+                recomputed["archive"]["index_anchors"].items()}}
+               if recomputed and isinstance(
+                   recomputed.get("archive"), dict)
+               and isinstance(
+                   recomputed["archive"].get("index_anchors"),
+                   dict) else {}),
         },
         "history": {
             "supplied_count": len(receipts),
@@ -768,7 +810,17 @@ def verify_health_alert(receipt, health_receipts, bundles, *,
                           rebind_proofs=None, bundle_paths=None,
                           before_bundle_paths=None,
                        expected_index_hash=None,
-                       index_anchor=None) -> dict:
+                       index_anchor=None,
+                       prev_index_anchor=None,
+                       expected_before_index_hash=None,
+                       before_index_anchor=None,
+                       prev_before_index_anchor=None,
+                       expected_audit_index_hash=None,
+                       audit_index_anchor=None,
+                       prev_audit_index_anchor=None,
+                       expected_retention_index_hash=None,
+                       retention_index_anchor=None,
+                       prev_retention_index_anchor=None) -> dict:
     """Recompute an alert decision; compare exact, never soften.
 
     Recomputation happens at the receipt's own ``decided_at``
@@ -860,7 +912,19 @@ def verify_health_alert(receipt, health_receipts, bundles, *,
         rebind_proofs=rebind_proofs, bundle_paths=bundle_paths,
                 before_bundle_paths=before_bundle_paths,
         expected_index_hash=expected_index_hash,
-        index_anchor=index_anchor)
+        index_anchor=index_anchor,
+        prev_index_anchor=prev_index_anchor,
+        expected_before_index_hash=expected_before_index_hash,
+        before_index_anchor=before_index_anchor,
+        prev_before_index_anchor=prev_before_index_anchor,
+        expected_audit_index_hash=expected_audit_index_hash,
+        audit_index_anchor=audit_index_anchor,
+        prev_audit_index_anchor=prev_audit_index_anchor,
+        expected_retention_index_hash=
+        expected_retention_index_hash,
+        retention_index_anchor=retention_index_anchor,
+        prev_retention_index_anchor=
+        prev_retention_index_anchor)
         except (ValueError, OverflowError, RecursionError, MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid")
     blocked: list[str] = []

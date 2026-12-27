@@ -137,6 +137,9 @@ def _load_bundles(args):
     """
     excluded = {Path(p).resolve() for p in
                 (args.index, args.out,
+                 getattr(args, "before_index_anchor", None),
+                 getattr(args, "prev_before_index_anchor",
+                         None),
                  getattr(args, "plan", None)) if p}
     inputs = []  # (path, label)
     skipped = 0
@@ -394,6 +397,14 @@ def _add_common(parser):
                         default="GS_TERMINAL_PREV_IDENTITY_KEY",
                         help="env var holding retired identity "
                              "key (verify-old only)")
+    parser.add_argument("--expected-before-index-hash",
+                        default=None)
+    parser.add_argument("--before-index-anchor", default=None,
+                        metavar="PATH",
+                        help="before-role /2 anchor record JSON "
+                             "for the planning index")
+    parser.add_argument("--prev-before-index-anchor",
+                        default=None, metavar="PATH")
     parser.add_argument("--out", default=None,
                         help="output JSON path (default stdout)")
 
@@ -413,13 +424,26 @@ def main(argv=None) -> int:
     try:
         _refuse_out_over_input(
             args,
-            [args.index, getattr(args, "plan", None)]
+            [args.index, args.before_index_anchor,
+             args.prev_before_index_anchor,
+             getattr(args, "plan", None)]
             + list(args.bundle or []),
             [args.archive_dir])
         bundles, labels = _load_bundles(args)
         index = _read_json(args.index) if args.index else None
         if index is not None and not isinstance(index, dict):
             raise InputRefused(f"index_not_object:{args.index}")
+        def _anchor(path, label):
+            value = _read_json(path) if path else None
+            if value is not None \
+                    and not isinstance(value, dict):
+                raise InputRefused(f"{label}_not_object:{path}")
+            return value
+        before_anchor = _anchor(
+            args.before_index_anchor, "before_index_anchor")
+        prev_before_anchor = _anchor(
+            args.prev_before_index_anchor,
+            "prev_before_index_anchor")
         plan = None
         if args.mode == "verify":
             plan = _read_json(args.plan)
@@ -494,7 +518,11 @@ def main(argv=None) -> int:
                     if args.max_demo_age_seconds is not None
                     else MAX_DEMO_AGE_SECONDS),
                 allow_demo_identity_change=(
-                    args.allow_demo_identity_change))
+                    args.allow_demo_identity_change),
+                expected_before_index_hash=
+                args.expected_before_index_hash,
+                before_index_anchor=before_anchor,
+                prev_before_index_anchor=prev_before_anchor)
         else:
             result = verify_retention_plan(
                 plan, bundles, index=index,
@@ -507,7 +535,11 @@ def main(argv=None) -> int:
                     if args.max_demo_age_seconds is not None
                     else MAX_DEMO_AGE_SECONDS),
                 allow_demo_identity_change=(
-                    args.allow_demo_identity_change))
+                    args.allow_demo_identity_change),
+                expected_before_index_hash=
+                args.expected_before_index_hash,
+                before_index_anchor=before_anchor,
+                prev_before_index_anchor=prev_before_anchor)
     except (ValueError, OverflowError, RecursionError,
             MemoryError) as exc:
         print(f"usage: {exc}", file=sys.stderr)

@@ -238,17 +238,48 @@ ROTATION_FINDING_CLASSES = (
      "rebind_adjacency_identity_keys_required"),
     ("rebind_not_adjacent_in_index",
      "rebind_not_adjacent_in_index"),
+    ("index_anchor_mismatch", "index_anchor_mismatch"),
+    ("index_anchor_role_mismatch",
+     "index_anchor_role_mismatch"),
+    ("index_anchor_role_unbound_legacy_not_actionable",
+     "index_anchor_role_unbound_legacy_not_actionable"),
+    ("index_anchor_prev_disagreement",
+     "index_anchor_prev_disagreement"),
+    ("index_anchor_prev_presentation_owed",
+     "index_anchor_prev_presentation_owed"),
+    ("index_anchor_prev_without_anchor",
+     "index_anchor_prev_without_anchor"),
+    ("index_anchor_without_index",
+     "index_anchor_without_index"),
+    ("index_anchor_disagreement",
+     "index_anchor_disagreement"),
+    ("index_anchor_malformed", "index_anchor_malformed"),
+    ("index_anchor_aliased_across_roles",
+     "index_anchor_aliased_across_roles"),
+    ("before_index_anchor_postdates_plan",
+     "index_anchor_postdates_bound"),
+    ("audit_index_anchor_postdates_audit",
+     "index_anchor_postdates_bound"),
+    ("retention_index_anchor_postdates_audit",
+     "index_anchor_postdates_bound"),
 )
+ANCHOR_FINDING_CLASSES = {
+    klass for prefix, klass in ROTATION_FINDING_CLASSES
+    if prefix.startswith(("index_anchor", "before_index_anchor",
+                          "audit_index_anchor",
+                          "retention_index_anchor"))}
 # Closed suffix grammar after a rotation prefix: env /
 # entry location / field names only. Arbitrary suffix
 # text (even secret-shaped) is not collapse-accepted.
 _ROTATION_SUFFIX = re.compile(
-    r"^(?::(?:demo|real|contest|unknown|login_hmac|"
+    r"^(?::(?:demo|real|contest|unknown|current|before|audit|retention|login_hmac|"
     r"server_hmac|key_generation_absent|"
     r"entry_\d{1,6}(?:->entry_\d{1,6})?))*$")
 _ROTATION_WRAPPERS = (
     "alert_verify:", "current_verify:", "archive:",
-    "current:", "previous:",
+    "current:", "previous:", "before:", "audit:",
+    "retention:", "retention_audit_verify:",
+    "retention_plan_verify:",
     "health:", "continuity:", "receipt_authentic_but_blocked:",
     "receipt_authentic_but_inconsistent:")
 _ENTRY_WRAPPER = re.compile(r"^entry_\d{1,6}:")
@@ -601,7 +632,17 @@ def audit_health_alert_delivery(
                           rebind_proofs=None, bundle_paths=None,
                           before_bundle_paths=None,
                        expected_index_hash=None,
-                       index_anchor=None) -> dict:
+                       index_anchor=None,
+                       prev_index_anchor=None,
+                       expected_before_index_hash=None,
+                       before_index_anchor=None,
+                       prev_before_index_anchor=None,
+                       expected_audit_index_hash=None,
+                       audit_index_anchor=None,
+                       prev_audit_index_anchor=None,
+                       expected_retention_index_hash=None,
+                       retention_index_anchor=None,
+                       prev_retention_index_anchor=None) -> dict:
     """Audit declared delivery/ack against the recomputed decision.
 
     ``alert_acknowledgements`` are the acks the *decision* was
@@ -645,7 +686,19 @@ def audit_health_alert_delivery(
         rebind_proofs=rebind_proofs, bundle_paths=bundle_paths,
         before_bundle_paths=before_bundle_paths,
         expected_index_hash=expected_index_hash,
-        index_anchor=index_anchor)
+        index_anchor=index_anchor,
+        prev_index_anchor=prev_index_anchor,
+        expected_before_index_hash=expected_before_index_hash,
+        before_index_anchor=before_index_anchor,
+        prev_before_index_anchor=prev_before_index_anchor,
+        expected_audit_index_hash=expected_audit_index_hash,
+        audit_index_anchor=audit_index_anchor,
+        prev_audit_index_anchor=prev_audit_index_anchor,
+        expected_retention_index_hash=
+        expected_retention_index_hash,
+        retention_index_anchor=retention_index_anchor,
+        prev_retention_index_anchor=
+        prev_retention_index_anchor)
     if not isinstance(alert_receipt, dict):
         inconsistent.append("alert_receipt_not_object")
         alert_receipt = {}
@@ -696,7 +749,11 @@ def audit_health_alert_delivery(
         if any(k.startswith("receipt_legacy_policy_")
                for k in _rotation):
             owed.append("receipt_remint_owed")
+        if any(k in ANCHOR_FINDING_CLASSES
+               for k in _rotation):
+            owed.append("external_index_anchor_owed")
         if any(not k.startswith("receipt_legacy_policy_")
+               and k not in ANCHOR_FINDING_CLASSES
                for k in _rotation):
             owed.append(
                 "active_generation_capture_or_rebind_proof")
@@ -967,6 +1024,13 @@ def audit_health_alert_delivery(
             "escalation_level": level,
             "action": action,
             "fingerprint": fingerprint,
+            **({"index_anchors":
+                recomputed["current"]["index_anchors"]}
+               if recomputed and isinstance(
+                   recomputed.get("current"), dict)
+               and isinstance(
+                   recomputed["current"].get("index_anchors"),
+                   dict) else {}),
         },
         "delivery": {
             "required": required,
@@ -1027,7 +1091,17 @@ def verify_health_alert_delivery(
                           rebind_proofs=None, bundle_paths=None,
                           before_bundle_paths=None,
                        expected_index_hash=None,
-                       index_anchor=None) -> dict:
+                       index_anchor=None,
+                       prev_index_anchor=None,
+                       expected_before_index_hash=None,
+                       before_index_anchor=None,
+                       prev_before_index_anchor=None,
+                       expected_audit_index_hash=None,
+                       audit_index_anchor=None,
+                       prev_audit_index_anchor=None,
+                       expected_retention_index_hash=None,
+                       retention_index_anchor=None,
+                       prev_retention_index_anchor=None) -> dict:
     """Recompute a delivery audit; compare exact, never soften.
 
     Recomputation happens at the receipt's own ``audited_at``
@@ -1142,7 +1216,19 @@ def verify_health_alert_delivery(
                 bundle_paths=bundle_paths,
                 before_bundle_paths=before_bundle_paths,
         expected_index_hash=expected_index_hash,
-        index_anchor=index_anchor)
+        index_anchor=index_anchor,
+        prev_index_anchor=prev_index_anchor,
+        expected_before_index_hash=expected_before_index_hash,
+        before_index_anchor=before_index_anchor,
+        prev_before_index_anchor=prev_before_index_anchor,
+        expected_audit_index_hash=expected_audit_index_hash,
+        audit_index_anchor=audit_index_anchor,
+        prev_audit_index_anchor=prev_audit_index_anchor,
+        expected_retention_index_hash=
+        expected_retention_index_hash,
+        retention_index_anchor=retention_index_anchor,
+        prev_retention_index_anchor=
+        prev_retention_index_anchor)
         except (ValueError, OverflowError, RecursionError, MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid")
     blocked: list[str] = []

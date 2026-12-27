@@ -66,7 +66,8 @@ from datetime import datetime, timezone
 
 from goldenswing.execution.terminal_snapshot_archive import (
     MAX_ARCHIVE_BUNDLES, MAX_DEMO_AGE_SECONDS, _scan_index,
-    _verify_all, audit_archive, gate_rebind_proofs)
+    _verify_all, audit_archive, gate_rebind_proofs,
+    judge_role_anchor)
 
 SCHEMA = "goldenswing-terminal-snapshot-retention-plan/1"
 VERIFY_SCHEMA = "goldenswing-terminal-snapshot-retention-verify/1"
@@ -234,7 +235,10 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
                    identity_key=None, identity_keys=None,
                    rebind_proofs=None, bundle_paths=None,
                    max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
-                   allow_demo_identity_change=False) -> dict:
+                   allow_demo_identity_change=False,
+                   expected_before_index_hash=None,
+                   before_index_anchor=None,
+                   prev_before_index_anchor=None) -> dict:
     """Plan retention for a kept archive.  Deletes nothing.
 
     ``policy`` is required and strictly validated (see
@@ -329,6 +333,20 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
         owed.append("archive_index_owed")
     elif not index_summary["ok"]:
         blocked.append("index_mismatch_candidates_not_actionable")
+    # Before-role anchor for the planning index: exact,
+    # role-bound; supplied inputs never silently dropped.
+    before_anchor_verdict, _b_blocked, _b_owed = \
+        judge_role_anchor(
+            index, role="before",
+            expected_index_hash=expected_before_index_hash,
+            index_anchor=before_index_anchor,
+            prev_index_anchor=prev_before_index_anchor,
+            now=now)
+    if any(v is not None for v in (
+            expected_before_index_hash, before_index_anchor,
+            prev_before_index_anchor)):
+        blocked += _b_blocked
+        owed += _b_owed
     if audit["status"] == "inconsistent":
         inconsistent.append("archive_audit_inconsistent")
     elif audit["status"] == "blocked":
@@ -506,7 +524,13 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
                 1 for e in candidates if e["actionable"]),
         },
         "entries": entries,
-        "index": index_summary,
+        "index": ({**index_summary,
+                   "index_anchor": before_anchor_verdict}
+                  if any(v is not None for v in (
+                      expected_before_index_hash,
+                      before_index_anchor,
+                      prev_before_index_anchor))
+                  else index_summary),
         "archive_audit": {
             "status": audit["status"],
             "verdict_hash": audit["verdict_hash"],
@@ -544,7 +568,10 @@ def verify_retention_plan(plan, bundles, *, index=None, now=None,
                           identity_keys=None, rebind_proofs=None,
                           bundle_paths=None,
                           max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
-                          allow_demo_identity_change=False) -> dict:
+                          allow_demo_identity_change=False,
+                          expected_before_index_hash=None,
+                          before_index_anchor=None,
+                          prev_before_index_anchor=None) -> dict:
     """Recompute a plan from bundles/index/policy; compare exact.
 
     Recomputation happens at the plan's own ``planned_at`` (a
@@ -614,7 +641,12 @@ def verify_retention_plan(plan, bundles, *, index=None, now=None,
                 bundle_paths=bundle_paths,
                 max_demo_age_seconds=max_demo_age_seconds,
                 allow_demo_identity_change=
-                allow_demo_identity_change)
+                allow_demo_identity_change,
+                expected_before_index_hash=
+                expected_before_index_hash,
+                before_index_anchor=before_index_anchor,
+                prev_before_index_anchor=
+                prev_before_index_anchor)
         except (ValueError, OverflowError, RecursionError,
                 MemoryError) as exc:
             inconsistent.append(f"plan_policy_invalid:{exc}")

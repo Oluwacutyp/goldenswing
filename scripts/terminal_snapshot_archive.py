@@ -187,6 +187,9 @@ def _collect_inputs(args):
         else None
     anchor_resolved = Path(args.index_anchor).resolve() \
         if getattr(args, "index_anchor", None) else None
+    prev_anchor_resolved = Path(
+        args.prev_index_anchor).resolve() \
+        if getattr(args, "prev_index_anchor", None) else None
     out_resolved = Path(args.out).resolve() if args.out else None
     archive_root = None
     if args.archive_dir:
@@ -227,8 +230,9 @@ def _collect_inputs(args):
                             ":symlink")
                     accounted += 1
                     continue
-                if anchor_resolved is not None \
-                        and resolved == anchor_resolved:
+                if resolved in (anchor_resolved,
+                                prev_anchor_resolved) \
+                        and resolved is not None:
                     if _is_link(child):
                         raise InputRefused(
                             f"unaccounted_archive_entry:{rel}"
@@ -272,8 +276,9 @@ def _collect_inputs(args):
         if index_resolved is not None \
                 and resolved == index_resolved:
             raise InputRefused(f"index_resolves_to_bundle:{path}")
-        if anchor_resolved is not None \
-                and resolved == anchor_resolved:
+        if resolved in (anchor_resolved,
+                        prev_anchor_resolved) \
+                and resolved is not None:
             raise InputRefused(
                 f"index_anchor_resolves_to_bundle:{path}")
         if archive_root is not None:
@@ -310,6 +315,9 @@ def _validate_out(args, inputs):
         input_resolved.add(Path(args.index).resolve())
     if getattr(args, "index_anchor", None):
         input_resolved.add(Path(args.index_anchor).resolve())
+    if getattr(args, "prev_index_anchor", None):
+        input_resolved.add(
+            Path(args.prev_index_anchor).resolve())
     if args.archive_dir:
         input_resolved.add(Path(args.archive_dir).resolve())
     if out.resolve() in input_resolved:
@@ -341,6 +349,8 @@ def _check_total_size(args, inputs):
         paths.append(Path(args.index))
     if getattr(args, "index_anchor", None):
         paths.append(Path(args.index_anchor))
+    if getattr(args, "prev_index_anchor", None):
+        paths.append(Path(args.prev_index_anchor))
     for path in paths:
         try:
             info = os.lstat(path)
@@ -511,6 +521,10 @@ def main(argv=None) -> int:
                         "retrieved from external keeping "
                         "(scripts/terminal_index_anchor.py); "
                         "exact/prefix declared match")
+    parser.add_argument("--prev-index-anchor", default=None,
+                        metavar="PATH",
+                        help="audit only: previous current-role "
+                             "anchor record JSON (chain link)")
     parser.add_argument("--require-live-demo", action="store_true",
                         help="require a complete live demo "
                         "(default unless --allow-rehearsal-only)")
@@ -590,6 +604,8 @@ def main(argv=None) -> int:
                  args.expected_index_hash is not None),
                 ("--index-anchor",
                  args.index_anchor is not None),
+                ("--prev-index-anchor",
+                 args.prev_index_anchor is not None),
                 ("--require-live-demo", args.require_live_demo),
                 ("--require-snapshot-recompute",
                  args.require_snapshot_recompute),
@@ -607,7 +623,8 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             return 2
     if (args.expected_index_hash is not None
-            or args.index_anchor) and not args.index \
+            or args.index_anchor
+            or args.prev_index_anchor) and not args.index \
             and not (args.build_index or args.rebuild_index):
         print("usage: index_anchor_requires_index",
               file=sys.stderr)
@@ -643,6 +660,14 @@ def main(argv=None) -> int:
                 and not isinstance(index_anchor, dict):
             raise InputRefused(
                 f"index_anchor_not_object:{args.index_anchor}")
+        prev_index_anchor = _read_json(
+            args.prev_index_anchor) \
+            if args.prev_index_anchor else None
+        if prev_index_anchor is not None \
+                and not isinstance(prev_index_anchor, dict):
+            raise InputRefused(
+                "prev_index_anchor_not_object:"
+                f"{args.prev_index_anchor}")
     except InputRefused as exc:
         print(f"usage: {exc}", file=sys.stderr)
         return 2
@@ -761,7 +786,8 @@ def main(argv=None) -> int:
         allow_demo_identity_change=
         args.allow_demo_identity_change,
         expected_index_hash=args.expected_index_hash,
-        index_anchor=index_anchor)
+        index_anchor=index_anchor,
+        prev_index_anchor=prev_index_anchor)
     try:
         _emit(args, verdict)
     except InputRefused as exc:
@@ -769,7 +795,7 @@ def main(argv=None) -> int:
         return 2
     _anchor = verdict.get("index_anchor") or {}
     if args.expected_index_hash is not None \
-            or args.index_anchor:
+            or args.index_anchor or args.prev_index_anchor:
         print(f"index_anchor_declared_match="
               f"{_anchor.get('declared_match')} "
               f"scope={_anchor.get('scope')} "

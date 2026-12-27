@@ -392,6 +392,23 @@ def _watch_summary(watch_receipt, now):
             "watch_receipt_fingerprint_must_be_digest")
     elif _is_digest(fingerprint):
         summary["fingerprint"] = fingerprint
+    _anchors = current.get("index_anchors")
+    if _anchors is not None:
+        if not isinstance(_anchors, dict) or not _anchors \
+                or set(_anchors) > {
+                    "current", "before", "audit",
+                    "retention"} or any(
+                    not isinstance(v, dict)
+                    or v.get("anchored") is not False
+                    or v.get("scope") not in (
+                        "exact", "prefix", "none")
+                    for v in _anchors.values()):
+            inconsistent.append(
+                "watch_receipt_index_anchors_invalid")
+        else:
+            summary["index_anchors"] = {
+                role: dict(v)
+                for role, v in _anchors.items()}
     level = current.get("escalation_level")
     if level is not None and (not isinstance(level, int)
                               or isinstance(level, bool)

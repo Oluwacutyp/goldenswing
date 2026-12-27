@@ -236,21 +236,54 @@ false`), names `index_created_at_self_declared_no_anchor`, and
 owes `external_index_anchor_owed` whenever an index is
 audited; the date itself is not evidence until anchored.
 Anchor tooling: `scripts/terminal_index_anchor.py mint
---index <index> --anchor-source git|timestamp_service|email|
-chat|operator_record|other_external --out <anchor.json>`
-mints a closed-schema record binding `index_hash`/head/
-entry_count/`index_created_at` (unverifiable index, unknown
-source, anchored-at before creation or future refuse) for
-recording externally; `verify` judges it against a presented
-index. Audit/continuity/health/alert accept
-`--expected-index-hash` and/or `--index-anchor` for the
-current index: exact agreement, or prefix agreement for a
-grown append-only index (tail counted unanchored, refresh
-owed), is a **declared match** only — `anchored` stays
-`false`, `externality: declared_not_proven`, owed becomes
-`external_anchor_provenance_owed`, because a presenter can
+--index <index> --role current|before|audit|retention
+--anchor-source git|timestamp_service|email|chat|
+operator_record|other_external [--prev-anchor <previous>]
+--out <anchor.json>` mints a closed-schema /2 record binding
+role/`index_hash`/head/entry_count/`index_created_at`/
+`prev_anchor_hash` (unverifiable index, unknown source/role,
+anchored-at before creation or future, cross-role or
+same-index-replay predecessor refuse) for recording
+externally; `verify --role <role> [--prev-anchor <previous>]`
+judges it against a presented index in that slot, and
+`chain --role <role> --anchor <a1> --anchor <a2> ...` judges
+the kept sequence (genesis, link, fork, duplicate, replay).
+Roles are consumer slots: `current` live index, `before`
+pre-prune/planning index, `audit` index at retention-audit
+time, `retention` rebuilt post-prune index. A /2 anchor in
+the wrong slot, the same anchor aliased across slots, or a
+legacy /1 record in a per-role slot blocks by name; /1
+current still declares with `external_anchor_remint_v2_owed`.
+Prefix scope is current-only (grown append-only, tail counted
+unanchored, refresh owed); before/audit/retention judge exact
+only, and a before/audit anchor minted after the plan/audit
+blocks as postdating its bound. A bound `prev_anchor_hash`
+without the predecessor record presented blocks
+(`index_anchor_prev_presentation_owed`); hash-only per-role
+input is labelled `declared_hash_only` and owes the record.
+Audit/continuity/health/alert/delivery/retention/plan accept
+the per-role `--expected-<role>-index-hash`,
+`--<role>-index-anchor`, and `--prev-<role>-index-anchor`
+flags (current keeps the unprefixed names); per-role owed
+(`external_before_index_anchor_owed`, ...) discharges only on
+that role's declared match. Declared match is never proven
+external keeping — `anchored` stays `false`,
+`externality: declared_not_proven`, owed becomes
+`external_anchor_provenance_owed` (plus
+`external_chain_head_owed` in spirit: a fork is undetectable
+without the externally kept head), because a presenter can
 compute the hash from a forged index. Mismatch, malformed,
 disagreement, or anchor-without-index block inside the
-verdict by name, never stderr-after-emit. `anchored: true`
+verdict by name, never stderr-after-emit. The delivery
+receipt binds a closed per-role anchor summary and the watch
+cascade extracts it (forged `anchored: true` inconsistent;
+exact→prefix or lost declared match events as anchor
+regression, never deduped silence). `anchored: true`
 requires verifiable external proof (timestamp/transparency
 log), not yet built; health stays degraded until then.
+Receipts minted before per-role anchors that carry a
+before/audit index or a current anchor recompute with the
+new per-role owed/shape and verify inconsistent against
+the stored body — remint owed, named here rather than
+silently excused; no-anchor, no-chain receipts remain
+legacy-exact.

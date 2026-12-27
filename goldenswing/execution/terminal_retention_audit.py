@@ -82,7 +82,7 @@ from datetime import datetime, timezone
 
 from goldenswing.execution.terminal_snapshot_archive import (
     MAX_ARCHIVE_BUNDLES, MAX_DEMO_AGE_SECONDS, _scan_index,
-    _verify_all, audit_archive)
+    _verify_all, audit_archive, judge_role_anchor)
 from goldenswing.execution.terminal_snapshot_retention import (
     SCHEMA as PLAN_SCHEMA, normalize_policy, plan_retention,
     verify_retention_plan)
@@ -205,7 +205,13 @@ def audit_retention(plan, before_bundles, current_bundles, *,
                     rebind_proofs=None, before_bundle_paths=None,
                     current_bundle_paths=None,
                     max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
-                    allow_demo_identity_change=False) -> dict:
+                    allow_demo_identity_change=False,
+                    expected_before_index_hash=None,
+                    before_index_anchor=None,
+                    prev_before_index_anchor=None,
+                    expected_retention_index_hash=None,
+                    retention_index_anchor=None,
+                    prev_retention_index_anchor=None) -> dict:
     """Audit an observed prune against its retention plan.
 
     Read-only.  ``before_index`` must be the exact index the
@@ -285,7 +291,12 @@ def audit_retention(plan, before_bundles, current_bundles, *,
             bundle_paths=before_bundle_paths,
             max_demo_age_seconds=max_demo_age_seconds,
             allow_demo_identity_change=
-            allow_demo_identity_change)
+            allow_demo_identity_change,
+            expected_before_index_hash=
+            expected_before_index_hash,
+            before_index_anchor=before_index_anchor,
+            prev_before_index_anchor=
+            prev_before_index_anchor)
         for finding in plan_verify["inconsistent_findings"]:
             inconsistent.append(f"plan_verify:{finding}")
         if plan_verify["status"] == "blocked":
@@ -302,7 +313,12 @@ def audit_retention(plan, before_bundles, current_bundles, *,
                 bundle_paths=before_bundle_paths,
                 max_demo_age_seconds=max_demo_age_seconds,
                 allow_demo_identity_change=
-                allow_demo_identity_change)
+                allow_demo_identity_change,
+                expected_before_index_hash=
+                expected_before_index_hash,
+                before_index_anchor=before_index_anchor,
+                prev_before_index_anchor=
+                prev_before_index_anchor)
         except (ValueError, OverflowError, RecursionError,
                 MemoryError):
             recomputed = None  # named by plan_verify above
@@ -539,6 +555,58 @@ def audit_retention(plan, before_bundles, current_bundles, *,
             not in inconsistent:
         blocked.append("demo_first_chronology_not_preserved")
 
+    # Per-role anchors: before (pre-prune, exact, must
+    # not postdate the plan) and retention (rebuilt
+    # post-prune index, exact). Same anchor object in
+    # both slots is aliasing, blocked by name.
+    if isinstance(before_index_anchor, dict) \
+            and isinstance(retention_index_anchor, dict) \
+            and before_index_anchor.get("anchor_hash") \
+            is not None \
+            and before_index_anchor.get("anchor_hash") \
+            == retention_index_anchor.get("anchor_hash"):
+        blocked.append(
+            "index_anchor_aliased_across_roles:"
+            "before+retention")
+    before_anchor_verdict, _b_blocked, _b_owed = \
+        judge_role_anchor(
+            before_index, role="before",
+            expected_index_hash=expected_before_index_hash,
+            index_anchor=before_index_anchor,
+            prev_index_anchor=prev_before_index_anchor,
+            now=now)
+    retention_anchor_verdict, _r_blocked, _r_owed = \
+        judge_role_anchor(
+            current_index, role="retention",
+            expected_index_hash=
+            expected_retention_index_hash,
+            index_anchor=retention_index_anchor,
+            prev_index_anchor=prev_retention_index_anchor,
+            now=now)
+    _anchored_at = _parse_time(
+        before_anchor_verdict.get("anchored_at"))
+    if before_anchor_verdict["declared_match"] \
+            and planned_at is not None \
+            and _anchored_at is not None \
+            and _anchored_at > planned_at:
+        blocked.append("before_index_anchor_postdates_plan")
+        before_anchor_verdict["declared_match"] = False
+        before_anchor_verdict["scope"] = "none"
+    blocked += _b_blocked + _r_blocked
+    if before_index is not None:
+        owed += _b_owed
+    if current_index is not None:
+        owed += _r_owed
+    _index_anchors = None
+    if any(v is not None for v in (
+            expected_before_index_hash, before_index_anchor,
+            prev_before_index_anchor,
+            expected_retention_index_hash,
+            retention_index_anchor,
+            prev_retention_index_anchor)):
+        _index_anchors = {
+            "before": before_anchor_verdict,
+            "retention": retention_anchor_verdict}
     inconsistent = sorted(set(inconsistent))
     blocked = sorted(set(blocked))
     if inconsistent:
@@ -619,6 +687,8 @@ def audit_retention(plan, before_bundles, current_bundles, *,
                 "plan_index_ok": plan_index.get("ok") is True,
             },
             "current": current_index_summary,
+            **({"index_anchors": _index_anchors}
+               if _index_anchors is not None else {}),
             "rebuild_verified": rebuild_verified,
             "rebuild_created_at": _iso(rebuild_created),
             "rebuild_created_after_plan": created_after_plan,
@@ -666,7 +736,14 @@ def verify_retention_audit(receipt, plan, before_bundles,
                            current_bundle_paths=None,
                            max_demo_age_seconds=
                            MAX_DEMO_AGE_SECONDS,
-                           allow_demo_identity_change=False) -> dict:
+                           allow_demo_identity_change=False,
+                           expected_before_index_hash=None,
+                           before_index_anchor=None,
+                           prev_before_index_anchor=None,
+                           expected_retention_index_hash=None,
+                           retention_index_anchor=None,
+                           prev_retention_index_anchor=None
+                           ) -> dict:
     """Recompute an audit receipt; compare exact, never upgrade.
 
     Recomputation happens at the receipt's own ``audited_at``
@@ -740,7 +817,17 @@ def verify_retention_audit(receipt, plan, before_bundles,
                 current_bundle_paths=current_bundle_paths,
                 max_demo_age_seconds=max_demo_age_seconds,
                 allow_demo_identity_change=
-                allow_demo_identity_change)
+                allow_demo_identity_change,
+                expected_before_index_hash=
+                expected_before_index_hash,
+                before_index_anchor=before_index_anchor,
+                prev_before_index_anchor=
+                prev_before_index_anchor,
+                expected_retention_index_hash=
+                expected_retention_index_hash,
+                retention_index_anchor=retention_index_anchor,
+                prev_retention_index_anchor=
+                prev_retention_index_anchor)
         except (ValueError, OverflowError, RecursionError,
                 MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid:{exc}")

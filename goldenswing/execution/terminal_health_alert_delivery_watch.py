@@ -73,7 +73,8 @@ from goldenswing.execution.terminal_health import STATUSES
 from goldenswing.execution.terminal_health_alert import (
     ACTIONS, SEVERITIES)
 from goldenswing.execution.terminal_health_alert_delivery import (
-    DELIVERY_STATES, ROTATION_FINDING_CLASSES,
+    ANCHOR_FINDING_CLASSES, DELIVERY_STATES,
+    ROTATION_FINDING_CLASSES,
     SCHEMA as DELIVERY_SCHEMA, normalize_delivery_policy,
     rotation_finding_class)
 from goldenswing.execution.terminal_snapshot_archive import (
@@ -319,7 +320,8 @@ _LABELLED_FINDING = re.compile(
 
 
 _ROTATION_CLASSES = {klass for _, klass
-                     in ROTATION_FINDING_CLASSES}
+                     in ROTATION_FINDING_CLASSES} \
+    - ANCHOR_FINDING_CLASSES
 
 
 def _sanitize_finding(item):
@@ -486,6 +488,43 @@ def _receipt_summary(label, receipt, now):
                 f"{label}_receipt_{field}_must_be_digest")
         elif _is_digest(value):
             summary[field] = value
+    # Per-role anchor summary bound into the delivery
+    # receipt's alert subdict (recomputed upstream, never
+    # a watch parameter): closed vocab, anchored always
+    # False -- a summary claiming anchored, a swapped
+    # role, or an unknown scope/chain is inconsistent.
+    _anchors = alert.get("index_anchors")
+    if _anchors is not None:
+        _clean = {}
+        _anchor_ok = isinstance(_anchors, dict) and bool(
+            _anchors) and set(_anchors) <= {
+                "current", "before", "audit", "retention"}
+        if _anchor_ok:
+            for _role, _verdict in _anchors.items():
+                if not isinstance(_verdict, dict) or set(
+                        _verdict) != {
+                        "anchored", "declared_match", "scope",
+                        "chain_status"} \
+                        or _verdict.get("anchored") is not False \
+                        or not isinstance(
+                            _verdict.get("declared_match"), bool) \
+                        or _verdict.get("scope") not in (
+                            "exact", "prefix", "none") \
+                        or _verdict.get("chain_status") not in (
+                            "genesis", "verified", "unbound",
+                            "none") \
+                        or (_verdict["declared_match"]
+                            and _verdict["scope"] == "none") \
+                        or (not _verdict["declared_match"]
+                            and _verdict["scope"] != "none"):
+                    _anchor_ok = False
+                    break
+                _clean[_role] = dict(_verdict)
+        if not _anchor_ok:
+            inconsistent.append(
+                f"{label}_receipt_index_anchors_invalid")
+        else:
+            summary["index_anchors"] = _clean
     delivery = receipt.get("delivery") \
         if isinstance(receipt.get("delivery"), dict) else {}
     if delivery.get("state") not in DELIVERY_STATES:
@@ -771,6 +810,29 @@ def watch_health_alert_delivery(
         if resolved:
             events.append("finding_resolved")
             reasons.append("delivery_finding_resolved")
+        # Anchor regression: a role that declared-matched
+        # exact/prefix before and no longer does (or fell
+        # exact -> prefix) is a new finding, never silence
+        # or dedupe fodder -- the watch hash binds the
+        # summary, so the dedupe key moves with it.
+        _prev_anchors = previous.get("index_anchors") or {}
+        _cur_anchors = current.get("index_anchors") or {}
+        _scope_rank = {"exact": 2, "prefix": 1, "none": 0}
+        _regressed = sorted(
+            role for role, verdict in _prev_anchors.items()
+            if verdict.get("declared_match") and (
+                role not in _cur_anchors
+                or not _cur_anchors[role].get("declared_match")
+                or _scope_rank.get(
+                    _cur_anchors[role].get("scope"), 0)
+                < _scope_rank.get(verdict.get("scope"), 0)))
+        if _regressed:
+            if "new_finding" not in events:
+                events.append("new_finding")
+            reasons.append(
+                "index_anchor_regression:"
+                + ",".join(_regressed))
+            owed.append("external_index_anchor_owed")
         if current["dead_letter_count"] is not None \
                 and previous["dead_letter_count"] is not None:
             delta = current["dead_letter_count"] \
@@ -863,6 +925,21 @@ def watch_health_alert_delivery(
         # against no comparable baseline.
         if "new_finding" not in events:
             events.append("new_finding")
+    _anchor_now = sorted(
+        set(current["findings"]) & ANCHOR_FINDING_CLASSES) \
+        if current["hash_verified"] else []
+    if _anchor_now and "baseline" in events:
+        reasons.append(
+            "index_anchor_baseline_declared_not_recovery")
+        warnings.append("index_anchor_at_baseline")
+        owed.append("external_index_anchor_owed")
+        for _klass in _anchor_now:
+            blocked.append(_klass)
+        if "new_finding" not in events:
+            events.append("new_finding")
+    elif _anchor_now and comparable:
+        reasons.append("index_anchor_finding_in_watch_window")
+        owed.append("external_index_anchor_owed")
     _rotation_prev = sorted(
         set(previous["findings"]) & _ROTATION_CLASSES) \
         if previous["hash_verified"] else []
