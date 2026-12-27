@@ -62,8 +62,11 @@ from .ingest import (
 )
 from .mtf import MTF_TFS, TF_MINUTES
 from .provenance import (
+    attest_export_report,
     empty_export_identity,
     export_identity_block_valid,
+    frame_sources,
+    identity_key_id,
     verify_export_identity,
 )
 
@@ -724,6 +727,10 @@ def verify_export_bundle(export, manifest, *, now=None,
         "fresh_start": str(FRESH_START),
         "export_files": [bundle[tf] for tf in MTF_TFS
                          if tf in bundle],
+        # Canonical hashes of the frames parsed from exactly
+        # those hashed bytes; mint requires the evaluated
+        # frames to match these per timeframe.
+        "frame_sources": frame_sources(frames) or [],
         "ignored_timeframes": sorted(ignored_tfs),
         "unknown_export_files": unknown_files,
         "frames": stats,
@@ -795,4 +802,10 @@ def verify_export_bundle(export, manifest, *, now=None,
                            allow_nan=False)
     report["verification_hash"] = hashlib.sha256(
         canonical.encode()).hexdigest()
+    # Key-holder attestation + generation label: mint refuses
+    # a report the identity key holder did not produce, and
+    # refuses it under a rotated key.
+    report["key_id"] = identity_key_id(identity_key)
+    report["report_attestation_hmac"] = attest_export_report(
+        report, identity_key)
     return report

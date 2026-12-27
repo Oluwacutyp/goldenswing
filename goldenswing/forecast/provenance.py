@@ -6,8 +6,10 @@ is now an opaque in-process capability minted only by
 
 - ``mint_export_provenance`` -- from an export_verify report
   whose ``fit_for_remeasure`` is True, whose verification
-  hash recomputes, and whose export files are exactly the
-  five MTF timeframes with SHA-256 hashes; or
+  hash recomputes, whose export files are exactly the five
+  MTF timeframes with SHA-256 hashes, AND bound to canonical
+  hashes of the exact frames that will be evaluated (file
+  hashes alone let a fit bundle bless a swapped tape); or
 - ``mint_live_provenance`` -- from a terminal runbook
   verdict that is complete / live_terminal / require_live,
   with capture authenticity honestly unproven (owed, never
@@ -37,6 +39,18 @@ the bundle under the key; it does not prove the export was
 captured from that terminal -- capture authenticity stays
 owed, and the forecast stays BLOCKED until the gate passes
 on fresh blocks.
+
+Key rotation labelling: every HMAC this module makes is
+labelled with ``key_id`` -- a non-secret fingerprint
+(``gsik1-<16 hex>``) of the identity key -- in the sanitised
+identity block and in the persisted provenance label.
+Rotating the key changes the key_id, so a bundle bound
+under the old key is recognisable by name, re-derivation
+under the new key mismatches, and an attestation signed
+under the old key refuses verification under the new one
+even before the HMAC comparison. The fingerprint proves
+nothing by itself; it only names which key generation made
+a claim, so rotation is auditable instead of silent.
 """
 from __future__ import annotations
 
@@ -68,6 +82,25 @@ def identity_key_bytes(key=None):
     else:
         return None
     return raw if len(raw) >= MIN_KEY_BYTES else None
+
+
+KEY_ID_RE = re.compile(r"^gsik1-[0-9a-f]{16}$")
+
+
+def identity_key_id(key=None):
+    """Non-secret fingerprint naming the key generation.
+
+    ``gsik1-`` + first 16 hex of SHA-256 over a labelled
+    domain string and the key. None without a valid key.
+    The fingerprint is a rotation label, never authority:
+    possession is still proven only by the HMACs.
+    """
+    raw = identity_key_bytes(key)
+    if raw is None:
+        return None
+    digest = hashlib.sha256(
+        b"gs-identity-key-id-v1:" + raw).hexdigest()
+    return f"gsik1-{digest[:16]}"
 
 
 # Raw export identity claim (operator-supplied, private file;
@@ -103,6 +136,7 @@ def empty_export_identity() -> dict:
                     "login_hmac": None},
         "symbol": {"name": None, "digits": None, "point": None},
         "identity_bound": False,
+        "key_id": None,
         "claim_scope": IDENTITY_CLAIM_SCOPE,
         "capture_authenticity_owed": True,
     }
@@ -183,6 +217,7 @@ def bind_export_identity(identity, key=None):
     if raw_key is None:
         blockers.append("identity_key_missing_or_short")
     else:
+        block["key_id"] = identity_key_id(raw_key)
         if server_ok:
             block["terminal"]["server_hmac"] = _identity_hmac(
                 raw_key, "server", server)
@@ -198,7 +233,8 @@ def export_identity_block_valid(block) -> bool:
     """Sanitised block shape + bound fields, no raw values."""
     if type(block) is not dict or set(block) != {
             "terminal", "account", "symbol", "identity_bound",
-            "claim_scope", "capture_authenticity_owed"}:
+            "key_id", "claim_scope",
+            "capture_authenticity_owed"}:
         return False
     terminal, account, symbol = (block.get("terminal"),
                                  block.get("account"),
@@ -211,6 +247,8 @@ def export_identity_block_valid(block) -> bool:
             "name", "digits", "point"}:
         return False
     if block.get("identity_bound") is not True \
+            or type(block.get("key_id")) is not str \
+            or not KEY_ID_RE.match(block["key_id"]) \
             or block.get("claim_scope") != IDENTITY_CLAIM_SCOPE \
             or block.get("capture_authenticity_owed") is not True:
         return False
@@ -255,6 +293,9 @@ def frame_sha256(tf, frame) -> str:
     h.update(f"frame:{tf}\n".encode())
     idx = frame.index
     aware = idx if idx.tz is not None else idx.tz_localize("UTC")
+    # Resolution-canonical: same instants at s/ms/us/ns hash
+    # identically, whichever parser produced the frame.
+    aware = aware.tz_convert("UTC").as_unit("ns")
     h.update(np.asarray(aware.asi8, dtype="<i8").tobytes())
     for col in sorted(str(c) for c in frame.columns):
         h.update(f"\n{col}:".encode())
@@ -283,13 +324,15 @@ def frame_sources(frames) -> list[dict] | None:
 class ProvenanceToken:
     """Opaque capability; constructible only via the minters."""
 
-    __slots__ = ("_kind", "_sources", "_manifest_hash",
-                 "_verification_hash", "_bundle_hash",
-                 "_export_identity")
+    __slots__ = ("_kind", "_sources", "_frame_sources",
+                 "_manifest_hash", "_verification_hash",
+                 "_bundle_hash", "_export_identity", "_key_id",
+                 "_frozen")
 
     def __init__(self, sentinel, kind, sources, manifest_hash,
                  verification_hash, bundle_hash,
-                 export_identity=None):
+                 export_identity=None, frame_sources=None,
+                 key_id=None):
         if sentinel is not _SENTINEL:
             raise TypeError("provenance tokens are minted, "
                             "not constructed")
@@ -300,6 +343,21 @@ class ProvenanceToken:
         self._verification_hash = verification_hash
         self._bundle_hash = bundle_hash
         self._export_identity = export_identity
+        # Canonical hashes of the exact frames this token may
+        # evaluate; evaluate_frames rechecks them for every
+        # kind, so a token minted over one tape cannot bless
+        # a swapped one.
+        self._frame_sources = tuple(
+            (s["timeframe"], s["sha256"])
+            for s in (frame_sources or ()))
+        self._key_id = key_id
+        object.__setattr__(self, "_frozen", True)
+
+    def __setattr__(self, name, value):
+        if getattr(self, "_frozen", False):
+            raise AttributeError(
+                "provenance tokens are immutable")
+        object.__setattr__(self, name, value)
 
     @property
     def kind(self):
@@ -307,8 +365,12 @@ class ProvenanceToken:
 
     @property
     def export_identity(self):
-        """Sanitised bound identity block (export tokens)."""
-        return self._export_identity
+        """Sanitised bound identity block (export tokens).
+
+        A copy: mutating the returned dict (e.g. symbol
+        point, 10x friction) must not move the token."""
+        import copy
+        return copy.deepcopy(self._export_identity)
 
     @property
     def sources(self):
@@ -319,6 +381,22 @@ class ProvenanceToken:
     def source_hashes(self):
         return [sha for _tf, sha in self._sources]
 
+    @property
+    def frame_source_hashes(self):
+        return [sha for _tf, sha in self._frame_sources]
+
+    @property
+    def key_id(self):
+        """Key generation that bound this token, or None."""
+        return self._key_id
+
+    def frames_bound(self, frames) -> bool:
+        """Exact evaluated frames match the minted binding."""
+        bound = frame_sources(frames)
+        return bound is not None and \
+            [b["sha256"] for b in bound] == \
+            self.frame_source_hashes
+
     def state(self, attestation_hmac=None) -> dict:
         """Persisted provenance label (unsigned unless HMAC)."""
         return {
@@ -327,6 +405,11 @@ class ProvenanceToken:
             "label": "verified",
             "source_count": len(self._sources),
             "sources_sha256": self.source_hashes,
+            "frame_sources_sha256": self.frame_source_hashes,
+            # Export tokens carry the binding generation;
+            # live tokens are labelled by the signing key
+            # present when the verdict is persisted.
+            "key_id": self._key_id or identity_key_id(),
             "manifest_hash": self._manifest_hash,
             "verification_hash": self._verification_hash,
             "bundle_hash": self._bundle_hash,
@@ -342,8 +425,38 @@ def _hex(value):
         else None
 
 
-def mint_export_provenance(report) -> ProvenanceToken | None:
-    """Token only from a fit, hash-recomputing verify report."""
+def attest_export_report(report, key=None):
+    """HMAC attestation over a verify report, or None.
+
+    The unkeyed verification_hash only proves internal
+    consistency -- anyone can recompute it over a fabricated
+    fit report. The attestation proves the report was
+    produced by a holder of the identity key (the verify
+    step), which is the same authority that bound the
+    export identity. It does not prove capture."""
+    raw = identity_key_bytes(key)
+    if raw is None or type(report) is not dict:
+        return None
+    body = {k: v for k, v in report.items()
+            if k != "report_attestation_hmac"}
+    canonical = _canonical_payload(body)
+    if canonical is None:
+        return None
+    return hmac.new(
+        raw, b"forecast-export-verify-v1:" + canonical,
+        hashlib.sha256).hexdigest()
+
+
+def mint_export_provenance(report, frames=None) \
+        -> ProvenanceToken | None:
+    """Token only from a fit, hash-recomputing verify report
+    bound to the exact frames that will be evaluated.
+
+    ``frames`` is required: file hashes name the bundle, but
+    only canonical frame hashes name the tape the gate will
+    grade. Without frames (or with a partial/unhashable
+    stack) nothing mints -- a fit report alone must never
+    bless whatever frames a caller later supplies."""
     if type(report) is not dict \
             or report.get("fit_for_remeasure") is not True \
             or report.get("live_allowed") is not False \
@@ -354,7 +467,8 @@ def mint_export_provenance(report) -> ProvenanceToken | None:
     if stated is None:
         return None
     body = {k: v for k, v in report.items()
-            if k != "verification_hash"}
+            if k not in ("verification_hash", "key_id",
+                         "report_attestation_hmac")}
     try:
         canonical = json.dumps(body, sort_keys=True,
                                default=str, allow_nan=False)
@@ -363,6 +477,21 @@ def mint_export_provenance(report) -> ProvenanceToken | None:
     if not hmac.compare_digest(
             hashlib.sha256(canonical.encode()).hexdigest(),
             stated):
+        return None
+    # Forged-report closure: the report must be attested by
+    # the identity key holder, under the current key
+    # generation. A fabricated report with a recomputed
+    # unkeyed hash and a copied key_id mints nothing.
+    if report.get("key_id") != identity_key_id() \
+            or identity_key_id() is None:
+        return None
+    stated_attestation = _hex(
+        report.get("report_attestation_hmac"))
+    expected_attestation = attest_export_report(report)
+    if stated_attestation is None \
+            or expected_attestation is None \
+            or not hmac.compare_digest(
+                expected_attestation, stated_attestation):
         return None
     files = report.get("export_files")
     if type(files) is not list or len(files) != len(MTF_TFS):
@@ -394,9 +523,36 @@ def mint_export_provenance(report) -> ProvenanceToken | None:
     if report.get("identity_bound") is not True \
             or not export_identity_block_valid(identity_block):
         return None
-    return ProvenanceToken(_SENTINEL, "mt5_export_verified",
-                           sources, manifest_hash, stated, None,
-                           export_identity=identity_block)
+    bound_frames = frame_sources(frames)
+    if bound_frames is None:
+        return None
+    # Mint-time swap closure: the frames must be exactly the
+    # frames verify_export_bundle parsed from the hashed
+    # bundle bytes, per timeframe -- not merely some frames
+    # the caller supplied beside a genuine report.
+    stated_frames = report.get("frame_sources")
+    if type(stated_frames) is not list \
+            or len(stated_frames) != len(MTF_TFS):
+        return None
+    stated_by_tf = {}
+    for entry in stated_frames:
+        if type(entry) is not dict \
+                or entry.get("timeframe") not in MTF_TFS \
+                or entry["timeframe"] in stated_by_tf \
+                or _hex(entry.get("sha256")) is None:
+            return None
+        stated_by_tf[entry["timeframe"]] = entry["sha256"]
+    if stated_by_tf != {b["timeframe"]: b["sha256"]
+                         for b in bound_frames}:
+        return None
+    if identity_block["key_id"] != identity_key_id():
+        return None
+    return ProvenanceToken(
+        _SENTINEL, "mt5_export_verified", sources,
+        manifest_hash, stated, None,
+        export_identity=identity_block,
+        frame_sources=bound_frames,
+        key_id=identity_block["key_id"])
 
 
 def mint_live_provenance(verdict, frames, *, symbol):
@@ -424,8 +580,10 @@ def mint_live_provenance(verdict, frames, *, symbol):
     if sources is None or manifest_hash is None \
             or bundle_hash is None:
         return None
-    return ProvenanceToken(_SENTINEL, "mt5_live", sources,
-                           manifest_hash, None, bundle_hash)
+    return ProvenanceToken(
+        _SENTINEL, "mt5_live", sources, manifest_hash, None,
+        bundle_hash, frame_sources=sources,
+        key_id=identity_key_id())
 
 
 def _canonical_payload(payload) -> bytes | None:
@@ -448,6 +606,10 @@ def sign_payload(payload, key=None):
     prov = body.get("provenance")
     if type(prov) is not dict:
         return None
+    # Rotation: a label bound under another key generation
+    # is not signed under this one. Re-bind/re-verify first.
+    if prov.get("key_id") != identity_key_id(raw):
+        return None
     prov["attestation_hmac"] = None
     body.pop("trigger_blocks", None)
     canonical = _canonical_payload(body)
@@ -465,6 +627,11 @@ def verify_payload_attestation(payload, key=None) -> bool:
     stated = _hex(prov.get("attestation_hmac")) \
         if type(prov) is dict else None
     if stated is None:
+        return False
+    # A rotated key refuses by label first: the attestation
+    # names the generation that signed it, and only that
+    # generation verifies it.
+    if prov.get("key_id") != identity_key_id(raw):
         return False
     expected = sign_payload(payload, key=raw)
     return expected is not None and hmac.compare_digest(

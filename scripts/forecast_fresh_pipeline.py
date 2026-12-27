@@ -649,14 +649,16 @@ def main(argv: list[str] | None = None) -> int:
             report = verify_export_bundle(
                 args.export, load_manifest(args.manifest),
                 identity=identity)
-            provenance = mint_export_provenance(report)
+            provenance = mint_export_provenance(report, frames)
             if provenance is not None:
                 mtf = ("M5", "M15", "H1", "H4", "D1")
-                loaded_hashes = sorted(
-                    e["sha256"] for e in loaded
-                    if e["timeframe"] in mtf)
-                if loaded_hashes != sorted(
-                        provenance.source_hashes):
+                loaded_by_tf = {
+                    e["timeframe"]: e["sha256"] for e in loaded
+                    if e["timeframe"] in mtf}
+                token_by_tf = {
+                    s["timeframe"]: s["sha256"]
+                    for s in provenance.sources}
+                if loaded_by_tf != token_by_tf:
                     provenance = None
                     print("loaded export hashes do not match "
                           "verified bundle; provenance refused",

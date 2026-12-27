@@ -62,16 +62,25 @@ def test_prequential_train_never_sees_block_or_its_labels():
 
 def _verified_token():
     import hashlib, json, os
-    os.environ.setdefault(
-        "GS_TERMINAL_IDENTITY_KEY", "t" * 40)
+    os.environ["GS_TERMINAL_IDENTITY_KEY"] = "t" * 40
     from goldenswing.forecast.provenance import (
-        bind_export_identity, mint_export_provenance)
+        attest_export_report, bind_export_identity,
+        frame_sources, identity_key_id,
+        mint_export_provenance)
     _block, _b = bind_export_identity({
         "terminal_build": 4755, "server": "FixtureServer-Demo",
         "login": 12345678, "environment": "demo",
         "currency": "USD", "symbol": "XAUUSDm",
-        "digits": 3, "point": 0.001}, "i" * 40)
+        "digits": 3, "point": 0.001}, "t" * 40)
     assert not _b
+    import pandas as _pd
+    _idx = _pd.date_range("2026-12-01", periods=10,
+                          freq="h", tz="UTC")
+    _frame = _pd.DataFrame(
+        {"open": 1.0, "high": 2.0, "low": 0.5,
+         "close": 1.5, "spread": 20.0}, index=_idx)
+    _frames = {tf: _frame.copy()
+               for tf in ("M5", "M15", "H1", "H4", "D1")}
     report = {
         "fit_for_remeasure": True, "live_allowed": False,
         "promotion_authorized": False, "blockers": [],
@@ -82,11 +91,15 @@ def _verified_token():
         "manifest_claims": {
             "manifest_hash": "f" * 64,
             "manifest_hash_valid": True},
-        "export_identity": _block, "identity_bound": True}
+        "export_identity": _block, "identity_bound": True,
+        "frame_sources": frame_sources(_frames)}
     report["verification_hash"] = hashlib.sha256(
         json.dumps(report, sort_keys=True, default=str,
                    allow_nan=False).encode()).hexdigest()
-    token = mint_export_provenance(report)
+    report["key_id"] = identity_key_id("t" * 40)
+    report["report_attestation_hmac"] = attest_export_report(
+        report, "t" * 40)
+    token = mint_export_provenance(report, _frames)
     assert token is not None
     return token
 
@@ -96,9 +109,23 @@ VERIFIED_PROVENANCE = _verified_token()
 
 def test_honest_pass_selects_first_predeclared_variant():
     X, y_up, y_dn, atr, spread = _frame()
-    out = evaluate_fresh(X, y_up, y_dn, atr, spread,
-                         fit_predict=_perfect_fit,
-                         provenance=VERIFIED_PROVENANCE)
+    # Public evaluate_fresh is measurement only: a token
+    # beside caller-supplied X/y never goes live.
+    public = evaluate_fresh(
+        X, y_up, y_dn, atr, spread,
+        fit_predict=_perfect_fit,
+        provenance=VERIFIED_PROVENANCE)
+    assert public["live_allowed"] is False
+    assert public["provenance"]["label"] == \
+        "fixture_or_unverified"
+    # Gate arithmetic via the producer core evaluate_frames
+    # uses after rechecking the frame binding.
+    from goldenswing.forecast.fresh_pipeline import (
+        _evaluate_fresh_core)
+    out = _evaluate_fresh_core(
+        X, y_up, y_dn, atr, spread,
+        fit_predict=_perfect_fit,
+        provenance=VERIFIED_PROVENANCE)
     assert out["live_allowed"] is True
     assert out["live_variant"] == VARIANTS[0]["name"]
     assert out["fresh_start"] == str(FRESH_START)
@@ -185,9 +212,12 @@ def test_vote_blocked_until_fresh_gate_passes():
     assert b["weighed"] is False
     assert b["fresh_gate"] == "blocked"
     X, y_up, y_dn, atr, spread = _frame()
-    honest = evaluate_fresh(X, y_up, y_dn, atr, spread,
-                            fit_predict=_perfect_fit,
-                            provenance=VERIFIED_PROVENANCE)
+    from goldenswing.forecast.fresh_pipeline import (
+        _evaluate_fresh_core)
+    honest = _evaluate_fresh_core(
+        X, y_up, y_dn, atr, spread,
+        fit_predict=_perfect_fit,
+        provenance=VERIFIED_PROVENANCE)
     assert honest["live_allowed"] is True
     b = forecast_block(ranks=hot, direction=1, horizon=24,
                        fresh=True, book_view=_trusted_book(),

@@ -131,6 +131,12 @@ def _honest_gate():
                 "kind": "mt5_export_verified",
                 "label": "verified", "source_count": 5,
                 "sources_sha256": [c * 64 for c in "abcde"],
+                "frame_sources_sha256":
+                    [c * 64 for c in "12345"],
+                "key_id": __import__(
+                    "goldenswing.forecast.provenance",
+                    fromlist=["identity_key_id"]
+                ).identity_key_id("t" * 40),
                 "manifest_hash": "f" * 64,
                 "verification_hash": "0" * 64,
                 "bundle_hash": None,

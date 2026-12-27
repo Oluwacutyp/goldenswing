@@ -102,8 +102,21 @@ same `--manifest` + `--identity` pair applies to
   null, `live_allowed=false`. Recorded, not dressed up.
 - A fit bundle + gate PASS on fresh blocks is still not a
   promotion; promotion/live authority is a separate decision.
-- Keep the identity file and key off-repo. Rotating the key
-  invalidates prior identity bindings and attestations —
-  re-ingest and re-verify after rotation.
+- Keep the identity file and key off-repo. Every identity
+  binding, verify report and persisted verdict is labelled
+  with `key_id` (`gsik1-<16 hex>`, a non-secret fingerprint
+  naming the key generation). Rotating the key changes the
+  key_id and invalidates prior identity bindings, report
+  attestations and verdict attestations — they refuse by
+  label, never relabel. After rotation: re-ingest (rebind
+  identity under the new key), re-verify, re-measure.
+  Terminal-snapshot identity HMACs are not yet key_id
+  labelled, so a rotation also reads as an identity change
+  there — rebind/re-capture terminal evidence in the same
+  rotation, and never compare HMACs across generations.
+- The export token is bound to canonical hashes of the
+  exact frames parsed from the verified bundle bytes, per
+  timeframe; evaluating swapped or TF-permuted frames
+  downgrades provenance to `fixture_or_unverified`.
 - Demo-first: bind a demo account identity and prove the whole
   chain before any real-account bundle is measured.

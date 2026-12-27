@@ -273,6 +273,8 @@ def _consistent_live():
         "verified": True, "kind": "mt5_export_verified",
         "label": "verified", "source_count": 5,
         "sources_sha256": hashes,
+        "frame_sources_sha256": [c * 64 for c in "12345"],
+        "key_id": "gsik1-" + "0" * 16,
         "manifest_hash": "f" * 64,
         "verification_hash": "0" * 64, "bundle_hash": None,
         "capture_authenticity_proven": False,

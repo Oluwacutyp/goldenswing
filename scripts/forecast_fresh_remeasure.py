@@ -110,7 +110,8 @@ def main(argv=None) -> int:
                 report = verify_export_bundle(
                     args.export, load_manifest(args.manifest),
                     identity=identity)
-                provenance = mint_export_provenance(report)
+                provenance = mint_export_provenance(
+                report, frames)
                 if provenance is None:
                     print("export not fit_for_remeasure: "
                           + ",".join(report["blockers"]),

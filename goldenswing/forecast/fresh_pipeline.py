@@ -101,6 +101,7 @@ def _provenance_state(provenance) -> dict:
                   "kind": "fixture_or_unverified",
                   "label": "fixture_or_unverified",
                   "source_count": 0, "sources_sha256": [],
+                  "frame_sources_sha256": [], "key_id": None,
                   "manifest_hash": None,
                   "verification_hash": None,
                   "bundle_hash": None,
@@ -118,12 +119,14 @@ def _provenance_verified_state(state) -> bool:
     with manifest/attestation binding fields present."""
     if type(state) is not dict or set(state) != {
             "verified", "kind", "label", "source_count",
-            "sources_sha256", "manifest_hash",
+            "sources_sha256", "frame_sources_sha256",
+            "key_id", "manifest_hash",
             "verification_hash", "bundle_hash",
             "capture_authenticity_proven", "claim_scope",
             "attestation_hmac"}:
         return False
     hashes = state.get("sources_sha256")
+    frame_hashes = state.get("frame_sources_sha256")
     kind = state.get("kind")
     binding = state.get("verification_hash") \
         if kind == "mt5_export_verified" \
@@ -140,6 +143,16 @@ def _provenance_verified_state(state) -> bool:
         and len(set(hashes)) == len(hashes) \
         and all(type(h) is str and _HEX64.match(h)
                 for h in hashes) \
+        and type(frame_hashes) is list \
+        and len(frame_hashes) == 5 \
+        and len(set(frame_hashes)) == len(frame_hashes) \
+        and all(type(h) is str and _HEX64.match(h)
+                for h in frame_hashes) \
+        and type(state.get("key_id")) is str \
+        and bool(_re16.fullmatch(
+            r"gsik1-[0-9a-f]{16}", state["key_id"])) \
+        and (kind != "mt5_live"
+             or hashes == frame_hashes) \
         and type(state.get("manifest_hash")) is str \
         and bool(_HEX64.match(state["manifest_hash"])) \
         and type(binding) is str \
@@ -2350,6 +2363,7 @@ def _payload_clean(state) -> bool:
                  "evidence_level"},
         "provenance": {"verified", "kind", "label",
                        "source_count", "sources_sha256",
+                       "frame_sources_sha256", "key_id",
                        "manifest_hash", "verification_hash",
                        "bundle_hash",
                        "capture_authenticity_proven",
@@ -2429,7 +2443,8 @@ def _payload_clean(state) -> bool:
                 return all(type(v) is dict
                            and walk(v, key, depth + 1, "chunk")
                            for v in value)
-            if key == "sources_sha256":
+            if key in ("sources_sha256",
+                       "frame_sources_sha256"):
                 return bool(value) and all(
                     type(v) is str
                     and _re.fullmatch(r"[0-9a-f]{64}", v)
@@ -2475,6 +2490,9 @@ def _payload_clean(state) -> bool:
         if key in ("manifest_hash", "verification_hash",
                    "bundle_hash", "attestation_hmac"):
             return bool(_re.fullmatch(r"[0-9a-f]{64}", value))
+        if key == "key_id":
+            return bool(_re.fullmatch(
+                r"gsik1-[0-9a-f]{16}", value))
         if key == "gate_set_version":
             return value == GATE_SET_VERSION
         return False
@@ -2949,7 +2967,25 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
                    provenance=None) -> dict:
     """Prequential cumulative verdict over complete fresh
     blocks. ``fit_predict(Xv, y_up, y_dn, train_mask, rows)``
-    returns (p_up, p_dn, p_up_calibrated) for ``rows``."""
+    returns (p_up, p_dn, p_up_calibrated) for ``rows``.
+
+    Measurement only: caller-supplied X/y cannot be bound to
+    a provenance token's frames here, so any provenance is
+    downgraded to fixture_or_unverified. The live path is
+    evaluate_frames, which derives X from the bound frames
+    itself and rechecks the binding first."""
+    return _evaluate_fresh_core(
+        X, y_up, y_dn, atr_row, spread_row, regimes=regimes,
+        fit_predict=fit_predict, fresh_start=fresh_start,
+        block_bars=block_bars, provenance=None)
+
+
+@_pinned16
+def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
+                         regimes=None, fit_predict=None,
+                         fresh_start=FRESH_START,
+                         block_bars=BLOCK_BARS,
+                         provenance=None) -> dict:
     if not _vocab_intact():
         raise ValueError(
             "evaluate_fresh: verdict vocabulary is not intact")
@@ -3291,13 +3327,13 @@ def evaluate_frames(frames: dict, now=None,
             for tf, frame in frames.items()):
         raise ValueError(
             "evaluate_frames: frames is not a TF mapping")
-    from .provenance import ProvenanceToken, frame_sources
+    from .provenance import ProvenanceToken
     if type(provenance) is ProvenanceToken \
-            and provenance.kind == "mt5_live":
-        bound = frame_sources(frames)
-        if bound is None or [b["sha256"] for b in bound] \
-                != provenance.source_hashes:
-            provenance = None
+            and not provenance.frames_bound(frames):
+        # Every kind rechecks the exact evaluated frames:
+        # an export token bound to one tape must not grade
+        # a swapped one, however fit its bundle was.
+        provenance = None
     from .mtf import TF_MINUTES as _TF_MINUTES
     _tf_norms = set()
     for _tf in _TF_MINUTES:
@@ -3374,9 +3410,9 @@ def evaluate_frames(frames: dict, now=None,
     regimes = regime_labels(
         h1_close["close"].reindex(X.index),
         atr.reindex(X.index))
-    return evaluate_fresh(X, y_up, y_dn, atr_row, spread_row,
-                          regimes=regimes,
-                          provenance=provenance)
+    return _evaluate_fresh_core(
+        X, y_up, y_dn, atr_row, spread_row, regimes=regimes,
+        provenance=provenance)
 
 
 def fresh_block_count(h1_index, now=None) -> int:

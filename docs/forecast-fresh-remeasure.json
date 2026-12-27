@@ -47,6 +47,8 @@
     "label": "fixture_or_unverified",
     "source_count": 0,
     "sources_sha256": [],
+    "frame_sources_sha256": [],
+    "key_id": null,
     "manifest_hash": null,
     "verification_hash": null,
     "bundle_hash": null,

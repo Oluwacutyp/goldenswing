@@ -834,7 +834,8 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
     unverified = {
         "verified": False, "kind": "fixture_or_unverified",
         "label": "fixture_or_unverified", "source_count": 0,
-        "sources_sha256": [], "manifest_hash": None,
+        "sources_sha256": [], "frame_sources_sha256": [],
+        "key_id": None, "manifest_hash": None,
         "verification_hash": None, "bundle_hash": None,
         "capture_authenticity_proven": False,
         "claim_scope":

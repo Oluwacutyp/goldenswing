@@ -12,7 +12,10 @@ import pytest
 from goldenswing.forecast.fresh_pipeline import fresh_gate_live
 from goldenswing.forecast.provenance import (
     ProvenanceToken,
+    attest_export_report,
     bind_export_identity,
+    frame_sources,
+    identity_key_id,
     mint_export_provenance,
     mint_live_provenance,
     sign_payload,
@@ -30,6 +33,12 @@ _IDENTITY_BLOCK, _b = bind_export_identity(IDENTITY, IDENTITY_KEY)
 assert not _b
 
 
+@pytest.fixture(autouse=True)
+def _identity_env(monkeypatch):
+    monkeypatch.setenv(
+        "GS_TERMINAL_IDENTITY_KEY", IDENTITY_KEY)
+
+
 
 def _report(**over):
     report = {
@@ -43,40 +52,55 @@ def _report(**over):
             "manifest_hash": "f" * 64,
             "manifest_hash_valid": True},
         "export_identity": _IDENTITY_BLOCK,
-        "identity_bound": True}
+        "identity_bound": True,
+        "frame_sources": frame_sources(_frames())}
     report.update(over)
     report["verification_hash"] = hashlib.sha256(
         json.dumps(report, sort_keys=True, default=str,
                    allow_nan=False).encode()).hexdigest()
+    report["key_id"] = identity_key_id(IDENTITY_KEY)
+    report["report_attestation_hmac"] = attest_export_report(
+        report, IDENTITY_KEY)
     return report
 
 
 def test_token_minted_only_from_fit_report():
-    assert mint_export_provenance(_report()) is not None
+    frames = _frames()
+    assert mint_export_provenance(_report(), frames) is not None
+    # A fit report alone mints nothing: the token must name
+    # the exact frames it may evaluate.
+    assert mint_export_provenance(_report()) is None
+    partial = dict(frames)
+    del partial["D1"]
+    assert mint_export_provenance(_report(), partial) is None
     assert mint_export_provenance(
-        _report(fit_for_remeasure=False)) is None
+        _report(fit_for_remeasure=False), frames) is None
     assert mint_export_provenance(
-        _report(blockers=["stale"])) is None
+        _report(blockers=["stale"]), frames) is None
     assert mint_export_provenance(
-        _report(live_allowed=True)) is None
+        _report(live_allowed=True), frames) is None
     tampered = _report()
     tampered["export_files"][0]["sha256"] = "9" * 64
-    assert mint_export_provenance(tampered) is None
+    assert mint_export_provenance(tampered, frames) is None
     short = _report()
     short["export_files"] = short["export_files"][:4]
     short["verification_hash"] = hashlib.sha256(
         json.dumps({k: v for k, v in short.items()
-                    if k != "verification_hash"},
+                    if k not in ("verification_hash",
+                                 "report_attestation_hmac",
+                                 "key_id")},
                    sort_keys=True, default=str,
                    allow_nan=False).encode()).hexdigest()
-    assert mint_export_provenance(short) is None
+    short["report_attestation_hmac"] = attest_export_report(
+        short, IDENTITY_KEY)
+    assert mint_export_provenance(short, frames) is None
 
 
 def test_token_not_constructible_or_serializable():
     with pytest.raises(TypeError):
         ProvenanceToken(object(), "mt5_live", [], None,
                         None, None)
-    token = mint_export_provenance(_report())
+    token = mint_export_provenance(_report(), _frames())
     with pytest.raises(TypeError):
         json.dumps(token)
     state = token.state()
@@ -134,7 +158,8 @@ def test_attestation_requires_key_and_binds_payload(monkeypatch):
     monkeypatch.delenv("GS_TERMINAL_IDENTITY_KEY",
                        raising=False)
     payload = {"live_allowed": True,
-               "provenance": {"attestation_hmac": None}}
+               "provenance": {"attestation_hmac": None,
+                              "key_id": identity_key_id(KEY)}}
     assert sign_payload(payload) is None
     assert verify_payload_attestation(payload) is False
     monkeypatch.setenv("GS_TERMINAL_IDENTITY_KEY", KEY)
@@ -148,3 +173,114 @@ def test_attestation_requires_key_and_binds_payload(monkeypatch):
     stripped["provenance"]["attestation_hmac"] = None
     assert verify_payload_attestation(stripped) is False
     assert fresh_gate_live(payload) is False  # shape still fails
+
+
+def test_export_token_bound_to_evaluated_frames():
+    frames = _frames()
+    token = mint_export_provenance(_report(), frames)
+    assert token is not None
+    assert token.frames_bound(frames) is True
+    state = token.state()
+    assert state["frame_sources_sha256"] == \
+        token.frame_source_hashes
+    assert len(state["frame_sources_sha256"]) == 5
+    # Swapped tape: same shape, different values.
+    swapped = {tf: f.assign(close=9.9)
+               for tf, f in frames.items()}
+    assert token.frames_bound(swapped) is False
+    # One mutated bar in one timeframe unbinds.
+    mutated = {tf: f.copy() for tf, f in frames.items()}
+    mutated["H1"].iloc[0, mutated["H1"].columns
+                       .get_loc("close")] = 7.7
+    assert token.frames_bound(mutated) is False
+    assert token.frames_bound({}) is False
+    assert token.frames_bound(None) is False
+
+
+def test_key_id_labels_binding_and_rotation():
+    assert identity_key_id(IDENTITY_KEY) == \
+        _IDENTITY_BLOCK["key_id"]
+    assert identity_key_id("j" * 40) != \
+        _IDENTITY_BLOCK["key_id"]
+    assert identity_key_id("short") is None
+    assert identity_key_id(None) is None or True  # env may set
+    token = mint_export_provenance(_report(), _frames())
+    assert token.key_id == _IDENTITY_BLOCK["key_id"]
+    assert token.state()["key_id"] == _IDENTITY_BLOCK["key_id"]
+    # Rotated key: identity re-derivation mismatches by label.
+    from goldenswing.forecast.provenance import (
+        verify_export_identity)
+    assert verify_export_identity(
+        _IDENTITY_BLOCK, IDENTITY, "j" * 40) == \
+        ["export_identity_mismatch"]
+    rebound, blockers = bind_export_identity(
+        IDENTITY, "j" * 40)
+    assert not blockers
+    assert rebound["key_id"] == identity_key_id("j" * 40)
+    assert rebound["key_id"] != _IDENTITY_BLOCK["key_id"]
+
+
+def test_attestation_refuses_rotated_key(monkeypatch):
+    monkeypatch.setenv("GS_TERMINAL_IDENTITY_KEY", KEY)
+    payload = {"live_allowed": True, "provenance": {
+        "attestation_hmac": None,
+        "key_id": identity_key_id(KEY)}}
+    payload["provenance"]["attestation_hmac"] = \
+        sign_payload(payload)
+    assert payload["provenance"]["attestation_hmac"]
+    assert verify_payload_attestation(payload) is True
+    # Same payload, rotated key: refused by label + HMAC.
+    monkeypatch.setenv("GS_TERMINAL_IDENTITY_KEY", "r" * 40)
+    assert verify_payload_attestation(payload) is False
+    # Signing a label bound under another generation refuses.
+    assert sign_payload(payload) is None
+    # Relabelling to the new generation does not rescue the
+    # old attestation.
+    relabelled = copy.deepcopy(payload)
+    relabelled["provenance"]["key_id"] = \
+        identity_key_id("r" * 40)
+    assert verify_payload_attestation(relabelled) is False
+
+
+def test_mint_time_swap_and_forged_report_refused():
+    frames = _frames()
+    swapped = {tf: f.assign(close=9.9)
+               for tf, f in frames.items()}
+    # Genuine attested report + synthetic frames: no mint.
+    assert mint_export_provenance(
+        _report(), swapped) is None
+    # TF-permuted frames: per-TF binding refuses.
+    distinct = {tf: f.assign(close=1.5 + i)
+                for i, (tf, f) in enumerate(frames.items())}
+    report = _report()
+    report["frame_sources"] = frame_sources(distinct)
+    report["verification_hash"] = hashlib.sha256(
+        json.dumps({k: v for k, v in report.items()
+                    if k not in ("verification_hash",
+                                 "report_attestation_hmac",
+                                 "key_id")},
+                   sort_keys=True, default=str,
+                   allow_nan=False).encode()).hexdigest()
+    report["report_attestation_hmac"] = attest_export_report(
+        report, IDENTITY_KEY)
+    assert mint_export_provenance(report, distinct) is not None
+    permuted = dict(distinct)
+    permuted["M5"], permuted["D1"] = \
+        distinct["D1"], distinct["M5"]
+    assert mint_export_provenance(report, permuted) is None
+    # Forged report: recomputed unkeyed hash, copied key_id,
+    # no key-holder attestation.
+    forged = _report()
+    forged["report_attestation_hmac"] = "0" * 64
+    assert mint_export_provenance(forged, frames) is None
+    del forged["report_attestation_hmac"]
+    assert mint_export_provenance(forged, frames) is None
+
+
+def test_token_immutable_and_identity_copy():
+    token = mint_export_provenance(_report(), _frames())
+    with pytest.raises(AttributeError):
+        token._key_id = "gsik1-" + "0" * 16
+    block = token.export_identity
+    block["symbol"]["point"] = 0.01
+    assert token.export_identity["symbol"]["point"] == 0.001

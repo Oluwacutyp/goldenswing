@@ -228,13 +228,22 @@ def remeasure(frames: dict, sources: list[dict] | None = None,
     fixture_or_unverified: labelled, live blocked.
     """
     prov = _provenance_state(provenance)
-    stated = [s.get("sha256") for s in sources or []
+    stated = {s.get("timeframe"): s.get("sha256")
+              for s in sources or []
               if isinstance(s, dict)
-              and s.get("timeframe") in MTF_TFS]
+              and s.get("timeframe") in MTF_TFS}
     if prov["verified"] and (
-            not stated
-            or sorted(stated) != sorted(prov["sources_sha256"])):
+            set(stated) != set(MTF_TFS)
+            or sorted(stated.values())
+            != sorted(prov["sources_sha256"])):
         provenance = None
+    if provenance is not None and prov["verified"]:
+        # File hashes name the bundle; frame hashes name the
+        # tape. Both must match what will be evaluated.
+        from .provenance import ProvenanceToken
+        if type(provenance) is not ProvenanceToken \
+                or not provenance.frames_bound(frames):
+            provenance = None
     audit = causal_audit(frames)
     result = evaluate_frames(frames, now=now,
                              provenance=provenance)

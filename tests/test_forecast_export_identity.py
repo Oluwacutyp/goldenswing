@@ -14,8 +14,11 @@ import pytest
 
 from goldenswing.forecast import ingest
 from goldenswing.forecast.provenance import (
+    attest_export_report,
     bind_export_identity,
     export_identity_block_valid,
+    frame_sources,
+    identity_key_id,
     mint_export_provenance,
     verify_export_identity,
 )
@@ -98,28 +101,58 @@ def _fit_report(block, bound=True):
         "manifest_claims": {
             "manifest_hash": "f" * 64,
             "manifest_hash_valid": True},
-        "export_identity": block, "identity_bound": bound}
+        "export_identity": block, "identity_bound": bound,
+        "frame_sources": frame_sources(_frames())}
     report["verification_hash"] = hashlib.sha256(
         json.dumps(report, sort_keys=True, default=str,
                    allow_nan=False).encode()).hexdigest()
+    report["key_id"] = identity_key_id(KEY)
+    report["report_attestation_hmac"] = attest_export_report(
+        report, KEY)
     return report
+
+
+def _frames():
+    import pandas as pd
+    idx = pd.date_range("2026-12-01", periods=10, freq="h",
+                        tz="UTC")
+    frame = pd.DataFrame(
+        {"open": 1.0, "high": 2.0, "low": 0.5,
+         "close": 1.5, "spread": 20.0}, index=idx)
+    return {tf: frame.copy()
+            for tf in ("M5", "M15", "H1", "H4", "D1")}
+
+
+@pytest.fixture(autouse=True)
+def _identity_env(monkeypatch):
+    monkeypatch.setenv("GS_TERMINAL_IDENTITY_KEY", KEY)
 
 
 def test_mint_requires_bound_identity():
     block, _ = bind_export_identity(IDENTITY, KEY)
-    token = mint_export_provenance(_fit_report(block))
+    token = mint_export_provenance(_fit_report(block),
+                                   _frames())
     assert token is not None
     assert token.export_identity["symbol"]["name"] == "XAUUSDm"
     assert mint_export_provenance(
-        _fit_report(block, bound=False)) is None
+        _fit_report(block, bound=False), _frames()) is None
     empty, _ = bind_export_identity(None, KEY)
-    assert mint_export_provenance(_fit_report(empty)) is None
+    assert mint_export_provenance(
+        _fit_report(empty), _frames()) is None
+    # Bound identity but no frames: nothing mints.
+    assert mint_export_provenance(_fit_report(block)) is None
     report = _fit_report(block)
     del report["export_identity"], report["identity_bound"]
     report["verification_hash"] = hashlib.sha256(
-        json.dumps(report, sort_keys=True, default=str,
+        json.dumps({k: v for k, v in report.items()
+                    if k not in ("verification_hash",
+                                 "report_attestation_hmac",
+                                 "key_id")},
+                   sort_keys=True, default=str,
                    allow_nan=False).encode()).hexdigest()
-    assert mint_export_provenance(report) is None
+    report["report_attestation_hmac"] = attest_export_report(
+        report, KEY)
+    assert mint_export_provenance(report, _frames()) is None
 
 
 def test_load_export_identity_no_follow_capped(tmp_path):
