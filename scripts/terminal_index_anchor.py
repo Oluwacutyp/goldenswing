@@ -13,15 +13,28 @@
     # and verify --prev-anchor <previous>; whole kept
     # sequence: chain --role current --anchor a1 --anchor a2
 
-Mint always emits the /2 record binding role +
-prev_anchor_hash (--role is required: no default role
-to confuse). Verify scope exact (before/audit/retention)
-or exact|prefix (current grown append-only). A bound
-prev link without the predecessor record presented
-blocks by name. Exit 0 = minted / declared match,
-3 = no declared match, 2 = usage. Declared match is
-never proven external keeping: anchored stays false,
-live_allowed stays false, capture authenticity unproven.
+Mint always emits the /3 record binding role +
+prev_anchor_hash + the retention context its role
+allows (--role is required: no default role to
+confuse). Role matrix: current/before bind neither
+hash; audit binds the plan (mint --retention-plan
+<plan.json>, after the plan, before the audit);
+retention binds plan + audit + discontinuity (mint
+--retention-plan <plan.json> --retention-audit
+<audit.json> --before-index <before-index.json>,
+after the audit receipt exists -- present it to
+continuity, never back into the audit). Bound values
+are derived from the documents, never typed hashes.
+Verify scope exact (before/audit/retention) or
+exact|prefix (current grown append-only); verify with
+the same document flags to judge the binding, without
+them the binding is declared-but-unjudged and named
+owed. A bound prev link without the predecessor
+record presented blocks by name. Exit 0 = minted /
+declared match, 3 = no declared match, 2 = usage.
+Declared match is never proven external keeping:
+anchored stays false, live_allowed stays false,
+capture authenticity unproven.
 """
 from __future__ import annotations
 
@@ -39,6 +52,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from goldenswing.execution.terminal_snapshot_archive import (  # noqa: E402
     ANCHOR_ROLES, ANCHOR_SOURCES, build_index_anchor,
+    retention_discontinuity_descriptor,
     verify_anchor_chain, verify_index_anchor)
 
 MAX_INPUT_BYTES = 5_000_000
@@ -191,6 +205,20 @@ def main(argv=None) -> int:
     mint.add_argument("--out", default=None,
                       help="anchor JSON; must not exist or "
                            "resolve to the index")
+    for _parser in (mint,):
+        _parser.add_argument(
+            "--retention-plan", default=None, metavar="PATH",
+            help="retention plan JSON whose plan_hash an "
+                 "audit/retention anchor binds (derived, "
+                 "never typed)")
+        _parser.add_argument(
+            "--retention-audit", default=None, metavar="PATH",
+            help="retention audit receipt JSON whose "
+                 "audit_hash a retention anchor binds")
+        _parser.add_argument(
+            "--before-index", default=None, metavar="PATH",
+            help="pre-prune index JSON the discontinuity "
+                 "descriptor is recomputed from")
     verify = sub.add_parser("verify", allow_abbrev=False)
     verify.add_argument("--index", required=True)
     verify.add_argument("--role", required=True,
@@ -204,6 +232,18 @@ def main(argv=None) -> int:
     verify.add_argument("--expected-index-hash", default=None,
                         help="externally recorded index_hash; "
                              "must agree with the anchor")
+    verify.add_argument(
+        "--retention-plan", default=None, metavar="PATH",
+        help="retention plan JSON to judge the bound "
+             "plan_hash against")
+    verify.add_argument(
+        "--retention-audit", default=None, metavar="PATH",
+        help="retention audit receipt JSON to judge the "
+             "bound audit_hash against")
+    verify.add_argument(
+        "--before-index", default=None, metavar="PATH",
+        help="pre-prune index JSON to recompute the "
+             "discontinuity descriptor from")
     chain = sub.add_parser("chain", allow_abbrev=False)
     chain.add_argument("--role", required=True,
                        choices=sorted(ANCHOR_ROLES))
@@ -251,16 +291,36 @@ def main(argv=None) -> int:
                     raise InputRefused(
                         "prev_anchor_not_object:"
                         f"{args.prev_anchor}")
+            documents = {}
+            for flag, label in (
+                    (args.retention_plan, "retention_plan"),
+                    (args.retention_audit, "retention_audit"),
+                    (args.before_index, "before_index")):
+                if flag:
+                    document = _read_json(flag)
+                    if not isinstance(document, dict):
+                        raise InputRefused(
+                            f"{label}_not_object:{flag}")
+                    documents[label] = document
             anchor = build_index_anchor(
                 index, anchored_at=anchored_at,
                 anchor_source=args.anchor_source,
                 role=args.role, prev_anchor=prev_anchor,
-                schema_v2=True)
+                schema_v3=True,
+                retention_plan=documents.get(
+                    "retention_plan"),
+                retention_audit=documents.get(
+                    "retention_audit"),
+                before_index=documents.get("before_index"))
             if args.out:
-                if Path(args.out).resolve() in (
-                        Path(args.index).resolve(),
-                        Path(args.prev_anchor).resolve()
-                        if args.prev_anchor else None):
+                inputs = {Path(args.index).resolve()}
+                for flag in (args.prev_anchor,
+                             args.retention_plan,
+                             args.retention_audit,
+                             args.before_index):
+                    if flag:
+                        inputs.add(Path(flag).resolve())
+                if Path(args.out).resolve() in inputs:
                     raise InputRefused("out_resolves_to_input")
                 _write_atomic(args.out, anchor)
             else:
@@ -272,6 +332,10 @@ def main(argv=None) -> int:
                   f"entries={anchor['entry_count']} "
                   f"prev_anchor_hash="
                   f"{anchor['prev_anchor_hash']} "
+                  f"retention_plan_hash="
+                  f"{anchor['retention_plan_hash']} "
+                  f"retention_audit_hash="
+                  f"{anchor['retention_audit_hash']} "
                   f"source={anchor['anchor_source']} "
                   "record_externally_owed", file=sys.stderr)
             return 0
@@ -289,13 +353,69 @@ def main(argv=None) -> int:
             if not isinstance(prev_anchor, dict):
                 raise InputRefused(
                     f"prev_anchor_not_object:{args.prev_anchor}")
+        # Expected binding derived from presented
+        # documents, never typed hashes.
+        expected_plan_hash = None
+        expected_audit_hash = None
+        expected_discontinuity = None
+        discontinuity_owed = False
+        plan_document = audit_document = None
+        if args.retention_plan:
+            plan_document = _read_json(args.retention_plan)
+            if not isinstance(plan_document, dict):
+                raise InputRefused(
+                    "retention_plan_not_object:"
+                    f"{args.retention_plan}")
+            expected_plan_hash = plan_document.get(
+                "plan_hash")
+        if args.retention_audit:
+            audit_document = _read_json(
+                args.retention_audit)
+            if not isinstance(audit_document, dict):
+                raise InputRefused(
+                    "retention_audit_not_object:"
+                    f"{args.retention_audit}")
+            expected_audit_hash = audit_document.get(
+                "audit_hash")
+            if expected_plan_hash is None:
+                expected_plan_hash = audit_document.get(
+                    "plan_hash")
+        if args.role == "retention" and (
+                audit_document is not None
+                or args.before_index):
+            if audit_document is None \
+                    or not args.before_index:
+                discontinuity_owed = True
+            else:
+                before_document = _read_json(
+                    args.before_index)
+                if not isinstance(before_document, dict):
+                    raise InputRefused(
+                        "before_index_not_object:"
+                        f"{args.before_index}")
+                try:
+                    expected_discontinuity = \
+                        retention_discontinuity_descriptor(
+                            before_document, index,
+                            audit_document)
+                except ValueError:
+                    discontinuity_owed = True
         verdict = verify_index_anchor(
             index, anchor, role=args.role,
-            prev_anchor=prev_anchor)
+            prev_anchor=prev_anchor,
+            expected_retention_plan_hash=
+            expected_plan_hash,
+            expected_retention_audit_hash=
+            expected_audit_hash,
+            expected_discontinuity=
+            expected_discontinuity,
+            discontinuity_recompute_owed=
+            discontinuity_owed)
         print(json.dumps(verdict, indent=2, sort_keys=True))
         print(f"declared_match={verdict['declared_match']} "
               f"anchored={verdict['anchored']} "
               f"scope={verdict['scope']} "
+              f"binding_status={verdict['binding_status']} "
               f"findings={verdict['findings']}",
               file=sys.stderr)
         return 0 if verdict["declared_match"] else 3

@@ -239,28 +239,65 @@ Anchor tooling: `scripts/terminal_index_anchor.py mint
 --index <index> --role current|before|audit|retention
 --anchor-source git|timestamp_service|email|chat|
 operator_record|other_external [--prev-anchor <previous>]
---out <anchor.json>` mints a closed-schema /2 record binding
+--out <anchor.json>` mints a closed-schema /3 record binding
 role/`index_hash`/head/entry_count/`index_created_at`/
-`prev_anchor_hash` (unverifiable index, unknown source/role,
+`prev_anchor_hash` plus the retention context its role
+allows (unverifiable index, unknown source/role,
 anchored-at before creation or future, cross-role or
 same-index-replay predecessor refuse) for recording
 externally; `verify --role <role> [--prev-anchor <previous>]`
 judges it against a presented index in that slot, and
 `chain --role <role> --anchor <a1> --anchor <a2> ...` judges
-the kept sequence (genesis, link, fork, duplicate, replay).
-Roles are consumer slots: `current` live index, `before`
+the kept sequence (genesis, link, fork, duplicate, replay,
+bound-audit replay, unbound discontinuity link). Roles are
+consumer slots: `current` live index, `before`
 pre-prune/planning index, `audit` index at retention-audit
-time, `retention` rebuilt post-prune index. A /2 anchor in
-the wrong slot, the same anchor aliased across slots, or a
-legacy /1 record in a per-role slot blocks by name; /1
-current still declares with `external_anchor_remint_v2_owed`.
-Prefix scope is current-only (grown append-only, tail counted
-unanchored, refresh owed); before/audit/retention judge exact
-only, and a before/audit anchor minted after the plan/audit
-blocks as postdating its bound. A bound `prev_anchor_hash`
-without the predecessor record presented blocks
-(`index_anchor_prev_presentation_owed`); hash-only per-role
-input is labelled `declared_hash_only` and owes the record.
+time, `retention` rebuilt post-prune index. Retention
+binding follows a role matrix shaped by temporality:
+current/before bind neither hash (a before anchor predates
+the plan); an audit anchor binds `plan_hash` (mint
+`--retention-plan <plan.json>`, after the plan and before
+the audit); a retention anchor binds `plan_hash` +
+`audit_hash` + a discontinuity descriptor recomputed from
+the before/rebuilt indexes and the audit's
+pruned/added/remaining sets (mint `--retention-plan
+<plan.json> --retention-audit <audit.json> --before-index
+<before-index.json>`, after the audit receipt exists).
+Bound values are derived from the documents — hashes
+recomputed, schema/plan/index agreement checked — never
+typed; minting an unbound audit/retention anchor refuses.
+The retention anchor is judged post-receipt (continuity):
+presenting it back into the retention audit blocks as
+`retention_index_anchor_binds_audit_hash_self_reference`,
+and continuity excludes retention inputs from the audit
+recompute. Where binding is in play (plan/audit presented),
+an unbound /2 audit/retention record blocks as
+`index_anchor_retention_binding_unbound_legacy` and
+hash-only input blocks as
+`index_anchor_retention_binding_unbound_hash_only` —
+neither discharges the role owed; standalone, a /2 bound
+slot still declares owing `external_anchor_remint_v3_owed`.
+A bound anchor presented without its plan/audit context is
+`declared_bound_unjudged` and owes
+`external_anchor_binding_context_owed`. Verdicts expose
+`anchor_hash` and the declared bound hashes so the exact
+record judged can be compared against the externally kept
+copy; the alert/watch summary carries `binding_status` +
+bound hashes, and a binding change or loss at constant
+scope events as anchor regression. A /2 or /3 anchor in
+the wrong slot, the same anchor (or bare hash) aliased
+across slots, or a legacy /1 record in a per-role slot
+blocks by name; /1 current still declares with
+`external_anchor_remint_v2_owed`. Prefix scope is
+current-only (grown append-only, tail counted unanchored,
+refresh owed); before/audit/retention judge exact only, a
+before/audit anchor minted after the plan/audit blocks as
+postdating its bound, and an audit/retention anchor minted
+before the plan/audit it binds blocks as predating it. A
+bound `prev_anchor_hash` without the predecessor record
+presented blocks (`index_anchor_prev_presentation_owed`);
+hash-only per-role input outside a bound context is
+labelled `declared_hash_only` and owes the record.
 Audit/continuity/health/alert/delivery/retention/plan accept
 the per-role `--expected-<role>-index-hash`,
 `--<role>-index-anchor`, and `--prev-<role>-index-anchor`
@@ -286,4 +323,11 @@ before/audit index or a current anchor recompute with the
 new per-role owed/shape and verify inconsistent against
 the stored body — remint owed, named here rather than
 silently excused; no-anchor, no-chain receipts remain
-legacy-exact.
+legacy-exact. Likewise, receipts minted before retention
+binding that embedded a retention-anchor verdict, or that
+are presented with unbound /2 audit/retention anchors
+where a plan/audit is in play, block or verify
+inconsistent by name — remint the bound /3 anchors in
+the order above; audit receipts minted without a
+retention anchor (the bound workflow) stay exact through
+continuity.

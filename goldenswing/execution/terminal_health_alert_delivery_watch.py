@@ -502,9 +502,13 @@ def _receipt_summary(label, receipt, now):
         if _anchor_ok:
             for _role, _verdict in _anchors.items():
                 if not isinstance(_verdict, dict) or set(
-                        _verdict) != {
-                        "anchored", "declared_match", "scope",
-                        "chain_status"} \
+                        _verdict) not in (
+                        {"anchored", "declared_match", "scope",
+                         "chain_status"},
+                        {"anchored", "declared_match", "scope",
+                         "chain_status", "binding_status",
+                         "declared_bound_plan_hash",
+                         "declared_bound_audit_hash"}) \
                         or _verdict.get("anchored") is not False \
                         or not isinstance(
                             _verdict.get("declared_match"), bool) \
@@ -516,7 +520,35 @@ def _receipt_summary(label, receipt, now):
                         or (_verdict["declared_match"]
                             and _verdict["scope"] == "none") \
                         or (not _verdict["declared_match"]
-                            and _verdict["scope"] != "none"):
+                            and _verdict["scope"] != "none") \
+                        or ("binding_status" in _verdict and (
+                            _verdict.get("binding_status")
+                            not in ("declared_bound",
+                                    "declared_bound_unjudged",
+                                    "unbound", "none")
+                            or any(
+                                _verdict.get(field) is not None
+                                and not _is_digest(
+                                    _verdict.get(field))
+                                for field in (
+                                    "declared_bound_plan_hash",
+                                    "declared_bound_audit_hash"))
+                            or (_verdict["binding_status"]
+                                == "declared_bound"
+                                and _role == "retention"
+                                and (_verdict.get(
+                                    "declared_bound_plan_hash")
+                                    is None
+                                    or _verdict.get(
+                                        "declared_bound_"
+                                        "audit_hash")
+                                    is None))
+                            or (_verdict["binding_status"]
+                                == "declared_bound"
+                                and _role == "audit"
+                                and _verdict.get(
+                                    "declared_bound_plan_hash")
+                                is None))):
                     _anchor_ok = False
                     break
                 _clean[_role] = dict(_verdict)
@@ -833,6 +865,31 @@ def watch_health_alert_delivery(
                 "index_anchor_regression:"
                 + ",".join(_regressed))
             owed.append("external_index_anchor_owed")
+        # Binding change/loss at constant scope: a role
+        # that declared-bound one plan/audit and now binds
+        # another (or none) is a regression event, never
+        # silence -- the summary hashes move the watch
+        # hash, so dedupe cannot swallow it.
+        _binding_changed = sorted(
+            role for role, verdict in _prev_anchors.items()
+            if verdict.get("binding_status")
+            == "declared_bound" and (
+                role not in _cur_anchors
+                or _cur_anchors[role].get("binding_status")
+                != "declared_bound"
+                or _cur_anchors[role].get(
+                    "declared_bound_plan_hash")
+                != verdict.get("declared_bound_plan_hash")
+                or _cur_anchors[role].get(
+                    "declared_bound_audit_hash")
+                != verdict.get("declared_bound_audit_hash")))
+        if _binding_changed:
+            if "new_finding" not in events:
+                events.append("new_finding")
+            reasons.append(
+                "index_anchor_binding_changed:"
+                + ",".join(_binding_changed))
+            owed.append("external_anchor_provenance_owed")
         if current["dead_letter_count"] is not None \
                 and previous["dead_letter_count"] is not None:
             delta = current["dead_letter_count"] \

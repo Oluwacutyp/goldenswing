@@ -81,8 +81,9 @@ from collections import Counter
 from datetime import datetime, timezone
 
 from goldenswing.execution.terminal_snapshot_archive import (
-    MAX_ARCHIVE_BUNDLES, MAX_DEMO_AGE_SECONDS, _scan_index,
-    _verify_all, audit_archive, judge_role_anchor)
+    ANCHOR_SCHEMA_V3, MAX_ARCHIVE_BUNDLES,
+    MAX_DEMO_AGE_SECONDS, _scan_index, _verify_all,
+    audit_archive, judge_role_anchor)
 from goldenswing.execution.terminal_snapshot_retention import (
     SCHEMA as PLAN_SCHEMA, normalize_policy, plan_retention,
     verify_retention_plan)
@@ -556,9 +557,14 @@ def audit_retention(plan, before_bundles, current_bundles, *,
         blocked.append("demo_first_chronology_not_preserved")
 
     # Per-role anchors: before (pre-prune, exact, must
-    # not postdate the plan) and retention (rebuilt
-    # post-prune index, exact). Same anchor object in
-    # both slots is aliasing, blocked by name.
+    # not postdate the plan) is judged here; retention
+    # is post-receipt only -- a /3 retention anchor
+    # binds this receipt's audit_hash, so it cannot be
+    # an input to minting it (self-reference, blocked
+    # by name; present it to continuity), and an
+    # unbound /2 or hash-only retention input blocks
+    # rather than discharging the owed. Same anchor
+    # object in both slots is aliasing, blocked by name.
     if isinstance(before_index_anchor, dict) \
             and isinstance(retention_index_anchor, dict) \
             and before_index_anchor.get("anchor_hash") \
@@ -575,6 +581,9 @@ def audit_retention(plan, before_bundles, current_bundles, *,
             index_anchor=before_index_anchor,
             prev_index_anchor=prev_before_index_anchor,
             now=now)
+    _plan_hash = plan.get("plan_hash") \
+        if isinstance(plan.get("plan_hash"), str) \
+        and _HEX64.match(plan["plan_hash"]) else None
     retention_anchor_verdict, _r_blocked, _r_owed = \
         judge_role_anchor(
             current_index, role="retention",
@@ -582,7 +591,22 @@ def audit_retention(plan, before_bundles, current_bundles, *,
             expected_retention_index_hash,
             index_anchor=retention_index_anchor,
             prev_index_anchor=prev_retention_index_anchor,
+            expected_retention_plan_hash=_plan_hash,
+            discontinuity_recompute_owed=
+            retention_index_anchor is not None,
             now=now)
+    if isinstance(retention_index_anchor, dict) \
+            and retention_index_anchor.get("schema") \
+            == ANCHOR_SCHEMA_V3:
+        blocked.append(
+            "retention_index_anchor_binds_audit_hash_"
+            "self_reference")
+        retention_anchor_verdict["declared_match"] = False
+        retention_anchor_verdict["scope"] = "none"
+        retention_anchor_verdict["findings"] = sorted(set(
+            retention_anchor_verdict["findings"] + [
+                "retention_index_anchor_binds_audit_hash_"
+                "self_reference"]))
     _anchored_at = _parse_time(
         before_anchor_verdict.get("anchored_at"))
     if before_anchor_verdict["declared_match"] \

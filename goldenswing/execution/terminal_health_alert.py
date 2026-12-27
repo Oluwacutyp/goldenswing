@@ -735,7 +735,36 @@ def evaluate_health_alert(health_receipts, bundles, *,
                     (verdict or {}).get("chain_status")
                     if (verdict or {}).get("chain_status") in (
                         "genesis", "verified", "unbound",
-                        "none") else "none"}
+                        "none") else "none",
+                    # Binding summary rides along only
+                    # when the verdict carries it, so a
+                    # plan/audit swap at constant scope is
+                    # visible downstream; legacy summaries
+                    # keep the exact 4-key shape.
+                    **({
+                        "binding_status":
+                        verdict.get("binding_status")
+                        if verdict.get("binding_status") in (
+                            "declared_bound",
+                            "declared_bound_unjudged",
+                            "unbound", "none") else "unbound",
+                        "declared_bound_plan_hash":
+                        verdict.get("declared_bound_plan_hash")
+                        if isinstance(verdict.get(
+                            "declared_bound_plan_hash"), str)
+                        and _HEX64.match(verdict[
+                            "declared_bound_plan_hash"])
+                        else None,
+                        "declared_bound_audit_hash":
+                        verdict.get("declared_bound_audit_hash")
+                        if isinstance(verdict.get(
+                            "declared_bound_audit_hash"), str)
+                        and _HEX64.match(verdict[
+                            "declared_bound_audit_hash"])
+                        else None}
+                       if isinstance(verdict, dict)
+                       and "binding_status" in verdict
+                       else {})}
                 for role, verdict in
                 recomputed["archive"]["index_anchors"].items()}}
                if recomputed and isinstance(

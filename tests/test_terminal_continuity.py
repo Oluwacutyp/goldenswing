@@ -1234,22 +1234,54 @@ def test_per_role_anchors_before_audit_retention():
     rebuilt = build_archive_index(
         remaining, created_at=PLAN_NOW + timedelta(hours=1),
         identity_key=KEY)
+    # Audit anchor binds the plan, minted after the plan
+    # and before the audit; retention anchor binds plan +
+    # audit + discontinuity, minted after the audit
+    # receipt exists and judged post-receipt here.
     audit_anchor = build_index_anchor(
         rebuilt, anchored_at=PLAN_NOW + timedelta(hours=2),
-        role="audit", now=AUDIT_NOW)
-    retention_anchor = build_index_anchor(
-        rebuilt, anchored_at=PLAN_NOW + timedelta(hours=2),
-        role="retention", now=AUDIT_NOW)
+        role="audit", retention_plan=plan, now=AUDIT_NOW)
+    assert audit_anchor["schema"].endswith("/3")
+    assert audit_anchor["retention_plan_hash"] \
+        == plan["plan_hash"]
+    assert audit_anchor["retention_audit_hash"] is None
     audit = audit_retention(
         plan, bundles, remaining, before_index=before_index,
         current_index=rebuilt, now=AUDIT_NOW, identity_key=KEY,
-        before_index_anchor=before_anchor,
-        retention_index_anchor=retention_anchor)
+        before_index_anchor=before_anchor)
     assert audit["status"] == "complete", audit["findings"]
     assert audit["index"]["index_anchors"]["before"][
         "declared_match"] is True
     assert audit["index"]["index_anchors"]["retention"][
         "anchored"] is False
+    assert audit["index"]["index_anchors"]["retention"][
+        "declared_match"] is False
+    assert "external_retention_index_anchor_owed" \
+        in audit["owed"]
+    retention_anchor = build_index_anchor(
+        rebuilt, anchored_at=AUDIT_NOW + timedelta(minutes=30),
+        role="retention", retention_plan=plan,
+        retention_audit=audit, before_index=before_index,
+        now=AUDIT_NOW + HOUR)
+    assert retention_anchor["retention_plan_hash"] \
+        == plan["plan_hash"]
+    assert retention_anchor["retention_audit_hash"] \
+        == audit["audit_hash"]
+    assert retention_anchor["retention_discontinuity"][
+        "kind"] == "prune_rebuild"
+    assert retention_anchor["retention_discontinuity"][
+        "before_index_hash"] == before_index["index_hash"]
+    # Presenting the bound retention anchor back into
+    # the audit is self-reference, blocked by name.
+    self_ref = audit_retention(
+        plan, bundles, remaining, before_index=before_index,
+        current_index=rebuilt, now=AUDIT_NOW + HOUR,
+        identity_key=KEY,
+        before_index_anchor=before_anchor,
+        retention_index_anchor=retention_anchor)
+    assert self_ref["status"] == "blocked"
+    assert any("self_reference" in f
+               for f in self_ref["findings"])
     receipt = monitor_continuity(
         remaining, index=rebuilt, retention_plan=plan,
         retention_audit=audit, before_bundles=bundles,
@@ -1262,6 +1294,19 @@ def test_per_role_anchors_before_audit_retention():
     assert anchors["before"]["declared_match"] is True
     assert anchors["audit"]["declared_match"] is True
     assert anchors["retention"]["declared_match"] is True
+    assert anchors["audit"]["binding_status"] \
+        == "declared_bound"
+    assert anchors["audit"]["declared_bound_plan_hash"] \
+        == plan["plan_hash"]
+    assert anchors["retention"]["binding_status"] \
+        == "declared_bound"
+    assert anchors["retention"][
+        "declared_bound_audit_hash"] == audit["audit_hash"]
+    assert anchors["retention"]["anchor_hash"] \
+        == retention_anchor["anchor_hash"]
+    assert anchors["retention"][
+        "retention_discontinuity"]["kind"] \
+        == "prune_rebuild"
     assert all(v["anchored"] is False
                for v in anchors.values()
                if isinstance(v, dict))
@@ -1270,6 +1315,48 @@ def test_per_role_anchors_before_audit_retention():
     assert "external_audit_index_anchor_owed" \
         not in receipt["owed"]
     assert "external_anchor_provenance_owed" in receipt["owed"]
+    assert not any("anchor" in f
+                   for f in receipt["findings"]), \
+        receipt["findings"]
+    # Hash-only retention input in a bound slot blocks:
+    # a bare index hash binds no plan/audit.
+    hash_only = monitor_continuity(
+        remaining, index=rebuilt, retention_plan=plan,
+        retention_audit=audit, before_bundles=bundles,
+        before_index=before_index, audit_index=rebuilt,
+        now=AUDIT_NOW + HOUR, identity_key=KEY,
+        before_index_anchor=before_anchor,
+        audit_index_anchor=audit_anchor,
+        expected_retention_index_hash=rebuilt["index_hash"])
+    assert hash_only["status"] == "blocked"
+    assert any("unbound_hash_only" in f
+               for f in hash_only["findings"])
+    # Unbound legacy /2 retention record blocks where
+    # binding is in play -- no presenter opt-out.
+    legacy = {k: v for k, v in retention_anchor.items()
+              if k not in ("retention_plan_hash",
+                           "retention_audit_hash",
+                           "retention_discontinuity",
+                           "anchor_hash")}
+    legacy["schema"] = \
+        "goldenswing-terminal-index-anchor/2"
+    from goldenswing.execution.terminal_snapshot_archive \
+        import _ANCHOR_HONESTY_V2, _hash as _anchor_hash
+    legacy["honesty_bound"] = _ANCHOR_HONESTY_V2
+    legacy["anchor_hash"] = _anchor_hash(legacy)
+    unbound = monitor_continuity(
+        remaining, index=rebuilt, retention_plan=plan,
+        retention_audit=audit, before_bundles=bundles,
+        before_index=before_index, audit_index=rebuilt,
+        now=AUDIT_NOW + HOUR, identity_key=KEY,
+        before_index_anchor=before_anchor,
+        audit_index_anchor=audit_anchor,
+        retention_index_anchor=legacy)
+    assert unbound["status"] == "blocked"
+    assert any("retention_binding_unbound_legacy" in f
+               for f in unbound["findings"])
+    assert "external_anchor_remint_v3_owed" \
+        in unbound["owed"]
     # Only-current anchor discharges only current owed.
     current_anchor = build_index_anchor(
         rebuilt, anchored_at=PLAN_NOW + timedelta(hours=2),

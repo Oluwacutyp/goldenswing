@@ -86,9 +86,11 @@ from datetime import datetime, timedelta, timezone
 from goldenswing.execution.terminal_retention_audit import (
     SCHEMA as AUDIT_SCHEMA, verify_retention_audit)
 from goldenswing.execution.terminal_snapshot_archive import (
-    MAX_ARCHIVE_BUNDLES, _scan_index, _symbol_base,
-    _verify_all, audit_archive, gate_rebind_proofs,
-    judge_role_anchor, rebind_covers)
+    MAX_ARCHIVE_BUNDLES, _scan_index,
+    _symbol_base, _verify_all, audit_archive,
+    gate_rebind_proofs, judge_role_anchor, rebind_covers,
+    retention_discontinuity_descriptor,
+    verified_index_entries)
 from goldenswing.execution.terminal_snapshot_retention import (
     SCHEMA as PLAN_SCHEMA, verify_retention_plan)
 
@@ -557,6 +559,66 @@ def monitor_continuity(bundles, *, index=None,
             else:
                 _seen_anchor_hashes[
                     _anchor["anchor_hash"]] = _role
+    # Hash-only aliasing: the same bare index hash
+    # presented for two roles discharges neither.
+    _hash_only_inputs = {
+        "before": expected_before_index_hash
+        if before_index_anchor is None else None,
+        "audit": expected_audit_index_hash
+        if audit_index_anchor is None else None,
+        "retention": expected_retention_index_hash
+        if retention_index_anchor is None else None}
+    _seen_hash_only = {}
+    for _role, _hash_only in _hash_only_inputs.items():
+        if isinstance(_hash_only, str):
+            if _hash_only in _seen_hash_only:
+                blocked.append(
+                    "index_anchor_aliased_across_roles:"
+                    + _seen_hash_only[_hash_only]
+                    + "+" + _role)
+            else:
+                _seen_hash_only[_hash_only] = _role
+    # Retention binding context, derived from the
+    # presented plan/audit documents (claim-checked
+    # above), never from the anchors themselves. Audit
+    # anchor binds plan_hash; retention anchor binds
+    # plan_hash + audit_hash + the discontinuity
+    # descriptor recomputed from the before/rebuilt
+    # indexes and the audit sets. Without the before
+    # index the descriptor cannot be recomputed and a
+    # presented retention anchor blocks by name rather
+    # than declaring on its own descriptor.
+    _expected_plan_hash = None
+    if plan is not None and isinstance(
+            plan.get("plan_hash"), str) \
+            and _HEX64.match(plan["plan_hash"]):
+        _expected_plan_hash = plan["plan_hash"]
+    elif audit is not None and isinstance(
+            audit.get("plan_hash"), str) \
+            and _HEX64.match(audit["plan_hash"]):
+        _expected_plan_hash = audit["plan_hash"]
+    _expected_audit_hash = None
+    if audit is not None and isinstance(
+            audit.get("audit_hash"), str) \
+            and _HEX64.match(audit["audit_hash"]):
+        _expected_audit_hash = audit["audit_hash"]
+    _retention_index = audit_index \
+        if audit_index is not None else index
+    _expected_discontinuity = None
+    _discontinuity_owed = False
+    if audit is not None and retention_index_anchor \
+            is not None:
+        if before_index is None \
+                or _retention_index is None:
+            _discontinuity_owed = True
+        else:
+            try:
+                _expected_discontinuity = \
+                    retention_discontinuity_descriptor(
+                        before_index, _retention_index,
+                        audit)
+            except ValueError:
+                _discontinuity_owed = True
     before_anchor_verdict, _b_blocked, _b_owed = \
         judge_role_anchor(
             before_index, role="before",
@@ -571,10 +633,15 @@ def monitor_continuity(bundles, *, index=None,
             expected_index_hash=expected_audit_index_hash,
             index_anchor=audit_index_anchor,
             prev_index_anchor=prev_audit_index_anchor,
+            expected_retention_plan_hash=
+            _expected_plan_hash,
             now=now)
     # Temporal binding: a before anchor minted after the
     # plan, or an audit anchor minted after the audit,
     # proves nothing about the state at that moment.
+    # Floors: an audit anchor binding the plan cannot
+    # predate it; a retention anchor binding the audit
+    # cannot predate it (knowledge-impossible bindings).
     for _verdict, _bound, _name in (
             (before_anchor_verdict, planned_at,
              "before_index_anchor_postdates_plan"),
@@ -587,15 +654,93 @@ def monitor_continuity(bundles, *, index=None,
             blocked.append(_name)
             _verdict["declared_match"] = False
             _verdict["scope"] = "none"
+    _audit_anchored_at = _parse_time(
+        audit_anchor_verdict.get("anchored_at"))
+    if audit_anchor_verdict["declared_match"] \
+            and planned_at is not None \
+            and _audit_anchored_at is not None \
+            and _audit_anchored_at < planned_at:
+        blocked.append("audit_index_anchor_predates_plan")
+        audit_anchor_verdict["declared_match"] = False
+        audit_anchor_verdict["scope"] = "none"
     retention_anchor_verdict, _r_blocked, _r_owed = \
         judge_role_anchor(
-            audit_index if audit_index is not None else index,
+            _retention_index,
             role="retention",
             expected_index_hash=
             expected_retention_index_hash,
             index_anchor=retention_index_anchor,
             prev_index_anchor=prev_retention_index_anchor,
+            expected_retention_plan_hash=
+            _expected_plan_hash,
+            expected_retention_audit_hash=
+            _expected_audit_hash,
+            expected_discontinuity=
+            _expected_discontinuity,
+            discontinuity_recompute_owed=
+            _discontinuity_owed,
             now=now)
+    _retention_anchored_at = _parse_time(
+        retention_anchor_verdict.get("anchored_at"))
+    if retention_anchor_verdict["declared_match"] \
+            and audited_at is not None \
+            and _retention_anchored_at is not None \
+            and _retention_anchored_at < audited_at:
+        blocked.append(
+            "retention_index_anchor_predates_audit")
+        retention_anchor_verdict["declared_match"] = False
+        retention_anchor_verdict["scope"] = "none"
+    # Descriptor/phase coherence: a prune discontinuity
+    # bound to a no-candidates audit (or a none/relabel
+    # bound to an executed prune) is incoherent even
+    # when every hash agrees.
+    if retention_anchor_verdict["declared_match"] \
+            and _expected_discontinuity is not None \
+            and audit is not None:
+        _kind = _expected_discontinuity["kind"]
+        _phase = audit.get("phase")
+        if (_kind == "prune_rebuild") != (
+                _phase in ("executed_exact",
+                           "partially_executed",
+                           "pruned_beyond_plan")):
+            blocked.append(
+                "index_anchor_discontinuity_phase_"
+                "incoherent")
+            retention_anchor_verdict["declared_match"] = False
+            retention_anchor_verdict["scope"] = "none"
+    # Chain gap: a prev retention anchor whose index is
+    # neither the descriptor's before index nor an
+    # append-only prefix of it leaves an intermediate
+    # rebuild explained by neither link.
+    if retention_anchor_verdict["declared_match"] \
+            and isinstance(prev_retention_index_anchor, dict) \
+            and _expected_discontinuity is not None \
+            and before_index is not None \
+            and prev_retention_index_anchor.get("index_hash") \
+            != _expected_discontinuity["before_index_hash"]:
+        _prev_count = prev_retention_index_anchor.get(
+            "entry_count")
+        _gap = True
+        if isinstance(_prev_count, int) \
+                and not isinstance(_prev_count, bool) \
+                and 1 <= _prev_count:
+            try:
+                _before_entries = verified_index_entries(
+                    before_index, now=now)
+            except (ValueError, TypeError):
+                _before_entries = []
+            if _prev_count <= len(_before_entries) \
+                    and _before_entries[_prev_count - 1][
+                        "entry_hash"] \
+                    == prev_retention_index_anchor.get(
+                        "head_entry_hash"):
+                _gap = False
+        if _gap:
+            blocked.append(
+                "index_anchor_retention_chain_gap_"
+                "unexplained")
+            retention_anchor_verdict["declared_match"] = False
+            retention_anchor_verdict["scope"] = "none"
     blocked += _b_blocked + _a_blocked
     if any(v is not None for v in (
             expected_retention_index_hash,
@@ -690,6 +835,18 @@ def monitor_continuity(bundles, *, index=None,
                 owed.append("audit_index_owed")
                 alert("critical", "retention_chain_recompute_owed")
             else:
+                # Recompute split: retention anchor
+                # inputs are post-receipt layer only -- a
+                # /3 retention anchor binds this audit's
+                # hash, so it was minted after the
+                # receipt and cannot be an input to
+                # recomputing it; unbound legacy/hash-only
+                # inputs block by name above. None of
+                # them enter the audit recompute. A
+                # pre-/3 receipt that embedded a
+                # retention verdict therefore mismatches
+                # here by name, remint owed, never
+                # silently excused.
                 verdict = verify_retention_audit(
                     audit, plan, before_bundles, audit_time_bundles,
                     before_index=before_index,
@@ -705,12 +862,9 @@ def monitor_continuity(bundles, *, index=None,
                     before_index_anchor=before_index_anchor,
                     prev_before_index_anchor=
                     prev_before_index_anchor,
-                    expected_retention_index_hash=
-                    expected_retention_index_hash,
-                    retention_index_anchor=
-                    retention_index_anchor,
-                    prev_retention_index_anchor=
-                    prev_retention_index_anchor)
+                    expected_retention_index_hash=None,
+                    retention_index_anchor=None,
+                    prev_retention_index_anchor=None)
                 recompute_status = f"verified_{verdict['status']}"
                 audit_verified_complete = \
                     verdict["status"] == "complete"

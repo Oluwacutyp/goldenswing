@@ -81,6 +81,18 @@ SCHEMA = "goldenswing-terminal-snapshot-archive-audit/1"
 INDEX_SCHEMA = "goldenswing-terminal-snapshot-archive-index/1"
 ANCHOR_SCHEMA = "goldenswing-terminal-index-anchor/1"
 ANCHOR_SCHEMA_V2 = "goldenswing-terminal-index-anchor/2"
+ANCHOR_SCHEMA_V3 = "goldenswing-terminal-index-anchor/3"
+# Retention plan/audit schema strings, named here so a
+# bound hash can be checked against the document kind it
+# claims to bind (bare canonical-JSON hashes carry no
+# domain tag; a transplanted hash must fail by schema).
+# The retention modules own these schemas and import
+# this module, so the strings are duplicated, not
+# imported, to avoid a cycle.
+RETENTION_PLAN_SCHEMA = \
+    "goldenswing-terminal-snapshot-retention-plan/1"
+RETENTION_AUDIT_SCHEMA = \
+    "goldenswing-terminal-retention-audit/1"
 # Closed index-role vocabulary. ``current`` is the live
 # archive index; ``before`` the pre-prune index a retention
 # plan was made against; ``audit`` the index as it stood
@@ -100,6 +112,28 @@ _ANCHOR_KEYS = {
     "live_allowed", "promotion_authorized", "sent",
     "external_send", "deleted"}
 _ANCHOR_KEYS_V2 = _ANCHOR_KEYS | {"role", "prev_anchor_hash"}
+# /3 binds the retention context the anchor was minted
+# for, under a role matrix shaped by temporality: a
+# before anchor predates the plan and binds neither
+# hash; an audit anchor is minted after the plan and
+# before the audit, binding plan_hash only; a retention
+# anchor is minted after the audit receipt exists,
+# binding plan_hash + audit_hash + the discontinuity
+# descriptor recomputed from the before/rebuilt indexes
+# and the audit's pruned/added/remaining sets; current
+# binds neither. Anything else is circular or a
+# downgrade lane, and blocks by name.
+_ANCHOR_KEYS_V3 = _ANCHOR_KEYS_V2 | {
+    "retention_plan_hash", "retention_audit_hash",
+    "retention_discontinuity"}
+DISCONTINUITY_KINDS = {"none", "rebuild_relabel",
+                       "prune_rebuild"}
+_DISCONTINUITY_KEYS = {
+    "kind", "before_index_hash", "before_head_entry_hash",
+    "before_entry_count", "retention_entry_count",
+    "pruned_bundle_hashes_hash",
+    "added_bundle_hashes_hash",
+    "remaining_ordered_hashes_hash"}
 _ANCHOR_HONESTY = (
     "Anchor record binds index_hash/head/entry_count/"
     "index_created_at for recording somewhere the "
@@ -120,6 +154,21 @@ _ANCHOR_HONESTY_V2 = (
     "fork or omission in that chain is detectable only "
     "against the externally kept sequence. Capture "
     "authenticity unproven.")
+_ANCHOR_HONESTY_V3 = (
+    "Anchor record binds role/index_hash/head/entry_count/"
+    "index_created_at/prev_anchor_hash plus the retention "
+    "context its role allows (audit: plan_hash; "
+    "retention: plan_hash, audit_hash, and the "
+    "discontinuity descriptor recomputed from the "
+    "before/rebuilt indexes and the audit sets; current "
+    "and before: neither) for recording somewhere the "
+    "archive writer cannot rewrite. The record itself is "
+    "unkeyed and remintable: a binding match proves the "
+    "presented anchor declares that plan/audit, never "
+    "that it was kept externally or minted when "
+    "anchored_at claims; externality is operator-asserted "
+    "by presentation and the kept anchor_hash/chain head "
+    "remains owed. Capture authenticity unproven.")
 MAX_ARCHIVE_BUNDLES = 1000
 MAX_DEMO_AGE_SECONDS = 7 * 86400
 MAX_POLICY_SECONDS = 158112000  # 5 leap years; bounds never overflow
@@ -1089,6 +1138,137 @@ def verified_index_entries(index, *, now=None):
     return entries
 
 
+def _discontinuity_findings(descriptor):
+    """Shape findings for one discontinuity descriptor."""
+    if not isinstance(descriptor, dict) \
+            or set(descriptor) != _DISCONTINUITY_KEYS:
+        return ["index_anchor_discontinuity_keys_mismatch"]
+    findings = []
+    if descriptor.get("kind") not in DISCONTINUITY_KINDS:
+        findings.append(
+            "index_anchor_discontinuity_kind_outside_"
+            "closed_vocab")
+    for field in ("before_index_hash",
+                  "before_head_entry_hash",
+                  "pruned_bundle_hashes_hash",
+                  "added_bundle_hashes_hash",
+                  "remaining_ordered_hashes_hash"):
+        if not isinstance(descriptor.get(field), str) \
+                or not _HEX64.match(descriptor[field]):
+            findings.append(
+                f"index_anchor_discontinuity_{field}_"
+                "malformed")
+    for field in ("before_entry_count",
+                  "retention_entry_count"):
+        count = descriptor.get(field)
+        if isinstance(count, bool) \
+                or not isinstance(count, int) \
+                or not 1 <= count <= MAX_ARCHIVE_BUNDLES:
+            findings.append(
+                f"index_anchor_discontinuity_{field}_"
+                "malformed")
+    return findings
+
+
+def _hash_list(value):
+    return isinstance(value, list) \
+        and len(value) <= MAX_ARCHIVE_BUNDLES \
+        and all(isinstance(item, str)
+                and _HEX64.match(item) for item in value)
+
+
+def retention_discontinuity_descriptor(before_index,
+                                       retention_index,
+                                       audit):
+    """Recompute the discontinuity a retention anchor binds.
+
+    Derived, never presenter-asserted: before/rebuilt
+    index identity plus hashes of the audit's observed
+    pruned and added bundle-hash multisets (sorted,
+    multiplicity preserved) and its remaining set in
+    order. ``kind`` is ``prune_rebuild`` when bundles
+    were pruned, ``none`` only when the index identity
+    is unchanged, else ``rebuild_relabel`` (same bundles,
+    rebuilt/relabelled index -- still a discontinuity).
+    Raises ``ValueError`` naming the refusal when the
+    documents do not cohere.
+    """
+    if not isinstance(before_index, dict) \
+            or not isinstance(retention_index, dict) \
+            or not isinstance(audit, dict):
+        raise ValueError("discontinuity_documents_not_object")
+    for label, index in (("before", before_index),
+                         ("retention", retention_index)):
+        for field in ("index_hash", "head_entry_hash"):
+            if not isinstance(index.get(field), str) \
+                    or not _HEX64.match(index[field]):
+                raise ValueError(
+                    f"discontinuity_{label}_{field}_malformed")
+        count = index.get("entry_count")
+        if isinstance(count, bool) \
+                or not isinstance(count, int) \
+                or not 1 <= count <= MAX_ARCHIVE_BUNDLES:
+            raise ValueError(
+                f"discontinuity_{label}_entry_count_malformed")
+    pruned = audit.get("observed_pruned_bundle_hashes")
+    added = audit.get("added_bundle_hashes")
+    remaining = audit.get("remaining_bundle_hashes")
+    for label, value in (("pruned", pruned),
+                         ("added", added),
+                         ("remaining", remaining)):
+        if not _hash_list(value):
+            raise ValueError(
+                f"discontinuity_audit_{label}_hashes_invalid")
+    if pruned:
+        kind = "prune_rebuild"
+    elif before_index["index_hash"] \
+            == retention_index["index_hash"] \
+            and before_index["head_entry_hash"] \
+            == retention_index["head_entry_hash"] \
+            and before_index["entry_count"] \
+            == retention_index["entry_count"]:
+        kind = "none"
+    else:
+        kind = "rebuild_relabel"
+    return {
+        "kind": kind,
+        "before_index_hash": before_index["index_hash"],
+        "before_head_entry_hash":
+            before_index["head_entry_hash"],
+        "before_entry_count": before_index["entry_count"],
+        "retention_entry_count":
+            retention_index["entry_count"],
+        "pruned_bundle_hashes_hash": _hash(sorted(pruned)),
+        "added_bundle_hashes_hash": _hash(sorted(added)),
+        "remaining_ordered_hashes_hash": _hash(remaining),
+    }
+
+
+def _bound_document_hash(document, *, schema, hash_field,
+                         label):
+    """Recomputed hash of a presented plan/audit document.
+
+    Never trusts the claimed field: schema must match
+    the slot and the hash must recompute from the body,
+    so a transplanted or forged-hash document refuses.
+    """
+    if not isinstance(document, dict):
+        raise ValueError(f"{label}_document_not_object")
+    if document.get("schema") != schema:
+        raise ValueError(f"{label}_schema_mismatch")
+    claimed = document.get(hash_field)
+    body = {k: v for k, v in document.items()
+            if k != hash_field}
+    if not isinstance(claimed, str) \
+            or not _HEX64.match(claimed) \
+            or claimed != _safe_hash(body):
+        raise ValueError(f"{label}_hash_mismatch")
+    if document.get("live_allowed") is not False \
+            or document.get("promotion_authorized") is not False:
+        raise ValueError(f"{label}_false_flags_claimed")
+    return claimed
+
+
 def _anchor_record_findings(anchor, *, now):
     """Shape/hash/vocab findings for one anchor record.
 
@@ -1128,9 +1308,86 @@ def _anchor_record_findings(anchor, *, now):
         if prev_hash is not None and prev_hash == \
                 anchor.get("anchor_hash"):
             findings.append("index_anchor_prev_is_self")
+    elif schema == ANCHOR_SCHEMA_V3:
+        if set(anchor) != _ANCHOR_KEYS_V3:
+            findings.append("index_anchor_keys_mismatch")
+        if anchor.get("honesty_bound") != _ANCHOR_HONESTY_V3:
+            findings.append(
+                "index_anchor_honesty_bound_mismatch")
+        role = anchor.get("role")
+        if role not in ANCHOR_ROLES:
+            findings.append(
+                "index_anchor_role_outside_closed_vocab")
+        prev_hash = anchor.get("prev_anchor_hash")
+        if prev_hash is not None and not (
+                isinstance(prev_hash, str)
+                and _HEX64.match(prev_hash)):
+            findings.append(
+                "index_anchor_prev_anchor_hash_malformed")
+        if prev_hash is not None and prev_hash == \
+                anchor.get("anchor_hash"):
+            findings.append("index_anchor_prev_is_self")
+        # Role-binding matrix: audit binds plan only,
+        # retention binds plan + audit + discontinuity,
+        # current/before bind neither. A hash where the
+        # matrix requires null, or null where it requires
+        # a hash, is a matrix violation -- never a
+        # presenter-chosen weaker binding.
+        plan_hash = anchor.get("retention_plan_hash")
+        audit_hash = anchor.get("retention_audit_hash")
+        discontinuity = anchor.get("retention_discontinuity")
+        for field, value in (
+                ("retention_plan_hash", plan_hash),
+                ("retention_audit_hash", audit_hash)):
+            if value is not None and not (
+                    isinstance(value, str)
+                    and _HEX64.match(value)):
+                findings.append(
+                    f"index_anchor_{field}_malformed")
+        if role in ("current", "before"):
+            if plan_hash is not None \
+                    or audit_hash is not None \
+                    or discontinuity is not None:
+                findings.append(
+                    "index_anchor_binding_role_matrix_"
+                    "violation")
+        elif role == "audit":
+            if plan_hash is None:
+                findings.append(
+                    "index_anchor_plan_binding_owed_"
+                    "not_actionable")
+            if audit_hash is not None \
+                    or discontinuity is not None:
+                findings.append(
+                    "index_anchor_binding_role_matrix_"
+                    "violation")
+        elif role == "retention":
+            if plan_hash is None:
+                findings.append(
+                    "index_anchor_plan_binding_owed_"
+                    "not_actionable")
+            if audit_hash is None:
+                findings.append(
+                    "index_anchor_audit_binding_owed_"
+                    "not_actionable")
+            if discontinuity is None:
+                findings.append(
+                    "index_anchor_retention_discontinuity_"
+                    "unbound")
+            else:
+                findings += _discontinuity_findings(
+                    discontinuity)
+                if isinstance(discontinuity, dict) \
+                        and discontinuity.get(
+                            "retention_entry_count") \
+                        != anchor.get("entry_count"):
+                    findings.append(
+                        "index_anchor_discontinuity_"
+                        "retention_count_mismatch")
     else:
         findings.append("index_anchor_schema_mismatch")
-        if set(anchor) not in (_ANCHOR_KEYS, _ANCHOR_KEYS_V2):
+        if set(anchor) not in (_ANCHOR_KEYS, _ANCHOR_KEYS_V2,
+                               _ANCHOR_KEYS_V3):
             findings.append("index_anchor_keys_mismatch")
     for flag in _FALSE_FLAGS:
         if anchor.get(flag) is not False:
@@ -1175,7 +1432,12 @@ def build_index_anchor(index, *, anchored_at=None,
                        anchor_source="operator_record",
                        role="current", prev_anchor=None,
                        prev_anchor_hash=None,
-                       schema_v2=False,
+                       schema_v2=False, schema_v3=False,
+                       retention_plan=None,
+                       retention_audit=None,
+                       before_index=None,
+                       retention_plan_hash=None,
+                       retention_audit_hash=None,
                        now=None) -> dict:
     """Anchor record for recording an index externally.
 
@@ -1205,6 +1467,22 @@ def build_index_anchor(index, *, anchored_at=None,
     not a chain link. ``prev_anchor_hash`` alone binds a
     predecessor hash the operator kept externally; when
     both are supplied they must agree.
+
+    Retention context binding (/3, role matrix): an
+    ``audit`` anchor binds the retention plan it was
+    minted after (``retention_plan`` document, hash
+    recomputed, or a scalar ``retention_plan_hash``);
+    a ``retention`` anchor binds plan + audit +
+    discontinuity and therefore requires the documents
+    themselves (``retention_plan``, ``retention_audit``,
+    ``before_index``) so every bound value is derived,
+    never presenter-typed -- scalar hashes alone refuse.
+    Minting an unbound audit/retention anchor refuses:
+    new /2 records in bound slots are a downgrade lane.
+    ``current``/``before`` bind neither hash and refuse
+    context inputs. Temporal floors: an audit anchor
+    cannot predate the plan it binds, a retention anchor
+    cannot predate the audit it binds.
     """
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -1220,6 +1498,103 @@ def build_index_anchor(index, *, anchored_at=None,
             isinstance(prev_anchor_hash, str)
             and _HEX64.match(prev_anchor_hash)):
         raise ValueError("prev_anchor_hash_malformed")
+    # Retention context derivation (role matrix).
+    bound_plan_hash = None
+    bound_audit_hash = None
+    discontinuity = None
+    context_supplied = any(value is not None for value in (
+        retention_plan, retention_audit, before_index,
+        retention_plan_hash, retention_audit_hash))
+    if role in ("current", "before"):
+        if context_supplied:
+            raise ValueError(
+                "anchor_binding_role_matrix_violation")
+    elif role == "audit":
+        if retention_audit is not None \
+                or retention_audit_hash is not None \
+                or before_index is not None:
+            raise ValueError(
+                "anchor_binding_role_matrix_violation")
+        if retention_plan is not None:
+            bound_plan_hash = _bound_document_hash(
+                retention_plan, schema=RETENTION_PLAN_SCHEMA,
+                hash_field="plan_hash",
+                label="retention_plan")
+            planned_at = _parse_time(
+                retention_plan.get("planned_at"))
+            if planned_at is None:
+                raise ValueError(
+                    "retention_plan_planned_at_invalid")
+            if anchored_at < planned_at:
+                raise ValueError(
+                    "audit_anchor_predates_bound_plan")
+            if retention_plan_hash is not None \
+                    and retention_plan_hash != bound_plan_hash:
+                raise ValueError(
+                    "retention_plan_hash_disagreement")
+        elif retention_plan_hash is not None:
+            if not isinstance(retention_plan_hash, str) \
+                    or not _HEX64.match(retention_plan_hash):
+                raise ValueError(
+                    "retention_plan_hash_malformed")
+            bound_plan_hash = retention_plan_hash
+        else:
+            raise ValueError(
+                "audit_anchor_plan_binding_owed_at_mint")
+    else:  # retention
+        if retention_plan is None or retention_audit is None \
+                or before_index is None:
+            raise ValueError(
+                "retention_anchor_binding_documents_owed_"
+                "at_mint")
+        bound_plan_hash = _bound_document_hash(
+            retention_plan, schema=RETENTION_PLAN_SCHEMA,
+            hash_field="plan_hash", label="retention_plan")
+        bound_audit_hash = _bound_document_hash(
+            retention_audit, schema=RETENTION_AUDIT_SCHEMA,
+            hash_field="audit_hash", label="retention_audit")
+        if retention_plan_hash is not None \
+                and retention_plan_hash != bound_plan_hash:
+            raise ValueError(
+                "retention_plan_hash_disagreement")
+        if retention_audit_hash is not None \
+                and retention_audit_hash != bound_audit_hash:
+            raise ValueError(
+                "retention_audit_hash_disagreement")
+        if retention_audit.get("plan_hash") \
+                != bound_plan_hash:
+            raise ValueError(
+                "retention_audit_plan_hash_mismatch")
+        audited_at = _parse_time(
+            retention_audit.get("audited_at"))
+        if audited_at is None:
+            raise ValueError(
+                "retention_audit_audited_at_invalid")
+        if anchored_at < audited_at:
+            raise ValueError(
+                "retention_anchor_predates_bound_audit")
+        plan_index = retention_plan.get("index") \
+            if isinstance(retention_plan.get("index"), dict) \
+            else {}
+        if plan_index.get("index_hash") != (
+                before_index.get("index_hash")
+                if isinstance(before_index, dict) else None):
+            raise ValueError(
+                "retention_plan_before_index_mismatch")
+        audit_index = retention_audit.get("index") \
+            if isinstance(retention_audit.get("index"), dict) \
+            else {}
+        audit_current = audit_index.get("current") \
+            if isinstance(audit_index.get("current"), dict) \
+            else {}
+        if audit_current.get("index_hash") != (
+                index.get("index_hash")
+                if isinstance(index, dict) else None):
+            raise ValueError(
+                "retention_audit_index_mismatch")
+        verified_index_entries(before_index, now=now)
+        discontinuity = retention_discontinuity_descriptor(
+            before_index, index, retention_audit)
     entries = verified_index_entries(index, now=now)
     created = _parse_time(index.get("created_at"))
     if created is None or anchored_at < created:
@@ -1235,19 +1610,36 @@ def build_index_anchor(index, *, anchored_at=None,
             raise ValueError(
                 "prev_anchor_invalid:" + ",".join(prev_findings))
         prev_role = prev_anchor.get("role", "current") \
-            if prev_anchor.get("schema") == ANCHOR_SCHEMA_V2 \
+            if prev_anchor.get("schema") in (
+                ANCHOR_SCHEMA_V2, ANCHOR_SCHEMA_V3) \
             else "current"
         if prev_role != role:
             raise ValueError("prev_anchor_role_mismatch")
         if prev_anchored_at is None \
                 or prev_anchored_at > anchored_at:
             raise ValueError("prev_anchor_after_anchor")
+        # Same index state re-anchored is a replay --
+        # unless the bound retention context moved (a
+        # re-audit of the same rebuilt index binds a new
+        # audit_hash; that is a new binding, not a replay
+        # of the old one). Same context still refuses.
         if prev_anchor.get("index_hash") == index["index_hash"] \
                 and prev_anchor.get("head_entry_hash") \
                 == index["head_entry_hash"] \
                 and prev_anchor.get("entry_count") \
-                == index["entry_count"]:
+                == index["entry_count"] \
+                and prev_anchor.get("retention_plan_hash") \
+                == bound_plan_hash \
+                and prev_anchor.get("retention_audit_hash") \
+                == bound_audit_hash:
             raise ValueError("prev_anchor_same_index_replay")
+        if role == "retention" \
+                and prev_anchor.get("retention_audit_hash") \
+                is not None \
+                and prev_anchor.get("retention_audit_hash") \
+                == bound_audit_hash:
+            raise ValueError(
+                "prev_anchor_bound_audit_replay")
         if prev_anchor_hash is not None and prev_anchor_hash \
                 != prev_anchor["anchor_hash"]:
             raise ValueError("prev_anchor_hash_disagreement")
@@ -1287,7 +1679,16 @@ def build_index_anchor(index, *, anchored_at=None,
         "external_send": False,
         "deleted": False,
     }
-    if schema_v2 or role != "current" \
+    if schema_v3 or bound_plan_hash is not None \
+            or bound_audit_hash is not None:
+        anchor["schema"] = ANCHOR_SCHEMA_V3
+        anchor["honesty_bound"] = _ANCHOR_HONESTY_V3
+        anchor["role"] = role
+        anchor["prev_anchor_hash"] = prev_anchor_hash
+        anchor["retention_plan_hash"] = bound_plan_hash
+        anchor["retention_audit_hash"] = bound_audit_hash
+        anchor["retention_discontinuity"] = discontinuity
+    elif schema_v2 or role != "current" \
             or prev_anchor_hash is not None \
             or prev_anchor is not None:
         anchor["schema"] = ANCHOR_SCHEMA_V2
@@ -1303,7 +1704,12 @@ def build_index_anchor(index, *, anchored_at=None,
 
 def verify_index_anchor(index, anchor, *, now=None,
                         role="current", prev_anchor=None,
-                        expected_prev_anchor_hash=None) -> dict:
+                        expected_prev_anchor_hash=None,
+                        expected_retention_plan_hash=None,
+                        expected_retention_audit_hash=None,
+                        expected_discontinuity=None,
+                        discontinuity_recompute_owed=False
+                        ) -> dict:
     """Judge an anchor record against a presented index.
 
     ``scope`` is ``exact`` (presented index is the
@@ -1330,6 +1736,25 @@ def verify_index_anchor(index, anchor, *, now=None,
     presented predecessor that disagrees, or an
     ``expected_prev_anchor_hash`` that disagrees, is a
     finding and no declared match.
+
+    Retention binding: when the caller supplies the
+    expected plan/audit hash or discontinuity descriptor
+    (derived from the presented plan/audit documents,
+    never from the anchor), a /3 anchor must bind
+    exactly those values; a /2 (or /1) record in the
+    audit/retention slot is unbound legacy and blocks
+    -- presenting it is not an opt-out from binding.
+    ``discontinuity_recompute_owed`` names the case where
+    the caller knows a discontinuity must be judged but
+    lacks the before index to recompute it: blocked,
+    never declared on the presenter's descriptor alone.
+    The verdict exposes ``anchor_hash`` and the declared
+    bound hashes so an external keeper can compare the
+    exact record judged; ``binding_status`` is
+    ``declared_bound`` (bound and judged against the
+    expected context), ``declared_bound_unjudged``
+    (bound, no context supplied), ``unbound``, or
+    ``none`` (current/before, matrix-null).
     """
     now = now or datetime.now(timezone.utc)
     if role not in ANCHOR_ROLES:
@@ -1343,6 +1768,11 @@ def verify_index_anchor(index, anchor, *, now=None,
               "anchored_entry_count": None,
               "anchored_through_sequence": None,
               "anchor_source": None, "anchored_at": None,
+              "anchor_hash": None,
+              "declared_bound_plan_hash": None,
+              "declared_bound_audit_hash": None,
+              "binding_status": "none",
+              "retention_discontinuity": None,
               "findings": []}
     findings, anchored_at, _created = \
         _anchor_record_findings(anchor, now=now)
@@ -1351,19 +1781,76 @@ def verify_index_anchor(index, anchor, *, now=None,
         result["findings"] = sorted(set(findings))
         return result
     is_v2 = anchor.get("schema") == ANCHOR_SCHEMA_V2
-    anchor_role = anchor.get("role") if is_v2 else "current"
+    is_v3 = anchor.get("schema") == ANCHOR_SCHEMA_V3
+    has_role = is_v2 or is_v3
+    anchor_role = anchor.get("role") if has_role else "current"
     result["anchor_role"] = anchor_role \
         if anchor_role in ANCHOR_ROLES else None
     result["prev_anchor_hash"] = anchor.get(
-        "prev_anchor_hash") if is_v2 else None
-    if not is_v2 and role != "current":
+        "prev_anchor_hash") if has_role else None
+    result["anchor_hash"] = anchor.get("anchor_hash") \
+        if isinstance(anchor.get("anchor_hash"), str) \
+        and _HEX64.match(anchor["anchor_hash"]) else None
+    if is_v3:
+        result["declared_bound_plan_hash"] = anchor.get(
+            "retention_plan_hash")
+        result["declared_bound_audit_hash"] = anchor.get(
+            "retention_audit_hash")
+        result["retention_discontinuity"] = anchor.get(
+            "retention_discontinuity")
+    if not has_role and role != "current":
         findings.append(
             "index_anchor_role_unbound_legacy_not_actionable")
-    elif is_v2 and anchor_role in ANCHOR_ROLES \
+    elif has_role and anchor_role in ANCHOR_ROLES \
             and anchor_role != role:
         findings.append("index_anchor_role_mismatch")
+    # Retention binding judgement.
+    context_supplied = any(value is not None for value in (
+        expected_retention_plan_hash,
+        expected_retention_audit_hash,
+        expected_discontinuity)) \
+        or discontinuity_recompute_owed
+    if role in ("audit", "retention"):
+        if is_v3:
+            result["binding_status"] = \
+                "declared_bound" if context_supplied \
+                else "declared_bound_unjudged"
+            if expected_retention_plan_hash is not None \
+                    and anchor.get("retention_plan_hash") \
+                    != expected_retention_plan_hash:
+                findings.append(
+                    "index_anchor_retention_plan_hash_"
+                    "mismatch")
+            if role == "retention":
+                if expected_retention_audit_hash is not None \
+                        and anchor.get(
+                            "retention_audit_hash") \
+                        != expected_retention_audit_hash:
+                    findings.append(
+                        "index_anchor_retention_audit_hash_"
+                        "mismatch")
+                if discontinuity_recompute_owed:
+                    findings.append(
+                        "index_anchor_retention_"
+                        "discontinuity_recompute_owed")
+                elif expected_discontinuity is not None \
+                        and anchor.get(
+                            "retention_discontinuity") \
+                        != expected_discontinuity:
+                    findings.append(
+                        "index_anchor_retention_"
+                        "discontinuity_mismatch")
+        else:
+            result["binding_status"] = "unbound"
+            if context_supplied:
+                findings.append(
+                    "index_anchor_retention_binding_"
+                    "unbound_legacy")
+    elif context_supplied:
+        findings.append(
+            "index_anchor_binding_role_matrix_violation")
     # Chain link judgement.
-    bound_prev = anchor.get("prev_anchor_hash") if is_v2 \
+    bound_prev = anchor.get("prev_anchor_hash") if has_role \
         else None
     if expected_prev_anchor_hash is not None:
         if not isinstance(expected_prev_anchor_hash, str) \
@@ -1379,7 +1866,8 @@ def verify_index_anchor(index, anchor, *, now=None,
             findings.append("index_anchor_prev_invalid")
         prev_role = prev_anchor.get("role") \
             if isinstance(prev_anchor, dict) and \
-            prev_anchor.get("schema") == ANCHOR_SCHEMA_V2 \
+            prev_anchor.get("schema") in (
+                ANCHOR_SCHEMA_V2, ANCHOR_SCHEMA_V3) \
             else "current"
         if prev_role != role:
             findings.append("index_anchor_prev_role_mismatch")
@@ -1396,8 +1884,20 @@ def verify_index_anchor(index, anchor, *, now=None,
                 and prev_anchor.get("head_entry_hash") \
                 == anchor.get("head_entry_hash") \
                 and prev_anchor.get("entry_count") \
-                == anchor.get("entry_count"):
+                == anchor.get("entry_count") \
+                and prev_anchor.get("retention_plan_hash") \
+                == anchor.get("retention_plan_hash") \
+                and prev_anchor.get("retention_audit_hash") \
+                == anchor.get("retention_audit_hash"):
             findings.append("index_anchor_prev_same_index_replay")
+        if role == "retention" \
+                and isinstance(prev_anchor, dict) \
+                and prev_anchor.get("retention_audit_hash") \
+                is not None \
+                and prev_anchor.get("retention_audit_hash") \
+                == anchor.get("retention_audit_hash"):
+            findings.append(
+                "index_anchor_prev_bound_audit_replay")
         if isinstance(prev_anchor, dict) \
                 and isinstance(prev_anchor.get("entry_count"), int) \
                 and isinstance(anchor.get("entry_count"), int) \
@@ -1517,6 +2017,8 @@ def verify_anchor_chain(anchors, *, role="current",
         return result
     seen_hashes = set()
     seen_prevs = set()
+    seen_bound_audits = set()
+    owed = []
     prev = None
     prev_anchored_at = None
     for position, anchor in enumerate(anchors):
@@ -1527,17 +2029,29 @@ def verify_anchor_chain(anchors, *, role="current",
         if not isinstance(anchor, dict):
             continue
         is_v2 = anchor.get("schema") == ANCHOR_SCHEMA_V2
-        anchor_role = anchor.get("role") if is_v2 \
+        is_v3 = anchor.get("schema") == ANCHOR_SCHEMA_V3
+        has_role = is_v2 or is_v3
+        anchor_role = anchor.get("role") if has_role \
             else "current"
-        if not is_v2 and role != "current":
+        if not has_role and role != "current":
             findings.append(
                 f"anchor_{position}:index_anchor_role_"
                 "unbound_legacy_not_actionable")
         elif anchor_role != role:
             findings.append(
                 f"anchor_{position}:index_anchor_role_mismatch")
+        if role in ("audit", "retention") and is_v2:
+            owed.append("external_anchor_remint_v3_owed")
+        bound_audit = anchor.get("retention_audit_hash") \
+            if is_v3 else None
+        if bound_audit is not None:
+            if bound_audit in seen_bound_audits:
+                findings.append(
+                    f"anchor_{position}:anchor_chain_"
+                    "bound_audit_replay")
+            seen_bound_audits.add(bound_audit)
         bound_prev = anchor.get("prev_anchor_hash") \
-            if is_v2 else None
+            if has_role else None
         if position == 0:
             if bound_prev is not None:
                 findings.append(
@@ -1560,10 +2074,49 @@ def verify_anchor_chain(anchors, *, role="current",
                     and anchor.get("head_entry_hash") \
                     == prev.get("head_entry_hash") \
                     and anchor.get("entry_count") \
-                    == prev.get("entry_count"):
+                    == prev.get("entry_count") \
+                    and anchor.get("retention_plan_hash") \
+                    == prev.get("retention_plan_hash") \
+                    and anchor.get("retention_audit_hash") \
+                    == prev.get("retention_audit_hash"):
                 findings.append(
                     f"anchor_{position}:anchor_chain_"
                     "same_index_replay")
+            # A retention link whose entry count regresses
+            # is a visible discontinuity: on an unbound
+            # /2 record nothing ties the break to the
+            # audit that verified the rebuild.
+            if role == "retention" and not is_v3 \
+                    and isinstance(
+                        anchor.get("entry_count"), int) \
+                    and isinstance(
+                        prev.get("entry_count"), int) \
+                    and anchor["entry_count"] \
+                    < prev["entry_count"]:
+                findings.append(
+                    f"anchor_{position}:anchor_chain_"
+                    "retention_discontinuity_unbound")
+            # Chain gap: the descriptor's before index is
+            # neither the predecessor's index nor a growth
+            # of it (count alone cannot prove prefix --
+            # continuity recomputes that from entries --
+            # but a non-growing different before index is
+            # an unexplained intermediate rebuild).
+            descriptor = anchor.get(
+                "retention_discontinuity") if is_v3 else None
+            if role == "retention" \
+                    and isinstance(descriptor, dict) \
+                    and descriptor.get("before_index_hash") \
+                    != prev.get("index_hash") \
+                    and isinstance(descriptor.get(
+                        "before_entry_count"), int) \
+                    and isinstance(
+                        prev.get("entry_count"), int) \
+                    and descriptor["before_entry_count"] \
+                    <= prev["entry_count"]:
+                findings.append(
+                    f"anchor_{position}:anchor_chain_"
+                    "retention_gap_unexplained")
         if bound_prev is not None:
             seen_prevs.add(bound_prev)
         anchor_hash = anchor.get("anchor_hash")
@@ -1583,12 +2136,18 @@ def verify_anchor_chain(anchors, *, role="current",
             anchors[-1].get("anchor_hash")
     result["findings"] = sorted(set(findings))
     result["declared_match"] = not result["findings"]
+    if owed:
+        result["owed"] = sorted(set(owed))
     return result
 
 
 def judge_role_anchor(index, *, role="current",
                       expected_index_hash=None,
                       index_anchor=None, prev_index_anchor=None,
+                      expected_retention_plan_hash=None,
+                      expected_retention_audit_hash=None,
+                      expected_discontinuity=None,
+                      discontinuity_recompute_owed=False,
                       now=None):
     """Judge one role's anchor inputs against its index.
 
@@ -1601,6 +2160,20 @@ def judge_role_anchor(index, *, role="current",
     provenance (and refresh on prefix tail, chain
     presentation on an unbound prev link); no anchor
     input owes the external anchor for that role.
+
+    Retention binding context (expected plan/audit hash,
+    expected discontinuity) is supplied by consumers
+    that hold the plan/audit documents. In a bound slot
+    (audit/retention) with context supplied, hash-only
+    input blocks -- a bare index hash binds no plan or
+    audit and must not discharge the role owed -- and an
+    unbound /2 record blocks in ``verify_index_anchor``.
+    Standalone (no context) a /2 audit/retention record
+    still declares, owing the /3 remint. The verdict
+    gains ``anchor_hash``/declared bound hashes/
+    ``binding_status``/descriptor only when the anchor
+    is /3 or binding context was supplied, preserving
+    legacy receipt shapes otherwise.
     """
     now = now or datetime.now(timezone.utc)
     if role not in ANCHOR_ROLES:
@@ -1650,10 +2223,22 @@ def judge_role_anchor(index, *, role="current",
             f"{role}_index_anchor_malformed")
         verdict["findings"] = list(blocked)
         return verdict, blocked, owed
+    binding_context = any(value is not None for value in (
+        expected_retention_plan_hash,
+        expected_retention_audit_hash,
+        expected_discontinuity)) \
+        or discontinuity_recompute_owed
     if index_anchor is not None:
         anchor_verdict = verify_index_anchor(
             index, index_anchor, now=now, role=role,
-            prev_anchor=prev_index_anchor)
+            prev_anchor=prev_index_anchor,
+            expected_retention_plan_hash=
+            expected_retention_plan_hash,
+            expected_retention_audit_hash=
+            expected_retention_audit_hash,
+            expected_discontinuity=expected_discontinuity,
+            discontinuity_recompute_owed=
+            discontinuity_recompute_owed)
         verdict.update({
             k: anchor_verdict[k] for k in (
                 "declared_match", "externality", "scope",
@@ -1661,6 +2246,17 @@ def judge_role_anchor(index, *, role="current",
                 "chain_status", "anchored_entry_count",
                 "anchored_through_sequence", "anchor_source",
                 "anchored_at", "findings")})
+        if binding_context or (
+                isinstance(index_anchor, dict)
+                and index_anchor.get("schema")
+                == ANCHOR_SCHEMA_V3):
+            verdict.update({
+                k: anchor_verdict[k] for k in (
+                    "anchor_hash",
+                    "declared_bound_plan_hash",
+                    "declared_bound_audit_hash",
+                    "binding_status",
+                    "retention_discontinuity")})
         if expected_index_hash is not None and (
                 not isinstance(index_anchor, dict)
                 or index_anchor.get("index_hash")
@@ -1687,6 +2283,23 @@ def judge_role_anchor(index, *, role="current",
             f"{role}_index_anchor_prev_without_anchor")
         verdict["findings"] = list(blocked)
         return verdict, blocked, owed
+    elif binding_context and role in ("audit", "retention"):
+        # Hash-only in a bound slot: a bare index hash
+        # binds no plan/audit/discontinuity and must not
+        # discharge the role owed where binding is in
+        # play.
+        blocked.append(
+            f"{role}:index_anchor_retention_binding_"
+            "unbound_hash_only")
+        verdict["findings"] = [
+            "index_anchor_retention_binding_"
+            "unbound_hash_only"]
+        verdict["anchor_hash"] = None
+        verdict["declared_bound_plan_hash"] = None
+        verdict["declared_bound_audit_hash"] = None
+        verdict["binding_status"] = "unbound"
+        verdict["retention_discontinuity"] = None
+        return verdict, sorted(set(blocked)), owed
     else:
         # Expected hash only: exact agreement or mismatch.
         try:
@@ -1731,6 +2344,18 @@ def judge_role_anchor(index, *, role="current",
         if isinstance(index_anchor, dict) and \
                 index_anchor.get("schema") == ANCHOR_SCHEMA:
             owed.append("external_anchor_remint_v2_owed")
+        if isinstance(index_anchor, dict) and \
+                index_anchor.get("schema") \
+                == ANCHOR_SCHEMA_V2 \
+                and role in ("audit", "retention"):
+            # Standalone unbound record in a bound slot:
+            # declares, but the /3 bound remint is owed;
+            # with context supplied it would have blocked.
+            owed.append("external_anchor_remint_v3_owed")
+        if verdict.get("binding_status") \
+                == "declared_bound_unjudged":
+            owed.append(
+                "external_anchor_binding_context_owed")
         if verdict["scope"] == "prefix":
             owed.append(
                 "external_index_anchor_refresh_owed"
@@ -1747,6 +2372,9 @@ def judge_role_anchor(index, *, role="current",
             "external_index_anchor_owed"
             if role == "current" else
             f"external_{role}_index_anchor_owed")
+    if any("retention_binding_unbound" in finding
+           for finding in blocked):
+        owed.append("external_anchor_remint_v3_owed")
     verdict["findings"] = sorted(set(
         verdict["findings"] + blocked)) \
         if role == "current" else verdict["findings"]

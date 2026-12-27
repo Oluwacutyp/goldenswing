@@ -318,7 +318,20 @@ def test_anchor_cli_role_required_and_chain(tmp_path):
     assert mint.returncode == 0, mint.stderr
     record = json.loads(anchor_path.read_text())
     assert record["role"] == "before"
-    assert record["schema"].endswith("/2")
+    assert record["schema"].endswith("/3")
+    assert record["retention_plan_hash"] is None
+    assert record["retention_audit_hash"] is None
+    assert record["retention_discontinuity"] is None
+    # Minting a bound slot without its documents refuses.
+    unbound = subprocess.run(
+        [sys.executable, "scripts/terminal_index_anchor.py",
+         "mint", "--index", str(index_path),
+         "--role", "retention",
+         "--anchored-at",
+         (NOW + timedelta(hours=6)).isoformat()],
+        cwd=ROOT, capture_output=True, text=True, env=env)
+    assert unbound.returncode == 2
+    assert "binding_documents_owed" in unbound.stderr
     wrong = subprocess.run(
         [sys.executable, "scripts/terminal_index_anchor.py",
          "verify", "--index", str(index_path),
@@ -436,3 +449,161 @@ def test_watch_anchor_summary_and_regression():
     assert watch["status"] == "inconsistent", watch
     assert any("index_anchors_invalid" in f
                for f in watch["findings"])
+
+
+def _doc_hash(body):
+    import hashlib
+    return hashlib.sha256(json.dumps(
+        body, sort_keys=True,
+        separators=(",", ":")).encode()).hexdigest()
+
+
+def _plan_audit_docs(before_index, rebuilt, pruned=()):
+    plan = {
+        "schema":
+            "goldenswing-terminal-snapshot-retention-plan/1",
+        "planned_at": (NOW + timedelta(hours=6)).isoformat(),
+        "index": {"index_hash": before_index["index_hash"]},
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    plan["plan_hash"] = _doc_hash(plan)
+    audit = {
+        "schema": "goldenswing-terminal-retention-audit/1",
+        "audited_at": (NOW + timedelta(hours=8)).isoformat(),
+        "plan_hash": plan["plan_hash"],
+        "phase": "executed_exact" if pruned
+        else "no_candidates",
+        "index": {"current": {
+            "index_hash": rebuilt["index_hash"]}},
+        "observed_pruned_bundle_hashes": list(pruned),
+        "added_bundle_hashes": [],
+        "remaining_bundle_hashes": [
+            entry["bundle_hash"]
+            for entry in rebuilt["entries"]],
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    audit["audit_hash"] = _doc_hash(audit)
+    return plan, audit
+
+
+def test_retention_binding_matrix_and_discontinuity():
+    from goldenswing.execution.terminal_snapshot_archive import (
+        judge_role_anchor, retention_discontinuity_descriptor,
+        verify_anchor_chain)
+    bundles, before_index = _archive(extra=1)
+    remaining = bundles[:2]
+    rebuilt = build_archive_index(
+        remaining, created_at=NOW + timedelta(hours=7),
+        identity_key=KEY)
+    pruned = [before_index["entries"][-1]["bundle_hash"]]
+    plan, audit = _plan_audit_docs(
+        before_index, rebuilt, pruned=pruned)
+    # Matrix mint refusals: unbound bound slots, context
+    # in null slots, scalar-only retention, predating.
+    with pytest.raises(ValueError, match="binding_owed"):
+        build_index_anchor(
+            rebuilt, role="audit",
+            anchored_at=NOW + timedelta(hours=7),
+            now=NOW + timedelta(hours=9))
+    with pytest.raises(ValueError, match="documents_owed"):
+        build_index_anchor(
+            rebuilt, role="retention",
+            retention_plan_hash=plan["plan_hash"],
+            retention_audit_hash=audit["audit_hash"],
+            anchored_at=NOW + timedelta(hours=9),
+            now=NOW + timedelta(hours=9))
+    with pytest.raises(ValueError, match="matrix_violation"):
+        build_index_anchor(
+            rebuilt, role="before", retention_plan=plan,
+            anchored_at=NOW + timedelta(hours=7),
+            now=NOW + timedelta(hours=9))
+    with pytest.raises(ValueError, match="predates_bound"):
+        build_index_anchor(
+            rebuilt, role="retention",
+            retention_plan=plan, retention_audit=audit,
+            before_index=before_index,
+            anchored_at=NOW + timedelta(hours=7),
+            now=NOW + timedelta(hours=9))
+    forged = dict(plan, plan_hash="f" * 64)
+    with pytest.raises(ValueError, match="hash_mismatch"):
+        build_index_anchor(
+            rebuilt, role="audit", retention_plan=forged,
+            anchored_at=NOW + timedelta(hours=7),
+            now=NOW + timedelta(hours=9))
+    anchor = build_index_anchor(
+        rebuilt, role="retention",
+        retention_plan=plan, retention_audit=audit,
+        before_index=before_index,
+        anchored_at=NOW + timedelta(hours=9),
+        now=NOW + timedelta(hours=9))
+    descriptor = retention_discontinuity_descriptor(
+        before_index, rebuilt, audit)
+    assert anchor["retention_discontinuity"] == descriptor
+    assert descriptor["kind"] == "prune_rebuild"
+    verdict = verify_index_anchor(
+        rebuilt, anchor, role="retention",
+        expected_retention_plan_hash=plan["plan_hash"],
+        expected_retention_audit_hash=audit["audit_hash"],
+        expected_discontinuity=descriptor,
+        now=NOW + timedelta(hours=9))
+    assert verdict["declared_match"] is True
+    assert verdict["anchored"] is False
+    assert verdict["binding_status"] == "declared_bound"
+    assert verdict["anchor_hash"] == anchor["anchor_hash"]
+    # Swapped audit binding blocks by name.
+    swapped = verify_index_anchor(
+        rebuilt, anchor, role="retention",
+        expected_retention_plan_hash=plan["plan_hash"],
+        expected_retention_audit_hash="e" * 64,
+        expected_discontinuity=descriptor,
+        now=NOW + timedelta(hours=9))
+    assert swapped["declared_match"] is False
+    assert "index_anchor_retention_audit_hash_mismatch" \
+        in swapped["findings"]
+    # Descriptor mismatch blocks; unjudged binding named.
+    tampered = dict(descriptor, kind="none")
+    mismatch = verify_index_anchor(
+        rebuilt, anchor, role="retention",
+        expected_retention_plan_hash=plan["plan_hash"],
+        expected_retention_audit_hash=audit["audit_hash"],
+        expected_discontinuity=tampered,
+        now=NOW + timedelta(hours=9))
+    assert mismatch["declared_match"] is False
+    assert any("discontinuity_mismatch" in f
+               for f in mismatch["findings"])
+    unjudged, _blocked, owed = judge_role_anchor(
+        rebuilt, role="retention", index_anchor=anchor,
+        now=NOW + timedelta(hours=9))
+    assert unjudged["declared_match"] is True
+    assert unjudged["binding_status"] \
+        == "declared_bound_unjudged"
+    assert "external_anchor_binding_context_owed" in owed
+    assert "external_anchor_provenance_owed" in owed
+    # Chain: repeated bound audit replay blocks.
+    successor = build_index_anchor(
+        rebuilt, role="retention",
+        retention_plan=plan, retention_audit=audit,
+        before_index=before_index,
+        anchored_at=NOW + timedelta(hours=10),
+        now=NOW + timedelta(hours=10))
+    # Same context + same index cannot chain at mint.
+    with pytest.raises(ValueError, match="replay"):
+        build_index_anchor(
+            rebuilt, role="retention",
+            retention_plan=plan, retention_audit=audit,
+            before_index=before_index, prev_anchor=anchor,
+            anchored_at=NOW + timedelta(hours=10),
+            now=NOW + timedelta(hours=10))
+    chained = dict(successor, prev_anchor_hash=
+                   anchor["anchor_hash"])
+    chained.pop("anchor_hash")
+    chained["anchor_hash"] = _doc_hash(chained)
+    chain = verify_anchor_chain(
+        [anchor, chained], role="retention",
+        now=NOW + timedelta(hours=10))
+    assert chain["declared_match"] is False
+    assert any("bound_audit_replay" in f
+               for f in chain["findings"])
+    assert chain["anchored"] is False
