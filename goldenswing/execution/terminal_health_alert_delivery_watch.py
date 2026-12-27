@@ -73,8 +73,9 @@ from goldenswing.execution.terminal_health import STATUSES
 from goldenswing.execution.terminal_health_alert import (
     ACTIONS, SEVERITIES)
 from goldenswing.execution.terminal_health_alert_delivery import (
-    DELIVERY_STATES, SCHEMA as DELIVERY_SCHEMA,
-    normalize_delivery_policy)
+    DELIVERY_STATES, ROTATION_FINDING_CLASSES,
+    SCHEMA as DELIVERY_SCHEMA, normalize_delivery_policy,
+    rotation_finding_class)
 from goldenswing.execution.terminal_snapshot_archive import (
     _scan_index)
 
@@ -266,6 +267,10 @@ _LABELLED_FINDING = re.compile(
     r"^(?:delivery|ack)_\d{1,4}_([a-z_]+)$")
 
 
+_ROTATION_CLASSES = {klass for _, klass
+                     in ROTATION_FINDING_CLASSES}
+
+
 def _sanitize_finding(item):
     """Map a delivery finding to closed vocabulary, or None.
 
@@ -279,6 +284,9 @@ def _sanitize_finding(item):
         return None
     if item in _KNOWN_FINDINGS:
         return item
+    _rotation = rotation_finding_class(item)
+    if _rotation:
+        return _rotation
     if item.startswith("alert_verify:"):
         return "alert_verify_finding"
     if item.startswith("alert_policy_invalid:"):
@@ -524,6 +532,19 @@ def _receipt_summary(label, receipt, now):
         if _safe_findings(receipt.get(field)) is None:
             inconsistent.append(
                 f"{label}_receipt_{field}_outside_closed_shape")
+    # Delivery names blocked-evidence rotation classes in
+    # warnings (delivery itself may grade complete); the
+    # watch summary carries exactly those closed classes
+    # as findings so baseline/diff can declare rotation.
+    # Arbitrary warning text never enters the summary.
+    _warned = receipt.get("warnings")
+    if isinstance(_warned, list):
+        _rotation_warned = sorted({
+            w for w in _warned
+            if isinstance(w, str) and w in _ROTATION_CLASSES})
+        if _rotation_warned:
+            summary["findings"] = sorted(set(
+                summary["findings"]) | set(_rotation_warned))
     if receipt.get("deleted") is not False:
         inconsistent.append(f"{label}_receipt_deleted_claimed")
     if receipt.get("sent") is not False \
@@ -744,6 +765,29 @@ def watch_health_alert_delivery(
             and current["delivery_required"] is True:
         owed.append("fresh_health_score_to_prove_recovery")
         reasons.append("acknowledgement_is_not_recovery")
+
+    # Rotation baseline declaration: a baseline reset
+    # (no previous receipt, or fingerprint change) must
+    # not silently absorb a rotation finding in the
+    # current receipt as a fresh start / recovery. The
+    # rotation class is declared by name, a fresh
+    # active-generation capture or rebind proof is owed,
+    # and the watch blocks on it even at baseline.
+    _rotation_now = sorted(
+        set(current["findings"]) & _ROTATION_CLASSES) \
+        if current["hash_verified"] else []
+    if _rotation_now and "baseline" in events:
+        reasons.append(
+            "rotation_baseline_declared_not_recovery")
+        warnings.append("rotation_at_baseline")
+        owed.append(
+            "active_generation_capture_or_rebind_proof")
+        for _klass in _rotation_now:
+            blocked.append(_klass)
+    elif _rotation_now and comparable:
+        reasons.append("identity_key_rotation_in_watch_window")
+        owed.append(
+            "active_generation_capture_or_rebind_proof")
 
     for event in events:
         if event == "new_finding":

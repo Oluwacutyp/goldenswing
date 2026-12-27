@@ -876,6 +876,59 @@ def audit_archive(bundles, *, index=None, now=None,
             and _active_kid not in _labelled_kids:
         blocked.append("archive_no_active_generation_bundle")
         owed.append("active_generation_capture_owed")
+    # Latest-record gate (stronger than any-active): an
+    # archive that once reached the active generation but
+    # whose latest labelled record in an environment fell
+    # back to a retired generation (flap new -> old, or a
+    # demo left behind at rotation while real moved on)
+    # proves stale current evidence for that environment,
+    # even if a rebind proof covers the forward transition.
+    # Records are capture-ordered; unparseable captures sort
+    # last and already block by name, so they still count
+    # as latest rather than being skipped past. Where an
+    # environment has live-terminal records, latest is
+    # judged among those: a rehearsal/fake record under
+    # the active key cannot mask a stale live flap. A
+    # same-instant tie across generations blocks (hash
+    # order is not chronology), and an unlabelled latest
+    # record in any environment blocks by its own name
+    # once labelled generations exist anywhere.
+    if _active_kid is not None and _labelled_kids:
+        _by_env = {}
+        for _r in records:
+            _by_env.setdefault(
+                _r.get("environment") or "unknown",
+                []).append(_r)
+        for _env in sorted(_by_env):
+            _scoped = _by_env[_env]
+            _labelled = [_r for _r in _scoped
+                         if _r.get("key_id")]
+            if _scoped and not _scoped[-1].get("key_id"):
+                blocked.append(
+                    "archive_latest_record_generation_"
+                    f"unknown:{_env}")
+                owed.append(
+                    "active_generation_capture_owed")
+            if not _labelled \
+                    or _active_kid not in _labelled_kids:
+                continue
+            _live = [_r for _r in _labelled
+                     if _r.get("proof_level")
+                     == "live_terminal"]
+            _pool = _live or _labelled
+            _latest = _pool[-1]
+            _tied_kids = {
+                _r["key_id"] for _r in _pool
+                if _r.get("captured") is not None
+                and _latest.get("captured") is not None
+                and _r["captured"] == _latest["captured"]}
+            if _latest["key_id"] != _active_kid \
+                    or len(_tied_kids) > 1:
+                blocked.append(
+                    "archive_latest_record_not_active_"
+                    f"generation:{_env}")
+                owed.append(
+                    "active_generation_capture_owed")
     input_times = [r["captured"] for r in
                    sorted(records, key=lambda r: r["position"])
                    if r["captured"] is not None]

@@ -145,12 +145,26 @@ same `--manifest` + `--identity` pair applies to
   active-generation bundle blocks
   `archive_no_active_generation_bundle` — retired-key
   history never completes as current evidence, proof
-  supplied or withheld. Archive/retention/runbook CLIs
+  supplied or withheld; an archive whose latest labelled
+  record in any environment fell back to a retired
+  generation (or is unlabelled) blocks
+  `archive_latest_record_not_active_generation` /
+  `archive_latest_record_generation_unknown` with a fresh
+  active-generation capture owed — any-active is not
+  enough, and post-rotation archives do not complete
+  until the demo is re-captured under the new generation.
+  Rotation finding classes survive the health/alert/
+  delivery/watch chain by closed name (delivery warnings,
+  watch baseline declaration), never as a silent baseline
+  reset or recovery. Archive/retention/runbook CLIs
   pin active/prev env names and refuse prev-without-
   active, prev==active, and proof-without-map; the
   runbook CLI threads `--prev-identity-key-env`
   (verify-old) and refuses a PREV name as the active
-  key. Demo-old + real-new still blocks demo-first
+  key, and `--rebind-proof` there is refused by name
+  (`rebind_proof_refused_runbook_map_only`): the runbook
+  verifier is map-only, proofs belong to transition
+  audits. Demo-old + real-new still blocks demo-first
   even with a proof: re-capture the demo under the new
   generation on rotation day.
 - Every persisted verdict/artifact names the evaluated

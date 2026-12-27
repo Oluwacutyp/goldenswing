@@ -19,6 +19,11 @@ bundle re-verified (--demo-manifest/--demo-receipt, or a combined
 bound to the same exact symbol and server/login hashes; a demo
 hash alone blocks exit 3, never proof.  ``complete`` is
 consistency only -- it does not prove a snapshot was captured.
+--rebind-proof is refused by name
+(rebind_proof_refused_runbook_map_only): this verifier is
+map-only (--prev-identity-key-env verify-old); dual-signed
+rebind proofs are judged by archive/continuity/health
+audits over a transition, never by a single bundle.
 The identity key is read only from a GS_*_IDENTITY_KEY
 environment variable, never argv.  Exit 0 = complete (and live,
 if required); exit 3 = blocked/inconsistent; exit 2 = usage /
@@ -266,6 +271,14 @@ def main(argv=None) -> int:
                         help="GS_*_IDENTITY_KEY variable name "
                              "(active generation; a PREV name "
                              "is refused)")
+    parser.add_argument("--rebind-proof", action="append",
+                        default=None,
+                        help="refused by name: the runbook "
+                             "verifier is map-only "
+                             "(--prev-identity-key-env "
+                             "verify-old); rebind proofs "
+                             "belong to archive/continuity/"
+                             "health audits")
     parser.add_argument("--prev-identity-key-env", default=None,
                         help="GS_*_PREV_IDENTITY_KEY variable "
                              "name (retired generation, "
@@ -281,6 +294,7 @@ def main(argv=None) -> int:
             "demo_bundle", "demo_manifest", "demo_receipt",
             "demo_proof_hash", "expected_environment",
             "identity_key_env", "prev_identity_key_env",
+            "rebind_proof",
             "out") if getattr(args, name)]
         if args.require_live:
             combined.append("require_live")
@@ -290,6 +304,14 @@ def main(argv=None) -> int:
             return 2
         print(json.dumps(runbook(), indent=2, sort_keys=True))
         return 0
+    if getattr(args, "rebind_proof", None):
+        # Named refusal, never silent ignore and never an
+        # argparse unknown-flag accident: a proof supplied
+        # here would otherwise look accepted while the
+        # single-bundle verifier cannot judge a transition.
+        print("usage: rebind_proof_refused_runbook_map_only",
+              file=sys.stderr)
+        return 2
     identity_env = args.identity_key_env \
         or "GS_TERMINAL_IDENTITY_KEY"
     prev_env = args.prev_identity_key_env \

@@ -576,3 +576,271 @@ def test_archive_cli_swapped_key_envs_refused(tmp_path):
          "--archive-dir", str(tmp_path)],
         capture_output=True, text=True, env=env)
     assert run.returncode == 2, run.stdout + run.stderr
+
+
+def test_latest_record_not_active_generation_flap_blocked():
+    # Any-active is not enough: demo reached NEW, then the
+    # latest demo record fell back to OLD. Even with map +
+    # forward rebind proof the archive blocks by name and
+    # owes a fresh active-generation capture.
+    bundles, proof = rotated_archive()
+    flap_old = _fix_receipt_hmac(
+        forged(NOW + timedelta(hours=3), 0, OLD), OLD)
+    verdict = audit_archive(
+        bundles + [flap_old], now=NOW + timedelta(hours=4),
+        identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[proof])
+    assert verdict["status"] != "complete"
+    assert "archive_latest_record_not_active_generation:demo" \
+        in verdict["blocked_findings"]
+    assert "active_generation_capture_owed" in verdict["owed"]
+    assert verdict["live_allowed"] is False
+    # Demo left behind at rotation (real moved to NEW,
+    # latest demo still OLD) blocks the same way.
+    demo_old, _, real_new = bundles
+    verdict2 = audit_archive(
+        [demo_old, real_new], now=NOW + timedelta(hours=3),
+        identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[proof])
+    assert "archive_latest_record_not_active_generation:demo" \
+        in verdict2["blocked_findings"]
+    assert verdict2["status"] != "complete"
+
+
+def test_watch_rotation_vocab_and_baseline_declaration():
+    from goldenswing.execution.terminal_health_alert_delivery \
+        import normalize_delivery_policy
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch import (
+            _sanitize_finding,
+            verify_health_alert_delivery_watch,
+            watch_health_alert_delivery)
+    # Closed rotation classes survive sanitization (nested
+    # or direct, suffix dropped); arbitrary text refuses.
+    assert _sanitize_finding(
+        "alert_verify:identity_key_generation_changed_"
+        "in_archive:demo") == \
+        "identity_key_rotation_unattested"
+    assert _sanitize_finding(
+        "archive_latest_record_not_active_generation:demo") \
+        == "archive_latest_record_not_active_generation"
+    assert _sanitize_finding(
+        "alert_verify:prev_generation_captured_after_"
+        "rebind:entry_3") == \
+        "prev_generation_captured_after_rebind"
+    assert _sanitize_finding(
+        "alert_verify:arbitrary_operator_text") == \
+        "alert_verify_finding"
+    assert _sanitize_finding("totally_made_up_finding") \
+        is None
+    # Baseline watch over a rotation-blocked delivery
+    # receipt declares the rotation instead of absorbing
+    # it as a fresh start.
+    finding = "archive_latest_record_not_active_generation"
+    receipt = {
+        "schema":
+            "goldenswing-terminal-health-alert-delivery/1",
+        "status": "blocked", "ok": False,
+        "audited_at": NOW.isoformat(),
+        "policy": normalize_delivery_policy(),
+        "alert": {"action": "notify_owner",
+                  "severity": "warning",
+                  "escalation_level": 1,
+                  "fingerprint": "a" * 64,
+                  "alert_hash": "b" * 64},
+        "delivery": {"state": "undelivered",
+                     "required": True,
+                     "delivery_proven": False,
+                     "trust":
+                         "hash_bound_declared_not_proven",
+                     "record_count": 0,
+                     "valid_record_count": 0,
+                     "fixture_record_count": 0,
+                     "delivered_count": 0,
+                     "accepted_count": 0,
+                     "failed_count": 0,
+                     "entries": []},
+        "acknowledgement": {"present": False,
+                            "active": False,
+                            "expired": False,
+                            "condition_fixed": False,
+                            "ack_is_not_fixed": True},
+        "reasons": [], "findings": [finding],
+        "inconsistent_findings": [],
+        "blocked_findings": [finding],
+        "warnings": [], "owed": [],
+        "deleted": False, "sent": False,
+        "external_send": False,
+        "execution": {"deleted": False, "executed": False,
+                      "sent": False,
+                      "external_send": False},
+        "claim_scope":
+            "consistency_only_not_capture_authenticity",
+        "capture_authenticity_proven": False,
+        "honesty_bound": "consistency only",
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    receipt["delivery_audit_hash"] = _hash(receipt)
+    watch = watch_health_alert_delivery(
+        receipt, None, now=NOW + timedelta(minutes=5))
+    assert watch["events"] == ["baseline"], watch
+    assert watch["status"] == "blocked", watch
+    assert finding in watch["blocked_findings"]
+    assert "rotation_baseline_declared_not_recovery" \
+        in watch["reasons"]
+    assert "active_generation_capture_or_rebind_proof" \
+        in watch["owed"]
+    assert watch["live_allowed"] is False
+    verified = verify_health_alert_delivery_watch(
+        watch, receipt, None,
+        now=NOW + timedelta(minutes=6))
+    assert verified["status"] == "blocked", verified
+    assert verified["live_allowed"] is False
+
+
+def test_runbook_cli_rebind_proof_named_refusal(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    bundles, proof = rotated_archive()
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundles[1]))
+    proof_path = tmp_path / "rebind.json"
+    proof_path.write_text(json.dumps(proof))
+    script = Path(__file__).resolve().parents[1] / "scripts" / \
+        "terminal_snapshot_runbook.py"
+    env = dict(os.environ, GS_TERMINAL_IDENTITY_KEY=NEW,
+               GS_TERMINAL_PREV_IDENTITY_KEY=OLD)
+    run = subprocess.run(
+        [sys.executable, str(script), "--bundle",
+         str(bundle_path), "--rebind-proof",
+         str(proof_path)],
+        capture_output=True, text=True, env=env)
+    assert run.returncode == 2, run.stdout + run.stderr
+    assert "rebind_proof_refused_runbook_map_only" \
+        in run.stderr
+    # Also refused combined with --runbook printing.
+    run2 = subprocess.run(
+        [sys.executable, str(script), "--runbook",
+         "--rebind-proof", str(proof_path)],
+        capture_output=True, text=True, env=env)
+    assert run2.returncode == 2, run2.stdout + run2.stderr
+
+
+def test_watch_rotation_real_chain_wrappers_and_warnings():
+    from goldenswing.execution.terminal_health_alert_delivery \
+        import normalize_delivery_policy, \
+        rotation_finding_class
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch import (
+            _sanitize_finding, watch_health_alert_delivery)
+    # Real chain wrapping: continuity archive: -> health
+    # verbatim -> alert current_verify: -> delivery
+    # alert_verify:. Every layer strips, class survives.
+    assert rotation_finding_class(
+        "alert_verify:current_verify:archive:"
+        "archive_latest_record_not_active_generation:demo") \
+        == "archive_latest_record_not_active_generation"
+    assert rotation_finding_class(
+        "alert_verify:current_verify:"
+        "identity_key_generation_transition:demo:"
+        "entry_0->entry_1") == \
+        "identity_key_rotation_unattested"
+    assert _sanitize_finding(
+        "alert_verify:current_verify:archive:"
+        "prev_generation_captured_after_rebind:entry_3") \
+        == "prev_generation_captured_after_rebind"
+    assert rotation_finding_class(
+        "alert_verify:current_verify:made_up:demo") is None
+    # Delivery-complete receipt naming rotation only in
+    # warnings (authentic blocked decision, page delivered)
+    # still declares rotation at watch baseline.
+    finding = "identity_key_rotation_unattested"
+    receipt = {
+        "schema":
+            "goldenswing-terminal-health-alert-delivery/1",
+        "status": "complete", "ok": True,
+        "audited_at": NOW.isoformat(),
+        "policy": normalize_delivery_policy(),
+        "alert": {"action": "notify_owner",
+                  "severity": "warning",
+                  "escalation_level": 1,
+                  "fingerprint": "a" * 64,
+                  "alert_hash": "b" * 64},
+        "delivery": {"state": "delivered_declared",
+                     "required": True,
+                     "delivery_proven": False,
+                     "trust":
+                         "hash_bound_declared_not_proven",
+                     "record_count": 1,
+                     "valid_record_count": 1,
+                     "fixture_record_count": 0,
+                     "delivered_count": 1,
+                     "accepted_count": 0,
+                     "failed_count": 0,
+                     "entries": [{}]},
+        "acknowledgement": {"present": True,
+                            "active": True,
+                            "expired": False,
+                            "condition_fixed": False,
+                            "ack_is_not_fixed": True},
+        "reasons": [], "findings": [],
+        "inconsistent_findings": [],
+        "blocked_findings": [],
+        "warnings": ["alert_decision_blocked_authentic",
+                     finding],
+        "owed": ["active_generation_capture_or_rebind_proof"],
+        "deleted": False, "sent": False,
+        "external_send": False,
+        "execution": {"deleted": False, "executed": False,
+                      "sent": False,
+                      "external_send": False},
+        "claim_scope":
+            "consistency_only_not_capture_authenticity",
+        "capture_authenticity_proven": False,
+        "honesty_bound": "consistency only",
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    receipt["delivery_audit_hash"] = _hash(receipt)
+    watch = watch_health_alert_delivery(
+        receipt, None, now=NOW + timedelta(minutes=5))
+    assert watch["events"] == ["baseline"], watch
+    assert watch["status"] == "blocked", watch
+    assert finding in watch["blocked_findings"]
+    assert "rotation_baseline_declared_not_recovery" \
+        in watch["reasons"]
+    assert watch["live_allowed"] is False
+
+
+def test_latest_unlabelled_record_generation_unknown():
+    # Labelled active demo+real, then a latest contest
+    # record with no key_id: fresh-environment unlabelled
+    # latest escapes neither gate.
+    bundles, proof = rotated_archive()
+    contest = _fix_receipt_hmac(
+        forged(NOW + timedelta(hours=3), 1, NEW), NEW)
+    contest["manifest"].pop("key_id", None)
+    contest["manifest"]["manifest_hash"] = _hash({
+        k: v for k, v in contest["manifest"].items()
+        if k != "manifest_hash"})
+    contest["receipt"]["manifest_hash"] = \
+        contest["manifest"]["manifest_hash"]
+    contest["receipt"]["manifest_binding_hash"] = _hash({
+        "receipt_hash": contest["receipt"]["receipt_hash"],
+        "manifest_hash": contest["manifest"]["manifest_hash"]})
+    verdict = audit_archive(
+        bundles + [contest], now=NOW + timedelta(hours=4),
+        identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[proof])
+    assert verdict["status"] != "complete"
+    assert any(
+        f.startswith(
+            "archive_latest_record_generation_unknown")
+        for f in verdict["blocked_findings"]), verdict
+    assert "active_generation_capture_owed" in verdict["owed"]

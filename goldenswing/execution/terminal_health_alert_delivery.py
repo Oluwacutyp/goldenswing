@@ -146,6 +146,71 @@ _HONESTY = ("Delivery consistency over the evidence "
             "bundles kept.")
 
 
+
+# Closed identity-key rotation finding classes. The chain
+# wraps findings at each layer (archive: -> current_verify:
+# -> alert_verify:, entry_N: locations, env suffixes);
+# stripping only those known wrappers before matching
+# keeps the rotation class visible end-to-end without
+# ever echoing arbitrary nested text.
+ROTATION_FINDING_CLASSES = (
+    ("identity_key_generation_changed_in_archive",
+     "identity_key_rotation_unattested"),
+    ("identity_key_generation_transition",
+     "identity_key_rotation_unattested"),
+    ("identity_key_generation_unknown_in_archive",
+     "identity_key_generation_unknown"),
+    ("identity_key_generation_unknown",
+     "identity_key_generation_unknown"),
+    ("archive_no_active_generation_bundle",
+     "archive_no_active_generation_bundle"),
+    ("archive_latest_record_not_active_generation",
+     "archive_latest_record_not_active_generation"),
+    ("archive_latest_record_generation_unknown",
+     "archive_latest_record_generation_unknown"),
+    ("prev_generation_captured_after_rebind",
+     "prev_generation_captured_after_rebind"),
+    ("archive_identity_key_required",
+     "archive_identity_key_required"),
+    ("receipt_identity_key_owed",
+     "receipt_identity_key_owed"),
+    ("demo_proof_key_generation_mismatch",
+     "demo_proof_key_generation_mismatch"),
+    ("demo_proof_unbound",
+     "demo_proof_key_generation_unbound"),
+    ("identity_hmac_transplanted_across_generations",
+     "identity_hmac_transplanted_across_generations"),
+)
+_ROTATION_WRAPPERS = (
+    "alert_verify:", "current_verify:", "archive:",
+    "health:", "continuity:", "receipt_authentic_but_blocked:",
+    "receipt_authentic_but_inconsistent:")
+_ENTRY_WRAPPER = re.compile(r"^entry_\d{1,6}:")
+
+
+def rotation_finding_class(item):
+    """Closed rotation class for a (wrapped) finding, or None."""
+    if not isinstance(item, str) or len(item) > 500:
+        return None
+    nested = item
+    for _ in range(8):
+        stripped = nested
+        for wrapper in _ROTATION_WRAPPERS:
+            if stripped.startswith(wrapper):
+                stripped = stripped[len(wrapper):]
+                break
+        match = _ENTRY_WRAPPER.match(stripped)
+        if match:
+            stripped = stripped[match.end():]
+        if stripped == nested:
+            break
+        nested = stripped
+    for prefix, klass in ROTATION_FINDING_CLASSES:
+        if nested == prefix or nested.startswith(prefix + ":"):
+            return klass
+    return None
+
+
 def _canonical(value) -> str:
     return json.dumps(value, sort_keys=True,
                       separators=(",", ":"),
@@ -540,6 +605,22 @@ def audit_health_alert_delivery(
         # does block: its requirement cannot be trusted.)
         warnings.append("alert_decision_blocked_authentic")
         reasons.append("blocked_decision_still_owes_delivery")
+        # Rotation classes are the one blocked-evidence
+        # class named through delivery (as warnings, so a
+        # delivered page still grades delivery complete):
+        # otherwise a rotation-blocked archive reaches the
+        # watch with no rotation finding at all and a
+        # fingerprint baseline silently absorbs it.
+        _rotation = sorted({
+            klass for klass in (
+                rotation_finding_class(f) for f in
+                verdict.get("blocked_findings", [])
+                + verdict.get("inconsistent_findings", []))
+            if klass})
+        warnings += _rotation
+        if _rotation:
+            owed.append(
+                "active_generation_capture_or_rebind_proof")
 
     truth = recomputed or {}
     alert_hash = truth.get("alert_hash")
