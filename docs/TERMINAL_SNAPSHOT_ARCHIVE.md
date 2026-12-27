@@ -215,7 +215,28 @@ cannot see:
   full shape only (key_id/terminal_build predate spec).
   A legacy/mixed index owes `index_symbol_spec_unbound_legacy`
   + `archive_index_rebuild_owed`; rebuild the index to record
-  spec. The index schema stays `/1` while the entry shape
+  spec. Entries likewise state both identity-binding
+  generations (`identity_binding_version` and, for a real
+  entry bound to a demo, `demo_identity_binding_version`,
+  0-3 or null); the pair is both-or-neither and present only
+  in the current full shape. Generation-less legacy entries
+  dual-accept, owe `index_identity_binding_unbound_legacy` +
+  rebuild, and are never relabelled v3; a generation that
+  disagrees with the presented bundle is inconsistent by
+  name (the proof-explained demo-rebind upgrade, null to 3,
+  excepted like status). Adjacency refuses a transition or
+  relevant intervening entry below v3
+  (`rebind_adjacency_identity_binding_unbound`), and a
+  post-prune rebuild is not verified until every entry
+  states its generations. Null identity version means
+  unverified/mismatch (keyless build, wrong-generation
+  key): it never counts bound, and a keyless-built index
+  audited keyed mismatches on generation alone, never
+  silently upgrades. Real+live with demo version null
+  means no satisfying demo stated; failed-demo generation
+  evidence lives in the verdict, not the entry. Stored
+  plans/receipts embedding the old index summary fail
+  exact recomputation; remint them. The index schema stays `/1` while the entry shape
   grows, the key_id/terminal_build precedent: strict external
   consumers must accept the added entry fields. Stored
   continuity/health receipts minted before spec binding embed

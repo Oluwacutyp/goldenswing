@@ -531,6 +531,15 @@ def audit_retention(plan, before_bundles, current_bundles, *,
             blocked.append(
                 "index_rebuild_symbol_spec_unbound")
             owed.append("index_rebuild_owed_after_prune")
+        elif current_index_summary.get(
+                "identity_binding_bound_entries") != \
+                current_index_summary.get("entry_count"):
+            # Same for binding generation: a rebuilt index
+            # still stating no generation either side has
+            # not finished the rebuild.
+            blocked.append(
+                "index_rebuild_identity_binding_unbound")
+            owed.append("index_rebuild_owed_after_prune")
         else:
             rebuild_verified = True
     elif current_index is None:

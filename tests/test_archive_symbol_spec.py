@@ -244,6 +244,8 @@ def test_legacy_specless_index_dual_accepts_lone_refuses():
     for entry in legacy["entries"]:
         del entry["symbol_digits"]
         del entry["symbol_point"]
+        del entry["identity_binding_version"]
+        del entry["demo_identity_binding_version"]
     verdict = audit_archive(
         bundles, index=rehash_index(legacy),
         now=NOW + timedelta(hours=3), identity_key=KEY)
@@ -363,6 +365,8 @@ def test_mint_and_adjacency_refuse_spec_drift():
     for entry in legacy["entries"]:
         del entry["symbol_digits"]
         del entry["symbol_point"]
+        del entry["identity_binding_version"]
+        del entry["demo_identity_binding_version"]
     legacy = rehash_index(legacy)
     # Adjacency binds the exact index hash; legacy index
     # is a different index, so mint against it refuses

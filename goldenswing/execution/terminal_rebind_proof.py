@@ -232,6 +232,17 @@ def _check_adjacency(index, old, new, *, demo, rebound,
                 or _parse_time(entry.get("captured_at")) \
                 != derived["captured"]:
             raise ValueError(f"adjacency_entry_mismatch:{side}")
+        if entry.get("identity_binding_version") != 3 \
+                or (type(entry.get(
+                        "demo_identity_binding_version"))
+                    is int and entry[
+                        "demo_identity_binding_version"]
+                    in (0, 1, 2)):
+            # Mint never dual-signs a proof bound to an
+            # index the adjacency consumer will refuse.
+            raise ValueError(
+                "adjacency_identity_binding_unbound:"
+                f"{side}")
         if entry.get("status_at_capture") == "inconsistent":
             raise ValueError(
                 f"adjacency_entry_inconsistent:{side}")

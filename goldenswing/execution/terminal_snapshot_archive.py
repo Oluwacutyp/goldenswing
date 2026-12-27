@@ -192,6 +192,8 @@ _INDEX_KEYS = {
 _ENTRY_KEYS = {
     "sequence", "captured_at", "environment", "proof_level",
     "source", "symbol", "symbol_digits", "symbol_point",
+    "identity_binding_version",
+    "demo_identity_binding_version",
     "bundle_path", "login_hmac",
     "server_hmac", "bundle_hash", "manifest_hash",
     "receipt_hash", "snapshot_hash", "has_snapshot",
@@ -205,6 +207,13 @@ _ENTRY_KEYS = {
 # digits or point field is no producer shape, legacy or
 # current, and refuses as keys mismatch.
 _SPEC_KEYS = {"symbol_digits", "symbol_point"}
+# Binding generations likewise: the pair is
+# both-or-neither, present only in the current full set
+# (spec/key_id/terminal_build all predate it). Legacy
+# entries state no generation either side and
+# dual-accept with rebuild owed, never relabelled v3.
+_BINDING_KEYS = {"identity_binding_version",
+                 "demo_identity_binding_version"}
 # Era-pinned entry shapes: spec-present is the current
 # full set only (key_id/terminal_build predate spec, so
 # spec without them is no producer era); spec-absent is
@@ -213,9 +222,12 @@ _SPEC_KEYS = {"symbol_digits", "symbol_point"}
 _ENTRY_KEY_SETS = tuple(
     _ENTRY_KEYS - drop
     for drop in (
-        set(), _SPEC_KEYS, _SPEC_KEYS | {"key_id"},
-        _SPEC_KEYS | {"terminal_build"},
-        _SPEC_KEYS | {"key_id", "terminal_build"}))
+        set(), _BINDING_KEYS,
+        _BINDING_KEYS | _SPEC_KEYS,
+        _BINDING_KEYS | _SPEC_KEYS | {"key_id"},
+        _BINDING_KEYS | _SPEC_KEYS | {"terminal_build"},
+        _BINDING_KEYS | _SPEC_KEYS
+        | {"key_id", "terminal_build"}))
 _FALSE_FLAGS = ("live_allowed", "promotion_authorized", "sent",
                 "external_send", "deleted")
 _SECRET_KEY_PARTS = ("password", "passwd", "secret", "token",
@@ -260,6 +272,11 @@ def _clean_symbol(value):
 def _clean_digits(value):
     return value if type(value) is int \
         and 0 <= value <= 8 else None
+
+
+def _clean_binding_version(value):
+    return value if type(value) is int \
+        and value in (0, 1, 2, 3) else None
 
 
 def _clean_point(value):
@@ -826,6 +843,12 @@ def _entry(record, prev_entry_hash):
         "symbol": record["symbol"],
         "symbol_digits": record.get("symbol_digits"),
         "symbol_point": record.get("symbol_point"),
+        "identity_binding_version":
+            _clean_binding_version(
+                verdict.get("identity_binding_version")),
+        "demo_identity_binding_version":
+            _clean_binding_version(
+                record.get("demo_identity_binding_version")),
         "bundle_path": record.get("bundle_path"),
         "login_hmac": record.get("login_hmac"),
         "server_hmac": record.get("server_hmac"),
@@ -980,7 +1003,8 @@ def _audit_index(index, records, audit_now):
     summary = {"present": index is not None, "ok": False,
                "entry_count": None, "head_entry_hash": None,
                "index_hash": None,
-               "symbol_spec_bound_entries": None}
+               "symbol_spec_bound_entries": None,
+               "identity_binding_bound_entries": None}
     if index is None:
         return inconsistent, blocked, summary
     if not isinstance(index, dict):
@@ -1055,6 +1079,17 @@ def _audit_index(index, records, audit_now):
                     entry.get("symbol_point"))):
             inconsistent.append(
                 f"{label}_symbol_spec_malformed")
+        if "identity_binding_version" in entry and (
+                _clean_binding_version(
+                    entry["identity_binding_version"])
+                != entry["identity_binding_version"]
+                or _clean_binding_version(
+                    entry.get(
+                        "demo_identity_binding_version"))
+                != entry.get(
+                    "demo_identity_binding_version")):
+            inconsistent.append(
+                f"{label}_identity_binding_malformed")
         if "key_id" in entry and entry["key_id"] is not None \
                 and not (isinstance(entry["key_id"], str)
                          and KEY_ID_RE.match(entry["key_id"])):
@@ -1112,13 +1147,18 @@ def _audit_index(index, records, audit_now):
         expected = _entry(record, entry.get("prev_entry_hash"))
         for field in ("captured_at", "environment", "proof_level",
                       "source", "symbol", "symbol_digits",
-                      "symbol_point", "bundle_path",
+                      "symbol_point",
+                      "identity_binding_version",
+                      "demo_identity_binding_version",
+                      "bundle_path",
                       "login_hmac", "server_hmac", "manifest_hash",
                       "receipt_hash", "snapshot_hash",
                       "has_snapshot", "status_at_capture",
                       "key_id", "terminal_build"):
             if field in ("key_id", "terminal_build",
-                         "symbol_digits", "symbol_point") \
+                         "symbol_digits", "symbol_point",
+                         "identity_binding_version",
+                         "demo_identity_binding_version") \
                     and field not in entry:
                 continue  # legacy: unknown gen/build/spec
             if field == "status_at_capture" \
@@ -1129,6 +1169,17 @@ def _audit_index(index, records, audit_now):
                 # existed bakes blocked; audit with the
                 # proof re-verifies complete. The upgrade
                 # is proof-explained, never the reverse.
+                continue
+            if field == \
+                    "demo_identity_binding_version" \
+                    and entry.get(field) is None \
+                    and expected[field] == 3 \
+                    and record.get(
+                        "demo_rebind_attested"):
+                # Same proof-explained upgrade as status:
+                # index built before the demo rebind proof
+                # existed used no demo; audit with the
+                # proof binds the v3 demo. Never reverse.
                 continue
             if entry.get(field) != expected[field]:
                 inconsistent.append(
@@ -1143,11 +1194,33 @@ def _audit_index(index, records, audit_now):
         1 for e in entries
         if isinstance(e, dict) and "symbol_digits" in e)
     summary["symbol_spec_bound_entries"] = _spec_bound
+    # Bound means a generation is stated: null identity
+    # version is unverified/mismatch (keyless build,
+    # wrong-generation key), never bound -- presence
+    # alone would let a keyless rebuild verify. Demo
+    # version null stays legit (demo/no-demo entries).
+    _binding_bound = sum(
+        1 for e in entries
+        if isinstance(e, dict)
+        and _clean_binding_version(
+            e.get("identity_binding_version"))
+        is not None)
+    summary["identity_binding_bound_entries"] = \
+        _binding_bound
+    owed = []
     if entries and _spec_bound < len(entries):
         # Legacy/mixed index: spec agreement was skipped
         # for the spec-less entries, never silently bound.
-        summary["owed"] = ["index_symbol_spec_unbound_legacy",
-                           "archive_index_rebuild_owed"]
+        owed.append("index_symbol_spec_unbound_legacy")
+    if entries and _binding_bound < len(entries):
+        # Legacy/mixed index: binding-generation
+        # agreement was skipped for the generation-less
+        # entries, never silently bound as v3.
+        owed.append(
+            "index_identity_binding_unbound_legacy")
+    if owed:
+        summary["owed"] = owed + [
+            "archive_index_rebuild_owed"]
     summary["ok"] = not inconsistent
     return inconsistent, blocked, summary
 
@@ -1266,6 +1339,14 @@ def verified_index_entries(index, *, now=None):
                     or not _spec_coherent(
                         entry["symbol_digits"],
                         entry.get("symbol_point"))) \
+                or "identity_binding_version" in entry \
+                and (_clean_binding_version(
+                        entry["identity_binding_version"])
+                     != entry["identity_binding_version"]
+                     or _clean_binding_version(entry.get(
+                         "demo_identity_binding_version"))
+                     != entry.get(
+                         "demo_identity_binding_version")) \
                 or entry.get("bundle_path") is not None \
                 and _clean_path(entry["bundle_path"]) is None:
             raise ValueError(
@@ -2926,6 +3007,20 @@ def _adjacency_consumer_check(proof, index, *, now):
                    - new_entry["symbol_point"]) \
             > 1e-6 * new_entry["symbol_point"]:
         return "rebind_adjacency_symbol_spec_mismatch"
+    # Binding-generation binding across the transition:
+    # a spec-unbound generation (v2 or older, or legacy
+    # entry stating none) either side cannot prove the
+    # identity was spec-bound at capture.
+    if old_entry.get("identity_binding_version") != 3 \
+            or new_entry.get(
+                "identity_binding_version") != 3 \
+            or (_clean_binding_version(old_entry.get(
+                    "demo_identity_binding_version"))
+                in (0, 1, 2)) \
+            or (_clean_binding_version(new_entry.get(
+                    "demo_identity_binding_version"))
+                in (0, 1, 2)):
+        return "rebind_adjacency_identity_binding_unbound"
     old_captured = _parse_time(old_entry.get("captured_at"))
     new_captured = _parse_time(new_entry.get("captured_at"))
     rebound = _parse_time(proof.get("rebound_at"))
@@ -2975,6 +3070,20 @@ def _adjacency_consumer_check(proof, index, *, now):
                             - old_entry["symbol_point"])
                      > 1e-6 * old_entry["symbol_point"]):
             return "rebind_adjacency_symbol_spec_mismatch"
+        # Binding generation is per-bundle, not a
+        # continuity property: only intervening entries
+        # judge it, never a later capture retroactively.
+        if (in_window
+                or binding["old_sequence"]
+                < entry["sequence"]
+                < binding["new_sequence"]) \
+                and (entry.get(
+                    "identity_binding_version") != 3
+                     or _clean_binding_version(entry.get(
+                         "demo_identity_binding_version"))
+                     in (0, 1, 2)):
+            return \
+                "rebind_adjacency_identity_binding_unbound"
         if captured == rebound \
                 or entry.get("key_id") \
                 == proof["old_key_id"] \

@@ -944,6 +944,8 @@ def test_archive_key_id_labelling_and_rotation_grouping():
         del entry["terminal_build"]
         del entry["symbol_digits"]
         del entry["symbol_point"]
+        del entry["identity_binding_version"]
+        del entry["demo_identity_binding_version"]
         entry["prev_entry_hash"] = prev
         entry["entry_hash"] = _hash(
             {k: v for k, v in entry.items()
