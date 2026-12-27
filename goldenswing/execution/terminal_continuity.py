@@ -274,12 +274,41 @@ def legacy_policy_filled(policy, extra_keys=()):
     """
     if not isinstance(policy, dict):
         return None
+    # Garbage extra_keys is not the legacy shape: refuse by
+    # returning None, never crash and never echo the value.
+    # Extra keys are the caller layer's bool policy keys
+    # (health require_*); a non-bool extra value is invalid.
+    if isinstance(extra_keys, (str, bytes)) \
+            or not hasattr(extra_keys, "__iter__"):
+        return None
+    try:
+        extra = set(extra_keys)
+    except TypeError:
+        return None
+    if any(not isinstance(k, str) or not k for k in extra) \
+            or extra & _POLICY_KEYS:
+        return None
     expected = (_POLICY_KEYS
-                - {"allow_demo_identity_change"}) | set(extra_keys)
+                - {"allow_demo_identity_change"}) | extra
     if set(policy) != expected:
+        return None
+    if any(not isinstance(policy[k], bool) for k in extra):
         return None
     filled = dict(policy)
     filled["allow_demo_identity_change"] = False
+    # Validate, do not merely fill: an exact key set carrying
+    # an invalid value is not the legacy shape.  The filled
+    # continuity policy must normalize to itself exactly --
+    # no defaulting, clamping, or coercion launders it.
+    continuity = {k: v for k, v in filled.items()
+                  if k not in extra}
+    try:
+        normalized = normalize_continuity_policy(continuity)
+    except (ValueError, OverflowError, RecursionError,
+            MemoryError):
+        return None
+    if normalized != continuity:
+        return None
     return filled
 
 
