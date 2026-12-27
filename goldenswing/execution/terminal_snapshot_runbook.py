@@ -717,6 +717,9 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
     # named, never echoed; mismatch/unconfigured block below.
     _expected_build_sha = validate_build_sha(
         expected_build_sha, "expected_build_sha")
+    if _expected_build_sha is not None \
+            and len(_expected_build_sha) != 40:
+        raise ValueError("bad_input:expected_build_sha")
     if identity_key is not None and not isinstance(
             identity_key, (str, bytes, bytearray)):
         raise ValueError(
@@ -1059,9 +1062,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         if _expected_build_sha is not None:
             if _bsha is None:
                 blocked.append("build_sha_unconfigured")
-            elif not isinstance(_bsha, str) or not (
-                    _bsha.startswith(_expected_build_sha)
-                    or _expected_build_sha.startswith(_bsha)):
+            elif _bsha != _expected_build_sha:
                 blocked.append("build_sha_mismatch")
         body = {k: v for k, v in receipt.items()
                 if k != "receipt_hash" and k not in _BINDING_KEYS}
@@ -1918,11 +1919,8 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         "expected_build_sha": _expected_build_sha,
         "build_sha_match": (
             None if _expected_build_sha is None
-            else isinstance(receipt.get("build_sha"), str)
-            and (receipt["build_sha"].startswith(
-                _expected_build_sha)
-                or _expected_build_sha.startswith(
-                    receipt["build_sha"]))),
+            else receipt.get("build_sha")
+            == _expected_build_sha),
         "demo_first": {"required": demo_required,
                        "satisfied": demo_satisfied,
                        "scope": demo_scope,

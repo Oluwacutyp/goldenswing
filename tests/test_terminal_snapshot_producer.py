@@ -524,8 +524,9 @@ def test_carried_evidence_schema2_checks_preserved():
 
 
 def test_build_sha_stamp_configured_and_expected_exact():
-    result = produce(build_sha="164CBEDF")
-    assert result["receipt"]["build_sha"] == "164cbedf"
+    result = produce(build_sha="164CBEDFD3650AED46EF22902D0543BFD6665B8F")
+    assert result["receipt"]["build_sha"] == \
+        "164cbedfd3650aed46ef22902d0543bfd6665b8f"
     assert result["receipt"]["build_identity_status"] == \
         "configured"
     pair = verify_pair(
@@ -544,15 +545,32 @@ def test_build_sha_unconfigured_and_mismatch_named():
     pair = verify_pair(
         result["receipt"], result["manifest"],
         identity_key=KEY, now=NOW,
-        expected_build_sha="164cbedf")
+        expected_build_sha="164cbedfd3650aed46ef22902d0543bfd6665b8f")
     assert pair["ok"] is False
     assert "build_sha_unconfigured" in pair["findings"]
-    stamped = produce(build_sha="164cbedf")
+    stamped = produce(
+        build_sha="164cbedfd3650aed46ef22902d0543bfd6665b8f")
     pair = verify_pair(
         stamped["receipt"], stamped["manifest"],
         identity_key=KEY, now=NOW,
-        expected_build_sha="b74e05d0")
+        expected_build_sha="b74e05d0" + "0" * 32)
     assert "build_sha_mismatch" in pair["findings"]
+
+
+def test_build_sha_prefix_never_exact():
+    full = "164cbedfd3650aed46ef22902d0543bfd6665b8f"
+    short = produce(build_sha="164cbedf")
+    pair = verify_pair(
+        short["receipt"], short["manifest"],
+        identity_key=KEY, now=NOW, expected_build_sha=full)
+    assert "build_sha_mismatch" in pair["findings"]
+    exact = produce(build_sha=full)
+    pair = verify_pair(
+        exact["receipt"], exact["manifest"],
+        identity_key=KEY, now=NOW,
+        expected_build_sha="164cbedf")
+    assert "bad_input:expected_build_sha" in pair["findings"]
+    assert exact["manifest"]["live_allowed"] is False
 
 
 def test_build_sha_garbage_bad_input_never_echoed():

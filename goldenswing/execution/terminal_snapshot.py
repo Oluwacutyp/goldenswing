@@ -613,15 +613,16 @@ def verify_pair(receipt, manifest, *, identity_key=None,
         try:
             expected = validate_build_sha(
                 expected_build_sha, "expected_build_sha")
+            if len(expected) != 40:
+                raise ValueError(
+                    "bad_input:expected_build_sha")
         except ValueError:
             findings.append("bad_input:expected_build_sha")
         else:
             stamped = receipt.get("build_sha")
             if stamped is None:
                 findings.append("build_sha_unconfigured")
-            elif not isinstance(stamped, str) or not (
-                    stamped.startswith(expected)
-                    or expected.startswith(stamped)):
+            elif stamped != expected:
                 findings.append("build_sha_mismatch")
     if receipt.get("live_allowed") is not False \
             or receipt.get("promotion_authorized") is not False:

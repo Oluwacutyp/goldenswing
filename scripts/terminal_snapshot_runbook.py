@@ -359,6 +359,10 @@ def main(argv=None) -> int:
             if args.expected_build_sha is not None
             else os.environ.get("GS_BUILD_SHA") or None,
             "expected_build_sha")
+        if expected_build_sha is not None \
+                and len(expected_build_sha) != 40:
+            raise ValueError(
+                "bad_input:expected_build_sha")
     except ValueError:
         print("usage: bad_input:expected_build_sha",
               file=sys.stderr)

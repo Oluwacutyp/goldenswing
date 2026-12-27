@@ -1134,28 +1134,47 @@ def test_key_rebind_proof_dual_signed_only():
 
 
 def test_expected_build_sha_exact_mismatch_unconfigured():
-    kept = bundle(build_sha="054fe8c7")
+    kept = bundle(
+        build_sha="054fe8c7dee3c390d8c388a1fef5d68a5cf9f2e3")
     verdict = verify_bundle(
         kept, now=NOW, identity_key=KEY,
         expected_build_sha="054FE8C7DEE3C390D8C388A1FEF5D68A5CF9F2E3")
     assert verdict["status"] == "complete"
-    assert verdict["build_sha"] == "054fe8c7"
+    assert verdict["build_sha"] == \
+        "054fe8c7dee3c390d8c388a1fef5d68a5cf9f2e3"
     assert verdict["build_identity_status"] == "configured"
     assert verdict["build_sha_match"] is True
     assert verdict["live_allowed"] is False
     wrong = verify_bundle(
         kept, now=NOW, identity_key=KEY,
-        expected_build_sha="deadbeef")
+        expected_build_sha="deadbeef" + "0" * 32)
     assert wrong["status"] == "blocked"
     assert "build_sha_mismatch" in wrong["blocked_findings"]
     assert wrong["build_sha_match"] is False
     unstamped = verify_bundle(
         bundle(), now=NOW, identity_key=KEY,
-        expected_build_sha="054fe8c7")
+        expected_build_sha="054fe8c7dee3c390d8c388a1fef5d68a5cf9f2e3")
     assert unstamped["status"] == "blocked"
     assert "build_sha_unconfigured" in \
         unstamped["blocked_findings"]
     assert unstamped["build_identity_status"] == "unconfigured"
+
+
+def test_expected_build_sha_prefix_never_exact():
+    full = "054fe8c7dee3c390d8c388a1fef5d68a5cf9f2e3"
+    short = verify_bundle(
+        bundle(build_sha="054fe8c7"), now=NOW,
+        identity_key=KEY, expected_build_sha=full)
+    assert short["status"] == "blocked"
+    assert "build_sha_mismatch" in short["blocked_findings"]
+    assert short["build_sha_match"] is False
+    assert short["live_allowed"] is False
+    with pytest.raises(ValueError) as caught:
+        verify_bundle(
+            bundle(build_sha=full), now=NOW,
+            identity_key=KEY, expected_build_sha="054fe8c7")
+    assert str(caught.value) == \
+        "bad_input:expected_build_sha"
 
 
 def test_expected_build_sha_garbage_bad_input_never_echoed():
