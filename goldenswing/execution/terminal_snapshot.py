@@ -599,12 +599,35 @@ def verify_pair(receipt, manifest, *, identity_key=None,
     ``authenticated`` says False.
     """
     findings: list[str] = []
+    _expected_build = None
+    def _verdict(ok, findings, authenticated, proof):
+        stamped = receipt.get("build_sha") \
+            if isinstance(receipt, dict) else None
+        configured = isinstance(stamped, str) and bool(
+            _BUILD_SHA_RE.match(stamped)) and receipt.get(
+                "build_identity_status") == "configured"
+        return {
+            "ok": ok, "findings": findings,
+            "authenticated": authenticated,
+            "proof_level": proof,
+            "build_sha": stamped if configured else None,
+            "build_identity_status": (
+                "configured" if configured else
+                "unconfigured" if isinstance(receipt, dict)
+                and stamped is None and receipt.get(
+                    "build_identity_status") in
+                (None, "unconfigured") else "invalid"),
+            "expected_build_sha": _expected_build,
+            "build_sha_match": (
+                None if _expected_build is None
+                else stamped == _expected_build),
+            "green": False, "live_allowed": False}
     if not isinstance(receipt, dict):
-        return {"ok": False, "findings": ["receipt_not_object"],
-                "authenticated": False, "proof_level": None}
+        return _verdict(False, ["receipt_not_object"],
+                        False, None)
     if not isinstance(manifest, dict):
-        return {"ok": False, "findings": ["manifest_not_object"],
-                "authenticated": False, "proof_level": None}
+        return _verdict(False, ["manifest_not_object"],
+                        False, None)
     if receipt.get("schema") != SCHEMA:
         findings.append("receipt_schema_mismatch")
     if not _build_identity_ok(receipt):
@@ -613,6 +636,7 @@ def verify_pair(receipt, manifest, *, identity_key=None,
         try:
             expected = validate_build_sha(
                 expected_build_sha, "expected_build_sha")
+            _expected_build = expected
             if len(expected) != 40:
                 raise ValueError(
                     "bad_input:expected_build_sha")
@@ -734,6 +758,5 @@ def verify_pair(receipt, manifest, *, identity_key=None,
     findings = sorted(set(findings))
     # Authenticated means the pair verified, not merely
     # that an HMAC matched beside other findings.
-    return {"ok": not findings, "findings": findings,
-            "authenticated": authenticated and not findings,
-            "proof_level": proof}
+    return _verdict(not findings, findings,
+                    authenticated and not findings, proof)

@@ -1478,6 +1478,14 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
     # cannot prove capture authenticity, so a forged-live
     # bundle that verifies complete still names this owed.
     owed.append("capture_authenticity_owed")
+    if _expected_build_sha is None:
+        # Complete/ok without an exact-head demand cannot
+        # prove which head captured the bundle; name the
+        # demand (and unstamped build) as owed, never
+        # silently exact.
+        owed.append("exact_build_sha_demand_owed")
+        if receipt.get("build_sha") is None:
+            owed.append("build_sha_unconfigured_owed")
 
     demo_required = proof == "live_terminal" \
         and environment == "real" and not _demo_recursion

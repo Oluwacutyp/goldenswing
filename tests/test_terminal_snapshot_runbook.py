@@ -1207,3 +1207,21 @@ def test_cli_expected_build_sha_garbage_usage_no_echo():
         book["commands"]["verify_demo"]
     assert "--expected-build-sha" in \
         book["commands"]["verify_real_after_demo"]
+
+
+def test_complete_no_demand_names_exact_build_owed():
+    verdict = verify_bundle(bundle(), now=NOW,
+                            identity_key=KEY)
+    assert verdict["status"] == "complete"
+    assert "exact_build_sha_demand_owed" in verdict["owed"]
+    assert "build_sha_unconfigured_owed" in verdict["owed"]
+    assert verdict["build_sha_match"] is None
+    assert verdict["green"] is False
+    assert verdict["live_allowed"] is False
+    full = "054fe8c7dee3c390d8c388a1fef5d68a5cf9f2e3"
+    exact = verify_bundle(
+        bundle(build_sha=full), now=NOW, identity_key=KEY,
+        expected_build_sha=full)
+    assert exact["status"] == "complete"
+    assert "exact_build_sha_demand_owed" not in exact["owed"]
+    assert exact["build_sha_match"] is True

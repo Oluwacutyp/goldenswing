@@ -600,3 +600,26 @@ def test_build_sha_forged_status_invalid_named():
     pair = verify_pair(forged, result["manifest"],
                        identity_key=KEY, now=NOW)
     assert "receipt_build_identity_invalid" in pair["findings"]
+
+
+def test_pair_no_demand_unconfigured_not_exact():
+    result = produce()
+    pair = verify_pair(
+        result["receipt"], result["manifest"],
+        identity_key=KEY, now=NOW)
+    assert pair["ok"] is True
+    assert pair["build_sha"] is None
+    assert pair["build_identity_status"] == "unconfigured"
+    assert pair["expected_build_sha"] is None
+    assert pair["build_sha_match"] is None
+    assert pair["green"] is False
+    assert pair["live_allowed"] is False
+    exact = produce(
+        build_sha="164cbedfd3650aed46ef22902d0543bfd6665b8f")
+    pair = verify_pair(
+        exact["receipt"], exact["manifest"],
+        identity_key=KEY, now=NOW,
+        expected_build_sha=(
+            "164cbedfd3650aed46ef22902d0543bfd6665b8f"))
+    assert pair["build_sha_match"] is True
+    assert pair["build_identity_status"] == "configured"
