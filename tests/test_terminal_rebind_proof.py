@@ -164,6 +164,17 @@ def test_mint_same_env_derives_and_covers():
         not in verdict["findings"], verdict["findings"]
 
 
+def test_mint_same_env_rebound_endpoint_covers():
+    demo_old, demo_new, _ = bundles()
+    # Two-proof recap sequence: rebound_at == recap capture
+    # is inclusive for same-environment cover.
+    proof = mint_rebind_proof(
+        demo_old, demo_new, old_key=OLD, new_key=NEW,
+        rebound_at=(NOW + timedelta(hours=1)).isoformat())
+    assert verify_key_rebind_proof(
+        proof, identity_key_map(NEW, OLD))
+
+
 def test_mint_demo_schema():
     demo_old, _, real_new = bundles()
     proof = mint_rebind_proof(

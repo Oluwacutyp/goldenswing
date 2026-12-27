@@ -34,12 +34,14 @@ from goldenswing.execution.terminal_evidence import (
     identity_key_map, make_demo_key_rebind_proof,
     make_key_rebind_proof, verify_demo_key_rebind_proof,
     verify_key_rebind_proof)
+from goldenswing.execution.terminal_snapshot_archive import (
+    rebind_covers)
 from goldenswing.execution.terminal_snapshot_runbook import (
     verify_bundle)
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
 _ENVIRONMENTS = ("demo", "real", "contest")
-_SYMBOL_OK = re.compile(r"^[A-Za-z0-9._-]{1,32}\Z")
+_SYMBOL_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}\Z")
 # The demo-first gate is judged by the archive/core
 # verifier with the proof in hand; minting must not
 # circularly require it. Every other blocked/inconsistent
@@ -188,7 +190,18 @@ def mint_rebind_proof(old_bundle, new_bundle, *, old_key,
     mint_now = now or datetime.now(timezone.utc)
     if (rebound - mint_now).total_seconds() > 300:
         raise ValueError("rebound_at_in_future")
-    if not old["captured"] < rebound < new["captured"]:
+    if old["captured"] >= new["captured"]:
+        raise ValueError("rebind_captures_not_ordered")
+    if (new["captured"] - mint_now).total_seconds() > 60:
+        raise ValueError("new_capture_in_future")
+    # Consumer-exact bounds: demo strict, same-environment
+    # inclusive (rebind_covers; the two-proof recap
+    # sequence mints rebound_at == demo_recap capture).
+    if demo:
+        inside = old["captured"] < rebound < new["captured"]
+    else:
+        inside = old["captured"] <= rebound <= new["captured"]
+    if not inside:
         raise ValueError(
             "rebound_at_not_between_captures")
     fields = dict(
@@ -208,6 +221,35 @@ def mint_rebind_proof(old_bundle, new_bundle, *, old_key,
         proof = make_key_rebind_proof(
             environment=old["environment"], **fields)
         verify = verify_key_rebind_proof
-    if not verify(proof, identity_key_map(new_key, old_key)):
+    key_map = identity_key_map(new_key, old_key)
+    if not verify(proof, key_map):
         raise ValueError("minted_proof_self_verify_failed")
+    # Mint-then-verify-cover: a proof that does not cover
+    # this exact transition is decorative; refuse it here
+    # instead of blocking by name at audit time.
+    if demo:
+        verdict = verify_bundle(
+            new_bundle, now=new["captured"],
+            identity_key=new_key, identity_keys=key_map,
+            demo_bundle=old_bundle,
+            allow_demo_identity_change=True,
+            demo_rebind_proofs=[proof])
+        if verdict.get("demo_first", {}).get("scope") != \
+                "demo_bundle_reverified_rebind_attested":
+            raise ValueError("minted_proof_does_not_cover")
+    elif not rebind_covers(
+            [proof], key_map,
+            environment=old["environment"],
+            old_key_id=old["key_id"],
+            new_key_id=new["key_id"],
+            old_login_hmac=old["login_hmac"],
+            old_server_hmac=old["server_hmac"],
+            new_login_hmac=new["login_hmac"],
+            new_server_hmac=new["server_hmac"],
+            symbol=old["symbol"],
+            old_bundle_hash=old["bundle_hash"],
+            new_bundle_hash=new["bundle_hash"],
+            old_captured=old["captured"],
+            new_captured=new["captured"]):
+        raise ValueError("minted_proof_does_not_cover")
     return proof

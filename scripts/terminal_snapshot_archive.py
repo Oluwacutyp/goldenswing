@@ -434,7 +434,9 @@ def _rebuild_refusal(args, old_index, built):
     changed = sorted(
         path for path in set(old_by) & set(new_by)
         if old_by[path].get("bundle_hash")
-        != new_by[path].get("bundle_hash"))
+        != new_by[path].get("bundle_hash")
+        or old_by[path].get("status_at_capture")
+        != new_by[path].get("status_at_capture"))
     print(f"rebuild old_entries={len(old_by)} "
           f"new_entries={len(new_by)} added={len(added)} "
           f"dropped={len(dropped)} changed={len(changed)} "
@@ -480,6 +482,10 @@ def main(argv=None) -> int:
                         "bundle_hash to change at the same "
                         "bundle_path (bundle swapped since)")
     parser.add_argument("--require-index", action="store_true")
+    parser.add_argument("--expected-index-hash", default=None,
+                        help="audit only: recorded external "
+                        "anchor; mismatch blocks named "
+                        "index_anchor_mismatch")
     parser.add_argument("--require-live-demo", action="store_true",
                         help="require a complete live demo "
                         "(default unless --allow-rehearsal-only)")
@@ -555,6 +561,8 @@ def main(argv=None) -> int:
         audit_only = [
             name for name, present in (
                 ("--require-index", args.require_index),
+                ("--expected-index-hash",
+                 args.expected_index_hash is not None),
                 ("--require-live-demo", args.require_live_demo),
                 ("--require-snapshot-recompute",
                  args.require_snapshot_recompute),
@@ -675,8 +683,14 @@ def main(argv=None) -> int:
               f"blocked={statuses.count('blocked')} "
               f"inconsistent={statuses.count('inconsistent')} "
               f"live_demo={has_live_demo} "
-              f"head={built['head_entry_hash']}",
+              f"head={built['head_entry_hash']} "
+              f"index_hash={built['index_hash']} "
+              f"created_at={built['created_at']}",
               file=sys.stderr)
+        if args.out:
+            print(f"index_written={args.out} "
+                  f"(written even when blocked; exit code "
+                  f"names completeness)", file=sys.stderr)
         if not identity_key and not identity_keys and any(
                 e.get("login_hmac") or e.get("server_hmac")
                 or e.get("key_id") for e in built["entries"]):
@@ -712,6 +726,15 @@ def main(argv=None) -> int:
     except InputRefused as exc:
         print(f"usage: {exc}", file=sys.stderr)
         return 2
+    if args.expected_index_hash is not None:
+        actual = index.get("index_hash") \
+            if isinstance(index, dict) else None
+        if actual != args.expected_index_hash:
+            print("blocked: index_anchor_mismatch "
+                  f"expected={args.expected_index_hash} "
+                  f"actual={actual}", file=sys.stderr)
+            return 3
+        print("index_anchor_verified", file=sys.stderr)
     print(f"status={verdict['status']} ok={verdict['ok']} "
           f"bundles={verdict['bundle_count']} "
           f"complete_at_capture={verdict['complete_at_capture']} "
