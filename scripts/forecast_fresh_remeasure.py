@@ -6,6 +6,7 @@ output). The repo data ends before FRESH_START, so the honest
 result today is inconclusive_zero_blocks — recorded, not
 dressed as a measurement. When fresh bars land, point --export
 at an MT5 export directory for the full-stack measurement.
+Source hashes are bound to the exact bytes the loader parsed.
 
 Usage:
   python scripts/forecast_fresh_remeasure.py [--out PATH]
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -25,7 +27,38 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from goldenswing.forecast.remeasure import load_repo_frames, remeasure
+from goldenswing.forecast.remeasure import (
+    REPO_SOURCES,
+    load_repo_frames,
+    remeasure,
+)
+
+
+def _write_out(out: Path, text: str, inputs) -> None:
+    """Write only to a NEW .json path; atomic write.
+
+    Allowlist, not denylist: the old suffix denylist let
+    --out overwrite ci.yml/README.md/pyproject.toml and
+    existing evidence.json. Any existing path (repo-tracked
+    or prior output), any non-.json suffix, symlinks and
+    input aliases are refused before anything is created;
+    regenerating an artifact means naming a fresh path.
+    """
+    if out.suffix.lower() != ".json" or not out.stem \
+            or ".git" in out.parts or out.is_symlink() \
+            or os.path.lexists(out) \
+            or any(a.is_symlink() for a in out.absolute().parents):
+        raise ValueError(
+            "--out must be a new .json path that does not "
+            "already exist")
+    if out.absolute() in {Path(p).absolute() for p in inputs}:
+        raise ValueError("--out aliases an input file")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if any(a.is_symlink() for a in out.absolute().parents) \
+            or os.path.lexists(out):
+        raise ValueError("--out under a symlinked directory")
+    from goldenswing.forecast._guard import atomic_write_text
+    atomic_write_text(out, text, refuse_parent_symlink=True)
 
 
 def main(argv=None) -> int:
@@ -38,32 +71,36 @@ def main(argv=None) -> int:
     root = Path(__file__).resolve().parent.parent
     try:
         if args.export is not None:
-            # Reuse the fresh-pipeline loader's guards verbatim.
             import importlib.util
             spec = importlib.util.spec_from_file_location(
                 "forecast_fresh_pipeline",
                 root / "scripts" / "forecast_fresh_pipeline.py")
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
-            frames = module.load_frames(args.export)
+            frames, loaded = module.load_frames_with_sources(
+                args.export)
+            hashed = {s["timeframe"]: s for s in loaded}
             sources = [{
                 "timeframe": tf, "path": f"export:{tf}",
+                "sha256": hashed[tf]["sha256"],
+                "bytes": hashed[tf]["bytes"],
                 "rows": int(len(f)),
                 "start": str(f.index.min()),
                 "end": str(f.index.max()),
             } for tf, f in sorted(frames.items()) if len(f)]
+            inputs = sorted(args.export.glob("mt5-*.csv"))
         else:
             frames, sources = load_repo_frames(root)
+            inputs = [root / rel for rel in REPO_SOURCES.values()]
         artifact = remeasure(
             frames, sources, now=pd.Timestamp.now(tz="UTC"))
-    except (OSError, ValueError, KeyError) as exc:
+        text = json.dumps(artifact, indent=2, allow_nan=False) + "\n"
+        if args.out is not None:
+            _write_out(args.out, text, inputs)
+            print(f"wrote {args.out}")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"cannot remeasure: {exc}", file=sys.stderr)
         return 2
-    text = json.dumps(artifact, indent=2, allow_nan=False) + "\n"
-    if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(text, encoding="utf-8")
-        print(f"wrote {args.out}")
     print(f"status={artifact['status']} "
           f"blocks={artifact['blocks_evaluated']} "
           f"live_allowed={artifact['live_allowed']} "
