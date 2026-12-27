@@ -622,14 +622,15 @@ def watch_delivery_watch_dedupe_key(watch_receipt, *, now=None):
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
     inconsistent, summary = _watch_summary(watch_receipt, now)
-    if inconsistent:
+    if inconsistent or not summary["hash_verified"]:
+        # Legacy watch: no dedupe identity, not actionable.
         return None
     return dedupe_key_for(summary)
 
 
 def _decision_fields(watch_receipt, now):
     inconsistent, summary = _watch_summary(watch_receipt, now)
-    if inconsistent:
+    if inconsistent or not summary["hash_verified"]:
         raise ValueError(
             "watch_receipt_not_hash_verified:"
             + ",".join(inconsistent))

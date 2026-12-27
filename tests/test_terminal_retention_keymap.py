@@ -1311,4 +1311,8 @@ def test_legacy_watch_never_reaches_sender_or_diff():
     assert watched["comparable"] is False, watched
     assert "recovered" not in watched["events"], watched
     assert "no_change" not in watched["events"], watched
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch_delivery import (
+            watch_dedupe_key)
+    assert watch_dedupe_key(legacy_watch, now=at) is None
     assert watched["status"] == "blocked", watched
