@@ -1,0 +1,360 @@
+"""Proof-mint CLI/library + archive index rebuild tooling."""
+import copy
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from collections import namedtuple
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from goldenswing.execution.terminal_evidence import (
+    identity_binding_hmac, identity_key_bytes,
+    identity_key_map, verify_demo_key_rebind_proof,
+    verify_key_rebind_proof)
+from goldenswing.execution.terminal_rebind_proof import (
+    mint_rebind_proof)
+from goldenswing.execution.terminal_snapshot import (
+    produce_manifest)
+from goldenswing.execution.terminal_snapshot_archive import (
+    audit_archive, build_archive_index, rebind_covers)
+
+NOW = datetime(2026, 12, 26, 5, 0, tzinfo=timezone.utc)
+OLD = "old-identity-key-0123456789abcdef00"
+NEW = "new-identity-key-0123456789abcdef00"
+ROOT = Path(__file__).resolve().parents[1]
+Terminal = namedtuple("Terminal", "connected build")
+Account = namedtuple(
+    "Account",
+    "login server balance equity margin_free currency trade_mode")
+Symbol = namedtuple(
+    "Symbol",
+    "name digits point volume_min volume_max volume_step "
+    "trade_mode filling_mode trade_stops_level trade_freeze_level")
+Tick = namedtuple("Tick", "bid ask time")
+
+
+class FakeMT5:
+    __name__ = "MetaTrader5"
+
+    def __init__(self, at, trade_mode=0):
+        self.terminal = Terminal(True, 4755)
+        self.account = Account(123456, "Broker", 10000.0,
+                               10010.0, 9990.0, "USD", trade_mode)
+        self.symbol = Symbol("XAUUSD", 2, 0.01, 0.01, 50.0,
+                             0.01, 4, 2, 0, 0)
+        self.tick = Tick(2650.10, 2650.40, at.timestamp() - 30)
+
+    def initialize(self, **kw):
+        return True
+
+    def shutdown(self):
+        return None
+
+    def terminal_info(self):
+        return self.terminal
+
+    def account_info(self):
+        return self.account
+
+    def symbol_info(self, symbol):
+        return self.symbol
+
+    def symbol_select(self, symbol, enable):
+        return True
+
+    def symbol_info_tick(self, symbol):
+        return self.tick
+
+    def positions_get(self):
+        return ()
+
+    def orders_get(self):
+        return ()
+
+    def last_error(self):
+        return (1, "ok")
+
+
+def _hash(value):
+    return hashlib.sha256(json.dumps(
+        value, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, default=str).encode()).hexdigest()
+
+
+def forged(at, trade_mode, key):
+    result = produce_manifest(
+        FakeMT5(at, trade_mode), symbol="XAUUSD",
+        identity_key=key, now=at)
+    kept = {"manifest": result["manifest"],
+            "receipt": result["receipt"],
+            "snapshot": result["snapshot"]}
+    kept["snapshot"]["source"] = "live_terminal"
+    kept["manifest"]["source"] = "live_terminal"
+    kept["manifest"]["proof_level"] = "live_terminal"
+    kept["receipt"]["source"] = "live_terminal"
+    receipt, manifest = kept["receipt"], kept["manifest"]
+    receipt["snapshot_hash"] = _hash(kept["snapshot"])
+    receipt["receipt_hash"] = _hash({
+        k: v for k, v in receipt.items()
+        if k != "receipt_hash" and k not in (
+            "manifest_hash", "manifest_binding_hash",
+            "receipt_binding_hmac", "key_id",
+            "receipt_binding_version")})
+    manifest["producer_receipt_hash"] = receipt["receipt_hash"]
+    _kb, _ = identity_key_bytes(key)
+    manifest["identity_binding_hmac"] = identity_binding_hmac(
+        _kb, environment=manifest["account"]["environment"],
+        symbol=manifest["symbol"]["name"],
+        login_hmac=manifest["account"]["login_hmac"],
+        server_hmac=manifest["terminal"]["server_hmac"],
+        key_id=manifest["key_id"],
+        currency=manifest["account"]["currency"],
+        terminal_build=manifest["terminal"]["build"],
+        source=manifest["source"],
+        captured_at=manifest["captured_at"],
+        producer_receipt_hash=manifest[
+            "producer_receipt_hash"])
+    manifest["manifest_hash"] = _hash({
+        k: v for k, v in manifest.items()
+        if k != "manifest_hash"})
+    receipt["manifest_hash"] = manifest["manifest_hash"]
+    receipt["manifest_binding_hash"] = _hash({
+        "receipt_hash": receipt["receipt_hash"],
+        "manifest_hash": manifest["manifest_hash"]})
+    import hmac as _hmac
+    receipt["key_id"] = manifest.get("key_id")
+    receipt["receipt_binding_version"] = 2
+    receipt["receipt_binding_hmac"] = _hmac.new(
+        key.encode(),
+        f"goldenswing-terminal-receipt-binding-v2:"
+        f"{receipt['key_id']}:{receipt['receipt_hash']}"
+        f":{manifest['manifest_hash']}".encode(),
+        hashlib.sha256).hexdigest()
+    return kept
+
+
+def bundles():
+    demo_old = forged(NOW, 0, OLD)
+    demo_new = forged(NOW + timedelta(hours=1), 0, NEW)
+    real_new = forged(NOW + timedelta(hours=2), 2, NEW)
+    return demo_old, demo_new, real_new
+
+
+def test_mint_same_env_derives_and_covers():
+    demo_old, demo_new, _ = bundles()
+    proof = mint_rebind_proof(
+        demo_old, demo_new, old_key=OLD, new_key=NEW,
+        rebound_at=(NOW + timedelta(minutes=30)).isoformat())
+    assert proof["schema"] == \
+        "goldenswing-identity-key-rebind/1"
+    assert proof["live_allowed"] is False
+    assert verify_key_rebind_proof(
+        proof, identity_key_map(NEW, OLD))
+    # The minted proof covers the exact archive transition.
+    verdict = audit_archive(
+        [demo_old, demo_new],
+        now=NOW + timedelta(hours=3), identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[proof])
+    assert "identity_key_generation_changed_in_archive:demo" \
+        not in verdict["findings"], verdict["findings"]
+
+
+def test_mint_demo_schema():
+    demo_old, _, real_new = bundles()
+    proof = mint_rebind_proof(
+        demo_old, real_new, old_key=OLD, new_key=NEW,
+        rebound_at=(NOW + timedelta(hours=1)).isoformat(),
+        demo=True)
+    assert proof["old_environment"] == "demo"
+    assert proof["new_environment"] == "real"
+    assert verify_demo_key_rebind_proof(
+        proof, identity_key_map(NEW, OLD))
+
+
+def test_mint_refusals_named():
+    demo_old, demo_new, real_new = bundles()
+    mid = (NOW + timedelta(minutes=30)).isoformat()
+    # Environment mismatch without --demo names the flag.
+    with pytest.raises(ValueError, match="use_demo"):
+        mint_rebind_proof(
+            demo_old, real_new, old_key=OLD, new_key=NEW,
+            rebound_at=(NOW + timedelta(hours=1)).isoformat())
+    # Demo schema on same-environment bundles refuses.
+    with pytest.raises(ValueError, match="demo_to_real"):
+        mint_rebind_proof(
+            demo_old, demo_new, old_key=OLD, new_key=NEW,
+            rebound_at=mid, demo=True)
+    # Rebound outside the capture window refuses.
+    with pytest.raises(ValueError, match="not_between"):
+        mint_rebind_proof(
+            demo_old, demo_new, old_key=OLD, new_key=NEW,
+            rebound_at=(NOW + timedelta(hours=5)).isoformat())
+    # Swapped keys: generation mismatch, never reversed mint.
+    with pytest.raises(ValueError, match="generation_mismatch"):
+        mint_rebind_proof(
+            demo_old, demo_new, old_key=NEW, new_key=OLD,
+            rebound_at=mid)
+    # Legacy unlabelled bundle cannot be pinned.
+    legacy = copy.deepcopy(demo_old)
+    del legacy["manifest"]["key_id"]
+    with pytest.raises(ValueError, match="unlabelled"):
+        mint_rebind_proof(
+            legacy, demo_new, old_key=OLD, new_key=NEW,
+            rebound_at=mid)
+    # Receipt generation disagreeing with manifest refuses.
+    split = copy.deepcopy(demo_new)
+    split["receipt"]["key_id"] = \
+        demo_old["manifest"]["key_id"]
+    with pytest.raises(ValueError, match="receipt_key_id"):
+        mint_rebind_proof(
+            demo_old, split, old_key=OLD, new_key=NEW,
+            rebound_at=mid)
+
+
+def test_mint_spliced_identity_refused():
+    demo_old, demo_new, _ = bundles()
+    spliced = copy.deepcopy(demo_new)
+    # Copy old identity HMACs into the new bundle and
+    # rehash the unkeyed checksums: extraction-only minting
+    # would dual-sign this; capture verification refuses.
+    spliced["manifest"]["account"]["login_hmac"] = \
+        demo_old["manifest"]["account"]["login_hmac"]
+    spliced["manifest"]["manifest_hash"] = _hash({
+        k: v for k, v in spliced["manifest"].items()
+        if k != "manifest_hash"})
+    with pytest.raises(ValueError, match="not_verified|copied"):
+        mint_rebind_proof(
+            demo_old, spliced, old_key=OLD, new_key=NEW,
+            rebound_at=(NOW + timedelta(minutes=30)).isoformat())
+
+
+def _run_cli(tmp_path, args, env_extra=None):
+    env = dict(os.environ)
+    env["GS_TERMINAL_PREV_IDENTITY_KEY"] = OLD
+    env["GS_TERMINAL_IDENTITY_KEY"] = NEW
+    env.update(env_extra or {})
+    return subprocess.run(
+        [sys.executable,
+         str(ROOT / "scripts" / "terminal_rebind_proof.py"),
+         *args], capture_output=True, text=True, env=env,
+        cwd=ROOT)
+
+
+def test_cli_mint_env_only_and_no_overwrite(tmp_path):
+    demo_old, demo_new, _ = bundles()
+    old_p = tmp_path / "old.json"
+    new_p = tmp_path / "new.json"
+    out_p = tmp_path / "proof.json"
+    old_p.write_text(json.dumps(demo_old))
+    new_p.write_text(json.dumps(demo_new))
+    args = ["--old-bundle", str(old_p),
+            "--new-bundle", str(new_p),
+            "--rebound-at",
+            (NOW + timedelta(minutes=30)).isoformat(),
+            "--out", str(out_p)]
+    run = _run_cli(tmp_path, args)
+    assert run.returncode == 0, run.stderr
+    proof = json.loads(out_p.read_text())
+    assert verify_key_rebind_proof(
+        proof, identity_key_map(NEW, OLD))
+    assert OLD not in run.stdout + run.stderr
+    assert NEW not in run.stdout + run.stderr
+    # Second mint to the same --out refuses, file untouched.
+    before = out_p.read_text()
+    run = _run_cli(tmp_path, args)
+    assert run.returncode == 2
+    assert "out_already_exists" in run.stderr
+    assert out_p.read_text() == before
+    # Env-name swap refuses by name.
+    run = _run_cli(tmp_path, args + [
+        "--prev-identity-key-env", "GS_TERMINAL_IDENTITY_KEY"])
+    assert run.returncode == 2
+    assert "prev_identity_key_env_not_allowed" in run.stderr
+    # Missing key refuses; nothing minted.
+    env = dict(os.environ)
+    env.pop("GS_TERMINAL_PREV_IDENTITY_KEY", None)
+    env["GS_TERMINAL_IDENTITY_KEY"] = NEW
+    run = subprocess.run(
+        [sys.executable,
+         str(ROOT / "scripts" / "terminal_rebind_proof.py"),
+         *args[:-2]], capture_output=True, text=True,
+        env=env, cwd=ROOT)
+    assert run.returncode == 2
+    assert "both_identity_keys_required" in run.stderr
+
+
+def _archive_cli(tmp_path, args):
+    env = dict(os.environ)
+    env["GS_TERMINAL_PREV_IDENTITY_KEY"] = OLD
+    env["GS_TERMINAL_IDENTITY_KEY"] = NEW
+    return subprocess.run(
+        [sys.executable,
+         str(ROOT / "scripts" / "terminal_snapshot_archive.py"),
+         *args], capture_output=True, text=True, env=env,
+        cwd=ROOT)
+
+
+def test_rebuild_index_drop_change_gates(tmp_path):
+    demo_old, demo_new, real_new = bundles()
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "demo-old.json").write_text(json.dumps(demo_old))
+    (archive / "demo-new.json").write_text(json.dumps(demo_new))
+    proof = mint_rebind_proof(
+        demo_old, demo_new, old_key=OLD, new_key=NEW,
+        rebound_at=(NOW + timedelta(minutes=30)).isoformat())
+    proof_p = tmp_path / "proof.json"
+    proof_p.write_text(json.dumps(proof))
+    index_p = archive / "index.json"
+    run = _archive_cli(tmp_path, [
+        "--archive-dir", str(archive), "--build-index",
+        "--rebind-proof", str(proof_p),
+        "--out", str(index_p)])
+    assert run.returncode == 0, run.stderr
+    # Rebuild with an added bundle: passes, old index kept.
+    (archive / "real-new.json").write_text(json.dumps(real_new))
+    rebuilt_p = tmp_path / "index2.json"
+    run = _archive_cli(tmp_path, [
+        "--archive-dir", str(archive), "--rebuild-index",
+        "--index", str(index_p), "--out", str(rebuilt_p),
+        "--rebind-proof", str(proof_p),
+        "--allow-demo-identity-change"])
+    assert run.returncode == 0, run.stderr
+    assert "added=1" in run.stderr
+    assert json.loads(rebuilt_p.read_text())["entry_count"] == 3
+    assert json.loads(index_p.read_text())["entry_count"] == 2
+    # Drop: removing a bundle refuses unless allowed.
+    # Operator swap: superseded index removed by hand, the
+    # rebuilt index (outside archive here) is the old index.
+    index_p.unlink()
+    (archive / "demo-old.json").unlink()
+    dropped_p = tmp_path / "index3.json"
+    run = _archive_cli(tmp_path, [
+        "--archive-dir", str(archive), "--rebuild-index",
+        "--index", str(rebuilt_p), "--out", str(dropped_p),
+        "--rebind-proof", str(proof_p),
+        "--allow-demo-identity-change"])
+    assert run.returncode == 2, run.stderr
+    assert "rebuild_entry_drop_refused:demo-old.json" \
+        in run.stderr
+    assert not dropped_p.exists()
+    run = _archive_cli(tmp_path, [
+        "--archive-dir", str(archive), "--rebuild-index",
+        "--index", str(rebuilt_p), "--out", str(dropped_p),
+        "--rebind-proof", str(proof_p),
+        "--allow-demo-identity-change", "--allow-entry-drop"])
+    # Allowed drop rebuilds complete on what remains
+    # (demo-new still proves real-new); the drop was named
+    # and explicitly allowed, never silent.
+    assert run.returncode == 0, run.stderr
+    assert json.loads(dropped_p.read_text())["entry_count"] == 2
+    # Rebuild without --index/--out refuses by name.
+    run = _archive_cli(tmp_path, [
+        "--archive-dir", str(archive), "--rebuild-index"])
+    assert run.returncode == 2
+    assert "requires --index" in run.stderr

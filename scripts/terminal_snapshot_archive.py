@@ -397,6 +397,59 @@ def _emit(args, payload):
         print(json.dumps(payload, indent=2, sort_keys=True))
 
 
+def _rebuild_refusal(args, old_index, built):
+    """Named refusal if rebuilding would silently lose or
+    swap indexed evidence, else None (summary on stderr).
+
+    Entries compare by bundle_path: a path in the old index
+    missing from the rebuild is a drop (bundle pruned or
+    renamed since), the same path with a different
+    bundle_hash is a change (bundle swapped since). Both
+    refuse unless the operator explicitly allows that
+    class; additions are the normal recap case and pass.
+    The old index itself is never overwritten -- the new
+    index lands at --out and the operator swaps by hand,
+    so a refused or interrupted rebuild loses nothing.
+    """
+    if not isinstance(old_index, dict) \
+            or not isinstance(old_index.get("entries"), list):
+        return "rebuild_old_index_not_index"
+    def by_path(entries):
+        result = {}
+        for entry in entries:
+            if not isinstance(entry, dict) \
+                    or not isinstance(
+                        entry.get("bundle_path"), str):
+                return None
+            if entry["bundle_path"] in result:
+                return None
+            result[entry["bundle_path"]] = entry
+        return result
+    old_by = by_path(old_index["entries"])
+    new_by = by_path(built["entries"])
+    if old_by is None or new_by is None:
+        return "rebuild_index_entries_malformed"
+    dropped = sorted(set(old_by) - set(new_by))
+    added = sorted(set(new_by) - set(old_by))
+    changed = sorted(
+        path for path in set(old_by) & set(new_by)
+        if old_by[path].get("bundle_hash")
+        != new_by[path].get("bundle_hash"))
+    print(f"rebuild old_entries={len(old_by)} "
+          f"new_entries={len(new_by)} added={len(added)} "
+          f"dropped={len(dropped)} changed={len(changed)} "
+          f"old_head={old_index.get('head_entry_hash')} "
+          f"new_head={built['head_entry_hash']}",
+          file=sys.stderr)
+    if dropped and not args.allow_entry_drop:
+        return ("rebuild_entry_drop_refused:"
+                + ",".join(dropped[:8]))
+    if changed and not args.allow_entry_change:
+        return ("rebuild_entry_change_refused:"
+                + ",".join(changed[:8]))
+    return None
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive-dir", default=None,
@@ -410,6 +463,22 @@ def main(argv=None) -> int:
     parser.add_argument("--build-index", action="store_true",
                         help="build the hash-chained index instead "
                         "of auditing")
+    parser.add_argument("--rebuild-index", action="store_true",
+                        help="rebuild the index against the "
+                        "existing --index: old entries are "
+                        "accounted, dropped/changed entries "
+                        "refuse unless explicitly allowed, "
+                        "new index goes to --out (never "
+                        "overwrites the old index)")
+    parser.add_argument("--allow-entry-drop", action="store_true",
+                        help="rebuild only: allow entries in "
+                        "the old index to disappear (bundle "
+                        "pruned since)")
+    parser.add_argument("--allow-entry-change",
+                        action="store_true",
+                        help="rebuild only: allow an entry's "
+                        "bundle_hash to change at the same "
+                        "bundle_path (bundle swapped since)")
     parser.add_argument("--require-index", action="store_true")
     parser.add_argument("--require-live-demo", action="store_true",
                         help="require a complete live demo "
@@ -449,6 +518,25 @@ def main(argv=None) -> int:
         print("usage: --build-index cannot combine with --index",
               file=sys.stderr)
         return 2
+    if args.build_index and args.rebuild_index:
+        print("usage: --build-index cannot combine with "
+              "--rebuild-index", file=sys.stderr)
+        return 2
+    if args.rebuild_index and not args.index:
+        print("usage: --rebuild-index requires --index "
+              "(the existing index to rebuild against)",
+              file=sys.stderr)
+        return 2
+    if args.rebuild_index and not args.out:
+        print("usage: --rebuild-index requires --out "
+              "(the new index path; the old index is never "
+              "overwritten)", file=sys.stderr)
+        return 2
+    if (args.allow_entry_drop or args.allow_entry_change) \
+            and not args.rebuild_index:
+        print("usage: --allow-entry-drop/--allow-entry-change "
+              "are rebuild-only", file=sys.stderr)
+        return 2
     rebind_proofs = []
     for _proof_path in getattr(args, "rebind_proof", []) or []:
         try:
@@ -463,7 +551,7 @@ def main(argv=None) -> int:
             return 2
         rebind_proofs.append(_proof)
     rebind_proofs = rebind_proofs or None
-    if args.build_index:
+    if args.build_index or args.rebuild_index:
         audit_only = [
             name for name, present in (
                 ("--require-index", args.require_index),
@@ -479,7 +567,8 @@ def main(argv=None) -> int:
             ) if present]
         if audit_only:
             print("usage: audit-only flags refused in "
-                  "--build-index mode: " + ",".join(audit_only),
+                  "build/rebuild-index mode: "
+                  + ",".join(audit_only),
                   file=sys.stderr)
             return 2
     if args.require_live_demo and args.allow_rehearsal_only:
@@ -553,7 +642,7 @@ def main(argv=None) -> int:
         print("usage: rebind_proof_without_prev_identity_key",
               file=sys.stderr)
         return 2
-    if args.build_index:
+    if args.build_index or args.rebuild_index:
         try:
             built = build_archive_index(
                 bundles, identity_key=identity_key,
@@ -563,6 +652,11 @@ def main(argv=None) -> int:
                 max_demo_age_seconds=args.max_demo_age_seconds,
                 allow_demo_identity_change=
                 args.allow_demo_identity_change)
+            if args.rebuild_index:
+                refusal = _rebuild_refusal(args, index, built)
+                if refusal:
+                    print(f"usage: {refusal}", file=sys.stderr)
+                    return 2
             _emit(args, built)
         except ValueError as exc:
             print(f"usage: {exc}", file=sys.stderr)

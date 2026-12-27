@@ -95,11 +95,21 @@ old demo (a same-instant tie blocks); rebuild the index
 after adding it, then re-audit with both `--rebind-proof`
 files. A complete archive no longer owes
 `active_generation_demo_capture_owed` (discharged by note).
-Proofs are minted with the library functions
-`make_demo_key_rebind_proof` / `make_key_rebind_proof`
-(`goldenswing.execution.terminal_evidence`) -- there is no
-proof-mint CLI; both keys stay in the operator's hands,
-env-only, never in a file or command line. Minting live
+Proofs are minted with `scripts/terminal_rebind_proof.py`
+(`--old-bundle`/`--new-bundle`, `--demo` for the
+demo -> real schema, explicit `--rebound-at` strictly
+between the captures): fields derive from the exact
+bundles, each bundle must verify at its capture under
+its own key, and both keys stay in the operator's hands,
+env-only (`GS_TERMINAL_PREV_IDENTITY_KEY` /
+`GS_TERMINAL_IDENTITY_KEY`, names pinned), never in a
+file or command line. Adjacency is not proven by the
+mint CLI (named `adjacency_not_proven`); the archive
+audit judges coverage. Rebuilding the index after adding
+the recap uses `--rebuild-index --index <old> --out <new>`
+on this script: dropped/changed entries refuse unless
+`--allow-entry-drop`/`--allow-entry-change` is declared,
+and the old index is never overwritten. Minting live
 provenance needs more than the recap: capture a **fresh
 real bundle after** the recap demo and verify it against
 the active demo within the demo gap window; the old
