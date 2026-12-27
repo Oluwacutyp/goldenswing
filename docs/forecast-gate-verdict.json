@@ -1,0 +1,25 @@
+{
+  "artifact": "forecast-gate-verdict",
+  "gate_set_version": "p5-gates-v1",
+  "status": "blocked",
+  "live_allowed": false,
+  "ruler": "Wilder mtf-v2",
+  "thresholds": {
+    "oos_auc_min_each_direction": 0.55,
+    "oos_horizon": 24,
+    "calibration_ece_max": 0.1,
+    "friction_hit_rate_gt": 0.5,
+    "stability_chunk_auc_min": 0.55,
+    "stability_chunks": 3
+  },
+  "measured": {
+    "friction_hit_rate": 0.388,
+    "stability": "fail",
+    "oos_auc_up": null,
+    "oos_auc_dn": null,
+    "calibration_ece": null,
+    "note": "Only hit rate and stability failure are stated in-repo (README Forecast section). Other gate values are null here: not stated, not invented."
+  },
+  "reproducibility": "Raw MT5 export and lane record live outside this repo (see scripts/forecast_fresh_gate.py); this artifact commits the verdict and its stated numbers so the block is repo-visible, but full re-measurement still needs that external data. Training is not promotion; reverting the ruler to pass would be holdout tuning.",
+  "source": "README.md Forecast section at main 0d563fc; thresholds goldenswing/forecast/governance.py p5-gates-v1"
+}
