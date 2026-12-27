@@ -380,6 +380,7 @@ def _health_policy_from_args(args):
             policy[name] = value
     for name in ("require_live_demo", "require_retention_chain",
                  "allow_symbol_variant_change",
+                 "allow_demo_identity_change",
                  "require_continuity_receipt",
                  "require_archive_verdict"):
         if getattr(args, name):
@@ -450,6 +451,11 @@ def _add_common(parser):
                         action="store_true")
     parser.add_argument("--allow-symbol-variant-change",
                         action="store_true")
+    parser.add_argument("--allow-demo-identity-change",
+                        action="store_true",
+                        help="declare demo/real account "
+                             "change (rotation still needs "
+                             "its dual-signed proof)")
     parser.add_argument("--no-require-index",
                         action="store_true")
     parser.add_argument("--degraded-escalate-after", type=_bounded_int,

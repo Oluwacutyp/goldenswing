@@ -315,6 +315,8 @@ def score_terminal_health(bundles, *, index=None,
         expected_symbol=policy["expected_symbol"],
         require_index=policy["require_index"],
         require_live_demo=policy["require_live_demo"],
+        allow_demo_identity_change=policy[
+            "allow_demo_identity_change"],
         bundle_paths=bundle_paths)
     inconsistent += continuity["inconsistent_findings"]
     blocked += continuity["blocked_findings"]

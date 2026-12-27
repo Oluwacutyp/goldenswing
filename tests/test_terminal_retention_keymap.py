@@ -1439,3 +1439,87 @@ def test_legacy_watch_never_reaches_sender_or_diff():
             watch_dedupe_key)
     assert watch_dedupe_key(legacy_watch, now=at) is None
     assert watched["status"] == "blocked", watched
+
+
+def test_demo_rebind_proof_applicability_and_receipt_pin():
+    bundles, _ = rotated_archive()
+    demo_old, demo_new, real_new = bundles
+    proof = demo_rebind_proof(demo_old, real_new)
+    key_map = identity_key_map(NEW, OLD)
+    # Same-generation pair + proof: named not-applicable,
+    # never silently accepted decoration.
+    same = verify_bundle(
+        real_new, now=NOW + timedelta(hours=2),
+        identity_key=NEW, identity_keys=key_map,
+        demo_bundle=demo_new, require_live=True,
+        allow_demo_identity_change=True,
+        demo_rebind_proofs=[proof])
+    assert same["status"] != "complete"
+    assert "demo_rebind_proof_not_applicable" in \
+        same["blocked_findings"]
+    # Proof where no demo binding is judged at all.
+    alone = verify_bundle(
+        demo_new, now=NOW + timedelta(hours=1),
+        identity_key=NEW, identity_keys=key_map,
+        demo_rebind_proofs=[proof])
+    assert "demo_rebind_proof_not_applicable" in \
+        alone["blocked_findings"]
+    # Receipt generation label stripped from the demo:
+    # manifest label alone cannot carry the proof.
+    stripped = copy.deepcopy(demo_old)
+    stripped["receipt"]["key_id"] = None
+    blocked = verify_bundle(
+        real_new, now=NOW + timedelta(hours=2),
+        identity_key=NEW, identity_keys=key_map,
+        demo_bundle=stripped, require_live=True,
+        allow_demo_identity_change=True,
+        demo_rebind_proofs=[proof])
+    assert blocked["status"] != "complete"
+    assert "demo_binding_key_generation_mismatch" in \
+        blocked["blocked_findings"]
+    assert blocked["live_allowed"] is False
+
+
+def test_demo_rebind_retired_expiry_and_continuity_policy():
+    from goldenswing.execution.terminal_continuity import (
+        monitor_continuity, normalize_continuity_policy)
+    bundles, _ = rotated_archive()
+    demo_old, _, real_new = bundles
+    proof = demo_rebind_proof(demo_old, real_new)
+    key_map = identity_key_map(NEW, OLD)
+    # A fresh old-generation demo captured after the demo
+    # rebind's rebound_at is a retired-key mint: blocked.
+    late_old = _fix_receipt_hmac(
+        forged(NOW + timedelta(hours=4), 0, OLD), OLD)
+    verdict = audit_archive(
+        [demo_old, real_new, late_old],
+        now=NOW + timedelta(hours=5), identity_key=NEW,
+        identity_keys=key_map, rebind_proofs=[proof],
+        allow_demo_identity_change=True)
+    assert any(f.startswith(
+        "prev_generation_captured_after_rebind")
+        for f in verdict["blocked_findings"]), \
+        verdict["blocked_findings"]
+    assert verdict["live_allowed"] is False
+    # Continuity policy carries the identity-change
+    # declaration through archive recomputation.
+    assert normalize_continuity_policy({})[
+        "allow_demo_identity_change"] is False
+    declared = monitor_continuity(
+        [demo_old, real_new], now=NOW + timedelta(hours=3),
+        policy={"allow_demo_identity_change": True,
+                "require_index": False},
+        identity_key=NEW, identity_keys=key_map,
+        rebind_proofs=[proof])
+    assert not any("demo_proof_key_generation_mismatch" in f
+                   for f in declared["blocked_findings"]), \
+        declared["blocked_findings"]
+    undeclared = monitor_continuity(
+        [demo_old, real_new], now=NOW + timedelta(hours=3),
+        policy={"require_index": False},
+        identity_key=NEW, identity_keys=key_map,
+        rebind_proofs=[proof])
+    assert any("demo" in f and "mismatch" in f or
+               "undeclared" in f
+               for f in undeclared["blocked_findings"]), \
+        undeclared["blocked_findings"]

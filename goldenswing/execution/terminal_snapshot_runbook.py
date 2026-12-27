@@ -281,7 +281,9 @@ def _demo_rebind_match(proofs, identity_keys, *,
                        demo_login_hmac, demo_server_hmac,
                        real_login_hmac, real_server_hmac,
                        demo_bundle_hash, real_bundle_hash,
-                       demo_captured, real_captured):
+                       demo_captured, real_captured,
+                       demo_receipt_key_id=None,
+                       real_receipt_key_id=None):
     """(``accepted`` / ``ambiguous`` / ``uncovered``, proof).
 
     A demo(old generation) -> real(active generation)
@@ -311,6 +313,10 @@ def _demo_rebind_match(proofs, identity_keys, *,
         rebound = _parse_time(proof.get("rebound_at"))
         if proof.get("old_key_id") == demo_key_id \
                 and proof.get("new_key_id") == real_key_id \
+                and proof.get("old_key_id") \
+                == demo_receipt_key_id \
+                and proof.get("new_key_id") \
+                == real_receipt_key_id \
                 and proof.get("symbol") == symbol \
                 and proof.get("old_login_hmac") \
                 == demo_login_hmac \
@@ -1349,6 +1355,10 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
 
     demo_required = proof == "live_terminal" \
         and environment == "real" and not _demo_recursion
+    if demo_rebind_proofs and not demo_required:
+        # A supplied proof must never look silently
+        # accepted where no demo binding is judged.
+        blocked.append("demo_rebind_proof_not_applicable")
     demo_satisfied = not demo_required
     demo_scope = "not_required"
     demo_gap_seconds = None
@@ -1441,7 +1451,13 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     real_bundle_hash=_bundle_hash_of(
                         manifest, receipt),
                     demo_captured=demo_captured,
-                    real_captured=captured)
+                    real_captured=captured,
+                    demo_receipt_key_id=_demo_receipt.get(
+                        "key_id") if isinstance(
+                            _demo_receipt, dict) else None,
+                    real_receipt_key_id=receipt.get(
+                        "key_id") if isinstance(
+                            receipt, dict) else None)
                 # Both waivers named separately: the proof
                 # covers rotation, never the demo/real
                 # account change -- that declaration stays
@@ -1491,6 +1507,11 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     owed.append(
                         "active_generation_demo_capture_owed")
                     binding_ok = False
+            if demo_rebind_proofs \
+                    and not _demo_gen_mismatch:
+                blocked.append(
+                    "demo_rebind_proof_not_applicable")
+                binding_ok = False
             for field, demo_value, real_value in (
                     ("symbol", demo_symbol.get("name"),
                      manifest_symbol),
@@ -1608,6 +1629,9 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 blocked.append("demo_proof_hash_malformed")
         else:
             blocked.append("demo_first_proof_missing")
+            if demo_rebind_proofs:
+                blocked.append(
+                    "demo_rebind_proof_not_applicable")
     checks["demo_first"] = "pass" if demo_satisfied else "blocked"
 
     inconsistent = _cap(inconsistent)

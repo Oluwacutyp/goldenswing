@@ -71,7 +71,8 @@ from datetime import datetime, timezone
 
 from goldenswing.execution.terminal_evidence import (
     KEY_ID_RE, MAX_AGE_SECONDS, identity_key_bytes,
-    identity_key_id, verify_key_rebind_proof)
+    identity_key_id, verify_demo_key_rebind_proof,
+    verify_key_rebind_proof)
 from goldenswing.execution.terminal_snapshot_runbook import (
     _bundle_hash_of, _demo_rebind_match, verify_bundle)
 
@@ -255,7 +256,11 @@ def _demo_binding(demo, record, max_demo_age_seconds,
                 "bundle_hash"),
             real_bundle_hash=record.get("bundle_hash"),
             demo_captured=demo.get("captured"),
-            real_captured=record.get("captured"))
+            real_captured=record.get("captured"),
+            demo_receipt_key_id=demo.get(
+                "receipt_key_id"),
+            real_receipt_key_id=record.get(
+                "receipt_key_id"))
         if match == "accepted" \
                 and record["key_id"] == active_key_id \
                 and allow_demo_identity_change:
@@ -412,6 +417,14 @@ def _verify_all(bundles, *, identity_key, audit_now,
             "key_id": manifest.get("key_id")
             if isinstance(manifest.get("key_id"), str)
             and KEY_ID_RE.match(manifest["key_id"]) else None,
+            "receipt_key_id": (
+                bundle.get("receipt") or {}).get("key_id")
+            if isinstance(bundle, dict)
+            and isinstance(bundle.get("receipt"), dict)
+            and isinstance(
+                bundle["receipt"].get("key_id"), str)
+            and KEY_ID_RE.match(
+                bundle["receipt"]["key_id"]) else None,
             "bundle_hash": _bundle_hash_of(
                 manifest,
                 bundle.get("receipt")
@@ -491,7 +504,10 @@ def _verify_all(bundles, *, identity_key, audit_now,
                 if demo_used is not None else None,
                 allow_demo_identity_change=
                 allow_demo_identity_change,
-                demo_rebind_proofs=_demo_proofs,
+                demo_rebind_proofs=_demo_proofs
+                if demo_used is not None
+                and demo_used.get("key_id")
+                != record.get("key_id") else None,
                 demo_max_gap_seconds=_demo_gap)
         except (TypeError, ValueError, KeyError, AttributeError,
                 RecursionError, MemoryError) as exc:
@@ -1238,9 +1254,11 @@ def audit_archive(bundles, *, index=None, now=None,
     if isinstance(rebind_proofs, (list, tuple)) \
             and isinstance(identity_keys, dict):
         for proof in rebind_proofs:
-            if not isinstance(proof, dict) \
-                    or not verify_key_rebind_proof(
-                        proof, identity_keys):
+            if not isinstance(proof, dict) or not (
+                    verify_key_rebind_proof(
+                        proof, identity_keys)
+                    or verify_demo_key_rebind_proof(
+                        proof, identity_keys)):
                 continue
             _rebound = _parse_time(proof.get("rebound_at"))
             if _rebound is None:

@@ -105,7 +105,8 @@ _POLICY_KEYS = {
     "expected_cadence_seconds", "max_gap_seconds",
     "stale_after_seconds", "require_index",
     "require_live_demo", "require_retention_chain",
-    "allow_symbol_variant_change", "expected_symbol"}
+    "allow_symbol_variant_change", "expected_symbol",
+    "allow_demo_identity_change"}
 _POLICY_DEFAULTS = {
     "expected_cadence_seconds": 86400,
     "max_gap_seconds": 172800,
@@ -114,6 +115,7 @@ _POLICY_DEFAULTS = {
     "require_live_demo": False,
     "require_retention_chain": False,
     "allow_symbol_variant_change": False,
+    "allow_demo_identity_change": False,
     "expected_symbol": None}
 _RECEIPT_KEYS = {
     "schema", "status", "ok", "monitored_at", "policy",
@@ -231,7 +233,8 @@ def normalize_continuity_policy(policy=None) -> dict:
             "policy_max_gap_must_be_at_least_expected_cadence")
     for name in ("require_index", "require_live_demo",
                  "require_retention_chain",
-                 "allow_symbol_variant_change"):
+                 "allow_symbol_variant_change",
+                 "allow_demo_identity_change"):
         if not isinstance(merged[name], bool):
             raise ValueError(f"policy_{name}_must_be_bool")
     symbol = merged["expected_symbol"]
@@ -374,6 +377,8 @@ def monitor_continuity(bundles, *, index=None,
         bundles, identity_key=identity_key,
         identity_keys=identity_keys,
         rebind_proofs=rebind_proofs, audit_now=now,
+        allow_demo_identity_change=policy[
+            "allow_demo_identity_change"],
         bundle_paths=_parallel_paths(bundle_paths, bundles))
     current_hashes = [r["verdict"].get("bundle_hash")
                       for r in records]
@@ -387,6 +392,8 @@ def monitor_continuity(bundles, *, index=None,
         expected_symbol=policy["expected_symbol"],
         require_index=policy["require_index"],
         require_live_demo=policy["require_live_demo"],
+        allow_demo_identity_change=policy[
+            "allow_demo_identity_change"],
         bundle_paths=bundle_paths)
     for finding in archive["inconsistent_findings"]:
         inconsistent.append(f"archive:{finding}")
@@ -584,6 +591,8 @@ def monitor_continuity(bundles, *, index=None,
             identity_keys=identity_keys,
             rebind_proofs=rebind_proofs,
             audit_now=now,
+            allow_demo_identity_change=policy[
+                "allow_demo_identity_change"],
             bundle_paths=_parallel_paths(
                 before_bundle_paths, before_bundles))
     pruned_hashes = set()
