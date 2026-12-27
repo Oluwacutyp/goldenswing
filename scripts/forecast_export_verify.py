@@ -1,0 +1,162 @@
+"""Verify a fresh MT5 export bundle against its ingest manifest.
+
+Independent of the manifest's own claims: hashes, row counts,
+spans, cadence, gaps, duplicates, OHLC, spread, cross-timeframe
+alignment, fresh coverage, warmup and potential blocks are all
+recomputed from the bundle bytes. The only positive verdict is
+fit-for-remeasure; live_allowed and promotion_authorized are
+always false and no gate number is produced here.
+
+Usage:
+  python scripts/forecast_export_verify.py \
+      --export DIR --manifest PATH [--out PATH]
+
+Exit codes: 0 = verified fit for remeasure; 3 = verification
+completed and blocked (tamper, forgery, divergence or readiness
+blockers, each named -- including NaN/Inf manifest claims);
+2 = cannot verify (bundle or manifest unreadable, or --out
+refused). Promotes nothing.
+
+--out is an allowlist, not a suffix blocklist: the target must be
+a ``.json`` path outside the export bundle directory, must not
+alias an input, a symlink/hardlink/directory/non-regular file, or
+sit under a symlinked directory, and an existing file is
+overwritten only when it already holds a prior
+forecast-fresh-export-verify report.  Pointing --out at ci.yml,
+README, evidence.json, run.sh or config.toml is refused before
+verification and the file is left byte-identical.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from goldenswing.forecast.export_verify import (
+    VERIFY_SCHEMA,
+    load_manifest,
+    verify_export_bundle,
+)
+
+_MAX_EXISTING_BYTES = 16 * 1024 * 1024
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _is_prior_report(path: Path) -> bool:
+    """True only for an existing verify report (safe to replace)."""
+    try:
+        fd = os.open(path, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 \
+                or info.st_size > _MAX_EXISTING_BYTES:
+            return False
+        chunks = []
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+    finally:
+        os.close(fd)
+    try:
+        payload = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
+    return isinstance(payload, dict) \
+        and payload.get("artifact") == VERIFY_SCHEMA \
+        and isinstance(payload.get("fit_for_remeasure"), bool) \
+        and isinstance(payload.get("verification_hash"), str) \
+        and bool(_HEX64.fullmatch(payload["verification_hash"]))
+
+
+def _validate_out(out: Path, inputs, export_dir: Path) -> None:
+    """Allowlist guard for --out; raises ValueError by name."""
+    if out.suffix.lower() != ".json" or ".git" in out.parts:
+        raise ValueError(
+            "--out must be a .json report path; refusing to "
+            f"overwrite non-report target {out}")
+    if out.is_symlink() or out.is_dir() \
+            or any(a.is_symlink()
+                   for a in out.absolute().parents):
+        raise ValueError(
+            "--out must not be a symlink/directory or sit under "
+            "a symlinked directory")
+    resolved = out.resolve()
+    if resolved in {Path(p).resolve() for p in inputs}:
+        raise ValueError("--out aliases an input file")
+    export_resolved = Path(export_dir).resolve()
+    if resolved == export_resolved \
+            or export_resolved in resolved.parents:
+        raise ValueError(
+            "--out must not write inside the export bundle "
+            "directory")
+    if out.exists():
+        info = out.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise ValueError(
+                "--out is not a single-link regular file")
+        if any(Path(p).exists() and os.path.samefile(out, p)
+               for p in inputs):
+            raise ValueError("--out is a hardlink alias of an input")
+        if not _is_prior_report(out):
+            raise ValueError(
+                "--out resolves to an existing non-report file; "
+                "refusing to overwrite it")
+
+
+def _write_out(out: Path, text: str, inputs,
+               export_dir: Path) -> None:
+    """Revalidate at write time, then atomic-write the report."""
+    _validate_out(out, inputs, export_dir)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _validate_out(out, inputs, export_dir)
+    from goldenswing.forecast._guard import atomic_write_text
+    atomic_write_text(out, text, refuse_parent_symlink=True)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--export", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=None)
+    args = parser.parse_args(argv)
+    inputs = sorted(args.export.glob("mt5-*.csv")) \
+        + [args.manifest]
+    try:
+        if args.out is not None:
+            # Refuse a destructive --out before doing any work.
+            _validate_out(args.out, inputs, args.export)
+        manifest = load_manifest(args.manifest)
+        report = verify_export_bundle(args.export, manifest)
+        text = json.dumps(report, indent=2, allow_nan=False) + "\n"
+        if args.out is not None:
+            _write_out(args.out, text, inputs, args.export)
+            print(f"wrote {args.out}")
+    except (OSError, ValueError, KeyError, TypeError,
+            RecursionError, MemoryError) as exc:
+        print(f"cannot verify: {exc}", file=sys.stderr)
+        return 2
+    print(f"fit={report['fit_for_remeasure']} "
+          f"fresh_h1={report['recomputed']['fresh_h1_rows']} "
+          f"potential_blocks="
+          f"{report['recomputed']['potential_complete_blocks']} "
+          f"blockers={','.join(report['blockers']) or 'none'}")
+    if args.out is None:
+        print(text)
+    return 0 if report["fit_for_remeasure"] else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
