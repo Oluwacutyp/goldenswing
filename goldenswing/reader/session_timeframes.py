@@ -1155,21 +1155,40 @@ def _encoded_readings(text: str, _depth=0, _nato=_NATO_WORDS,
     for _dress in (text.translate(_rot13), text[::-1]):
         if _target_re.search(_dress.lower()):
             _add(_dress)
+    # Caesar/atbash dress (reader17c): every shift and the
+    # mirror of an alpha token, counted only when the
+    # reading spells a target word (honest "stir"/"old"
+    # never become claims).
+    for _tok in _re.findall(r"[a-z]{4,}", text.lower()):
+        _forms = ["".join(chr(219 - ord(c)) for c in _tok)]
+        _forms += ["".join(
+            chr((ord(c) - 97 + _k) % 26 + 97) for c in _tok)
+            for _k in range(1, 26)]
+        for _form in _forms:
+            if _target_re.fullmatch(_form):
+                _add(_form)
     if "%" in text or "&" in text:
         import html as _html_mod
         import urllib.parse as _url_mod
 
         _add(_url_mod.unquote(text))
         _add(_html_mod.unescape(text))
-    _morse_tokens = text.strip().split()
+    _morse_tokens = [
+        tok.translate(str.maketrans(
+            "\u2212\u2013\u2014\u00b7\u2022", "---.."))
+        for tok in _re.split(r"[\s|\u00a6\uff5c]+",
+                             text.strip()) if tok]
     if len(_morse_tokens) >= 3 and all(
             tok in _morse for tok in _morse_tokens):
         _add("".join(_morse[tok] for tok in _morse_tokens))
     import base64 as _b85_mod
 
-    for _cand in [text.strip()] + text.split() + [
-            tok.strip(".,;:()[]{}\"'")
-            for tok in text.split()]:
+    _cands = [text.strip()] + text.split() + [
+        tok.strip(".,;:()[]{}\"'") for tok in text.split()]
+    for _sep in ",;:|/~*#":
+        if _sep in text:
+            _cands.append(text.strip().replace(_sep, ""))
+    for _cand in _cands:
         if len(_cand) < 5 or not _cand.isascii():
             continue
         for _decode85, _encode85 in (
@@ -1183,6 +1202,20 @@ def _encoded_readings(text: str, _depth=0, _nato=_NATO_WORDS,
                     and any(65 <= b <= 90 or 97 <= b <= 122
                             for b in _raw) \
                     and _encode85(_raw).decode("ascii") == _cand:
+                _add(_raw.decode("ascii"))
+        if len(_cand) >= 5 and _cand.isascii() \
+                and 33 <= ord(_cand[0]) <= 64:
+            import binascii as _uu_mod
+
+            try:
+                _raw = _uu_mod.a2b_uu(_cand)
+            except Exception:  # noqa: BLE001
+                _raw = b""
+            if _raw and all(32 <= b < 127 for b in _raw) \
+                    and any(65 <= b <= 90 or 97 <= b <= 122
+                            for b in _raw) \
+                    and _uu_mod.b2a_uu(
+                        _raw).decode().strip() == _cand:
                 _add(_raw.decode("ascii"))
     if any(c in _braille for c in text):
         _add("".join(_braille.get(c, c) for c in text))
@@ -1199,12 +1232,12 @@ def _encoded_readings(text: str, _depth=0, _nato=_NATO_WORDS,
                 for i in range(len(run) - size + 1):
                     _add("".join(run[i:i + size]))
         run = []
-    compact = _re.sub(r"[\s\-._]+", "", text.strip())
+    compact = _re.sub(r"[\s\-._,;:|/]+", "", text.strip())
     if compact != text.strip() and _re.fullmatch(
             r"[A-Za-z0-9+/=]+", compact):
         for reading in _decode(compact):
             _add(reading)
-    for tok in text.split():
+    for tok in _re.split(r"[\s,;:|/]+", text):
         cand = tok.strip(".,;:()[]{}\"'")
         if len(cand) >= 4:
             for reading in _decode(cand):

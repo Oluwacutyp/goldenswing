@@ -60,8 +60,7 @@ _OHLC = ("open", "high", "low", "close")
 # Plain-English / wrapper twins (reader-12a): a "closing",
 # "close price", "hi" or "close/USD" column beside the honest
 # one is a second voice for the same price, as respelled dress.
-_SYNONYMS = _MappingProxy(
-    {"opening": "open", "closing": "close",
+_SYNONYM_DICT = {"opening": "open", "closing": "close",
      "highest": "high", "lowest": "low",
      "hi": "high", "lo": "low", "last": "close",
      # Plurals and single-letter CSV dress (reader-13a).
@@ -81,7 +80,24 @@ _SYNONYMS = _MappingProxy(
      "pybfvat": "close", "gnisolc": "close",
      "bcravat": "open", "gninepo": "open",
      "uvturfg": "high", "tsehgih": "high",
-     "ybjrfg": "low", "tsewol": "low"})
+     "ybjrfg": "low", "tsewol": "low"}
+# Caesar/atbash dress (reader17c): every shift of a stem or
+# synonym of 5+ letters, atbash/reversed of 4+ — short
+# shifts stay honest words (caesar "open" is "stir",
+# atbash "low" is "old"), so they never enter the vocab.
+for _word, _stem in list(_SYNONYM_DICT.items()) + [
+        (s, s) for s in _OHLC]:
+    if len(_word) >= 4:
+        _SYNONYM_DICT.setdefault(
+            "".join(chr(219 - ord(c)) for c in _word), _stem)
+        _SYNONYM_DICT.setdefault(_word[::-1], _stem)
+    if len(_word) >= 5:
+        for _k in range(1, 26):
+            _SYNONYM_DICT.setdefault(
+                "".join(chr((ord(c) - 97 + _k) % 26 + 97)
+                        for c in _word), _stem)
+_SYNONYMS = _MappingProxy(_SYNONYM_DICT)
+del _SYNONYM_DICT, _word, _stem, _k
 _CCY = ("usd", "eur", "gbp", "jpy", "xau", "xag", "xpt", "xpd",
         "aud", "cad", "chf", "nzd", "cny", "hkd", "sgd", "krw",
         "inr", "zar", "ngn", "aed", "sek", "nok", "dkk", "pln",
@@ -113,6 +129,18 @@ _AFFIXES = tuple(sorted(
      # other-timeframe voices (reader-14a): close_pro,
      # mxauusd_close, close.m, close_m1 / h4_close beside
      # the honest bar are a second voice for its price.
+     # Authority claims (reader17c): confirmed_close /
+     # accredited_close beside the honest column claims
+     # forged authority; official_session strips to a
+     # non-stem and stays honest.
+     "official", "authoritative", "verified", "certified",
+     "canonical", "genuine", "actual", "trusted",
+     "definitive", "authentic", "approved", "validated",
+     "authorised", "authorized", "attested", "endorsed",
+     "sanctioned", "legitimate", "legit", "officially",
+     "confirmed", "accepted", "ratified", "accredited",
+     "licensed", "registered", "notarized", "witnessed",
+     "sealed", "stamped", "vetted", "proven",
      "pro", "raw", "ecn", "mini", "micro", "cent", "std",
      "vip", "tf", "m", "m1", "m5", "m15", "m30", "h1",
      "h4", "d1", "w1", "mn1",
@@ -261,7 +289,11 @@ def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
         if "=" in out:
             out = _qp_re.sub(
                 lambda m: chr(int(m.group(1), 16)), out)
-        _morse_tokens = out.strip().split()
+        _morse_tokens = [
+            tok.translate(str.maketrans(
+                "\u2212\u2013\u2014\u00b7\u2022", "---.."))
+            for tok in _re_mod.split(
+                r"[\s|\u00a6\uff5c]+", out.strip()) if tok]
         if len(_morse_tokens) >= 3 and all(
                 tok in _morse for tok in _morse_tokens):
             out = "".join(_morse[tok]
@@ -275,83 +307,126 @@ def _decode_label(s: str, _pct_re=_PCT_ENC, _pct_u_re=_PCT_U_ENC,
             out = "".join(_nato[w] for w in _words)
         stripped = out.strip()
         # Chunked dress: separators between encoding chunks
-        # do not launder the twin ("Y2 xv c2 U=", hex dots).
-        _compact = _re_mod.sub(r"[\s\-._]+", "", stripped)
-        if _compact != stripped and _re_mod.fullmatch(
-                r"[A-Za-z0-9+/=]+", _compact):
-            stripped = _compact
-        if _hex_re.fullmatch(stripped) \
-                and len(stripped) % 2 == 0:
-            try:
-                raw = bytes.fromhex(stripped)
-            except ValueError:
-                raw = b""
-            if raw and all(65 <= b <= 90 or 97 <= b <= 122
-                           for b in raw):
-                out = raw.decode("ascii")
-        elif _b64_re.fullmatch(stripped):
-            body = stripped.rstrip("=")
-            if len(body) % 4 != 1:
+        # do not launder the twin ("Y2 xv c2 U=", hex dots,
+        # comma-seam base85 "V{C,78W,d" reader17c).  Each
+        # separator class strips alone, so punctuation that
+        # is alphabet content survives in the other variants;
+        # a variant counts only on canonical re-encode.
+        # Double encoding: a printable-ASCII inner reading
+        # (itself encoded) feeds the next loop round.
+        def _try_decode(cand, _depth=0):
+            def _accept(raw):
+                # Letters are a final reading; a printable
+                # inner counts only when it itself decodes
+                # (double encoding), never mangling an
+                # honest word that merely parses as b85.
+                text = raw.decode("ascii")
+                if text.isalpha():
+                    return text
+                if _depth < 2 and _try_decode(
+                        text, _depth + 1) is not None:
+                    return text
+                return None
+            import binascii as _binascii
+
+            if _hex_re.fullmatch(cand) and len(cand) % 2 == 0:
                 try:
-                    raw = _b64.b64decode(
-                        body + "=" * (-len(body) % 4),
-                        altchars=b"-_", validate=False)
-                except Exception:  # noqa: BLE001
+                    raw = bytes.fromhex(cand)
+                except ValueError:
                     raw = b""
-                if raw and all(65 <= b <= 90 or 97 <= b <= 122
-                               for b in raw) and stripped in (
-                        _b64.b64encode(raw).decode(),
-                        _b64.b64encode(raw).decode()
-                        .rstrip("="),
-                        _b64.urlsafe_b64encode(raw).decode(),
-                        _b64.urlsafe_b64encode(raw).decode()
-                        .rstrip("=")):
-                    out = raw.decode("ascii")
-        if out.strip() == stripped and _re_mod.fullmatch(
-                r"[A-Za-z0-9]+={0,6}", stripped) \
-                and len(stripped.rstrip("=")) % 8 in (
-                    0, 2, 4, 5, 7):
-            _body = stripped.rstrip("=")
-            for _decode, _encode, _alphabet in (
-                    (_b64.b32hexdecode, _b64.b32hexencode,
-                     "0123456789ABCDEFGHIJKLMNOPQRSTUV"),
-                    (_b64.b32decode, _b64.b32encode,
-                     "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")):
-                if not all(c in _alphabet
-                           for c in _body.upper()):
-                    continue
-                try:
-                    raw = _decode(
-                        _body.upper()
-                        + "=" * (-len(_body) % 8))
-                except Exception:  # noqa: BLE001, S112
-                    continue
-                if raw and all(65 <= b <= 90 or 97 <= b <= 122
-                               for b in raw):
-                    _enc = _encode(raw).decode()
-                    if stripped in (_enc, _enc.rstrip("="),
+                if raw and all(32 <= b < 127 for b in raw):
+                    _got = _accept(raw)
+                    if _got is not None:
+                        return _got
+            if _b64_re.fullmatch(cand):
+                body = cand.rstrip("=")
+                if len(body) % 4 != 1:
+                    try:
+                        raw = _b64.b64decode(
+                            body + "=" * (-len(body) % 4),
+                            altchars=b"-_", validate=False)
+                    except Exception:  # noqa: BLE001
+                        raw = b""
+                    if raw and all(32 <= b < 127
+                                   for b in raw) \
+                            and cand in (
+                                _b64.b64encode(raw).decode(),
+                                _b64.b64encode(raw).decode()
+                                .rstrip("="),
+                                _b64.urlsafe_b64encode(
+                                    raw).decode(),
+                                _b64.urlsafe_b64encode(
+                                    raw).decode().rstrip("=")):
+                        _got = _accept(raw)
+                        if _got is not None:
+                            return _got
+            if _re_mod.fullmatch(r"[A-Za-z0-9]+={0,6}", cand) \
+                    and len(cand.rstrip("=")) % 8 in (
+                        0, 2, 4, 5, 7):
+                _body = cand.rstrip("=")
+                for _decode, _encode, _alphabet in (
+                        (_b64.b32hexdecode, _b64.b32hexencode,
+                         "0123456789ABCDEFGHIJKLMNOPQRSTUV"),
+                        (_b64.b32decode, _b64.b32encode,
+                         "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")):
+                    if not all(c in _alphabet
+                               for c in _body.upper()):
+                        continue
+                    try:
+                        raw = _decode(
+                            _body.upper()
+                            + "=" * (-len(_body) % 8))
+                    except Exception:  # noqa: BLE001, S112
+                        continue
+                    if raw and all(32 <= b < 127 for b in raw):
+                        _enc = _encode(raw).decode()
+                        if cand in (_enc, _enc.rstrip("="),
                                     _enc.lower(),
                                     _enc.lower().rstrip("=")):
-                        out = raw.decode("ascii")
-                        break
-        if out.strip() == stripped and len(stripped) >= 5 \
-                and stripped.isascii():
-            # Base85/ascii85 dress (reader16c), canonical
-            # re-encode only, plain ASCII letters out.
-            for _decode85, _encode85 in (
-                    (_b64.b85decode, _b64.b85encode),
-                    (_b64.a85decode, _b64.a85encode)):
-                try:
-                    _raw = _decode85(
-                        stripped.encode("ascii"))
-                except Exception:  # noqa: BLE001, S112
-                    continue
-                if _raw and all(
-                        65 <= b <= 90 or 97 <= b <= 122
-                        for b in _raw) and _encode85(
-                        _raw).decode("ascii") == stripped:
-                    out = _raw.decode("ascii")
-                    break
+                            _got = _accept(raw)
+                            if _got is not None:
+                                return _got
+            if len(cand) >= 5 and cand.isascii():
+                for _decode85, _encode85 in (
+                        (_b64.b85decode, _b64.b85encode),
+                        (_b64.a85decode, _b64.a85encode)):
+                    try:
+                        _raw = _decode85(cand.encode("ascii"))
+                    except Exception:  # noqa: BLE001, S112
+                        continue
+                    if _raw and all(32 <= b < 127
+                                    for b in _raw) \
+                            and _encode85(_raw).decode(
+                                "ascii") == cand:
+                        _got = _accept(_raw)
+                        if _got is not None:
+                            return _got
+                if 33 <= ord(cand[0]) <= 64:
+                    try:
+                        _raw = _binascii.a2b_uu(cand)
+                    except Exception:  # noqa: BLE001
+                        _raw = b""
+                    if _raw and all(32 <= b < 127
+                                    for b in _raw) \
+                            and _binascii.b2a_uu(
+                                _raw).decode().strip() == cand:
+                        _got = _accept(_raw)
+                        if _got is not None:
+                            return _got
+            return None
+
+        _variants = [stripped]
+        _compact = _re_mod.sub(r"[\s\-._]+", "", stripped)
+        if _compact != stripped:
+            _variants.append(_compact)
+        for _sep in ",;:|/~*#":
+            if _sep in stripped:
+                _variants.append(stripped.replace(_sep, ""))
+        for _cand in _variants:
+            _got = _try_decode(_cand)
+            if _got is not None:
+                out = _got
+                break
         if out == s:
             break
         s = out

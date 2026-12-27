@@ -266,7 +266,11 @@ _AUTHORITY_WORDS = frozenset(
      # same forged authority in plain English.
      "approved", "validated", "authorised", "authorized",
      "attested", "endorsed", "sanctioned", "legitimate",
-     "legit", "officially"))
+     "legit", "officially",
+     # Full synonym set (reader17a, perf16 shape).
+     "confirmed", "accepted", "ratified", "accredited",
+     "licensed", "registered", "notarized", "witnessed",
+     "sealed", "stamped", "vetted", "proven"))
 _CHUNK_SEPS = " \t\r\n-_./:;|,~*#@!?\\'\"()[]{}<>`^&+="
 _ALPHA_RE = _re.compile(r"[a-z]+")
 # Morse dress (reader-16a): dot/dash tokens (unicode dash
@@ -281,7 +285,7 @@ _MORSE_LETTERS = _MappingProxy({
     "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
     "-.--": "y", "--..": "z"})
 _MORSE_RE = _re.compile(
-    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+    r"[.\-−–—·•]+(?:[\s/|;:,¦｜]+[.\-−–—·•]+)+")
 _TOKEN_RE = _re.compile(r"[^\s_\-./:;|,\t]+")
 
 
@@ -307,7 +311,7 @@ _TRANSFORMED_STEMS = _transformed(_DISSENT_STEMS, 5)
 _TRANSFORMED_AUTHORITY = _transformed(_AUTHORITY_WORDS, 6)
 
 
-def _decoded_word(s, vocab):
+def _decoded_word(s, vocab, _depth=0):
     """Candidate decoding exactly to a vocab word: hex,
     base64, base32/base32hex, base85/ascii85 and uu
     (reader-16a), each re-encoding canonically so an
@@ -315,16 +319,22 @@ def _decoded_word(s, vocab):
     import base64 as _b64
     import binascii as _binascii
 
-    if not s or len(s) > 64:
+    if not s or len(s) > 96:
         return False
+    _raws = []
+
+    def _hit(raw):
+        if not raw:
+            return False
+        _raws.append(raw)
+        return raw.decode("ascii", "ignore").lower() in vocab
     if len(s) >= 6 and len(s) % 2 == 0 and all(
             c in "0123456789abcdefABCDEF" for c in s):
         try:
             raw = bytes.fromhex(s)
         except ValueError:
             raw = b""
-        if raw.decode("ascii", "ignore").lower() in vocab \
-                and len(raw) == len(s) // 2:
+        if _hit(raw) and len(raw) == len(s) // 2:
             return True
     body = s.rstrip("=")
     if len(body) >= 4 and len(body) % 4 != 1 and all(
@@ -335,8 +345,7 @@ def _decoded_word(s, vocab):
                 altchars=b"-_", validate=False)
         except Exception:  # noqa: BLE001
             raw = b""
-        if raw and raw.decode("ascii", "ignore").lower() \
-                in vocab and s in (
+        if raw and _hit(raw) and s in (
                     _b64.b64encode(raw).decode(),
                     _b64.b64encode(raw).decode().rstrip("="),
                     _b64.urlsafe_b64encode(raw).decode(),
@@ -358,9 +367,7 @@ def _decoded_word(s, vocab):
                 raw = decode(padded)
             except Exception:  # noqa: BLE001, S112
                 continue
-            if raw and raw.decode(
-                    "ascii", "ignore").lower() in vocab \
-                    and upper in (
+            if raw and _hit(raw) and upper in (
                         encode(raw).decode(),
                         encode(raw).decode().rstrip("=")):
                 return True
@@ -375,8 +382,7 @@ def _decoded_word(s, vocab):
                 raw = decode(inner)
             except Exception:  # noqa: BLE001, S112
                 continue
-            if raw and raw.decode(
-                    "ascii", "ignore").lower() in vocab \
+            if raw and _hit(raw) \
                     and encode(raw).decode() == inner:
                 return True
     if len(s) >= 5 and 33 <= ord(s[0]) <= 64:
@@ -384,10 +390,19 @@ def _decoded_word(s, vocab):
             raw = _binascii.a2b_uu(s)
         except Exception:  # noqa: BLE001
             raw = b""
-        if raw and raw.decode("ascii", "ignore").lower() \
-                in vocab and _binascii.b2a_uu(
+        if raw and _hit(raw) and _binascii.b2a_uu(
                     raw).decode().strip() == s:
             return True
+    # Double encoding (reader17a): an inner reading that
+    # itself canonically decodes to a vocab word is the
+    # same twin in two coats.
+    if _depth < 2:
+        for raw in _raws:
+            if all(32 <= byte < 127 for byte in raw):
+                inner = raw.decode("ascii")
+                if inner != s and _decoded_word(
+                        inner, vocab, _depth + 1):
+                    return True
     return False
 
 
@@ -503,12 +518,21 @@ def _dissent16(text, _stems=_DISSENT_STEMS,
     spaced = "".join(c for c in stripped if not c.isspace())
     if spaced != stripped and _decode(spaced, _stems):
         return True
+    # Comma-seam chunking (reader17a): base85/ascii85/uu
+    # alphabets carry the punctuation other separators
+    # use, so strip one separator class at a time and let
+    # canonical re-encode judge the variant.
+    for _sep in ",;:|/~*#":
+        if _sep in stripped and _decode(
+                stripped.replace(_sep, ""), _stems):
+            return True
     evidence = set()
     # Morse runs anywhere in the label.
     for match in _morse_re.findall(text):
         tokens = [tok.translate(str.maketrans(
             "−–—·•", "---.."))
-            for tok in _re.split(r"[\s/|;:,]+", match) if tok]
+            for tok in _re.split(r"[\s/|;:,¦｜]+", match)
+            if tok]
         if len(tokens) >= 3 and all(
                 tok in _morse for tok in tokens):
             evidence.update(_spelled(

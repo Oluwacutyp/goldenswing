@@ -892,6 +892,34 @@ def _exact_evidence(item, cls) -> bool:
 _FIELD_NAMES: dict = {}
 
 
+def _seal_entry(key, val):
+    # Sealed cache (reader17b, perf16 shape): a plain
+    # planted entry, or a real entry copied under another
+    # key, carries no valid key-bound checksum and the
+    # value recomputes from source.
+    import hashlib as _hashlib
+
+    return (_hashlib.blake2b(
+        repr(key).encode() + repr(val).encode(),
+        digest_size=16).digest(), val)
+
+
+def _sealed_hit(cache, key):
+    import hashlib as _hashlib
+
+    entry = cache.get(key)
+    if type(entry) is tuple and len(entry) == 2 \
+            and type(entry[0]) is bytes and entry[0] == \
+            _hashlib.blake2b(
+                repr(key).encode()
+                + repr(entry[1]).encode(),
+                digest_size=16).digest():
+        return entry[1]
+    if key in cache:
+        cache.pop(key, None)
+    return None
+
+
 def _plain_evidence(item, cls):
     """Validated plain copy of a stored evidence object, or
     the item itself when exact with plain canonical fields;
@@ -903,12 +931,12 @@ def _plain_evidence(item, cls):
         return item
     if not isinstance(item, cls):
         return None
-    names = _FIELD_NAMES.get(cls)
+    names = _sealed_hit(_FIELD_NAMES, cls)
     if names is None:
         from dataclasses import fields
 
         names = tuple(f.name for f in fields(cls))
-        _FIELD_NAMES[cls] = names
+        _FIELD_NAMES[cls] = _seal_entry(cls, names)
     try:
         stored = {name: _stored(item, cls, name)
                   for name in names}
@@ -1428,11 +1456,19 @@ def _session_clock(value):
 # minute is 30: exact midnight is the date-stamp
 # placeholder shape, judged by the callers before here.
 @_lru_cache(maxsize=4096)
-def _exact_session_clock(year, month, day, hour):
+def _exact_session_clock(year, month, day, hour,
+                         _clock=None):
+    # Captured original (reader17b): rebinding the module
+    # _session_clock must not poison a fresh hour's cached
+    # verdict past restore.
     from datetime import datetime, timezone
 
-    return _session_clock(datetime(
+    return _clock(datetime(
         year, month, day, hour, 30, tzinfo=timezone.utc))
+
+
+_exact_session_clock.__wrapped__.__defaults__ = (
+    _session_clock,)
 
 
 _FEATURE_FAMILY_TYPES = None
@@ -1496,7 +1532,7 @@ def _feature_value_ok(value, hint, depth) -> bool:
 def _feature_fields_ok(obj, cls, depth) -> bool:
     if depth > 6:
         return False
-    hints = _FEATURE_HINTS.get(cls)
+    hints = _sealed_hit(_FEATURE_HINTS, cls)
     if hints is None:
         from dataclasses import fields
         from typing import get_type_hints
@@ -1507,7 +1543,7 @@ def _feature_fields_ok(obj, cls, depth) -> bool:
             return False
         hints = tuple((f.name, resolved.get(f.name))
                       for f in fields(cls))
-        _FEATURE_HINTS[cls] = hints
+        _FEATURE_HINTS[cls] = _seal_entry(cls, hints)
     try:
         return all(
             hint is not None and _feature_value_ok(
@@ -1545,15 +1581,20 @@ def _clean_features(value, index=None):
             # (reader16b): the engine attaches index == the
             # state's own bar, always.
             return None
-        if _FEATURE_FAMILY_TYPES is None:
+        _families = _sealed_hit(
+            {"families": _FEATURE_FAMILY_TYPES}, "families") \
+            if _FEATURE_FAMILY_TYPES is not None else None
+        if _families is None:
             from dataclasses import fields
 
-            _FEATURE_FAMILY_TYPES = tuple(
+            _families = tuple(
                 (f.name, f.default_factory)
                 for f in fields(real)
                 if f.name != "index"
                 and isinstance(f.default_factory, type))
-        for name, family in _FEATURE_FAMILY_TYPES:
+            _FEATURE_FAMILY_TYPES = _seal_entry(
+                "families", _families)
+        for name, family in _families:
             fam = getattr(value, name)
             if type(fam) is not family:
                 return None
