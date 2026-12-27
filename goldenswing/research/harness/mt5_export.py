@@ -13,7 +13,9 @@ never assumed away.
 the SIGNAL bar (when the decision was knowable — the entry/touch
 bar can be later, and stamping the decision there understated the
 outcome horizon every purge downstream measures), outcome at the
-exit bar, gross R from the playbook's own simulator, risk =
+exit bar, R restored to gross from the playbook's net
+outcome (its flat spread precharge undone — see
+``samples_from_candidates``), risk =
 |entry_ref - invalidation| with the invalidation on the correct
 side of entry for the direction, and the entry bar's measured
 spread.  A signal stamped after its entry bar is lookahead and is
@@ -36,7 +38,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .samples import XAUUSD_POINT_USD, TradeSample, finite_number
+from .samples import (
+    XAUUSD_POINT_USD,
+    TradeSample,
+    finite_number,
+)
 
 _TIMEFRAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _REQUIRED = ("time", "open", "high", "low", "close", "volume",
@@ -643,8 +649,10 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
     return df
 
 
-def samples_from_candidates(candidates, bars: pd.DataFrame,
-                            ) -> tuple[list[TradeSample], int]:
+def samples_from_candidates(
+        candidates, bars: pd.DataFrame, *,
+        precharged_spread_usd: float,
+        ) -> tuple[list[TradeSample], int]:
     """Adapt playbook candidates to TradeSamples.
 
     Returns ``(samples, skipped)``.  ``bars`` is the frame the
@@ -652,7 +660,35 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
     Junk candidates are skipped and counted — one corrupt
     candidate never aborts the batch, a negative index never
     wraps to the last bar, and a negative measured spread
-    never fabricates a profitable r_net."""
+    never fabricates a profitable r_net.
+
+    ``outcome.r_net`` is NET, not gross: the playbook
+    simulators already charged a flat spread per trade
+    (QM parity $0.24/risk inside ``qm_m5._simulate``).
+    Storing it as ``TradeSample.r_gross`` made
+    ``TradeSample.r_net`` subtract friction a second time
+    (measured per-bar spread on top of the flat charge).
+    Gross is therefore restored here —
+    ``r_gross = outcome.r_net + precharged_spread_usd/risk``
+    — so the harness charges friction exactly once: the
+    entry bar's measured spread replaces the producer's
+    flat assumption, it does not stack on it.  A producer
+    that charged a different flat spread (or none, truly
+    gross) must say so via ``precharged_spread_usd`` —
+    required, no default: $0.24 is QM's parity charge, not
+    a universal producer cost (the v2 family charges
+    $0.45 banked-fraction-scaled, hierarchy/owner_shape
+    spreads are configurable, and most producers divide
+    by a risk denominator this adapter cannot see; only
+    QM's denominator is exactly |entry_ref-invalidation|).
+    Scalar restore is exact for flat-precharge producers
+    on that denominator; others need producer-emitted
+    gross, not a guessed scalar."""
+    precharged = finite_number(precharged_spread_usd)
+    if precharged is None or not 0 <= precharged <= 100.0:
+        raise ValueError(
+            "precharged_spread_usd must be a finite USD/oz "
+            f"spread in [0, 100], got {precharged_spread_usd!r}")
     if type(bars) is not pd.DataFrame \
             or type(bars.index) is not pd.DatetimeIndex \
             or bars.index.tz is None or bars.index.hasnans \
@@ -733,7 +769,10 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
             direction = _plain_int(sig.direction)
             entry_ref = _plain_number(sig.entry_ref)
             invalidation = _plain_number(sig.invalidation)
-            r_gross = _plain_number(outcome.r_net)
+            # NET of the producer's flat precharge (see
+            # docstring) — gross is restored below, once
+            # risk is known; never stored as-is.
+            r_net_in = _plain_number(outcome.r_net)
             playbook = cand.playbook
             if isinstance(playbook, str):
                 playbook = str.__str__(playbook)
@@ -746,8 +785,7 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
                     or invalidation is None \
                     or not _GOLD_PRICE_MIN <= invalidation \
                     <= _GOLD_PRICE_MAX \
-                    or r_gross is None or abs(r_gross) > 1e6 \
-                    or (r_gross != 0 and abs(r_gross) < 1e-12) \
+                    or r_net_in is None or abs(r_net_in) > 1e6 \
                     or not isinstance(playbook, str) \
                     or not playbook.strip() \
                     or len(playbook) > 200 \
@@ -774,6 +812,14 @@ def samples_from_candidates(candidates, bars: pd.DataFrame,
             # spread/epsilon — a fabricated sample, not a trade.
             if risk < 0.001 or not math.isfinite(risk) \
                     or risk > 1e7 or risk > 0.5 * entry_ref:
+                skipped += 1
+                continue
+            # Restore gross: undo the producer's flat
+            # precharge so TradeSample.r_net charges the
+            # measured/bundle friction exactly once.
+            r_gross = r_net_in + precharged / risk
+            if not math.isfinite(r_gross) or abs(r_gross) > 1e6 \
+                    or (r_gross != 0 and abs(r_gross) < 1e-12):
                 skipped += 1
                 continue
             # Signal causality + decision_ts: the decision was

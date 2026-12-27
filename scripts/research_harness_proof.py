@@ -3,7 +3,8 @@
 
 Population: qm_m15 candidates scanned by the playbook's own batch
 path over the MT5 export M15 bars, plus the levels_qm subset (H4
-frame threaded in).  Runs, all net of measured per-bar spread:
+frame threaded in).  Runs, all net of measured per-bar spread (charged once:
+the QM flat $0.24 precharge is restored to gross first):
   1. purged/embargoed walk-forward (3 folds) + hard OOS gate;
   2. leakage checks (no future decisions, no outcome crossing the
      split boundary, zero-friction refusal);
@@ -132,11 +133,16 @@ def main(argv: list[str] | None = None) -> int:
 
     populations = {}
     qm = QMM15Playbook().candidates(ctx)
-    populations["qm_m15"] = samples_from_candidates(qm, m15)
+    # QM outcomes are net of the flat $0.24/risk precharge;
+    # name it so gross is restored and measured per-bar
+    # spread is charged exactly once, not stacked.
+    populations["qm_m15"] = samples_from_candidates(
+        qm, m15, precharged_spread_usd=0.24)
     levels = LevelsQMPlaybook()
     levels.set_h4_frame(h4)
     populations["levels_qm"] = samples_from_candidates(
-        levels.candidates(ctx), m15)
+        levels.candidates(ctx), m15,
+        precharged_spread_usd=0.24)
 
     for name, (samples, skipped) in populations.items():
         print(f"\n== {name}: samples={len(samples)} skipped={skipped}")

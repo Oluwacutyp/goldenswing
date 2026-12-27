@@ -236,7 +236,9 @@ class TradeSample:
     ``outcome_ts`` is when its result became known (exit bar).  The
     purge machinery keys off the pair: a sample whose outcome horizon
     crosses a fold boundary leaks and is purged from train.
-    ``r_gross`` is the playbook simulator's R before friction;
+    ``r_gross`` is R before friction (the candidate adapter
+    restores it from the simulator's net outcome — storing
+    net here double-charged every harness sample);
     ``risk_usd`` is |entry - stop| in USD/oz for friction charging.
     """
 

@@ -16,8 +16,9 @@ causal run, NET of spread: the export's spread column, median
 $0.24; see gs-levels-qm-verify/PARENT_VERIFY.md), deducted per
 trade in units of that trade's risk.
 Gross R is shown in parentheses where the parity matters — the
-playbook's own r_net is gross, because the live engine's friction
-gate handles costs at order time):
+playbook's own r_net is NET of the flat $0.24/risk charged
+inside qm_m5._simulate since the qmlevels lane; the live
+engine's friction gate separately handles costs at order time):
 
 1. H4 LEVELS: fractal swing lows (swing_n=3) on H4 bars closed
    before the touch, within the last 20 H4 bars.  The QM level must
