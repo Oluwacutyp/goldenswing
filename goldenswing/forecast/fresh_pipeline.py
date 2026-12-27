@@ -94,6 +94,37 @@ PROVENANCE_VERIFIED_KINDS = ("mt5_live", "mt5_export_verified")
 # auditable/reproducible at its stated cap, only the
 # live trust decision (fresh_gate_live) expires.
 MAX_CAP_AGE_SECONDS = (BLOCK_BARS + HORIZON) * 3600
+# Max lag of the last evaluated H1 bar close behind the
+# cap for a LIVE claim: a fresh decision clock over a
+# stale tape (export stopped weeks ago, cap=now) grades
+# old blocks as if current. 96h covers a weekend plus a
+# holiday; older tape is measurement, never live.
+MAX_TAPE_LAG_SECONDS = 96 * 3600
+
+
+def _tape_lag_ok(cap, last_closes) -> bool:
+    """H1 last evaluated close within lag bound of cap,
+    no TF close after cap (+60s skew)."""
+    if cap is None or type(last_closes) is not list \
+            or len(last_closes) != 5:
+        return False
+    try:
+        cap = pd.Timestamp(cap)
+        closes = [pd.Timestamp(c) for c in last_closes]
+    except Exception:  # noqa: BLE001
+        return False
+    if cap.tzinfo is None or any(
+            c.tzinfo is None or pd.isna(c) for c in closes):
+        return False
+    cap = cap.tz_convert("UTC")
+    closes = [c.tz_convert("UTC") for c in closes]
+    if any(c > cap + pd.Timedelta(seconds=60)
+           for c in closes):
+        return False
+    # Every TF, not only H1: fresh H1 beside month-stale
+    # M5/H4/D1 is a Franken-tape, not a live stack.
+    return all(-60 <= (cap - c).total_seconds()
+               <= MAX_TAPE_LAG_SECONDS for c in closes)
 
 
 def _cap_age_ok(cap) -> bool:
@@ -132,19 +163,23 @@ def _evaluated_record(frames, cap) -> dict:
     """Cap + evaluated (post-cap) frame hashes/rows, MTF
     order. Partial/empty stack records empty lists: a
     partial tape is never dressed as the full stack."""
-    from .provenance import MTF_TFS, frame_sources
+    from .provenance import (
+        MTF_TFS, frame_last_closes, frame_sources)
     sources = frame_sources(frames)
-    if sources is None:
+    closes = frame_last_closes(frames)
+    if sources is None or closes is None:
         return {"cap_timestamp":
                     cap.isoformat() if cap is not None else None,
                 "evaluated_frame_sources_sha256": [],
-                "evaluated_rows": []}
+                "evaluated_rows": [],
+                "evaluated_last_bar_close": []}
     return {"cap_timestamp":
                 cap.isoformat() if cap is not None else None,
             "evaluated_frame_sources_sha256":
                 [s["sha256"] for s in sources],
             "evaluated_rows":
-                [int(len(frames[tf])) for tf in MTF_TFS]}
+                [int(len(frames[tf])) for tf in MTF_TFS],
+            "evaluated_last_bar_close": closes}
 
 
 def cap_frames(frames, now):
@@ -219,6 +254,9 @@ def _provenance_state(provenance, evaluated=None) -> dict:
                       or []),
                   "evaluated_rows": list(
                       ev.get("evaluated_rows") or []),
+                  "evaluated_last_bar_close": list(
+                      ev.get("evaluated_last_bar_close")
+                      or []),
                   "key_id": None,
                   "manifest_hash": None,
                   "verification_hash": None,
@@ -240,7 +278,7 @@ def _provenance_verified_state(state) -> bool:
             "sources_sha256", "frame_sources_sha256",
             "cap_timestamp",
             "evaluated_frame_sources_sha256",
-            "evaluated_rows",
+            "evaluated_rows", "evaluated_last_bar_close",
             "key_id", "manifest_hash",
             "verification_hash", "bundle_hash",
             "capture_authenticity_proven", "claim_scope",
@@ -251,6 +289,7 @@ def _provenance_verified_state(state) -> bool:
     eval_hashes = state.get(
         "evaluated_frame_sources_sha256")
     eval_rows = state.get("evaluated_rows")
+    eval_closes = state.get("evaluated_last_bar_close")
     cap = state.get("cap_timestamp")
     kind = state.get("kind")
     binding = state.get("verification_hash") \
@@ -285,6 +324,11 @@ def _provenance_verified_state(state) -> bool:
         and all(type(r) is int and 0 < r <= 5_000_000
                 for r in eval_rows) \
         and eval_rows == sorted(eval_rows, reverse=True) \
+        and type(eval_closes) is list \
+        and len(eval_closes) == 5 \
+        and all(type(c) is str
+                and _cap_timestamp_valid(c)
+                and c is not None for c in eval_closes) \
         and _cap_timestamp_valid(cap) \
         and (cap is not None or eval_hashes == frame_hashes) \
         and (kind != "mt5_live"
@@ -2502,7 +2546,8 @@ def _payload_clean(state) -> bool:
                        "frame_sources_sha256",
                        "cap_timestamp",
                        "evaluated_frame_sources_sha256",
-                       "evaluated_rows", "key_id",
+                       "evaluated_rows",
+                       "evaluated_last_bar_close", "key_id",
                        "manifest_hash", "verification_hash",
                        "bundle_hash",
                        "capture_authenticity_proven",
@@ -2592,6 +2637,11 @@ def _payload_clean(state) -> bool:
             if key == "evaluated_rows":
                 return len(value) == 5 and all(
                     type(v) is int and v > 0 for v in value)
+            if key == "evaluated_last_bar_close":
+                return len(value) == 5 and all(
+                    type(v) is str
+                    and _cap_timestamp_valid(v)
+                    and v is not None for v in value)
             return False
         if type(value) is bool:
             return key in ("live_allowed", "verified",
@@ -2715,6 +2765,9 @@ def fresh_gate_live(state) -> bool:
             hours=blocks * BLOCK_BARS + HORIZON):
         return False
     if not _cap_age_ok(_cap):
+        return False
+    if not _tape_lag_ok(
+            _cap, _prov.get("evaluated_last_bar_close")):
         return False
     if "block_bars" in state \
             and _exact_count(state.get("block_bars")) != BLOCK_BARS:
@@ -3352,7 +3405,11 @@ def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
     # attestation over the whole payload; without the key
     # the measurement stands and live stays blocked.
     live_variant = select_live(variants) \
-        if predeclared and prov["verified"] else None
+        if predeclared and prov["verified"] \
+        and _cap_age_ok(prov.get("cap_timestamp")) \
+        and _tape_lag_ok(
+            prov.get("cap_timestamp"),
+            prov.get("evaluated_last_bar_close")) else None
     payload = {
         "fresh_start": str(fresh_start),
         "block_bars": block_bars,
@@ -3517,6 +3574,19 @@ def evaluate_frames(frames: dict, now=None,
         raise ValueError(
             "evaluate_frames: frames is not a TF mapping")
     frames, cap = cap_frames(frames, now)
+    if type(provenance) is ProvenanceToken:
+        # Franken-tape: one fresh H1 bar appended to a
+        # weeks-old tape passes last-bar lag; the head gap
+        # names it. Provenance fails closed.
+        _h1 = frames.get("H1")
+        if _h1 is not None and len(_h1) >= 2:
+            _idx = _h1.index
+            if _idx.tz is None:
+                _idx = _idx.tz_localize("UTC")
+            _gap = (_idx.max() - _idx.sort_values()[-2]) \
+                .total_seconds()
+            if _gap > MAX_TAPE_LAG_SECONDS:
+                provenance = None
     evaluated = _evaluated_record(frames, cap)
     if type(provenance) is ProvenanceToken and not \
             evaluated["evaluated_frame_sources_sha256"]:

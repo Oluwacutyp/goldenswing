@@ -48,9 +48,10 @@
     "source_count": 0,
     "sources_sha256": [],
     "frame_sources_sha256": [],
-    "cap_timestamp": "2026-12-27T17:18:18.538517+00:00",
+    "cap_timestamp": "2026-12-27T17:38:13.509097+00:00",
     "evaluated_frame_sources_sha256": [],
     "evaluated_rows": [],
+    "evaluated_last_bar_close": [],
     "key_id": null,
     "manifest_hash": null,
     "verification_hash": null,
@@ -197,6 +198,7 @@
     "Zero complete fresh blocks measures nothing; the forecast stays blocked.",
     "Frames missing from the full MTF stack are named; a partial-stack verdict is not the live-stack measurement.",
     "Absent spread stays unknown and refuses at the friction gate; it is never read as zero friction.",
-    "Absent, empty or unverified provenance is fixture_or_unverified and forces live_allowed false; only verified provenance may pass."
+    "Absent, empty or unverified provenance is fixture_or_unverified and forces live_allowed false; only verified provenance may pass.",
+    "A live statement expires with its cap and tape: an aged cap or stale last bar forces live_allowed false; historical numbers stay reproducible."
   ]
 }

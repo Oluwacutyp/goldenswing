@@ -134,7 +134,7 @@ def rehash(kept):
     receipt["key_id"] = manifest.get("key_id")
     receipt["receipt_binding_hmac"] = hmac.new(
         KEY.encode(),
-        f"receipt:{receipt['receipt_hash']}"
+        f"receipt-v2:{receipt['key_id']}:{receipt['receipt_hash']}"
         f":{manifest['manifest_hash']}".encode(),
         hashlib.sha256).hexdigest()
     return kept
@@ -258,7 +258,7 @@ def test_duplicate_bundle_blocks_and_collision_inconsistent():
         "manifest_hash": kept["manifest"]["manifest_hash"]})
     other["receipt"]["receipt_binding_hmac"] = hmac.new(
         KEY.encode(),
-        f"receipt:{other['receipt']['receipt_hash']}"
+        f"receipt-v2:{other['receipt']['key_id']}:{other['receipt']['receipt_hash']}"
         f":{kept['manifest']['manifest_hash']}".encode(),
         hashlib.sha256).hexdigest()
     verdict = audit_archive([kept, other], now=NOW,

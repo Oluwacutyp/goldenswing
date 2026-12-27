@@ -154,7 +154,7 @@ def forged_live(at, trade_mode=0, login=123456, server="Broker"):
     receipt["key_id"] = manifest.get("key_id")
     receipt["receipt_binding_hmac"] = hmac.new(
         KEY.encode(),
-        f"receipt:{receipt['receipt_hash']}"
+        f"receipt-v2:{receipt['key_id']}:{receipt['receipt_hash']}"
         f":{manifest['manifest_hash']}".encode(),
         hashlib.sha256).hexdigest()
     return {"manifest": manifest, "receipt": receipt,

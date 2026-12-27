@@ -698,11 +698,12 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 blocked.append(
                     "identity_key_generation_mismatch")
             else:
-                _expected_hmac = hmac.new(
-                    _key_bytes,
-                    f"receipt:{receipt.get('receipt_hash')}"
-                    f":{manifest.get('manifest_hash')}".encode(),
-                    hashlib.sha256).hexdigest()
+                from goldenswing.execution.terminal_snapshot \
+                    import receipt_binding_hmac
+                _expected_hmac = receipt_binding_hmac(
+                    _key_bytes, receipt.get("receipt_hash"),
+                    manifest.get("manifest_hash"),
+                    receipt.get("key_id"))
                 _claimed_hmac = receipt.get(
                     "receipt_binding_hmac")
                 if not isinstance(_claimed_hmac, str) or not \

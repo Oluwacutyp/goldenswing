@@ -154,6 +154,9 @@ _LIMITS = [
     "Absent, empty or unverified provenance is "
     "fixture_or_unverified and forces live_allowed "
     "false; only verified provenance may pass.",
+    "A live statement expires with its cap and tape: "
+    "an aged cap or stale last bar forces live_allowed "
+    "false; historical numbers stay reproducible.",
 ]
 
 
@@ -639,7 +642,8 @@ def _verify_causal_audit(causal, feature_rows, findings):
     return status
 
 
-def _variant_gate_state(name, entry, findings, graded=None):
+def _variant_gate_state(name, entry, findings, graded=None,
+                        demoted=False):
     """Validate one variant entry; return True only when its
     own measured values clear every frozen gate with no
     blockers and a live claim. A live claim whose entry
@@ -730,7 +734,7 @@ def _variant_gate_state(name, entry, findings, graded=None):
         findings.append(
             f"{name} claims live without scored rows and "
             "fired signals behind its gate values")
-    if values_pass and not blockers and \
+    if values_pass and not blockers and not demoted and \
             entry.get("live_allowed") is not True:
         findings.append(
             f"{name} clears every gate with no blockers but "
@@ -830,7 +834,8 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
             "limits are not the producer limits")
     prov = artifact.get("provenance")
     from .fresh_pipeline import (
-        _cap_timestamp_valid, _provenance_verified_state)
+        _cap_age_ok, _cap_timestamp_valid,
+        _provenance_verified_state, _tape_lag_ok)
     prov_verified = _provenance_verified_state(prov)
     # Unverified label: exact closed shape, but the cap /
     # evaluated record names whatever tape was graded
@@ -841,13 +846,16 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
                 "sources_sha256", "frame_sources_sha256",
                 "cap_timestamp",
                 "evaluated_frame_sources_sha256",
-                "evaluated_rows", "key_id", "manifest_hash",
+                "evaluated_rows",
+                "evaluated_last_bar_close",
+                "key_id", "manifest_hash",
                 "verification_hash", "bundle_hash",
                 "capture_authenticity_proven", "claim_scope",
                 "attestation_hmac"}:
             return False
         eval_hashes = value["evaluated_frame_sources_sha256"]
         eval_rows = value["evaluated_rows"]
+        eval_closes = value["evaluated_last_bar_close"]
         return value["verified"] is False \
             and value["kind"] == "fixture_or_unverified" \
             and value["label"] == "fixture_or_unverified" \
@@ -865,6 +873,11 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
             and len(eval_rows) == len(eval_hashes) \
             and all(type(r) is int and r > 0
                     for r in eval_rows) \
+            and type(eval_closes) is list \
+            and len(eval_closes) == len(eval_hashes) \
+            and all(type(c) is str
+                    and _cap_timestamp_valid(c)
+                    and c is not None for c in eval_closes) \
             and value["key_id"] is None \
             and value["manifest_hash"] is None \
             and value["verification_hash"] is None \
@@ -906,6 +919,17 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
                 and _cap_raw is None:
             findings.append(
                 "live claim without a cap timestamp")
+        if artifact.get("live_allowed") is True \
+                and _cap_raw is not None \
+                and not _cap_age_ok(_cap_raw):
+            findings.append(
+                "live claim on an aged cap timestamp")
+        if artifact.get("live_allowed") is True and not \
+                _tape_lag_ok(_cap_raw, prov.get(
+                    "evaluated_last_bar_close")):
+            findings.append(
+                "live claim over a stale tape "
+                "(last bar lag)")
         if blocks and type(_eval_rows) is list \
                 and len(_eval_rows) == 5:
             if _eval_rows[2] < blocks * BLOCK_BARS + HORIZON:
@@ -970,6 +994,24 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
     # one row per H1 bar); sources state exactly those
     # timeframes, non-empty, each with rows behind it.
     # sources=[] beside a live claim once verified.
+    if artifact.get("live_allowed") is True and \
+            type(prov) is dict and isinstance(span, list) \
+            and len(span) == 2:
+        try:
+            import pandas as _pd2
+            _span_end = _pd2.Timestamp(span[1])
+            _h1_close = _pd2.Timestamp(
+                prov["evaluated_last_bar_close"][2])
+            if _span_end.tzinfo is None:
+                _span_end = _span_end.tz_localize("UTC")
+            if abs((_h1_close - _span_end.tz_convert("UTC"))
+                   .total_seconds()) > 48 * 3600:
+                findings.append(
+                    "feature_span end disagrees with "
+                    "evaluated H1 last bar close")
+        except Exception:  # noqa: BLE001
+            findings.append(
+                "feature_span end is not a timestamp")
     frames_used = artifact.get("frames_used")
     frames_missing = artifact.get(
         "frames_missing_from_full_stack")
@@ -1059,10 +1101,22 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
     if set(variants) != set(order):
         findings.append("variants do not match the predeclared "
                         "set")
+    _demoted = type(prov) is dict and not (
+        _cap_age_ok(prov.get("cap_timestamp"))
+        and _tape_lag_ok(
+            prov.get("cap_timestamp"),
+            prov.get("evaluated_last_bar_close")))
+    if _demoted:
+        for _n, _e in variants.items():
+            if isinstance(_e, dict) and \
+                    _e.get("live_allowed") is True:
+                findings.append(
+                    f"{_n} claims live in an aged/stale "
+                    "artifact")
     passing = [name for name in order
                if _variant_gate_state(
                    name, variants.get(name), findings,
-                   graded)]
+                   graded, demoted=_demoted)]
     causal_status = _verify_causal_audit(
         artifact.get("causal_audit"), feature_rows,
         findings)
@@ -1107,7 +1161,8 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
                 f"blocks/live/causal state; expected "
                 f"{expected_status!r}")
         if passing and causal_status == "pass" \
-                and prov_verified and live is not True:
+                and prov_verified and live is not True \
+                and not _demoted:
             findings.append(
                 "a variant clears every gate and the causal "
                 "audit passes, but the artifact does not "

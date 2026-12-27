@@ -281,6 +281,10 @@ def _consistent_live():
         "evaluated_frame_sources_sha256":
             [c * 64 for c in "6789a"],
         "evaluated_rows": [100000, 50000, 10000, 3000, 1000],
+        "evaluated_last_bar_close": [
+            __import__("datetime").datetime.now(
+                __import__("datetime").timezone.utc
+            ).isoformat()] * 5,
         "key_id": __import__(
             "goldenswing.forecast.provenance",
             fromlist=["identity_key_id"]
@@ -291,6 +295,11 @@ def _consistent_live():
         "claim_scope":
             "consistency_only_not_capture_authenticity",
         "attestation_hmac": None}
+    _now = __import__("datetime").datetime.now(
+        __import__("datetime").timezone.utc)
+    artifact["feature_span"] = [
+        (_now - __import__("datetime").timedelta(
+            days=30)).isoformat(), _now.isoformat()]
     artifact["frames_used"] = ["M5", "M15", "H1", "H4", "D1"]
     artifact["frames_missing_from_full_stack"] = []
     artifact["feature_columns"] = ca._expected_columns(

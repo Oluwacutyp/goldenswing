@@ -135,7 +135,7 @@ def rehash(kept):
     receipt["key_id"] = manifest.get("key_id")
     receipt["receipt_binding_hmac"] = hmac.new(
         KEY.encode(),
-        f"receipt:{receipt['receipt_hash']}"
+        f"receipt-v2:{receipt['key_id']}:{receipt['receipt_hash']}"
         f":{manifest['manifest_hash']}".encode(),
         hashlib.sha256).hexdigest()
     return kept
@@ -813,3 +813,30 @@ def test_verdict_hmac_signed_only_by_matching_key():
         kept, now=NOW, identity_key="x" * 40)
     assert rotated["verdict_hmac"] is None
     assert "verdict_hmac_unverified" in rotated["owed"]
+
+
+def test_receipt_key_id_inside_hmac_domain():
+    # Relabelling receipt+manifest to another generation
+    # (labels still agree) breaks the v2 HMAC: the label
+    # is signed, not merely agreed beside the signature.
+    from goldenswing.execution.terminal_snapshot import (
+        receipt_binding_hmac, verify_pair)
+    kept = bundle()
+    receipt, manifest = kept["receipt"], kept["manifest"]
+    assert receipt["receipt_binding_hmac"] == \
+        receipt_binding_hmac(
+            KEY.encode(), receipt["receipt_hash"],
+            manifest["manifest_hash"], receipt["key_id"])
+    assert receipt_binding_hmac(
+        KEY.encode(), receipt["receipt_hash"],
+        manifest["manifest_hash"], None) != \
+        receipt["receipt_binding_hmac"]
+    forged = copy.deepcopy(kept)
+    forged["receipt"]["key_id"] = "gsik1-" + "0" * 16
+    forged["manifest"]["key_id"] = "gsik1-" + "0" * 16
+    pair = verify_pair(forged["receipt"], forged["manifest"],
+                       identity_key=KEY, now=NOW)
+    assert not pair["authenticated"]
+    assert "receipt_binding_hmac_mismatch" in pair["findings"] \
+        or "identity_key_generation_mismatch" in \
+        pair["findings"]

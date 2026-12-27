@@ -122,10 +122,18 @@ def test_honest_pass_selects_first_predeclared_variant():
     # uses after rechecking the frame binding.
     from goldenswing.forecast.fresh_pipeline import (
         _evaluate_fresh_core)
+    import datetime as _dt
+    _now = _dt.datetime.now(_dt.timezone.utc).isoformat()
     out = _evaluate_fresh_core(
         X, y_up, y_dn, atr, spread,
         fit_predict=_perfect_fit,
-        provenance=VERIFIED_PROVENANCE)
+        provenance=VERIFIED_PROVENANCE,
+        evaluated={
+            "cap_timestamp": _now,
+            "evaluated_frame_sources_sha256":
+                VERIFIED_PROVENANCE.frame_source_hashes,
+            "evaluated_rows": [10000, 5000, 1000, 300, 100],
+            "evaluated_last_bar_close": [_now] * 5})
     assert out["live_allowed"] is True
     assert out["live_variant"] == VARIANTS[0]["name"]
     assert out["fresh_start"] == str(FRESH_START)
@@ -224,7 +232,10 @@ def test_vote_blocked_until_fresh_gate_passes():
                 _dt.timezone.utc).isoformat(),
             "evaluated_frame_sources_sha256":
                 VERIFIED_PROVENANCE.frame_source_hashes,
-            "evaluated_rows": [10000, 5000, 1000, 300, 100]})
+            "evaluated_rows": [10000, 5000, 1000, 300, 100],
+            "evaluated_last_bar_close": [
+                _dt.datetime.now(
+                    _dt.timezone.utc).isoformat()] * 5})
     assert honest["live_allowed"] is True
     b = forecast_block(ranks=hot, direction=1, horizon=24,
                        fresh=True, book_view=_trusted_book(),

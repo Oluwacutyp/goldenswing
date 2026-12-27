@@ -124,16 +124,22 @@ same `--manifest` + `--identity` pair applies to
   a copied public key_id label mints nothing.
 - Every persisted verdict/artifact names the evaluated
   tape: `cap_timestamp` (decision clock), per-timeframe
-  `evaluated_frame_sources_sha256` and `evaluated_rows`
-  after the cap, inside the attestation HMAC. Bound
-  (uncapped) frame hashes alone never describe a capped
-  grading; recomputation replays the recorded cap. A
-  live claim expires with its cap: `fresh_gate_live`
-  refuses a cap older than one block plus horizon
-  (192h), so a cherry-picked decision clock cannot keep
-  a PASS live past the next complete block. Historical
-  measurement/remeasure at a stated cap stays
-  reproducible; only live trust ages out.
+  `evaluated_frame_sources_sha256`, `evaluated_rows` and
+  `evaluated_last_bar_close` after the cap, inside the
+  attestation HMAC. Bound (uncapped) frame hashes alone
+  never describe a capped grading; recomputation replays
+  the recorded cap. A live claim expires with its cap
+  and its tape: producer, remeasure artifact (variant
+  level too), causal verifier and `fresh_gate_live` all
+  refuse a cap older than one block plus horizon (192h)
+  or a last bar (any timeframe) lagging the cap by more
+  than 96h, so neither a cherry-picked decision clock
+  nor a fresh clock over a stale/Franken tape can keep
+  a PASS live. Historical numbers at a stated cap stay
+  reproducible; only the live statement ages out. The
+  receipt `key_id` is inside its own binding-HMAC domain
+  (`receipt-v2:<key_id>:...`); legacy unlabelled receipts
+  keep the v1 domain as unknown generation.
 - The export token is bound to canonical hashes of the
   exact frames parsed from the verified bundle bytes, per
   timeframe; evaluating swapped or TF-permuted frames

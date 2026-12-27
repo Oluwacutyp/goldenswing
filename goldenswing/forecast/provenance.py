@@ -321,11 +321,38 @@ def frame_sources(frames) -> list[dict] | None:
     return out
 
 
+def frame_last_closes(frames) -> list[str] | None:
+    """Canonical UTC close of last bar per MTF TF, or None.
+
+    Bars are open-stamped: close = open + TF minutes. This
+    names how fresh the tape itself is, beside the cap --
+    a fresh cap over a stale tape must not read live."""
+    if type(frames) is not dict:
+        return None
+    from .mtf import TF_MINUTES
+    out = []
+    for tf in MTF_TFS:
+        frame = frames.get(tf)
+        if frame is None or not len(frame):
+            return None
+        try:
+            idx = frame.index
+            last = idx.max()
+            if last.tzinfo is None:
+                last = last.tz_localize("UTC")
+            close = last.tz_convert("UTC") + pd.Timedelta(
+                minutes=TF_MINUTES[tf])
+        except Exception:  # noqa: BLE001
+            return None
+        out.append(close.isoformat())
+    return out
+
+
 class ProvenanceToken:
     """Opaque capability; constructible only via the minters."""
 
     __slots__ = ("_kind", "_sources", "_frame_sources",
-                 "_frame_rows",
+                 "_frame_rows", "_frame_last_closes",
                  "_manifest_hash", "_verification_hash",
                  "_bundle_hash", "_export_identity", "_key_id",
                  "_frozen")
@@ -333,7 +360,8 @@ class ProvenanceToken:
     def __init__(self, sentinel, kind, sources, manifest_hash,
                  verification_hash, bundle_hash,
                  export_identity=None, frame_sources=None,
-                 key_id=None, frame_rows=None):
+                 key_id=None, frame_rows=None,
+                 frame_last_closes=None):
         if sentinel is not _SENTINEL:
             raise TypeError("provenance tokens are minted, "
                             "not constructed")
@@ -352,6 +380,8 @@ class ProvenanceToken:
             (s["timeframe"], s["sha256"])
             for s in (frame_sources or ()))
         self._frame_rows = tuple(frame_rows or ())
+        self._frame_last_closes = tuple(
+            frame_last_closes or ())
         self._key_id = key_id
         object.__setattr__(self, "_frozen", True)
 
@@ -426,6 +456,9 @@ class ProvenanceToken:
             "evaluated_rows": list(
                 ev.get("evaluated_rows") or []
                 if ev else self._frame_rows),
+            "evaluated_last_bar_close": list(
+                ev.get("evaluated_last_bar_close") or []
+                if ev else self._frame_last_closes),
             # Export tokens carry the binding generation;
             # live tokens are labelled by the signing key
             # present when the verdict is persisted.
@@ -573,7 +606,8 @@ def mint_export_provenance(report, frames=None) \
         export_identity=identity_block,
         frame_sources=bound_frames,
         key_id=identity_block["key_id"],
-        frame_rows=[len(frames[tf]) for tf in MTF_TFS])
+        frame_rows=[len(frames[tf]) for tf in MTF_TFS],
+        frame_last_closes=frame_last_closes(frames))
 
 
 def mint_live_provenance(verdict, frames, *, symbol):
@@ -659,6 +693,31 @@ def mint_live_provenance(verdict, frames, *, symbol):
                                      or []):
         return None
     sources = frame_sources(frames)
+    closes = frame_last_closes(frames)
+    if closes is None:
+        return None
+    try:
+        captured = pd.Timestamp(verdict.get("captured_at"))
+        if captured.tzinfo is None:
+            return None
+        captured = captured.tz_convert("UTC")
+        # Tape recency vs capture: a fresh verdict must not
+        # bless a stale/Franken tape (all TFs, head gap).
+        from .mtf import TF_MINUTES as _TFM
+        if any(not (-_TFM[tf] * 60 - 60 <= (captured
+                            - pd.Timestamp(c)).total_seconds()
+                    <= 96 * 3600)
+               for tf, c in zip(MTF_TFS, closes)):
+            return None
+        _h1idx = frames["H1"].index
+        if _h1idx.tz is None:
+            _h1idx = _h1idx.tz_localize("UTC")
+        if len(_h1idx) >= 2 and (
+                _h1idx.max() - _h1idx.sort_values()[-2]
+        ).total_seconds() > 96 * 3600:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
     manifest_hash = _hex(verdict.get("manifest_hash"))
     bundle_hash = _hex(verdict.get("bundle_hash"))
     if sources is None or manifest_hash is None \
@@ -668,7 +727,8 @@ def mint_live_provenance(verdict, frames, *, symbol):
         _SENTINEL, "mt5_live", sources, manifest_hash, None,
         bundle_hash, frame_sources=sources,
         key_id=verdict["key_id"],
-        frame_rows=[len(frames[tf]) for tf in MTF_TFS])
+        frame_rows=[len(frames[tf]) for tf in MTF_TFS],
+        frame_last_closes=frame_last_closes(frames))
 
 
 def _canonical_payload(payload) -> bytes | None:

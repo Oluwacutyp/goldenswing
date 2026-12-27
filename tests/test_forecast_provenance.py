@@ -112,8 +112,9 @@ def test_token_not_constructible_or_serializable():
 
 
 def _frames():
-    idx = pd.date_range("2026-12-01", periods=10, freq="h",
-                        tz="UTC")
+    idx = pd.date_range(
+        end=pd.Timestamp.now(tz="UTC").floor("h"),
+        periods=10, freq="h", tz="UTC")
     frame = pd.DataFrame(
         {"open": 1.0, "high": 2.0, "low": 0.5,
          "close": 1.5, "spread": 20.0}, index=idx)
@@ -437,3 +438,26 @@ def test_max_cap_age_policy():
         now - pd.Timedelta(seconds=MAX_CAP_AGE_SECONDS + 3600))
     assert not _cap_age_ok(now + pd.Timedelta(seconds=3600))
     assert not _cap_age_ok(None)
+
+
+def test_stale_tape_fresh_cap_never_live():
+    from goldenswing.forecast.fresh_pipeline import (
+        MAX_TAPE_LAG_SECONDS, _tape_lag_ok)
+    from goldenswing.forecast.provenance import (
+        frame_last_closes)
+    assert MAX_TAPE_LAG_SECONDS == 96 * 3600
+    frames = _frames()
+    closes = frame_last_closes(frames)
+    assert closes is not None and len(closes) == 5
+    cap = max(pd.Timestamp(c) for c in closes) \
+        + pd.Timedelta(hours=1)
+    assert _tape_lag_ok(cap.isoformat(), closes)
+    stale_cap = pd.Timestamp(closes[2]) + pd.Timedelta(
+        seconds=MAX_TAPE_LAG_SECONDS + 3600)
+    assert not _tape_lag_ok(stale_cap.isoformat(), closes)
+    assert not _tape_lag_ok(cap.isoformat(), [])
+    assert not _tape_lag_ok(None, closes)
+    # Close after cap (future bar dressed evaluated).
+    assert not _tape_lag_ok(
+        (pd.Timestamp(closes[2])
+         - pd.Timedelta(hours=2)).isoformat(), closes)
