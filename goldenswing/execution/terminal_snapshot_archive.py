@@ -907,6 +907,19 @@ def audit_archive(bundles, *, index=None, now=None,
             blocked.append(
                 "identity_key_generation_unknown_in_archive:"
                 f"{environment}")
+        for field in ("login_hmac", "server_hmac"):
+            by_hmac = {}
+            for r in scoped:
+                if r[field] and r.get("key_id"):
+                    by_hmac.setdefault(
+                        r[field], set()).add(r["key_id"])
+            if any(len(g) > 1 for g in by_hmac.values()):
+                # Same HMAC under two generations is
+                # transplanted/forged-shaped: rotation
+                # rewrites every identity HMAC.
+                inconsistent.append(
+                    "identity_hmac_transplanted_across_"
+                    f"generations:{environment}:{field}")
         for generation in generations or [None]:
             gen = [r for r in scoped
                    if r.get("key_id") == generation]

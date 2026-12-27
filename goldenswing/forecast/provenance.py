@@ -606,6 +606,26 @@ def mint_live_provenance(verdict, frames, *, symbol):
             not in ([], None) \
             or verdict.get("blocked_findings") not in ([], None):
         return None
+    # Environment/source/demo/age: a signed demo or
+    # expired verdict is not live provenance, however
+    # genuine its HMAC. Age is wall-clock, never caller.
+    _demo = verdict.get("demo_first")
+    if verdict.get("environment") != "real" \
+            or verdict.get("source") != "live_terminal" \
+            or type(_demo) is not dict \
+            or _demo.get("required") is not True \
+            or _demo.get("satisfied") is not True:
+        return None
+    try:
+        _captured = pd.Timestamp(verdict.get("captured_at"))
+    except Exception:  # noqa: BLE001
+        return None
+    if pd.isna(_captured) or _captured.tzinfo is None:
+        return None
+    _age = (pd.Timestamp.now(tz="UTC")
+            - _captured.tz_convert("UTC")).total_seconds()
+    if not -60 <= _age <= 900:
+        return None
     # Generation: a verdict captured under a rotated-out
     # key must refuse, never mint relabelled with the
     # current env key. Unlabelled verdicts cannot prove

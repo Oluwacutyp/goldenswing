@@ -132,7 +132,15 @@ def _verdict(**over):
         "capture_authenticity_proven": False,
         "claim_scope":
             "consistency_only_not_capture_authenticity",
-        "symbol": "XAUUSD",
+        "symbol": "XAUUSD", "environment": "real",
+        "source": "live_terminal",
+        "captured_at": pd.Timestamp.now(
+            tz="UTC").isoformat(),
+        "demo_first": {"required": True,
+                       "satisfied": True,
+                       "scope": "demo_bundle_reverified_bound",
+                       "gap_seconds": 3600,
+                       "max_gap_seconds": 86400},
         "owed": ["capture_authenticity_owed"],
         "findings": [], "inconsistent_findings": [],
         "blocked_findings": [],
@@ -409,6 +417,12 @@ def test_mint_live_refuses_forged_verdict_dict():
     assert mint_live_provenance(
         _verdict(live_allowed=True), frames,
         symbol="XAUUSD") is None
+    assert mint_live_provenance(
+        _verdict(environment="demo"), frames,
+        symbol="XAUUSD") is None
+    assert mint_live_provenance(
+        _verdict(captured_at="2026-01-01T00:00:00+00:00"),
+        frames, symbol="XAUUSD") is None
 
 
 def test_max_cap_age_policy():
