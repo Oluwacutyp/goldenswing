@@ -586,6 +586,32 @@ def produce_manifest(mt5=None, *, symbol, identity_key=None, now=None,
             "pair_verification": pair}
 
 
+_CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
+                      "live_allowed", "promotion_authorized",
+                      "ready", "exact_ci_complete"}
+
+
+def _claimed_live(value, depth=0, seen=None) -> bool:
+    """Truthy/nested claimed green/live/ready, never echoed."""
+    if depth > 4 or not isinstance(value, dict):
+        return False
+    seen = seen or set()
+    if id(value) in seen:
+        return False
+    seen.add(id(value))
+    for key, item in value.items():
+        if key in _CLAIMED_LIVE_KEYS and (
+                item is True
+                or (type(item) is int and item == 1)
+                or (isinstance(item, str) and item.strip().lower()
+                    in ("true", "yes", "1"))):
+            return True
+        if isinstance(item, dict) and _claimed_live(
+                item, depth + 1, seen):
+            return True
+    return False
+
+
 def verify_pair(receipt, manifest, *, identity_key=None,
                 now=None, expected_build_sha=None) -> dict:
     """Check a producer receipt + manifest as one bound pair.
@@ -621,6 +647,11 @@ def verify_pair(receipt, manifest, *, identity_key=None,
             "build_sha_match": (
                 None if _expected_build is None
                 else stamped == _expected_build),
+            "owed": (
+                [] if _expected_build is not None else
+                ["exact_build_sha_demand_owed"] + (
+                    ["build_sha_unconfigured_owed"]
+                    if stamped is None else [])),
             "green": False, "live_allowed": False}
     if not isinstance(receipt, dict):
         return _verdict(False, ["receipt_not_object"],
@@ -651,6 +682,8 @@ def verify_pair(receipt, manifest, *, identity_key=None,
     if receipt.get("live_allowed") is not False \
             or receipt.get("promotion_authorized") is not False:
         findings.append("receipt_live_or_promotion_claimed")
+    if _claimed_live(receipt) or _claimed_live(manifest):
+        findings.append("gs_claimed_live_unproven")
     if receipt.get("read_only") is not True \
             or receipt.get("trade_calls_made") != 0:
         findings.append("receipt_not_read_only")

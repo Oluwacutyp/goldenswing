@@ -623,3 +623,35 @@ def test_pair_no_demand_unconfigured_not_exact():
             "164cbedfd3650aed46ef22902d0543bfd6665b8f"))
     assert pair["build_sha_match"] is True
     assert pair["build_identity_status"] == "configured"
+
+def test_pair_owed_and_claimed_live_unproven():
+    result = produce()
+    pair = verify_pair(
+        result["receipt"], result["manifest"],
+        identity_key=KEY, now=NOW)
+    assert pair["ok"] is True
+    assert "exact_build_sha_demand_owed" in pair["owed"]
+    assert "build_sha_unconfigured_owed" in pair["owed"]
+    assert pair["green"] is False
+    assert pair["live_allowed"] is False
+    full = "164cbedfd3650aed46ef22902d0543bfd6665b8f"
+    exact = produce(build_sha=full)
+    pair = verify_pair(
+        exact["receipt"], exact["manifest"],
+        identity_key=KEY, now=NOW, expected_build_sha=full)
+    assert pair["owed"] == []
+    for mutate in (
+            lambda r, m: r.update(green="true"),
+            lambda r, m: r.update(live_proven=1),
+            lambda r, m: m.update(ready=True),
+            lambda r, m: m.update(claim={"green": True})):
+        forged = produce(build_sha=full)
+        mutate(forged["receipt"], forged["manifest"])
+        pair = verify_pair(
+            forged["receipt"], forged["manifest"],
+            identity_key=KEY, now=NOW,
+            expected_build_sha=full)
+        assert pair["ok"] is False
+        assert "gs_claimed_live_unproven" in pair["findings"]
+        assert pair["green"] is False
+        assert pair["live_allowed"] is False
