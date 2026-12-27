@@ -1,0 +1,1114 @@
+"""Terminal snapshot runbook + bundle verifier.
+
+PR #9 built the evidence manifest, PR #15 built the read-only
+capture producer.  Neither told the host owner the exact sequence
+to run, nor checked that a kept bundle (manifest + producer
+receipt, optionally the private raw snapshot) still agrees with
+itself when it is read back later.  This module is that runbook
+and its verifier:
+
+- ``runbook()`` is the ordered host sequence: demo first, identity
+  key from the environment only, broker-server UTC offset declared
+  by the owner, attach-only read-only capture, verify before
+  keeping, real environment only after a complete live demo
+  bundle, and expiry -- a bundle is evidence for 15 minutes, not
+  a standing permission.
+- ``verify_bundle()`` re-derives everything a bundle claims:
+  manifest consistency/freshness (via ``terminal_evidence``),
+  receipt hash and exact key set, source/captured-at/count/symbol
+  agreement between manifest and receipt, the read-only call list
+  (allowlist, order, no trade call, ``trade_calls_made == 0``),
+  producer-findings honesty (findings force ``blocked``), raw
+  identity / secret-shaped keys outside the private snapshot, and
+  -- when the snapshot and identity key are supplied -- full
+  recomputation of the snapshot hash and the manifest itself.
+
+Verdicts are three-valued and never blurred: ``complete``
+(consistency only: the bundle is internally consistent and its
+proof level is ``rehearsal`` or ``live_terminal`` -- it does
+NOT prove a snapshot was captured), ``blocked`` (honestly
+blocked/stale/gated, with named findings), and ``inconsistent``
+(tampered, forged-shaped, or self-contradicting).  A real-
+environment live bundle is runbook-blocked until a complete live
+demo bundle (re-verified here; a hash alone blocks) precedes it
+in time, within the demo gap window, bound to the same exact
+symbol and the same server/login identity hashes.
+
+Honesty bound: manifest/receipt hashes are unkeyed checksums and
+``source`` is self-declared, so a hand-forged bundle can be
+*consistent* without ever touching a terminal.  The pair is bound
+both ways (manifest ``producer_receipt_hash``, receipt
+``manifest_hash``/``manifest_binding_hash``) and, when a valid
+>=32-byte identity key is supplied, ``receipt_binding_hmac`` is
+checked -- a forger without the key fails that check, while a
+forger holding the key (or a verifier given no key, named owed)
+is still only consistency, never capture authenticity.  This verifier
+proves consistency, freshness, read-only call shape, demo-first
+ordering, and (with snapshot + key) recomputation -- never
+capture authenticity.  Live proof remains the host run itself:
+demo first, on the Windows terminal, bundle kept.
+``live_allowed``/``promotion_authorized`` are always False.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import re
+from datetime import datetime, timedelta, timezone
+
+from goldenswing.execution.terminal_evidence import (
+    MAX_AGE_SECONDS, build_manifest, identity_key_bytes,
+    verify_manifest)
+from goldenswing.execution.terminal_snapshot import (
+    MAX_BOOK_ROWS, MAX_OFFSET_SECONDS, SCHEMA as RECEIPT_SCHEMA)
+
+SCHEMA = "goldenswing-terminal-snapshot-runbook-verdict/1"
+RUNBOOK_SCHEMA = "goldenswing-terminal-snapshot-runbook/1"
+_ENVIRONMENTS = {"demo", "contest", "real"}
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_READ_ONLY_CALLS = {"initialize", "shutdown", "terminal_info",
+                    "account_info", "symbol_info", "symbol_select",
+                    "symbol_info_tick", "positions_get",
+                    "orders_get", "last_error"}
+_REQUIRED_CAPTURE_CALLS = {"terminal_info", "account_info",
+                           "symbol_info", "symbol_info_tick",
+                           "positions_get", "orders_get"}
+_RECEIPT_KEYS = {
+    "schema", "source", "symbol", "captured_at",
+    "server_utc_offset_seconds", "initialize_requested",
+    "initialized_here", "terminal_path_pinned",
+    "select_symbol_requested", "select_symbol_used", "calls_made",
+    "read_only", "trade_calls_made", "producer_findings",
+    "positions_count", "orders_count", "snapshot_hash",
+    "live_allowed", "promotion_authorized", "receipt_hash",
+    "manifest_hash", "manifest_binding_hash",
+    "receipt_binding_hmac"}
+# Pair-binding fields (#15): required receipt keys, excluded
+# from receipt_hash (which binds the core receipt; no circular
+# hash), cross-checked both ways against the manifest.
+_BINDING_KEYS = {"manifest_hash", "manifest_binding_hash",
+                 "receipt_binding_hmac"}
+_INVARIANT_KEYS = {"sent", "external_send", "deleted"}
+_OPTIONAL_RECEIPT_KEYS = _INVARIANT_KEYS
+_SNAPSHOT_KEYS = {"source", "captured_at", "terminal", "account",
+                  "symbol", "tick", "positions", "orders"}
+_OPTIONAL_SNAPSHOT_KEYS = set()
+_BUNDLE_KEYS = {"manifest", "receipt", "snapshot"}
+_SECRET_KEY_PARTS = ("password", "passwd", "secret", "token",
+                     "api_key", "apikey", "credential",
+                     "private_key")
+_MAX_NODES = 200_000
+_MAX_DEPTH = 20
+MAX_FINDINGS = 50
+_MAX_CALLS = 32
+_MAX_STRING = 10_000
+# A demo bundle must precede the real capture, but not by more
+# than a day: freshness is judged demo-to-real, not demo-to-
+# verify-time, so a legit older demo is not failed for the
+# 900s bundle expiry while an ancient one cannot be recycled.
+DEMO_MAX_GAP_SECONDS = 86_400
+_PROOF_LEVELS = {"live_terminal", "rehearsal", "blocked"}
+_SOURCES = {"live_terminal", "fake_terminal", "rehearsal"}
+_SYMBOL_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+# Finding bases this verifier may echo.  Anything else from a
+# bundle (producer/manifest finding text) is reported by count
+# only, so a finding string can never echo a secret/identity.
+_KNOWN_FINDING_BASES = {
+    "manifest_expired", "captured_at_in_future",
+    "manifest_keys_mismatch", "schema_mismatch",
+    "promotion_claimed", "live_allowed_claimed",
+    "manifest_hash_mismatch", "proof_level_unknown",
+    "source_unknown", "findings_malformed", "proof_with_findings",
+    "blocked_without_findings", "live_proof_from_non_live_source",
+    "rehearsal_proof_from_non_fake_source",
+    "captured_at_missing_or_naive", "age_seconds_inconsistent",
+    "terminal_malformed", "account_malformed", "tick_malformed",
+    "terminal_not_connected", "terminal_build_missing",
+    "server_identity_unbound", "account_environment_unknown",
+    "login_identity_unbound", "account_currency_missing",
+    "account_balance_missing", "account_equity_missing",
+    "account_margin_free_missing", "account_margin_free_negative",
+    "tick_invalid", "tick_spread_inconsistent",
+    "tick_time_missing", "tick_time_in_future", "tick_stale",
+    "tick_age_inconsistent", "positions_count_invalid",
+    "orders_count_invalid", "positions_hash_invalid",
+    "orders_hash_invalid", "snapshot_not_object",
+    "snapshot_stale", "terminal_not_object",
+    "terminal_server_missing", "account_not_object",
+    "account_login_missing", "identity_key_missing",
+    "symbol_not_object", "symbol_name_missing",
+    "symbol_digits_out_of_range", "symbol_point_not_positive",
+    "symbol_volume_min_not_positive",
+    "symbol_volume_max_below_min", "symbol_volume_step_not_positive",
+    "symbol_volume_step_above_max", "symbol_trade_mode_unknown",
+    "symbol_filling_mode_out_of_range", "tick_not_object",
+    "positions_shape_invalid", "orders_shape_invalid",
+    "mt5_package_unavailable", "mt5_call_missing",
+    "mt5_call_raised", "mt5_initialize_refused",
+    "terminal_info_unavailable", "account_info_unavailable",
+    "symbol_info_unavailable",
+    "symbol_info_tick_unavailable", "account_trade_mode_unknown",
+    "tick_time_unconvertible", "positions_unavailable",
+    "positions_not_iterable", "positions_oversized",
+    "orders_unavailable", "orders_not_iterable",
+    "orders_oversized", "producer_receipt_unbound",
+    "producer_receipt_hash_invalid", "identity_key_too_short",
+    "identity_key_invalid_type", "symbol_name_mismatch",
+    "symbol_select_refused", "terminal_field_raised",
+    "account_field_raised", "symbol_field_raised",
+    "tick_field_raised", "positions_field_raised",
+    "orders_field_raised", "positions_iteration_raised",
+    "orders_iteration_raised"}
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, default=str)
+
+
+def _hash(value):
+    """Unkeyed checksum, or None for cyclic/deep/huge garbage."""
+    try:
+        return hashlib.sha256(
+            _canonical(value).encode()).hexdigest()
+    except (TypeError, ValueError, RecursionError, MemoryError,
+            OverflowError):
+        return None
+
+
+def _cap(findings):
+    unique = sorted(set(findings))
+    if len(unique) <= MAX_FINDINGS:
+        return unique
+    return unique[:MAX_FINDINGS - 1] + [
+        f"findings_truncated:{len(unique)}"]
+
+
+def _sanitize_finding(finding, prefix):
+    """Echo only known finding bases; never bundle-supplied text."""
+    if not isinstance(finding, str):
+        return f"{prefix}_finding_unrecognized"
+    text = finding
+    if text.startswith("producer:"):
+        text = text[len("producer:"):]
+        prefix = "producer"
+    base = text.split(":", 1)[0]
+    if base in _KNOWN_FINDING_BASES or re.match(
+            r"^(positions|orders)_(ticket|symbol|type|volume|"
+            r"volume_initial|price_open|sl|tp|magic)_"
+            r"(invalid|duplicate|non_finite)$", base):
+        return f"{prefix}:{base}" if prefix else base
+    return f"{prefix}_finding_unrecognized"
+
+
+def _parse_time(value):
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _strict_int(value):
+    return value if isinstance(value, int) \
+        and not isinstance(value, bool) else None
+
+
+def runbook() -> dict:
+    """The ordered host sequence; evidence named per step."""
+    steps = [
+        {"id": "host_preflight", "order": 1,
+         "title": "Windows host, terminal logged in by hand",
+         "instruction": "On the Windows host, open the MT5 "
+         "terminal and log in manually (demo first). No script in "
+         "this lane takes, asks for, or sends credentials; "
+         "capture attaches to the already logged-in terminal.",
+         "evidence": "account environment in the manifest "
+         "derives from trade_mode (0 demo / 1 contest / 2 real)",
+         "blocks_if": "terminal disconnected or environment "
+         "unknown"},
+        {"id": "demo_first", "order": 2,
+         "title": "Complete a live demo bundle before any real one",
+         "instruction": "Run capture + verify against the demo "
+         "account and keep that bundle. A real-environment live "
+         "bundle is runbook-blocked until a complete live demo "
+         "bundle is supplied and re-verified: a demo hash alone "
+         "blocks, the demo must precede the real capture by at "
+         f"most {DEMO_MAX_GAP_SECONDS}s, and symbol (exact), "
+         "server_hmac and login_hmac must match the real bundle.",
+         "evidence": "demo bundle verdict status=complete, "
+         "proof_level=live_terminal, environment=demo",
+         "blocks_if": "demo bundle missing, blocked, stale, or "
+         "not demo"},
+        {"id": "identity_key_env", "order": 3,
+         "title": "Identity key from the environment only",
+         "instruction": "Set GS_TERMINAL_IDENTITY_KEY (the only "
+         "accepted shape is GS_*_IDENTITY_KEY) to a long "
+         "(>=32-byte) "
+         "random secret in the host environment. It HMAC-binds "
+         "login/server in the manifest; it is never an argv "
+         "value and never written into the bundle.",
+         "evidence": "login_hmac/server_hmac present (64 hex); "
+         "no raw login/server outside the private snapshot",
+         "blocks_if": "identity_key_missing"},
+        {"id": "server_offset_declared", "order": 4,
+         "title": "Declare the broker-server UTC offset",
+         "instruction": "Pass --server-utc-offset-seconds with "
+         "the broker server's offset from UTC. MT5 tick times "
+         "are server wall time; a wrong offset blocks as tick "
+         "stale/future instead of passing silently.",
+         "evidence": "receipt server_utc_offset_seconds, "
+         "tick age at capture within bounds",
+         "blocks_if": "tick_stale / tick_time_in_future"},
+        {"id": "read_only_capture", "order": 5,
+         "title": "Attach-only, read-only capture",
+         "instruction": "Run scripts/terminal_snapshot.py with "
+         "--initialize --require-live and explicit --out / "
+         "--receipt-out paths. Only read-only MT5 calls are "
+         "reachable; the receipt lists every call made. Write "
+         "the raw snapshot only with explicit --snapshot-out "
+         "and keep it private (it carries login/server).",
+         "evidence": "receipt calls_made within the read-only "
+         "allowlist, trade_calls_made=0, producer_findings=[]",
+         "blocks_if": "any producer finding, forbidden call, or "
+         "trade call"},
+        {"id": "verify_bundle", "order": 6,
+         "title": "Verify the kept bundle before trusting it",
+         "instruction": "Run scripts/terminal_snapshot_runbook.py "
+         "on the manifest + receipt (and snapshot + identity "
+         "key for full recomputation). Require status=complete "
+         "(consistency only, never proof of capture); "
+         "for a live claim also --require-live and the expected "
+         "environment. --out refuses to overwrite any input or "
+         "any existing non-verdict file.",
+         "evidence": "verdict status/proof_level/environment, "
+         "bundle_hash, checks per runbook step",
+         "blocks_if": "status blocked or inconsistent, or "
+         "require-live unmet"},
+        {"id": "expiry_and_no_promotion", "order": 7,
+         "title": "Evidence expires; it never promotes",
+         "instruction": f"A bundle is fresh for "
+         f"{MAX_AGE_SECONDS}s. Re-capture instead of reusing a "
+         "stale bundle. A complete live bundle is terminal "
+         "evidence only: live_allowed and promotion_authorized "
+         "stay False; forecast/execution gates own any trading "
+         "decision.",
+         "evidence": "age_seconds_at_verify within bounds; "
+         "live_allowed=false, promotion_authorized=false",
+         "blocks_if": "manifest_expired or any promotion claim"},
+    ]
+    return {
+        "schema": RUNBOOK_SCHEMA,
+        "steps": steps,
+        "commands": {
+            "capture_demo": "python scripts/terminal_snapshot.py "
+            "--symbol XAUUSD --initialize "
+            "--server-utc-offset-seconds <declared-offset> "
+            "--out terminal-manifest-demo.json "
+            "--receipt-out terminal-receipt-demo.json "
+            "--require-live",
+            "verify_demo": "python "
+            "scripts/terminal_snapshot_runbook.py "
+            "--manifest terminal-manifest-demo.json "
+            "--receipt terminal-receipt-demo.json "
+            "--expected-environment demo --require-live",
+            "verify_real_after_demo": "python "
+            "scripts/terminal_snapshot_runbook.py "
+            "--manifest terminal-manifest-real.json "
+            "--receipt terminal-receipt-real.json "
+            "--demo-manifest terminal-manifest-demo.json "
+            "--demo-receipt terminal-receipt-demo.json "
+            "--expected-environment real --require-live",
+        },
+        "exit_codes": {"0": "complete (and live, if required)",
+                       "3": "blocked or inconsistent",
+                       "2": "usage / unreadable input"},
+        "honesty_bound": "Consistency, freshness, read-only "
+        "shape, demo-first ordering and recomputation are "
+        "verifiable from a bundle; capture authenticity is not. "
+        "A rehashed forgery can be complete. Live proof is the "
+        "host run itself, demo first.",
+        "claim_scope": "consistency_only_not_capture_authenticity",
+        "capture_authenticity_proven": False,
+        "demo_max_gap_seconds": DEMO_MAX_GAP_SECONDS,
+        "platform_scope": "input files opened O_NOFOLLOW where "
+        "the platform supports it (POSIX); elsewhere (Windows) "
+        "a symlink check is applied before open and a narrow "
+        "swap race remains -- keep evidence in a private dir",
+        "live_allowed": False,
+        "promotion_authorized": False,
+        "sent": False,
+        "external_send": False,
+        "deleted": False,
+    }
+
+
+_SAFE_PATH_KEYS = {
+    "manifest", "receipt", "snapshot", "terminal", "account",
+    "symbol", "tick", "positions", "orders", "findings",
+    "calls_made", "producer_findings"}
+
+
+def _safe_segment(key):
+    return key if key in _SAFE_PATH_KEYS else "<key>"
+
+
+def _scan_bundle(bundle, findings):
+    """Iterative bounded scan: cycles/deep/huge garbage named.
+
+    Finding paths use only known-safe key names, so a
+    secret-shaped or identity-bearing key is never echoed.
+    """
+    stack = [(bundle, "bundle", 0, frozenset())]
+    nodes = 0
+    while stack:
+        if len(findings) >= MAX_FINDINGS:
+            findings.append("scan_findings_truncated")
+            return
+        value, path, depth, ancestors = stack.pop()
+        nodes += 1
+        if nodes > _MAX_NODES:
+            findings.append("bundle_too_large")
+            return
+        if depth > _MAX_DEPTH:
+            findings.append("bundle_too_deep")
+            continue
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                findings.append(f"nonfinite_value:{path}")
+        elif isinstance(value, bool) or value is None:
+            continue
+        elif isinstance(value, int):
+            if value.bit_length() > 256:
+                findings.append(f"integer_too_large:{path}")
+        elif isinstance(value, str):
+            if len(value) > _MAX_STRING:
+                findings.append(f"string_too_long:{path}")
+        elif isinstance(value, dict):
+            if id(value) in ancestors:
+                findings.append(f"cyclic_structure:{path}")
+                continue
+            ancestors = ancestors | {id(value)}
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    findings.append(f"non_string_key:{path}")
+                    continue
+                if any(part in key.lower()
+                       for part in _SECRET_KEY_PARTS):
+                    findings.append(f"secret_shaped_key:{path}")
+                stack.append((item,
+                              f"{path}.{_safe_segment(key)}",
+                              depth + 1, ancestors))
+        elif isinstance(value, (list, tuple)):
+            if id(value) in ancestors:
+                findings.append(f"cyclic_structure:{path}")
+                continue
+            ancestors = ancestors | {id(value)}
+            if len(value) > _MAX_NODES:
+                findings.append("bundle_too_large")
+                continue
+            for item in value:
+                stack.append((item, f"{path}[]", depth + 1,
+                              ancestors))
+        else:
+            findings.append(f"unsupported_value_type:{path}")
+
+
+def _raw_identity_findings(label, obj):
+    """Case-insensitive raw login/server keys, iterative, no echo."""
+    findings = []
+    stack = [(obj, label, 0, frozenset())]
+    nodes = 0
+    while stack and len(findings) < MAX_FINDINGS:
+        value, path, depth, ancestors = stack.pop()
+        nodes += 1
+        if nodes > _MAX_NODES or depth > _MAX_DEPTH:
+            break
+        if isinstance(value, dict):
+            if id(value) in ancestors:
+                continue
+            ancestors = ancestors | {id(value)}
+            for key, item in value.items():
+                if isinstance(key, str) \
+                        and key.lower() in ("login", "server"):
+                    findings.append(
+                        f"raw_identity_outside_snapshot:{path}")
+                if isinstance(key, str):
+                    stack.append(
+                        (item, f"{path}.{_safe_segment(key)}",
+                         depth + 1, ancestors))
+        elif isinstance(value, (list, tuple)):
+            if id(value) in ancestors:
+                continue
+            ancestors = ancestors | {id(value)}
+            for item in value:
+                stack.append((item, f"{path}[]", depth + 1,
+                              ancestors))
+    return findings
+
+
+def _symbol_agrees(receipt_symbol, manifest_symbol):
+    """Exact symbol only: XAUUSD is not XAUUSD-USD / XAUUSD.m."""
+    return isinstance(receipt_symbol, str) \
+        and isinstance(manifest_symbol, str) \
+        and receipt_symbol == manifest_symbol
+
+
+def verify_bundle(bundle, *, now=None, identity_key=None,
+                  expected_environment=None, require_live=False,
+                  demo_bundle=None, demo_proof_hash=None,
+                  allow_demo_identity_change=False,
+                  demo_max_gap_seconds=DEMO_MAX_GAP_SECONDS,
+                  _demo_recursion=False) -> dict:
+    """Verify one kept bundle against the runbook.
+
+    ``bundle`` is ``{"manifest": ..., "receipt": ...}`` with an
+    optional private ``"snapshot"``.  ``demo_bundle`` (same shape)
+    is re-verified for the demo-first gate on a real-environment
+    live bundle and must precede it, bound to the same exact
+    symbol and server/login hashes; ``demo_proof_hash`` alone
+    blocks -- a hash is never proof.  The one declared allowance:
+    ``allow_demo_identity_change=True`` (the archive layer's
+    normal demo/real account change) lets server/login hashes
+    differ, named in ``owed`` and in the demo scope, never
+    silent; exact symbol, chronology, and present binding
+    fields are still enforced.  ``demo_max_gap_seconds`` is the
+    declared demo-to-real window (runbook default
+    ``DEMO_MAX_GAP_SECONDS``; the archive layer declares its
+    own demo-age/continuity window), echoed in the verdict.
+    Garbage-typed arguments raise a named ``ValueError``;
+    garbage bundle content blocks or is inconsistent by name,
+    never crashes or echoes.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if not isinstance(now, datetime) or now.tzinfo is None:
+        raise ValueError("now must be a timezone-aware datetime")
+    if expected_environment is not None and (
+            not isinstance(expected_environment, str)
+            or expected_environment not in _ENVIRONMENTS):
+        raise ValueError("expected_environment must be one of "
+                         f"{sorted(_ENVIRONMENTS)}")
+    if not isinstance(require_live, bool):
+        raise ValueError("require_live must be a bool")
+    if identity_key is not None and not isinstance(
+            identity_key, (str, bytes)):
+        raise ValueError("identity_key must be str, bytes or None")
+    if not isinstance(allow_demo_identity_change, bool):
+        raise ValueError(
+            "allow_demo_identity_change must be a bool")
+    if isinstance(demo_max_gap_seconds, bool) or not isinstance(
+            demo_max_gap_seconds, int) \
+            or not 0 < demo_max_gap_seconds <= 3_155_760_000:
+        raise ValueError(
+            "demo_max_gap_seconds must be a positive int "
+            "<= 3155760000")
+    inconsistent: list[str] = []
+    blocked: list[str] = []
+    owed: list[str] = []
+    checks: dict[str, str] = {}
+
+    if not isinstance(bundle, dict):
+        bundle = {}
+        blocked.append("bundle_not_object")
+    unknown = [k for k in bundle if k not in _BUNDLE_KEYS]
+    if unknown:
+        inconsistent.append(
+            f"bundle_unknown_keys:{len(unknown)}")
+    manifest = bundle.get("manifest")
+    receipt = bundle.get("receipt")
+    snapshot = bundle.get("snapshot")
+    if manifest is None:
+        blocked.append("bundle_missing_manifest")
+        manifest = {}
+    elif not isinstance(manifest, dict):
+        inconsistent.append("manifest_not_object")
+        manifest = {}
+    if receipt is None:
+        blocked.append("bundle_missing_receipt")
+        receipt = {}
+    elif not isinstance(receipt, dict):
+        inconsistent.append("receipt_not_object")
+        receipt = {}
+    if snapshot is not None and not isinstance(snapshot, dict):
+        inconsistent.append("snapshot_not_object")
+        snapshot = None
+
+    scan_findings: list[str] = []
+    _scan_bundle(bundle, scan_findings)
+    inconsistent += scan_findings
+    inconsistent += _raw_identity_findings("manifest", manifest)
+    inconsistent += _raw_identity_findings("receipt", receipt)
+
+    proof = manifest.get("proof_level")
+    source = manifest.get("source")
+    account = manifest.get("account") \
+        if isinstance(manifest.get("account"), dict) else {}
+    environment = account.get("environment")
+    symbol_obj = manifest.get("symbol") \
+        if isinstance(manifest.get("symbol"), dict) else {}
+    manifest_symbol = symbol_obj.get("name")
+    captured = _parse_time(manifest.get("captured_at"))
+    age_at_verify = int((now - captured).total_seconds()) \
+        if captured is not None else None
+
+    # --- manifest consistency / freshness ---------------------
+    if manifest:
+        try:
+            verification = verify_manifest(manifest, now=now)
+            if not isinstance(verification, dict) or not isinstance(
+                    verification.get("findings"), list):
+                raise TypeError("verification_shape")
+        except (TypeError, ValueError, RecursionError, MemoryError,
+                OverflowError, KeyError, AttributeError) as exc:
+            # Garbage-typed fields (dict/list where a scalar
+            # belongs) must block named, never crash the verifier.
+            inconsistent.append(
+                f"manifest_unverifiable:{type(exc).__name__}")
+            verification = {"ok": False, "findings": [],
+                            "proof_level": None}
+    else:
+        verification = {"ok": False, "findings": [],
+                        "proof_level": None}
+    for finding in verification["findings"][:1000]:
+        clean = _sanitize_finding(finding, "manifest")
+        if clean in ("manifest:manifest_expired",
+                     "manifest:captured_at_in_future"):
+            blocked.append(clean.split(":", 1)[1])
+        else:
+            inconsistent.append(clean)
+    if len(verification["findings"]) > 1000:
+        inconsistent.append("manifest_findings_truncated")
+    if proof == "blocked":
+        declared = manifest.get("findings")
+        if isinstance(declared, list):
+            blocked += [_sanitize_finding(f, "manifest_finding")
+                        for f in declared[:1000]]
+            if len(declared) > 1000:
+                blocked.append("manifest_findings_truncated")
+    checks["verify_bundle"] = "pass" if verification["ok"] \
+        else "blocked"
+    checks["expiry_and_no_promotion"] = "pass" \
+        if age_at_verify is not None \
+        and -60 <= age_at_verify <= MAX_AGE_SECONDS \
+        and manifest.get("live_allowed") is False \
+        and manifest.get("promotion_authorized") is False \
+        else "blocked"
+    if manifest.get("live_allowed") is not False \
+            and manifest:
+        inconsistent.append("manifest_live_allowed_claimed")
+    if manifest.get("promotion_authorized") is not False \
+            and manifest:
+        inconsistent.append("manifest_promotion_claimed")
+    for flag in sorted(_INVARIANT_KEYS):
+        if flag in manifest and manifest[flag] is not False:
+            inconsistent.append(f"manifest_{flag}_claimed")
+
+    # --- receipt binding --------------------------------------
+    if receipt:
+        missing_keys = _RECEIPT_KEYS - set(receipt)
+        unknown_keys = [k for k in receipt
+                        if k not in _RECEIPT_KEYS
+                        and k not in _OPTIONAL_RECEIPT_KEYS]
+        if missing_keys:
+            inconsistent.append(
+                f"receipt_keys_missing:{len(missing_keys)}")
+        if unknown_keys:
+            inconsistent.append(
+                f"receipt_unknown_keys:{len(unknown_keys)}")
+        # Exact pair binding (#15), both directions: manifest
+        # carries producer_receipt_hash, receipt carries the
+        # final manifest_hash + binding hash, and -- with a
+        # valid identity key -- the binding HMAC is checked.
+        # No key: named owed, consistency only.  Short/invalid
+        # key: blocked named, never silently downgraded.
+        if manifest.get("producer_receipt_hash") != \
+                receipt.get("receipt_hash"):
+            inconsistent.append("manifest_receipt_unbound")
+        if receipt.get("manifest_hash") != \
+                manifest.get("manifest_hash"):
+            inconsistent.append(
+                "receipt_binding_mismatch:manifest_hash")
+        elif receipt.get("manifest_binding_hash") != _hash({
+                "receipt_hash": receipt.get("receipt_hash"),
+                "manifest_hash": manifest.get("manifest_hash")}):
+            inconsistent.append(
+                "receipt_binding_mismatch:manifest_binding_hash")
+        if identity_key is None:
+            owed.append("receipt_binding_hmac_unverified")
+        else:
+            _key_bytes, _key_finding = identity_key_bytes(
+                identity_key)
+            if _key_finding is not None:
+                blocked.append(_key_finding.split(":", 1)[0])
+            else:
+                _expected_hmac = hmac.new(
+                    _key_bytes,
+                    f"receipt:{receipt.get('receipt_hash')}"
+                    f":{manifest.get('manifest_hash')}".encode(),
+                    hashlib.sha256).hexdigest()
+                _claimed_hmac = receipt.get(
+                    "receipt_binding_hmac")
+                if not isinstance(_claimed_hmac, str) or not \
+                        hmac.compare_digest(_claimed_hmac,
+                                            _expected_hmac):
+                    inconsistent.append(
+                        "receipt_binding_mismatch:"
+                        "receipt_binding_hmac")
+        for flag in sorted(_INVARIANT_KEYS & set(receipt)):
+            if receipt[flag] is not False:
+                inconsistent.append(f"receipt_{flag}_claimed")
+        if receipt.get("schema") != RECEIPT_SCHEMA:
+            inconsistent.append("receipt_schema_mismatch")
+        body = {k: v for k, v in receipt.items()
+                if k != "receipt_hash" and k not in _BINDING_KEYS}
+        if not isinstance(receipt.get("receipt_hash"), str) \
+                or not _HEX64.match(receipt["receipt_hash"]) \
+                or receipt["receipt_hash"] != _hash(body):
+            inconsistent.append("receipt_hash_mismatch")
+        if receipt.get("source") != source:
+            inconsistent.append("source_mismatch_manifest_receipt")
+        receipt_captured = _parse_time(receipt.get("captured_at"))
+        if receipt_captured is None or captured is None \
+                or receipt_captured != captured:
+            inconsistent.append("captured_at_mismatch_manifest_receipt")
+        if not _symbol_agrees(receipt.get("symbol"),
+                              manifest_symbol):
+            inconsistent.append("symbol_mismatch_manifest_receipt")
+        for label in ("positions", "orders"):
+            count = _strict_int(receipt.get(f"{label}_count"))
+            if count is None or not 0 <= count <= MAX_BOOK_ROWS:
+                inconsistent.append(f"receipt_{label}_count_invalid")
+            elif manifest.get(f"{label}_count") != count:
+                inconsistent.append(
+                    f"{label}_count_mismatch_manifest_receipt")
+        if not isinstance(receipt.get("snapshot_hash"), str) \
+                or not _HEX64.match(receipt["snapshot_hash"]):
+            inconsistent.append("receipt_snapshot_hash_invalid")
+        offset = _strict_int(
+            receipt.get("server_utc_offset_seconds"))
+        if offset is None or abs(offset) > MAX_OFFSET_SECONDS:
+            inconsistent.append("server_utc_offset_invalid")
+            checks["server_offset_declared"] = "blocked"
+        else:
+            checks["server_offset_declared"] = "pass"
+        for flag in ("initialize_requested", "initialized_here",
+                     "terminal_path_pinned",
+                     "select_symbol_requested",
+                     "select_symbol_used"):
+            if not isinstance(receipt.get(flag), bool):
+                inconsistent.append(f"receipt_{flag}_not_bool")
+        if receipt.get("read_only") is not True:
+            inconsistent.append("receipt_read_only_not_true")
+        if _strict_int(receipt.get("trade_calls_made")) != 0:
+            inconsistent.append("receipt_trade_calls_not_zero")
+        if receipt.get("live_allowed") is not False:
+            inconsistent.append("receipt_live_allowed_claimed")
+        if receipt.get("promotion_authorized") is not False:
+            inconsistent.append("receipt_promotion_claimed")
+        producer_findings = receipt.get("producer_findings")
+        if not isinstance(producer_findings, list) \
+                or len(producer_findings) > MAX_FINDINGS \
+                or not all(isinstance(f, str) and len(f) <= 200
+                           for f in producer_findings) \
+                or producer_findings != sorted(set(producer_findings)):
+            inconsistent.append("producer_findings_malformed")
+            producer_findings = []
+        if producer_findings:
+            blocked += [_sanitize_finding(f, "producer")
+                        for f in producer_findings]
+            if proof in ("live_terminal", "rehearsal"):
+                inconsistent.append("proof_with_producer_findings")
+
+        calls = receipt.get("calls_made")
+        if not isinstance(calls, list) or len(calls) > _MAX_CALLS \
+                or not all(isinstance(c, str) and len(c) <= 32
+                           for c in calls):
+            inconsistent.append("calls_made_malformed")
+            calls = []
+        forbidden = [c for c in calls if c not in _READ_ONLY_CALLS]
+        if forbidden:
+            inconsistent.append(
+                f"forbidden_calls:{len(set(forbidden))}")
+        if "initialize" in calls and calls.index("initialize") != 0:
+            inconsistent.append("initialize_not_first_call")
+        if "shutdown" in calls and calls[-1] != "shutdown":
+            inconsistent.append("shutdown_not_last_call")
+        if "shutdown" in calls and "initialize" not in calls:
+            inconsistent.append("shutdown_without_initialize")
+        _repeat_caps = {"initialize": 1, "shutdown": 1,
+                        "terminal_info": 1, "account_info": 1,
+                        "symbol_info": 2, "symbol_select": 1,
+                        "symbol_info_tick": 1, "positions_get": 1,
+                        "orders_get": 1, "last_error": 4}
+        for call, cap in _repeat_caps.items():
+            if calls.count(call) > cap:
+                inconsistent.append(f"call_repeated:{call}")
+        # Producer order is a fixed sequence (skips allowed for
+        # honestly blocked captures, backwards/repeat is not):
+        # initialize, terminal, account, symbol_info,
+        # [symbol_select, symbol_info], tick, positions, orders,
+        # shutdown.  last_error may follow a failed call but
+        # never leads and never follows shutdown.
+        _rank = {"initialize": 0, "terminal_info": 1,
+                 "account_info": 2, "symbol_select": 4,
+                 "symbol_info_tick": 6, "positions_get": 7,
+                 "orders_get": 8, "shutdown": 9}
+        _stage = -1
+        _symbol_infos = 0
+        for index, call in enumerate(calls):
+            if call == "last_error":
+                if index == 0 or _stage >= 9:
+                    inconsistent.append("call_order_invalid:last_error")
+                continue
+            if call == "symbol_info":
+                _symbol_infos += 1
+                rank = 3 if _symbol_infos == 1 else 5
+                if _symbol_infos == 2 and "symbol_select" not in calls[:index]:
+                    inconsistent.append(
+                        "call_order_invalid:symbol_info")
+            elif call in _rank:
+                rank = _rank[call]
+            else:
+                continue
+            if rank <= _stage:
+                inconsistent.append(f"call_order_invalid:{call}")
+            else:
+                _stage = rank
+        if receipt.get("initialized_here") is True and not (
+                receipt.get("initialize_requested") is True
+                and "initialize" in calls and "shutdown" in calls):
+            inconsistent.append("initialized_here_inconsistent")
+        if "initialize" in calls \
+                and receipt.get("initialize_requested") is not True:
+            inconsistent.append("initialize_call_not_requested")
+        if "symbol_select" in calls:
+            if receipt.get("select_symbol_requested") is not True:
+                inconsistent.append("symbol_select_not_requested")
+            if receipt.get("select_symbol_used") is not True:
+                inconsistent.append(
+                    "symbol_select_without_used_flag")
+        elif receipt.get("select_symbol_used") is True:
+            inconsistent.append("select_symbol_used_without_call")
+        if proof in ("live_terminal", "rehearsal"):
+            missing_calls = _REQUIRED_CAPTURE_CALLS - set(calls)
+            if missing_calls:
+                inconsistent.append(
+                    "capture_calls_missing:"
+                    + ",".join(sorted(missing_calls)))
+            if "initialize" in calls \
+                    and receipt.get("initialized_here") is not True:
+                inconsistent.append(
+                    "initialize_not_completed_but_proof_claimed")
+        checks["read_only_capture"] = "pass" if not forbidden \
+            and receipt.get("trade_calls_made") == 0 \
+            and receipt.get("read_only") is True else "blocked"
+    else:
+        producer_findings = []
+        checks["server_offset_declared"] = "blocked"
+        checks["read_only_capture"] = "blocked"
+
+    terminal = manifest.get("terminal") \
+        if isinstance(manifest.get("terminal"), dict) else {}
+    identity_bound = all(
+        isinstance(v, str) and _HEX64.match(v)
+        for v in (terminal.get("server_hmac"),
+                  account.get("login_hmac")))
+    checks["identity_key_env"] = "pass" if identity_bound \
+        else "blocked"
+    if proof in ("live_terminal", "rehearsal") \
+            and not identity_bound:
+        inconsistent.append("identity_unbound_but_proof_claimed")
+    checks["host_preflight"] = "pass" \
+        if terminal.get("connected") is True \
+        and environment in ("demo", "contest", "real") \
+        else "blocked"
+
+    # --- snapshot recomputation -------------------------------
+    proof_scope = "manifest_receipt_consistency_only"
+    if snapshot is None:
+        owed.append("snapshot_recompute_owed")
+    else:
+        owed.append("private_snapshot_storage_owed")
+        missing_snap = _SNAPSHOT_KEYS - set(snapshot)
+        unknown_snap = [k for k in snapshot
+                        if k not in _SNAPSHOT_KEYS
+                        and k not in _OPTIONAL_SNAPSHOT_KEYS]
+        if missing_snap:
+            inconsistent.append(
+                f"snapshot_keys_missing:{len(missing_snap)}")
+        if unknown_snap:
+            inconsistent.append(
+                f"snapshot_unknown_keys:{len(unknown_snap)}")
+        if receipt.get("snapshot_hash") != _hash(snapshot):
+            inconsistent.append("snapshot_hash_mismatch_receipt")
+        if snapshot.get("source") != source:
+            inconsistent.append("snapshot_source_mismatch")
+        if _parse_time(snapshot.get("captured_at")) != captured \
+                or captured is None:
+            inconsistent.append("snapshot_captured_at_mismatch")
+        for label in ("positions", "orders"):
+            rows = snapshot.get(label)
+            if not isinstance(rows, list) \
+                    or len(rows) != manifest.get(f"{label}_count"):
+                inconsistent.append(f"snapshot_{label}_count_mismatch")
+        if identity_key is None:
+            owed.append("identity_recompute_owed")
+        elif captured is not None:
+            try:
+                rebuilt = build_manifest(
+                    snapshot, now=captured,
+                    identity_key=identity_key,
+                    producer_receipt_hash=receipt.get(
+                        "receipt_hash"))
+            except (TypeError, ValueError, RecursionError,
+                    MemoryError, OverflowError, KeyError,
+                    AttributeError) as exc:
+                inconsistent.append(
+                    f"snapshot_unverifiable:{type(exc).__name__}")
+                rebuilt = None
+            if rebuilt is not None and not isinstance(rebuilt, dict):
+                inconsistent.append("snapshot_unverifiable:shape")
+                rebuilt = None
+            if rebuilt is not None and producer_findings \
+                    and rebuilt.get("proof_level") != "blocked":
+                rebuilt = dict(rebuilt)
+                rebuilt["findings"] = sorted(set(
+                    (rebuilt.get("findings") or [])
+                    + [f"producer:{f}" for f in producer_findings]))
+                rebuilt["proof_level"] = "blocked"
+                rebuilt_body = {k: v for k, v in rebuilt.items()
+                                if k != "manifest_hash"}
+                rebuilt["manifest_hash"] = _hash(rebuilt_body)
+            if rebuilt is None:
+                pass
+            elif rebuilt != manifest:
+                differing = [k for k in set(rebuilt) | set(manifest)
+                             if rebuilt.get(k) != manifest.get(k)]
+                inconsistent.append(
+                    f"manifest_recompute_mismatch:{len(differing)}")
+            else:
+                proof_scope = "snapshot_recomputed"
+
+    # --- environment / live / demo-first gates ----------------
+    if expected_environment is not None \
+            and environment != expected_environment:
+        blocked.append(
+            f"environment_mismatch:expected_{expected_environment}")
+    if require_live and proof != "live_terminal":
+        blocked.append("require_live_not_met")
+    if proof != "live_terminal":
+        owed.append("host_live_capture_owed")
+
+    demo_required = proof == "live_terminal" \
+        and environment == "real" and not _demo_recursion
+    demo_satisfied = not demo_required
+    demo_scope = "not_required"
+    demo_gap_seconds = None
+    if demo_required:
+        demo_scope = "missing"
+        if demo_bundle is not None:
+            demo_manifest = demo_bundle.get("manifest") \
+                if isinstance(demo_bundle, dict) else None
+            demo_manifest = demo_manifest \
+                if isinstance(demo_manifest, dict) else {}
+            demo_captured = _parse_time(
+                demo_manifest.get("captured_at"))
+            # Chronology + gap-window freshness: the demo is
+            # re-verified as of its own freshness window, so a
+            # legit demo captured before the real bundle is not
+            # failed by the 900s expiry at verify time, while a
+            # demo after the real capture or older than the gap
+            # window blocks by name.
+            chronology_ok = True
+            if demo_captured is None or captured is None:
+                blocked.append("demo_chronology_unverifiable")
+                chronology_ok = False
+            else:
+                demo_gap_seconds = int(
+                    (captured - demo_captured).total_seconds())
+                if demo_gap_seconds < 0:
+                    blocked.append("demo_captured_after_real")
+                    chronology_ok = False
+                elif demo_gap_seconds > demo_max_gap_seconds:
+                    blocked.append("demo_too_old_before_real")
+                    chronology_ok = False
+                if (demo_captured - now).total_seconds() > 60:
+                    blocked.append("demo_captured_in_future")
+                    chronology_ok = False
+            # Binding: same exact symbol, same server/login
+            # identity hashes.  Absent fields block by name
+            # (tolerant of predecessor shape, never assumed).
+            demo_account = demo_manifest.get("account") \
+                if isinstance(demo_manifest.get("account"), dict) \
+                else {}
+            demo_terminal = demo_manifest.get("terminal") \
+                if isinstance(demo_manifest.get("terminal"), dict) \
+                else {}
+            demo_symbol = demo_manifest.get("symbol") \
+                if isinstance(demo_manifest.get("symbol"), dict) \
+                else {}
+            binding_ok = True
+            for field, demo_value, real_value in (
+                    ("symbol", demo_symbol.get("name"),
+                     manifest_symbol),
+                    ("server_hmac", demo_terminal.get("server_hmac"),
+                     terminal.get("server_hmac")),
+                    ("login_hmac", demo_account.get("login_hmac"),
+                     account.get("login_hmac"))):
+                if not isinstance(demo_value, str) \
+                        or not isinstance(real_value, str) \
+                        or (field != "symbol" and not (
+                            _HEX64.match(demo_value)
+                            and _HEX64.match(real_value))):
+                    blocked.append(
+                        f"demo_binding_field_absent:{field}")
+                    binding_ok = False
+                elif demo_value != real_value:
+                    if allow_demo_identity_change and field in (
+                            "server_hmac", "login_hmac"):
+                        owed.append(
+                            "demo_identity_change_declared:"
+                            f"{field}")
+                    else:
+                        blocked.append(
+                            f"demo_binding_mismatch:{field}")
+                        binding_ok = False
+            if demo_captured is not None:
+                demo_now = demo_captured + timedelta(seconds=min(
+                    MAX_AGE_SECONDS,
+                    max(0, int((now - demo_captured)
+                               .total_seconds()))))
+            else:
+                demo_now = now
+            demo_verdict = verify_bundle(
+                demo_bundle, now=demo_now,
+                identity_key=identity_key,
+                expected_environment="demo", require_live=True,
+                _demo_recursion=True)
+            if demo_verdict["status"] == "complete" \
+                    and demo_verdict["proof_level"] == "live_terminal" \
+                    and demo_verdict["environment"] == "demo" \
+                    and chronology_ok and binding_ok:
+                demo_satisfied = True
+                demo_scope = (
+                    "demo_bundle_reverified_"
+                    "identity_change_declared"
+                    if allow_demo_identity_change and any(
+                        f.startswith(
+                            "demo_identity_change_declared")
+                        for f in owed)
+                    else "demo_bundle_reverified_bound")
+                if demo_proof_hash is not None \
+                        and demo_proof_hash != demo_verdict["bundle_hash"]:
+                    demo_satisfied = False
+                    demo_scope = "demo_proof_hash_mismatch"
+                    blocked.append(
+                        "demo_proof_hash_mismatch_demo_bundle")
+            else:
+                if demo_verdict["status"] != "complete":
+                    blocked.append(
+                        "demo_bundle_not_complete_live_demo:"
+                        + demo_verdict["status"])
+                demo_scope = "demo_bundle_not_satisfying"
+        elif demo_proof_hash is not None:
+            # A random 64-hex string is not a demo.  Hash-only
+            # blocks (exit 3); it never satisfies demo-first.
+            demo_scope = "demo_proof_hash_only_blocked"
+            owed.append("demo_bundle_reverify_owed")
+            if isinstance(demo_proof_hash, str) \
+                    and _HEX64.match(demo_proof_hash):
+                blocked.append("demo_proof_hash_only_not_proof")
+            else:
+                blocked.append("demo_proof_hash_malformed")
+        else:
+            blocked.append("demo_first_proof_missing")
+    checks["demo_first"] = "pass" if demo_satisfied else "blocked"
+
+    inconsistent = _cap(inconsistent)
+    blocked = _cap(blocked)
+    if inconsistent:
+        status = "inconsistent"
+    elif blocked or proof not in ("live_terminal", "rehearsal"):
+        status = "blocked"
+        if proof not in ("live_terminal", "rehearsal") \
+                and not blocked:
+            blocked.append("proof_level_not_complete")
+            blocked = _cap(blocked)
+    else:
+        status = "complete"
+    bundle_hash = _hash({
+        "manifest_hash": manifest.get("manifest_hash")
+        if isinstance(manifest.get("manifest_hash"), str) else None,
+        "receipt_hash": receipt.get("receipt_hash")
+        if isinstance(receipt.get("receipt_hash"), str) else None,
+        "snapshot_hash": receipt.get("snapshot_hash")
+        if isinstance(receipt.get("snapshot_hash"), str)
+        and _HEX64.match(receipt["snapshot_hash"]) else None})
+    verdict = {
+        "schema": SCHEMA,
+        "status": status,
+        "ok": status == "complete"
+        and (not require_live or proof == "live_terminal"),
+        "require_live": require_live is True,
+        "proof_level": proof if isinstance(proof, str)
+        and proof in _PROOF_LEVELS else None,
+        "proof_scope": proof_scope,
+        "claim_scope":
+            "consistency_only_not_capture_authenticity",
+        "capture_authenticity_proven": False,
+        "source": source if isinstance(source, str)
+        and source in _SOURCES else None,
+        "environment": environment
+        if isinstance(environment, str)
+        and environment in _ENVIRONMENTS else None,
+        "symbol": manifest_symbol
+        if isinstance(manifest_symbol, str)
+        and _SYMBOL_RE.match(manifest_symbol) else None,
+        "captured_at": manifest.get("captured_at")
+        if captured is not None else None,
+        "age_seconds_at_verify": age_at_verify,
+        "manifest_hash": manifest.get("manifest_hash")
+        if isinstance(manifest.get("manifest_hash"), str)
+        and _HEX64.match(manifest["manifest_hash"]) else None,
+        "receipt_hash": receipt.get("receipt_hash")
+        if isinstance(receipt.get("receipt_hash"), str)
+        and _HEX64.match(receipt["receipt_hash"]) else None,
+        "snapshot_hash": receipt.get("snapshot_hash")
+        if isinstance(receipt.get("snapshot_hash"), str)
+        and _HEX64.match(receipt["snapshot_hash"]) else None,
+        "bundle_hash": bundle_hash,
+        "demo_first": {"required": demo_required,
+                       "satisfied": demo_satisfied,
+                       "scope": demo_scope,
+                       "gap_seconds": demo_gap_seconds,
+                       "max_gap_seconds": demo_max_gap_seconds},
+        "checks": [{"id": step["id"],
+                    "status": checks.get(step["id"], "blocked")}
+                   for step in runbook()["steps"]],
+        "findings": _cap(inconsistent + blocked),
+        "inconsistent_findings": inconsistent,
+        "blocked_findings": blocked,
+        "owed": _cap(owed),
+        "honesty_bound": "Consistency only: freshness, read-only "
+        "shape, demo-first ordering/binding and recomputation; "
+        "unkeyed hashes and self-declared source cannot prove "
+        "capture authenticity, and a rehashed forgery can be "
+        "complete. Live proof is the host run, demo first.",
+        "platform_scope": "input files opened O_NOFOLLOW where "
+        "supported (POSIX); elsewhere (Windows) a pre-open "
+        "symlink check applies and a narrow swap race remains",
+        "live_allowed": False,
+        "promotion_authorized": False,
+        "sent": False,
+        "external_send": False,
+        "deleted": False,
+    }
+    verdict["verdict_hash"] = _hash(verdict)
+    return verdict
