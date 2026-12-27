@@ -70,9 +70,10 @@ import re
 from datetime import datetime, timezone
 
 from goldenswing.execution.terminal_evidence import (
-    KEY_ID_RE, MAX_AGE_SECONDS, identity_key_bytes,
-    identity_key_id, verify_demo_key_rebind_proof,
-    verify_key_rebind_proof)
+    DEMO_REBIND_SCHEMA, DEMO_REBIND_SCHEMA_V2, KEY_ID_RE,
+    MAX_AGE_SECONDS, REBIND_SCHEMA, REBIND_SCHEMA_V2,
+    identity_key_bytes, identity_key_id, proof_adjacency,
+    verify_demo_key_rebind_proof, verify_key_rebind_proof)
 from goldenswing.execution.terminal_snapshot_runbook import (
     _bundle_hash_of, _demo_rebind_match, verify_bundle)
 
@@ -444,8 +445,9 @@ def _verify_all(bundles, *, identity_key, audit_now,
     # transition. Filter for the core verifier's cap.
     _demo_proofs = [
         p for p in (rebind_proofs or [])
-        if isinstance(p, dict) and p.get("schema") ==
-        "goldenswing-demo-identity-key-rebind/1"] or None
+        if isinstance(p, dict) and p.get("schema") in (
+            DEMO_REBIND_SCHEMA,
+            DEMO_REBIND_SCHEMA_V2)] or None
     _active_raw, _ = identity_key_bytes(identity_key) \
         if identity_key is not None else (None, None)
     _active_kid = identity_key_id(_active_raw) \
@@ -862,6 +864,15 @@ def _audit_index(index, records, audit_now):
                       "key_id"):
             if field == "key_id" and "key_id" not in entry:
                 continue  # legacy entry: unknown generation
+            if field == "status_at_capture" \
+                    and entry.get(field) == "blocked" \
+                    and expected[field] == "complete" \
+                    and record.get("demo_rebind_attested"):
+                # Index built before the demo rebind proof
+                # existed bakes blocked; audit with the
+                # proof re-verifies complete. The upgrade
+                # is proof-explained, never the reverse.
+                continue
             if entry.get(field) != expected[field]:
                 inconsistent.append(
                     f"index_entry_{entry.get('sequence')}"
@@ -1037,6 +1048,195 @@ def verified_index_entries(index, *, now=None):
     return entries
 
 
+def _adjacency_consumer_check(proof, index, *, now):
+    """None if the /2 proof's signed adjacency holds in
+    ``index``; else the named refusal. The consumer
+    re-derives adjacency from the presented index --
+    binding hash/head/entry_count, endpoint entries at
+    the signed sequences, and no intervening
+    transition-environment entry (capture window or
+    sequence), third generation, or generation-order
+    flap vs rebound_at. The index is unkeyed: omission
+    stays detectable only against an external anchor,
+    named owed by the caller, never claimed here."""
+    binding = proof_adjacency(proof)
+    if binding is None:
+        return "rebind_adjacency_binding_invalid"
+    if index is None:
+        return "rebind_adjacency_index_required_missing"
+    try:
+        entries = verified_index_entries(index, now=now)
+    except ValueError:
+        return "rebind_adjacency_index_unverifiable"
+    exact = index.get("index_hash") \
+        == binding["index_hash"] \
+        and index.get("head_entry_hash") \
+        == binding["head_entry_hash"] \
+        and index.get("entry_count") \
+        == binding["entry_count"]
+    # Append-only growth: a presented index whose first
+    # entry_count entries chain to the signed head is the
+    # mint index extended, not swapped -- the hash chain
+    # makes prefix identity exact. Prune/rebuild/relabel
+    # breaks the prefix and mismatches by name; re-mint
+    # against the rebuilt index (keys kept) is owed then.
+    prefix = len(entries) >= binding["entry_count"] \
+        and entries[binding["entry_count"] - 1][
+            "entry_hash"] == binding["head_entry_hash"]
+    if not exact and not prefix:
+        return "rebind_adjacency_index_mismatch"
+    demo = proof.get("schema") == DEMO_REBIND_SCHEMA_V2
+    old_entry = entries[binding["old_sequence"]]
+    new_entry = entries[binding["new_sequence"]]
+    for entry, side in ((old_entry, "old"),
+                        (new_entry, "new")):
+        env = ("demo" if side == "old" else "real") \
+            if demo else proof.get("environment")
+        if entry.get("bundle_hash") \
+                != proof.get(f"{side}_bundle_hash") \
+                or entry.get("key_id") \
+                != proof.get(f"{side}_key_id") \
+                or entry.get("environment") != env \
+                or entry.get("symbol") != proof.get("symbol") \
+                or entry.get("login_hmac") \
+                != proof.get(f"{side}_login_hmac") \
+                or entry.get("server_hmac") \
+                != proof.get(f"{side}_server_hmac") \
+                or entry.get("status_at_capture") \
+                == "inconsistent" \
+                or entry.get("proof_level") \
+                != "live_terminal" \
+                or entry.get("source") != "live_terminal" \
+                or not isinstance(
+                    entry.get("manifest_hash"), str) \
+                or not _HEX64.match(
+                    entry["manifest_hash"]) \
+                or not isinstance(
+                    entry.get("receipt_hash"), str) \
+                or not _HEX64.match(entry["receipt_hash"]):
+            return "rebind_adjacency_index_mismatch"
+    old_captured = _parse_time(old_entry.get("captured_at"))
+    new_captured = _parse_time(new_entry.get("captured_at"))
+    rebound = _parse_time(proof.get("rebound_at"))
+    if old_captured is None or new_captured is None \
+            or rebound is None \
+            or demo and not \
+            old_captured < rebound < new_captured \
+            or not demo and not \
+            old_captured <= rebound <= new_captured:
+        return "rebind_adjacency_index_mismatch"
+    envs = {"demo", "real"} if demo \
+        else {proof.get("environment")}
+    for entry in entries:
+        if entry["bundle_hash"] in (
+                proof["old_bundle_hash"],
+                proof["new_bundle_hash"]):
+            continue
+        captured = _parse_time(entry.get("captured_at"))
+        in_window = captured is not None \
+            and old_captured < captured < new_captured
+        if captured is None:
+            if entry.get("environment") in envs \
+                    or entry.get("environment") is None:
+                return "rebind_not_adjacent_in_index"
+            continue
+        if entry.get("environment") is None and in_window:
+            return "rebind_not_adjacent_in_index"
+        if entry.get("key_id") is None and (
+                in_window
+                or entry.get("environment") in envs):
+            return "rebind_not_adjacent_in_index"
+        if captured == rebound \
+                or entry.get("key_id") \
+                == proof["old_key_id"] \
+                and captured > rebound \
+                or entry.get("key_id") \
+                == proof["new_key_id"] \
+                and captured < rebound:
+            return "rebind_not_adjacent_in_index"
+        if in_window and entry.get("key_id") not in (
+                proof["old_key_id"], proof["new_key_id"],
+                None):
+            return "rebind_not_adjacent_in_index"
+        if entry.get("environment") not in envs:
+            continue
+        if in_window or captured in (
+                old_captured, new_captured) or \
+                binding["old_sequence"] \
+                < entry["sequence"] \
+                < binding["new_sequence"]:
+            return "rebind_not_adjacent_in_index"
+    return None
+
+
+def gate_rebind_proofs(rebind_proofs, index, identity_keys,
+                       *, now):
+    """(gated_proofs, blocked, owed, notes).
+
+    Consumer-checked adjacency, shared by every layer
+    that judges a transition (archive, continuity,
+    retention): a verified /2 proof is kept only when
+    its signed adjacency re-derives from the presented
+    matching index; otherwise it is excluded and blocks
+    by name, never downgraded to /1. Verified /1 proofs
+    block by name (no permanent opt-out). Unverified
+    proofs pass through untouched -- they cover nothing
+    anywhere and existing applicability findings judge
+    them."""
+    blocked, owed, notes = [], [], []
+    if not isinstance(rebind_proofs, (list, tuple)):
+        return rebind_proofs, blocked, owed, notes
+    if not isinstance(identity_keys, dict):
+        # A /2 claim with no key map to verify it against
+        # is never silently ignored.
+        kept = []
+        for proof in rebind_proofs:
+            if isinstance(proof, dict) \
+                    and proof.get("schema") in (
+                        REBIND_SCHEMA_V2,
+                        DEMO_REBIND_SCHEMA_V2):
+                blocked.append(
+                    "rebind_adjacency_identity_keys_required")
+                owed.append("matching_archive_index_owed")
+            else:
+                kept.append(proof)
+        return kept, blocked, owed, notes
+    gated = []
+    for proof in rebind_proofs:
+        if not isinstance(proof, dict) or not (
+                verify_key_rebind_proof(proof, identity_keys)
+                or verify_demo_key_rebind_proof(
+                    proof, identity_keys)):
+            gated.append(proof)
+            continue
+        if proof.get("schema") in (
+                REBIND_SCHEMA, DEMO_REBIND_SCHEMA):
+            # /1 carries no adjacency claim and minting
+            # one stays possible without an index, so
+            # owed-only would be a permanent opt-out from
+            # consumer-checked adjacency. Fail-closed at
+            # the consumer (v1-identity / legacy-receipt
+            # precedent): excluded, blocked by name,
+            # re-mint /2 against the kept index owed.
+            # Per-proof HMAC verification and retired-
+            # generation expiry still judge /1 honestly.
+            blocked.append(
+                "rebind_adjacency_unbound_not_actionable")
+            owed.append("rebind_adjacency_remint_owed")
+            continue
+        refusal = _adjacency_consumer_check(
+            proof, index, now=now)
+        if refusal is None:
+            notes.append(
+                "rebind_adjacency_consumer_checked")
+            owed.append("external_index_anchor_owed")
+            gated.append(proof)
+        else:
+            blocked.append(refusal)
+            owed.append("matching_archive_index_owed")
+    return gated, blocked, owed, notes
+
+
 def audit_archive(bundles, *, index=None, now=None,
                   identity_key=None, identity_keys=None,
                   rebind_proofs=None, expected_symbol=None,
@@ -1087,6 +1287,13 @@ def audit_archive(bundles, *, index=None, now=None,
         blocked.append("bundle_paths_not_parallel_to_bundles")
         bundle_paths = None
 
+    _all_rebind_proofs = rebind_proofs
+    rebind_proofs, _gate_blocked, _gate_owed, \
+        _gate_notes = gate_rebind_proofs(
+            rebind_proofs, index, identity_keys, now=now)
+    blocked += _gate_blocked
+    owed += _gate_owed
+    notes += _gate_notes
     records = _verify_all(
         bundles, identity_key=identity_key,
         identity_keys=identity_keys,
@@ -1442,9 +1649,12 @@ def audit_archive(bundles, *, index=None, now=None,
     # retires its old generation at rebound_at. Old-gen
     # bundles captured after that are fresh mints under a
     # retired key, never complete rotation evidence.
-    if isinstance(rebind_proofs, (list, tuple)) \
+    # Expiry judges the dual-signed rebound_at itself,
+    # independent of adjacency gating: a /2 excluded for
+    # index mismatch still retires its old generation.
+    if isinstance(_all_rebind_proofs, (list, tuple)) \
             and isinstance(identity_keys, dict):
-        for proof in rebind_proofs:
+        for proof in _all_rebind_proofs:
             if not isinstance(proof, dict) or not (
                     verify_key_rebind_proof(
                         proof, identity_keys)

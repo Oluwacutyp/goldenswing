@@ -301,6 +301,7 @@ def main(argv=None) -> int:
             f"scope={scope} "
             f"adjacency_anchor="
             f"{'expected' if args.expected_index_hash else 'unanchored'}"
+            + " adjacency_signed_in_proof=true"
             + ("" if args.expected_index_hash
                else " external_index_anchor_owed"))
     else:

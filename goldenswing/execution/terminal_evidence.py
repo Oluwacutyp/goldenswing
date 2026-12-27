@@ -243,6 +243,13 @@ def identity_key_map(active_key, *previous_keys):
 
 
 REBIND_SCHEMA = "goldenswing-identity-key-rebind/1"
+# /2 additionally dual-signs the archive adjacency the
+# mint was checked against (index_hash/head/sequences/
+# entry_count), so the archive audit -- the consumer --
+# can require the matching index instead of trusting a
+# mint-time stderr line. /1 carries no adjacency claim:
+# archive-blocked by name, never adjacency-proven.
+REBIND_SCHEMA_V2 = "goldenswing-identity-key-rebind/2"
 _REBIND_FIELDS = {
     "schema", "old_key_id", "new_key_id", "environment",
     "symbol", "old_login_hmac", "old_server_hmac",
@@ -250,11 +257,50 @@ _REBIND_FIELDS = {
     "new_bundle_hash", "rebound_at", "claim_scope",
     "capture_authenticity_proven", "live_allowed",
     "promotion_authorized", "hmac_old", "hmac_new"}
+_REBIND_FIELDS_V2 = _REBIND_FIELDS | {"adjacency"}
+_ADJACENCY_FIELDS = {
+    "index_hash", "head_entry_hash", "old_sequence",
+    "new_sequence", "entry_count"}
+
+
+def valid_adjacency_binding(value) -> bool:
+    """Exact shape of a signed adjacency binding."""
+    if not isinstance(value, dict) \
+            or set(value) != _ADJACENCY_FIELDS:
+        return False
+    hex64 = re.compile(r"[0-9a-f]{64}\Z")
+    seqs = (value.get("old_sequence"),
+            value.get("new_sequence"),
+            value.get("entry_count"))
+    return isinstance(value.get("index_hash"), str) \
+        and bool(hex64.match(value["index_hash"])) \
+        and isinstance(value.get("head_entry_hash"), str) \
+        and bool(hex64.match(value["head_entry_hash"])) \
+        and all(isinstance(v, int)
+                and not isinstance(v, bool) for v in seqs) \
+        and 0 <= seqs[0] < seqs[1] < seqs[2] <= 1000
+
+
+def proof_adjacency(proof):
+    """Signed adjacency binding of a /2 proof, else None.
+
+    Shape only -- callers must still verify the proof
+    HMACs; an unverified adjacency dict is decoration."""
+    if isinstance(proof, dict) \
+            and proof.get("schema") in (
+                REBIND_SCHEMA_V2, DEMO_REBIND_SCHEMA_V2) \
+            and valid_adjacency_binding(
+                proof.get("adjacency")):
+        return proof["adjacency"]
+    return None
 
 
 def _rebind_hmac(raw, side, body):
+    version = "v2" if body.get("schema") == \
+        REBIND_SCHEMA_V2 else "v1"
     return hmac.new(
-        raw, f"gs-identity-key-rebind-v1:{side}:".encode()
+        raw,
+        f"gs-identity-key-rebind-{version}:{side}:".encode()
         + _canonical(body).encode(),
         hashlib.sha256).hexdigest()
 
@@ -263,7 +309,8 @@ def make_key_rebind_proof(*, old_key, new_key, environment,
                           symbol, old_login_hmac,
                           old_server_hmac, new_login_hmac,
                           new_server_hmac, old_bundle_hash,
-                          new_bundle_hash, rebound_at):
+                          new_bundle_hash, rebound_at,
+                          adjacency=None):
     """Dual-signed rotation attestation (operator-held keys).
 
     Proves one operator held both keys and attests the
@@ -284,12 +331,15 @@ def make_key_rebind_proof(*, old_key, new_key, environment,
             or len(symbol) > 32 \
             or not isinstance(rebound_at, str) \
             or _parse_time(rebound_at) is None \
+            or adjacency is not None \
+            and not valid_adjacency_binding(adjacency) \
             or any(not isinstance(h, str)
                    or not re.fullmatch(r"[0-9a-f]{64}", h)
                    for h in hexes):
         raise ValueError("rebind_fields_invalid")
     body = {
-        "schema": REBIND_SCHEMA,
+        "schema": REBIND_SCHEMA_V2 if adjacency is not None
+        else REBIND_SCHEMA,
         "old_key_id": identity_key_id(old_raw),
         "new_key_id": identity_key_id(new_raw),
         "environment": environment, "symbol": symbol,
@@ -305,6 +355,8 @@ def make_key_rebind_proof(*, old_key, new_key, environment,
             "not_capture_authenticity",
         "capture_authenticity_proven": False,
         "live_allowed": False, "promotion_authorized": False}
+    if adjacency is not None:
+        body["adjacency"] = dict(adjacency)
     _hmac_old = _rebind_hmac(old_raw, "old", body)
     _hmac_new = _rebind_hmac(new_raw, "new", body)
     body["hmac_old"] = _hmac_old
@@ -319,8 +371,15 @@ def verify_key_rebind_proof(proof, key_map) -> bool:
     replay under other labels, or any extra/missing field
     refuses."""
     if not isinstance(proof, dict) \
-            or set(proof) != _REBIND_FIELDS \
-            or proof.get("schema") != REBIND_SCHEMA \
+            or proof.get("schema") not in (
+                REBIND_SCHEMA, REBIND_SCHEMA_V2) \
+            or set(proof) != (
+                _REBIND_FIELDS_V2
+                if proof.get("schema") == REBIND_SCHEMA_V2
+                else _REBIND_FIELDS) \
+            or proof.get("schema") == REBIND_SCHEMA_V2 \
+            and not valid_adjacency_binding(
+                proof.get("adjacency")) \
             or proof.get("capture_authenticity_proven") is not False \
             or proof.get("live_allowed") is not False \
             or proof.get("promotion_authorized") is not False \
@@ -385,6 +444,8 @@ def verify_key_rebind_proof(proof, key_map) -> bool:
 # and never substitutes for re-capturing the demo under
 # the active generation for archive current-evidence.
 DEMO_REBIND_SCHEMA = "goldenswing-demo-identity-key-rebind/1"
+DEMO_REBIND_SCHEMA_V2 = \
+    "goldenswing-demo-identity-key-rebind/2"
 _DEMO_REBIND_FIELDS = {
     "schema", "old_key_id", "new_key_id",
     "old_environment", "new_environment", "symbol",
@@ -393,22 +454,27 @@ _DEMO_REBIND_FIELDS = {
     "new_bundle_hash", "rebound_at", "claim_scope",
     "capture_authenticity_proven", "live_allowed",
     "promotion_authorized", "hmac_old", "hmac_new"}
+_DEMO_REBIND_FIELDS_V2 = _DEMO_REBIND_FIELDS | {"adjacency"}
 _DEMO_REBIND_CLAIM_SCOPE = (
     "operator_attested_demo_first_rotation_"
     "consistency_only_not_capture_authenticity")
 
 
 def _demo_rebind_hmac(raw, side, body):
+    version = "v2" if body.get("schema") == \
+        DEMO_REBIND_SCHEMA_V2 else "v1"
     return hmac.new(
-        raw, f"gs-demo-identity-key-rebind-v1:{side}:".encode()
-        + _canonical(body).encode(),
+        raw,
+        f"gs-demo-identity-key-rebind-{version}:{side}:"
+        .encode() + _canonical(body).encode(),
         hashlib.sha256).hexdigest()
 
 
 def make_demo_key_rebind_proof(
         *, old_key, new_key, symbol, old_login_hmac,
         old_server_hmac, new_login_hmac, new_server_hmac,
-        old_bundle_hash, new_bundle_hash, rebound_at):
+        old_bundle_hash, new_bundle_hash, rebound_at,
+        adjacency=None):
     """Dual-signed demo(old gen) -> real(new gen) attestation.
 
     ``old_bundle_hash`` is the demo bundle hash and
@@ -429,13 +495,16 @@ def make_demo_key_rebind_proof(
             or len(symbol) > 32 \
             or not isinstance(rebound_at, str) \
             or _parse_time(rebound_at) is None \
+            or adjacency is not None \
+            and not valid_adjacency_binding(adjacency) \
             or old_bundle_hash == new_bundle_hash \
             or any(not isinstance(h, str)
                    or not re.fullmatch(r"[0-9a-f]{64}", h)
                    for h in hexes):
         raise ValueError("demo_rebind_fields_invalid")
     body = {
-        "schema": DEMO_REBIND_SCHEMA,
+        "schema": DEMO_REBIND_SCHEMA_V2
+        if adjacency is not None else DEMO_REBIND_SCHEMA,
         "old_key_id": identity_key_id(old_raw),
         "new_key_id": identity_key_id(new_raw),
         "old_environment": "demo",
@@ -451,6 +520,8 @@ def make_demo_key_rebind_proof(
         "claim_scope": _DEMO_REBIND_CLAIM_SCOPE,
         "capture_authenticity_proven": False,
         "live_allowed": False, "promotion_authorized": False}
+    if adjacency is not None:
+        body["adjacency"] = dict(adjacency)
     _hmac_old = _demo_rebind_hmac(old_raw, "old", body)
     _hmac_new = _demo_rebind_hmac(new_raw, "new", body)
     body["hmac_old"] = _hmac_old
@@ -466,8 +537,16 @@ def verify_demo_key_rebind_proof(proof, key_map) -> bool:
     signed fields refuse, labels select keys and the HMACs
     are the authority."""
     if not isinstance(proof, dict) \
-            or set(proof) != _DEMO_REBIND_FIELDS \
-            or proof.get("schema") != DEMO_REBIND_SCHEMA \
+            or proof.get("schema") not in (
+                DEMO_REBIND_SCHEMA, DEMO_REBIND_SCHEMA_V2) \
+            or set(proof) != (
+                _DEMO_REBIND_FIELDS_V2
+                if proof.get("schema")
+                == DEMO_REBIND_SCHEMA_V2
+                else _DEMO_REBIND_FIELDS) \
+            or proof.get("schema") == DEMO_REBIND_SCHEMA_V2 \
+            and not valid_adjacency_binding(
+                proof.get("adjacency")) \
             or proof.get("old_environment") != "demo" \
             or proof.get("new_environment") != "real" \
             or proof.get("capture_authenticity_proven") is not False \

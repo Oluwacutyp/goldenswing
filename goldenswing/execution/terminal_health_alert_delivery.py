@@ -228,6 +228,16 @@ ROTATION_FINDING_CLASSES = (
      "unbound",
      "receipt_legacy_policy_allow_demo_identity_change_"
      "unbound"),
+    ("rebind_adjacency_index_required_missing",
+     "rebind_adjacency_index_required_missing"),
+    ("rebind_adjacency_index_mismatch",
+     "rebind_adjacency_index_mismatch"),
+    ("rebind_adjacency_index_unverifiable",
+     "rebind_adjacency_index_unverifiable"),
+    ("rebind_adjacency_identity_keys_required",
+     "rebind_adjacency_identity_keys_required"),
+    ("rebind_not_adjacent_in_index",
+     "rebind_not_adjacent_in_index"),
 )
 # Closed suffix grammar after a rotation prefix: env /
 # entry location / field names only. Arbitrary suffix

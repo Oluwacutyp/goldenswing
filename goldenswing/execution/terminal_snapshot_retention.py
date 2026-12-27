@@ -66,7 +66,7 @@ from datetime import datetime, timezone
 
 from goldenswing.execution.terminal_snapshot_archive import (
     MAX_ARCHIVE_BUNDLES, MAX_DEMO_AGE_SECONDS, _scan_index,
-    _verify_all, audit_archive)
+    _verify_all, audit_archive, gate_rebind_proofs)
 
 SCHEMA = "goldenswing-terminal-snapshot-retention-plan/1"
 VERIFY_SCHEMA = "goldenswing-terminal-snapshot-retention-verify/1"
@@ -275,6 +275,11 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
     record_paths = list(bundle_paths) if isinstance(
         bundle_paths, (list, tuple)) \
         and len(bundle_paths) == len(bundles) else None
+    rebind_proofs, _gate_blocked, _gate_owed, _gate_notes \
+        = gate_rebind_proofs(
+            rebind_proofs, index, identity_keys, now=now)
+    blocked += _gate_blocked
+    owed += _gate_owed
     audit = audit_archive(
         bundles, index=index, now=now,
         identity_key=identity_key, identity_keys=identity_keys,

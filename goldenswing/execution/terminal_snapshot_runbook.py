@@ -1486,6 +1486,16 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                         "demo_rebind_operator_attested")
                     owed.append(
                         "active_generation_demo_capture_owed")
+                    if _proof.get("schema") == (
+                            "goldenswing-demo-identity-"
+                            "key-rebind/2"):
+                        # Single-bundle verify cannot
+                        # consumer-check the signed
+                        # adjacency; the archive audit
+                        # against the matching index can.
+                        owed.append(
+                            "rebind_adjacency_"
+                            "matching_index_owed")
                 else:
                     blocked.append(
                         "demo_binding_key_generation_mismatch")

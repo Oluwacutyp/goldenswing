@@ -87,7 +87,8 @@ from goldenswing.execution.terminal_retention_audit import (
     SCHEMA as AUDIT_SCHEMA, verify_retention_audit)
 from goldenswing.execution.terminal_snapshot_archive import (
     MAX_ARCHIVE_BUNDLES, _scan_index, _symbol_base,
-    _verify_all, audit_archive, rebind_covers)
+    _verify_all, audit_archive, gate_rebind_proofs,
+    rebind_covers)
 from goldenswing.execution.terminal_snapshot_retention import (
     SCHEMA as PLAN_SCHEMA, verify_retention_plan)
 
@@ -407,6 +408,15 @@ def monitor_continuity(bundles, *, index=None,
                 f"{len(before_bundles)}>{MAX_ARCHIVE_BUNDLES}")
             before_bundles = before_bundles[:MAX_ARCHIVE_BUNDLES]
 
+    # /2 adjacency proofs judge only against the matching
+    # presented index, here and in the archive audit below.
+    _all_rebind_proofs = rebind_proofs
+    rebind_proofs, _gate_blocked, _gate_owed, _gate_notes \
+        = gate_rebind_proofs(
+            rebind_proofs, index, identity_keys, now=now)
+    blocked += _gate_blocked
+    owed += _gate_owed
+    warnings += _gate_notes
     records = _verify_all(
         bundles, identity_key=identity_key,
         identity_keys=identity_keys,
@@ -573,7 +583,7 @@ def monitor_continuity(bundles, *, index=None,
                     current_index=effective_audit_index, now=now,
                     identity_key=identity_key,
                     identity_keys=identity_keys,
-                    rebind_proofs=rebind_proofs,
+                    rebind_proofs=_all_rebind_proofs,
                     before_bundle_paths=before_bundle_paths,
                     current_bundle_paths=audit_time_paths
                     if bundle_paths is not None else None)
@@ -623,7 +633,9 @@ def monitor_continuity(bundles, *, index=None,
         before_records = _verify_all(
             before_bundles, identity_key=identity_key,
             identity_keys=identity_keys,
-            rebind_proofs=rebind_proofs,
+            rebind_proofs=gate_rebind_proofs(
+                _all_rebind_proofs, before_index,
+                identity_keys, now=now)[0],
             audit_now=now,
             allow_demo_identity_change=policy[
                 "allow_demo_identity_change"],

@@ -154,14 +154,16 @@ def test_mint_same_env_derives_and_covers():
     assert proof["live_allowed"] is False
     assert verify_key_rebind_proof(
         proof, identity_key_map(NEW, OLD))
-    # The minted proof covers the exact archive transition.
+    # /1 carries no adjacency: archive consumer blocks it
+    # by name (no permanent opt-out), re-mint /2 owed.
     verdict = audit_archive(
         [demo_old, demo_new],
         now=NOW + timedelta(hours=3), identity_key=NEW,
         identity_keys=identity_key_map(NEW, OLD),
         rebind_proofs=[proof])
-    assert "identity_key_generation_changed_in_archive:demo" \
-        not in verdict["findings"], verdict["findings"]
+    assert "rebind_adjacency_unbound_not_actionable" in \
+        verdict["blocked_findings"]
+    assert "rebind_adjacency_remint_owed" in verdict["owed"]
 
 
 def test_mint_same_env_rebound_endpoint_covers():
@@ -552,3 +554,117 @@ def test_mint_adjacency_breaker_guards():
             demo_old, demo_new, old_key=OLD, new_key=NEW,
             rebound_at=mid, archive_index=_rehash(index),
             now=NOW + timedelta(hours=5))
+
+
+def test_consumer_checked_adjacency_audit():
+    demo_old, demo_new, real_new = bundles()
+    mid = (NOW + timedelta(minutes=30)).isoformat()
+    index = _index([demo_old, demo_new])
+    proof = mint_rebind_proof(
+        demo_old, demo_new, old_key=OLD, new_key=NEW,
+        rebound_at=mid, archive_index=index,
+        now=NOW + timedelta(hours=5))
+    # /2 dual-signs the adjacency binding itself.
+    assert proof["schema"] == \
+        "goldenswing-identity-key-rebind/2"
+    assert proof["adjacency"] == {
+        "index_hash": index["index_hash"],
+        "head_entry_hash": index["head_entry_hash"],
+        "old_sequence": 0, "new_sequence": 1,
+        "entry_count": 2}
+    assert verify_key_rebind_proof(
+        proof, identity_key_map(NEW, OLD))
+    tampered = copy.deepcopy(proof)
+    tampered["adjacency"]["new_sequence"] = 0
+    assert not verify_key_rebind_proof(
+        tampered, identity_key_map(NEW, OLD))
+    stripped = {k: v for k, v in proof.items()
+                if k != "adjacency"}
+    assert not verify_key_rebind_proof(
+        stripped, identity_key_map(NEW, OLD))
+    audit_kw = dict(
+        now=NOW + timedelta(hours=6), identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[proof])
+    # Matching index: consumer re-derives adjacency.
+    verdict = audit_archive(
+        [demo_old, demo_new], index=index, **audit_kw)
+    assert verdict["status"] == "complete", verdict
+    assert "rebind_adjacency_consumer_checked" in \
+        verdict["notes"]
+    assert "external_index_anchor_owed" in verdict["owed"]
+    assert verdict["live_allowed"] is False
+    # No index: /2 never downgrades to /1 cover.
+    verdict = audit_archive([demo_old, demo_new], **audit_kw)
+    assert verdict["status"] == "blocked"
+    assert "rebind_adjacency_index_required_missing" in \
+        verdict["blocked_findings"]
+    assert "identity_key_generation_changed_in_archive:demo" \
+        in verdict["blocked_findings"]
+    assert "matching_archive_index_owed" in verdict["owed"]
+    # Append-only growth: presented index extends the
+    # signed prefix chain, adjacency still consumer-held.
+    rebuilt = _index([demo_old, demo_new, real_new])
+    verdict = audit_archive(
+        [demo_old, demo_new, real_new], index=rebuilt,
+        allow_demo_identity_change=True, **audit_kw)
+    assert "rebind_adjacency_consumer_checked" in \
+        verdict["notes"], verdict
+    # Swapped prefix (different kept history): mismatch.
+    swapped = _index([demo_old,
+                      forged(NOW + timedelta(minutes=30), 0, OLD),
+                      demo_new])
+    verdict = audit_archive(
+        [demo_old, demo_new], index=swapped, **audit_kw)
+    assert "rebind_adjacency_index_mismatch" in \
+        verdict["blocked_findings"]
+    # /1 blocks at the consumer, never adjacency-claimed.
+    proof1 = mint_rebind_proof(
+        demo_old, demo_new, old_key=OLD, new_key=NEW,
+        rebound_at=mid)
+    verdict = audit_archive(
+        [demo_old, demo_new], index=index,
+        now=NOW + timedelta(hours=6), identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[proof1])
+    assert verdict["status"] == "blocked"
+    assert "rebind_adjacency_unbound_not_actionable" in \
+        verdict["blocked_findings"]
+    assert "rebind_adjacency_remint_owed" in verdict["owed"]
+    assert "rebind_adjacency_consumer_checked" not in \
+        verdict["notes"]
+
+
+def test_consumer_checked_demo_adjacency_audit():
+    demo_old, _, real_new = bundles()
+    demo_recap = forged(NOW + timedelta(hours=3), 0, NEW)
+    index = _index([demo_old, real_new, demo_recap])
+    demo_proof = mint_rebind_proof(
+        demo_old, real_new, old_key=OLD, new_key=NEW,
+        rebound_at=(NOW + timedelta(hours=1)).isoformat(),
+        demo=True, archive_index=index,
+        now=NOW + timedelta(hours=5))
+    assert demo_proof["schema"] == \
+        "goldenswing-demo-identity-key-rebind/2"
+    assert demo_proof["adjacency"]["old_sequence"] == 0
+    assert demo_proof["adjacency"]["new_sequence"] == 1
+    recap_proof = mint_rebind_proof(
+        demo_old, demo_recap, old_key=OLD, new_key=NEW,
+        rebound_at=(NOW + timedelta(hours=3)).isoformat(),
+        now=NOW + timedelta(hours=5))
+    audit_kw = dict(
+        now=NOW + timedelta(hours=6), identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[demo_proof, recap_proof],
+        allow_demo_identity_change=True)
+    verdict = audit_archive(
+        [demo_old, real_new, demo_recap], index=index,
+        **audit_kw)
+    assert "rebind_adjacency_consumer_checked" in \
+        verdict["notes"], verdict
+    assert "rebind_adjacency_index_required_missing" not in \
+        verdict["blocked_findings"]
+    verdict = audit_archive(
+        [demo_old, real_new, demo_recap], **audit_kw)
+    assert "rebind_adjacency_index_required_missing" in \
+        verdict["blocked_findings"]

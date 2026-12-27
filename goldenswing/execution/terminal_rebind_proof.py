@@ -267,7 +267,15 @@ def _check_adjacency(index, old, new, *, demo, rebound,
         if between_seq:
             raise ValueError(
                 "rebind_adjacency_sequence_disorder")
-    return index["index_hash"]
+    # Signed into the /2 proof body: the audit consumer
+    # requires this exact index (hash/head/sequences),
+    # so adjacency stops being a mint-time stderr claim.
+    return {
+        "index_hash": index["index_hash"],
+        "head_entry_hash": index["head_entry_hash"],
+        "old_sequence": sides["old"]["sequence"],
+        "new_sequence": sides["new"]["sequence"],
+        "entry_count": index["entry_count"]}
 
 
 def mint_rebind_proof(old_bundle, new_bundle, *, old_key,
@@ -283,8 +291,12 @@ def mint_rebind_proof(old_bundle, new_bundle, *, old_key,
     strictly between the captures. With ``archive_index``
     the two bundles must additionally be consecutive in
     that index for this transition (see
-    ``_check_adjacency``); ``expected_index_hash`` anchors
-    the index externally and requires ``archive_index``.
+    ``_check_adjacency``) and the proof is the /2 schema
+    dual-signing that adjacency binding (index_hash/head/
+    sequences/entry_count) for the audit consumer;
+    ``expected_index_hash`` anchors the index externally
+    and requires ``archive_index``. Without an index the
+    /1 schema mints and adjacency stays unproven/owed.
     """
     old = _side(old_bundle, "old", old_key)
     new = _side(new_bundle, "new", new_key)
@@ -334,8 +346,9 @@ def mint_rebind_proof(old_bundle, new_bundle, *, old_key,
             and archive_index is None:
         raise ValueError(
             "expected_index_hash_requires_archive_index")
+    adjacency = None
     if archive_index is not None:
-        _check_adjacency(
+        adjacency = _check_adjacency(
             archive_index, old, new, demo=demo,
             rebound=rebound,
             expected_index_hash=expected_index_hash,
@@ -349,7 +362,8 @@ def mint_rebind_proof(old_bundle, new_bundle, *, old_key,
         new_server_hmac=new["server_hmac"],
         old_bundle_hash=old["bundle_hash"],
         new_bundle_hash=new["bundle_hash"],
-        rebound_at=rebound.isoformat())
+        rebound_at=rebound.isoformat(),
+        adjacency=adjacency)
     if demo:
         proof = make_demo_key_rebind_proof(**fields)
         verify = verify_demo_key_rebind_proof

@@ -115,13 +115,32 @@ unkeyed, so adjacency is relative to the presented index;
 `--expected-index-hash` (the externally anchored hash)
 makes an omitted bundle detectable, and the mint names
 `adjacency_in_supplied_index=<index_hash>` plus
-`adjacency_anchor=expected|unanchored` on stderr; the
-proof JSON itself carries no adjacency binding, so an
-adjacency-checked mint is a mint-time operator guard,
-not a consumer-verified claim. Without
-`--archive-index` the mint still names
-`adjacency_not_proven`; the archive audit judges coverage
-either way. Rebuilding the index after adding
+`adjacency_anchor=expected|unanchored` on stderr, and
+the proof itself is the `/2` schema dual-signing the
+adjacency binding (`index_hash`, `head_entry_hash`,
+old/new sequences, `entry_count`). The archive audit
+is the consumer: a `/2` proof covers only against the
+matching presented index, with adjacency re-derived
+from it (`rebind_adjacency_consumer_checked`); an
+append-only grown index whose first `entry_count`
+entries chain to the signed head is the same kept
+history extended and still matches, while prune/
+rebuild/relabel breaks the prefix. Absent
+or rebuilt/swapped index blocks
+`rebind_adjacency_index_required_missing` /
+`rebind_adjacency_index_mismatch` and the proof is
+excluded, never downgraded; re-mint against the
+rebuilt index (both keys kept) is owed after a prune.
+Continuity/retention gate the same way. Without `--archive-index` the mint is
+the `/1` schema and still names `adjacency_not_proven`;
+a verified `/1` proof blocks at the archive consumer
+(`rebind_adjacency_unbound_not_actionable`,
+`rebind_adjacency_remint_owed`) -- owed-only would be a
+permanent opt-out from consumer-checked adjacency.
+Per-proof HMAC verification and retired-generation
+expiry still judge `/1` honestly.
+The index stays unkeyed: omission is detectable only
+against the external anchor, owed by name. Rebuilding the index after adding
 the recap uses `--rebuild-index --index <old> --out <new>`
 on this script: dropped/changed entries refuse unless
 `--allow-entry-drop`/`--allow-entry-change` is declared,

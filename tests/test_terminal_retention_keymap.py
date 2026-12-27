@@ -148,12 +148,30 @@ def _bundle_hash(bundle):
         "snapshot_hash": bundle["receipt"]["snapshot_hash"]})
 
 
+def _adjacency_for(archive, old, new, created_hours=3):
+    index = build_archive_index(
+        archive, created_at=NOW + timedelta(
+            hours=created_hours),
+        identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD))
+    seq = {e["bundle_hash"]: e["sequence"]
+           for e in index["entries"]}
+    return index, {
+        "index_hash": index["index_hash"],
+        "head_entry_hash": index["head_entry_hash"],
+        "old_sequence": seq[_bundle_hash(old)],
+        "new_sequence": seq[_bundle_hash(new)],
+        "entry_count": index["entry_count"]}
+
+
 def rotated_archive():
     demo = _fix_receipt_hmac(forged(NOW, 0, OLD), OLD)
     demo_new = _fix_receipt_hmac(
         forged(NOW + timedelta(hours=1), 0, NEW), NEW)
     real = _fix_receipt_hmac(
         forged(NOW + timedelta(hours=2), 2, NEW), NEW)
+    _, adjacency = _adjacency_for(
+        [demo, demo_new, real], demo, demo_new)
     proof = make_key_rebind_proof(
         old_key=OLD, new_key=NEW, environment="demo",
         symbol="XAUUSD",
@@ -163,14 +181,18 @@ def rotated_archive():
         new_server_hmac=demo_new["manifest"]["terminal"]["server_hmac"],
         old_bundle_hash=_bundle_hash(demo),
         new_bundle_hash=_bundle_hash(demo_new),
-        rebound_at=NOW.isoformat())
+        rebound_at=NOW.isoformat(), adjacency=adjacency)
     # Old demo -> new demo is a generation transition
     # within demo (rebind-covered); real binds to the
     # fresh new-generation demo.
     return [demo, demo_new, real], proof
 
 
-def demo_rebind_proof(demo, real, rebound_at=None):
+def demo_rebind_proof(demo, real, rebound_at=None,
+                      archive=None):
+    adjacency = None
+    if archive is not None:
+        _, adjacency = _adjacency_for(archive, demo, real)
     return make_demo_key_rebind_proof(
         old_key=OLD, new_key=NEW, symbol="XAUUSD",
         old_login_hmac=demo["manifest"]["account"]["login_hmac"],
@@ -182,7 +204,8 @@ def demo_rebind_proof(demo, real, rebound_at=None):
         old_bundle_hash=_bundle_hash(demo),
         new_bundle_hash=_bundle_hash(real),
         rebound_at=(rebound_at or
-                    NOW + timedelta(minutes=30)).isoformat())
+                    NOW + timedelta(minutes=30)).isoformat(),
+        adjacency=adjacency)
 
 
 def test_keyless_archive_blocked_never_complete():
@@ -779,9 +802,13 @@ def test_demo_old_real_new_core_rebind_acceptance():
 def test_demo_old_real_new_archive_still_owes_recapture():
     bundles, _ = rotated_archive()
     demo_old, _, real_new = bundles
-    proof = demo_rebind_proof(demo_old, real_new)
+    proof = demo_rebind_proof(
+        demo_old, real_new, archive=[demo_old, real_new])
+    index, _ = _adjacency_for(
+        [demo_old, real_new], demo_old, real_new)
     verdict = audit_archive(
-        [demo_old, real_new], now=NOW + timedelta(hours=3),
+        [demo_old, real_new], index=index,
+        now=NOW + timedelta(hours=3),
         identity_key=NEW,
         identity_keys=identity_key_map(NEW, OLD),
         rebind_proofs=[proof],
@@ -1485,7 +1512,10 @@ def test_demo_rebind_retired_expiry_and_continuity_policy():
         monitor_continuity, normalize_continuity_policy)
     bundles, _ = rotated_archive()
     demo_old, _, real_new = bundles
-    proof = demo_rebind_proof(demo_old, real_new)
+    proof = demo_rebind_proof(
+        demo_old, real_new, archive=[demo_old, real_new])
+    index, _ = _adjacency_for(
+        [demo_old, real_new], demo_old, real_new)
     key_map = identity_key_map(NEW, OLD)
     # A fresh old-generation demo captured after the demo
     # rebind's rebound_at is a retired-key mint: blocked.
@@ -1506,7 +1536,8 @@ def test_demo_rebind_retired_expiry_and_continuity_policy():
     assert normalize_continuity_policy({})[
         "allow_demo_identity_change"] is False
     declared = monitor_continuity(
-        [demo_old, real_new], now=NOW + timedelta(hours=3),
+        [demo_old, real_new], index=index,
+        now=NOW + timedelta(hours=3),
         policy={"allow_demo_identity_change": True,
                 "require_index": False},
         identity_key=NEW, identity_keys=key_map,
@@ -1515,7 +1546,8 @@ def test_demo_rebind_retired_expiry_and_continuity_policy():
                    for f in declared["blocked_findings"]), \
         declared["blocked_findings"]
     undeclared = monitor_continuity(
-        [demo_old, real_new], now=NOW + timedelta(hours=3),
+        [demo_old, real_new], index=index,
+        now=NOW + timedelta(hours=3),
         policy={"require_index": False},
         identity_key=NEW, identity_keys=key_map,
         rebind_proofs=[proof])
@@ -1537,7 +1569,29 @@ def test_demo_recapture_after_real_two_proofs_clears_archive(
     demo_old, _, real_new = bundles
     demo_recap = _fix_receipt_hmac(
         forged(NOW + timedelta(hours=3), 0, NEW), NEW)
-    demo_proof = demo_rebind_proof(demo_old, real_new)
+    archive = [demo_old, real_new, demo_recap]
+    index, demo_adjacency = _adjacency_for(
+        archive, demo_old, real_new, created_hours=4)
+    _, same_adjacency = _adjacency_for(
+        archive, demo_old, demo_recap, created_hours=4)
+    demo_proof = demo_rebind_proof(
+        demo_old, real_new, archive=archive)
+    # demo_rebind_proof builds its index at +3h; rebuild
+    # adjacency at +4h so it matches the audit index.
+    demo_proof = make_demo_key_rebind_proof(
+        old_key=OLD, new_key=NEW, symbol="XAUUSD",
+        old_login_hmac=demo_old["manifest"]["account"][
+            "login_hmac"],
+        old_server_hmac=demo_old["manifest"]["terminal"][
+            "server_hmac"],
+        new_login_hmac=real_new["manifest"]["account"][
+            "login_hmac"],
+        new_server_hmac=real_new["manifest"]["terminal"][
+            "server_hmac"],
+        old_bundle_hash=_bundle_hash(demo_old),
+        new_bundle_hash=_bundle_hash(real_new),
+        rebound_at=(NOW + timedelta(minutes=30)).isoformat(),
+        adjacency=demo_adjacency)
     same_env_proof = make_key_rebind_proof(
         old_key=OLD, new_key=NEW, environment="demo",
         symbol="XAUUSD",
@@ -1551,13 +1605,13 @@ def test_demo_recapture_after_real_two_proofs_clears_archive(
             "server_hmac"],
         old_bundle_hash=_bundle_hash(demo_old),
         new_bundle_hash=_bundle_hash(demo_recap),
-        rebound_at=(NOW + timedelta(minutes=30)).isoformat())
+        rebound_at=(NOW + timedelta(minutes=30)).isoformat(),
+        adjacency=same_adjacency)
     key_map = identity_key_map(NEW, OLD)
-    archive = [demo_old, real_new, demo_recap]
     # Demo proof only: latest gate clears, generation
     # transition in demo still blocks by name.
     one_proof = audit_archive(
-        archive, now=NOW + timedelta(hours=4),
+        archive, index=index, now=NOW + timedelta(hours=4),
         identity_key=NEW, identity_keys=key_map,
         rebind_proofs=[demo_proof],
         allow_demo_identity_change=True)
@@ -1570,7 +1624,7 @@ def test_demo_recapture_after_real_two_proofs_clears_archive(
         one_proof["blocked_findings"]
     # Both proofs: complete, stale demo-capture owed gone.
     verdict = audit_archive(
-        archive, now=NOW + timedelta(hours=4),
+        archive, index=index, now=NOW + timedelta(hours=4),
         identity_key=NEW, identity_keys=key_map,
         rebind_proofs=[demo_proof, same_env_proof],
         allow_demo_identity_change=True)
@@ -1603,8 +1657,11 @@ def test_demo_recapture_after_real_two_proofs_clears_archive(
         "terminal_snapshot_archive.py"
     env = dict(os.environ, GS_TERMINAL_IDENTITY_KEY=NEW,
                GS_TERMINAL_PREV_IDENTITY_KEY=OLD)
+    index_path = tmp_path / "index.json"
+    index_path.write_text(json.dumps(index))
     cmd = [sys.executable, str(script),
-           "--allow-demo-identity-change"]
+           "--allow-demo-identity-change",
+           "--index", str(index_path)]
     for path in paths:
         cmd += ["--bundle", str(path)]
     for path in proof_paths:
