@@ -851,6 +851,11 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
                 "evaluated_last_bar_close",
                 "key_id", "manifest_hash",
                 "verification_hash", "bundle_hash",
+                "captured_at", "demo_scope",
+                "demo_bundle_hash", "demo_captured_at",
+                "demo_key_id", "demo_gap_seconds",
+                "demo_max_gap_seconds",
+                "demo_identity_change_declared",
                 "capture_authenticity_proven", "claim_scope",
                 "attestation_hmac"}:
             return False
@@ -883,6 +888,14 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
             and value["manifest_hash"] is None \
             and value["verification_hash"] is None \
             and value["bundle_hash"] is None \
+            and value["captured_at"] is None \
+            and value["demo_scope"] is None \
+            and value["demo_bundle_hash"] is None \
+            and value["demo_captured_at"] is None \
+            and value["demo_key_id"] is None \
+            and value["demo_gap_seconds"] is None \
+            and value["demo_max_gap_seconds"] is None \
+            and value["demo_identity_change_declared"] == [] \
             and value["capture_authenticity_proven"] is False \
             and value["claim_scope"] == \
             "consistency_only_not_capture_authenticity" \

@@ -296,6 +296,13 @@ def _provenance_state(provenance, evaluated=None) -> dict:
                   "manifest_hash": None,
                   "verification_hash": None,
                   "bundle_hash": None,
+                  "captured_at": None, "demo_scope": None,
+                  "demo_bundle_hash": None,
+                  "demo_captured_at": None,
+                  "demo_key_id": None,
+                  "demo_gap_seconds": None,
+                  "demo_max_gap_seconds": None,
+                  "demo_identity_change_declared": [],
                   "capture_authenticity_proven": False,
                   "claim_scope":
                       "consistency_only_not_capture_authenticity",
@@ -316,6 +323,10 @@ def _provenance_verified_state(state) -> bool:
             "evaluated_rows", "evaluated_last_bar_close",
             "key_id", "manifest_hash",
             "verification_hash", "bundle_hash",
+            "captured_at", "demo_scope", "demo_bundle_hash",
+            "demo_captured_at", "demo_key_id",
+            "demo_gap_seconds", "demo_max_gap_seconds",
+            "demo_identity_change_declared",
             "capture_authenticity_proven", "claim_scope",
             "attestation_hmac"}:
         return False
@@ -333,7 +344,72 @@ def _provenance_verified_state(state) -> bool:
     other = state.get("bundle_hash") \
         if kind == "mt5_export_verified" \
         else state.get("verification_hash")
-    return state.get("verified") is True \
+    # Demo-first binding recomputes from the label itself:
+    # a live label names the exact demo that authorised it
+    # (hash/capture/key/scope/window/declared fields) beside
+    # the real capture, gap ceiled from both instants inside
+    # the 86400s runbook window. An export label carries
+    # nulls/empty -- a demo dressed onto the fit lane, a
+    # legacy 17-key label with no demo at all, and a live
+    # label whose demo is the real bundle, another key
+    # generation, same-instant, or gap-inconsistent all
+    # refuse; re-mint, never relabel.
+    _demo_nulls = (
+        state.get("captured_at") is None
+        and state.get("demo_scope") is None
+        and state.get("demo_bundle_hash") is None
+        and state.get("demo_captured_at") is None
+        and state.get("demo_key_id") is None
+        and state.get("demo_gap_seconds") is None
+        and state.get("demo_max_gap_seconds") is None
+        and state.get("demo_identity_change_declared") == [])
+    if kind == "mt5_export_verified":
+        demo_ok = _demo_nulls
+    elif kind == "mt5_live":
+        _gap = state.get("demo_gap_seconds")
+        _max_gap = state.get("demo_max_gap_seconds")
+        _declared = state.get(
+            "demo_identity_change_declared")
+        _scope = state.get("demo_scope")
+        demo_ok = (
+            _scope in (
+                "demo_bundle_reverified_bound",
+                "demo_bundle_reverified_"
+                "identity_change_declared")
+            and type(state.get("demo_bundle_hash")) is str
+            and bool(_HEX64.match(
+                state["demo_bundle_hash"]))
+            and state["demo_bundle_hash"]
+            != state.get("bundle_hash")
+            and state.get("demo_key_id")
+            == state.get("key_id")
+            and type(_gap) is int
+            and type(_max_gap) is int
+            and 1 <= _gap <= _max_gap <= 86_400
+            and type(state.get("captured_at")) is str
+            and _cap_timestamp_valid(state["captured_at"])
+            and type(state.get("demo_captured_at")) is str
+            and _cap_timestamp_valid(
+                state["demo_captured_at"])
+            and type(_declared) is list
+            and _declared == sorted(set(_declared))
+            and all(v in ("login_hmac", "server_hmac")
+                    for v in _declared)
+            and bool(_declared) == (
+                _scope == "demo_bundle_reverified_"
+                "identity_change_declared"))
+        if demo_ok:
+            _real_ts = pd.Timestamp(state["captured_at"])
+            _demo_ts = pd.Timestamp(
+                state["demo_captured_at"])
+            _recomputed = (
+                _real_ts - _demo_ts).total_seconds()
+            demo_ok = _demo_ts < _real_ts \
+                and _gap - 1 < _recomputed <= _gap
+    else:
+        demo_ok = False
+    return demo_ok \
+        and state.get("verified") is True \
         and kind in PROVENANCE_VERIFIED_KINDS \
         and state.get("label") == "verified" \
         and type(hashes) is list and len(hashes) == 5 \
@@ -2503,6 +2579,10 @@ def _payload_clean(state) -> bool:
                      "cross_field", "system"},
         "kind": {"mt5_live", "mt5_export_verified",
                  "fixture_or_unverified"},
+        "demo_scope": {
+            "demo_bundle_reverified_bound",
+            "demo_bundle_reverified_"
+            "identity_change_declared"},
         "label": {"verified", "fixture_or_unverified"},
         "claim_scope": {
             "consistency_only_not_capture_authenticity"},
@@ -2553,7 +2633,8 @@ def _payload_clean(state) -> bool:
     )
 
     count_keys = {
-        "source_count",
+        "source_count", "demo_gap_seconds",
+        "demo_max_gap_seconds",
         "block_bars", "blocks_evaluated", "fresh_rows_graded",
         "trigger_blocks", "n_scored", "abstained",
         "fit_failures", "fired", "fired_up", "fired_dn",
@@ -2584,7 +2665,12 @@ def _payload_clean(state) -> bool:
                        "evaluated_rows",
                        "evaluated_last_bar_close", "key_id",
                        "manifest_hash", "verification_hash",
-                       "bundle_hash",
+                       "bundle_hash", "captured_at",
+                       "demo_scope", "demo_bundle_hash",
+                       "demo_captured_at", "demo_key_id",
+                       "demo_gap_seconds",
+                       "demo_max_gap_seconds",
+                       "demo_identity_change_declared",
                        "capture_authenticity_proven",
                        "claim_scope", "attestation_hmac"},
         "variants": {spec["name"] for spec in VARIANTS},
@@ -2669,6 +2755,11 @@ def _payload_clean(state) -> bool:
                     type(v) is str
                     and _re.fullmatch(r"[0-9a-f]{64}", v)
                     for v in value)
+            if key == "demo_identity_change_declared":
+                return len(value) <= 2 and len(set(value)) \
+                    == len(value) and all(
+                        v in ("login_hmac", "server_hmac")
+                        for v in value)
             if key == "evaluated_rows":
                 return len(value) == 5 and all(
                     type(v) is int and v > 0 for v in value)
@@ -2716,12 +2807,14 @@ def _payload_clean(state) -> bool:
                 "forecast-B_fresh",
                 "forecast-B_expanding"}
         if key in ("manifest_hash", "verification_hash",
-                   "bundle_hash", "attestation_hmac"):
+                   "bundle_hash", "demo_bundle_hash",
+                   "attestation_hmac"):
             return bool(_re.fullmatch(r"[0-9a-f]{64}", value))
-        if key == "key_id":
+        if key in ("key_id", "demo_key_id"):
             return bool(_re.fullmatch(
                 r"gsik1-[0-9a-f]{16}", value))
-        if key == "cap_timestamp":
+        if key in ("cap_timestamp", "captured_at",
+                   "demo_captured_at"):
             return _cap_timestamp_valid(value) \
                 and value is not None
         if key == "gate_set_version":

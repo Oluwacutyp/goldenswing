@@ -291,6 +291,11 @@ def _consistent_live():
         ).identity_key_id("t" * 40),
         "manifest_hash": "f" * 64,
         "verification_hash": "0" * 64, "bundle_hash": None,
+        "captured_at": None, "demo_scope": None,
+        "demo_bundle_hash": None, "demo_captured_at": None,
+        "demo_key_id": None, "demo_gap_seconds": None,
+        "demo_max_gap_seconds": None,
+        "demo_identity_change_declared": [],
         "capture_authenticity_proven": False,
         "claim_scope":
             "consistency_only_not_capture_authenticity",

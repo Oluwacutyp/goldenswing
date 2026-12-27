@@ -227,6 +227,20 @@ still written.
   TERMINAL_SNAPSHOT_ARCHIVE.md), and minting then needs a
   fresh real capture after the recap demo, verified
   against the active demo -- recapture alone never mints.
+- A minted live token's persisted provenance label (25
+  keys, inside the attestation HMAC) also names the exact
+  demo that authorised it: `demo_scope`,
+  `demo_bundle_hash`, `demo_captured_at`, `demo_key_id`,
+  `demo_gap_seconds`, `demo_max_gap_seconds` and
+  `demo_identity_change_declared` beside the real
+  `captured_at`, so consumers recompute the demo-first
+  precondition (strictly-earlier demo, ceiled gap inside
+  the 86400s window, same key generation, declared-change
+  fields agreeing with scope) instead of trusting the
+  mint. Export/fixture labels carry nulls/empty there; a
+  demo dressed onto them, or a legacy 17-key label with
+  no demo fields, refuses verified state — re-mint,
+  never relabel.
 - Every persisted verdict/artifact names the evaluated
   tape: `cap_timestamp` (decision clock), per-timeframe
   `evaluated_frame_sources_sha256`, `evaluated_rows` and

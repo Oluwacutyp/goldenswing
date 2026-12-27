@@ -362,13 +362,22 @@ class ProvenanceToken:
                  "_frame_rows", "_frame_last_closes",
                  "_manifest_hash", "_verification_hash",
                  "_bundle_hash", "_export_identity", "_key_id",
-                 "_frozen")
+                 "_captured_at", "_demo_scope",
+                 "_demo_bundle_hash", "_demo_captured_at",
+                 "_demo_key_id", "_demo_gap_seconds",
+                 "_demo_max_gap_seconds",
+                 "_demo_identity_change_declared", "_frozen")
 
     def __init__(self, sentinel, kind, sources, manifest_hash,
                  verification_hash, bundle_hash,
                  export_identity=None, frame_sources=None,
                  key_id=None, frame_rows=None,
-                 frame_last_closes=None):
+                 frame_last_closes=None, captured_at=None,
+                 demo_scope=None, demo_bundle_hash=None,
+                 demo_captured_at=None, demo_key_id=None,
+                 demo_gap_seconds=None,
+                 demo_max_gap_seconds=None,
+                 demo_identity_change_declared=()):
         if sentinel is not _SENTINEL:
             raise TypeError("provenance tokens are minted, "
                             "not constructed")
@@ -390,6 +399,26 @@ class ProvenanceToken:
         self._frame_last_closes = tuple(
             frame_last_closes or ())
         self._key_id = key_id
+        # Demo-first precondition (mt5_live only; export
+        # tokens carry nulls/empty): which exact demo bundle
+        # proved the gate, when it and the real bundle were
+        # captured, under which key generation, inside which
+        # window, and whether an identity change was declared
+        # rather than bound. Without these in the token and
+        # its persisted state, a live label named the real
+        # bundle but not the demo that authorised it -- a
+        # declared-change waiver was invisible downstream and
+        # two live tokens differing only in their demo were
+        # indistinguishable in the record.
+        self._captured_at = captured_at
+        self._demo_scope = demo_scope
+        self._demo_bundle_hash = demo_bundle_hash
+        self._demo_captured_at = demo_captured_at
+        self._demo_key_id = demo_key_id
+        self._demo_gap_seconds = demo_gap_seconds
+        self._demo_max_gap_seconds = demo_max_gap_seconds
+        self._demo_identity_change_declared = tuple(
+            demo_identity_change_declared or ())
         object.__setattr__(self, "_frozen", True)
 
     def __setattr__(self, name, value):
@@ -428,6 +457,26 @@ class ProvenanceToken:
     def key_id(self):
         """Key generation that bound this token, or None."""
         return self._key_id
+
+    @property
+    def demo_first(self):
+        """Bound demo-first precondition (live tokens).
+
+        A copy; export tokens state nulls/empty -- no demo
+        precondition exists on the fit-export lane and none
+        may be dressed onto it."""
+        return {
+            "captured_at": self._captured_at,
+            "demo_scope": self._demo_scope,
+            "demo_bundle_hash": self._demo_bundle_hash,
+            "demo_captured_at": self._demo_captured_at,
+            "demo_key_id": self._demo_key_id,
+            "demo_gap_seconds": self._demo_gap_seconds,
+            "demo_max_gap_seconds":
+                self._demo_max_gap_seconds,
+            "demo_identity_change_declared": list(
+                self._demo_identity_change_declared),
+        }
 
     def frames_bound(self, frames) -> bool:
         """Exact evaluated frames match the minted binding."""
@@ -472,6 +521,22 @@ class ProvenanceToken:
             "manifest_hash": self._manifest_hash,
             "verification_hash": self._verification_hash,
             "bundle_hash": self._bundle_hash,
+            # Demo-first binding, inside the attestation:
+            # the exact demo (hash/capture/key/scope/window/
+            # declared-change fields) beside the real capture
+            # it preceded, so the persisted label recomputes
+            # the precondition instead of trusting the mint.
+            # Export tokens: nulls/empty, never a dressed demo.
+            "captured_at": self._captured_at,
+            "demo_scope": self._demo_scope,
+            "demo_bundle_hash": self._demo_bundle_hash,
+            "demo_captured_at": self._demo_captured_at,
+            "demo_key_id": self._demo_key_id,
+            "demo_gap_seconds": self._demo_gap_seconds,
+            "demo_max_gap_seconds":
+                self._demo_max_gap_seconds,
+            "demo_identity_change_declared": list(
+                self._demo_identity_change_declared),
             "capture_authenticity_proven": False,
             "claim_scope":
                 "consistency_only_not_capture_authenticity",
@@ -860,7 +925,21 @@ def mint_live_provenance(verdict, frames, *, symbol):
         bundle_hash, frame_sources=sources,
         key_id=verdict["key_id"],
         frame_rows=[len(frames[tf]) for tf in MTF_TFS],
-        frame_last_closes=frame_last_closes(frames))
+        frame_last_closes=frame_last_closes(frames),
+        # Canonical UTC spellings: a respelled capture
+        # instant is the same instant, and the persisted
+        # label must not carry twin spellings of it.
+        captured_at=_real_captured.tz_convert(
+            "UTC").isoformat(),
+        demo_scope=_demo["scope"],
+        demo_bundle_hash=_demo["demo_bundle_hash"],
+        demo_captured_at=_demo_captured.tz_convert(
+            "UTC").isoformat(),
+        demo_key_id=_demo["demo_key_id"],
+        demo_gap_seconds=_gap,
+        demo_max_gap_seconds=_max_gap,
+        demo_identity_change_declared=sorted(
+            o.split(":", 1)[1] for o in _declared))
 
 
 def _canonical_payload(payload) -> bytes | None:

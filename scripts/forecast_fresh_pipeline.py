@@ -21,7 +21,7 @@ parsed), matching the fit-bundle runbook and export
 verification. --out must be a new .json path outside the
 export directory; it is written even when zero fresh blocks
 evaluate (exit 3), so the inconclusive verdict is evidence,
-not a missing file. The --out artifact carries the producer's full 17-key
+not a missing file. The --out artifact carries the producer's full 25-key
 provenance block verbatim only when the original payload
 passes the exact key-set, payload-clean, verified-state
 and attestation checks and binds to the minted token;
@@ -486,12 +486,16 @@ _PROVENANCE_KEYS = {
     "cap_timestamp", "evaluated_frame_sources_sha256",
     "evaluated_rows", "evaluated_last_bar_close", "key_id",
     "manifest_hash", "verification_hash", "bundle_hash",
+    "captured_at", "demo_scope", "demo_bundle_hash",
+    "demo_captured_at", "demo_key_id", "demo_gap_seconds",
+    "demo_max_gap_seconds",
+    "demo_identity_change_declared",
     "capture_authenticity_proven", "claim_scope",
     "attestation_hmac"}
 
 
 def _unverified_provenance():
-    """Canonical zeroed 17-key fixture/unverified block."""
+    """Canonical zeroed 25-key fixture/unverified block."""
     return {
         "verified": False,
         "kind": "fixture_or_unverified",
@@ -507,6 +511,14 @@ def _unverified_provenance():
         "manifest_hash": None,
         "verification_hash": None,
         "bundle_hash": None,
+        "captured_at": None,
+        "demo_scope": None,
+        "demo_bundle_hash": None,
+        "demo_captured_at": None,
+        "demo_key_id": None,
+        "demo_gap_seconds": None,
+        "demo_max_gap_seconds": None,
+        "demo_identity_change_declared": [],
         "capture_authenticity_proven": False,
         "claim_scope":
             "consistency_only_not_capture_authenticity",
@@ -534,6 +546,10 @@ def _token_binds(provenance, prov) -> bool:
         "verified", "kind", "label", "source_count",
         "sources_sha256", "frame_sources_sha256", "key_id",
         "manifest_hash", "verification_hash", "bundle_hash",
+        "captured_at", "demo_scope", "demo_bundle_hash",
+        "demo_captured_at", "demo_key_id",
+        "demo_gap_seconds", "demo_max_gap_seconds",
+        "demo_identity_change_declared",
         "capture_authenticity_proven", "claim_scope"))
 
 
@@ -703,7 +719,7 @@ def _verified_payload(result, provenance,
                       evaluated=None):
     """Verbatim copy of the signed producer payload, or None.
 
-    Full 17-key provenance is emitted only when the original
+    Full 25-key provenance is emitted only when the original
     payload passes every check the consumer gate applies:
     exact root/provenance key-sets, _payload_clean,
     _provenance_verified_state and verify_payload_attestation
