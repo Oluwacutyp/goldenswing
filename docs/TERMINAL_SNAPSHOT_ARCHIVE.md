@@ -358,8 +358,19 @@ hash, number, thisUpdate, tbs hash;
 mandatory; a tail beyond the pin is judged but
 `revocation_checked_as_of` stays at the pin).
 Presenter-only sequence evidence keeps freshness
-owed. Gossip heads (`gossip_sths`, log-signed only --
-no witness countersignature is read or claimed) are
+owed. A whole-CRL claim
+(`{"sequence": true, "whole_crl": true}`, or trust
+`rfc3161_crl_whole_required` forcing it) judges entry
+monotonicity for every serial -- disappearance
+(certificateHold release excepted), mutation beyond
+legitimate hold/invalidity/reason transitions,
+backdated or future additions, and IDP partition
+splices block -- under strict-no-pruning scope
+(`whole_crl_entries_strict_no_pruning`: expiry pruning
+blocks too, so whole scope is only claimable over
+entry-retaining sequences), with judged bounds per
+issuer in `revocation_archive_bounds`. Gossip heads
+(`gossip_sths`, log-signed only) are
 cross-checked against the presented head: same size
 with a different root blocks as
 `external_proof_log_split_view_detected`, smaller/
@@ -368,7 +379,22 @@ direction, and split-view discharges only when the
 operator pins the presented head itself
 (`transparency_gossip_pin`;
 `transparency_gossip_required` makes gossip
-mandatory). A pinned prior head now keeps
+mandatory), or by a witness quorum:
+`witness_cosignatures` from distinct operator-pinned
+witness keys (`transparency_witness_pins` +
+`transparency_witness_quorum`, quorum must intersect
+-- more than half the pins;
+`transparency_witness_required` makes it mandatory)
+cosigning the exact presented head under a
+domain-separated payload binding log_id and
+witness_id. Presenter witness labels, the log key
+itself, same key under two ids, below-quorum, and
+cosigned forks never discharge (fork blocks as split
+view detected); quorum discharge assumes pinned
+witnesses are honest, consistency-checking, and
+non-colluding, and clears only split-view owed.
+Required flags bind to proof kind: the other kind
+does not evaporate a mandate. A pinned prior head now keeps
 `..._log_split_view_owed` (fork after the pin;
 deliberate verdict change for that lane). Consumers
 gate on `owed`/status, never `verified` alone. Per-role proofs thread through
