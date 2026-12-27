@@ -875,6 +875,168 @@ def _audit_index(index, records, audit_now):
     return inconsistent, blocked, summary
 
 
+def verified_index_entries(index, *, now=None):
+    """Chain-verified index entries, or named ``ValueError``.
+
+    Internal consistency only: schema/keys/flags, entry
+    hash chain, index hash, counts, head, first/last
+    captures, no duplicate bundle hashes, no future-dated
+    index. The hashes are unkeyed, so a rehashed index
+    omitting a bundle still verifies here -- adjacency
+    judged against it is only as strong as the external
+    anchor (``--expected-index-hash``) the operator kept.
+    """
+    if not isinstance(index, dict):
+        raise ValueError("archive_index_not_object")
+    entries = index.get("entries")
+    if isinstance(entries, list) \
+            and len(entries) > MAX_ARCHIVE_BUNDLES:
+        raise ValueError("archive_index_too_many_entries")
+    scan: list[str] = []
+    _scan_index(index, "index", 0, [0], scan)
+    if scan:
+        raise ValueError("archive_index_scan_refused")
+    if set(index) != _INDEX_KEYS \
+            or index.get("schema") != INDEX_SCHEMA \
+            or index.get("honesty_bound") != _HONESTY \
+            or any(index.get(flag) is not False
+                   for flag in _FALSE_FLAGS):
+        raise ValueError("archive_index_shape_mismatch")
+    body = {k: v for k, v in index.items() if k != "index_hash"}
+    if not isinstance(index.get("index_hash"), str) \
+            or not _HEX64.match(index["index_hash"]) \
+            or index["index_hash"] != _safe_hash(body):
+        raise ValueError("archive_index_hash_mismatch")
+    created = _parse_time(index.get("created_at"))
+    if created is None:
+        raise ValueError("archive_index_created_at_invalid")
+    audit_now = now or datetime.now(timezone.utc)
+    if (created - audit_now).total_seconds() > 60:
+        raise ValueError("archive_index_created_in_future")
+    if not isinstance(entries, list) \
+            or not isinstance(index.get("entry_count"), int) \
+            or isinstance(index.get("entry_count"), bool) \
+            or index.get("entry_count") != len(entries):
+        raise ValueError("archive_index_entry_count_mismatch")
+    if index.get("created_at") != _iso(created):
+        raise ValueError("archive_index_created_at_noncanonical")
+    prev = None
+    seen = set()
+    seen_paths = set()
+    seen_manifest = set()
+    seen_receipt = set()
+    times = []
+    for position, entry in enumerate(entries):
+        if not isinstance(entry, dict) \
+                or set(entry) not in (_ENTRY_KEYS,
+                                      _LEGACY_ENTRY_KEYS):
+            raise ValueError(
+                f"archive_index_entry_{position}_keys_mismatch")
+        if not isinstance(entry.get("sequence"), int) \
+                or isinstance(entry.get("sequence"), bool) \
+                or entry.get("sequence") != position \
+                or entry.get("prev_entry_hash") != prev:
+            raise ValueError(
+                f"archive_index_entry_{position}_chain_break")
+        entry_body = {k: v for k, v in entry.items()
+                      if k != "entry_hash"}
+        if not isinstance(entry.get("entry_hash"), str) \
+                or not _HEX64.match(entry["entry_hash"]) \
+                or entry["entry_hash"] != _safe_hash(entry_body):
+            raise ValueError(
+                f"archive_index_entry_{position}_hash_mismatch")
+        prev = entry["entry_hash"]
+        bundle_hash = entry.get("bundle_hash")
+        if bundle_hash is not None:
+            if not isinstance(bundle_hash, str) \
+                    or not _HEX64.match(bundle_hash):
+                raise ValueError(
+                    f"archive_index_entry_{position}"
+                    "_bundle_hash_malformed")
+            if bundle_hash in seen:
+                raise ValueError(
+                    "archive_index_duplicate_bundle_hash")
+            seen.add(bundle_hash)
+        key_id = entry.get("key_id")
+        if key_id is not None and not (
+                isinstance(key_id, str)
+                and KEY_ID_RE.match(key_id)):
+            raise ValueError(
+                f"archive_index_entry_{position}"
+                "_key_id_malformed")
+        # Field shapes: a spoofed entry must at least be
+        # well-typed; values are judged by the caller.
+        if entry.get("environment") is not None \
+                and entry["environment"] not in _ENVIRONMENTS \
+                or entry.get("proof_level") is not None \
+                and entry["proof_level"] not in _PROOF_LEVELS \
+                or entry.get("source") is not None \
+                and entry["source"] not in _SOURCES \
+                or entry.get("status_at_capture") not in (
+                    "complete", "blocked", "inconsistent") \
+                or not isinstance(entry.get("has_snapshot"), bool) \
+                or entry.get("symbol") is not None \
+                and _clean_symbol(entry["symbol"]) is None \
+                or entry.get("bundle_path") is not None \
+                and _clean_path(entry["bundle_path"]) is None:
+            raise ValueError(
+                f"archive_index_entry_{position}_field_malformed")
+        for field in ("login_hmac", "server_hmac",
+                      "manifest_hash", "receipt_hash",
+                      "snapshot_hash"):
+            value = entry.get(field)
+            if value is not None and not (
+                    isinstance(value, str)
+                    and _HEX64.match(value)):
+                raise ValueError(
+                    f"archive_index_entry_{position}"
+                    f"_{field}_malformed")
+        for field, seen_set in (
+                ("manifest_hash", seen_manifest),
+                ("receipt_hash", seen_receipt)):
+            value = entry.get(field)
+            if value is not None:
+                if value in seen_set:
+                    raise ValueError(
+                        f"archive_index_duplicate_{field}")
+                seen_set.add(value)
+        path = entry.get("bundle_path")
+        if path is not None:
+            if path in seen_paths:
+                raise ValueError(
+                    "archive_index_duplicate_bundle_path")
+            seen_paths.add(path)
+        captured = _parse_time(entry.get("captured_at"))
+        if entry.get("captured_at") is not None \
+                and captured is None:
+            raise ValueError(
+                f"archive_index_entry_{position}"
+                "_captured_at_invalid")
+        if captured is not None:
+            if entry["captured_at"] != _iso(captured):
+                raise ValueError(
+                    f"archive_index_entry_{position}"
+                    "_captured_at_noncanonical")
+            if times and captured < times[-1]:
+                raise ValueError(
+                    "archive_index_capture_order_disorder")
+            if (captured - audit_now).total_seconds() > 60:
+                raise ValueError(
+                    "archive_index_entry_captured_in_future")
+            times.append(captured)
+            if (captured - created).total_seconds() > 60:
+                raise ValueError(
+                    "archive_index_created_before_last_capture")
+    if index.get("head_entry_hash") != prev:
+        raise ValueError("archive_index_head_mismatch")
+    if index.get("first_captured_at") != (
+            _iso(min(times)) if times else None) \
+            or index.get("last_captured_at") != (
+                _iso(max(times)) if times else None):
+        raise ValueError("archive_index_capture_bounds_mismatch")
+    return entries
+
+
 def audit_archive(bundles, *, index=None, now=None,
                   identity_key=None, identity_keys=None,
                   rebind_proofs=None, expected_symbol=None,

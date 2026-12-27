@@ -188,10 +188,25 @@ def main(argv=None) -> int:
                         default="GS_TERMINAL_IDENTITY_KEY")
     parser.add_argument("--prev-identity-key-env",
                         default="GS_TERMINAL_PREV_IDENTITY_KEY")
+    parser.add_argument("--archive-index", default=None,
+                        help="kept archive index JSON; when "
+                             "given, old/new must be "
+                             "consecutive in it for this "
+                             "transition or the mint refuses")
+    parser.add_argument("--expected-index-hash", default=None,
+                        help="externally anchored index_hash; "
+                             "requires --archive-index, makes "
+                             "bundle omission detectable")
     parser.add_argument("--out", default=None,
                         help="proof JSON path; must not exist "
                              "or resolve to an input "
                              "(default stdout)")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if sum(1 for a in raw_argv
+           if a == "--archive-index"
+           or a.startswith("--archive-index=")) > 1:
+        print("usage: archive_index_repeated", file=sys.stderr)
+        return 2
     args = parser.parse_args(argv)
     # Env names pinned: swapping active/prev roles via
     # flags must refuse, never mint reversed generations.
@@ -215,15 +230,21 @@ def main(argv=None) -> int:
         print("usage: prev_identity_key_equals_active_key",
               file=sys.stderr)
         return 2
+    if args.expected_index_hash and not args.archive_index:
+        print("usage: expected_index_hash_requires_archive_index",
+              file=sys.stderr)
+        return 2
+    inputs = [args.old_bundle, args.new_bundle]
+    if args.archive_index:
+        inputs.append(args.archive_index)
     try:
         if args.out:
             out_resolved = Path(args.out).resolve()
-            if out_resolved in (
-                    Path(args.old_bundle).resolve(),
-                    Path(args.new_bundle).resolve()):
+            if out_resolved in tuple(
+                    Path(i).resolve() for i in inputs):
                 raise InputRefused(
                     f"out_resolves_to_input:{args.out}")
-            for _input in (args.old_bundle, args.new_bundle):
+            for _input in inputs:
                 try:
                     if os.path.lexists(args.out) and \
                             os.path.samefile(args.out, _input):
@@ -241,12 +262,26 @@ def main(argv=None) -> int:
             if os.path.lexists(args.out):
                 raise InputRefused(
                     f"out_already_exists:{args.out}")
+        # Distinct inputs even without --out: one file
+        # cannot be both sides, and the index cannot be a
+        # bundle.
+        for i, first in enumerate(inputs):
+            for second in inputs[i + 1:]:
+                try:
+                    if os.path.samefile(first, second):
+                        raise InputRefused(
+                            "input_files_not_distinct")
+                except OSError:
+                    pass
         old_bundle = _read_json(args.old_bundle)
         new_bundle = _read_json(args.new_bundle)
+        archive_index = _read_json(args.archive_index) \
+            if args.archive_index else None
         proof = mint_rebind_proof(
             old_bundle, new_bundle, old_key=old_key,
             new_key=new_key, rebound_at=args.rebound_at,
-            demo=args.demo)
+            demo=args.demo, archive_index=archive_index,
+            expected_index_hash=args.expected_index_hash)
         if args.out:
             _write_atomic(args.out, proof)
         else:
@@ -257,11 +292,24 @@ def main(argv=None) -> int:
     except ValueError as exc:
         print(f"usage: {exc}", file=sys.stderr)
         return 2
+    if args.archive_index:
+        scope = "demo+real" if args.demo else "same_env"
+        adjacency = (
+            f"adjacency_in_supplied_index="
+            f"{archive_index['index_hash']} "
+            f"head={archive_index['head_entry_hash']} "
+            f"scope={scope} "
+            f"adjacency_anchor="
+            f"{'expected' if args.expected_index_hash else 'unanchored'}"
+            + ("" if args.expected_index_hash
+               else " external_index_anchor_owed"))
+    else:
+        adjacency = "adjacency_not_proven"
     print(f"proof schema={proof['schema']} "
           f"old={proof['old_key_id']} "
           f"new={proof['new_key_id']} "
           f"rebound_at_operator_attested=true "
-          f"adjacency_not_proven "
+          f"{adjacency} "
           f"live_allowed=false", file=sys.stderr)
     return 0
 

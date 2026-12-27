@@ -103,9 +103,25 @@ bundles, each bundle must verify at its capture under
 its own key, and both keys stay in the operator's hands,
 env-only (`GS_TERMINAL_PREV_IDENTITY_KEY` /
 `GS_TERMINAL_IDENTITY_KEY`, names pinned), never in a
-file or command line. Adjacency is not proven by the
-mint CLI (named `adjacency_not_proven`); the archive
-audit judges coverage. Rebuilding the index after adding
+file or command line. Adjacency in the supplied index is checked only when the
+mint is given the kept index (`--archive-index`): old and
+new must be consecutive in it for that symbol/transition
+-- an intervening capture, a same-instant tie, an
+old-generation capture after the new bundle, or a
+new-generation capture before the old bundle refuses by
+name (`rebind_not_adjacent_intervening_bundle` and kin),
+and the index chain/hash must verify. Index hashes are
+unkeyed, so adjacency is relative to the presented index;
+`--expected-index-hash` (the externally anchored hash)
+makes an omitted bundle detectable, and the mint names
+`adjacency_in_supplied_index=<index_hash>` plus
+`adjacency_anchor=expected|unanchored` on stderr; the
+proof JSON itself carries no adjacency binding, so an
+adjacency-checked mint is a mint-time operator guard,
+not a consumer-verified claim. Without
+`--archive-index` the mint still names
+`adjacency_not_proven`; the archive audit judges coverage
+either way. Rebuilding the index after adding
 the recap uses `--rebuild-index --index <old> --out <new>`
 on this script: dropped/changed entries refuse unless
 `--allow-entry-drop`/`--allow-entry-change` is declared,

@@ -35,7 +35,7 @@ from goldenswing.execution.terminal_evidence import (
     make_key_rebind_proof, verify_demo_key_rebind_proof,
     verify_key_rebind_proof)
 from goldenswing.execution.terminal_snapshot_archive import (
-    rebind_covers)
+    rebind_covers, verified_index_entries)
 from goldenswing.execution.terminal_snapshot_runbook import (
     verify_bundle)
 
@@ -146,19 +146,145 @@ def _side(bundle, side, key):
         "environment": environment, "symbol": symbol,
         "login_hmac": login_hmac, "server_hmac": server_hmac,
         "captured": captured, "key_id": key_id,
+        "manifest_hash": manifest["manifest_hash"],
+        "snapshot_hash": receipt.get("snapshot_hash")
+        if isinstance(receipt.get("snapshot_hash"), str)
+        and _HEX64.match(receipt["snapshot_hash"]) else None,
+        "has_snapshot": isinstance(
+            bundle.get("snapshot"), dict),
+        "receipt_hash": receipt["receipt_hash"],
         "bundle_hash": _bundle_hash(manifest, receipt)}
+
+
+def _check_adjacency(index, old, new, *, demo, rebound,
+                     expected_index_hash, now):
+    """Old/new consecutive in the kept archive, or refusal.
+
+    Adjacency is judged against the presented index only:
+    its hashes are unkeyed, so an omitted bundle plus a
+    rehash is undetectable here. ``expected_index_hash``
+    (the externally anchored index hash) is what makes
+    omission detectable; without it the CLI names the
+    mint unanchored. Relevant entries share the exact
+    symbol and a transition environment (demo+real for
+    the demo schema, the one environment otherwise);
+    other symbols/environments never block. An intervening
+    relevant capture, a same-instant tie, an old-generation
+    capture after the new bundle, a new-generation capture
+    before the old bundle, or sequence/capture disorder
+    each refuse by name -- the proof then cannot pair
+    non-consecutive bundles as one rotation step.
+    """
+    if expected_index_hash is not None:
+        if not isinstance(expected_index_hash, str) \
+                or not _HEX64.match(expected_index_hash):
+            raise ValueError("expected_index_hash_malformed")
+        if not isinstance(index, dict) \
+                or index.get("index_hash") \
+                != expected_index_hash:
+            raise ValueError("archive_index_anchor_mismatch")
+    entries = verified_index_entries(index, now=now)
+    by_hash = {e["bundle_hash"]: e for e in entries
+               if isinstance(e.get("bundle_hash"), str)}
+    sides = {}
+    for side, derived in (("old", old), ("new", new)):
+        entry = by_hash.get(derived["bundle_hash"])
+        if entry is None:
+            raise ValueError(
+                f"adjacency_{side}_bundle_not_in_index")
+        if entry.get("environment") != derived["environment"] \
+                or entry.get("symbol") != derived["symbol"] \
+                or entry.get("key_id") != derived["key_id"] \
+                or entry.get("manifest_hash") \
+                != derived["manifest_hash"] \
+                or entry.get("receipt_hash") \
+                != derived["receipt_hash"] \
+                or entry.get("snapshot_hash") \
+                != derived["snapshot_hash"] \
+                or entry.get("has_snapshot") \
+                != derived["has_snapshot"] \
+                or entry.get("proof_level") != "live_terminal" \
+                or entry.get("source") != "live_terminal" \
+                or entry.get("login_hmac") \
+                != derived["login_hmac"] \
+                or entry.get("server_hmac") \
+                != derived["server_hmac"] \
+                or _parse_time(entry.get("captured_at")) \
+                != derived["captured"]:
+            raise ValueError(f"adjacency_entry_mismatch:{side}")
+        if entry.get("status_at_capture") == "inconsistent":
+            raise ValueError(
+                f"adjacency_entry_inconsistent:{side}")
+        sides[side] = entry
+    if sides["old"]["sequence"] >= sides["new"]["sequence"]:
+        raise ValueError("rebind_adjacency_sequence_disorder")
+    envs = {"demo", "real"} if demo else {old["environment"]}
+    for entry in entries:
+        if entry["bundle_hash"] in (old["bundle_hash"],
+                                    new["bundle_hash"]):
+            continue
+        captured = _parse_time(entry.get("captured_at"))
+        in_window = captured is not None \
+            and old["captured"] < captured < new["captured"]
+        if captured is None:
+            # Unknown time could hide inside the window.
+            if entry.get("environment") in envs \
+                    or entry.get("environment") is None:
+                raise ValueError(
+                    "adjacency_entry_captured_at_unknown")
+            continue
+        if entry.get("environment") is None and in_window:
+            raise ValueError(
+                "adjacency_entry_environment_unknown")
+        if entry.get("key_id") is None and (
+                in_window
+                or entry.get("environment") in envs):
+            raise ValueError(
+                "adjacency_entry_generation_unknown")
+        if captured == rebound:
+            raise ValueError("rebind_adjacency_rebound_tie")
+        if entry.get("key_id") == old["key_id"] \
+                and captured > rebound:
+            raise ValueError(
+                "rebind_old_generation_captured_after_rebind")
+        if entry.get("key_id") == new["key_id"] \
+                and captured < rebound:
+            raise ValueError(
+                "rebind_new_generation_captured_before_rebind")
+        if in_window and entry.get("key_id") not in (
+                old["key_id"], new["key_id"], None):
+            raise ValueError(
+                "rebind_not_adjacent_third_generation")
+        if entry.get("environment") not in envs:
+            continue
+        between_seq = sides["old"]["sequence"] \
+            < entry["sequence"] < sides["new"]["sequence"]
+        if in_window:
+            raise ValueError(
+                "rebind_not_adjacent_intervening_bundle")
+        if captured in (old["captured"], new["captured"]):
+            raise ValueError("rebind_adjacency_capture_tie")
+        if between_seq:
+            raise ValueError(
+                "rebind_adjacency_sequence_disorder")
+    return index["index_hash"]
 
 
 def mint_rebind_proof(old_bundle, new_bundle, *, old_key,
                       new_key, rebound_at, demo=False,
-                      now=None):
+                      now=None, archive_index=None,
+                      expected_index_hash=None):
     """Dual-signed proof covering old -> new, or refusal.
 
     ``demo=True`` mints the distinct demo(old generation)
     -> real(active generation) schema; without it the two
     bundles must share one environment. ``rebound_at`` is
     the operator-declared rotation instant (ISO, tz-aware)
-    strictly between the captures.
+    strictly between the captures. With ``archive_index``
+    the two bundles must additionally be consecutive in
+    that index for this transition (see
+    ``_check_adjacency``); ``expected_index_hash`` anchors
+    the index externally and requires ``archive_index``.
     """
     old = _side(old_bundle, "old", old_key)
     new = _side(new_bundle, "new", new_key)
@@ -204,6 +330,16 @@ def mint_rebind_proof(old_bundle, new_bundle, *, old_key,
     if not inside:
         raise ValueError(
             "rebound_at_not_between_captures")
+    if expected_index_hash is not None \
+            and archive_index is None:
+        raise ValueError(
+            "expected_index_hash_requires_archive_index")
+    if archive_index is not None:
+        _check_adjacency(
+            archive_index, old, new, demo=demo,
+            rebound=rebound,
+            expected_index_hash=expected_index_hash,
+            now=mint_now)
     fields = dict(
         old_key=old_key, new_key=new_key,
         symbol=old["symbol"],

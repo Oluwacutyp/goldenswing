@@ -369,3 +369,186 @@ def test_rebuild_index_drop_change_gates(tmp_path):
         "--archive-dir", str(archive), "--rebuild-index"])
     assert run.returncode == 2
     assert "requires --index" in run.stderr
+
+
+def _index(bundles_list):
+    return build_archive_index(
+        bundles_list, created_at=NOW + timedelta(hours=5),
+        identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD))
+
+
+def test_mint_adjacency_in_index():
+    demo_old, demo_new, real_new = bundles()
+    mid = (NOW + timedelta(minutes=30)).isoformat()
+    index = _index([demo_old, demo_new])
+    proof = mint_rebind_proof(
+        demo_old, demo_new, old_key=OLD, new_key=NEW,
+        rebound_at=mid, archive_index=index,
+        expected_index_hash=index["index_hash"],
+        now=NOW + timedelta(hours=5))
+    assert verify_key_rebind_proof(
+        proof, identity_key_map(NEW, OLD))
+    # Anchor mismatch / malformed refuse before minting.
+    with pytest.raises(ValueError, match="anchor_mismatch"):
+        mint_rebind_proof(
+            demo_old, demo_new, old_key=OLD, new_key=NEW,
+            rebound_at=mid, archive_index=index,
+            expected_index_hash="0" * 64,
+            now=NOW + timedelta(hours=5))
+    with pytest.raises(ValueError, match="requires_archive"):
+        mint_rebind_proof(
+            demo_old, demo_new, old_key=OLD, new_key=NEW,
+            rebound_at=mid, expected_index_hash="0" * 64)
+    # Tampered index (entry edited, not rehashed) refuses.
+    bad = copy.deepcopy(index)
+    bad["entries"][0]["symbol"] = "EURUSD"
+    with pytest.raises(ValueError, match="archive_index"):
+        mint_rebind_proof(
+            demo_old, demo_new, old_key=OLD, new_key=NEW,
+            rebound_at=mid, archive_index=bad,
+            now=NOW + timedelta(hours=5))
+    # Bundle absent from the index refuses by name.
+    with pytest.raises(ValueError, match="not_in_index"):
+        mint_rebind_proof(
+            demo_old, real_new, old_key=OLD, new_key=NEW,
+            rebound_at=(NOW + timedelta(hours=1)).isoformat(),
+            demo=True, archive_index=index,
+            now=NOW + timedelta(hours=5))
+    # Intervening same-env capture: not consecutive.
+    demo_mid = forged(NOW + timedelta(minutes=30), 0, OLD)
+    with pytest.raises(ValueError, match="intervening"):
+        mint_rebind_proof(
+            demo_old, demo_new, old_key=OLD, new_key=NEW,
+            rebound_at=(NOW + timedelta(minutes=45)).isoformat(),
+            archive_index=_index([demo_old, demo_mid, demo_new]),
+            now=NOW + timedelta(hours=5))
+    # Old generation captured after the new bundle: flap.
+    demo_late_old = forged(NOW + timedelta(hours=2), 0, OLD)
+    with pytest.raises(ValueError, match="old_generation"):
+        mint_rebind_proof(
+            demo_old, demo_new, old_key=OLD, new_key=NEW,
+            rebound_at=mid,
+            archive_index=_index(
+                [demo_old, demo_new, demo_late_old]),
+            now=NOW + timedelta(hours=5))
+    # Demo schema: recap after real-new is adjacent;
+    # recap between demo-old and real-new intervenes.
+    demo_recap = forged(NOW + timedelta(hours=3), 0, NEW)
+    proof = mint_rebind_proof(
+        demo_old, real_new, old_key=OLD, new_key=NEW,
+        rebound_at=(NOW + timedelta(hours=1)).isoformat(),
+        demo=True,
+        archive_index=_index([demo_old, real_new, demo_recap]),
+        now=NOW + timedelta(hours=5))
+    assert verify_demo_key_rebind_proof(
+        proof, identity_key_map(NEW, OLD))
+    with pytest.raises(ValueError, match="intervening"):
+        mint_rebind_proof(
+            demo_old, real_new, old_key=OLD, new_key=NEW,
+            rebound_at=(NOW + timedelta(minutes=30)).isoformat(),
+            demo=True,
+            archive_index=_index(
+                [demo_old, demo_new, real_new]),
+            now=NOW + timedelta(hours=5))
+
+
+def test_cli_adjacency_flags(tmp_path):
+    demo_old, demo_new, _ = bundles()
+    index = _index([demo_old, demo_new])
+    old_p = tmp_path / "old.json"
+    new_p = tmp_path / "new.json"
+    index_p = tmp_path / "index.json"
+    out_p = tmp_path / "proof.json"
+    old_p.write_text(json.dumps(demo_old))
+    new_p.write_text(json.dumps(demo_new))
+    index_p.write_text(json.dumps(index))
+    args = ["--old-bundle", str(old_p),
+            "--new-bundle", str(new_p),
+            "--rebound-at",
+            (NOW + timedelta(minutes=30)).isoformat(),
+            "--archive-index", str(index_p),
+            "--expected-index-hash", index["index_hash"],
+            "--out", str(out_p)]
+    run = _run_cli(tmp_path, args)
+    assert run.returncode == 0, run.stderr
+    assert "adjacency_in_supplied_index=" in run.stderr
+    assert "adjacency_anchor=expected" in run.stderr
+    assert OLD not in run.stdout + run.stderr
+    # Wrong anchor refuses, nothing written.
+    out2 = tmp_path / "proof2.json"
+    bad = [a if a != index["index_hash"] else "0" * 64
+           for a in args]
+    bad[-1] = str(out2)
+    run = _run_cli(tmp_path, bad)
+    assert run.returncode == 2
+    assert "anchor_mismatch" in run.stderr
+    assert not out2.exists()
+    # Expected hash without an index refuses by name.
+    run = _run_cli(tmp_path, [
+        "--old-bundle", str(old_p),
+        "--new-bundle", str(new_p),
+        "--rebound-at",
+        (NOW + timedelta(minutes=30)).isoformat(),
+        "--expected-index-hash", index["index_hash"]])
+    assert run.returncode == 2
+    assert "requires_archive_index" in run.stderr
+
+
+def _rehash(index):
+    prev = None
+    for entry in index["entries"]:
+        entry["prev_entry_hash"] = prev
+        entry["entry_hash"] = _hash({
+            k: v for k, v in entry.items()
+            if k != "entry_hash"})
+        prev = entry["entry_hash"]
+    index["head_entry_hash"] = prev
+    index["index_hash"] = _hash({
+        k: v for k, v in index.items() if k != "index_hash"})
+    return index
+
+
+def test_mint_adjacency_breaker_guards():
+    demo_old, demo_new, _ = bundles()
+    mid = (NOW + timedelta(minutes=30)).isoformat()
+    demo_mid = forged(NOW + timedelta(minutes=30), 0, OLD)
+    # Suffix-variant symbol intervening still breaks the
+    # consumer transition: consecutive-in-env scope.
+    index = _index([demo_old, demo_mid, demo_new])
+    index["entries"][1]["symbol"] = "XAUUSD.m"
+    with pytest.raises(ValueError, match="intervening|rebind"):
+        mint_rebind_proof(
+            demo_old, demo_new, old_key=OLD, new_key=NEW,
+            rebound_at=(NOW + timedelta(minutes=45)).isoformat(),
+            archive_index=_rehash(index),
+            now=NOW + timedelta(hours=5))
+    # Legacy null generation inside the window refuses.
+    index = _index([demo_old, demo_mid, demo_new])
+    index["entries"][1]["key_id"] = None
+    with pytest.raises(ValueError, match="generation_unknown"):
+        mint_rebind_proof(
+            demo_old, demo_new, old_key=OLD, new_key=NEW,
+            rebound_at=(NOW + timedelta(minutes=45)).isoformat(),
+            archive_index=_rehash(index),
+            now=NOW + timedelta(hours=5))
+    # Contest old-generation capture after rebound_at:
+    # generation order is global, not env-scoped.
+    contest_old = forged(NOW + timedelta(hours=2), 1, OLD)
+    with pytest.raises(ValueError, match="old_generation"):
+        mint_rebind_proof(
+            demo_old, demo_new, old_key=OLD, new_key=NEW,
+            rebound_at=mid,
+            archive_index=_index(
+                [demo_old, demo_new, contest_old]),
+            now=NOW + timedelta(hours=5))
+    # Non-canonical captured_at (offset form) refuses even
+    # rehashed: builder emits canonical UTC only.
+    index = _index([demo_old, demo_new])
+    index["entries"][0]["captured_at"] = \
+        "2026-12-26T06:00:00+01:00"
+    with pytest.raises(ValueError, match="noncanonical"):
+        mint_rebind_proof(
+            demo_old, demo_new, old_key=OLD, new_key=NEW,
+            rebound_at=mid, archive_index=_rehash(index),
+            now=NOW + timedelta(hours=5))
