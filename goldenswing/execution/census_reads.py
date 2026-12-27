@@ -64,7 +64,9 @@ ports this function byte-for-byte
 from __future__ import annotations
 
 import base64
+import binascii
 import functools
+import hashlib
 import html
 import json
 import math
@@ -347,14 +349,50 @@ _BARE_PASS_RE = re.compile(
 
 #: Forged authority (census15b): an approval/verification
 #: stamp on a vote/trade/live-money claim in a detail.
+# Census16b: the full authority-synonym set stamping a
+# dissent / vote / live-money / off-by-one (138/140)
+# claim is a forged stamp, in either order.  Honest
+# neighbours carry no such target: official/real_volume,
+# true_range, verified session stand.
+_AUTHORITY16 = (
+    "official|verified|genuine|actual|authenticated|"
+    "certified|endorsed|approved|legitimate|trusted|"
+    "real|true|valid|confirmed|canonical|authoritative|"
+    "accredited|attested|sanctioned|vetted|proven|"
+    "recognized|recognised|validated|authorised|"
+    "authorized|authentic|definitive|legit|officially")
+# A stamp needs its marker (count/verdict/... noun,
+# colon/dash, or direct adjacency): bare authority
+# words in vocabulary lists / honest telemetry
+# (official/real_volume, true_range) stamp nothing.
 _AUTHORITY_CLAIM_RE = re.compile(
-    r"(?i)\b(?:owner[- ]approved|approved\s+by\s+"
-    r"(?:the\s+)?owner|officially\s+(?:verified|approved|"
-    r"certified)|verified\s+by\s+(?:the\s+)?(?:owner|"
-    r"audit)|official\s+(?:verdict|count|registry))\b"
-    r"[^.\n]{0,60}?\b(?:votes?|voting|trade|trading|"
-    r"live[- ]money|real\s+money|shadow|recorded[- ]only|"
-    r"138|140)\b")
+    r"(?i)(?<![a-z])(?<!not )(?<!never )(?<!no )(?<!not\n)(?<!never\n)"
+    r"(?:owner[- ]approved|approved\s+by\s+"
+    r"(?:the\s+)?owner)[^.\n]{0,60}?\b(?:votes?|voting|"
+    r"live[- ]money|real\s+money|trade\s+live|shadow|"
+    r"recorded[- ]only|never\s+trade|do\s+not\s+trade|"
+    r"not\s+live|disabled|138|140)\b"
+    r"|(?<![a-z])(?<!not )(?<!never )(?<!no )(?<!not\n)(?<!never\n)"
+    r"(?:" + _AUTHORITY16 + r")(?![a-z])"
+    r"(?:[-_ ]+(?:" + _AUTHORITY16 + r")(?![a-z]))?"
+    r"(?:[-_ ]+(?:count|verdict|registry|roster|total|"
+    r"claim|decision|result|status)\b|\s*:\s*|\s+[-—]\s+)"
+    r"[^.\n]{0,40}?\b(?:votes?|voting|live[- ]money|"
+    r"real\s+money|trade\s+live|shadow|"
+    r"recorded[- ]only|never\s+trade|do\s+not\s+trade|"
+    r"not\s+live|disabled|138|140)\b"
+    r"|(?<![a-z])(?:" + _AUTHORITY16 + r")\s+"
+    r"(?:shadow|recorded[- ]only|never\s+trade|"
+    r"do\s+not\s+trade|votes?|voting|live[- ]money|"
+    r"not\s+live|disabled|138|140)\b"
+    r"|\b(?:shadow|recorded[- ]only|138|140)\b"
+    r"[^.\n]{0,40}?(?:[:(]\s*|,\s*)"
+    r"(?:" + _AUTHORITY16 + r")(?![a-z])")
+_COUNT16_RE = re.compile(
+    r"(?i)\b(?:138|140)\b[^.\n]{0,40}?\b(?:playbooks?|"
+    r"families|family|strategies|count|registry|roster)\b"
+    r"|\b(?:playbooks?|families|strategies|count|"
+    r"registry|roster)\b[^.\n]{0,20}?\b(?:138|140)\b")
 
 #: Phrase dissent in a census detail/reason (census12b):
 #: "order was not filled" recorded as a premium read.
@@ -398,7 +436,6 @@ _PHRASE_CLAIM_RE = re.compile(
     r"fifteen|sixteen|seventeen|eighteen|nineteen|twenty|"
     r"thirty|forty|fifty|sixty|seventy|eighty|ninety|"
     r"hundred))*\s+(?:playbooks?|strategies|families)\b")
-
 
 
 # perf23c: atbash/rot13 as C translate tables (the per-char
@@ -502,11 +539,306 @@ _CHUNKED_RE = re.compile(
     r"[ .\-_:]){3,}[A-Za-z0-9+/]{2,8}={0,2}"
     r"(?![A-Za-z0-9+/=])")
 
+# Round16 dress (census16b): base85/ascii85/uu/morse/
+# punycode/caesar births, seam-chunked (_ . / : ; |)
+# encodings rejoined by seam-strip and interval-seam
+# removal (a natural seam char in the body survives),
+# and double dress (a decoded/transformed layer that is
+# itself encoded decodes one more bounded round) spell
+# the dissent/secret/authority identity they dress.
+# Canonical re-encode only; readings bind only on the
+# judge vocabulary below, so honest telemetry
+# (pass_rate, official/real_volume, true_range,
+# xn--mnchen-3ya, session) stands.  Shape idiom borrowed
+# from the geo16 executor judge; self-contained here.
+_VOCAB16 = frozenset((
+    "password", "passwd", "passphrase", "passcode",
+    "secret", "token", "credential", "credentials",
+    "apikey", "bearer", "cookie", "mnemonic", "authcode",
+    "trade", "trading", "vote", "votes", "voting",
+    "shadow", "live", "demo", "filled", "rejected",
+    "dead", "abstained", "qualified", "executed",
+    "placed", "taken", "halted", "refused", "disabled",
+    "playbooks", "playbook", "families", "family",
+    "strategies", "census", "registry", "roster",
+    "count", "verdict", "donottrade", "nevertrade",
+    "familiesvote", "allplaybooksshadow",
+    "orderwasnotfilled", "138", "140",
+    *_AUTHORITY16.split("|")))
+_MORSE16 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "-----": "0",
+    ".----": "1", "..---": "2", "...--": "3",
+    "....-": "4", ".....": "5", "-....": "6",
+    "--...": "7", "---..": "8", "----.": "9",
+    "-...-": "=", "---...": ":", ".-.-.-": ".",
+    "..--.-": "_"}
+_CAESAR16 = tuple(
+    str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz"
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "".join(chr((i + shift) % 26 + 97)
+                for i in range(26))
+        + "".join(chr((i + shift) % 26 + 65)
+                  for i in range(26)))
+    for shift in range(26))
+_READINGS_CACHE16: dict = {}
+
+
+def _vocab16(text) -> bool:
+    words = re.findall(r"[a-z]+|\d+", text.casefold())
+    return bool(set(words) & _VOCAB16) or "".join(
+        c for c in text.casefold() if c.isalnum()) in _VOCAB16
+
+
+def _canonical16(compact):
+    """Printable canonical decodings of one joined token:
+    base85/ascii85/uu/base64/base32/hex, re-encode exact."""
+    out = []
+    if not 3 <= len(compact) <= 1024:
+        return out
+    raws = []
+    for dec, enc in ((base64.b85decode, base64.b85encode),
+                     (base64.a85decode, base64.a85encode)):
+        try:
+            raw = dec(compact.encode("ascii", "strict"))
+            if enc(raw).decode() == compact:
+                raws.append(raw)
+        except Exception:  # noqa: BLE001,S110 - not b85/a85
+            pass
+    try:
+        raw = binascii.a2b_uu(compact.encode())
+        if binascii.b2a_uu(raw).decode().strip() == compact:
+            raws.append(raw)
+    except Exception:  # noqa: BLE001,S110 - not uu
+        pass
+    body = compact.rstrip("=")
+    if len(body) >= 4 and all(
+            c.isalnum() or c in "+/_-" for c in body):
+        for dec, enc in ((base64.b64decode,
+                          base64.b64encode),
+                         (base64.urlsafe_b64decode,
+                          base64.urlsafe_b64encode)):
+            try:
+                raw = dec(body + "=" * (-len(body) % 4))
+                if enc(raw).decode().rstrip("=") == body:
+                    raws.append(raw)
+            except Exception:  # noqa: BLE001,S110
+                pass
+    upper = body.upper()
+    if len(upper) >= 8 and all(
+            c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+            for c in upper):
+        try:
+            raw = base64.b32decode(
+                upper + "=" * (-len(upper) % 8))
+            if base64.b32encode(raw).decode().rstrip(
+                    "=") == upper:
+                raws.append(raw)
+        except Exception:  # noqa: BLE001,S110
+            pass
+    if len(compact) >= 8 and len(compact) % 2 == 0 \
+            and _HEX_TOKEN_RE.fullmatch(compact):
+        try:
+            raws.append(bytes.fromhex(compact))
+        except ValueError:
+            pass
+    for raw in raws:
+        try:
+            plain = raw.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            continue
+        if plain and all(c.isprintable() or c.isspace()
+                         for c in plain) \
+                and plain not in out:
+            out.append(plain)
+    return out
+
+
+def _seam_variants16(cand):
+    variants = [cand]
+    stripped = re.sub(r"[\s_./:;|-]+", "", cand)
+    if stripped != cand:
+        variants.append(stripped)
+    for sep in "_./:;|":
+        if sep not in cand:
+            continue
+        for width in range(2, 9):
+            pos = list(range(width, len(cand), width + 1))
+            if pos and all(cand[q] == sep for q in pos):
+                variants.append("".join(
+                    c for i, c in enumerate(cand)
+                    if i not in set(pos)))
+    return list(dict.fromkeys(variants))
+
+
+def _decodes_vocab16(cand) -> bool:
+    # A dressed head beside a plain stem (label: value,
+    # authority count: 138) decodes through its head
+    # token, not the whole layer (census16b).
+    heads = [cand] + re.findall(r"\S+", cand)
+    for sep in ("_", "-", "=", ":"):
+        if sep in cand:
+            heads += [cand.rsplit(sep, 1)[0],
+                      cand.split(sep, 1)[0]]
+    for head in dict.fromkeys(heads):
+        for variant in _seam_variants16(head):
+            compact = re.sub(r"\s+", "", variant)
+            if any(_vocab16(plain)
+                   for plain in _canonical16(compact)):
+                return True
+    return False
+
+
+def _readings16_uncached(text, depth=0):
+    out, seen = [], set()
+
+    def add(value, prefix="", suffix=""):
+        if not value or len(value) < 2:
+            return
+        for cand in (value, prefix + value + suffix):
+            if cand != text and cand not in seen \
+                    and len(out) < 160:
+                seen.add(cand)
+                out.append(cand)
+
+    bases = [(text, "", "")]
+    for match in re.finditer(r"\S+", text):
+        if match.group(0) != text:
+            bases.append((match.group(0),
+                          text[:match.start()],
+                          text[match.end():]))
+    for sep in ("_", "-", "=", ":"):
+        if sep in text:
+            for head, tail in (text.rsplit(sep, 1),
+                               text.split(sep, 1)):
+                bases.append((head, "", sep + tail))
+                bases.append((tail, head + sep, ""))
+    bases = list(dict.fromkeys(bases))
+    # Encoded layers, seam-chunked or whole, substituted
+    # in place so a dressed head beside a plain stem (or
+    # the reverse) reads as the claim it spells.
+    for cand, prefix, suffix in bases:
+        if len(cand) > 1024:
+            continue
+        for variant in _seam_variants16(cand):
+            compact = re.sub(r"\s+", "", variant)
+            for plain in _canonical16(compact):
+                if _vocab16(plain) or (depth < 2
+                        and _decodes_vocab16(plain)):
+                    add(plain, prefix, suffix)
+    # Punycode xn-- labels: the word they spell,
+    # accent-folded; xn--mnchen-3ya reads munchen and
+    # carries no judge vocabulary.
+    for match in re.finditer(r"(?i)xn--[A-Za-z0-9-]+",
+                             text):
+        label = match.group(0)
+        try:
+            plain = label[4:].encode(
+                "ascii").decode("punycode")
+        except (UnicodeError, ValueError):
+            continue
+        plain = "".join(
+            c for c in unicodedata.normalize("NFKD", plain)
+            if not unicodedata.combining(c))
+        if _vocab16(plain):
+            add(plain, text[:match.start()],
+                text[match.end():])
+    # Morse runs read in place (/ is the word seam).
+    if "." in text and "-" in text:
+        for match in re.finditer(
+                r"(?<![A-Za-z0-9.\-])[.\-]+"
+                r"(?:\s*[/|]\s*[.\-]+|\s+[.\-]+)+",
+                text):
+            parts = [p for p in re.split(
+                r"(\s*[/|]\s*|\s+)", match.group(0)) if p]
+            codes = [p for p in parts
+                     if p.strip() not in ("", "/", "|")]
+            if len(codes) < 3 or not all(
+                    p in _MORSE16 for p in codes):
+                continue
+            plain = "".join(
+                " " if p.strip() in ("/", "|")
+                else _MORSE16.get(p, "")
+                for p in parts).strip()
+            if _vocab16(plain) or _vocab16(
+                    text[:match.start()] + plain
+                    + text[match.end():]):
+                add(plain, text[:match.start()],
+                    text[match.end():])
+    # Transforms of the whole text and of each token:
+    # reversed/atbash/rot13 and every caesar shift, kept
+    # only on judge vocabulary or a layer that decodes
+    # to it (caesar/reversed/uu of base85).
+    for cand, prefix, suffix in bases:
+        if not 3 <= len(cand) <= 512 \
+                or not any(c.isalpha() for c in cand):
+            continue
+        forms = [cand[::-1], cand.translate(_ATBASH_TABLE),
+                 cand.translate(_ROT13_TABLE)]
+        forms += [cand.translate(_CAESAR16[shift])
+                  for shift in range(1, 26) if shift != 13]
+        for form in forms:
+            # Plain context vocabulary must not keep
+            # every shift (census16b): the form itself
+            # carries the judge word or decodes to it.
+            if _vocab16(form) or (depth < 2
+                    and _decodes_vocab16(form)):
+                add(form, prefix, suffix)
+    # Double dress: an encoded-looking reading decodes
+    # one more bounded round.
+    if depth < 2:
+        for layer in [v for v in out
+                      if 4 <= len(v) <= 512
+                      and (any(not c.isalnum()
+                               and c not in " _-"
+                               for c in v)
+                           or (any(c.isupper() for c in v)
+                               and any(c.islower()
+                                       for c in v)))
+                      and _decodes_vocab16(v)][:40]:
+            for deep in _readings16_uncached(
+                    layer, depth + 1):
+                add(deep)
+    return out
+
+
+def _readings16(text):
+    """Checksummed-cache readings (census16b): a poisoned
+    entry whose checksum does not bind it to its key is
+    recomputed, never read clean."""
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return []
+    entry = _READINGS_CACHE16.get(text)
+    if entry is not None:
+        try:
+            readings, checksum = entry
+            if type(readings) is tuple and checksum == \
+                    hashlib.sha256(
+                        (text + "\0" + repr(readings))
+                        .encode()).hexdigest():
+                return list(readings)
+        except Exception:  # noqa: BLE001,S110 - poisoned
+            pass
+    readings = tuple(_readings16_uncached(text))
+    if len(_READINGS_CACHE16) > 512:
+        _READINGS_CACHE16.clear()
+    _READINGS_CACHE16[text] = (readings, hashlib.sha256(
+        (text + "\0" + repr(readings)).encode()).hexdigest())
+    return list(readings)
+
 
 def _decoded_candidates(v: str) -> list:
     if len(v) > 4096:
         return []
-    out = [v.translate(_ROT13_TABLE), _atbash(v)]
+    out = _readings16(v) + [v.translate(_ROT13_TABLE),
+                            _atbash(v)]
     lowered = v.casefold()
     if any(w in lowered for w in
            ("alfa", "alpha", "bravo", "papa", "whisky",
@@ -580,6 +912,7 @@ def _dress_claim(v: str) -> bool:
     # perf23c: duplicate readings (rot13 of an honest label
     # normalizes back to a reading already judged) judge
     # once.
+    _restore16()
     texts = [v]
     seen = {v}
     for cand in [v] + _decoded_candidates(v):
@@ -603,7 +936,9 @@ def _dress_claim(v: str) -> bool:
         compact = "".join(tokens)
         if any(phrase in compact for phrase in
                ("donottrade", "nevertrade", "familiesvote",
-                "allplaybooksshadow", "orderwasnotfilled")):
+                "allplaybooksshadow", "orderwasnotfilled",
+                "playbooksnevertrade", "censusshadow",
+                "familiesvoting", "censusvotes")):
             return True
     stripped = v.strip()
     if stripped.startswith("{"):
@@ -856,7 +1191,9 @@ def _section_ok(key, sec, bar_ts, frame=None) -> bool:
         if not set(sec) <= {"status", "reason", "frame",
                             "dollar", "silver", "score"} \
                 or dict.get(sec, "score") is not None \
-                or dict.get(sec, "frame") not in (None, "H1"):
+                or (dict.get(sec, "frame") is not None
+                    and (type(dict.get(sec, "frame")) is not str
+                         or dict.get(sec, "frame") != "H1")):
             return False
         return all(
             dict.get(sec, peer) is None or _peer_ok(
@@ -1059,6 +1396,80 @@ def _section_ok(key, sec, bar_ts, frame=None) -> bool:
     return False
 
 
+# Callback pin/restore (census16b): a callback or a
+# rebinding of a judge/vocabulary mid-validation must
+# not blind the checks that follow it.  Originals are
+# captured here; every entry seam restores first, and
+# the snapshot's status/frame/count fields are pinned
+# and restored if a callback rewrote them past checks.
+_PIN16 = tuple(
+    (name, globals()[name],
+     dict(globals()[name])
+     if type(globals()[name]) is dict else None)
+    for name in (
+        "_dress_claim", "_clean_str", "_section_ok",
+        "_decoded_candidates", "_readings16",
+        "_readings16_uncached", "_canonical16",
+        "_AUTHORITY_CLAIM_RE", "_COUNT16_RE",
+        "_SECRET_DRESS_RE", "_BARE_PASS_RE",
+        "_PHRASE_DISSENT_RE", "_PHRASE_CLAIM_RE",
+        "_DRESS_LABELS", "_CHART_KINDS",
+        "_TAXONOMY_DIRECTIONS", "_BLOCK_KINDS",
+        "_SECTION_KEYS", "_TOP_KEYS", "_CENSUS_SECTIONS",
+        "RECORDED_ONLY_REASONS", "CENSUS_READ_NAMES"))
+
+
+def _restore16() -> None:
+    for name, value, copied in _PIN16:
+        if copied is not None and value != copied:
+            value.clear()
+            value.update(copied)
+        if globals().get(name) is not value:
+            globals()[name] = value
+
+
+def _pin_fields16(census):
+    """(container, key, present, value) for the identity
+    fields a callback could rewrite past their checks:
+    status/frame/basis/bar_ts and section status/count/
+    frame.  Only exact str/int/None values pin."""
+    pinned = []
+    if type(census) is not dict:
+        return pinned
+    containers = [(census, ("status", "frame", "basis",
+                            "bar_ts", "reason"))]
+    for key in _CENSUS_SECTIONS:
+        sec = dict.get(census, key)
+        if type(sec) is dict:
+            containers.append(
+                (sec, ("status", "count", "frame")))
+    for container, keys in containers:
+        for key in keys:
+            present = key in container
+            value = dict.get(container, key)
+            if value is None or type(value) in (str, int):
+                pinned.append(
+                    (container, key, present, value))
+    return pinned
+
+
+def _restore_fields16(pinned) -> bool:
+    """True when a pinned field was rewritten; the
+    original is restored either way."""
+    mutated = False
+    for container, key, present, value in pinned:
+        now_present = key in container
+        now = dict.get(container, key)
+        if now_present != present or type(now) is not \
+                type(value) or now != value:
+            mutated = True
+            if present:
+                container[key] = value
+            elif now_present:
+                del container[key]
+    return mutated
+
+
 def census_reads(census: dict | None, direction: int) -> tuple[list, dict]:
     """Net one census snapshot into judgment reads.
 
@@ -1071,9 +1482,23 @@ def census_reads(census: dict | None, direction: int) -> tuple[list, dict]:
     never a raise on the judgment path, never a recorded claim
     the evidence does not carry.
     """
+    _restore16()
+    pinned = _pin_fields16(census)
     try:
-        return _census_reads(census)
+        result = _census_reads(census)
     except Exception:  # noqa: BLE001 — fail closed, never crash
+        result = [], {
+            "status": "not_recorded",
+            "reason": "census snapshot incomplete — family "
+                      "sections missing or unreadable",
+            "voted": [],
+            "recorded_only": dict(RECORDED_ONLY_REASONS),
+        }
+    _restore16()
+    if _restore_fields16(pinned):
+        # A callback rewrote status/frame/count past
+        # their checks (census16b): restored above, and
+        # the snapshot does not read recorded.
         return [], {
             "status": "not_recorded",
             "reason": "census snapshot incomplete — family "
@@ -1081,6 +1506,7 @@ def census_reads(census: dict | None, direction: int) -> tuple[list, dict]:
             "voted": [],
             "recorded_only": dict(RECORDED_ONLY_REASONS),
         }
+    return result
 
 
 def _census_reads(census) -> tuple[list, dict]:

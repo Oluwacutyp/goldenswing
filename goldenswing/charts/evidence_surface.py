@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import hashlib
 import html
 import re
 import unicodedata
@@ -52,6 +53,7 @@ from ..execution.census_reads import (
 from ..execution.evidence_map import evidence_map
 from ..state_io import _dress14_dissent as _DISSENT15_JUDGE
 from ..state_io import _dress14_secret as _SECRET15_JUDGE
+from ..state_io import _forged15_text as _FORGED15_JUDGE
 from ..state_io import _restore_dress15 as _RESTORE15
 
 #: Evidence state -> (badge words, plain-words meaning). A code
@@ -859,6 +861,32 @@ def _dup14(text):
     return False
 
 
+# Checksummed caches (census16c): a planted entry is
+# not authority — only a (verdict, seal) pair this
+# module sealed is served; anything else recomputes.
+_CACHE_SALT16 = "census16c-evidence"
+
+
+def _cache_seal16(text, result):
+    return hashlib.sha256(
+        f"{_CACHE_SALT16}\x00{text}\x00{result}".encode(
+            "utf-8", "surrogatepass")).hexdigest()
+
+
+def _cache_get16(cache, text):
+    entry = cache.get(text)
+    if isinstance(entry, tuple) and len(entry) == 2 \
+            and entry[1] == _cache_seal16(text, entry[0]):
+        return entry[0]
+    return None
+
+
+def _cache_put16(cache, text, result):
+    if len(cache) > 4096:
+        cache.clear()
+    cache[text] = (result, _cache_seal16(text, result))
+
+
 _DRESSED14_CACHE: dict = {}
 
 
@@ -875,17 +903,22 @@ def _dressed14(value) -> bool:
     # the variant machinery per string made that build
     # seconds.  Lying subclasses never enter the cache;
     # the verdict is pure in the plain text.
-    if type(value) is str and plain in _DRESSED14_CACHE:
-        return _DRESSED14_CACHE[plain]
+    if type(value) is str:
+        cached = _cache_get16(_DRESSED14_CACHE, plain)
+        if cached is not None:
+            return cached
     result = _dressed14_uncached(plain)
     if type(value) is str:
-        if len(_DRESSED14_CACHE) > 4096:
-            _DRESSED14_CACHE.clear()
-        _DRESSED14_CACHE[plain] = result
+        _cache_put16(_DRESSED14_CACHE, plain, result)
     return result
 
 
 def _dressed14_uncached(plain: str) -> bool:
+    # Forged authority synonyms (census16c): real_ok /
+    # legit_demo bind here exactly as official_ok does.
+    _RESTORE15()
+    if _FORGED15_JUDGE(plain):
+        return True
     if _dup14(plain):
         return True
     for variant in _variants14(plain):
@@ -1271,20 +1304,23 @@ def _phrase12(value) -> bool:
     # exact-str memo, bounded, lying subclasses excluded.
     if not plain:
         return False
-    if type(value) is str and value in _PHRASE12_CACHE:
-        return _PHRASE12_CACHE[value]
+    if type(value) is str:
+        cached = _cache_get16(_PHRASE12_CACHE, value)
+        if cached is not None:
+            return cached
     # Dress14 halt phrases (census14c), plain and dressed —
     # same decoder as state_io/census/assessment.  Pinned
     # judge (census15c): callback rebinding cannot blind.
+    # Dressed secret labels (census16c) demote beside
+    # dissent: a note carrying one is not clean evidence.
     _RESTORE15()
     result = bool(_PHRASE12.search(plain)) \
         or _dressed_dissent13(value) \
         or _DISSENT15_JUDGE(value) \
+        or _SECRET15_JUDGE(value) \
         or _dressed14(value)
     if type(value) is str:
-        if len(_PHRASE12_CACHE) > 4096:
-            _PHRASE12_CACHE.clear()
-        _PHRASE12_CACHE[value] = result
+        _cache_put16(_PHRASE12_CACHE, value, result)
     return result
 
 
@@ -2138,13 +2174,21 @@ def _round10_forged(text: str) -> bool:
                        and r.strip(".,;:!?").casefold() == tok
                        for r in _raw)):
             return True
-        if tok[::-1] in ("session", "cookie", "credentials",
+        if tok[::-1] in ("cookie", "credentials",
                          "apikey", "password", "bearer") and (
                 i == 0 or (i + 1 < len(_raw) and any(
                     c.isdigit() for c in _raw[i + 1]))):
             # Leading / value-bearing reversed secret dress;
             # a reversed honest "...session" name (the
             # evidence seam checks reversed text) is not.
+            return True
+        if tok[::-1] == "session" and i + 1 < len(_raw) \
+                and any(c.isdigit()
+                        for c in _raw[i + 1]):
+            # Reversed session beside a value is dress;
+            # honest session / official_session alone
+            # stands (census16c: the reversed-text check
+            # in _text demoted both).
             return True
         if tok in ("session", "sessions", "cookie",
                    "cookies") and i + 1 < len(toks):
@@ -2366,12 +2410,19 @@ def _text(value) -> str:
     folded = re.sub(r"\b(?:\w )+(\w)\b",
                     lambda m: m.group(0).replace(" ", ""),
                     folded)
+    _integrity14()
     _restore12()
     # Dress14 secret labels/phrases (census14c): the field
     # is absent, never partial, like web13c dress.
+    # Round16 dissent/authority dress (census16c) renders
+    # absent too: dressed dissent riding verbatim was a
+    # clean render of a countermand.
     _RESTORE15()
-    if _SECRET15_JUDGE(_HONEST12.sub("honest", clean)) \
-            or _SECRET15_JUDGE(clean):
+    _honest_clean = _HONEST12.sub("honest", clean)
+    if (_honest_clean != clean
+            and _SECRET15_JUDGE(_honest_clean)) \
+            or _SECRET15_JUDGE(clean) \
+            or _phrase12(clean):
         return ""
     # Plain-phrase scrub (chart12c): spaced cvv / bare
     # spaced IBAN rode evidence text whole — this seam
@@ -2441,6 +2492,9 @@ _freeze12((
         "_BRAILLE14", "_NATO14", "_AUTH14_KEYS",
         "_SECRET14_KEYS", "_HONEST14_KEYS", "_DUP14_VOCAB",
         "_SYN14_SQUASH", "_SHIFTED14", "_integrity14",
+    "_DISSENT15_JUDGE", "_SECRET15_JUDGE",
+    "_FORGED15_JUDGE", "_RESTORE15",
+    "_cache_seal16", "_cache_get16", "_cache_put16",
     "_SECRET_TEXT", "_DRESSED_FORGED", "_DRESSED_SHAPE",
     "_ROUND10_CLAIM", "_ROUND10_PHRASES", "STATES",
     "_FAMILY_WORDS", "_text", "_state_of", "_rows",

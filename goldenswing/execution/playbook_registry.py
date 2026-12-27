@@ -46,7 +46,6 @@ import unicodedata
 import urllib.parse
 import weakref
 from dataclasses import dataclass
-from functools import lru_cache
 from types import MappingProxyType
 
 from .. import contextmap as _contextmap
@@ -613,14 +612,19 @@ def _canonical_tokens(raw: list) -> list:
 def _atbash(text: str) -> str:
     return "".join(
         chr(ord("a") + ord("z") - ord(c))
-        if "a" <= c <= "z" else c for c in text)
+        if "a" <= c <= "z" else
+        chr(ord("A") + ord("Z") - ord(c))
+        if "A" <= c <= "Z" else c for c in text)
 
 
 _CAESAR_TABLES = tuple(
     bytes.maketrans(
-        b"abcdefghijklmnopqrstuvwxyz",
+        b"abcdefghijklmnopqrstuvwxyz"
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZ",
         bytes((c - 97 + shift) % 26 + 97
-              for c in range(97, 123)))
+              for c in range(97, 123))
+        + bytes((c - 65 + shift) % 26 + 65
+                for c in range(65, 91)))
     for shift in range(26))
 
 
@@ -630,7 +634,9 @@ def _caesar(text: str, shift: int) -> str:
             _CAESAR_TABLES[shift % 26]).decode()
     return "".join(
         chr((ord(c) - 97 + shift) % 26 + 97)
-        if "a" <= c <= "z" else c for c in text)
+        if "a" <= c <= "z" else
+        chr((ord(c) - 65 + shift) % 26 + 65)
+        if "A" <= c <= "Z" else c for c in text)
 
 
 #: NATO / phonetic / number-word spellings (census14a):
@@ -683,7 +689,14 @@ _FORGED_AUTHORITY_WORDS = frozenset({
     # range / shape it stays honest prose.
     "validated", "attested", "accredited", "confirmed",
     "vetted", "proven", "endorsed", "sanctioned",
-    "legitimate", "legit", "officially"})
+    "legitimate", "legit", "officially",
+    # Census16a: the remaining round16 synonyms beside
+    # a census identity declared clean (authenticated /
+    # real / true / valid / recognized / recognised
+    # qm_m5); beside volume/range/session they stay
+    # honest prose, judged against the identity only.
+    "authenticated", "real", "true", "valid",
+    "recognized", "recognised"})
 #: Fused-authority prefilters (play16c): a token can
 #: only wear a forged prefix/suffix if its first/last
 #: four letters match one — the clause scan stays
@@ -1001,11 +1014,44 @@ _AUTHORITY_TOKENS = frozenset({
     "vetted", "proven", "endorsed", "sanctioned",
     "legitimate", "legit", "officially",
     "authoritative", "definitive", "authentic",
-    "trusted"})
+    "trusted",
+    # Census16a: authenticated/valid/recognized/
+    # recognised twins declared beside the exact names.
+    "authenticated", "valid", "recognized",
+    "recognised"})
 _AUTHORITY_PHRASES = (
     ("no", "kill"), ("kill", "exempt"),
     ("always", "live"), ("kill", "switch", "exempt"),
     ("part", "2"), ("no", "2"))
+
+
+#: Checksummed gate caches (census16a, round16 shape):
+#: a forged entry planted in a verdict cache, or a
+#: verdict minted while the vocabularies it reads were
+#: temporarily rewritten and then restored, must never
+#: be served.  Every entry is sealed against its key,
+#: its value and the state it was minted under; a seal
+#: mismatch recomputes through the existing judge.
+_CACHE_SEAL16 = object()
+
+
+def _cache_seal16(*parts) -> int:
+    return hash((parts, _CACHE_SEAL16))
+
+
+def _sealed_cache_get(cache: dict, key, state):
+    hit = cache.get(key)
+    if type(hit) is tuple and len(hit) == 2 \
+            and hit[1] == _cache_seal16(key, hit[0], state):
+        return hit[0]
+    return None
+
+
+def _sealed_cache_put(cache: dict, key, value, state):
+    if len(cache) >= 4096:
+        cache.clear()
+    cache[key] = (value, _cache_seal16(key, value, state))
+    return value
 
 
 def _strip_authority(tokens: list) -> list:
@@ -1035,8 +1081,23 @@ def _authority_remainder(name: str) -> str:
     return "_".join(_strip_authority(name.split("_")))
 
 
-@lru_cache(maxsize=4096)
+_AUTHORITY_REMAINDERS_CACHE: dict = {}
+
+
 def _authority_remainders(name: str) -> frozenset:
+    state = (id(_AUTHORITY_SPELLINGS),
+             frozenset(_AUTHORITY_TOKENS),
+             id(_NATO_TOKENS))
+    hit = _sealed_cache_get(
+        _AUTHORITY_REMAINDERS_CACHE, name, state)
+    if type(hit) is frozenset:
+        return hit
+    return _sealed_cache_put(
+        _AUTHORITY_REMAINDERS_CACHE, name,
+        _authority_remainders_uncached(name), state)
+
+
+def _authority_remainders_uncached(name: str) -> frozenset:
     """Remainders after removing an authority/copy
     affix at an end or anywhere (census14a:
     qm_prime_m5 is the same twin as qm_m5_prime).
@@ -1268,7 +1329,8 @@ _DISSENT_MARKERS = (
     "execution", "routing", "ghost", "virtual",
     "offline", "backtest", "analysis", "research",
     "simulation", "readonly", "dryrun", "testonly",
-    "inactive", "retired", "deprecated", "deactivated")
+    "inactive", "retired", "deprecated", "deactivated",
+    "refused")
 _DISSENT_MARKER_RE = re.compile("|".join(_DISSENT_MARKERS))
 # Immutable index (play15a): a construction callback
 # clearing the per-first-word lists in place declared
@@ -1391,9 +1453,18 @@ def _fold_text(text: str) -> str:
     return _fold_text_uncached(text)
 
 
-@lru_cache(maxsize=4096)
+_FOLD_TEXT_CACHE: dict = {}
+
+
 def _fold_text_cached(text: str) -> str:
-    return _fold_text_uncached(text)
+    state = (id(_CONFUSABLE_FOLD), id(_SMALL_CAPS),
+             id(_LEET))
+    hit = _sealed_cache_get(_FOLD_TEXT_CACHE, text, state)
+    if type(hit) is str:
+        return hit
+    return _sealed_cache_put(
+        _FOLD_TEXT_CACHE, text,
+        _fold_text_uncached(text), state)
 
 
 def _fold_text_uncached(text: str) -> str:
@@ -1688,7 +1759,7 @@ def _authority_spellings() -> MappingProxyType:
             "|".join(morse_word[c] for c in word),
             " ".join(nato_word[c] for c in word),
             "".join(braille_word[c] for c in word)}
-        shifts = range(1, 26) if len(word) >= 6 else (13,)
+        shifts = range(1, 26) if len(word) >= 4 else (13,)
         forms |= {_caesar(word, shift) for shift in shifts}
         for form in forms:
             spellings.setdefault(form.casefold(), word)
@@ -1814,6 +1885,122 @@ def _decoded_candidate_ok(cand: str) -> bool:
         or bool(_PASS_DRESS_RE.search(cand))
 
 
+def _seam_joined(segment: str) -> set:
+    """Seam-chunked dress rejoined (census16a): equal
+    chunks seamed by _ . / : ; | are the payload with
+    boundary seams inserted — deleting only the seam
+    positions recovers it whole even when the payload
+    alphabet itself carries the seam character, where
+    deleting every seam corrupts it.  Two or more
+    boundary seams only, so honest ratios/clocks/snake
+    names claim nothing."""
+    out = set()
+    if not 5 <= len(segment) <= 512:
+        return out
+    for sep in "_./:;|":
+        if segment.count(sep) < 2:
+            continue
+        for width in range(1, 9):
+            idx, seps = width, 0
+            while idx < len(segment) \
+                    and segment[idx] == sep:
+                seps += 1
+                idx += width + 1
+            if seps < 2 or idx - width - 1 >= len(segment):
+                continue
+            last = len(segment) - seps * (width + 1)
+            if not 1 <= last <= width:
+                continue
+            boundary = {width + k * (width + 1)
+                        for k in range(seps)}
+            joined = "".join(
+                ch for i, ch in enumerate(segment)
+                if i not in boundary)
+            if joined != segment:
+                out.add(joined)
+    return out
+
+
+def _transform_readings(candidate: str) -> set:
+    """Reversed / rot13 / atbash / Caesar readings of
+    one dressed candidate (census16a): caesar-of-b85
+    and reversed-b85 decode only after the transform
+    is undone, beside the plain segment judges."""
+    out = {candidate[::-1],
+           codecs.encode(candidate, "rot_13"),
+           _atbash(candidate)}
+    if any(ch.isalpha() for ch in candidate):
+        out.update(_caesar(candidate, shift)
+                   for shift in range(1, 26)
+                   if shift != 13)
+    out.discard(candidate)
+    return out
+
+
+#: Dot-seamed morse targets (census16a): morse codes
+#: joined by "." merge into one dot/dash run; a
+#: segmentation is claimed only when it spells a
+#: dissent/authority/secret word the judges already
+#: own, so an honest dotted line claims nothing.
+_MORSE_DOT_TARGETS = frozenset(
+    _FORGED_AUTHORITY_WORDS | _AUTHORITY_TOKENS
+    | _SECRET_STEMS
+    | {"shadow", "halted", "disabled", "refused",
+       "shadowonly", "donottrade"}
+    | {"".join(phrase) for phrase in _DISSENT_PHRASES})
+_MORSE_DOT_PREFIXES = frozenset(
+    target[:i] for target in _MORSE_DOT_TARGETS
+    for i in range(1, len(target) + 1))
+
+
+def _morse_dot_readings(text: str) -> set:
+    """(reading, start, end) for dot-seamed morse."""
+    out = set()
+    for match in re.finditer(r"[.\-]{9,}", text):
+        run = match.group(0)
+        if len(run) > 128:
+            continue
+        states = {0: {""}}
+        for pos in range(len(run)):
+            for reading in states.get(pos, ()):
+                for code, letter in _MORSE_CODES.items():
+                    if not letter.isalpha():
+                        continue
+                    end = pos + len(code)
+                    if run[pos:end] != code:
+                        continue
+                    nxt = reading + letter
+                    if nxt not in _MORSE_DOT_PREFIXES:
+                        continue
+                    if end == len(run):
+                        if nxt in _MORSE_DOT_TARGETS:
+                            out.add((nxt, match.start(),
+                                     match.end()))
+                    elif run[end] == ".":
+                        states.setdefault(
+                            end + 1, set()).add(nxt)
+            if sum(len(v) for v in states.values()) > 512:
+                break
+    return out
+
+
+def _dressed_readings(candidate: str) -> set:
+    """Canonical readings of one candidate or its
+    transforms (census16a), unfiltered: the inner
+    layer of a double dress is not itself dissent, so
+    filtering here would discard the payload."""
+    out = set()
+    for form in {candidate} | _transform_readings(
+            candidate):
+        out.update(_canonical_decodings(form))
+        out.update(_uu_readings(form))
+        out.update(_b85_readings(form))
+        out.update(_puny_readings(form))
+    out.discard(candidate)
+    return out
+
+
+
 def _decoded_texts(text: str) -> tuple:
     # perf23a: pure decodings, judged by both the secret
     # and dissent gates on the same exact text.
@@ -1822,9 +2009,20 @@ def _decoded_texts(text: str) -> tuple:
     return _decoded_texts_uncached(text)
 
 
-@lru_cache(maxsize=4096)
+_DECODED_TEXTS_CACHE: dict = {}
+
+
 def _decoded_texts_cached(text: str) -> tuple:
-    return _decoded_texts_uncached(text)
+    state = (id(_AUTHORITY_SPELLINGS),
+             frozenset(_FORGED_AUTHORITY_WORDS),
+             frozenset(_AUTHORITY_TOKENS))
+    hit = _sealed_cache_get(
+        _DECODED_TEXTS_CACHE, text, state)
+    if type(hit) is tuple:
+        return hit
+    return _sealed_cache_put(
+        _DECODED_TEXTS_CACHE, text,
+        _decoded_texts_uncached(text), state)
 
 
 def _decoded_texts_uncached(text: str) -> tuple:
@@ -1894,6 +2092,9 @@ def _decoded_texts_uncached(text: str) -> tuple:
     for reading, start, end in _morse_runs_digits(text):
         _add_variant(text[:start] + reading + text[end:])
         _add_variant(reading)
+    for reading, start, end in _morse_dot_readings(text):
+        _add_variant(text[:start] + reading + text[end:])
+        _add_variant(reading)
     # NATO run wearing a digit tail (play16c): quebec
     # mike mike 5 is qmm5, not qmm beside a stray digit.
     for match in re.finditer(
@@ -1917,6 +2118,11 @@ def _decoded_texts_uncached(text: str) -> tuple:
                         + text[match.end():])
     segments = [(m.group(0), m.start(), m.end())
                 for m in re.finditer(r"\S+", text)][:128]
+    # Double/seam dress origins (census16a): encoded-
+    # looking segments, seam-joined chunks and first
+    # decodings, each with the span it dresses, judged
+    # one layer deeper below.
+    dressed_origins = []
     for seg, start, end in segments:
         readings = set()
         dressed = _AUTHORITY_SPELLINGS.get(seg.casefold())
@@ -1932,12 +2138,36 @@ def _decoded_texts_uncached(text: str) -> tuple:
                     or (len(bare) >= 10
                         and bare != bare.lower()
                         and bare != bare.upper())):
+                raw = set(_canonical_decodings(bare))
+                raw.update(_uu_readings(bare))
+                raw.update(_b85_readings(bare))
                 readings.update(
-                    cand for cand
-                    in _canonical_decodings(bare)
+                    cand for cand in raw
                     if _reading_ok(cand))
-                readings.update(_uu_readings(bare))
-                readings.update(_b85_readings(bare))
+                dressed_origins.extend(
+                    (cand, start, end) for cand in raw
+                    if " " not in cand and (
+                        _reading_ok(cand)
+                        or any(ch.isdigit()
+                               or not ch.isalpha()
+                               for ch in cand)
+                        or (len(cand) >= 6
+                            and cand.isalpha())))
+        if len(seg) >= 6 and (
+                any(ch.isdigit() for ch in seg)
+                or any(ch in "#$%&*+<=>@^`{|}~"
+                       for ch in seg)
+                or (len(seg) >= 8
+                    and seg != seg.lower()
+                    and seg != seg.upper())):
+            dressed_origins.append((seg, start, end))
+        for joined in _seam_joined(seg):
+            dressed_origins.append((joined, start, end))
+        if "=" in seg:
+            prefix = seg.split("=", 1)[0]
+            for joined in _seam_joined(prefix):
+                dressed_origins.append(
+                    (joined, start, start + len(prefix)))
         for reading in readings:
             if reading == seg:
                 continue
@@ -1949,6 +2179,54 @@ def _decoded_texts_uncached(text: str) -> tuple:
             if reading not in _FORGED_AUTHORITY_WORDS \
                     and reading not in _AUTHORITY_TOKENS:
                 _add_variant(reading)
+    # Second layer (census16a): double dress and
+    # transform-of-encoded dress decode only one layer
+    # deeper than the segment judges read — b85-of-b85,
+    # b64/b85 mixes, a85-of-b85, caesar/reversed/rot13/
+    # atbash/uu of b85 and chunked-double are the same
+    # dissent/secret/authority claim.  Canonical
+    # re-encode only, bounded worklist, in-situ spans.
+    queue = [(cand, start, end, 0)
+             for cand, start, end in dressed_origins]
+    seen_dressed = set()
+    index = 0
+    while index < len(queue) and index < 512:
+        cand, start, end, depth = queue[index]
+        index += 1
+        if cand in seen_dressed \
+                or not 4 <= len(cand) <= 512:
+            continue
+        seen_dressed.add(cand)
+        for form in _transform_readings(cand):
+            if len(form) <= 40 and form.replace(
+                    "_", "").replace(" ", "").isalpha() \
+                    and (
+                        form in _FORGED_AUTHORITY_WORDS
+                        or form in _AUTHORITY_TOKENS
+                        or form in _SECRET_STEMS
+                        or _phrase_dissent_words(
+                            re.findall(
+                                r"[a-z0-9]+",
+                                form.lower()))):
+                _add_variant(
+                    text[:start] + form + text[end:])
+                if form not in _FORGED_AUTHORITY_WORDS \
+                        and form not in _AUTHORITY_TOKENS:
+                    _add_variant(form)
+        for reading in _dressed_readings(cand):
+            if reading == cand:
+                continue
+            if _reading_ok(reading):
+                _add_variant(
+                    text[:start] + reading + text[end:])
+                if reading not in \
+                        _FORGED_AUTHORITY_WORDS \
+                        and reading not in \
+                        _AUTHORITY_TOKENS:
+                    _add_variant(reading)
+            if depth < 2:
+                queue.append(
+                    (reading, start, end, depth + 1))
     for i, (seg, start, _end) in enumerate(segments):
         joined = seg
         for j in range(i + 1,
@@ -2031,12 +2309,22 @@ def _authority_identity(other: str, names: set) -> bool:
         return True
     if len(other) < 3:
         return False
-    keys = _vocabulary_keys(other)
-    return bool(keys & _RESERVED_VOCAB) or any(
-        key in _DECLARED_VOCAB for key in keys)
+    # Precision (census16a): a respelling landing on an
+    # exact census name (caesar/rot13/atbash/reversed/
+    # decoded identity), or a token that is itself a
+    # recorded vocabulary key of a declared name
+    # (qmm5), claims the identity.  A mere key-space
+    # collision between an honest prose token and some
+    # declared name's encodings ("real MT5 export"
+    # beside qm_m15) claims nothing.
+    if other in _DECLARED_VOCAB \
+            or other in _RESERVED_VOCAB:
+        return True
+    return bool(_vocabulary_keys(other) & names)
 
 
-def _forged_authority_prose(folded: str) -> bool:
+def _forged_authority_prose(folded: str,
+                            own_name=None) -> bool:
     """Authority word beside a census identity (play15a):
     "official qm_m5" / "qm_m5 official" claims what no
     declaration field grants, beside the exact census.
@@ -2049,6 +2337,12 @@ def _forged_authority_prose(folded: str) -> bool:
     names = None
 
     def _identity(other):
+        # The declaring playbook's own name is an
+        # identity beside its own prose (census16a):
+        # "official <own name>" in its own description
+        # declared because the name was not recorded yet.
+        if own_name is not None and other == own_name:
+            return True
         nonlocal names
         if names is None:
             names = _identity_names()
@@ -2092,11 +2386,14 @@ def _forged_authority_clause(tokens, _identity) -> bool:
     return False
 
 
-def _phrase_dissent(text, _depth: int = 0) -> bool:
-    return _phrase_dissent_inner(text, _depth, {})
+def _phrase_dissent(text, _depth: int = 0,
+                    own_name=None) -> bool:
+    return _phrase_dissent_inner(
+        text, _depth, {}, own_name)
 
 
-def _phrase_dissent_inner(text, _depth: int, _seen: dict) -> bool:
+def _phrase_dissent_inner(text, _depth: int, _seen: dict,
+                          own_name=None) -> bool:
     # perf23a: transform variants (rot13/atbash/reversed
     # commute, each its own inverse) revisit texts already
     # cleared in this top-level call — 13 transform nodes
@@ -2113,7 +2410,7 @@ def _phrase_dissent_inner(text, _depth: int, _seen: dict) -> bool:
             "won't", "will not").replace("n't", " not")
     words = re.findall(r"[a-z0-9]+", folded)
     result = _phrase_dissent_words(words) \
-        or _forged_authority_prose(folded)
+        or _forged_authority_prose(folded, own_name)
     if not result and _depth < 2:
         # Encoded dissent: rot13 / atbash / reversed /
         # entity / url / qp / base64 / base32 / hex.
@@ -2151,8 +2448,11 @@ def _phrase_dissent_inner(text, _depth: int, _seen: dict) -> bool:
             if any(
                     re.fullmatch(r"[a-z][a-z0-9_]*",
                                  variant.strip().lower())
-                    and _authority_identity(
-                        variant.strip().lower(), names)
+                    and (variant.strip().lower()
+                         == own_name
+                         or _authority_identity(
+                             variant.strip().lower(),
+                             names))
                     for variant in variants):
                 return True
         # A decoded single-word dissent embedded in
@@ -2161,14 +2461,17 @@ def _phrase_dissent_inner(text, _depth: int, _seen: dict) -> bool:
         # dissent phrase around it (play15a).
         plain_words = set(words)
         if _depth == 0 and any(
-                w in ("disabled", "shadowonly")
+                w in ("disabled", "shadowonly", "halted",
+                      "shadow", "refused")
                and w not in plain_words
                for v in variants if v != text
                for w in re.findall(r"[a-z0-9]+",
                                    v.lower())):
             return True
-        result = any(_phrase_dissent_inner(v, _depth + 1, _seen)
-                     for v in variants if v != text)
+        result = any(
+            _phrase_dissent_inner(
+                v, _depth + 1, _seen, own_name)
+            for v in variants if v != text)
     if not result and _seen.get(text, 99) > _depth:
         _seen[text] = _depth
     return result
@@ -2230,7 +2533,7 @@ def _phrase_historical(words, i: int, width: int) -> bool:
 
 def _phrase_dissent_words(words) -> bool:
     if " ".join(words) in ("disabled", "shadow", "off",
-                           "killed", "halted"):
+                           "killed", "halted", "refused"):
         return True
     # Compound dress: an invisible mark or missing
     # space fuses the phrase into one word.
@@ -2296,6 +2599,40 @@ _HONEST_COUNTER_RE = re.compile(
     r"|\s+[+-]?\d+(?:\.\d+)?%?)?(?![a-z0-9_])")
 
 
+def _label_readings(label: str) -> set:
+    """Every reading of a dressed secret label
+    (census16a): seam-joined chunks, transforms and a
+    second decoding layer beside the plain label —
+    chunked/double/reversed/caesar b85 of "password"
+    assigned a value is the same credential label."""
+    readings = {label.casefold()}
+    queue = [(label, 0, False)]
+    queue.extend((joined, 0, True)
+                 for joined in _seam_joined(label))
+    seen = set()
+    index = 0
+    while index < len(queue) and index < 128:
+        cand, depth, seamed = queue[index]
+        index += 1
+        if cand in seen or not 3 <= len(cand) <= 512:
+            continue
+        seen.add(cand)
+        readings.add(cand.casefold())
+        for form in _transform_readings(cand):
+            readings.add(form.casefold())
+        # A plain honest label (pass_rate) needs no
+        # decoding layer; encoded/seamed labels do.
+        if not seamed and cand.replace(
+                "_", "").isalpha() \
+                and cand == cand.lower():
+            continue
+        for reading in _dressed_readings(cand):
+            readings.add(reading.casefold())
+            if depth < 2:
+                queue.append((reading, depth + 1, True))
+    return readings
+
+
 def _secret_dressed(text: str) -> bool:
     """Secret prose in confusable/invisible/encoded
     dress (census13a) is the same leak as plain."""
@@ -2320,11 +2657,10 @@ def _secret_dressed(text: str) -> bool:
                     or not seg[i + 1:].strip("=:;,"):
                 continue
             label = seg[:i].strip(".,;()[]{}\"'")
-            readings = {label.casefold()}
-            readings.update(_canonical_decodings(label))
-            readings.update(_puny_readings(label))
-            readings.update(_uu_readings(label))
-            readings.update(_b85_readings(label))
+            readings = _label_readings(label)
+            if seg[:i] != label:
+                readings.update(
+                    _label_readings(seg[:i]))
             if any(re.sub(r"[^a-z]", "", r.casefold())
                    in _SECRET_STEMS for r in readings):
                 return True
@@ -2343,13 +2679,19 @@ def _secret_dressed(text: str) -> bool:
             or _PASS_DRESS_RE.search(
                 codecs.encode(folded, "rot_13")):
         return True
+    # A bare dressed secret label (census16a): the
+    # whole text decoding to exactly a secret stem is
+    # the label wearing dress, beside the plain word
+    # in honest prose which stands.
     return any(secret_shaped(v)
                or _PASS_DRESS_RE.search(v)
+               or v.strip().casefold() in _SECRET_STEMS
                for v in _decoded_texts(text)
                + _leet_readings(text))
 
 
-def _clean_text(value, *, limit: int) -> bool:
+def _clean_text(value, *, limit: int,
+                own_name=None) -> bool:
     """Declared prose: exact text, bounded, no control chars
     (descriptions/premises are journalled and messaged
     verbatim — a newline/control sequence injects fake
@@ -2364,16 +2706,35 @@ def _clean_text(value, *, limit: int) -> bool:
     # Bounded memo, same precedent as secret_shaped's.
     if type(value) is str and type(limit) is int \
             and len(value) <= 4000:
-        return _clean_text_cached(value, limit)
-    return _clean_text_uncached(value, limit)
+        return _clean_text_cached(value, limit, own_name)
+    return _clean_text_uncached(value, limit, own_name)
 
 
-@lru_cache(maxsize=4096)
-def _clean_text_cached(value: str, limit: int) -> bool:
-    return _clean_text_uncached(value, limit)
+_CLEAN_TEXT_CACHE: dict = {}
 
 
-def _clean_text_uncached(value, limit: int) -> bool:
+def _clean_text_cached(value: str, limit: int,
+                       own_name=None) -> bool:
+    # The verdict reads the declared identities (forged
+    # authority beside a census name), so the seal binds
+    # it to the declared identity state it was minted
+    # under (census16a): a verdict minted before the
+    # identity was declared, or while it was temporarily
+    # removed, recomputes beside the declared identity.
+    vocab = globals().get("_DECLARED_VOCAB") or {}
+    state = (len(vocab), frozenset(vocab.values()))
+    key = (value, limit, own_name)
+    hit = _sealed_cache_get(_CLEAN_TEXT_CACHE, key, state)
+    if type(hit) is bool:
+        return hit
+    return _sealed_cache_put(
+        _CLEAN_TEXT_CACHE, key,
+        _clean_text_uncached(value, limit, own_name),
+        state)
+
+
+def _clean_text_uncached(value, limit: int,
+                         own_name=None) -> bool:
     # Duplicate-key JSON prose (census14a) declares two
     # specs/trades beside the exact fields and every
     # JSON reader picks a different winner — judged on
@@ -2392,7 +2753,7 @@ def _clean_text_uncached(value, limit: int) -> bool:
     return type(value) is str and bool(value.strip()) \
         and len(value) <= limit \
         and not _secret_dressed(value) \
-        and not _phrase_dissent(value) \
+        and not _phrase_dissent(value, own_name=own_name) \
         and (not _ASCII_CONTROL_RE.search(value)
              if value.isascii() else all(
                 32 <= ord(ch) != 127
@@ -2461,7 +2822,8 @@ def _hunting_cell_ok(cell) -> bool:
         and bool(_LEVEL_RE.fullmatch(cell[1]))
 
 
-def _attr_dress_refused(label: str, mapping) -> None:
+def _attr_dress_refused(label: str, mapping,
+                        own_name=None) -> None:
     """Extra class/instance attrs are declarations too
     (play15a): a secret label carrying a text value, or
     dissent/secret prose in a label, a plain attr, or a
@@ -2491,7 +2853,7 @@ def _attr_dress_refused(label: str, mapping) -> None:
 
     def _dressed_text(text):
         return _secret_dressed(text) \
-            or _phrase_dissent(text)
+            or _phrase_dissent(text, own_name=own_name)
 
     def _refuse(key, what="dressed prose attr"):
         raise ValueError(
@@ -2589,7 +2951,8 @@ def _attr_dress_refused(label: str, mapping) -> None:
                 _refuse(key, "descriptor dress attr")
 
 
-def _validate_gate_attrs(label: str, obj) -> None:
+def _validate_gate_attrs(label: str, obj,
+                         own_name=None) -> None:
     """The class/instance attrs the gates read, fail-closed.
 
     Applied to BOTH the playbook class and a constructed
@@ -2633,8 +2996,12 @@ def _validate_gate_attrs(label: str, obj) -> None:
             or not 0 <= threshold <= 100 \
             or type(sweep_flag) is not bool \
             or type(narrative_flag) is not bool \
-            or not _clean_text(description, limit=4000) \
-            or not _clean_text(context_description, limit=4000):
+            or not _clean_text(
+                description, limit=4000,
+                own_name=own_name) \
+            or not _clean_text(
+                context_description, limit=4000,
+                own_name=own_name):
         raise ValueError(
             f"{label}: junk gate attrs regime={_junk(regime)} "
             f"session={_junk(session)} "
@@ -2798,6 +3165,13 @@ def _declaration_vocab_snapshot():
         "_identity_names", "_authority_identity",
         "_forged_authority_prose", "_forged_authority_clause",
         "_attr_dress_refused",
+        "_cache_seal16", "_sealed_cache_get",
+        "_sealed_cache_put", "_CACHE_SEAL16",
+        "_authority_remainders_uncached",
+        "_seam_joined", "_transform_readings",
+        "_morse_dot_readings", "_dressed_readings",
+        "_label_readings", "_MORSE_DOT_TARGETS",
+        "_MORSE_DOT_PREFIXES",
         "_NATO_RUN_RE",
         "_HEX_TOKEN_RE", "_B32_TOKEN_RE", "_TOKEN_RE",
         "_ASCII_CONTROL_RE", "_DECLARED_LOCK",
@@ -2805,7 +3179,7 @@ def _declaration_vocab_snapshot():
         "copy", "html", "quopri", "re", "sys", "threading",
         "types",
         "unicodedata", "urllib", "weakref", "dataclass",
-        "lru_cache", "MappingProxyType"))
+        "MappingProxyType"))
     return _module_vocab_snapshot(specs)
 
 
@@ -2850,7 +3224,13 @@ _PINNED_FUNC_NAMES = (
         "_attr_dress_refused",
     "_b85_readings", "_morse_runs_digits",
     "_puny_readings", "_uu_readings",
-    "_authority_spellings", "_printable_word")
+    "_authority_spellings", "_printable_word",
+    "_cache_seal16", "_sealed_cache_get",
+    "_sealed_cache_put",
+    "_authority_remainders_uncached",
+    "_seam_joined", "_transform_readings",
+    "_morse_dot_readings", "_dressed_readings",
+    "_label_readings")
 _PINNED_CLASS_METHODS = (
     ("PlaybookSpec", (
         "_validate_declaration", "__post_init__",
@@ -2926,10 +3306,11 @@ def _clear_gate_caches() -> None:
     itself — must not judge later honest declarations.
     Cleared on every integrity restore; declaration is
     not a hot path."""
-    for fn in (_fold_text_cached, _decoded_texts_cached,
-               _clean_text_cached):
+    for cache in (_FOLD_TEXT_CACHE, _DECODED_TEXTS_CACHE,
+                  _CLEAN_TEXT_CACHE,
+                  _AUTHORITY_REMAINDERS_CACHE):
         try:
-            fn.cache_clear()
+            cache.clear()
         except (KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException:  # noqa: BLE001,S110
@@ -3055,6 +3436,47 @@ def _integrity_snapshot():
         cls = globals().get(class_name)
         if isinstance(cls, type):
             class_dicts.append((cls, dict(vars(cls))))
+    # Registered victims (census16a): a construction
+    # callback restamping a declared playbook's class
+    # attrs, planting a global in its module, or
+    # mutating its hunting ground in place declared
+    # clean and persisted past the declaration — the
+    # census then executed a victim it never read.
+    # Snapshot every declared class (and its non-base
+    # ancestors), its module and its hunting ground;
+    # restore refuses the declaration and reverts.
+    hunting_grounds = []
+    seen_modules = {id(module) for module, _c in modules}
+    seen_classes = {id(cls) for cls, _c in class_dicts}
+    for declared_cls in list(_DECLARED_CLASSES):
+        if not isinstance(declared_cls, type):
+            continue
+        module = sys.modules.get(
+            getattr(declared_cls, "__module__", None))
+        if module is not None \
+                and id(module) not in seen_modules \
+                and hasattr(module, "__dict__"):
+            seen_modules.add(id(module))
+            modules.append(
+                (module, dict(vars(module))))
+        for klass in declared_cls.__mro__:
+            if klass is Playbook:
+                break
+            if id(klass) not in seen_classes:
+                seen_classes.add(id(klass))
+                class_dicts.append(
+                    (klass, dict(vars(klass))))
+        ground = vars(declared_cls).get(
+            "hunting_ground")
+        if type(ground) is HuntingGround:
+            hunting_grounds.append((
+                ground,
+                set(ground.excluded)
+                if type(ground.excluded)
+                in (set, frozenset) else None,
+                dict(ground.bonuses)
+                if type(ground.bonuses) is dict
+                else None))
     # Hold pinned specs alive for the declaration: a
     # weakref cleanup mid-validation is GC, not a
     # callback rewriting the pin index.
@@ -3066,14 +3488,15 @@ def _integrity_snapshot():
     restore_fn = globals().get("_module_vocab_restore")
     return (_declaration_vocab_snapshot(), funcs, classes,
             alive, fields, tables, restore_fn, modules,
-            class_dicts)
+            class_dicts, hunting_grounds)
 
 
 def _integrity_restore(snap, own_name=None,
                        own_id=None, landed=False,
                        own_class=None) -> bool:
     vocab_snap, funcs, classes, _alive, fields, tables, \
-        restore_fn, modules, class_dicts = snap
+        restore_fn, modules, class_dicts = snap[:9]
+    hunting_grounds = snap[9] if len(snap) > 9 else []
     changed = False
     # Module contents + whole class dicts first
     # (census14a): every later read in this restore
@@ -3125,6 +3548,31 @@ def _integrity_restore(snap, own_name=None,
         if verified:
             break
         changed = True
+    for ground, excluded, bonuses in hunting_grounds:
+        try:
+            if excluded is not None and (
+                    type(ground.excluded)
+                    not in (set, frozenset)
+                    or set(ground.excluded) != excluded):
+                changed = True
+                if type(ground.excluded) is set:
+                    ground.excluded.clear()
+                    ground.excluded.update(excluded)
+                else:
+                    ground.excluded = set(excluded)
+            if bonuses is not None and (
+                    type(ground.bonuses) is not dict
+                    or ground.bonuses != bonuses):
+                changed = True
+                if type(ground.bonuses) is dict:
+                    ground.bonuses.clear()
+                    ground.bonuses.update(bonuses)
+                else:
+                    ground.bonuses = dict(bonuses)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:  # noqa: BLE001
+            changed = True
     for fn, code, defaults, kwdefaults, globs in funcs:
         try:
             if fn.__code__ is not code:
@@ -3610,7 +4058,9 @@ class PlaybookSpec:
         for klass in cls.__mro__:
             if klass is Playbook:
                 break
-            _attr_dress_refused(self.name, vars(klass))
+            _attr_dress_refused(
+                self.name, vars(klass),
+                own_name=self.name)
         # Renamed subclass (census14a): subclassing a
         # declared class and changing only identity/gate
         # attrs double-fires the declared scanner under a
@@ -3692,7 +4142,8 @@ class PlaybookSpec:
         # a NaN/over-100 live_threshold never admits (scores
         # live on the 0-100 contract), a text "false" flag
         # reads truthy and gates the playbook forever.
-        _validate_gate_attrs(self.name, cls)
+        _validate_gate_attrs(
+            self.name, cls, own_name=self.name)
         # Class gate capture (census14a): a callback
         # replacing hunting_ground / description with
         # different-but-valid values mid-construction
@@ -3784,8 +4235,9 @@ class PlaybookSpec:
                 f"{_junk(self.management_horizon)}")
         if type(self.flip_premise) is not str \
                 or (self.flip_premise
-                    and not _clean_text(self.flip_premise,
-                                        limit=500)):
+                    and not _clean_text(
+                        self.flip_premise, limit=500,
+                        own_name=self.name)):
             raise ValueError(
                 f"{self.name}: flip_premise must be bounded "
                 f"single-line text")
@@ -3945,9 +4397,12 @@ class PlaybookSpec:
                 f"{self.name}: instance declares "
                 f"name={_junk(inst_name)} live={_junk(inst_live)} or a "
                 f"junk seam")
-        _validate_gate_attrs(f"{self.name} instance", instance)
+        _validate_gate_attrs(
+            f"{self.name} instance", instance,
+            own_name=self.name)
         _attr_dress_refused(
-            f"{self.name} instance", vars(instance))
+            f"{self.name} instance", vars(instance),
+            own_name=self.name)
         # Instance gate attrs must EQUAL the class declaration,
         # not merely be individually sound: an __init__
         # shadowing live_threshold=0.0 (valid range) executes
@@ -3986,7 +4441,8 @@ class PlaybookSpec:
             raise ValueError(
                 f"{self.name}: construction restamped the class "
                 f"name={_junk(post_name)} live={_junk(post_live)}")
-        _validate_gate_attrs(self.name, cls)
+        _validate_gate_attrs(
+            self.name, cls, own_name=self.name)
         # Class extra-attr recheck (census15a): an
         # __init__ restamping a class note/pass/deque
         # after the pre-construction dress check stored
@@ -3994,7 +4450,9 @@ class PlaybookSpec:
         for klass in cls.__mro__:
             if klass is Playbook:
                 break
-            _attr_dress_refused(self.name, vars(klass))
+            _attr_dress_refused(
+                self.name, vars(klass),
+                own_name=self.name)
         if not _pin_ok_class(cls):
             raise ValueError(
                 f"{self.name}: construction restamped the "

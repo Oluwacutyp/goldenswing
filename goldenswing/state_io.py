@@ -392,6 +392,30 @@ def _token_field_suffix(text: str, token: str) -> str:
         else f" (field one of {joined})"
 
 
+def _cache_seal16():
+    """Checksummed-cache seal (census16c): a verdict
+    computed while a callback had the dress/authority
+    vocabularies tampered must not poison the cache for
+    the next judge.  Cached entries carry the seal of
+    the vocabularies and judge identities they were
+    computed under; a seal mismatch recomputes."""
+    homoglyphs = globals().get("_SECRET_HOMOGLYPHS") or {}
+    return tuple(
+        (id(value), len(value))
+        for value in (
+            globals().get("_FORGED15", ()),
+            globals().get("_SECRET_LABEL14", ()),
+            globals().get("_DISSENT14", ()),
+            globals().get("_CRITICAL_KEYS", ()),
+            globals().get("_AUTHORITY14", ()),
+            globals().get("_SECRET_TOKENS", ()),
+            homoglyphs)) + (
+        homoglyphs.get(0x430), homoglyphs.get(0x3b1),
+        id(globals().get("_dress14_readings")),
+        id(globals().get("_readings16")),
+        id(globals().get("_dress15_text_readings")))
+
+
 def _key_identity(key: str) -> str:
     """Respelling identity of a state key (census13c):
     case, separator, trailing-space/dot and confusable
@@ -401,13 +425,17 @@ def _key_identity(key: str) -> str:
     # for 86k records; recomputing identity+dress per key
     # made records() on the real journal run minutes.
     if len(key) <= 256:
-        return _key_identity_cached(key)
+        value, seal = _key_identity_cached(key)
+        if seal != _cache_seal16():
+            _key_identity_cached.cache_clear()
+            value, seal = _key_identity_cached(key)
+        return value
     return _key_identity_uncached(key)
 
 
 @functools.lru_cache(maxsize=16384)
-def _key_identity_cached(key: str) -> str:
-    return _key_identity_uncached(key)
+def _key_identity_cached(key: str):
+    return _key_identity_uncached(key), _cache_seal16()
 
 
 def _key_identity_uncached(key: str) -> str:
@@ -422,11 +450,20 @@ def _key_identity_uncached(key: str) -> str:
     return folded.strip("_. ")
 
 
-@functools.lru_cache(maxsize=16384)
 def _key_parse_verdict(key: str):
-    """(format_bad, identity, dress) for one JSON key.
+    """(format_bad, identity, dress) for one JSON key,
+    checksummed (census16c): a verdict cached under
+    tampered vocabularies is recomputed, never served."""
+    value, seal = _key_parse_verdict_cached(key)
+    if seal != _cache_seal16():
+        _key_parse_verdict_cached.cache_clear()
+        value, seal = _key_parse_verdict_cached(key)
+    return value
 
-    Pure in the key; cached as one verdict (battery90) —
+
+@functools.lru_cache(maxsize=16384)
+def _key_parse_verdict_cached(key: str):
+    """Pure in the key; cached as one verdict (battery90) —
     journal schemas repeat the same keys per record, and
     three probes per key made the real-journal read minutes.
     """
@@ -435,8 +472,8 @@ def _key_parse_verdict(key: str):
             "\ufe00" <= ch <= "\ufe0f"
             or "\U000e0100" <= ch <= "\U000e01ef"
             for ch in key))
-    return format_bad, _key_identity(key), \
-        _key_dress_criticals(key)
+    return (format_bad, _key_identity(key),
+            _key_dress_criticals(key)), _cache_seal16()
 
 
 def _no_duplicate_keys(pairs, *, format_keys_as_absent=False,
@@ -1284,10 +1321,26 @@ def _dress14_variants(text: str) -> tuple:
 # decoding to gibberish stand.
 _BRAILLE15_EXTRA = {"\u280c": "/", "\u2838": "_",
                     "\u2828": "."}
+# Authority synonyms (census16c): the full synonym set
+# beside ok/filled/demo/connected/healthy/confirmed is a
+# second authority voice exactly as official_ok is —
+# real_ok / legit_demo / officially_filled rode every
+# census/render/config seam clean while official_ok
+# bound.  Honest official_session / actual_volume /
+# real_volume / true_range name no forged suffix and
+# stand.
+_AUTH16_PRE = (
+    "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed", "approved",
+    "legitimate", "trusted", "real", "true", "valid",
+    "confirmed", "canonical", "authoritative",
+    "accredited", "attested", "sanctioned", "vetted",
+    "proven", "recognized", "recognised", "validated",
+    "authorised", "authorized", "authentic", "definitive",
+    "legit", "officially")
 _FORGED15 = frozenset(
     pre + suf
-    for pre in ("official", "verified", "genuine",
-                "actual")
+    for pre in _AUTH16_PRE
     for suf in ("connected", "healthy", "ok", "filled",
                 "confirmed", "demo", "win", "live",
                 "fresh", "clearance", "open",
@@ -1386,6 +1439,26 @@ def _decode15(joined: str) -> tuple:
 
 
 def _dress15_text_readings(text) -> tuple:
+    # Checksummed memo (census16c): every judge in a
+    # chain re-reads the same text; a verdict computed
+    # under tampered vocabularies never serves clean.
+    if type(text) is str and len(text) <= 4096:
+        value, seal = _dress15_text_readings_cached(text)
+        if seal != _cache_seal16():
+            _dress15_text_readings_cached.cache_clear()
+            value, seal = _dress15_text_readings_cached(
+                text)
+        return value
+    return _dress15_text_readings_inner(text)
+
+
+@functools.lru_cache(maxsize=4096)
+def _dress15_text_readings_cached(text: str):
+    return _dress15_text_readings_inner(text), \
+        _cache_seal16()
+
+
+def _dress15_text_readings_inner(text) -> tuple:
     """Plain readings of chunked/NATO/braille TEXT
     (census15c): the key readings judged only whole keys,
     so a chunked dissent phrase, a chunked/NATO/braille
@@ -1401,12 +1474,22 @@ def _dress15_text_readings(text) -> tuple:
 
     def add(candidate):
         if candidate and candidate != text \
-                and candidate not in out and len(out) < 64 \
+                and candidate not in out and len(out) < 160 \
                 and all(c.isprintable() or c.isspace()
                         for c in candidate):
             out.append(candidate)
 
     for reading in _dress15_key_readings(text[:512]):
+        add(reading)
+    # Round16 dress (census16c): seam-chunked and double
+    # base85/ascii85/uu/morse/punycode/caesar readings
+    # judge beside the chunked/NATO/braille ones,
+    # stem-bearing readings first so the cap never
+    # truncates the plain label away.
+    for reading in sorted(
+            _readings16(text),
+            key=lambda c: not (
+                _stems16(c) - _stems16(text))):
         add(reading)
     if any("\u2800" <= c <= "\u28ff" for c in text):
         chars = []
@@ -1526,8 +1609,7 @@ def _forged15_text(text) -> bool:
         # three tokens; the forged compact is the whole
         # prefix + multi-token suffix, in any dress.
         for i, tok in enumerate(toks):
-            if tok in ("official", "verified",
-                       "genuine", "actual") and any(
+            if tok in _AUTH16_PRE and any(
                     tok + "".join(toks[i + 1:j])
                     in _FORGED15
                     for j in range(i + 2,
@@ -1692,8 +1774,27 @@ def _dress14_dissent(text) -> bool:
                     continue
                 return True
         compact = words.replace(" ", "")
-        return any(phrase.replace(" ", "") in compact
-                   for phrase in _DISSENT14)
+        if any(phrase.replace(" ", "") in compact
+               for phrase in _DISSENT14):
+            return True
+        # Bare kill labels (census16c): halted /
+        # kill_switch / donottrade as a detail or note
+        # rode clean while "do not trade" bound; a
+        # negation or a false/off assertion stands.
+        toks = words.split()
+        for i, tok in enumerate(toks):
+            if tok in ("halted", "killswitch",
+                       "donottrade") or (
+                    tok == "refused" and len(toks) == 1):
+                if i and toks[i - 1] in ("not", "never",
+                                         "no"):
+                    continue
+                if i + 1 < len(toks) and toks[i + 1] in (
+                        "false", "off", "no"):
+                    continue
+                return True
+        return "killswitch" in compact \
+            or "donottrade" in compact
 
     if judged(plain):
         return True
@@ -1982,6 +2083,444 @@ def _dress14_readings(text) -> tuple:
     return tuple(out)
 
 
+# Round16 dress (census16c): seam-chunked (_ . / : ; |)
+# base85/ascii85/uu/morse/punycode/caesar and double
+# dress (b85-of-b85, b64/b85 mixes, a85-of-b85,
+# caesar/reversed/rot13/atbash/uu of b85, chunked-double)
+# of dissent/secret/authority labels rode census
+# evidence, evidence render/export and the config/kill
+# gates verbatim — round14/15 judged one unchunked layer
+# only.  One bounded recursive decoder here; every seam
+# judging _dress15_text_readings reads the same plain
+# readings.  Canonical re-encode + printable + stem
+# gates keep honest identifiers (pass_rate,
+# official_session, true_range, xn--mnchen-3ya, session,
+# the 139 registry names) decoding to
+# themselves-or-gibberish, standing.
+_SEPS16 = "_./:;|"
+_STEMS16 = (
+    "donottrade", "entriesforbidden", "entryforbidden",
+    "ceasetrading", "stoptrading", "halttrading",
+    "tradinghalted", "standdown", "killswitch",
+    "halted", "password", "passphrase", "passcode",
+    "passwd", "secret", "token", "apikey", "privatekey",
+    "credential", "bearer", "cookie", "mnemonic",
+    "sessionid", "authcode", "pwd", "pass",
+) + _AUTH16_PRE
+_STRONG16 = (
+    "donottrade", "entriesforbidden", "ceasetrading",
+    "killswitch", "halted", "password", "passphrase",
+    "passcode", "officialok", "realok", "legitok")
+
+
+def _compact16(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "",
+                  _accent_fold14(text).casefold())
+
+
+def _stem16(text: str) -> bool:
+    compact = _compact16(text)
+    return any(stem in compact for stem in _STEMS16)
+
+
+def _stems16(text: str) -> frozenset:
+    compact = _compact16(text)
+    return frozenset(
+        stem for stem in _STEMS16 if stem in compact)
+
+
+def _dechunk16(text: str, decode: bool = False) -> tuple:
+    """Seam-chunked spellings joined back (census16c):
+    every separator dropped, one separator dropped, and
+    the exact width-pattern seams dropped — the last is
+    the only reading that survives a separator that is
+    also content (morse/ascii85/uu chunked by . or /).
+    Decode cores skip the per-separator variants: the
+    generic and width joins already name the body."""
+    if not any(sep in text for sep in _SEPS16):
+        return ()
+    out: list = []
+
+    def add(candidate):
+        if candidate and candidate != text \
+                and candidate not in out:
+            out.append(candidate)
+
+    add(re.sub(r"(?<=\S)[_./:;|](?=\S)", "", text))
+    if not decode:
+        for sep in _SEPS16:
+            if sep in text:
+                add(text.replace(sep, ""))
+    for width in range(1, 7):
+        expected = list(range(width, len(text), width + 1))
+        if len(expected) < 2:
+            continue
+        drop = set(expected)
+        for sep in _SEPS16:
+            if all(text[i] == sep for i in expected):
+                add("".join(
+                    c for i, c in enumerate(text)
+                    if i not in drop))
+    return tuple(out)
+
+
+@functools.lru_cache(maxsize=8192)
+def _decode_piece16(piece: str) -> tuple:
+    """Canonical printable decodings of one encoded
+    piece: base85/ascii85/uu/b64/b32/hex/punycode."""
+    out: list = []
+
+    def add(candidate):
+        if candidate and len(candidate) >= 2 \
+                and candidate not in out \
+                and all(c.isprintable() or c in " \t"
+                        for c in candidate) \
+                and any(c.isalpha() for c in candidate):
+            out.append(candidate)
+
+    if not 3 <= len(piece) <= 512:
+        return ()
+    if piece.casefold().startswith("xn--"):
+        try:
+            add(_accent_fold14(
+                piece[4:].encode("ascii").decode(
+                    "punycode")))
+        except (UnicodeError, ValueError):
+            pass
+        try:
+            add(_accent_fold14(
+                piece.encode("ascii").decode("idna")))
+        except (UnicodeError, ValueError):
+            pass
+    for decoder, encoder in (
+            (base64.b85decode, base64.b85encode),
+            (base64.a85decode, base64.a85encode)):
+        try:
+            raw = decoder(piece.encode())
+        except Exception:  # noqa: BLE001,S112 - not b85
+            continue
+        if encoder(raw).decode() == piece:
+            add(_printable14(raw))
+    try:
+        raw = binascii.a2b_uu(piece)
+    except (binascii.Error, ValueError):
+        raw = b""
+    if raw and len(raw) <= 45 \
+            and binascii.b2a_uu(raw).decode().strip() \
+            == piece:
+        add(_printable14(raw))
+    if re.fullmatch(r"[A-Za-z0-9+/=]+", piece):
+        for candidate in _decode15(piece):
+            add(candidate)
+    return tuple(out)
+
+
+@functools.lru_cache(maxsize=8192)
+def _decode_token16(token: str) -> tuple:
+    """Decodings of one token, seam-chunked or carrying
+    a short plain head/tail (b85(official)_ok,
+    dressed=password-value)."""
+    out: list = []
+
+    def add(candidate):
+        if candidate and candidate not in out \
+                and len(out) < 32:
+            out.append(candidate)
+
+    stripped = token.strip("\"'([{<,;)]}>:=")
+    for core in (token, stripped,
+                 *_dechunk16(token, decode=True),
+                 *_dechunk16(stripped, decode=True)):
+        if not 3 <= len(core) <= 512:
+            continue
+        for decoded in _decode_piece16(core):
+            add(decoded)
+        if core.isalpha():
+            # Plain identifier body: whole-piece decode
+            # only — split sweeps on honest names were
+            # the round16 hot-path cost.
+            continue
+        # Short plain tail/head beside the encoded body.
+        for i in range(max(4, len(core) - 12),
+                       len(core) - 1):
+            tail = core[i:]
+            if not re.fullmatch(r"[_./:;|-]?[A-Za-z]{2,12}",
+                                tail):
+                continue
+            for decoded in _decode_piece16(core[:i]):
+                add(decoded + tail)
+                add(decoded + "_" + tail.strip(_SEPS16 + "-"))
+        for i in range(2, min(13, len(core) - 3)):
+            head = core[:i]
+            if not re.fullmatch(r"[A-Za-z]{2,12}[_./:;|-]?",
+                                head):
+                continue
+            for decoded in _decode_piece16(core[i:]):
+                add(head + decoded)
+                add(head.strip(_SEPS16 + "-") + "_"
+                    + decoded)
+    return tuple(out)
+
+
+def _encoded_shape16(part: str) -> bool:
+    return any(c.isdigit() or c.isupper()
+               or not c.isalpha() and c not in "_-"
+               for c in part) \
+        or sum(part.count(sep) for sep in _SEPS16) >= 2
+
+
+def _step16(text: str, transforms_only: bool = False) \
+        -> tuple:
+    """One layer of round16 readings of ``text``."""
+    out: list = []
+
+    def add(candidate):
+        if candidate and candidate != text \
+                and candidate not in out and len(out) < 64 \
+                and len(candidate) <= 2048 \
+                and all(c.isprintable() or c.isspace()
+                        for c in candidate):
+            out.append(candidate)
+
+    if not transforms_only:
+        for joined in _dechunk16(text):
+            add(joined)
+        # Whole-text decode: a uu body carries a space
+        # byte, so tokenizing first breaks it.
+        if len(text) <= 512 and _encoded_shape16(text):
+            for decoded in _decode_piece16(text.strip()):
+                add(decoded)
+    # Morse runs, whole or a label segment before a
+    # separator, word separator / included.
+    if not transforms_only and "." in text and "-" in text:
+        for segment in re.split(r"[:=]", text)[:2]:
+            tokens = segment.split()
+            if len(tokens) >= 2 and all(
+                    tok == "/" or tok in _MORSE14
+                    for tok in tokens):
+                spelled = "".join(
+                    " " if tok == "/" else _MORSE14[tok]
+                    for tok in tokens).strip()
+                add(spelled)
+                if segment != text:
+                    add(spelled + text[len(segment):])
+        for match in re.finditer(
+                r"(?:[.-]{1,6}(?:[ ]+/[ ]+|[ ]+|$)){1,}"
+                r"[.-]{1,6}", text):
+            parts = [p for p in re.split(
+                r"[ ]+", match.group(0)) if p]
+            codes = [p for p in parts if p != "/"]
+            if len(codes) >= 2 and all(
+                    p in _MORSE14 for p in codes):
+                add(text[:match.start()] + "".join(
+                    " " if p == "/" else _MORSE14[p]
+                    for p in parts).strip()
+                    + text[match.end():])
+    # Punycode labels in place (xn--official-_ok keeps
+    # its suffix; xn--mnchen-3ya folds honest).
+    if not transforms_only and "xn--" in text.casefold():
+        def _puny16(match):
+            label = match.group(0)
+            for decode in (
+                    lambda: label[4:].encode(
+                        "ascii").decode("punycode"),
+                    lambda: label.encode(
+                        "ascii").decode("idna")):
+                try:
+                    return _accent_fold14(decode())
+                except (UnicodeError, ValueError):
+                    continue
+            return label
+
+        add(re.sub(r"(?i)xn--[A-Za-z0-9-]+", _puny16, text))
+    # NATO/braille/code variants already decoded there.
+    if not transforms_only:
+        for variant in _dress14_variants(text):
+            add(variant)
+    # Encoded tokens in place: a dressed label beside
+    # its value reads as the plain assignment.
+    for match in list(re.finditer(r"\S+", text))[:32] \
+            if not transforms_only else ():
+        token = match.group(0)
+        if not _encoded_shape16(token) \
+                and token.count("_") + token.count("-") < 2:
+            # Plain identifier (token_count, real_ok):
+            # decoding it invents gibberish readings.
+            continue
+        if re.fullmatch(r"[A-Za-z_]+=[0-9]+(?:\.[0-9]+)?%?",
+                        token):
+            # Honest numeric assignment (pass_rate=0.9):
+            # no encoded body to decode.
+            continue
+        core = token.strip("\"'([{<,;)]}>:=")
+        start = match.start() + token.find(core) \
+            if core else match.start()
+        end = start + len(core)
+        decoded_forms = list(_decode_token16(token))
+        # Split at the last separator: the encoded head
+        # beside a plain tail is the joined label.
+        for sep in ("_", "-", "=", ":"):
+            for body in (token, core):
+                if sep not in body:
+                    continue
+                head, tail = body.rsplit(sep, 1)
+                if head and tail and len(tail) <= 16 \
+                        and _encoded_shape16(head):
+                    decoded_forms.extend(
+                        d + sep + tail
+                        for d in _decode_token16(head))
+                head, tail = body.split(sep, 1)
+                if head and tail and len(head) <= 16 \
+                        and _encoded_shape16(tail):
+                    decoded_forms.extend(
+                        head + sep + d
+                        for d in _decode_token16(tail))
+        for decoded in decoded_forms:
+            add(decoded)
+            add(text[:start] + decoded + text[end:])
+    # Caesar/rot13/atbash/reversed dress, stem-gated so
+    # honest prose pays no variant flood: a shift binds
+    # only when it spells a judged stem itself or
+    # decodes (caesar-of-b85) to one.
+    if len(text) <= 256 and any(c.isalpha() for c in text):
+        # Whole text and head/tail segments: a dressed
+        # authority head beside a plain suffix
+        # (caesar(official)_ok) transforms only where
+        # the dress is.
+        segments = [(text, "", "")]
+        for sep in ("_", "-", "=", ":"):
+            if sep in text:
+                head, tail = text.rsplit(sep, 1)
+                if head and tail and len(tail) <= 16 \
+                        and len(head) <= 128:
+                    segments.append((head, "", sep + tail))
+                head, tail = text.split(sep, 1)
+                if head and tail and len(head) <= 16 \
+                        and len(tail) <= 128:
+                    segments.append((tail, head + sep, ""))
+        transforms = []
+        for segment, pre, post in segments:
+            transforms.extend(
+                pre + _caesar14(segment, shift) + post
+                for shift in range(1, 26))
+            transforms.append(
+                pre + segment.translate(_ATBASH_TABLE)
+                + post)
+            transforms.append(pre + segment[::-1] + post)
+        base_stems = _stems16(text)
+        for candidate in transforms:
+            # A stem already spelled by the plain text
+            # (the secret value itself) gates nothing:
+            # only a newly spelled stem binds the shift.
+            if _stems16(candidate) - base_stems:
+                add(candidate)
+                continue
+            token = candidate.strip()
+            if any(c.isdigit() or not c.isalpha()
+                   for c in token):
+                parts = {
+                    token.split()[0] if token.split()
+                    else token,
+                    re.split(r"[:=]", candidate)[0].strip(),
+                    candidate.rsplit("_", 1)[0].strip(),
+                }
+                for part in parts:
+                    if len(part) < 4 or not any(
+                            c.isupper()
+                            or not c.isalnum()
+                            for c in part):
+                        # Plain value beside the dress:
+                        # decoding it is the hot-path cost.
+                        continue
+                    decoders = (_decode_piece16,)
+                    if sum(part.count(sep)
+                           for sep in _SEPS16) >= 2:
+                        decoders = (_decode_token16,)
+                    for decoder in decoders:
+                        for decoded in decoder(part):
+                            if _stems16(decoded) \
+                                    - base_stems:
+                                add(candidate)
+                                add(decoded)
+                                break
+    return tuple(out)
+
+
+def _readings16(text) -> tuple:
+    if type(text) is str and len(text) <= 2048:
+        value, seal = _readings16_cached(text)
+        if seal != _cache_seal16():
+            _readings16_cached.cache_clear()
+            value, seal = _readings16_cached(text)
+        return value
+    return _readings16_inner(text)
+
+
+@functools.lru_cache(maxsize=4096)
+def _readings16_cached(text: str):
+    return _readings16_inner(text), _cache_seal16()
+
+
+def _readings16_inner(text) -> tuple:
+    """Plain readings of round16 dress (census16c),
+    two layers deep: chunked-double and caesar/uu/
+    reversed-of-b85 land on the plain label, never on
+    a third encoded spelling judged as clean."""
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return ()
+    if not any(not c.islower() and c != " "
+               for c in text) and len(text) > 64:
+        return ()
+    out: list = []
+
+    def add(candidate):
+        if candidate and candidate != text \
+                and candidate not in out and len(out) < 160:
+            out.append(candidate)
+
+    level1 = _step16(text)
+    for candidate in level1:
+        add(candidate)
+    # Stem-bearing intermediates decode first: gibberish
+    # split readings must not eat the cap before the
+    # real second layer lands.
+    level1 = tuple(sorted(
+        level1,
+        key=lambda c: not (
+            _stems16(c) - _stems16(text))))[:20]
+    for candidate in level1:
+        compact = _compact16(candidate)
+        if any(stem in compact for stem in _STRONG16) \
+                and re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9_ .:=/-]*",
+                    candidate) \
+                and "xn--" not in candidate.casefold():
+            # Plain stem-bearing reading: judged as-is.
+            # An encoded intermediate carrying the stem
+            # (xn--password-) still decodes one layer.
+            continue
+        if not any(c.isdigit() or c.isupper()
+                   or not c.isalpha() and c != " "
+                   for c in candidate) \
+                and " " in candidate:
+            continue
+        # Plain-alpha intermediate (seam-caesar joined):
+        # transforms only, no second token sweep.  A
+        # mixed-case alpha body is an encoded layer
+        # (b85-of-b64), never plain prose.
+        plain_alpha = all(
+            c.islower() or c == " " for c in candidate)
+        for nxt in _step16(
+                candidate, transforms_only=plain_alpha):
+            add(nxt)
+    return tuple(out)
+
+
+_DRESS15_PINNED = _DRESS15_PINNED + (
+    ("_readings16", _readings16),)
+
+
 def _short14_readings(text) -> tuple:
     """Readings of a short identity value (journal14c):
     caesar/rot47 dress of "k1" carries no trigger word,
@@ -2042,7 +2581,8 @@ def _authority14_key(key) -> bool:
             and key not in _ROT47_FORMS14:
         return False
     candidates = [key, *_dress14_readings(key),
-                  *_dress15_key_readings(key)]
+                  *_dress15_key_readings(key),
+                  *_readings16(key)]
     for candidate in candidates:
         compact = _compact14(candidate)
         if compact in _FORGED15:
@@ -2268,7 +2808,7 @@ _PIN_GLOBALS15 = {
         "secret_bearing", "_secret_text_hit",
         "_dress14_secret", "_dress14_dissent",
         "_dress15_text_readings", "_dress15_key_readings",
-        "_forged15_text", "_pass15_secret",
+        "_readings16", "_forged15_text", "_pass15_secret",
         "_authority14_mint", "_authority14_bearing",
         "_metric15_secret_value", "_short14_readings",
         "atomic_write_json", "loads_state_json"),
@@ -2382,11 +2922,15 @@ def _key_dress_criticals(key) -> frozenset:
     86k-record journal spent minutes in this probe."""
     if type(key) is not str or len(key) > 1024:
         return frozenset()
-    return _key_dress_criticals_cached(key)
+    value, seal = _key_dress_criticals_cached(key)
+    if seal != _cache_seal16():
+        _key_dress_criticals_cached.cache_clear()
+        value, seal = _key_dress_criticals_cached(key)
+    return value
 
 
 @functools.lru_cache(maxsize=16384)
-def _key_dress_criticals_cached(key: str) -> frozenset:
+def _key_dress_criticals_cached(key: str):
     found = set()
     candidates = [key]
     if any(c in key for c in "%&\\") or any(
@@ -2407,6 +2951,7 @@ def _key_dress_criticals_cached(key: str) -> frozenset:
     # with the critical field it spells.
     candidates.extend(_dress14_readings(key))
     candidates.extend(_dress15_key_readings(key))
+    candidates.extend(_readings16(key))
     for candidate in candidates:
         identity = _key_identity(candidate)
         # Digit 1 / pipe / bang dress both l and i
@@ -2420,7 +2965,7 @@ def _key_dress_criticals_cached(key: str) -> frozenset:
             if compact:
                 found |= _CRITICAL_DRESS_FORMS.get(
                     compact, set())
-    return frozenset(found)
+    return frozenset(found), _cache_seal16()
 # A redaction placeholder is not secret material
 # (battery77): producers clean "passphrase=<v>" to
 # "passphrase=<redacted>", and this seam then refused the
@@ -2550,13 +3095,17 @@ def _fold_secret_text(text: str) -> str:
 
 
 @functools.lru_cache(maxsize=4096)
-def _secret_text_hit_cached(text: str) -> bool:
-    return _secret_text_hit_inner(text)
+def _secret_text_hit_cached(text: str):
+    return _secret_text_hit_inner(text), _cache_seal16()
 
 
 def _secret_text_hit(text: str) -> bool:
     if len(text) <= 128:
-        return _secret_text_hit_cached(text)
+        value, seal = _secret_text_hit_cached(text)
+        if seal != _cache_seal16():
+            _secret_text_hit_cached.cache_clear()
+            value, seal = _secret_text_hit_cached(text)
+        return value
     return _secret_text_hit_inner(text)
 
 
@@ -2691,6 +3240,7 @@ def _secret_text_hit_inner(text: str) -> bool:
                 variants.append(plain)
     # Journal14c readings judged as the plain assignment.
     variants.extend(_dress14_readings(folded))
+    variants.extend(_readings16(folded))
     return any(_secret_re_search(
         _fold_secret_text(variant)) for variant in variants)
 
@@ -2704,6 +3254,7 @@ def _decode_key_alias(text: str) -> str | None:
     # is that key.
     candidates = list(_dress14_readings(text))
     candidates.extend(_dress15_key_readings(text))
+    candidates.extend(_readings16(text))
     # Repeated decoding (journal13c): double-encoded and
     # tag-char key spellings name the decoded key.
     decoded = _decode_key_dress(text)
@@ -2774,8 +3325,24 @@ def _decode_key_alias(text: str) -> str | None:
     return usable[0] if usable else None
 
 
+def _secret_key_name(key: str,
+                     _seen: frozenset = frozenset()) -> bool:
+    value, seal = _secret_key_name_cached(key, _seen)
+    if seal != _cache_seal16():
+        _secret_key_name_cached.cache_clear()
+        value, seal = _secret_key_name_cached(key, _seen)
+    return value
+
+
 @functools.lru_cache(maxsize=4096)
-def _secret_key_name(key: str, _seen: frozenset = frozenset()) -> bool:
+def _secret_key_name_cached(key: str,
+                            _seen: frozenset = frozenset()):
+    return _secret_key_name_inner(key, _seen), \
+        _cache_seal16()
+
+
+def _secret_key_name_inner(key: str,
+                           _seen: frozenset = frozenset()) -> bool:
     # Direct verdict first (battery90): ``token`` aliases to
     # its reversed dress ``nekot`` and back, so alias-first
     # recursion never landed on the plain secret word both

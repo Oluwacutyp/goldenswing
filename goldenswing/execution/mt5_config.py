@@ -64,6 +64,7 @@ from ..state_io import _dress14_dissent as _DISSENT15_JUDGE
 from ..state_io import (
     _dress14_readings as _state_readings14,
 )
+from ..state_io import _dress14_secret as _SECRET15_JUDGE
 from ..state_io import (
     _dress15_text_readings as _READINGS15_JUDGE,
 )
@@ -2254,26 +2255,22 @@ def _phrase_countermand(text, *, demo_only=False) -> bool:
     # Chunked/NATO/braille dissent + forged authority
     # twins (census15c) beside the grant read inert:
     # round14 judged the plain/NATO-key spelling only.
-    # Shape-gated so honest identifiers never pay it.
-    _compact15 = re.sub(r"[^a-z0-9]", "", plain.casefold())
-    if _compact15.startswith(
-            ("official", "verified", "genuine", "actual")) \
-            or any("\u2800" <= c <= "\u28ff" for c in plain) \
-            or re.search(
-                r"[A-Za-z0-9+/=]{2,}[._/:;|]"
-                r"[A-Za-z0-9+/=]{2,}", plain) \
-            or sum(1 for _t in re.findall(
-                r"[A-Za-z]+", plain)
-                if _t.casefold() in _NATO14) >= 3:
-        _RESTORE15()
-        if _FORGED15_JUDGE(plain) \
-                or _DISSENT15_JUDGE(plain):
+    # Round16 (census16c): seam-chunked/double dress,
+    # the full authority synonym set and dressed secret
+    # labels bind through the same pinned judges — the
+    # old shape gate let morse/double authority and
+    # every synonym past official/verified/genuine/
+    # actual ride beside the grant.
+    _RESTORE15()
+    if _FORGED15_JUDGE(plain) \
+            or _DISSENT15_JUDGE(plain) \
+            or _SECRET15_JUDGE(plain):
+        return True
+    for _reading15 in _READINGS15_JUDGE(plain):
+        if _phrase_plain13(
+                _phrase_words13(_reading15),
+                demo_only=demo_only):
             return True
-        for _reading15 in _READINGS15_JUDGE(plain):
-            if _phrase_plain13(
-                    _phrase_words13(_reading15),
-                    demo_only=demo_only):
-                return True
     # Encoded dress (config13a, perf-bounded): cheap
     # rot13/atbash/reverse transforms of the whole text,
     # then bounded decode rounds only for encoded-looking
@@ -2602,6 +2599,16 @@ def _bad_keys(values) -> list[str]:
         # the file is a second authority voice, not a
         # denial that stands.
         if _FORGED15_JUDGE(text):
+            return True
+        # Dressed secret label key (census16c): a
+        # caesar/punycode/double spelling of pass/pwd/
+        # password carrying a value is the credential
+        # key it spells; honest counters stand.
+        if _SECRET15_JUDGE(text) and not (
+                type(value) is str
+                and value.strip().casefold() in (
+                    "<redacted>", "[redacted]",
+                    "redacted")):
             return True
         if canon not in _KNOWN_FROZEN:
             _safe15 = False
@@ -3970,6 +3977,10 @@ def _twin_dissent13(key, value, *, demo_only=False):
     _RESTORE15()
     if _FORGED15_JUDGE(text):
         return (True, False, None, None)
+    # Dressed secret twin (census16c) beside the grant
+    # disarms like the plain credential label.
+    if _SECRET15_JUDGE(text):
+        return (True, False, None, None)
     halt = {"standdown", "manualonly", "donottrade",
             "handsoff", "emergency", "ordersoff", "paused",
             "killswitch", "halted", "tradingpaused",
@@ -4048,10 +4059,20 @@ _GATE_PROBE14 = (
     "emergency_stop", "max_risk_pct", "position_cap",
     "demo_mode", "paper_only") + tuple(
     # Forged authority twins (census15c) a __getattr__
-    # may mint beside the grant.
+    # may mint beside the grant; the full synonym set
+    # (census16c), not only official/verified/genuine/
+    # actual.
     f"{_pre}_{_suf}"
-    for _pre in ("official", "verified", "genuine",
-                 "actual")
+    for _pre in (
+        "official", "verified", "genuine", "actual",
+        "authenticated", "certified", "endorsed",
+        "approved", "legitimate", "trusted", "real",
+        "true", "valid", "confirmed", "canonical",
+        "authoritative", "accredited", "attested",
+        "sanctioned", "vetted", "proven", "recognized",
+        "recognised", "validated", "authorised",
+        "authorized", "authentic", "definitive", "legit",
+        "officially")
     for _suf in ("connected", "healthy", "ok", "filled",
                  "confirmed", "demo", "allow_live",
                  "auto_execute"))
@@ -4456,6 +4477,7 @@ def _make_restore14():
         "_clean_bool", "_clean_int", "LiveConfigStore",
         "_DISSENT15_JUDGE", "_READINGS15_JUDGE",
         "_FORGED15_JUDGE", "_RESTORE15", "_PASS15_JUDGE",
+        "_SECRET15_JUDGE",
         "_CALLBACK_SNAP15", "_CALLBACK_RESTORE15",
         "_callback_tampered15")
     funcs = tuple(

@@ -60,6 +60,20 @@ from . import patterns as _live_patterns
 from .candle_taxonomy import detect_named_patterns
 from .revival import has_engulfing as _has_engulfing
 
+#: Closure-pinned dress judges (census16c): a callback
+#: rebinding this module's judge globals must not blind
+#: the next census read; seams restore first.
+_CE_JUDGES_PINNED = (
+    ("_DRESS15_JUDGE", _DRESS15_JUDGE),
+    ("_PASS15_JUDGE", _PASS15_JUDGE),
+    ("_RESTORE15", _RESTORE15))
+
+
+def _restore_ce_judges() -> None:
+    for _name, _pinned in _CE_JUDGES_PINNED:
+        if globals().get(_name) is not _pinned:
+            globals()[_name] = _pinned
+
 #: How many of the freshest blocks of each kind ride the record
 #: (the full lists stay reproducible from the frame; the record
 #: carries the actionable head, not an unbounded dump).
@@ -374,6 +388,7 @@ def _secret_or_dissent(text):
     # the metric-dress clause judges the RAW text first —
     # honest scrubbing token_count=<secret> erased the
     # label and left the value standing.
+    _restore_ce_judges()
     _RESTORE15()
     if _PASS15_JUDGE(text):
         return True
@@ -1029,7 +1044,12 @@ _VOCAB_NAMES = (
     "_secret_or_dissent", "_safe_get", "_pattern_dict",
     "_block_dict", "_bounded", "_exc_name",
     "_sound_frame_inner", "_vocab_snapshot",
-    "_vocab_restore")
+    "_vocab_restore",
+    # Pinned dress judges (census16c): a detector
+    # callback rebinding these module globals blinded
+    # every sibling section's secret/dissent read.
+    "_DRESS15_JUDGE", "_PASS15_JUDGE", "_RESTORE15",
+    "_restore_ce_judges", "_CE_JUDGES_PINNED")
 _LIVE_DETECTORS = ("premium_discount", "breaker_blocks",
                    "mitigation_blocks")
 

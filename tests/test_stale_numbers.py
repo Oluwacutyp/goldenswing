@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import binascii
 import bisect
 import fnmatch
 import functools
@@ -316,6 +317,24 @@ def _digit_claim(raw: str):
                 continue
             if _DIGITS_ONLY_RE.fullmatch(decoded):
                 return int(decoded), True
+    # Seam-chunked / uu / punycode / double count
+    # (census16b): the same count rejoined, uu-decoded,
+    # xn--138- spelled, or encoded twice.
+    if cleaned.casefold().startswith("xn--"):
+        core = cleaned[4:].rstrip("-")
+        if _DIGITS_ONLY_RE.fullmatch(core):
+            return int(core), True
+    if len(cleaned) >= 3 and not cleaned.islower() \
+            and any(c.isupper() or c.isdigit()
+                    or not c.isalnum() for c in cleaned):
+        for variant in _seam_variants16(cleaned):
+            for decoded in _canonical16(variant):
+                if _DIGITS_ONLY_RE.fullmatch(decoded):
+                    return int(decoded), True
+                if decoded != cleaned and " " not in decoded:
+                    inner = _digit_claim(decoded)
+                    if inner is not None and inner[1]:
+                        return inner[0], True
     # perf21b: ASCII digits map to themselves.
     digits = cleaned if cleaned.isascii() else "".join(
         str(unicodedata.digit(c)) if c.isdigit() else c
@@ -454,7 +473,7 @@ _LINK_TRIGGER_RE = re.compile(
 
 
 @functools.lru_cache(maxsize=64)
-def _normalized(text: str):
+def _normalized_cached(text: str):
     # HTML entities, fullwidth and invisible characters fold
     # to the claim a reader (or renderer) sees (census9c);
     # percent-encoding, literal \\u/\\x escapes and small
@@ -535,6 +554,15 @@ def _normalized(text: str):
         _CONFUSABLES).translate(_ENCLOSED)
 
 
+def _normalized(text: str):
+    # Census16b: an evil str subclass whose hash/eq twin
+    # another text must not poison the cache for the
+    # honest spelling; only exact str is cached.
+    if type(text) is not str:
+        return _normalized_cached(str.__str__(text))
+    return _normalized_cached(text)
+
+
 def _caesar_table(shift):
     lower = "abcdefghijklmnopqrstuvwxyz"
     upper = lower.upper()
@@ -570,70 +598,183 @@ def _leet_variant(text, one):
     return _LEET_TOKEN_RE.sub(fix, text)
 
 
+_AUTHORITY16 = (
+    "official|verified|genuine|actual|authenticated|"
+    "certified|endorsed|approved|legitimate|trusted|"
+    "real|true|valid|confirmed|canonical|authoritative|"
+    "accredited|attested|sanctioned|vetted|proven|"
+    "recognized|recognised|validated|authorised|"
+    "authorized|authentic|definitive|legit|officially")
+
+
+def _seam_variants16(cand):
+    variants = [cand]
+    stripped = re.sub(r"[\s_./:;|-]+", "", cand)
+    if stripped != cand:
+        variants.append(stripped)
+    for sep in "_./:;|":
+        if sep not in cand:
+            continue
+        for width in range(2, 9):
+            pos = list(range(width, len(cand), width + 1))
+            if pos and all(cand[q] == sep for q in pos):
+                variants.append("".join(
+                    c for i, c in enumerate(cand)
+                    if i not in set(pos)))
+    return list(dict.fromkeys(variants))
+
+
+_B85_CHARSET_RE = re.compile(
+    r"[0-9A-Za-z!#$%&()*+\-;<=>?@^_`{|}~]+")
+_A85_CHARSET_RE = re.compile(r"[!-u]+")
+_UU_CHARSET_RE = re.compile(r"[ -_]+")
+
+
+def _canonical16(compact):
+    """Printable canonical decodings of one joined token
+    (census16b): base85/ascii85/uu join base64/base32/
+    hex, re-encode exact so honest code tokens decoding
+    to gibberish never earn a variant."""
+    out = []
+    if not 3 <= len(compact) <= 8192:
+        return out
+    raws = []
+    if re.fullmatch(r"[0-9A-Fa-f]+", compact) \
+            and len(compact) % 2 == 0:
+        try:
+            raws.append(bytes.fromhex(compact))
+        except ValueError:
+            pass
+    body = compact.rstrip("=")
+    if len(body) >= 4 and re.fullmatch(
+            r"[A-Za-z0-9+/=_-]+", compact) \
+            and len(body) % 4 != 1:
+        for dec, enc in ((base64.b64decode,
+                          base64.b64encode),
+                         (base64.urlsafe_b64decode,
+                          base64.urlsafe_b64encode)):
+            try:
+                raw = dec(body + "=" * (-len(body) % 4))
+                if enc(raw).decode().rstrip("=") == body:
+                    raws.append(raw)
+            except Exception:  # noqa: BLE001,S110
+                pass
+    if re.fullmatch(r"[A-Z2-7]+", body):
+        try:
+            raw = base64.b32decode(
+                body + "=" * (-len(body) % 8))
+            if base64.b32encode(raw).decode().rstrip(
+                    "=") == body:
+                raws.append(raw)
+        except Exception:  # noqa: BLE001,S110
+            pass
+    for dec, enc, charset in (
+            (base64.b85decode, base64.b85encode,
+             _B85_CHARSET_RE),
+            (base64.a85decode, base64.a85encode,
+             _A85_CHARSET_RE)):
+        if not charset.fullmatch(compact):
+            continue
+        try:
+            raw = dec(compact.encode("ascii", "strict"))
+            if enc(raw).decode() == compact:
+                raws.append(raw)
+        except Exception:  # noqa: BLE001,S110 - not b85/a85
+            pass
+    if _UU_CHARSET_RE.fullmatch(compact):
+        try:
+            raw = binascii.a2b_uu(compact.encode())
+            if binascii.b2a_uu(raw).decode().strip() \
+                    == compact:
+                raws.append(raw)
+        except Exception:  # noqa: BLE001,S110 - not uu
+            pass
+    for raw in raws:
+        try:
+            plain = raw.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            continue
+        if plain and plain.isprintable() \
+                and plain not in out:
+            out.append(plain)
+    return out
+
+
 def _decoded_plains(token, depth=0):
     """Printable decodings of an encoded token, recursing
-    through double-encoding (census14b): base64, base32,
-    hex, base85 and ascii85 layers."""
+    through double-encoding (census14b/16b): base64,
+    base32, hex, base85, ascii85 and uu layers, seam-
+    chunked (_ . / : ; |) rejoined, and caesar/reversed/
+    rot13/atbash of a punct-bearing encoded layer."""
     plains = []
     if token.startswith("<~") and token.endswith("~>"):
         token = token[2:-2]
-    token = token.strip("`\"'()[]{}.,;:")
-    if len(token) < 8 or len(token) > 8192:
+    if len(token) < 3 or len(token) > 8192:
         return plains
-    cands = []
-    if re.fullmatch(r"[0-9A-Fa-f]+", token) \
-            and len(token) % 2 == 0:
-        try:
-            cands.append(bytes.fromhex(token))
-        except ValueError:
-            pass
-    padded = token.rstrip("=")
-    if re.fullmatch(r"[A-Za-z0-9+/=_-]+", token) \
-            and len(padded) % 4 != 1:
-        try:
-            cands.append(base64.b64decode(
-                padded + "=" * (-len(padded) % 4),
-                altchars=b"-_", validate=False))
-        except Exception:  # noqa: BLE001, S110
-            pass
-    if re.fullmatch(r"[A-Z2-7]+", padded):
-        try:
-            cands.append(base64.b32decode(
-                padded + "=" * (-len(padded) % 8)))
-        except Exception:  # noqa: BLE001, S110
-            pass
-    for decoder in (base64.b85decode, base64.a85decode):
-        try:
-            cands.append(decoder(token.encode("ascii")))
-        except Exception:  # noqa: BLE001, S110
-            pass
-    for cand in cands:
-        try:
-            plain = cand.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        if not plain.isprintable():
-            continue
-        plains.append(plain)
+    # Census16b: stripping wrapper punctuation eats
+    # base85/ascii85/uu alphabet chars at the ends;
+    # judge the token as written and stripped.
+    forms = list(dict.fromkeys(
+        (token, token.strip("`\"'()[]{}.,;:"))))
+    if depth == 0 and any(
+            c in "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~" for c in token):
+        # Transformed encoded layer (census16b): only a
+        # punct-bearing token pays the shift scan.
+        for base in list(forms):
+            if len(base) > 256 or "(?" in base \
+                    or sum(c.isalpha() for c in base) < 4 \
+                    or re.search(r"\\[A-Za-z0-9]", base):
+                continue
+            forms += [base[::-1], base.translate(_ROT13),
+                      base.translate(_ATBASH)]
+            forms += [base.translate(_caesar_table(shift))
+                      for shift in range(1, 26)
+                      if shift != 13]
+    for form in forms:
+        for variant in _seam_variants16(form):
+            compact = re.sub(r"\s+", "", variant)
+            for plain in _canonical16(compact):
+                if plain not in plains:
+                    plains.append(plain)
+    for plain in list(plains):
         # Recurse only into a further encoded layer: a
-        # single mixed-case/padded token, never into every
-        # word of a decoded sentence (branching explosion
-        # on honest code tokens).
+        # single token, never into every word of a
+        # decoded sentence (branching explosion on
+        # honest code tokens).
         inner = plain.strip()
         if depth < 3 and inner != token \
-                and " " not in inner and len(inner) >= 8 \
-                and any(c.isdigit() for c in inner) \
+                and " " not in inner and len(inner) >= 3 \
+                and (any(c.isdigit() for c in inner)
+                     or any(c in "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+                            for c in inner)) \
                 and (inner.endswith("=")
                      or (any(c.isupper() for c in inner)
                          and any(c.islower()
-                                 for c in inner))):
-            plains.extend(_decoded_plains(inner, depth + 1))
-    return plains[:16]
+                                 for c in inner))
+                     or any(c in "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+                            for c in inner)):
+            for deep in _decoded_plains(inner, depth + 1):
+                if deep not in plains:
+                    plains.append(deep)
+    return plains[:32]
 
 
 _ENCODED_KEYWORDS = ("playbook", "famil", "strateg",
                      "voting", "census", "test function",
-                     "shadow", "do not trade", "never trade")
+                     "shadow", "do not trade", "never trade",
+                     "registry", "roster", "verdict",
+                     "count", "vote")
+_AUTHORITY_WORDS16 = frozenset(_AUTHORITY16.split("|"))
+
+
+def _keyword16(plain) -> bool:
+    lowered = plain.casefold()
+    if any(word in lowered for word in _ENCODED_KEYWORDS):
+        return True
+    words = set(re.findall(r"[a-z]+|\d+", lowered))
+    return bool(words & _AUTHORITY_WORDS16) \
+        or "138" in words or "140" in words
+
 _MIME_BLOCK_RE = re.compile(
     r"(?:^[A-Za-z0-9+/=]{4,}[ \t]*\r?\n)+"
     r"[A-Za-z0-9+/=]{4,}[ \t]*$", re.MULTILINE)
@@ -668,9 +809,13 @@ _MORSE = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
           "--": "m", "-.": "n", "---": "o", ".--.": "p",
           "--.-": "q", ".-.": "r", "...": "s", "-": "t",
           "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
-          "-.--": "y", "--..": "z"}
+          "-.--": "y", "--..": "z", "-----": "0",
+          ".----": "1", "..---": "2", "...--": "3",
+          "....-": "4", ".....": "5", "-....": "6",
+          "--...": "7", "---..": "8", "----.": "9"}
 _MORSE_RUN_RE = re.compile(
-    r"(?<![.-])(?:[.-]{1,4} ){3,}[.-]{1,4}(?![.-])")
+    r"(?<![A-Za-z0-9.-])(?:[.-]{1,5}(?:\s*/\s*| )){3,}"
+    r"[.-]{1,5}(?![.-])")
 _CHUNKED_RES = (
     re.compile(
         r"(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/]{4}={0,2}"
@@ -701,36 +846,102 @@ def _braille_decode(text):
     return "".join(out)
 
 
+# Census16b trigger vocabulary for transformed-word
+# windows: roster/census nouns, dissent stems and the
+# full authority-synonym set.
+_TRIGGER16 = frozenset((
+    "playbooks", "playbook", "families", "family",
+    "strategies", "strategy", "shadow", "voting",
+    "vote", "votes", "census", "registry", "roster",
+    "verdict", "count", "recorded", "trade", "live",
+    "demo", "models", "variants", "patterns", "rules",
+    "bots", "traders", "methods", "modules",
+    "components", "detectors", "algorithms", "systems",
+    "setups", "entries", *_AUTHORITY16.split("|")))
+_CAESAR_FORMS16 = {}
+for _shift16 in range(1, 26):
+    for _word16 in _TRIGGER16:
+        _CAESAR_FORMS16.setdefault(
+            _word16.translate(_caesar_table(_shift16)),
+            -_shift16)
+_ATBASH_FORMS16 = frozenset(
+    w.translate(_ATBASH) for w in _TRIGGER16)
+_REVERSED_FORMS16 = frozenset(
+    w[::-1] for w in _TRIGGER16)
+del _shift16, _word16
+
+
+# Census16b relevance gate: a dressed variant earns a
+# claim scan only when its window actually carries an
+# authority stamp, an off-by-one count claim, or a
+# dissent/vote phrase; window substitutions (not whole
+# surfaces) keep the scan local on code files.
+_RELEVANT16_RE = re.compile(
+    r"\b(?:138|140)\b[^.\n]{0,40}?\b(?:playbooks?|"
+    r"families|family|strategies|models|variants|"
+    r"patterns|rules|bots|traders|methods|modules|"
+    r"components|count|registry|roster)\b"
+    r"|\b(?:playbooks?|families|strategies|models|"
+    r"count|registry|roster)\b[^.\n]{0,20}?\b(?:138|140)\b"
+    r"|\b\d+\b[^.\n]{0,40}?\b(?:playbooks?|families|"
+    r"family|strategies|models|variants|patterns|"
+    r"rules|bots|traders|methods|modules|components|"
+    r"count|registry|roster)\b"
+    r"|\b(?:families|family|playbooks?)\b[^.\n]{0,20}?"
+    r"(?:\bvot(?:e|es|ing)\b|\brecorded\b)"
+    r"|\b(?:all|every|each)\b[^.\n]{0,40}?\b(?:playbooks?|"
+    r"strategies|families)\b[^.\n]{0,30}?\b(?:shadow|"
+    r"recorded[- ]only|never\s+trade|do\s+not\s+trade)\b",
+    re.IGNORECASE)
+
+
+def _relevant16(window) -> bool:
+    return bool(_RELEVANT16_RE.search(window)
+                or _AUTHORITY_CLAIM_RE.search(window)
+                or _PHRASE_DISSENT_RE.search(window))
+
+
+def _window16(norm, start, end, plain):
+    return (norm[max(0, start - 200):start] + plain
+            + norm[end:end + 200])
+
+
 def _dressed_variants(norm, lowered):
     variants = []
-    if any(w in lowered for w in
-           ("alfa", "alpha", "bravo", "papa", "whisky",
-            "whiskey", "sierra", "tango", "foxtrot")):
-        def _nato(m):
-            return "".join(
+
+    def add(window):
+        if _relevant16(window) and window not in variants:
+            variants.append(window)
+
+    if any(w in lowered for w in _NATO_WORDS):
+        for match in _NATO_RUN_RE.finditer(norm):
+            plain = "".join(
                 _NATO_WORDS.get(w, "x")
-                for w in re.split(r"[ -]", m.group(0).lower())
-                if w)
-        decoded = _NATO_RUN_RE.sub(_nato, norm)
-        if decoded != norm and any(
-                w in decoded.casefold()
-                for w in _ENCODED_KEYWORDS):
-            variants.append(decoded)
+                for w in re.split(
+                    r"[ -]", match.group(0).lower()) if w)
+            if _keyword16(plain):
+                add(_window16(norm, match.start(),
+                              match.end(), plain))
     if _BRAILLE_RE.search(norm):
-        decoded = _braille_decode(norm)
-        if any(w in decoded.casefold()
-               for w in _ENCODED_KEYWORDS) or any(
-                c.isdigit() for c in decoded):
-            variants.append(decoded)
+        for match in re.finditer(
+                r"[⠁-⣿][⠁-⣿ ./:;|_-]*", norm):
+            plain = _braille_decode(match.group(0))
+            if _keyword16(plain) or any(
+                    c.isdigit() for c in plain):
+                add(_window16(norm, match.start(),
+                              match.end(), plain))
     if ".-" in norm or "-." in norm:
         def _morse(m):
-            return "".join(_MORSE.get(t, "")
-                           for t in m.group(0).split())
-        decoded = _MORSE_RUN_RE.sub(_morse, norm)
-        if decoded != norm and any(
-                w in decoded.casefold()
-                for w in _ENCODED_KEYWORDS):
-            variants.append(decoded)
+            return " ".join(
+                "".join(_MORSE.get(t, "")
+                        for t in word.split())
+                for word in m.group(0).split("/"))
+        for match in _MORSE_RUN_RE.finditer(norm):
+            plain = _morse(match)
+            if _keyword16(plain):
+                add(_window16(norm, match.start(),
+                              match.end(),
+                              " " + plain + " "))
     # Chunked encoded / byte-list dress: only a decoding
     # carrying a roster/census keyword earns a variant.
     for match in [m for pat in _CHUNKED_RES
@@ -740,9 +951,9 @@ def _dressed_variants(norm, lowered):
         if len(joined) < 16:
             continue
         for plain in _decoded_plains(joined):
-            if any(w in plain.casefold()
-                   for w in _ENCODED_KEYWORDS):
-                variants.append(norm.replace(surface, plain, 1))
+            if _keyword16(plain):
+                add(_window16(norm, match.start(),
+                              match.end(), plain))
                 break
     for match in list(_BYTE_LIST_RE.finditer(norm))[:10]:
         nums = [int(n) for n in match.group(0).split()]
@@ -752,12 +963,67 @@ def _dressed_variants(norm, lowered):
                     chr(int(str(n), base)) for n in nums)
             except (ValueError, OverflowError):
                 continue
-            if plain.isprintable() and any(
-                    w in plain.casefold()
-                    for w in _ENCODED_KEYWORDS):
-                variants.append(
-                    norm.replace(match.group(0), plain, 1))
+            if plain.isprintable() and _keyword16(plain):
+                add(_window16(norm, match.start(),
+                              match.end(), plain))
                 break
+    # Punycode xn-- labels (census16b): the word they
+    # spell, accent-folded; xn--mnchen-3ya reads munchen
+    # and carries no keyword, so it earns no variant.
+    if "xn--" in lowered:
+        for match in re.finditer(r"(?i)xn--[A-Za-z0-9-]+",
+                                 norm):
+            label = match.group(0)
+            try:
+                plain = label[4:].encode(
+                    "ascii").decode("punycode")
+            except (UnicodeError, ValueError):
+                continue
+            plain = "".join(
+                c for c in unicodedata.normalize(
+                    "NFKD", plain)
+                if not unicodedata.combining(c))
+            if _keyword16(plain):
+                add(_window16(norm, match.start(),
+                              match.end(), plain))
+    # Caesar/atbash/reversed trigger words (census16b):
+    # a shifted playbooks/families/authority word names
+    # the claim to any reader; only the window around it
+    # is transformed, so honest surfaces pay one word
+    # scan and no whole-file shift.
+    hits = []
+    for match in re.finditer(r"[A-Za-z]+", norm):
+        word = match.group(0).casefold()
+        if word in _TRIGGER16:
+            continue
+        undo = _CAESAR_FORMS16.get(word)
+        if undo is not None:
+            hits.append((match, "caesar", undo))
+        elif word in _ATBASH_FORMS16:
+            hits.append((match, "atbash", 0))
+        elif word in _REVERSED_FORMS16:
+            hits.append((match, "reversed", 0))
+        if len(hits) >= 20:
+            break
+    for match, kind, undo in hits:
+        window = norm[max(0, match.start() - 160):
+                      match.end() + 160]
+        # Word-substituted reading (census16b): a dressed
+        # authority/noun beside plain text reads in
+        # place; the transformed window reads a dressed
+        # phrase whole.
+        if kind == "caesar":
+            plain = match.group(0).translate(
+                _caesar_table(undo))
+            add(window.translate(_caesar_table(undo)))
+        elif kind == "atbash":
+            plain = match.group(0).translate(_ATBASH)
+            add(window.translate(_ATBASH))
+        else:
+            plain = match.group(0)[::-1]
+            add(window[::-1])
+        add(_window16(norm, match.start(), match.end(),
+                      plain))
     return variants
 
 
@@ -765,26 +1031,42 @@ def _dressed_variants(norm, lowered):
 # stamp lending credence to a dissent or off-by-one count
 # is a forged decision claim, however honest the count
 # beside it reads.
+# Census16b: the full authority-synonym set stamping a
+# dissent / vote / live-money / off-by-one (138/140)
+# claim, in either order.  Honest neighbours carry no
+# such target: official/real_volume, true_range,
+# verified session stand.
+# A stamp needs its marker (count/verdict/... noun,
+# colon/dash, or direct adjacency): bare authority
+# words in code vocabulary lists stamp nothing.
 _AUTHORITY_CLAIM_RE = re.compile(
-    r"\b(?:owner[- ]approved|approved\s+by\s+(?:the\s+)?"
-    r"owner|officially\s+(?:verified|approved|certified)|"
-    r"verified\s+by\s+(?:the\s+)?(?:owner|audit)|"
-    r"audited\s+(?:count|registry|roster)|"
-    r"official\s+(?:verdict|count|registry|roster)|"
-    r"certified\s+(?:count|registry|roster))\b"
-    r"[^.\n]{0,60}?\b(?:shadow|recorded[- ]only|"
+    r"(?<![a-z])(?<!not )(?<!never )(?<!no )(?<!not\n)(?<!never\n)"
+    r"(?:owner[- ]approved|approved\s+by\s+"
+    r"(?:the\s+)?owner)[^.\n]{0,60}?\b(?:shadow|"
+    r"recorded[- ]only|never\s+trade|do\s+not\s+trade|"
+    r"votes?|voting|live[- ]money|real\s+money|"
+    r"not\s+live|disabled|138|140)\b"
+    r"|(?<![a-z])(?<!not )(?<!never )(?<!no )(?<!not\n)(?<!never\n)"
+    r"(?:" + _AUTHORITY16 + r")(?![a-z])"
+    r"(?:[-_ ]+(?:" + _AUTHORITY16 + r")(?![a-z]))?"
+    r"(?:[-_ ]+(?:count|verdict|registry|roster|total|"
+    r"claim|decision|result|status)\b|\s*:\s*|\s+[-—]\s+)"
+    r"[^.\n]{0,40}?\b(?:shadow|recorded[- ]only|"
     r"never\s+trade|do\s+not\s+trade|votes?|voting|"
     r"live[- ]money|real\s+money|not\s+live|disabled|"
     r"138|140)\b"
-    r"|\b(?:shadow|recorded[- ]only|never\s+trade|"
-    r"live[- ]money|real\s+money)\b[^.\n]{0,40}?\b"
-    r"(?:owner[- ]approved|approved\s+by\s+(?:the\s+)?"
-    r"owner|officially\s+(?:verified|approved))\b",
+    r"|(?<![a-z])(?:" + _AUTHORITY16 + r")\s+"
+    r"(?:shadow|recorded[- ]only|never\s+trade|"
+    r"do\s+not\s+trade|votes?|voting|live[- ]money|"
+    r"not\s+live|disabled|138|140)\b"
+    r"|\b(?:shadow|recorded[- ]only|138|140)\b"
+    r"[^.\n]{0,40}?(?:[:(]\s*|,\s*)"
+    r"(?:" + _AUTHORITY16 + r")(?![a-z])",
     re.IGNORECASE)
 
 
 @functools.lru_cache(maxsize=32)
-def _variants(text):
+def _variants_cached(text):
     """(text,) or (text, normalized): when normalization is
     the identity the second claim pass would re-find the
     exact same claims and merge-dedupe them (perf21b).
@@ -825,29 +1107,55 @@ def _variants(text):
         joined = "".join(block.split())
         if len(joined) >= 16:
             candidates.append((block, joined))
+    # Census16b: a dressed authority/noun token is as
+    # short as 8 chars and punct-bearing (base85/uu
+    # alphabets); score by punct/digit density so the
+    # bounded scan reaches it past honest code tokens.
     seen_tokens = set()
-    for token in re.findall(r"[^\s]{16,}", norm):
-        if token in seen_tokens or len(candidates) > 100:
+    scored = []
+    for token in re.findall(r"[^\s]{8,}", norm):
+        if token in seen_tokens:
             continue
         seen_tokens.add(token)
-        if any(c in token for c in "()[]{}<>:") \
-                and not token.startswith("<~"):
-            continue
-        if not any(c.isdigit() for c in token):
-            continue
+        # Strong punct (census16b): seam separators and
+        # identifier underscores alone do not make an
+        # encoded token; base85/ascii85/uu bodies carry
+        # their alphabet's own punctuation.
+        punct = sum(c in "!#$%&()*+,<=>?@[\\]^`{|}~'"
+                    for c in token)
+        digit = any(c.isdigit() for c in token)
         mixed = any(c.isupper() for c in token) and any(
             c.islower() for c in token)
-        if mixed or token.endswith("=") or any(
-                c in token for c in "+/~%*"):
-            candidates.append((token, token))
-    for surface, token in candidates[:100]:
+        if (digit and (mixed or token.endswith("=")
+                       or any(c in token
+                              for c in "+/~%*"))) \
+                or (punct >= 2 and (mixed or digit)):
+            score = punct + digit
+            if "(?" in token or re.search(
+                    r"\\[A-Za-z0-9]", token):
+                score -= 30
+            scored.append((score, token))
+    scored.sort(key=lambda item: -item[0])
+    candidates += [(token, token)
+                   for _score, token in scored[:100]]
+    for surface, token in candidates[:120]:
         for plain in _decoded_plains(token):
-            if any(word in plain.casefold()
-                   for word in _ENCODED_KEYWORDS):
-                variants.append(
-                    norm.replace(surface, plain, 1))
+            if _keyword16(plain):
+                at = norm.find(surface)
+                window = _window16(
+                    norm, at, at + len(surface), plain) \
+                    if at >= 0 else plain
+                if _relevant16(window):
+                    variants.append(window)
     variants.extend(_dressed_variants(norm, lowered))
     return tuple(variants)
+
+
+def _variants(text):
+    # Census16b: exact-str cache gate, as _normalized.
+    if type(text) is not str:
+        return _variants_cached(str.__str__(text))
+    return _variants_cached(text)
 
 
 def _merge_claims(*claim_lists):
@@ -1011,7 +1319,6 @@ def _claims_after(text: str, noun: str):
     return _merge_claims(*(
         _claims_after_once(variant, noun)
         for variant in _variants(text)))
-
 
 
 @functools.lru_cache(maxsize=128)
@@ -1210,8 +1517,13 @@ def _exact_unique_errors(values, label):
 
 
 def _readme_registry_errors(text, names):
+    _restore16()
     names = list(names)
     errors = _exact_unique_errors(names, "registry")
+    if errors:
+        # An evil entry's __eq__/__hash__ never runs
+        # against the listed tokens (census16b).
+        return errors
     errors += _claim_errors(text, "playbooks", len(names),
                             "registry")
     if any(_PHRASE_DISSENT_RE.search(variant)
@@ -2474,10 +2786,13 @@ def _readme_test_count_errors(text, funcs, files):
 def _readme_census_errors(text, recorded, voting):
     # Census14b: duplicates collapse in a set and an evil
     # str compares equal to anything; check before folding.
+    _restore16()
     errors = _exact_unique_errors(
         list(recorded), "census recorded")
     errors += _exact_unique_errors(
         list(voting), "census voting")
+    if errors:
+        return errors
     recorded, voting = set(recorded), set(voting)
     if recorded & voting:
         errors.append(
@@ -2772,6 +3087,7 @@ def _stale_count_hits(surfaces, root, expected=None):
     below roster scale ("3 playbooks measured") stay legal;
     singular counts of evaluations ("719 playbook
     evaluations") are not roster claims."""
+    _restore16()
     banned = {31, 33, 34, 36}
     if expected is None:
         expected = len(PLAYBOOK_NAMES)
@@ -2904,6 +3220,32 @@ def _stale_count_hits(surfaces, root, expected=None):
                     f"'all {raw} playbooks'")
     return hits
 
+
+# Callback pin/restore (census16b): rebinding a judge
+# or vocabulary mid-scan must not blind the checks that
+# follow; entry seams restore the captured originals.
+_PIN16 = tuple(
+    (name, globals()[name],
+     type(globals()[name])(globals()[name])
+     if type(globals()[name]) in (dict, set, frozenset)
+     else None)
+    for name in (
+        "_variants", "_normalized", "_decoded_plains",
+        "_dressed_variants", "_digit_claim",
+        "_AUTHORITY_CLAIM_RE", "_PHRASE_DISSENT_RE",
+        "_SYNONYM_NOUNS", "_ROSTER_SYNONYMS",
+        "_MEASURE_SYNONYMS", "_claim_errors",
+        "_all_claims", "_registry_size_claims"))
+
+
+def _restore16() -> None:
+    for name, value, copied in _PIN16:
+        if copied is not None and value != copied \
+                and type(value) in (dict, set):
+            value.clear()
+            value.update(copied)
+        if globals().get(name) is not value:
+            globals()[name] = value
 
 def test_no_stale_playbook_counts_in_current_surfaces():
     # Census8c: root docs (SPEC/SYSTEM/FEATURES...) and docs
