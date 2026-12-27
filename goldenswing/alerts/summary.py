@@ -68,14 +68,14 @@ def _restore_canonical(_env14=_restore14_env) -> None:
     Canonical globals captured at import (module foot)
     are restored and caches cleared before grading."""
     _env14()
-    _restore15_ja()
+    _ja_changed = _restore15_ja()
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
     poisoned = [name for name, value in canonical.items()
                 if globals().get(name) is not value
                 and globals().get(name) != value]
-    if not poisoned:
+    if not poisoned and not _ja_changed:
         return
     for name in poisoned:
         _value = canonical[name]

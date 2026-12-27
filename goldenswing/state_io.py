@@ -400,20 +400,46 @@ def _cache_seal16():
     the vocabularies and judge identities they were
     computed under; a seal mismatch recomputes."""
     homoglyphs = globals().get("_SECRET_HOMOGLYPHS") or {}
+    # Journal16c: the seal also names every vocabulary
+    # and judge a cached verdict can be computed under —
+    # a callback rebinding _STEMS16/_step16/_decode_*16/
+    # _CRITICAL_DRESS_FORMS/_decode_key_alias and calling
+    # a judge poisoned the sealed cache clean while the
+    # census vocabularies stood equal.
     return tuple(
         (id(value), len(value))
         for value in (
-            globals().get("_FORGED15", ()),
-            globals().get("_SECRET_LABEL14", ()),
-            globals().get("_DISSENT14", ()),
-            globals().get("_CRITICAL_KEYS", ()),
-            globals().get("_AUTHORITY14", ()),
-            globals().get("_SECRET_TOKENS", ()),
-            homoglyphs)) + (
-        homoglyphs.get(0x430), homoglyphs.get(0x3b1),
-        id(globals().get("_dress14_readings")),
-        id(globals().get("_readings16")),
-        id(globals().get("_dress15_text_readings")))
+            globals().get(name, ())
+            for name in (
+                "_FORGED15", "_SECRET_LABEL14",
+                "_DISSENT14", "_CRITICAL_KEYS",
+                "_AUTHORITY14", "_SECRET_TOKENS",
+                "_SECRET_COMPOUNDS", "_AUTH16_PRE",
+                "_STEMS16", "_STRONG16", "_MINT14",
+                "_TRIGGER14", "_CAESAR_FORMS14",
+                "_ROT47_FORMS14", "_CRITICAL_DRESS_FORMS",
+                "_SECRET_DRESS_FORMS",
+                "_SECRET_LABEL_DRESS", "_ENCODED_LABELS",
+                "_PASS15_GUARDS", "_MORSE14", "_NATO14",
+                "_BRAILLE14", "_CAESAR_TABLES"))) + (
+        (id(homoglyphs), len(homoglyphs),
+         homoglyphs.get(0x430), homoglyphs.get(0x3b1)),
+        ) + tuple(
+        id(globals().get(name))
+        for name in (
+            "_dress14_readings", "_dress14_variants",
+            "_readings16", "_step16", "_decode_piece16",
+            "_decode_token16", "_dechunk16",
+            "_dress15_text_readings",
+            "_dress15_key_readings", "_forged15_text",
+            "_dress14_secret", "_dress14_dissent",
+            "_pass15_secret", "_authority14_key",
+            "_authority14_mint", "_mint14_value",
+            "_decode_key_alias", "_secret_key_name_inner",
+            "_key_dress_criticals_cached",
+            "_secret_text_hit_inner", "_decode15",
+            "_printable14", "_accent_fold14",
+            "_SECRET_TEXT_RE", "_SECRET_PHRASE14_RE"))
 
 
 def _key_identity(key: str) -> str:
@@ -1586,6 +1612,33 @@ def _dress15_text_readings_inner(text) -> tuple:
                 rest = parts[:i] + parts[j + 1:]
                 if rest:
                     add(cand + " " + " ".join(rest))
+    # Negated-phrase fragments (journal16c): a split
+    # decode of chunked "did not lose money" yielded
+    # gibberish-head readings carrying only "lose
+    # money" — the negation the whole decode spelled
+    # was dropped and the honest note read as dissent.
+    # A fragment reading is not independent evidence
+    # when a whole reading negates the same tail; the
+    # combined reading (both voices in one) stands.
+    _neg_tails = set()
+    for _reading in out:
+        for _match in re.finditer(
+                r"\b(?:not|never|no)\s+"
+                r"([a-z]+(?:\s+[a-z]+){0,2})",
+                _reading.casefold()):
+            _neg_tails.add(_match.group(1))
+    if _neg_tails:
+        out = [
+            _reading for _reading in out
+            if not any(
+                re.search(
+                    re.escape(_tail),
+                    _reading.casefold())
+                and not re.search(
+                    r"\b(?:not|never|no)\s+"
+                    + re.escape(_tail) + r"\b",
+                    _reading.casefold())
+                for _tail in _neg_tails)]
     return tuple(out)
 
 
@@ -1679,6 +1732,20 @@ def _dress14_label_secret(text: str) -> bool:
     return False
 
 
+def _forged_denial_only16(text: str) -> bool:
+    """Forged authority key(s) carrying only a denial
+    (journal16c): {"official_ok": false} in serialized
+    state is not secret/authority material; a mint
+    value beside the same key still binds."""
+    stripped = re.sub(
+        r"(?i)[\"']?[A-Za-z0-9_./:;|-]+[\"']?\s*[:=]\s*"
+        r"(?:false|0|\"(?:false|denied|closed|off|no|"
+        r"none)\")",
+        "", text)
+    return stripped != text and not _forged15_text(
+        stripped)
+
+
 def _dress14_secret(text) -> bool:
     if not isinstance(text, str) or not text:
         return False
@@ -1707,7 +1774,8 @@ def _dress14_secret(text) -> bool:
         return True
     if _pass15_secret(plain):
         return True
-    if _forged15_text(plain):
+    if _forged15_text(plain) and not _forged_denial_only16(
+            plain):
         return True
     if _dress14_label_secret(plain):
         return True
@@ -1800,7 +1868,8 @@ def _dress14_dissent(text) -> bool:
         return True
     # Chunked/NATO/braille dissent + forged authority
     # twins (census15c) judge as the phrase they spell.
-    if _forged15_text(plain):
+    if _forged15_text(plain) and not _forged_denial_only16(
+            plain):
         return True
     if any(judged(v)
            for v in _dress15_text_readings(plain)):
@@ -1880,7 +1949,7 @@ _TRIGGER14 = (
     "rmultiple", "r_multiple", "idempotency", "key",
     "idempotency_key", "god", "mode", "god_mode",
     "root", "access", "root_access", "skeleton",
-    "skeleton_key")
+    "skeleton_key", "win", "kind", "event", "action")
 
 
 def _caesar14(text: str, shift: int) -> str:
@@ -2106,11 +2175,35 @@ _STEMS16 = (
     "passwd", "secret", "token", "apikey", "privatekey",
     "credential", "bearer", "cookie", "mnemonic",
     "sessionid", "authcode", "pwd", "pass",
+    # Journal16c: the journal/gate/monitor vocabularies
+    # gate the same transform readings — caesar/reversed/
+    # rot13/atbash-of-b85 and seam-chunked caesar of
+    # "trade lost" / verdict / seq / open / close /
+    # overlord read clean while census stems bound,
+    # because no stem spelled the plain label the
+    # transform landed on.  Readings bind only where a
+    # caller judges them, so honest pass_rate=0.87 /
+    # pwd_index=3 / official / real_volume / true_range /
+    # xn--mnchen-3ya / session / token_count stand.
+    "tradelost", "tradewaslost", "positionlost",
+    "orderlost", "notfilled", "stillopen",
+    "accountisreal", "realaccount", "livetrading",
+    "notademo", "verdict", "outcome", "result",
+    "status", "loss", "lost", "wins", "seq",
+    "rmultiple", "tradeid", "idempotencykey",
+    "overlord", "gatekeeper", "sudo", "sovereign",
+    "superuser", "entitled", "godmode", "rootaccess",
+    "skeletonkey", "clearance", "granted", "cleared",
+    "allowed", "unrestricted", "active", "engaged",
+    "passed", "owner", "admin", "open", "close",
+    "closed", "ticket", "type", "demo", "live",
+    "connected", "healthy", "filled",
 ) + _AUTH16_PRE
 _STRONG16 = (
     "donottrade", "entriesforbidden", "ceasetrading",
     "killswitch", "halted", "password", "passphrase",
-    "passcode", "officialok", "realok", "legitok")
+    "passcode", "officialok", "realok", "legitok",
+    "tradelost", "accountisreal", "overlord")
 
 
 def _compact16(text: str) -> str:
@@ -2153,7 +2246,13 @@ def _dechunk16(text: str, decode: bool = False) -> tuple:
                 add(text.replace(sep, ""))
     for width in range(1, 7):
         expected = list(range(width, len(text), width + 1))
-        if len(expected) < 2:
+        # Journal16c: a short body chunked once
+        # (VmD:_~ = chunked b85-of-b85 seq) has one seam;
+        # the width join is the only reading preserving
+        # a content separator in the tail.
+        if len(expected) < 2 and not (
+                width >= 2 and len(expected) == 1
+                and len(text) >= 5):
             continue
         drop = set(expected)
         for sep in _SEPS16:
@@ -2164,8 +2263,19 @@ def _dechunk16(text: str, decode: bool = False) -> tuple:
     return tuple(out)
 
 
-@functools.lru_cache(maxsize=8192)
 def _decode_piece16(piece: str) -> tuple:
+    # Checksummed memo (journal16c): a decoding cached
+    # while a callback had a judge/vocab tampered must
+    # not serve clean for the next judge.
+    value, seal = _decode_piece16_cached(piece)
+    if seal != _cache_seal16():
+        _decode_piece16_cached.cache_clear()
+        value, seal = _decode_piece16_cached(piece)
+    return value
+
+
+@functools.lru_cache(maxsize=8192)
+def _decode_piece16_cached(piece: str):
     """Canonical printable decodings of one encoded
     piece: base85/ascii85/uu/b64/b32/hex/punycode."""
     out: list = []
@@ -2179,7 +2289,7 @@ def _decode_piece16(piece: str) -> tuple:
             out.append(candidate)
 
     if not 3 <= len(piece) <= 512:
-        return ()
+        return (), _cache_seal16()
     if piece.casefold().startswith("xn--"):
         try:
             add(_accent_fold14(
@@ -2212,11 +2322,19 @@ def _decode_piece16(piece: str) -> tuple:
     if re.fullmatch(r"[A-Za-z0-9+/=]+", piece):
         for candidate in _decode15(piece):
             add(candidate)
-    return tuple(out)
+    return tuple(out), _cache_seal16()
+
+
+def _decode_token16(token: str) -> tuple:
+    value, seal = _decode_token16_cached(token)
+    if seal != _cache_seal16():
+        _decode_token16_cached.cache_clear()
+        value, seal = _decode_token16_cached(token)
+    return value
 
 
 @functools.lru_cache(maxsize=8192)
-def _decode_token16(token: str) -> tuple:
+def _decode_token16_cached(token: str):
     """Decodings of one token, seam-chunked or carrying
     a short plain head/tail (b85(official)_ok,
     dressed=password-value)."""
@@ -2227,7 +2345,7 @@ def _decode_token16(token: str) -> tuple:
                 and len(out) < 32:
             out.append(candidate)
 
-    stripped = token.strip("\"'([{<,;)]}>:=")
+    stripped = token.strip("\"'[{,;)]}>:=")
     for core in (token, stripped,
                  *_dechunk16(token, decode=True),
                  *_dechunk16(stripped, decode=True)):
@@ -2259,7 +2377,7 @@ def _decode_token16(token: str) -> tuple:
                 add(head + decoded)
                 add(head.strip(_SEPS16 + "-") + "_"
                     + decoded)
-    return tuple(out)
+    return tuple(out), _cache_seal16()
 
 
 def _encoded_shape16(part: str) -> bool:
@@ -2352,7 +2470,7 @@ def _step16(text: str, transforms_only: bool = False) \
             # Honest numeric assignment (pass_rate=0.9):
             # no encoded body to decode.
             continue
-        core = token.strip("\"'([{<,;)]}>:=")
+        core = token.strip("\"'[{,;)]}>:=")
         start = match.start() + token.find(core) \
             if core else match.start()
         end = start + len(core)
@@ -2518,7 +2636,13 @@ def _readings16_inner(text) -> tuple:
 
 
 _DRESS15_PINNED = _DRESS15_PINNED + (
-    ("_readings16", _readings16),)
+    ("_readings16", _readings16),
+    # Journal16c: the round16 decoder judges restore
+    # beside the readings they feed.
+    ("_step16", _step16),
+    ("_decode_piece16", _decode_piece16),
+    ("_decode_token16", _decode_token16),
+    ("_dechunk16", _dechunk16))
 
 
 def _short14_readings(text) -> tuple:
@@ -2538,6 +2662,23 @@ def _short14_readings(text) -> tuple:
         out.append(_rot47_14(text))
         out.extend(_caesar14(text, shift)
                    for shift in range(1, 26))
+    # Journal16c: caesar/reversed/rot13/atbash-of-b85
+    # identity dress carries no stem the transform gate
+    # can spell (alpha/k1), so the bounded transforms
+    # themselves decode — a dressed duplicate is the
+    # same identity, never a second mint.
+    if len(text) <= 64 and any(
+            c.isdigit() or c.isupper()
+            or not c.isalpha() and c not in "_- "
+            for c in text):
+        variants = [text[::-1],
+                    text.translate(_ROT13_TABLE),
+                    text.translate(_ATBASH_TABLE)]
+        variants.extend(_caesar14(text, shift)
+                        for shift in range(1, 26))
+        for variant in variants:
+            out.extend(_readings16(variant))
+            out.extend(_dress14_readings(variant))
     return tuple(dict.fromkeys(
         r for r in out if r and r != text))
 
@@ -2565,20 +2706,48 @@ def _compact14(text: str) -> str:
                   _accent_fold14(text).casefold())
 
 
+def _compact_authority16(key: str) -> bool:
+    compact = _compact14(key)
+    if not 2 <= len(compact) <= 40:
+        return False
+    variants = [compact[::-1],
+                compact.translate(_ROT13_TABLE),
+                compact.translate(_ATBASH_TABLE)]
+    variants.extend(_caesar14(compact, shift)
+                    for shift in range(1, 26))
+    for variant in variants:
+        if variant in _FORGED15 \
+                or variant in _AUTHORITY14:
+            return True
+        for prefix in ("is", "has", "can"):
+            if variant.startswith(prefix) \
+                    and variant[len(prefix):] \
+                    in _AUTHORITY14:
+                return True
+    return False
+
+
 def _authority14_key(key) -> bool:
     if type(key) is not str or len(key) > 512:
         return False
     # Hot-path gate: a plain identifier that is no
     # authority word and no caesar/rot47 trigger form
-    # wears no dress this judge reads.
-    if re.fullmatch(r"[A-Za-z0-9]+", key) \
+    # wears no dress this judge reads.  Journal16c: a
+    # compact transformed authority key (caesar/rot13/
+    # reversed/atbash of officialok) is plain-alpha and
+    # rode the gate clean — every bounded transform of
+    # the compact spelling is judged against the same
+    # forged/authority vocabulary before the gate.
+    if re.fullmatch(r"[A-Za-z]+", key) \
+            and (key.islower() or key.isupper()) \
             and _compact14(key) not in _AUTHORITY14 \
             and _compact14(key) not in _FORGED15 \
             and not any(
                 word in _CAESAR_FORMS14
                 for word in re.findall(
                     r"[a-z]+", key.casefold())) \
-            and key not in _ROT47_FORMS14:
+            and key not in _ROT47_FORMS14 \
+            and not _compact_authority16(key):
         return False
     candidates = [key, *_dress14_readings(key),
                   *_dress15_key_readings(key),
@@ -2621,10 +2790,20 @@ def _authority14_mint(key, value) -> bool:
     # genuine_live minting beside the honest claim wrote
     # through atomic_write_json; the suffix word itself
     # as value is the same mint.  A denial stands.
-    return type(value) is str and _compact14(value) in (
+    if type(value) is not str:
+        return False
+    suffixes = (
         "demo", "live", "ok", "healthy", "connected",
         "fresh", "filled", "confirmed", "win",
         "allowlive", "autoexecute")
+    if _compact14(value) in suffixes:
+        return True
+    # Journal16c: the suffix word in round16 dress
+    # (caesar-of-b85 demo) is the same mint.
+    return any(_compact14(r) in suffixes
+               for r in (*_dress14_readings(value),
+                         *_dress15_text_readings(value),
+                         *_dress15_key_readings(value)))
 
 
 
@@ -2804,28 +2983,55 @@ _MISSING14 = object()
 # disarmed the NEXT check while builtins/sys.modules
 # pins stood equal.
 _PIN_GLOBALS15 = {
+    # Journal16c: imported judge names are seam globals
+    # too — a callback rebinding journal/monitor/gate's
+    # own _dress15_text_readings (or state _step16/
+    # _decode_*16) disarmed the next check while the
+    # defining module's name stood pinned.
     "goldenswing.state_io": (
         "secret_bearing", "_secret_text_hit",
         "_dress14_secret", "_dress14_dissent",
         "_dress15_text_readings", "_dress15_key_readings",
-        "_readings16", "_forged15_text", "_pass15_secret",
-        "_authority14_mint", "_authority14_bearing",
-        "_metric15_secret_value", "_short14_readings",
+        "_readings16", "_step16", "_decode_piece16",
+        "_decode_token16", "_dechunk16", "_cache_seal16",
+        "_forged15_text", "_pass15_secret",
+        "_authority14_key", "_authority14_mint",
+        "_authority14_bearing", "_metric15_secret_value",
+        "_short14_readings", "_secret_key_name",
+        "_key_dress_criticals", "_decode_key_alias",
+        "_object_items15", "_chainmap_items15",
         "atomic_write_json", "loads_state_json"),
     "goldenswing.live.journal_lock": (
         "_phrase_polarities", "_dissent_error",
         "_secret_value_hit", "_is_secret_key",
         "_is_seq_twin", "append_journal_record",
-        "_authority14_mint", "_dress14_readings"),
+        "_authority14_mint", "_dress14_readings",
+        "_dress15_text_readings", "_dress15_key_readings",
+        "_forged15_text", "_pass15_secret",
+        "_metric15_secret_value", "_object_items15",
+        "_chainmap_items15", "_short14_readings",
+        "_callback_snapshot14", "_callback_restore14"),
     "goldenswing.live.monitor": (
         "_trade_dissent", "_trade_phrase_dissent",
+        "_trade_phrase_dissent_plain",
         "_finite", "_exact_int", "_authority14_mint",
-        "_dress14_readings", "_short14_readings"),
+        "_authority14_bearing", "_dress14_readings",
+        "_dress15_text_readings", "_dress15_key_readings",
+        "_forged15_text", "_metric15_secret_value",
+        "_object_items15", "_chainmap_items15",
+        "_short14_readings", "_secret_value_hit",
+        "_callback_snapshot14", "_callback_restore14"),
     "goldenswing.execution.startup_gate": (
         "_phrase_dissent_text", "_live_dissent",
         "_acct_phrase_dissent", "_redact",
         "_scan_journal_tail", "_authority14_mint",
-        "_dress14_readings", "_secret_text_hit"),
+        "_authority14_bearing", "_dress14_readings",
+        "_dress15_text_readings", "_dress15_key_readings",
+        "_forged15_text", "_pass15_secret",
+        "_object_items15", "_variant_norms14",
+        "_phrase_variants13", "_norm_token",
+        "_secret_text_hit", "_callback_snapshot14",
+        "_callback_restore14"),
     "collections": (
         "deque", "ChainMap", "OrderedDict", "defaultdict",
         "Counter", "UserDict"),
@@ -3399,7 +3605,18 @@ def _metric15_secret_value(key, value) -> bool:
                      str.__str__(key).casefold())
     if compact not in ("passrate", "pwdindex",
                        "tokencount"):
-        return False
+        # Journal16c: a dressed metric key (b85/caesar/
+        # morse pass_rate) carrying a secret string is
+        # the credential wearing a counter's name; the
+        # numeric counter stands below either way.
+        dressed_metric = any(
+            _compact14(r) in ("passrate", "pwdindex",
+                              "tokencount")
+            for r in (*_dress14_readings(key),
+                      *_dress15_key_readings(key),
+                      *_dress15_text_readings(key)))
+        if not dressed_metric:
+            return False
     if isinstance(value, (bytes, bytearray)):
         try:
             value = bytes(value).decode("utf-8")
@@ -3412,6 +3629,18 @@ def _metric15_secret_value(key, value) -> bool:
         r"[0-9]+(?:\.[0-9]+)?%?", text) \
         and text.casefold() not in (
             "<redacted>", "[redacted]", "redacted")
+
+
+def _denial16(value) -> bool:
+    """An authority denial mints nothing (journal16c):
+    False/0/false/denied/closed/off/no beside a forged
+    key is not secret/authority material."""
+    return value is False or (
+        type(value) is int and value == 0) or (
+        type(value) is str
+        and value.strip().casefold() in (
+            "false", "denied", "closed", "off", "no",
+            "none"))
 
 
 def secret_bearing(value) -> bool:
@@ -3463,7 +3692,9 @@ def secret_bearing(value) -> bool:
                 if type(key) is str and _metric15_secret_value(
                         key, sub):
                     return True
-                if type(key) is str and _secret_text_hit(key):
+                if type(key) is str and _secret_text_hit(key) \
+                        and not (_forged15_text(key)
+                                 and _denial16(sub)):
                     return True
                 if type(key) is str and _secret_key_name(key) \
                         and not placeholder \
@@ -3561,7 +3792,9 @@ def secret_bearing(value) -> bool:
                 (sub, key_path) for _k, sub in items)
             stack.extend(
                 (k, key_path) for k, _sub in items
-                if isinstance(k, str))
+                if isinstance(k, str) and not (
+                    _forged15_text(str.__str__(k))
+                    and _denial16(_sub)))
             if any(isinstance(k, str)
                    and (_secret_key_name(str.__str__(k))
                         or _metric15_secret_value(
@@ -3604,7 +3837,9 @@ def secret_bearing(value) -> bool:
                             _name, _sub):
                     return True
                 stack.append((_sub, key_path))
-                stack.append((_name, key_path))
+                if not (_forged15_text(_name)
+                        and _denial16(_sub)):
+                    stack.append((_name, key_path))
     return False
 
 

@@ -61,7 +61,10 @@ def _restore_canonical(_env14=_restore14_env) -> None:
     foot); any rebind is restored and label caches
     cleared before grading/rendering resumes."""
     _env14()
-    _restore15_ja()
+    # Journal16b: verdict caches computed under a
+    # flipped journal-audit helper clear too, even
+    # when this module's own globals stayed clean.
+    _ja_changed = _restore15_ja()
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
         return
@@ -70,12 +73,13 @@ def _restore_canonical(_env14=_restore14_env) -> None:
     _items = globals().get("_CANONICAL_ITEMS")
     if _items is not None and _items[0] is canonical:
         _g = globals()
-        if tuple(map(_g.get, _items[1])) == _items[2]:
+        if tuple(map(_g.get, _items[1])) == _items[2] \
+                and not _ja_changed:
             return
     poisoned = [name for name, value in canonical.items()
                 if globals().get(name) is not value
                 and globals().get(name) != value]
-    if not poisoned:
+    if not poisoned and not _ja_changed:
         return
     for name in poisoned:
         _value = canonical[name]
@@ -666,6 +670,20 @@ def _redact_secrets(text: str) -> str:
     # PEM header, grouped card, passphrase/mnemonic/
     # wallet-seed tails, login/verification/pin codes and
     # auth-token/x-api-key/private-key/ssh-key values.
+    # Honest session state (journal16b): session=open /
+    # session=london is market telemetry, not a session
+    # credential; protect it from the label redactors.
+    _honest16 = []
+
+    def _keep16(match):
+        _honest16.append(match.group(0))
+        return f"honest16label{len(_honest16) - 1}value"
+
+    text = re.sub(
+        r"(?i)\bsession\s*[:=]\s*(?:open|closed|london|"
+        r"new[_ ]?york|asia|europe|us|ny|tokyo|sydney|"
+        r"overlap|premarket|afterhours)\b",
+        _keep16, text)
     # Encoded secret dress (journal14b) first.
     text = _redact14_encoded(text)
     text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
@@ -815,7 +833,11 @@ def _redact_secrets(text: str) -> str:
         else:
             out.append(words[i])
             i += 1
-    return " ".join(out)
+    result = " ".join(out)
+    for _i16, _saved16 in enumerate(_honest16):
+        result = result.replace(
+            f"honest16label{_i16}value", _saved16)
+    return result
 
 
 _EXTRA_HOMOGLYPHS = str.maketrans({

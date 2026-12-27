@@ -573,9 +573,27 @@ _DRESS14_WORDS = (
     "type", "ticket", "open", "close", "event", "kind",
     "action", "overlord", "gatekeeper", "sudo",
     "sovereign", "superuser", "entitled", "godmode",
-    "password", "secret", "clearance")
+    "password", "secret", "clearance",
+    # Journal16c: authority synonym heads/suffixes in
+    # caesar/reversed/atbash dress beside no plain
+    # open/close/ticket substring evaded the scan
+    # prefilter whole (authority-only lines).
+    "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed",
+    "approved", "legitimate", "trusted", "valid",
+    "confirmed", "canonical", "authoritative",
+    "accredited", "attested", "sanctioned", "vetted",
+    "proven", "recognized", "recognised", "validated",
+    "authorised", "authorized", "authentic",
+    "definitive", "legit", "officially", "real",
+    "true", "filled",
+    "demo", "connected", "healthy", "live", "halted",
+    "verdict", "outcome", "seq", "wins")
 _DRESS14_FORMS = set(_DRESS14_WORDS)
 for _w14 in _DRESS14_WORDS:
+    _DRESS14_FORMS.add(_w14[::-1])
+    _DRESS14_FORMS.add("".join(
+        chr(219 - ord(c)) for c in _w14))
     for _s14 in range(1, 26):
         _DRESS14_FORMS.add("".join(
             chr((ord(c) - 97 + _s14) % 26 + 97) for c in _w14))
@@ -609,6 +627,27 @@ _DRESS15_LINE_RE = re.compile(
     rb"uniform|victor|whisky|xray|yankee|zulu)){2,}"
     rb"|official[_ ]|verified[_ ]|genuine[_ ]|actual[_ ]"
     rb"|pass[./:;|]|pwd[./:;|])")
+# Journal16c dress prefilter: a fully round16-dressed
+# record (b85/a85/uu type+close+ticket, dressed
+# authority/secret-only line) carries no plain
+# substring and no chunked/NATO marker and evaded the
+# scan whole.  An encoded-shape token (b85/a85/uu
+# symbol alphabet) or a plain authority synonym twin
+# pays the parse; honest lines parse and stand.
+_DRESS16_LINE_RE = re.compile(
+    rb"(?:[a-z0-9]*[#$%&()*+;<=>@\[\]^`{|}~!?']"
+    rb"[a-z0-9#$%&()*+;<=>@\[\]^`{|}~!?':._/-]{3,}"
+    rb"|(?:official|verified|genuine|actual|"
+    rb"authenticated|certified|endorsed|approved|"
+    rb"legitimate|trusted|real|true|valid|confirmed|"
+    rb"canonical|authoritative|accredited|attested|"
+    rb"sanctioned|vetted|proven|recognized|recognised|"
+    rb"validated|authorised|authorized|authentic|"
+    rb"definitive|legit|officially)[_ ]?"
+    rb"(?:ok|filled|demo|connected|healthy|confirmed|"
+    rb"win|open|clearance|live)\b"
+    rb"|overlord|gatekeeper|sudo|sovereign|superuser|"
+    rb"entitled|godmode|rootaccess|skeletonkey)")
 _SYN_DRESS_WORDS = _dress_word_set((
     "open", "close", "closed", "exit", "liquidation",
     "liquidated", "settled", "filled", "executed",
@@ -696,7 +735,8 @@ def _scan_journal_tail(path: Path,
                     and b"==" not in line \
                     and not _DRESS14_LINE_RE.search(lowered) \
                     and not _ROT47_LINE_RE.search(line) \
-                    and not _DRESS15_LINE_RE.search(lowered):
+                    and not _DRESS15_LINE_RE.search(lowered) \
+                    and not _DRESS16_LINE_RE.search(lowered):
                 # Encoded-dress records (journal13c) carry
                 # base64 padding where the plain substrings
                 # were; a padded line pays the parse.
@@ -711,6 +751,7 @@ def _scan_journal_tail(path: Path,
                     and not _DRESS14_LINE_RE.search(lowered) \
                     and not _ROT47_LINE_RE.search(line) \
                     and not _DRESS15_LINE_RE.search(lowered) \
+                    and not _DRESS16_LINE_RE.search(lowered) \
                     and not any(b > 127 for b in line):
                 continue
         _dup_keys = []
@@ -1563,7 +1604,12 @@ def _acct_phrase_dissent_inner(fields, depth=0) -> bool:
             except Exception:  # noqa: BLE001 - unreadable
                 return True
         elif _kind == "map":
-            if _acct_phrase_dissent_inner(dict(_items), depth + 1):
+            # Shadow pairs one by one (journal16c):
+            # dict(items) collapsed a shadowed mint
+            # under a top denial.
+            if any(_acct_phrase_dissent_inner(
+                    {_k: _v}, depth + 1)
+                    for _k, _v in _items):
                 return True
         elif _kind == "seq":
             for item in _items:
@@ -1578,8 +1624,10 @@ def _acct_phrase_dissent_inner(fields, depth=0) -> bool:
                     return True
                 _ikind, _iitems = _container_items14(
                     item, cap=10000)
-                if _ikind == "map" and _acct_phrase_dissent(
-                        dict(_iitems), depth + 1):
+                if _ikind == "map" and any(
+                        _acct_phrase_dissent(
+                            {_k: _v}, depth + 1)
+                        for _k, _v in _iitems):
                     return True
                 if _ikind == "seq" and \
                         _acct_phrase_dissent_inner(
@@ -1618,8 +1666,9 @@ def _live_dissent_inner(raw, _depth=0) -> bool:
         _kind, _items = _container_items14(value, cap=10000)
         if _kind in ("unreadable", "iterator"):
             return True
-        if _kind == "map" and _live_dissent_inner(
-                dict(_items), _depth + 1):
+        if _kind == "map" and any(
+                _live_dissent_inner({_k: _v}, _depth + 1)
+                for _k, _v in _items):
             return True
         if _kind == "seq":
             for _item in _items:
@@ -1634,8 +1683,9 @@ def _live_dissent_inner(raw, _depth=0) -> bool:
                     return True
                 _ikind, _iitems = _container_items14(
                     _item, cap=10000)
-                if _ikind == "map" and _live_dissent(
-                        dict(_iitems), _depth + 1):
+                if _ikind == "map" and any(
+                        _live_dissent({_k: _v}, _depth + 1)
+                        for _k, _v in _iitems):
                     return True
                 if _ikind == "seq" and _live_dissent_inner(
                         {"detail": list(_iitems)},
@@ -1696,6 +1746,10 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
     leaving the swap live is dissent, restored."""
     if depth > 0:
         return _acct_phrase_dissent_inner(fields, depth)
+    # Journal16c: the container judge imports mt5_config
+    # lazily; importing it inside the pinned region
+    # read as a callback pin change on first call.
+    from . import mt5_config as _mt5_config16  # noqa: F401
     pins = _callback_snapshot14()
     try:
         result = _acct_phrase_dissent_inner(fields, depth)
@@ -1708,6 +1762,7 @@ def _acct_phrase_dissent(fields, depth=0) -> bool:
 def _live_dissent(raw, _depth=0) -> bool:
     if _depth > 0:
         return _live_dissent_inner(raw, _depth)
+    from . import mt5_config as _mt5_config16  # noqa: F401
     pins = _callback_snapshot14()
     try:
         result = _live_dissent_inner(raw, _depth)
@@ -2870,7 +2925,19 @@ for _pin14_name in ("_redact", "_norm_token",
                     "_decoded_note_dissent13",
                     "_acct_phrase_dissent", "_live_dissent",
                     "_label_names_live", "_demo_proof",
-                    "_scan_journal_tail", "_true_claim12"):
+                    "_scan_journal_tail", "_true_claim12",
+                    # Journal16c: imported dress judges
+                    # are gate globals a callback can
+                    # rebind beside the pinned wrappers.
+                    "_dress14_readings",
+                    "_dress15_key_readings",
+                    "_dress15_text_readings",
+                    "_forged15_text", "_pass15_secret",
+                    "_secret_text_hit", "_authority14_mint",
+                    "_authority14_bearing",
+                    "_object_items15",
+                    "_callback_snapshot14",
+                    "_callback_restore14"):
     _PIN14_FUNCS[_pin14_name] = globals()[_pin14_name]
 for _pin14_name in ("_PHRASE_SAFE", "_PHRASE_DISSENT",
                     "_HALT_CLAIM_FIELDS", "_CCY_CLAIM_FIELDS",

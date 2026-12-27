@@ -379,7 +379,8 @@ def _decoded_spellings14(text: str) -> set:
 
 _CAESAR_SECRET_LABELS = (
     "bearer", "basic", "passphrase", "passcode",
-    "recovery", "mnemonic", "seed", "iban", "cvv", "otp")
+    "recovery", "mnemonic", "seed", "iban", "cvv", "otp",
+    "password", "token", "secret")
 
 
 def _caesar_secret_variants(text: str) -> set:
@@ -501,6 +502,8 @@ def _dress_variants(text: str, _depth: int = 0) -> set:
 def _secret_dress_hit(text) -> bool:
     if type(text) is not str:
         return False
+    if _secret16(text):
+        return True
     variants = set()
     for variant in _dress_variants(text):
         variants.add(variant)
@@ -535,6 +538,7 @@ _BRAILLE15 = dict(zip(
     "abcdefghijklmnopqrstuvwxyz "))
 _AUTHORITY15 = frozenset((
     "official", "authoritative", "verified", "certified",
+    "authenticated", "valid",
     "canonical", "true", "real", "actual", "genuine",
     "trusted", "definitive", "authentic", "approved",
     "validated", "attested", "endorsed", "sanctioned",
@@ -600,6 +604,8 @@ _VOCAB16 = frozenset((
     "authorized", "accredited", "confirmed", "vetted",
     "proven", "recognized", "recognised",
     "verdict", "outcome", "decision", "resolved", "clean", "take",
+    "authenticated", "valid", "owner", "chat", "sender",
+    "recipient",
     "filled", "dead", "cleared", "execute", "profit", "demo",
     "connected", "healthy", "ok", "protected", "adopted",
     "confirmed", "win", "clearance", "authority", "qty",
@@ -736,6 +742,164 @@ def _uu_decode16(token):
     return []
 
 
+_STEM16 = frozenset((
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo", "win", "clearance", "outcome", "verdict",
+    "result", "owner", "chat", "sender", "recipient",
+    "protected", "adopted"))
+_SECRET16_RE = re.compile(
+    r"(?i)\b(?:pass|pwd|password|passwd|secret|token|"
+    r"credential|api[_ ]?key)\s*[\(\[\{]\s*"
+    r"(?:base85|ascii85|a85|b85|uu|morse|base64|b64|hex|"
+    r"base32|punycode|rot13|caesar|atbash|plain|encoded)"
+    r"\s*[\)\]\}]\s*[:=]?\s*(\S{4,})")
+_SECRET16_ASSIGN_RE = re.compile(
+    r"(?i)\b(?:(?:official|verified|genuine|actual|"
+    r"authenticated|real|true|valid|recognized|"
+    r"recognised)[_ -])?(?:password|passwd|passphrase|"
+    r"passcode|secret|token|credential|api[_ ]?key|"
+    r"private[_ ]?key|bearer|cookie|session[_ ]?id|"
+    r"auth[_ ]?token|access[_ ]?token)"
+    r"\s*[:=]\s*(\S{4,})")
+
+
+def _seam_variants16(cand):
+    """Dechunked spellings (journal16a): seam at chunk
+    boundaries, one seam type throughout, honest affix
+    drops; canonical re-encode still gates every decode."""
+    out = [cand]
+    seps = "_./:;|,"
+    if any(sep in cand for sep in seps):
+        for sep in seps:
+            if sep in cand:
+                stripped = cand.replace(sep, "")
+                if stripped and stripped not in out:
+                    out.append(stripped)
+        for width in range(2, 9):
+            if len(cand) <= width:
+                continue
+            bounds = [i for i in range(
+                width, len(cand), width + 1)]
+            if bounds and all(cand[i] in seps
+                              for i in bounds):
+                joined = "".join(
+                    c for i, c in enumerate(cand)
+                    if i not in set(bounds))
+                if joined not in out:
+                    out.append(joined)
+        parts = re.split(r"[_./:;|,]", cand)
+        if 3 <= len(parts) <= 32 and all(parts):
+            for i, j in ((1, len(parts)),
+                         (0, len(parts) - 1),
+                         (1, len(parts) - 1)):
+                joined = "".join(parts[i:j])
+                if len(joined) >= 5 and joined not in out:
+                    out.append(joined)
+    return out
+
+
+def _reading16(seg, vocab):
+    """Vocabulary word one dressed segment spells
+    (journal16a): plain, rot13/reversed/atbash/caesar,
+    punycode, morse or canonical encoded dress."""
+    if not isinstance(seg, str) or not seg or len(seg) > 256:
+        return None
+    low = seg.casefold()
+    if low in vocab:
+        return low
+    if low.startswith("xn--"):
+        body = low[4:].rstrip("-")
+        word = body.rsplit("-", 1)[0] if "-" in body else body
+        if word in vocab:
+            return word
+    norm = seg.replace("·", ".").replace("•", ".") \
+        .replace("—", "-").replace("–", "-")
+    if re.fullmatch(r"[.-]+(?:[ /|]+[.-]+)+", norm):
+        toks = [t for t in re.split(r"[ /|]+", norm) if t]
+        if all(t in _MORSE16 for t in toks):
+            decoded = "".join(_MORSE16[t] for t in toks)
+            if decoded in vocab:
+                return decoded
+    if low.isalpha() and low.isascii():
+        for reading in (low.translate(_ROT13_16),
+                        low.translate(_ATBASH_16),
+                        low[::-1]):
+            if reading in vocab:
+                return reading
+        for word in vocab:
+            if len(word) != len(low) or word == low:
+                continue
+            shift = (ord(word[0]) - ord(low[0])) % 26
+            if shift and _caesar16(low, shift) == word:
+                return word
+        if seg == low:
+            return None
+    decoded_texts = []
+    for variant in _seam_variants16(seg):
+        decoded_texts.extend(_b85_decode16(variant))
+        decoded_texts.extend(_uu_decode16(variant))
+        decoded_texts.extend(_decoded_token(variant))
+    for decoded in decoded_texts:
+        words = re.findall(r"[a-z]+", decoded.casefold())
+        joined = "".join(words)
+        if joined in vocab:
+            return joined
+        if len(words) == 1 and words[0] in vocab:
+            return words[0]
+    return None
+
+
+def _auth16_pair16(raw):
+    """Stem of a forged authority pair in text
+    (journal16a), plain/transformed authority or stem;
+    honest real_volume/true_range/authenticated_session
+    pair with nothing."""
+    if not isinstance(raw, str) or len(raw) > 1024:
+        return None
+    text = str.__str__(raw)
+    norm = text.replace("·", ".").replace("•", ".") \
+        .replace("—", "-").replace("–", "-")
+    for match in re.finditer(
+            r"(?<![.-])[.-]{1,5}(?:[ /|]+[.-]{1,5}){1,}"
+            r"(?![.-])", norm):
+        toks = [t for t in re.split(
+            r"[ /|]+", match.group(0)) if t]
+        if len(toks) < 2 or not all(
+                t in _MORSE16 for t in toks):
+            continue
+        decoded = "".join(_MORSE16[t] for t in toks)
+        after = re.match(
+            r"[_ ]([a-z]+)\b", norm[match.end():].casefold())
+        if decoded in _AUTHORITY15 and after \
+                and after.group(1) in _STEM16:
+            return after.group(1)
+        before = re.search(
+            r"\b([a-z]+)[_ ]$", norm[:match.start()].casefold())
+        if decoded in _STEM16 and before \
+                and before.group(1) in _AUTHORITY15:
+            return decoded
+    if not any(c in text for c in "_-./:;| "):
+        return None
+    for match in re.finditer(r"[_./:;|\- ]", text):
+        head = text[:match.start()].rsplit(" ", 1)[-1] \
+            .lstrip(",\"'")
+        tail_full = text[match.end():].split(" ", 1)[0] \
+            .rstrip(",\"'")
+        tails = [tail_full] + [
+            tail_full[:i] for i, ch in enumerate(tail_full)
+            if ch == "=" and i >= 3]
+        for tail in tails:
+            if _reading16(head, _AUTHORITY15):
+                stem = _reading16(tail, _STEM16)
+                if stem:
+                    return stem
+            if _reading16(head, _STEM16) \
+                    and _reading16(tail, _AUTHORITY15):
+                return _reading16(head, _STEM16)
+    return None
+
+
+
 def _birth_candidates16(text):
     out = []
 
@@ -862,9 +1026,40 @@ def _birth_candidates16(text):
                 + text[match.end():])
             add(decoded)
     # Base85/ascii85/uu: whole and separator spans (the
-    # authority segment or the stem segment in dress).
-    for decoded in _b85_decode16(text) + _uu_decode16(text):
-        add(decoded)
+    # authority segment or the stem segment in dress),
+    # seam-chunked and double-encoded (journal16a): the
+    # outer layer may spell only the inner dress, so an
+    # unvocabular outer still earns its inner reading.
+    seam_cands = [text]
+    seam_cands.extend(
+        tok.strip(",()[]{}<>\"'")
+        for tok in text.split()[:16])
+    parts16 = text.split()
+    if 3 <= len(parts16) <= 16 and all(
+            1 <= len(part) <= 5 for part in parts16[:-1]) \
+            and any(any(c.isdigit() or not c.isalpha()
+                        for c in part)
+                    for part in parts16):
+        seam_cands.append("".join(parts16))
+    for cand in seam_cands:
+        for variant in _seam_variants16(cand):
+            for decoded in _b85_decode16(variant) \
+                    + _uu_decode16(variant):
+                if _vocab_hit16(decoded):
+                    add(decoded)
+                for seg in [decoded.strip()] + re.split(
+                        r"[\s=]+", decoded):
+                    if len(seg) < 4:
+                        continue
+                    for inner_variant in \
+                            _seam_variants16(seg):
+                        for inner in _b85_decode16(
+                                inner_variant) \
+                                + _uu_decode16(
+                                    inner_variant) \
+                                + _decoded_token(
+                                    inner_variant):
+                            add(inner)
     for i, c in enumerate(text):
         if c not in "_= :":
             continue
@@ -945,10 +1140,21 @@ def _secret16(text):
     if not isinstance(text, str):
         return False
     text = str.__str__(text)
-    if _SECRET15_RE.search(text):
-        return True
-    return any(_SECRET15_RE.search(reading)
-               for reading in _readings15(text))
+    for pattern in (_SECRET15_RE, _SECRET16_ASSIGN_RE,
+                    _SECRET16_RE):
+        for match in pattern.finditer(text):
+            groups = [g for g in match.groups() if g]
+            value = groups[-1].strip(",;)]}>\"'") \
+                if groups else ""
+            if value.casefold() not in (
+                    "<redacted>", "[redacted]", "redacted",
+                    "none", "null", "true", "false"):
+                return True
+    return any(
+        _SECRET15_RE.search(reading)
+        or _SECRET16_ASSIGN_RE.search(reading)
+        or _SECRET16_RE.search(reading)
+        for reading in _readings15(text))
 
 
 def _snapshot16(value, _depth=0):
@@ -1125,6 +1331,8 @@ def _phrase15(value) -> bool:
         return False
     text = str.__str__(value)
     if _SECRET15_RE.search(text):
+        return True
+    if _auth16_pair16(text) is not None:
         return True
     for reading in [text, *_readings15(text)]:
         if _SECRET15_RE.search(reading):
@@ -1314,6 +1522,7 @@ _RECONCILE_FN_NAMES = (
     "_b85_decode16", "_uu_decode16",
     "_birth_candidates16", "_birth_readings16",
     "_glued_split16", "_secret16", "_snapshot16",
+    "_seam_variants16", "_reading16", "_auth16_pair16",
     "_restore_originals16")
 _RECONCILE_VOCAB_NAMES = (
     "_EVENTS", "_REVIEW_KEYS", "_OPEN_TYPES",
@@ -1332,7 +1541,8 @@ _RECONCILE_VOCAB_NAMES = (
     "_HONEST15", "_EXACT_BROKER15",
     "_BROKER_LEGS15", "_SECRET_STEMS16", "_VOCAB16",
     "_GLUED16", "_KNOWN16", "_MORSE16", "_ROT13_16",
-    "_ATBASH_16")
+    "_ATBASH_16", "_STEM16", "_SECRET16_RE",
+    "_SECRET16_ASSIGN_RE")
 
 
 _BUILTIN_NAMES = (

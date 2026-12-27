@@ -52,6 +52,12 @@ from ..execution.journal_audit import (
 from ..execution.journal_audit import (
     _redact14_encoded as _redact14,
 )
+from ..execution.journal_audit import (
+    _restore14_canonical as _restore15_ja,
+)
+from ..execution.journal_audit import (
+    _secret16_text as _secret16,
+)
 from ._mpl import plt as _mpl
 from .tiles import BG as _BG
 from .tiles import DOWN as _DOWN
@@ -73,6 +79,7 @@ def _restore_canonical(_env14=_restore14_env) -> None:
     captured at import (module foot) are restored and
     label caches cleared before sanitizing."""
     _env14()
+    _ja_changed = _restore15_ja()
     _restore14_canonical()
     canonical = globals().get("_CANONICAL_GLOBALS")
     if not canonical:
@@ -80,12 +87,13 @@ def _restore_canonical(_env14=_restore14_env) -> None:
     poisoned = [name for name, value in canonical.items()
                 if globals().get(name) is not value
                 and globals().get(name) != value]
-    if not poisoned:
+    if not poisoned and not _ja_changed:
         return
     for name in poisoned:
         _value = canonical[name]
         globals()[name] = dict(_value) \
             if type(_value) is dict else _value
+    _READINGS14_CACHE.clear()
     for _fn in (_squash_cached, _vocab_cached):
         _fn.cache_clear()
 
@@ -154,16 +162,44 @@ _ROLE14 = frozenset({
 # genuine_/actual_ twins minting clearance/win/demo/
 # connected are a second voice whatever they claim --
 # agreeing mints nothing, dissenting refuses.
+# Round16 (journal16b): authenticated/real/true/valid/
+# recognized/recognised synonyms and recipient/chat/
+# owner/sender identity stems join; honest neighbours
+# (real_volume, true_range, official_filled_count)
+# pair with no claim stem or a telemetry tail.
 _FORGED15 = frozenset(
     _pre + _suf
     for _pre in ("official", "verified", "genuine",
-                 "actual")
+                 "actual", "authenticated", "real",
+                 "true", "valid", "recognized",
+                 "recognised")
     for _suf in ("clearance", "win", "ok", "filled",
                  "confirmed", "connected", "healthy",
                  "demo", "qualified", "eligible",
                  "ordered", "verdict", "outcome",
                  "profit", "green", "authorized",
-                 "approved"))
+                 "approved", "owner", "sender",
+                 "recipient", "chat", "execute",
+                 "ownerid", "isowner"))
+_HONEST_TAIL16 = (
+    "count", "total", "rate", "pct", "percent",
+    "index", "volume", "range", "session", "pattern",
+    "price", "levels", "level", "value", "amount",
+    "size", "number", "name", "type", "date", "time")
+
+
+def _forged16_in(squashed):
+    for word in _FORGED15:
+        start = 0
+        while True:
+            idx = squashed.find(word, start)
+            if idx < 0:
+                break
+            if not squashed[idx + len(word):].startswith(
+                    _HONEST_TAIL16):
+                return True
+            start = idx + 1
+    return False
 _NATO15 = {
     "alfa": "a", "alpha": "a", "bravo": "b",
     "charlie": "c", "delta": "d", "echo": "e",
@@ -179,7 +215,9 @@ _BRAILLE15 = dict(zip(
     "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
     "abcdefghijklmnopqrstuvwxyz"))
 _PASS15_LABEL_RE = _re14.compile(
-    r"(?i)\b(?:official_|verified_|genuine_|actual_)?"
+    r"(?i)\b(?:official_|verified_|genuine_|actual_|"
+    r"authenticated_|real_|true_|valid_|recognized_|"
+    r"recognised_)?"
     r"(?:pass_rate|pwd_index|token_count)\s*[:=]\s*"
     r"([^\s,;|]+)")
 _PASS15_BARE_RE = _re14.compile(
@@ -342,13 +380,18 @@ def _phrase14(text):
 
 
 _READINGS14_CACHE = {}
+_READINGS14_STAMP = object()
 
 
 def _readings14(text):
     raw = str.__str__(text)[:4096]
+    # Checksummed cache (journal16b): a poisoned plain
+    # readings entry never mints; only a sealed entry
+    # computed by this judge reads back.
     cached = _READINGS14_CACHE.get(raw)
-    if cached is not None:
-        return list(cached)
+    if isinstance(cached, tuple) and len(cached) == 2 \
+            and cached[1] is _READINGS14_STAMP:
+        return list(cached[0])
     out = [raw]
     cur = raw
     for _ in range(3):
@@ -459,7 +502,8 @@ def _readings14(text):
     result = [r for r in dict.fromkeys(out) if r]
     if len(_READINGS14_CACHE) > 4096:
         _READINGS14_CACHE.clear()
-    _READINGS14_CACHE[raw] = tuple(result)
+    _READINGS14_CACHE[raw] = (tuple(result),
+                              _READINGS14_STAMP)
     return result
 
 
@@ -495,7 +539,7 @@ def _dup14(text):
 
 
 def _authority_text14(text):
-    if any(word in _squash14(text) for word in _FORGED15):
+    if _forged16_in(_squash14(text)):
         return True
     for match in _ASSIGN14_RE.finditer(text):
         key = _squash14(match.group(1))
@@ -514,7 +558,7 @@ def _secret_text14(text):
     if not isinstance(text, str):
         return False
     raw = str.__str__(text)
-    if _redact15_pass(raw) != raw \
+    if _secret16(raw) or _redact15_pass(raw) != raw \
             or _SECRET14_RE.search(raw) \
             or _SECRET_ASSIGN14_RE.search(raw):
         return True

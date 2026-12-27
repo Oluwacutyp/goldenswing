@@ -344,7 +344,20 @@ def _trade_dissent_inner(d: dict) -> bool:
                                 or _trade_phrase_dissent(
                                     value):
                             return True
-                    if _trade_phrase_dissent(key):
+                    # Authority denial stands (journal16c):
+                    # real_ok=False mints nothing; the key
+                    # alone is a forged voice only beside a
+                    # mint value, judged above.
+                    if _trade_phrase_dissent(key) and not (
+                            _forged15_text(key)
+                            and (value is False
+                                 or value == 0
+                                 and type(value) is int
+                                 or type(value) is str
+                                 and value.strip().casefold()
+                                 in ("false", "denied",
+                                     "closed", "off",
+                                     "no", "none"))):
                         return True
                 stack.append((value, False))
         elif isinstance(node, (list, tuple, set, frozenset)):
@@ -388,7 +401,11 @@ def _trade_dissent_inner(d: dict) -> bool:
                 return True
             if len(items) > 10000:
                 return True
-            stack.append((dict(items), False))
+            # ChainMap shadow pairs judged one by one
+            # (journal16c): dict(items) collapsed a
+            # shadowed real_ok=True under a top denial.
+            stack.extend(({k: v}, False)
+                         for k, v in items)
         elif hasattr(node, "__next__") or (
                 type(node) is str
                 and (_trade_phrase_dissent(node)

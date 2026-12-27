@@ -757,6 +757,17 @@ def _claim_dissent(key, value) -> bool:
         return bool(words & _CLAIM_LABEL_VALUES)
     return False
 
+def _secret_only16(text) -> bool:
+    """Pure secret dress (journal16b): the snapshot
+    redacts it and the export stands; outcome dissent
+    in encoded dress is not secret dress and raises."""
+    if not isinstance(text, str):
+        return False
+    redacted = _redact14_encoded(str.__str__(text))
+    return redacted != text \
+        and not _joined15_dissent(redacted)
+
+
 def _check_row_truth(row: dict) -> None:
     """A future-dated or foreign-symbol row is not gold
     history — under any key spelling, nested included
@@ -852,7 +863,9 @@ def _check_row_truth(row: dict) -> None:
             for _reading13 in [_bare_text13] + list(
                     _encoded14_variants(
                         _bare_text13.strip())):
-                if _joined15_dissent(_reading13) or \
+                if (_joined15_dissent(_reading13)
+                        and not _secret_only16(
+                            _reading13)) or \
                         _dup_key_dissent(_reading13) or \
                         _phrase13.search(
                             _fold_secret_text(
@@ -933,7 +946,9 @@ def _check_row_truth(row: dict) -> None:
                     r"(?<=[a-z0-9])(?=[A-Z])", " ", _r13)
                     for _r13 in list(_readings13))
                 for _reading13 in _readings13:
-                    if _joined15_dissent(_reading13):
+                    if _joined15_dissent(_reading13) \
+                            and not _secret_only16(
+                                _reading13):
                         raise ValueError(
                             "trade row joined dissent "
                             "contradicts the exported win")
@@ -1131,6 +1146,11 @@ def _rows(trades) -> list[dict]:
             # trade forged into two (data9c).
             raise ValueError("duplicate trade row object in export")
         seen_objects.add(id(t))
+        # Raw dress first (journal16b): the snapshot's
+        # percent/entity folding corrupts a base85 token
+        # carrying %XX data into a different string, and
+        # the folded row then exported the dissent clean.
+        _check_row_truth(t)
         row = _plain_snapshot(t)
         _check_row_truth(row)
         # A secret split across fields ("sk-live-" beside the
