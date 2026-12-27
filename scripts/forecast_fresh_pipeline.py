@@ -12,6 +12,8 @@ persisted state is what the evidence vote reads.
 Usage: python scripts/forecast_fresh_pipeline.py \
     --export DIR [--manifest PATH --identity IDENTITY.json] \
     [--out PATH]
+   or: python scripts/forecast_fresh_pipeline.py \
+    --check-provenance ARTIFACT.json
 
 --export is required: there is no default export directory
 (a stale hardcoded path silently measured an old export).
@@ -29,9 +31,18 @@ otherwise it carries the canonical zeroed
 fixture_or_unverified block, so a fixture measurement can
 never be read back as a verified one. The label is
 consistency naming, not capture authenticity.
-Exit codes: 0 = blocks evaluated;
-3 = zero fresh blocks (inconclusive); 2 = cannot evaluate
-or a refused flag/path. Promotes nothing.
+--check-provenance validates one persisted artifact
+standalone (no export, no evaluation, no minting): current
+25-key provenance verifies only with state + payload-clean
++ attestation under the signing key generation; legacy
+17-key/partial labels refuse by name (re-run, never
+relabel, no dual-accept -- a recomputing legacy attestation
+does not upgrade the shape); honest fixture states
+measurement-only. Exit codes: evaluation 0 = blocks
+evaluated, 3 = zero fresh blocks (inconclusive), 2 =
+cannot evaluate or a refused flag/path; check 0 =
+verified current, 3 = not verified, 2 = unreadable/
+unparseable. Promotes nothing.
 """
 from __future__ import annotations
 
@@ -1003,6 +1014,104 @@ def _parse_args(parser, argv):
         raise SystemExit(int(exc.code or 0)) from None
 
 
+def _check_provenance_file(path: Path) -> int:
+    """Standalone legacy/current provenance validator door.
+
+    Reads one persisted artifact JSON and prints the closed
+    check_provenance_artifact verdict; evaluates nothing,
+    mints nothing, writes nothing. Duplicate JSON keys and
+    NaN/Infinity constants refuse as unparseable-as-stated
+    (a second stated value beside the judged one is the
+    respelled-twin forgery in file form), as do symlinked,
+    oversize (>1MB, the producer bound) or non-UTF-8 files.
+    Exit 0 = current 25-key provenance verified under the
+    signing key generation; 3 = not verified (legacy
+    17-key/partial, fixture, attestation absent/rotated/
+    mismatched, live claim the gate refuses); 2 = usage /
+    unreadable / unparseable. The verdict JSON carries no
+    artifact strings beyond closed vocabularies.
+    """
+    if str(path).strip() in ("", "-", ".") \
+            or "-" in path.parts \
+            or path.suffix.lower() != ".json" \
+            or path.is_symlink() \
+            or any(a.is_symlink()
+                   for a in path.absolute().parents) \
+            or not path.is_file():
+        print("--check-provenance is not a readable "
+              ".json file", file=sys.stderr)
+        return 2
+    try:
+        if path.stat().st_size > 1_000_000:
+            print("--check-provenance file exceeds the "
+                  "1MB producer bound", file=sys.stderr)
+            return 2
+        raw = path.read_bytes()
+    except OSError:
+        print("--check-provenance is not readable",
+              file=sys.stderr)
+        return 2
+    if len(raw) > 1_000_000:
+        print("--check-provenance file exceeds the "
+              "1MB producer bound", file=sys.stderr)
+        return 2
+
+    def _no_dupes(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError("duplicate key")
+            obj[k] = v
+        return obj
+
+    def _no_constant(name):
+        raise ValueError("non-finite constant")
+
+    try:
+        payload = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_dupes,
+            parse_constant=_no_constant)
+    except (UnicodeDecodeError, ValueError,
+            RecursionError, MemoryError):
+        print("--check-provenance file is not strict "
+              "JSON (duplicate keys and non-finite "
+              "constants refuse)", file=sys.stderr)
+        return 2
+    # Lone surrogates (\\ud800 escapes) parse in Python but
+    # are not JSON text any other consumer reads the same;
+    # refuse rather than judge a respelled twin.
+    stack = [payload]
+    seen = 0
+    while stack:
+        seen += 1
+        if seen > 100_000:
+            print("--check-provenance file is not strict "
+                  "JSON (node bound)", file=sys.stderr)
+            return 2
+        node = stack.pop()
+        if type(node) is str:
+            if any(0xD800 <= ord(c) <= 0xDFFF
+                   for c in node):
+                print("--check-provenance file is not "
+                      "strict JSON (lone surrogate)",
+                      file=sys.stderr)
+                return 2
+        elif type(node) is dict:
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif type(node) is list:
+            stack.extend(node)
+    from goldenswing.forecast.fresh_pipeline import (
+        check_provenance_artifact)
+    verdict = check_provenance_artifact(payload)
+    # Bind the verdict to the exact bytes judged.
+    verdict = {**verdict, "artifact_sha256":
+               hashlib.sha256(raw).hexdigest()}
+    print(json.dumps(verdict, sort_keys=True))
+    return 0 if verdict["verified"] else 3
+
+
 def main(argv: list[str] | None = None) -> int:
     # Exact argv snapshot (round11): a lying list subclass
     # answered the duplicate check with one argv and the
@@ -1015,10 +1124,20 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         argv = list(argv)
     if _duplicate_flag(argv, ('--export', '--out', '--manifest',
-                              '--identity')):
+                              '--identity',
+                              '--check-provenance')):
         print('duplicate flag — refusing', file=sys.stderr)
         return 2
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    ap.add_argument("--check-provenance", action=_OnceAction,
+                    type=Path, default=None,
+                    help="validate one persisted artifact "
+                         "JSON standalone (legacy 17-key "
+                         "refuses, never relabels); "
+                         "mutually exclusive with "
+                         "--export/--manifest/--identity/"
+                         "--out; exit 0 verified current, "
+                         "3 not verified, 2 unreadable")
     ap.add_argument("--export", action=_OnceAction, type=Path,
                     default=None,
                     help="MT5 export dir (required; no default)")
@@ -1034,6 +1153,16 @@ def main(argv: list[str] | None = None) -> int:
     args, _code = _parse_args(ap, argv)
     if args is None:
         return _code if _code else 2
+    if args.check_provenance is not None:
+        if args.export is not None or args.out is not None \
+                or args.manifest is not None \
+                or args.identity is not None:
+            print("--check-provenance is standalone; "
+                  "do not combine it with --export/"
+                  "--manifest/--identity/--out",
+                  file=sys.stderr)
+            return 2
+        return _check_provenance_file(args.check_provenance)
     if args.export is None:
         print("--export is required (no default export "
               "directory)", file=sys.stderr)

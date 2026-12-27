@@ -143,6 +143,31 @@ must be a new `.json` path outside the export directory;
 zero fresh blocks exits 3 (inconclusive) with the report
 still written.
 
+Validate a persisted artifact standalone, without an
+export or re-evaluation:
+
+```sh
+python scripts/forecast_fresh_pipeline.py \
+  --check-provenance <artifact.json>
+```
+
+Exit 0 = current 25-key provenance verified (state +
+payload-clean + attestation under the signing key
+generation; `gate_live` in the printed verdict is the
+deep gate's own answer, never the stated live claim);
+exit 3 = not verified — legacy 17-key/partial label
+(re-run to re-mint, never relabel; a recomputing legacy
+attestation does not upgrade the shape), honest fixture
+(measurement only), key absent/short/rotated, attestation
+mismatch, or a live claim the gate refuses; exit 2 =
+usage/unreadable/unparseable (duplicate JSON keys,
+non-finite constants, symlinks and >1MB files refuse).
+The verdict binds to the exact bytes (`artifact_sha256`)
+and echoes no artifact strings beyond closed
+vocabularies. Capture authenticity stays unproven in
+every outcome; forecast BLOCKED until the gate passes
+on fresh blocks.
+
 ## 5. Honesty bounds
 
 - Zero fresh blocks = `inconclusive_zero_blocks`, gate metrics

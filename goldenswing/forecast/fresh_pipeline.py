@@ -3174,6 +3174,370 @@ def fresh_gate_live(state) -> bool:
     return False
 
 
+PROVENANCE_CHECK_FINDINGS = frozenset({
+    "payload_not_object",
+    "payload_too_large",
+    "root_key_set",
+    "provenance_not_object",
+    "provenance_key_set",
+    "legacy_17key_no_demo_binding",
+    "legacy_partial_provenance_label",
+    "provenance_not_verified_fixture",
+    "fixture_block_not_canonical",
+    "fixture_claims_live",
+    "evidence_level_mismatch",
+    "provenance_state_invalid",
+    "payload_not_clean",
+    "attestation_key_absent",
+    "attestation_key_short",
+    "trigger_blocks_invalid",
+    "payload_consistency_invalid",
+    "attestation_key_generation_mismatch",
+    "attestation_mismatch",
+    "live_claim_gate_refused",
+})
+
+_PROVENANCE_25_KEYS = frozenset({
+    "verified", "kind", "label", "source_count",
+    "sources_sha256", "frame_sources_sha256",
+    "cap_timestamp", "evaluated_frame_sources_sha256",
+    "evaluated_rows", "evaluated_last_bar_close", "key_id",
+    "manifest_hash", "verification_hash", "bundle_hash",
+    "captured_at", "demo_scope", "demo_bundle_hash",
+    "demo_captured_at", "demo_key_id", "demo_gap_seconds",
+    "demo_max_gap_seconds", "demo_identity_change_declared",
+    "capture_authenticity_proven", "claim_scope",
+    "attestation_hmac"})
+# Pre-demo-binding label: the 25-key block minus the eight
+# captured/demo fields. It names no authorising demo, so a
+# declared identity-change waiver is invisible in it; it
+# refuses here exactly as every consumer refuses it. An
+# attestation that still recomputes over a legacy payload
+# proves only key-holder production of that old shape --
+# it never upgrades the label, and no dual-accept exists.
+_LEGACY_17_KEYS = _PROVENANCE_25_KEYS - {
+    "captured_at", "demo_scope", "demo_bundle_hash",
+    "demo_captured_at", "demo_key_id", "demo_gap_seconds",
+    "demo_max_gap_seconds", "demo_identity_change_declared"}
+_ARTIFACT_ROOT_KEYS = frozenset({
+    "fresh_start", "block_bars", "blocks_evaluated",
+    "fresh_rows_graded", "variants", "live_variant",
+    "live_allowed", "status", "provenance",
+    "evidence_level"})
+
+_CHECK_REMEDIES = {
+    "legacy_17key_no_demo_binding":
+        "re_run_pipeline_or_remeasure_to_mint_current_"
+        "25key_provenance_never_relabel_legacy",
+    "legacy_partial_provenance_label":
+        "re_run_pipeline_or_remeasure_to_mint_current_"
+        "25key_provenance_never_relabel_legacy",
+    "provenance_not_verified_fixture":
+        "mint_fit_export_or_live_terminal_provenance_"
+        "then_re_run_measurement_only_until_then",
+    "attestation_key_absent":
+        "set_gs_terminal_identity_key_to_the_signing_"
+        "generation_then_recheck",
+    "attestation_key_short":
+        "set_gs_terminal_identity_key_to_the_signing_"
+        "generation_then_recheck",
+    "attestation_key_generation_mismatch":
+        "recheck_under_the_signing_key_generation_or_"
+        "re_mint_under_the_active_generation_never_relabel",
+    "attestation_mismatch":
+        "payload_was_altered_or_signed_by_another_key_"
+        "re_run_from_the_bundle",
+    "live_claim_gate_refused":
+        "live_claim_does_not_pass_fresh_gate_live_"
+        "treat_as_blocked_and_re_run",
+}
+
+
+def check_provenance_artifact(payload, key=None) -> dict:
+    """Operator verdict on a persisted fresh-gate artifact.
+
+    The standalone door the runbook lacked: given only the
+    artifact JSON (no export, no re-evaluation, no minting),
+    name exactly what its provenance is -- current 25-key
+    verified (state + payload-clean + attestation under the
+    signing key generation), honest fixture/unverified,
+    legacy 17-key/partial label refused, or inconsistent --
+    with closed findings and a remedy. Findings and echoed
+    fields carry no artifact strings beyond closed
+    vocabularies (kind/demo_scope) and the non-secret
+    key_id fingerprint: a secret-shaped extra key or value
+    is a finding, never an echo. ``verified`` is True only
+    for the current shape attested under the presented key;
+    ``gate_live`` is fresh_gate_live's own verdict (env key)
+    and is never inferred from the claimed live triple.
+    Capture authenticity stays unproven in every outcome.
+    """
+    findings: list[str] = []
+
+    def _result(classification, verified=False, kind=None,
+                key_id=None, demo_scope=None,
+                claimed_live=None, gate_live=False,
+                attestation_valid=False):
+        remedy = "re_run_from_the_bundle"
+        for finding in findings:
+            if finding in _CHECK_REMEDIES:
+                remedy = _CHECK_REMEDIES[finding]
+                break
+        if classification == "verified_current":
+            remedy = ("none_provenance_verified_capture_"
+                      "authenticity_still_owed")
+        return {
+            "classification": classification,
+            "verified": verified,
+            "kind": kind,
+            "key_id": key_id,
+            "demo_scope": demo_scope,
+            "stated_live_claim": claimed_live,
+            "attestation_valid": attestation_valid,
+            "gate_live": gate_live,
+            "capture_authenticity_proven": False,
+            "claim_scope":
+                "consistency_only_not_capture_authenticity",
+            "findings": findings,
+            "remedy": remedy,
+        }
+
+    if type(payload) is not dict:
+        findings.append("payload_not_object")
+        return _result("unverified_or_inconsistent")
+    claimed_live = payload.get("live_allowed") \
+        if type(payload.get("live_allowed")) is bool else None
+    try:
+        import json as _json
+        if len(_json.dumps(payload, default=str,
+                           allow_nan=False)) > 1_000_000:
+            findings.append("payload_too_large")
+            return _result("unverified_or_inconsistent",
+                           claimed_live=claimed_live)
+    except (TypeError, ValueError, RecursionError,
+            MemoryError, OverflowError):
+        findings.append("payload_not_clean")
+        return _result("unverified_or_inconsistent",
+                       claimed_live=claimed_live)
+    # Root shape mirrors the consumer: the producer's ten
+    # keys, plus the runner's trigger_blocks stamp (excluded
+    # from the attestation by design). Anything else -- an
+    # artifact_hash stamp included, which _payload_clean
+    # refuses -- is a claim nobody judged.
+    if set(payload) not in (_ARTIFACT_ROOT_KEYS,
+                            _ARTIFACT_ROOT_KEYS
+                            | {"trigger_blocks"}):
+        findings.append("root_key_set")
+    if "trigger_blocks" in payload:
+        _trig = payload.get("trigger_blocks")
+        _blocks = payload.get("blocks_evaluated")
+        _max_trig = int(
+            (pd.Timestamp.now(tz="UTC") - FRESH_START)
+            / pd.Timedelta(hours=BLOCK_BARS)) + 1
+        if type(_trig) is not int or _trig < 0 \
+                or (type(_blocks) is int
+                    and _trig < _blocks) \
+                or _trig > max(1, _max_trig):
+            findings.append("trigger_blocks_invalid")
+    prov = payload.get("provenance")
+    if type(prov) is not dict:
+        findings.append("provenance_not_object")
+        return _result("unverified_or_inconsistent",
+                       claimed_live=claimed_live)
+    kind = prov.get("kind") if prov.get("kind") in (
+        "mt5_live", "mt5_export_verified",
+        "fixture_or_unverified") else None
+    key_id = prov.get("key_id") if type(
+        prov.get("key_id")) is str and _re16.fullmatch(
+            r"gsik1-[0-9a-f]{16}", prov["key_id"]) else None
+    demo_scope = prov.get("demo_scope") if prov.get(
+        "demo_scope") in (
+            "demo_bundle_reverified_bound",
+            "demo_bundle_reverified_"
+            "identity_change_declared") else None
+    nested_live = False
+    variants = payload.get("variants")
+    if type(variants) is dict:
+        for entry in variants.values():
+            verdict = entry.get("verdict") \
+                if type(entry) is dict else None
+            if type(verdict) is dict and verdict.get(
+                    "live_allowed") is True:
+                nested_live = True
+    live_claim = claimed_live is True \
+        or payload.get("status") == "live" \
+        or payload.get("live_variant") is not None \
+        or nested_live
+    prov_keys = set(prov)
+    if prov_keys == _LEGACY_17_KEYS:
+        findings.append("legacy_17key_no_demo_binding")
+        if live_claim:
+            findings.append("live_claim_gate_refused")
+        return _result("legacy_17key_refused", kind=kind,
+                       key_id=key_id, demo_scope=demo_scope,
+                       claimed_live=claimed_live)
+    if prov_keys != _PROVENANCE_25_KEYS:
+        if prov_keys < _PROVENANCE_25_KEYS \
+                and prov.get("verified") is True:
+            findings.append(
+                "legacy_partial_provenance_label")
+            if live_claim:
+                findings.append("live_claim_gate_refused")
+            return _result("legacy_partial_label_refused",
+                           kind=kind, key_id=key_id,
+                           demo_scope=demo_scope,
+                           claimed_live=claimed_live)
+        findings.append("provenance_key_set")
+        if live_claim:
+            findings.append("live_claim_gate_refused")
+        return _result("unverified_or_inconsistent",
+                       kind=kind, key_id=key_id,
+                       demo_scope=demo_scope,
+                       claimed_live=claimed_live)
+    if kind == "fixture_or_unverified":
+        eval_hashes = prov.get(
+            "evaluated_frame_sources_sha256")
+        eval_rows = prov.get("evaluated_rows")
+        eval_closes = prov.get("evaluated_last_bar_close")
+        cap = prov.get("cap_timestamp")
+        evaluated_ok = (
+            (eval_hashes == [] or (
+                type(eval_hashes) is list
+                and len(eval_hashes) == 5
+                and len(set(eval_hashes)) == 5
+                and all(type(h) is str and _HEX64.match(h)
+                        for h in eval_hashes)))
+            and (eval_rows == [] or (
+                type(eval_rows) is list
+                and len(eval_rows) == 5
+                and all(type(r) is int and 0 < r <= 5_000_000
+                        for r in eval_rows)
+                and eval_rows == sorted(
+                    eval_rows, reverse=True)))
+            and (eval_closes == [] or (
+                type(eval_closes) is list
+                and len(eval_closes) == 5
+                and all(type(c) is str
+                        and _cap_timestamp_valid(c)
+                        and c is not None
+                        for c in eval_closes)))
+            and (cap is None or (
+                type(cap) is str
+                and _cap_timestamp_valid(cap))))
+        canonical = (
+            prov.get("verified") is False
+            and prov.get("label") == "fixture_or_unverified"
+            and prov.get("source_count") == 0
+            and prov.get("sources_sha256") == []
+            and prov.get("frame_sources_sha256") == []
+            and prov.get("key_id") is None
+            and prov.get("manifest_hash") is None
+            and prov.get("verification_hash") is None
+            and prov.get("bundle_hash") is None
+            and prov.get("captured_at") is None
+            and prov.get("demo_scope") is None
+            and prov.get("demo_bundle_hash") is None
+            and prov.get("demo_captured_at") is None
+            and prov.get("demo_key_id") is None
+            and prov.get("demo_gap_seconds") is None
+            and prov.get("demo_max_gap_seconds") is None
+            and prov.get("demo_identity_change_declared")
+            == []
+            and prov.get("capture_authenticity_proven")
+            is False
+            and prov.get("claim_scope") ==
+            "consistency_only_not_capture_authenticity"
+            and prov.get("attestation_hmac") is None
+            and evaluated_ok)
+        if not canonical:
+            findings.append("fixture_block_not_canonical")
+        if payload.get("evidence_level") != (
+                "fixture_or_unverified: measurement only, "
+                "live blocked"):
+            findings.append("evidence_level_mismatch")
+        if live_claim or payload.get("status") != "blocked":
+            findings.append("fixture_claims_live")
+        if findings == [] or findings == [
+                "evidence_level_mismatch"]:
+            # Honest fixture (an evidence_level respelling
+            # beside it is still named, never verified).
+            if not findings:
+                findings.append(
+                    "provenance_not_verified_fixture")
+            return _result("fixture_or_unverified",
+                           kind=kind, key_id=key_id,
+                           demo_scope=demo_scope,
+                           claimed_live=claimed_live)
+        return _result("unverified_or_inconsistent",
+                       kind=kind, key_id=key_id,
+                       demo_scope=demo_scope,
+                       claimed_live=claimed_live)
+    # Verified kinds (or a kind outside the vocabulary,
+    # which the state check refuses by name below).
+    if payload.get("evidence_level") != "verified_provenance":
+        findings.append("evidence_level_mismatch")
+    if not _provenance_verified_state(prov):
+        findings.append("provenance_state_invalid")
+    try:
+        clean = _payload_clean(payload)
+    except Exception:  # noqa: BLE001 - fail closed, named
+        clean = False
+    if not clean:
+        findings.append("payload_not_clean")
+    from .provenance import (
+        identity_key_bytes, identity_key_id,
+        verify_payload_attestation)
+    attestation_valid = False
+    import os as _os
+    _raw_key = key if key is not None else _os.environ.get(
+        "GS_TERMINAL_IDENTITY_KEY")
+    if _raw_key is None:
+        findings.append("attestation_key_absent")
+    elif identity_key_bytes(key) is None:
+        findings.append("attestation_key_short")
+    elif prov.get("key_id") != identity_key_id(key):
+        findings.append(
+            "attestation_key_generation_mismatch")
+    elif not verify_payload_attestation(payload, key=key):
+        findings.append("attestation_mismatch")
+    else:
+        attestation_valid = True
+    # Producer cross-field arithmetic: an attested blocked
+    # payload whose counts/variant set no evaluation could
+    # have produced is inconsistent beside its provenance.
+    _blocks = payload.get("blocks_evaluated")
+    if payload.get("fresh_start") != \
+            "2026-12-12 00:00:00+00:00" \
+            or payload.get("block_bars") != BLOCK_BARS \
+            or type(_blocks) is not int or _blocks < 0 \
+            or payload.get("fresh_rows_graded") \
+            != _blocks * BLOCK_BARS \
+            or type(variants) is not dict \
+            or set(variants) != {
+                spec["name"] for spec in VARIANTS}:
+        findings.append("payload_consistency_invalid")
+    gate_live = False
+    try:
+        gate_live = fresh_gate_live(payload) is True
+    except Exception:  # noqa: BLE001 - gate refuses, named
+        gate_live = False
+    if live_claim and not gate_live:
+        findings.append("live_claim_gate_refused")
+    if findings:
+        return _result("unverified_or_inconsistent",
+                       kind=kind, key_id=key_id,
+                       demo_scope=demo_scope,
+                       claimed_live=claimed_live,
+                       gate_live=gate_live,
+                       attestation_valid=attestation_valid)
+    return _result("verified_current", verified=True,
+                   kind=kind, key_id=key_id,
+                   demo_scope=demo_scope,
+                   claimed_live=claimed_live,
+                   gate_live=gate_live,
+                   attestation_valid=attestation_valid)
+
+
 @_pinned16
 def select_live(variants: dict) -> str | None:
     """First variant in PREDECLARED order passing all gates.
