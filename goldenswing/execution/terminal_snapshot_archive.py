@@ -370,14 +370,15 @@ def _demo_binding(demo, record, max_demo_age_seconds,
             elif demo_rebind_proofs:
                 reasons.append(
                     "demo_rebind_proof_not_covering")
-    age = int((record["captured"] - demo["captured"])
-              .total_seconds())
-    if rebind_accepted and not 0 < age <= 86400:
+    _age_exact = (record["captured"] - demo["captured"]) \
+        .total_seconds()
+    age = math.ceil(_age_exact)
+    if rebind_accepted and not 0 < _age_exact <= 86400:
         # Rebind path keeps the runbook demo window even
         # when the archive declares a wider demo age.
         reasons.append(
             f"demo_proof_expired:rebind_{age}s>86400s")
-    if age > max_demo_age_seconds:
+    if _age_exact > max_demo_age_seconds:
         reasons.append(
             f"demo_proof_expired:{age}s>{max_demo_age_seconds}s")
     for field, label in (("symbol", "symbol"),
@@ -640,7 +641,12 @@ def _verify_all(bundles, *, identity_key, audit_now,
             and record["bundle"].get("snapshot") is not None,
             "demo_used_sequence": demo_used["sequence"]
             if demo_used is not None else None,
-            "demo_age_seconds": int(
+            "demo_bundle_hash": demo_used["verdict"].get(
+                "bundle_hash")
+            if demo_used is not None else None,
+            "demo_captured_at": _iso(demo_used["captured"])
+            if demo_used is not None else None,
+            "demo_age_seconds": math.ceil(
                 (record["captured"] - demo_used["captured"])
                 .total_seconds())
             if demo_used is not None
@@ -3449,6 +3455,12 @@ def audit_archive(bundles, *, index=None, now=None,
                       else "missing")),
             "max_demo_age_seconds": max_demo_age_seconds,
             "demo_age_seconds": first_real["demo_age_seconds"]
+            if first_real is not None else None,
+            "demo_bundle_hash": first_real.get(
+                "demo_bundle_hash")
+            if first_real is not None else None,
+            "demo_captured_at": first_real.get(
+                "demo_captured_at")
             if first_real is not None else None,
             "binding": (
                 "symbol+demo_rebind_attested"
