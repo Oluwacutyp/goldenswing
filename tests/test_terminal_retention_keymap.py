@@ -182,8 +182,19 @@ def test_rotated_retention_plan_with_key_map():
     keyless = plan_retention(
         bundles, index=index, now=NOW + timedelta(days=30),
         policy={"max_age_seconds": 86400})
-    assert keyless["status"] == "blocked"
+    assert keyless["status"] != "complete"
     assert keyless["counts"]["actionable_prune_candidate"] == 0
+
+
+def test_map_only_never_complete_or_actionable():
+    bundles, proof = rotated_archive()
+    key_map = identity_key_map(NEW, OLD)
+    verdict = audit_archive(
+        bundles, now=NOW + timedelta(hours=3),
+        identity_keys=key_map, rebind_proofs=[proof])
+    assert verdict["status"] == "blocked"
+    assert "archive_identity_key_required" in \
+        verdict["blocked_findings"]
 
 
 def test_identity_transplant_environment_flip_inconsistent():

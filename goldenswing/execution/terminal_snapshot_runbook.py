@@ -807,6 +807,13 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         # receipt/generation. Legacy unbound manifests
         # dual-accept owed; a present binding that does
         # not recompute is inconsistent (transplant).
+        if identity_key is None and (
+                manifest.get("key_id") is not None
+                or account.get("login_hmac") is not None):
+            # Keyless bundle verdict is never complete:
+            # every HMAC is unverified, owed-only laundered.
+            blocked.append("identity_key_required")
+            owed.append("identity_key_owed")
         _claimed_binding = manifest.get(
             "identity_binding_hmac")
         if _claimed_binding is None:

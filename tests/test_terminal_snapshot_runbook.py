@@ -279,7 +279,11 @@ def test_snapshot_recompute_with_key_and_tamper_named():
 
 def test_snapshot_without_key_owes_identity_recompute():
     verdict = verify_bundle(bundle(with_snapshot=True), now=NOW)
-    assert verdict["status"] == "complete"
+    # Keyless identity-bearing bundle is blocked, never
+    # complete with unverified HMACs owed only.
+    assert verdict["status"] == "blocked"
+    assert "identity_key_required" in \
+        verdict["blocked_findings"]
     assert "identity_recompute_owed" in verdict["owed"]
     assert verdict["proof_scope"] == \
         "manifest_receipt_consistency_only"
@@ -547,9 +551,12 @@ def test_receipt_binding_fields_exact():
     verdict = verify_bundle(kept, now=NOW, identity_key=KEY)
     assert verdict["status"] == "complete", verdict["findings"]
     assert not any("binding" in f for f in verdict["owed"])
-    # No key: HMAC unverified is named owed, never assumed.
+    # No key: blocked named, HMAC unverified owed,
+    # never complete/assumed.
     verdict = verify_bundle(bundle(), now=NOW)
-    assert verdict["status"] == "complete"
+    assert verdict["status"] == "blocked"
+    assert "identity_key_required" in \
+        verdict["blocked_findings"]
     assert "receipt_binding_hmac_unverified" in verdict["owed"]
     # Short key blocks named, never silently downgraded.
     verdict = verify_bundle(bundle(), now=NOW,

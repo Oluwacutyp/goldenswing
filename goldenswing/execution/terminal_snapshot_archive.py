@@ -516,6 +516,16 @@ def build_archive_index(bundles, *, created_at=None,
     prev = None
     for record in records:
         entry = _entry(record, prev)
+        if identity_key is None and (
+                entry.get("login_hmac")
+                or entry.get("server_hmac")
+                or entry.get("key_id")):
+            # Keyless index never records complete:
+            # HMACs unverified at build time.
+            entry["status_at_capture"] = "blocked"
+            entry["entry_hash"] = _hash({
+                k: v for k, v in entry.items()
+                if k != "entry_hash"})
         entries.append(entry)
         prev = entry["entry_hash"]
     index = {
@@ -806,7 +816,7 @@ def audit_archive(bundles, *, index=None, now=None,
     # carry identity HMACs: receipt/identity/binding HMACs
     # are unverified, so a rehashed forgery would read
     # complete. Blocked by name, owed the key.
-    if identity_key is None and not identity_keys and any(
+    if identity_key is None and any(
             r.get("login_hmac") or r.get("server_hmac")
             or r.get("key_id") for r in records):
         blocked.append("archive_identity_key_required")
@@ -1053,6 +1063,8 @@ def audit_archive(bundles, *, index=None, now=None,
 
     inconsistent = sorted(set(inconsistent))
     blocked = sorted(set(blocked))
+    if inconsistent:
+        demo_satisfied = False
     if inconsistent:
         status = "inconsistent"
     elif blocked:

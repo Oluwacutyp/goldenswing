@@ -287,6 +287,16 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
         bundle_paths=record_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)
+    if any(isinstance(r.get("manifest"), dict)
+           and r["manifest"].get("identity_binding_hmac")
+           is None
+           and (r.get("login_hmac") or r.get("key_id"))
+           for r in records):
+        # Legacy unbound identity is transplant-shaped:
+        # archive may audit owed, prune never actionable.
+        blocked.append(
+            "identity_binding_unbound_legacy_not_actionable")
+        owed.append("identity_binding_rebind_owed")
     protections = _protections(records, policy, now)
 
     present_hashes = {r["verdict"].get("bundle_hash")
