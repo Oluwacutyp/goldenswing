@@ -155,7 +155,13 @@ _AUTHORITY15 = frozenset((
     "legit", "officially",
     # Perf16 synonyms: accredited/vetted/proven twins
     # minted frame keys beside honest bars.
-    "accredited", "vetted", "proven"))
+    "accredited", "vetted", "proven",
+    # Round17 synonyms (data17): accepted/ratified/
+    # licensed/registered/notarized/witnessed/sealed/
+    # stamped close claims the same forged authority.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped",
+    "confirmed"))
 _FORGED_STEMS15 = frozenset((
     "open", "high", "low", "close", "opening", "closing",
     "highest", "lowest", "opens", "closes", "highs",
@@ -175,7 +181,7 @@ _CHUNK_SEPS15 = " \t\r\n-_./:;|,"
 # authority.  Canonical re-encode only; honest IDN names
 # (xn--mnchen-3ya) skeleton to no identity.
 _MORSE16_RE = re.compile(
-    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+    r"[.\-−–—·•]+(?:[\s/|;:,¦｜]+[.\-−–—·•]+)+")
 _MORSE16_TRANS = str.maketrans("−–—·•", "---..")
 _ATBASH16 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyz",
@@ -232,7 +238,7 @@ def _morse_runs16(text, _morse=_MORSE):
     for match in _MORSE16_RE.finditer(text):
         tokens = [tok.translate(_MORSE16_TRANS)
                   for tok in re.split(
-                      r"[\s/|;:,]+", match.group(0)) if tok]
+                      r"[\s/|;:,¦｜]+", match.group(0)) if tok]
         if len(tokens) >= 2 and all(
                 tok in _morse for tok in tokens):
             runs.append(("".join(_morse[tok]
@@ -311,7 +317,7 @@ def _dechunk16(body):
     if type(body) is not str or not 5 <= len(body) <= 256:
         return ()
     out = []
-    for sep in (",", " "):
+    for sep in (",", " ", ";", "|"):
         if sep not in body:
             continue
         for width in range(2, 9):
@@ -420,7 +426,7 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15, _depth=0):
     # Perf16: comma/space seam-position dechunk feeding
     # b85/a85/uu, and double dress (an encoded reading
     # that itself decodes).  Canonical re-encode only.
-    if "," in text or " " in text:
+    if any(sep in text for sep in ", ;|"):
         for cand in _dechunk16(text.strip()):
             out |= _decode85uu16(cand)
             if _depth < 2:
@@ -477,7 +483,8 @@ def _authority_readings15(text, _authority=_AUTHORITY15,
             remainders.append(text[:start] + text[end:])
     spellings = _AUTHORITY_SPELLINGS16
     for match in re.finditer(r"[^\s_]+", text):
-        if match.group(0).casefold() in spellings:
+        if match.group(0).casefold() in spellings or \
+                _readings15(match.group(0)) & _authority:
             remainders.append(
                 text[:match.start()] + text[match.end():])
     stripped = text.strip()
@@ -494,6 +501,19 @@ def _authority_readings15(text, _authority=_AUTHORITY15,
             plain = re.sub(r"[^a-z]", "", reading.casefold())
             if plain in _stems:
                 out.add(plain)
+            # Transformed head+tail (data17).
+            if plain.isalpha() and len(plain) >= 4:
+                forms = {plain[::-1],
+                         codecs.encode(plain, "rot_13"),
+                         plain.translate(_ATBASH16)}
+                if len(plain) >= 5:
+                    forms |= {"".join(
+                        chr((ord(c) - 97 + n) % 26 + 97)
+                        for c in plain)
+                        for n in range(1, 26)}
+                out |= forms & _stems
+                if forms & {"closing", "closes"}:
+                    out.add("close")
             for word in _authority:
                 if plain.startswith(word) and \
                         plain[len(word):] in _stems:
@@ -544,6 +564,10 @@ def _decoded_folded(name: str) -> list:
 
     if raw.isalpha():
         add(codecs.decode(raw, "rot_13"))
+        # Atbash stem (data17): xolhv is close; len>=5
+        # protects honest old (atbash low).
+        if len(raw) >= 5:
+            add(raw.lower().translate(_ATBASH16))
     if raw.isalnum() and any(c.isalpha() for c in raw):
         # Caesar: any shift spelling of a vocab word counts.
         for shift in range(1, 26):

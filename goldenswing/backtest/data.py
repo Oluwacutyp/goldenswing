@@ -241,7 +241,12 @@ _AUTHORITY_WORDS = frozenset((
     "authorised", "authorized", "attested", "endorsed",
     "sanctioned", "legitimate", "legit", "officially",
     "accredited", "confirmed", "recognized",
-    "recognised", "vetted", "proven"))
+    "recognised", "vetted", "proven",
+    # Round17 synonyms (data17): accepted/ratified/
+    # licensed/registered/notarized/witnessed/sealed/
+    # stamped close claims the same forged authority.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped"))
 _CHUNK_SEPS = " \t\r\n-_./:;|,"
 # Morse dress (data16a): dot/dash tokens (unicode dash
 # and dot variants included) spelling a stem or an
@@ -324,18 +329,34 @@ def _redact(text, _base=redact_secrets,
     return out
 
 
-def _decoded_stem(s, _stems=_DISSENT_STEMS):
+def _decoded_stem(s, _stems=_DISSENT_STEMS, _depth=0):
     """Chunk-joined candidate decoding exactly (canonical
-    re-encode) to a stem, else None."""
+    re-encode) to a stem, else None.  Double dress
+    (data17): a canonical decoding that is itself an
+    encoding of a stem dissents the same way."""
+    def _hit(raw):
+        try:
+            word = raw.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        hit = _stems.get(word.lower())
+        if hit is not None:
+            return hit
+        if _depth < 2 and len(word) >= 4 \
+                and word.isprintable():
+            return _decoded_stem(word, _stems, _depth + 1)
+        return None
+
     if len(s) >= 4 and len(s) % 2 == 0 and all(
             c in "0123456789abcdefABCDEF" for c in s):
         try:
             raw = bytes.fromhex(s)
         except ValueError:
             raw = b""
-        hit = _stems.get(raw.decode("ascii", "ignore").lower())
-        if hit is not None and raw.hex() == s.lower():
-            return hit
+        if raw.hex() == s.lower():
+            hit = _hit(raw)
+            if hit is not None:
+                return hit
     body = s.rstrip("=")
     if len(body) >= 4 and len(body) % 4 != 1 and all(
             c.isalnum() or c in "+/_" for c in body):
@@ -345,7 +366,7 @@ def _decoded_stem(s, _stems=_DISSENT_STEMS):
                 altchars=b"-_", validate=False)
         except Exception:  # noqa: BLE001 - not an encoding
             raw = b""
-        hit = _stems.get(raw.decode("ascii", "ignore").lower())
+        hit = _hit(raw)
         if hit is not None and s in (
                 _b64.b64encode(raw).decode(),
                 _b64.b64encode(raw).decode().rstrip("="),
@@ -367,8 +388,7 @@ def _decoded_stem(s, _stems=_DISSENT_STEMS):
                 raw = decoder(padded)
             except Exception:  # noqa: BLE001,S112 - not base32
                 continue
-            hit = _stems.get(
-                raw.decode("ascii", "ignore").lower())
+            hit = _hit(raw)
             if hit is not None and upper in (
                     encoder(raw).decode(),
                     encoder(raw).decode().rstrip("=")):
@@ -386,8 +406,7 @@ def _decoded_stem(s, _stems=_DISSENT_STEMS):
                 raw = decoder(body85.encode())
             except Exception:  # noqa: BLE001,S112 - not b85/a85
                 continue
-            hit = _stems.get(
-                raw.decode("ascii", "ignore").lower())
+            hit = _hit(raw)
             if hit is not None \
                     and encoder(raw).decode() == body85:
                 return hit
@@ -396,8 +415,7 @@ def _decoded_stem(s, _stems=_DISSENT_STEMS):
             raw = _binascii.a2b_uu(s)
         except Exception:  # noqa: BLE001 - not uu
             raw = b""
-        hit = _stems.get(
-            raw.decode("ascii", "ignore").lower())
+        hit = _hit(raw)
         if hit is not None and _binascii.b2a_uu(
                 raw).decode().strip() == s:
             return hit
@@ -459,10 +477,10 @@ def _round15_identity(text, _stems=_DISSENT_STEMS,
     morse_text = text.translate(str.maketrans(
         {"\u2212": "-", "\u2013": "-", "\u2014": "-",
          "\u00b7": ".", "\u2022": "."})).strip()
-    if re.fullmatch(r"[.\-]+(?:[\s/|;:,]+[.\-]+)+",
+    if re.fullmatch(r"[.\-]+(?:[\s/|;:,¦｜]+[.\-]+)+",
                     morse_text):
         letters = [_morse.get(tok) for tok in
-                   re.split(r"[\s/|;:,]+", morse_text)]
+                   re.split(r"[\s/|;:,¦｜]+", morse_text)]
         if all(letters):
             joined = "".join(letters)
             hit = _stems.get(joined)
@@ -546,6 +564,7 @@ def _round15_identity(text, _stems=_DISSENT_STEMS,
         if hit is not None and (
                 len(tokens) == 1
                 or token_set & _authority
+                or token_set & set(_tauthority)
                 or token_set <= {tok, "price", "value"}):
             return hit
     if len(tokens) == 1 and low.isalpha():
@@ -691,6 +710,14 @@ def _round15_identity(text, _stems=_DISSENT_STEMS,
                         and c != "_")):
             if joined:
                 hit = _decode(joined, _stems)
+                if hit is not None:
+                    return hit
+        # Strip-one-sep (data17): chunked 85/uu seams;
+        # strip-all-seps corrupts intrinsic alphabet chars.
+        for sep in ",;| \t":
+            if sep in text:
+                hit = _decode(
+                    text.strip().replace(sep, ""), _stems)
                 if hit is not None:
                     return hit
     if len(text.strip()) >= 4:

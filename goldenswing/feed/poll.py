@@ -365,7 +365,13 @@ _AUTHORITY15_LOCAL = frozenset((
     # and transformed authority ride the shared core.
     "approved", "validated", "authorised", "authorized",
     "attested", "endorsed", "sanctioned", "legitimate",
-    "legit", "officially"))
+    "legit", "officially",
+    # Round17 synonyms (data17): accepted/ratified/
+    # licensed/registered/notarized/witnessed/sealed/
+    # stamped close claims the same forged authority.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped",
+    "confirmed", "accredited", "vetted", "proven"))
 _STEMS15_LOCAL = frozenset((
     "open", "high", "low", "close", "opening", "closing",
     "highest", "lowest", "bid", "ask", "mid", "price",
@@ -378,7 +384,7 @@ _STEMS15_LOCAL = frozenset((
     "spread", "balance", "equity", "leverage", "login",
     "demo", "granularity", "timeframe", "disconnected",
     "stale", "halted", "offline", "foreign"))
-_CHUNK_SEPS15_LOCAL = " \t\r\n-_/.:;|"
+_CHUNK_SEPS15_LOCAL = " \t\r\n-_/.:;|,"
 
 
 def _chunk_readings15(text):

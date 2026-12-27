@@ -249,7 +249,13 @@ _AUTHORITY15 = frozenset((
     # attested close claims the same forged authority.
     "approved", "validated", "authorised", "authorized",
     "attested", "endorsed", "sanctioned", "legitimate",
-    "legit", "officially"))
+    "legit", "officially",
+    # Round17 synonyms (data17): accepted/ratified/
+    # licensed/registered/notarized/witnessed/sealed/
+    # stamped close claims the same forged authority.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped",
+    "confirmed", "accredited", "vetted", "proven"))
 _FORGED_STEMS15 = frozenset((
     "open", "high", "low", "close", "opening", "closing",
     "highest", "lowest", "opens", "closes", "highs",
@@ -269,7 +275,11 @@ _FORGED_STEMS15 = frozenset((
     # carried no connected/healthy/ok, so every synonym
     # and transformed authority beside them served.
     "connected", "healthy", "ok"))
-_CHUNK_SEPS15 = " \t\r\n-_./:;|"
+_CHUNK_SEPS15 = " \t\r\n-_./:;|,"
+_STEM_ALIAS17 = _MappingProxy({
+    "closing": "close", "closes": "close",
+    "opening": "open", "opens": "open",
+    "highest": "high", "lowest": "low"})
 
 
 # Round16 dress (data16c audit): uu and punycode twins,
@@ -290,7 +300,7 @@ _CONF16 = _MappingProxy({
     "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
     "\u03c7": "x", "\u03c9": "w"})
 _MORSE16_RE = re.compile(
-    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+    r"[.\-−–—·•]+(?:[\s/|;:,¦｜]+[.\-−–—·•]+)+")
 _MORSE16_TRANS = str.maketrans("−–—·•", "---..")
 
 
@@ -385,7 +395,7 @@ def _morse_runs16(text, _morse=_MORSE):
     for match in _MORSE16_RE.finditer(text):
         tokens = [tok.translate(_MORSE16_TRANS)
                   for tok in re.split(
-                      r"[\s/|;:,]+", match.group(0)) if tok]
+                      r"[\s/|;:,¦｜]+", match.group(0)) if tok]
         if len(tokens) >= 2 and all(
                 tok in _morse for tok in tokens):
             runs.append(("".join(_morse[tok]
@@ -511,6 +521,20 @@ def _nato_reading15(text, _nato=_NATO15):
     return None
 
 
+def _inner_reading17(raw):
+    """Canonical decoding landing on printable ASCII: a
+    word, or an inner encoding (Y2xvc2U= / 636c6f7365 /
+    V{C78Wd) that itself decodes to the stem (data17)."""
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if len(text) < 2 or not text.isprintable() \
+            or " " in text:
+        return None
+    return text
+
+
 def _chunk_decodings15(text):
     """Canonical chunk-joined hex/base64/base32/base32hex
     decodings of one token (data15c): "Y2xv c2U=",
@@ -522,7 +546,7 @@ def _chunk_decodings15(text):
         return out
     if len(joined) >= 6 and len(joined) % 2 == 0 and \
             re.fullmatch(r"[0-9a-fA-F]+", joined):
-        word = _printable_word(bytes.fromhex(joined))
+        word = _inner_reading17(bytes.fromhex(joined))
         if word:
             out.add(word)
     body = joined.rstrip("=")
@@ -535,7 +559,7 @@ def _chunk_decodings15(text):
             raw = None
         if raw is not None and base64.b64encode(
                 raw).decode().rstrip("=") == body:
-            word = _printable_word(raw)
+            word = _inner_reading17(raw)
             if word:
                 out.add(word)
     upper = body.upper()
@@ -547,7 +571,7 @@ def _chunk_decodings15(text):
             raw = None
         if raw is not None and base64.b32encode(
                 raw).decode().rstrip("=") == upper:
-            word = _printable_word(raw)
+            word = _inner_reading17(raw)
             if word:
                 out.add(word)
     if len(upper) >= 4 and re.fullmatch(r"[0-9A-V]+", upper):
@@ -558,13 +582,52 @@ def _chunk_decodings15(text):
             raw = None
         if raw is not None and base64.b32hexencode(
                 raw).decode().rstrip("=") == upper:
-            word = _printable_word(raw)
+            word = _inner_reading17(raw)
             if word:
                 out.add(word)
     return out
 
 
-def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
+def _85uu_readings17(text):
+    """Chunked base85/ascii85/uu (data17): the 85/uu
+    alphabets carry intrinsic comma/semi/pipe/space
+    chars, so strip exactly one separator type and
+    canonical-decode; strip-all-seps corrupts the blob."""
+    out = set()
+    stripped = text.strip()
+    cands = {stripped}
+    for sep in ",;| \t":
+        if sep in stripped:
+            cands.add(stripped.replace(sep, ""))
+    for cand in cands:
+        if not 4 <= len(cand) <= 128:
+            continue
+        for decoder, encoder in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+            except Exception:  # noqa: BLE001,S112 - not 85
+                continue
+            if encoder(raw).decode() == cand:
+                word = _inner_reading17(raw)
+                if word:
+                    out.add(word)
+        if 34 <= ord(cand[0]) <= 64:
+            try:
+                raw = binascii.a2b_uu(cand)
+            except Exception:  # noqa: BLE001 - not uu
+                raw = b""
+            if raw and binascii.b2a_uu(
+                    raw).decode().strip() == cand:
+                word = _inner_reading17(raw)
+                if word:
+                    out.add(word)
+    return out
+
+
+def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15,
+                _depth=0):
     out = {text}
     for reading in (_braille_reading15(text, _braille),
                     _nato_reading15(text, _nato)):
@@ -577,6 +640,17 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
     out |= _puny_readings16(text)
     out |= {reading for reading, _, _
             in _morse_runs16(text)}
+    out |= _85uu_readings17(text)
+    # Double dress (data17): a canonical reading that is
+    # itself an encoding decodes again (bounded); plain
+    # lowercase words never recurse.
+    if _depth < 2:
+        for reading in list(out):
+            if reading != text and len(reading) >= 4 \
+                    and any(not c.islower()
+                            for c in reading):
+                out |= _readings15(reading, _nato, _braille,
+                                   _depth + 1)
     return out
 
 
@@ -634,7 +708,9 @@ def _authority_readings15(text, _authority=_AUTHORITY15,
             remainders.append(text[:start] + text[end:])
     spellings = _AUTHORITY_SPELLINGS16
     for match in re.finditer(r"[^\s_]+", text):
-        if match.group(0).casefold() in spellings:
+        if match.group(0).casefold() in spellings or \
+                _readings15(match.group(0), _nato, _braille) \
+                & _authority:
             remainders.append(
                 text[:match.start()] + text[match.end():])
     stripped = text.strip()
@@ -652,6 +728,21 @@ def _authority_readings15(text, _authority=_AUTHORITY15,
             plain = re.sub(r"[^a-z]", "", reading.casefold())
             if plain in _stems:
                 out.add(plain)
+            # Transformed head+tail (data17): a reversed/
+            # rot13/atbash/caesar stem beside a transformed
+            # authority claim is the same second voice.
+            if plain.isalpha() and len(plain) >= 4:
+                forms = {plain[::-1],
+                         codecs.encode(plain, "rot_13"),
+                         plain.translate(_ATBASH)}
+                if len(plain) >= 5:
+                    forms |= {_caesar(plain, n)
+                              for n in range(1, 26)}
+                for form in forms:
+                    if form in _stems:
+                        out.add(form)
+                    elif form in _STEM_ALIAS17:
+                        out.add(_STEM_ALIAS17[form])
             # Authority glued inside the reading itself.
             for word in _authority:
                 if plain.startswith(word) and \
@@ -770,6 +861,13 @@ def decoded_spellings(plain: str) -> set:
                 word = _printable_word(raw)
                 if word:
                     out.add(word)
+    # Stem alias landing (data17): caesar/atbash "closing"
+    # dissents from close, not from a word nobody judges.
+    for reading in list(out):
+        plain_reading = re.sub(
+            r"[^a-z]", "", reading.casefold())
+        if plain_reading in _STEM_ALIAS17:
+            out.add(_STEM_ALIAS17[plain_reading])
     out.discard(plain)
     return out
 
@@ -872,7 +970,10 @@ _AUTHORITY_PHRASE16_RE = re.compile(
     r"genuine|certified|authoritative|actual|real|true|"
     r"definitive|authentic|approved|validated|authorised|"
     r"authorized|attested|endorsed|sanctioned|legitimate|"
-    r"legit|officially)\s+(?:close|bid|ask|mid|price|"
+    r"legit|officially|accepted|ratified|licensed|"
+    r"registered|notarized|witnessed|sealed|stamped|"
+    r"confirmed|accredited|vetted|proven)\s+"
+    r"(?:close|bid|ask|mid|price|"
     r"symbol|instrument|complete|connected|healthy|ok|"
     r"demo|password|pass|pwd|token)\b")
 

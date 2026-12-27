@@ -481,7 +481,12 @@ _AUTHORITY_WORDS = frozenset((
     "authorised", "authorized", "attested", "endorsed",
     "sanctioned", "legitimate", "legit", "officially",
     "accredited", "confirmed", "recognized",
-    "recognised", "vetted", "proven"))
+    "recognised", "vetted", "proven",
+    # Round17 synonyms (data17): accepted/ratified/
+    # licensed/registered/notarized/witnessed/sealed/
+    # stamped close claims the same forged authority.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped"))
 _CHUNK_SEPS = " \t\r\n-"
 _ALPHA_RE = re.compile(r"[a-z]+")
 # Round16 dress (data16b) merged into the same judge:
@@ -500,8 +505,8 @@ _MORSE_LETTERS = _MappingProxy({
     "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
     "-.--": "y", "--..": "z"})
 _MORSE_RE = re.compile(
-    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
-_TOKEN_RE = re.compile(r"[^\s_\-./:;|,\t]+")
+    r"[.\-−–—·•]+(?:[\s/|;:,¦｜]+[.\-−–—·•]+)+")
+_TOKEN_RE = re.compile(r"[^\s_\-./:;|,\t¦｜]+")
 _CHUNK_SEPS16 = " \t\r\n-_./:;|,~*#@!?\\'\"()[]{}<>`^&+="
 
 
@@ -545,20 +550,31 @@ _KNOWN_NORMS = frozenset(_CANONICAL_COLS) | frozenset(
 
 
 def _decoded_word(s, vocab, _b64=_base64,
-                  _binascii=_binascii):
+                  _binascii=_binascii, _depth=0):
     """Candidate decoding exactly (canonical re-encode)
     to a vocab word: hex, base64, base32/base32hex,
-    base85/ascii85 and uu (data16b)."""
+    base85/ascii85 and uu (data16b).  Double dress
+    (data17) decodes again, bounded."""
     if not s or len(s) > 64:
         return False
+    def _hit(raw):
+        try:
+            word = raw.decode("ascii")
+        except UnicodeDecodeError:
+            return False
+        if word.lower() in vocab:
+            return True
+        return bool(_depth < 2 and len(word) >= 4
+                    and word.isprintable()
+                    and _decoded_word(word, vocab, _b64,
+                                      _binascii, _depth + 1))
     if len(s) >= 6 and len(s) % 2 == 0 and all(
             c in "0123456789abcdefABCDEF" for c in s):
         try:
             raw = bytes.fromhex(s)
         except ValueError:
             raw = b""
-        if raw.decode("ascii", "ignore").lower() in vocab \
-                and len(raw) == len(s) // 2:
+        if len(raw) == len(s) // 2 and _hit(raw):
             return True
     body = s.rstrip("=")
     if len(body) >= 4 and len(body) % 4 != 1 and all(
@@ -569,8 +585,7 @@ def _decoded_word(s, vocab, _b64=_base64,
                 altchars=b"-_", validate=False)
         except Exception:  # noqa: BLE001
             raw = b""
-        if raw and raw.decode("ascii", "ignore").lower() \
-                in vocab and s in (
+        if raw and _hit(raw) and s in (
                     _b64.b64encode(raw).decode(),
                     _b64.b64encode(raw).decode().rstrip("="),
                     _b64.urlsafe_b64encode(raw).decode(),
@@ -592,9 +607,7 @@ def _decoded_word(s, vocab, _b64=_base64,
                 raw = decode(padded)
             except Exception:  # noqa: BLE001,S112 - not base32
                 continue
-            if raw and raw.decode(
-                    "ascii", "ignore").lower() in vocab \
-                    and upper in (
+            if raw and _hit(raw) and upper in (
                         encode(raw).decode(),
                         encode(raw).decode().rstrip("=")):
                 return True
@@ -609,8 +622,7 @@ def _decoded_word(s, vocab, _b64=_base64,
                 raw = decode(inner)
             except Exception:  # noqa: BLE001,S112 - not base85
                 continue
-            if raw and raw.decode(
-                    "ascii", "ignore").lower() in vocab \
+            if raw and _hit(raw) \
                     and encode(raw).decode() == inner:
                 return True
     if len(s) >= 5 and 33 <= ord(s[0]) <= 64:
@@ -618,9 +630,8 @@ def _decoded_word(s, vocab, _b64=_base64,
             raw = _binascii.a2b_uu(s)
         except Exception:  # noqa: BLE001 - not uu
             raw = b""
-        if raw and raw.decode("ascii", "ignore").lower() \
-                in vocab and _binascii.b2a_uu(
-                    raw).decode().strip() == s:
+        if raw and _hit(raw) and _binascii.b2a_uu(
+                raw).decode().strip() == s:
             return True
     return False
 
@@ -716,11 +727,16 @@ def _dissent16(text, _stems=_DISSENT_STEMS,
     stripped = text.strip()
     if _decode(stripped, _stems):
         return True
+    # Strip-one-sep (data17): chunked 85/uu seams keep
+    # their intrinsic alphabet chars.
+    _one_sep = tuple(stripped.replace(sep, "")
+                     for sep in ",;| \t" if sep in stripped)
     for candidate in (
             "".join(c for c in stripped if not c.isspace()),
             "".join(c for c in stripped if c not in _seps),
             "".join(c for c in stripped
-                    if c not in _CHUNK_SEPS and c != "_")):
+                    if c not in _CHUNK_SEPS and c != "_"),
+            *_one_sep):
         if candidate != stripped and _decode(candidate,
                                              _stems):
             return True
@@ -728,7 +744,8 @@ def _dissent16(text, _stems=_DISSENT_STEMS,
     for match in _morse_re.findall(text):
         tokens = [tok.translate(str.maketrans(
             "−–—·•", "---.."))
-            for tok in re.split(r"[\s/|;:,]+", match) if tok]
+            for tok in re.split(
+                r"[\s/|;:,¦｜]+", match) if tok]
         if len(tokens) >= 3 and all(
                 tok in _morse for tok in tokens):
             evidence.update(_spelled(
@@ -758,7 +775,7 @@ def _dissent16(text, _stems=_DISSENT_STEMS,
     if "tstem" in evidence and all(
             kinds or tok.lower() in ("price", "value", "the")
             or tok.lower() in _nato
-            or all(c in ".-−–—·•" for c in tok)
+            or all(c in ".-−–—·•¦｜" for c in tok)
             for tok, kinds in zip(tokens, token_kinds)):
         return True
     compact = "".join(c for c in stripped if c not in _seps)
