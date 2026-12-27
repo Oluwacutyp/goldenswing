@@ -285,7 +285,12 @@ def score_terminal_health(bundles, *, index=None,
                        prev_audit_index_anchor=None,
                        expected_retention_index_hash=None,
                        retention_index_anchor=None,
-                       prev_retention_index_anchor=None) -> dict:
+                       prev_retention_index_anchor=None,
+                       index_external_proof=None,
+                       before_index_external_proof=None,
+                       audit_index_external_proof=None,
+                       retention_index_external_proof=None,
+                       external_trust=None) -> dict:
     """Grade terminal evidence health at one instant.
 
     Read-only, send-free.  Continuity and archive verdicts are
@@ -333,7 +338,15 @@ def score_terminal_health(bundles, *, index=None,
         expected_retention_index_hash,
         retention_index_anchor=retention_index_anchor,
         prev_retention_index_anchor=
-        prev_retention_index_anchor)
+        prev_retention_index_anchor,
+        index_external_proof=index_external_proof,
+        before_index_external_proof=
+        before_index_external_proof,
+        audit_index_external_proof=
+        audit_index_external_proof,
+        retention_index_external_proof=
+        retention_index_external_proof,
+        external_trust=external_trust)
     archive = audit_archive(
         bundles if isinstance(bundles, (list, tuple)) else [],
         index=index, now=now, identity_key=identity_key,
@@ -347,7 +360,10 @@ def score_terminal_health(bundles, *, index=None,
         bundle_paths=bundle_paths,
         expected_index_hash=expected_index_hash,
         index_anchor=index_anchor,
-        prev_index_anchor=prev_index_anchor)
+        prev_index_anchor=prev_index_anchor,
+        external_proof=index_external_proof,
+        external_trust=external_trust
+        if index_external_proof is not None else None)
     inconsistent += continuity["inconsistent_findings"]
     blocked += continuity["blocked_findings"]
     warnings = list(continuity["warnings"])
@@ -909,7 +925,12 @@ def verify_terminal_health(receipt, bundles, *, index=None,
                        prev_audit_index_anchor=None,
                        expected_retention_index_hash=None,
                        retention_index_anchor=None,
-                       prev_retention_index_anchor=None) -> dict:
+                       prev_retention_index_anchor=None,
+                       index_external_proof=None,
+                       before_index_external_proof=None,
+                       audit_index_external_proof=None,
+                       retention_index_external_proof=None,
+                       external_trust=None) -> dict:
     """Recompute a health receipt; compare exact, never upgrade.
 
     Recomputation happens at the receipt's own ``scored_at``
@@ -1025,7 +1046,15 @@ def verify_terminal_health(receipt, bundles, *, index=None,
         expected_retention_index_hash,
         retention_index_anchor=retention_index_anchor,
         prev_retention_index_anchor=
-        prev_retention_index_anchor)
+        prev_retention_index_anchor,
+        index_external_proof=index_external_proof,
+        before_index_external_proof=
+        before_index_external_proof,
+        audit_index_external_proof=
+        audit_index_external_proof,
+        retention_index_external_proof=
+        retention_index_external_proof,
+        external_trust=external_trust)
         except (ValueError, OverflowError, RecursionError,
                 MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid:{exc}")

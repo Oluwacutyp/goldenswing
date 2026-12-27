@@ -365,7 +365,12 @@ def monitor_continuity(bundles, *, index=None,
                        prev_audit_index_anchor=None,
                        expected_retention_index_hash=None,
                        retention_index_anchor=None,
-                       prev_retention_index_anchor=None) -> dict:
+                       prev_retention_index_anchor=None,
+                       index_external_proof=None,
+                       before_index_external_proof=None,
+                       audit_index_external_proof=None,
+                       retention_index_external_proof=None,
+                       external_trust=None) -> dict:
     """Monitor capture continuity over archive + retention chain.
 
     Read-only, send-free.  ``index`` is the current archive
@@ -455,7 +460,10 @@ def monitor_continuity(bundles, *, index=None,
         bundle_paths=bundle_paths,
         expected_index_hash=expected_index_hash,
         index_anchor=index_anchor,
-        prev_index_anchor=prev_index_anchor)
+        prev_index_anchor=prev_index_anchor,
+        external_proof=index_external_proof,
+        external_trust=external_trust
+        if index_external_proof is not None else None)
     for finding in archive["inconsistent_findings"]:
         inconsistent.append(f"archive:{finding}")
     for finding in archive["blocked_findings"]:
@@ -559,6 +567,28 @@ def monitor_continuity(bundles, *, index=None,
             else:
                 _seen_anchor_hashes[
                     _anchor["anchor_hash"]] = _role
+    # Proof aliasing: the same proof (one anchor_hash)
+    # presented for two roles blocks like anchor
+    # aliasing; the judge mismatch alone would leave
+    # one role proven on a transplanted presentation.
+    _role_proof_inputs = {
+        "current": index_external_proof,
+        "before": before_index_external_proof,
+        "audit": audit_index_external_proof,
+        "retention": retention_index_external_proof}
+    _seen_proof_hashes = {}
+    for _role, _proof in _role_proof_inputs.items():
+        if isinstance(_proof, dict) and isinstance(
+                _proof.get("anchor_hash"), str):
+            if _proof["anchor_hash"] in _seen_proof_hashes:
+                blocked.append(
+                    "index_anchor_proof_aliased_across_roles:"
+                    + _seen_proof_hashes[
+                        _proof["anchor_hash"]]
+                    + "+" + _role)
+            else:
+                _seen_proof_hashes[
+                    _proof["anchor_hash"]] = _role
     # Hash-only aliasing: the same bare index hash
     # presented for two roles discharges neither.
     _hash_only_inputs = {
@@ -625,6 +655,10 @@ def monitor_continuity(bundles, *, index=None,
             expected_index_hash=expected_before_index_hash,
             index_anchor=before_index_anchor,
             prev_index_anchor=prev_before_index_anchor,
+            external_proof=before_index_external_proof,
+            external_trust=external_trust
+            if before_index_external_proof is not None
+            else None,
             now=now)
     audit_anchor_verdict, _a_blocked, _a_owed = \
         judge_role_anchor(
@@ -635,6 +669,10 @@ def monitor_continuity(bundles, *, index=None,
             prev_index_anchor=prev_audit_index_anchor,
             expected_retention_plan_hash=
             _expected_plan_hash,
+            external_proof=audit_index_external_proof,
+            external_trust=external_trust
+            if audit_index_external_proof is not None
+            else None,
             now=now)
     # Temporal binding: a before anchor minted after the
     # plan, or an audit anchor minted after the audit,
@@ -642,6 +680,38 @@ def monitor_continuity(bundles, *, index=None,
     # Floors: an audit anchor binding the plan cannot
     # predate it; a retention anchor binding the audit
     # cannot predate it (knowledge-impossible bindings).
+    # anchored_at is self-declared; where an external
+    # proof verified, proven_at is the only trusted
+    # clock and the deadline is judged on it: a before
+    # anchor proven only after the plan, or an audit
+    # anchor proven only after the audit, is late
+    # anchoring and blocks by name even when the
+    # declared anchored_at looks timely. A bound anchor
+    # proven before the document it binds existed is
+    # knowledge-impossible and blocks likewise. Every
+    # demotion also clears anchored: a blocked verdict
+    # never carries proven keeping.
+    def _demote(_verdict):
+        _verdict["declared_match"] = False
+        _verdict["scope"] = "none"
+        _verdict["anchored"] = False
+        if str(_verdict.get("externality", "")).startswith(
+                "proven_"):
+            _verdict["externality"] = "declared_not_proven"
+        owed.append("external_anchor_provenance_owed")
+
+    def _proven_at(_verdict):
+        if _verdict.get("anchored") is not True:
+            return None
+        return _parse_time(_verdict.get("proven_at"))
+
+    if external_trust is not None and all(
+            proof is None for proof in (
+                index_external_proof,
+                before_index_external_proof,
+                audit_index_external_proof,
+                retention_index_external_proof)):
+        blocked.append("external_proof_trust_without_proof")
     for _verdict, _bound, _name in (
             (before_anchor_verdict, planned_at,
              "before_index_anchor_postdates_plan"),
@@ -652,8 +722,17 @@ def monitor_continuity(bundles, *, index=None,
                 and _anchored_at is not None \
                 and _anchored_at > _bound:
             blocked.append(_name)
-            _verdict["declared_match"] = False
-            _verdict["scope"] = "none"
+            _demote(_verdict)
+    for _verdict, _bound, _name in (
+            (before_anchor_verdict, planned_at,
+             "before_index_anchor_proven_after_plan"),
+            (audit_anchor_verdict, audited_at,
+             "audit_index_anchor_proven_after_audit")):
+        _proven = _proven_at(_verdict)
+        if _verdict["declared_match"] and _bound is not None \
+                and _proven is not None and _proven > _bound:
+            blocked.append(_name)
+            _demote(_verdict)
     _audit_anchored_at = _parse_time(
         audit_anchor_verdict.get("anchored_at"))
     if audit_anchor_verdict["declared_match"] \
@@ -661,8 +740,17 @@ def monitor_continuity(bundles, *, index=None,
             and _audit_anchored_at is not None \
             and _audit_anchored_at < planned_at:
         blocked.append("audit_index_anchor_predates_plan")
-        audit_anchor_verdict["declared_match"] = False
-        audit_anchor_verdict["scope"] = "none"
+        _demote(audit_anchor_verdict)
+    _audit_proven = _proven_at(audit_anchor_verdict)
+    if audit_anchor_verdict["declared_match"] \
+            and audit_anchor_verdict.get(
+                "binding_status") == "declared_bound" \
+            and planned_at is not None \
+            and _audit_proven is not None \
+            and _audit_proven < planned_at:
+        blocked.append(
+            "audit_index_anchor_proven_before_plan")
+        _demote(audit_anchor_verdict)
     retention_anchor_verdict, _r_blocked, _r_owed = \
         judge_role_anchor(
             _retention_index,
@@ -679,6 +767,10 @@ def monitor_continuity(bundles, *, index=None,
             _expected_discontinuity,
             discontinuity_recompute_owed=
             _discontinuity_owed,
+            external_proof=retention_index_external_proof,
+            external_trust=external_trust
+            if retention_index_external_proof is not None
+            else None,
             now=now)
     _retention_anchored_at = _parse_time(
         retention_anchor_verdict.get("anchored_at"))
@@ -688,8 +780,17 @@ def monitor_continuity(bundles, *, index=None,
             and _retention_anchored_at < audited_at:
         blocked.append(
             "retention_index_anchor_predates_audit")
-        retention_anchor_verdict["declared_match"] = False
-        retention_anchor_verdict["scope"] = "none"
+        _demote(retention_anchor_verdict)
+    _retention_proven = _proven_at(retention_anchor_verdict)
+    if retention_anchor_verdict["declared_match"] \
+            and retention_anchor_verdict.get(
+                "binding_status") == "declared_bound" \
+            and audited_at is not None \
+            and _retention_proven is not None \
+            and _retention_proven < audited_at:
+        blocked.append(
+            "retention_index_anchor_proven_before_audit")
+        _demote(retention_anchor_verdict)
     # Descriptor/phase coherence: a prune discontinuity
     # bound to a no-candidates audit (or a none/relabel
     # bound to an executed prune) is incoherent even
@@ -706,8 +807,7 @@ def monitor_continuity(bundles, *, index=None,
             blocked.append(
                 "index_anchor_discontinuity_phase_"
                 "incoherent")
-            retention_anchor_verdict["declared_match"] = False
-            retention_anchor_verdict["scope"] = "none"
+            _demote(retention_anchor_verdict)
     # Chain gap: a prev retention anchor whose index is
     # neither the descriptor's before index nor an
     # append-only prefix of it leaves an intermediate
@@ -739,13 +839,13 @@ def monitor_continuity(bundles, *, index=None,
             blocked.append(
                 "index_anchor_retention_chain_gap_"
                 "unexplained")
-            retention_anchor_verdict["declared_match"] = False
-            retention_anchor_verdict["scope"] = "none"
+            _demote(retention_anchor_verdict)
     blocked += _b_blocked + _a_blocked
     if any(v is not None for v in (
             expected_retention_index_hash,
             retention_index_anchor,
-            prev_retention_index_anchor)):
+            prev_retention_index_anchor,
+            retention_index_external_proof)):
         blocked += _r_blocked
         owed += _r_owed
     # Per-role owed only where the role index is in play:
@@ -765,7 +865,12 @@ def monitor_continuity(bundles, *, index=None,
             prev_audit_index_anchor,
             expected_retention_index_hash,
             retention_index_anchor,
-            prev_retention_index_anchor)):
+            prev_retention_index_anchor,
+            index_external_proof,
+            before_index_external_proof,
+            audit_index_external_proof,
+            retention_index_external_proof,
+            external_trust)):
         _index_anchors = {
             "current": archive.get("index_anchor"),
             "before": before_anchor_verdict,
@@ -862,9 +967,19 @@ def monitor_continuity(bundles, *, index=None,
                     before_index_anchor=before_index_anchor,
                     prev_before_index_anchor=
                     prev_before_index_anchor,
+                    # External proofs are judged at this
+                    # layer only: the historical audit
+                    # receipt was minted proof-free, and
+                    # injecting later proof into its
+                    # recompute would mismatch by
+                    # construction. Deadline consumption
+                    # above is where proven_at binds.
+                    before_index_external_proof=None,
                     expected_retention_index_hash=None,
                     retention_index_anchor=None,
-                    prev_retention_index_anchor=None)
+                    prev_retention_index_anchor=None,
+                    retention_index_external_proof=None,
+                    external_trust=None)
                 recompute_status = f"verified_{verdict['status']}"
                 audit_verified_complete = \
                     verdict["status"] == "complete"
@@ -1413,7 +1528,12 @@ def verify_continuity(receipt, bundles, *, index=None,
                        prev_audit_index_anchor=None,
                        expected_retention_index_hash=None,
                        retention_index_anchor=None,
-                       prev_retention_index_anchor=None) -> dict:
+                       prev_retention_index_anchor=None,
+                       index_external_proof=None,
+                       before_index_external_proof=None,
+                       audit_index_external_proof=None,
+                       retention_index_external_proof=None,
+                       external_trust=None) -> dict:
     """Recompute a continuity receipt; compare exact, never upgrade.
 
     Recomputation happens at the receipt's own ``monitored_at``
@@ -1512,7 +1632,15 @@ def verify_continuity(receipt, bundles, *, index=None,
         expected_retention_index_hash,
         retention_index_anchor=retention_index_anchor,
         prev_retention_index_anchor=
-        prev_retention_index_anchor)
+        prev_retention_index_anchor,
+        index_external_proof=index_external_proof,
+        before_index_external_proof=
+        before_index_external_proof,
+        audit_index_external_proof=
+        audit_index_external_proof,
+        retention_index_external_proof=
+        retention_index_external_proof,
+        external_trust=external_trust)
         except (ValueError, OverflowError, RecursionError,
                 MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid:{exc}")

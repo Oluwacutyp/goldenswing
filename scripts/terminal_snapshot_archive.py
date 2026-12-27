@@ -525,6 +525,17 @@ def main(argv=None) -> int:
                         metavar="PATH",
                         help="audit only: previous current-role "
                              "anchor record JSON (chain link)")
+    parser.add_argument("--external-proof", default=None,
+                        metavar="PATH",
+                        help="audit only: external proof JSON "
+                             "(RFC 3161 / transparency); "
+                             "invalid proof blocks, never "
+                             "falls back to declared")
+    parser.add_argument("--external-trust", default=None,
+                        metavar="PATH",
+                        help="audit only: OPERATOR-pinned "
+                             "trust JSON; never "
+                             "presenter-supplied proof data")
     parser.add_argument("--require-live-demo", action="store_true",
                         help="require a complete live demo "
                         "(default unless --allow-rehearsal-only)")
@@ -606,6 +617,10 @@ def main(argv=None) -> int:
                  args.index_anchor is not None),
                 ("--prev-index-anchor",
                  args.prev_index_anchor is not None),
+                ("--external-proof",
+                 args.external_proof is not None),
+                ("--external-trust",
+                 args.external_trust is not None),
                 ("--require-live-demo", args.require_live_demo),
                 ("--require-snapshot-recompute",
                  args.require_snapshot_recompute),
@@ -624,7 +639,9 @@ def main(argv=None) -> int:
             return 2
     if (args.expected_index_hash is not None
             or args.index_anchor
-            or args.prev_index_anchor) and not args.index \
+            or args.prev_index_anchor
+            or args.external_proof
+            or args.external_trust) and not args.index \
             and not (args.build_index or args.rebuild_index):
         print("usage: index_anchor_requires_index",
               file=sys.stderr)
@@ -663,6 +680,20 @@ def main(argv=None) -> int:
         prev_index_anchor = _read_json(
             args.prev_index_anchor) \
             if args.prev_index_anchor else None
+        external_proof = _read_json(args.external_proof) \
+            if args.external_proof else None
+        if external_proof is not None \
+                and not isinstance(external_proof, dict):
+            raise InputRefused(
+                f"external_proof_not_object:"
+                f"{args.external_proof}")
+        external_trust = _read_json(args.external_trust) \
+            if args.external_trust else None
+        if external_trust is not None \
+                and not isinstance(external_trust, dict):
+            raise InputRefused(
+                f"external_trust_not_object:"
+                f"{args.external_trust}")
         if prev_index_anchor is not None \
                 and not isinstance(prev_index_anchor, dict):
             raise InputRefused(
@@ -787,7 +818,9 @@ def main(argv=None) -> int:
         args.allow_demo_identity_change,
         expected_index_hash=args.expected_index_hash,
         index_anchor=index_anchor,
-        prev_index_anchor=prev_index_anchor)
+        prev_index_anchor=prev_index_anchor,
+        external_proof=external_proof,
+        external_trust=external_trust)
     try:
         _emit(args, verdict)
     except InputRefused as exc:

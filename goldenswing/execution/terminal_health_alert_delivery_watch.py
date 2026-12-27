@@ -67,7 +67,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from goldenswing.execution.terminal_health import STATUSES
 from goldenswing.execution.terminal_health_alert import (
@@ -78,7 +78,7 @@ from goldenswing.execution.terminal_health_alert_delivery import (
     SCHEMA as DELIVERY_SCHEMA, normalize_delivery_policy,
     rotation_finding_class)
 from goldenswing.execution.terminal_snapshot_archive import (
-    _scan_index)
+    _scan_index, anchor_summary_coherent)
 
 SCHEMA = "goldenswing-terminal-health-alert-delivery-watch/1"
 VERIFY_SCHEMA = (
@@ -490,9 +490,10 @@ def _receipt_summary(label, receipt, now):
             summary[field] = value
     # Per-role anchor summary bound into the delivery
     # receipt's alert subdict (recomputed upstream, never
-    # a watch parameter): closed vocab, anchored always
-    # False -- a summary claiming anchored, a swapped
-    # role, or an unknown scope/chain is inconsistent.
+    # a watch parameter): closed vocab via the shared
+    # coherence check -- anchored True only with proven
+    # externality/proven_at/anchor_hash riding along, a
+    # swapped role or unknown scope/chain inconsistent.
     _anchors = alert.get("index_anchors")
     if _anchors is not None:
         _clean = {}
@@ -501,54 +502,12 @@ def _receipt_summary(label, receipt, now):
                 "current", "before", "audit", "retention"}
         if _anchor_ok:
             for _role, _verdict in _anchors.items():
-                if not isinstance(_verdict, dict) or set(
-                        _verdict) not in (
-                        {"anchored", "declared_match", "scope",
-                         "chain_status"},
-                        {"anchored", "declared_match", "scope",
-                         "chain_status", "binding_status",
-                         "declared_bound_plan_hash",
-                         "declared_bound_audit_hash"}) \
-                        or _verdict.get("anchored") is not False \
-                        or not isinstance(
-                            _verdict.get("declared_match"), bool) \
-                        or _verdict.get("scope") not in (
-                            "exact", "prefix", "none") \
-                        or _verdict.get("chain_status") not in (
-                            "genesis", "verified", "unbound",
-                            "none") \
-                        or (_verdict["declared_match"]
-                            and _verdict["scope"] == "none") \
-                        or (not _verdict["declared_match"]
-                            and _verdict["scope"] != "none") \
-                        or ("binding_status" in _verdict and (
-                            _verdict.get("binding_status")
-                            not in ("declared_bound",
-                                    "declared_bound_unjudged",
-                                    "unbound", "none")
-                            or any(
-                                _verdict.get(field) is not None
-                                and not _is_digest(
-                                    _verdict.get(field))
-                                for field in (
-                                    "declared_bound_plan_hash",
-                                    "declared_bound_audit_hash"))
-                            or (_verdict["binding_status"]
-                                == "declared_bound"
-                                and _role == "retention"
-                                and (_verdict.get(
-                                    "declared_bound_plan_hash")
-                                    is None
-                                    or _verdict.get(
-                                        "declared_bound_"
-                                        "audit_hash")
-                                    is None))
-                            or (_verdict["binding_status"]
-                                == "declared_bound"
-                                and _role == "audit"
-                                and _verdict.get(
-                                    "declared_bound_plan_hash")
-                                is None))):
+                if not anchor_summary_coherent(
+                        _role, _verdict,
+                        not_after=audited_at + timedelta(
+                            seconds=300)
+                        if audited_at is not None
+                        else None):
                     _anchor_ok = False
                     break
                 _clean[_role] = dict(_verdict)
@@ -890,6 +849,36 @@ def watch_health_alert_delivery(
                 "index_anchor_binding_changed:"
                 + ",".join(_binding_changed))
             owed.append("external_anchor_provenance_owed")
+        # Proof regression: a role that was proven
+        # anchored and no longer is (proof omitted,
+        # invalid, or unpinned on recompute), or whose
+        # proven anchor_hash changed, or whose proven_at
+        # moved later (weaker deadline evidence), is a
+        # new finding -- proven keeping never silently
+        # downgrades to declared in the watch window.
+        def _proof_regressed(_prev, _cur):
+            if _prev.get("anchored") is not True:
+                return False
+            if _cur is None or _cur.get("anchored") is not True:
+                return True
+            if _cur.get("anchor_hash") != _prev.get(
+                    "anchor_hash"):
+                return True
+            _prev_at = _parse_time(_prev.get("proven_at"))
+            _cur_at = _parse_time(_cur.get("proven_at"))
+            return _prev_at is not None and (
+                _cur_at is None or _cur_at > _prev_at)
+        _proof_regressed_roles = sorted(
+            role for role, verdict in _prev_anchors.items()
+            if _proof_regressed(
+                verdict, _cur_anchors.get(role)))
+        if _proof_regressed_roles:
+            if "new_finding" not in events:
+                events.append("new_finding")
+            reasons.append(
+                "index_anchor_proof_regression:"
+                + ",".join(_proof_regressed_roles))
+            owed.append("external_anchor_provenance_owed")
         if current["dead_letter_count"] is not None \
                 and previous["dead_letter_count"] is not None:
             delta = current["dead_letter_count"] \
@@ -997,6 +986,20 @@ def watch_health_alert_delivery(
     elif _anchor_now and comparable:
         reasons.append("index_anchor_finding_in_watch_window")
         owed.append("external_index_anchor_owed")
+    # A proven anchor appearing at baseline is declared,
+    # never recovery: no comparable window proves it was
+    # absent before, and the residual revocation /
+    # consistency owed rides along by name.
+    _proven_now = sorted(
+        role for role, verdict in
+        (current.get("index_anchors") or {}).items()
+        if verdict.get("anchored") is True) \
+        if current["hash_verified"] else []
+    if _proven_now and "baseline" in events:
+        reasons.append(
+            "index_anchor_proof_baseline_declared_"
+            "not_recovery:" + ",".join(_proven_now))
+        warnings.append("index_anchor_proof_at_baseline")
     _rotation_prev = sorted(
         set(previous["findings"]) & _ROTATION_CLASSES) \
         if previous["hash_verified"] else []

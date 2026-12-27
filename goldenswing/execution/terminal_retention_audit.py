@@ -212,7 +212,10 @@ def audit_retention(plan, before_bundles, current_bundles, *,
                     prev_before_index_anchor=None,
                     expected_retention_index_hash=None,
                     retention_index_anchor=None,
-                    prev_retention_index_anchor=None) -> dict:
+                    prev_retention_index_anchor=None,
+                    before_index_external_proof=None,
+                    retention_index_external_proof=None,
+                    external_trust=None) -> dict:
     """Audit an observed prune against its retention plan.
 
     Read-only.  ``before_index`` must be the exact index the
@@ -580,6 +583,10 @@ def audit_retention(plan, before_bundles, current_bundles, *,
             expected_index_hash=expected_before_index_hash,
             index_anchor=before_index_anchor,
             prev_index_anchor=prev_before_index_anchor,
+            external_proof=before_index_external_proof,
+            external_trust=external_trust
+            if before_index_external_proof is not None
+            else None,
             now=now)
     _plan_hash = plan.get("plan_hash") \
         if isinstance(plan.get("plan_hash"), str) \
@@ -594,6 +601,10 @@ def audit_retention(plan, before_bundles, current_bundles, *,
             expected_retention_plan_hash=_plan_hash,
             discontinuity_recompute_owed=
             retention_index_anchor is not None,
+            external_proof=retention_index_external_proof,
+            external_trust=external_trust
+            if retention_index_external_proof is not None
+            else None,
             now=now)
     if isinstance(retention_index_anchor, dict) \
             and retention_index_anchor.get("schema") \
@@ -603,6 +614,7 @@ def audit_retention(plan, before_bundles, current_bundles, *,
             "self_reference")
         retention_anchor_verdict["declared_match"] = False
         retention_anchor_verdict["scope"] = "none"
+        retention_anchor_verdict["anchored"] = False
         retention_anchor_verdict["findings"] = sorted(set(
             retention_anchor_verdict["findings"] + [
                 "retention_index_anchor_binds_audit_hash_"
@@ -616,6 +628,27 @@ def audit_retention(plan, before_bundles, current_bundles, *,
         blocked.append("before_index_anchor_postdates_plan")
         before_anchor_verdict["declared_match"] = False
         before_anchor_verdict["scope"] = "none"
+        before_anchor_verdict["anchored"] = False
+    # proven_at is the trusted clock where proof
+    # verified: late anchoring blocks even when the
+    # declared anchored_at looks timely.
+    _before_proven = _parse_time(
+        before_anchor_verdict.get("proven_at")) \
+        if before_anchor_verdict.get("anchored") is True \
+        else None
+    if before_anchor_verdict["declared_match"] \
+            and planned_at is not None \
+            and _before_proven is not None \
+            and _before_proven > planned_at:
+        blocked.append(
+            "before_index_anchor_proven_after_plan")
+        before_anchor_verdict["declared_match"] = False
+        before_anchor_verdict["scope"] = "none"
+        before_anchor_verdict["anchored"] = False
+    if external_trust is not None and \
+            before_index_external_proof is None and \
+            retention_index_external_proof is None:
+        blocked.append("external_proof_trust_without_proof")
     blocked += _b_blocked + _r_blocked
     if before_index is not None:
         owed += _b_owed
@@ -627,7 +660,10 @@ def audit_retention(plan, before_bundles, current_bundles, *,
             prev_before_index_anchor,
             expected_retention_index_hash,
             retention_index_anchor,
-            prev_retention_index_anchor)):
+            prev_retention_index_anchor,
+            before_index_external_proof,
+            retention_index_external_proof,
+            external_trust)):
         _index_anchors = {
             "before": before_anchor_verdict,
             "retention": retention_anchor_verdict}
@@ -766,8 +802,10 @@ def verify_retention_audit(receipt, plan, before_bundles,
                            prev_before_index_anchor=None,
                            expected_retention_index_hash=None,
                            retention_index_anchor=None,
-                           prev_retention_index_anchor=None
-                           ) -> dict:
+                           prev_retention_index_anchor=None,
+                           before_index_external_proof=None,
+                           retention_index_external_proof=None,
+                           external_trust=None) -> dict:
     """Recompute an audit receipt; compare exact, never upgrade.
 
     Recomputation happens at the receipt's own ``audited_at``
@@ -851,7 +889,12 @@ def verify_retention_audit(receipt, plan, before_bundles,
                 expected_retention_index_hash,
                 retention_index_anchor=retention_index_anchor,
                 prev_retention_index_anchor=
-                prev_retention_index_anchor)
+                prev_retention_index_anchor,
+                before_index_external_proof=
+                before_index_external_proof,
+                retention_index_external_proof=
+                retention_index_external_proof,
+                external_trust=external_trust)
         except (ValueError, OverflowError, RecursionError,
                 MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid:{exc}")

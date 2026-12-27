@@ -71,7 +71,7 @@ from goldenswing.execution.terminal_health_alert_delivery_watch import (
     EVENTS, RECOMMENDED_ACTIONS, SCHEMA as WATCH_SCHEMA,
     _collapse_scan, normalize_watch_policy)
 from goldenswing.execution.terminal_snapshot_archive import (
-    _scan_index)
+    _scan_index, anchor_summary_coherent)
 
 SCHEMA = ("goldenswing-terminal-health-alert-delivery-"
           "watch-delivery/1")
@@ -398,11 +398,8 @@ def _watch_summary(watch_receipt, now):
                 or set(_anchors) > {
                     "current", "before", "audit",
                     "retention"} or any(
-                    not isinstance(v, dict)
-                    or v.get("anchored") is not False
-                    or v.get("scope") not in (
-                        "exact", "prefix", "none")
-                    for v in _anchors.values()):
+                    not anchor_summary_coherent(role, v)
+                    for role, v in _anchors.items()):
             inconsistent.append(
                 "watch_receipt_index_anchors_invalid")
         else:

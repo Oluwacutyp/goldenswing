@@ -463,6 +463,27 @@ def _add_common(parser):
     parser.add_argument("--prev-retention-index-anchor",
                         default=None, metavar="PATH",
                         help="previous retention-role anchor JSON")
+    parser.add_argument("--index-external-proof",
+                        default=None, metavar="PATH",
+                        help="current-role external proof JSON "
+                             "(RFC 3161 / transparency); "
+                             "invalid proof blocks, never "
+                             "falls back to declared")
+    parser.add_argument("--before-index-external-proof",
+                        default=None, metavar="PATH",
+                        help="before-role external proof JSON")
+    parser.add_argument("--audit-index-external-proof",
+                        default=None, metavar="PATH",
+                        help="audit-role external proof JSON")
+    parser.add_argument("--retention-index-external-proof",
+                        default=None, metavar="PATH",
+                        help="retention-role external proof JSON")
+    parser.add_argument("--external-trust", default=None,
+                        metavar="PATH",
+                        help="OPERATOR-pinned trust JSON (TSA "
+                             "root fingerprint and/or log "
+                             "key pin+SPKI); never "
+                             "presenter-supplied proof data")
     parser.add_argument("--out", default=None,
                         help="output JSON path (default stdout)")
 
@@ -545,7 +566,10 @@ def main(argv=None) -> int:
         args.prev_before_index_anchor,
         args.audit_index_anchor, args.prev_audit_index_anchor,
         args.retention_index_anchor,
-        args.prev_retention_index_anchor, args.plan,
+        args.prev_retention_index_anchor,
+        args.index_external_proof, args.before_index_external_proof,
+        args.audit_index_external_proof, args.retention_index_external_proof,
+        args.external_trust, args.plan,
         args.audit_receipt,
         args.before_index, args.audit_index, args.out,
         getattr(args, "receipt", None),
@@ -558,7 +582,10 @@ def main(argv=None) -> int:
         args.prev_before_index_anchor,
         args.audit_index_anchor, args.prev_audit_index_anchor,
         args.retention_index_anchor,
-        args.prev_retention_index_anchor, args.plan,
+        args.prev_retention_index_anchor,
+        args.index_external_proof, args.before_index_external_proof,
+        args.audit_index_external_proof, args.retention_index_external_proof,
+        args.external_trust, args.plan,
         args.audit_receipt,
              args.before_index, args.audit_index,
              getattr(args, "receipt", None)]
@@ -633,7 +660,21 @@ def main(argv=None) -> int:
             "retention_index_anchor"),
         prev_retention_index_anchor=_read_optional(
             args.prev_retention_index_anchor,
-            "prev_retention_index_anchor"))
+            "prev_retention_index_anchor"),
+        index_external_proof=_read_optional(
+            args.index_external_proof,
+            "index_external_proof"),
+        before_index_external_proof=_read_optional(
+            args.before_index_external_proof,
+            "before_index_external_proof"),
+        audit_index_external_proof=_read_optional(
+            args.audit_index_external_proof,
+            "audit_index_external_proof"),
+        retention_index_external_proof=_read_optional(
+            args.retention_index_external_proof,
+            "retention_index_external_proof"),
+        external_trust=_read_optional(
+            args.external_trust, "external_trust"))
     try:
         if args.mode == "monitor":
             result = monitor_continuity(current, **common)

@@ -331,8 +331,29 @@ falls back to declared match. `proven_at`
 (genTime+accuracy, or STH time) is the only trusted
 time; `anchored_at` stays self-declared. Revocation
 (RFC 3161) and tree-head consistency (transparency)
-remain owed by name. Alert/watch summaries stay
-conservative (`anchored: false`) until threaded.
+remain owed by name. Per-role proofs thread through
+continuity/health/alert/delivery (and the retention
+audit's before/retention slots) as
+`--<role>-index-external-proof` plus one shared
+operator `--external-trust`; trust supplied with no
+proof blocks by name, the same proof presented for
+two roles blocks as aliasing, and historical
+retention receipts recompute proof-free (proof is
+judged at the continuity layer). `proven_at` is the
+deadline clock: a before anchor proven only after
+the plan, an audit anchor proven only after the
+audit, or a bound audit/retention anchor proven
+before the document it binds blocks by name
+(`*_proven_after_*` / `*_proven_before_*`) and
+demotes the verdict (`anchored: false`, externality
+back to declared) even when declared `anchored_at`
+looks timely. Alert/delivery summaries carry
+`anchored: true` only with proven
+externality/proven_at/anchor_hash/trust_pin riding
+along; the watch cascade validates that closed
+shape and events anchored loss, anchor_hash change,
+or proven_at moving later as proof regression,
+never deduped silence.
 Receipts minted before per-role anchors that carry a
 before/audit index or a current anchor recompute with the
 new per-role owed/shape and verify inconsistent against

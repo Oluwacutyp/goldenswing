@@ -2231,6 +2231,128 @@ def verify_anchor_chain(anchors, *, role="current",
     return result
 
 
+_ANCHOR_SUMMARY_BASE_KEYS = {
+    "anchored", "declared_match", "scope", "chain_status"}
+_ANCHOR_SUMMARY_BINDING_KEYS = {
+    "binding_status", "declared_bound_plan_hash",
+    "declared_bound_audit_hash"}
+_ANCHOR_SUMMARY_PROVEN_KEYS = {
+    "externality", "proven_at", "anchor_hash",
+    "trust_pin"}
+
+
+def anchor_summary_coherent(role, verdict,
+                            not_after=None) -> bool:
+    """Closed-shape coherence for a per-role anchor summary.
+
+    The summary is what alert/delivery/watch receipts
+    carry downstream; it is hash-bound declared, never
+    recomputed there. ``anchored`` True is coherent only
+    with the proven keys riding along -- externality a
+    proven kind, proven_at a real time, anchor_hash a
+    digest, declared_match exact/prefix -- because the
+    alert layer emits them only from a recomputed
+    verdict whose external proof verified against
+    operator-pinned trust. Anchored False carrying
+    proven keys, or True without them, is a forged or
+    laundered summary and incoherent. Legacy 4-key and
+    binding 7-key shapes stay exact.
+    """
+    if role not in ANCHOR_ROLES \
+            or not isinstance(verdict, dict):
+        return False
+    keys = set(verdict)
+    if keys not in (
+            _ANCHOR_SUMMARY_BASE_KEYS,
+            _ANCHOR_SUMMARY_BASE_KEYS
+            | _ANCHOR_SUMMARY_BINDING_KEYS,
+            _ANCHOR_SUMMARY_BASE_KEYS
+            | _ANCHOR_SUMMARY_PROVEN_KEYS,
+            _ANCHOR_SUMMARY_BASE_KEYS
+            | _ANCHOR_SUMMARY_BINDING_KEYS
+            | _ANCHOR_SUMMARY_PROVEN_KEYS):
+        return False
+    if not isinstance(verdict.get("anchored"), bool) \
+            or not isinstance(
+                verdict.get("declared_match"), bool) \
+            or verdict.get("scope") not in (
+                "exact", "prefix", "none") \
+            or verdict.get("chain_status") not in (
+                "genesis", "verified", "unbound", "none") \
+            or (verdict["declared_match"]
+                and verdict["scope"] == "none") \
+            or (not verdict["declared_match"]
+                and verdict["scope"] != "none"):
+        return False
+    proven_keys = _ANCHOR_SUMMARY_PROVEN_KEYS <= keys
+    if verdict["anchored"] and not proven_keys:
+        return False
+    if proven_keys:
+        # Proof was supplied for this role. Anchored True
+        # requires the full proven coherence; anchored
+        # False must not claim a proven externality.
+        if verdict.get("externality") not in (
+                "none", "declared_not_proven",
+                "proven_rfc3161", "proven_transparency"):
+            return False
+        for field in ("anchor_hash", "trust_pin"):
+            value = verdict.get(field)
+            if value is not None and (
+                    not isinstance(value, str)
+                    or not _HEX64.match(value)):
+                return False
+        if verdict.get("proven_at") is not None and \
+                _parse_time(verdict["proven_at"]) is None:
+            return False
+        if verdict["anchored"] and (
+                verdict.get("externality") not in (
+                    "proven_rfc3161",
+                    "proven_transparency")
+                or not verdict["declared_match"]
+                or _parse_time(
+                    verdict.get("proven_at")) is None
+                or not isinstance(
+                    verdict.get("anchor_hash"), str)
+                or not _HEX64.match(verdict["anchor_hash"])
+                or not isinstance(
+                    verdict.get("trust_pin"), str)
+                or not _HEX64.match(verdict["trust_pin"])):
+            return False
+        if not verdict["anchored"] and str(
+                verdict.get("externality", "")).startswith(
+                "proven_"):
+            return False
+        if not_after is not None and verdict.get(
+                "proven_at") is not None:
+            _proven = _parse_time(verdict["proven_at"])
+            if _proven is None or _proven > not_after:
+                return False
+    if "binding_status" in verdict:
+        if verdict.get("binding_status") not in (
+                "declared_bound", "declared_bound_unjudged",
+                "unbound", "none"):
+            return False
+        for field in ("declared_bound_plan_hash",
+                      "declared_bound_audit_hash"):
+            value = verdict.get(field)
+            if value is not None and (
+                    not isinstance(value, str)
+                    or not _HEX64.match(value)):
+                return False
+        if verdict["binding_status"] == "declared_bound" \
+                and role == "retention" and (
+                    verdict.get("declared_bound_plan_hash")
+                    is None
+                    or verdict.get(
+                        "declared_bound_audit_hash") is None):
+            return False
+        if verdict["binding_status"] == "declared_bound" \
+                and role == "audit" and verdict.get(
+                    "declared_bound_plan_hash") is None:
+            return False
+    return True
+
+
 def judge_role_anchor(index, *, role="current",
                       expected_index_hash=None,
                       index_anchor=None, prev_index_anchor=None,
@@ -2308,6 +2430,24 @@ def judge_role_anchor(index, *, role="current",
             if role == "current" else
             f"{role}_index_anchor_without_index")
         verdict["findings"] = list(blocked)
+        if external_proof is not None \
+                or external_trust is not None:
+            verdict["external_proof"] = None
+            verdict["proven_at"] = None
+        return verdict, blocked, owed
+    if external_trust is not None \
+            and external_proof is None \
+            and index_anchor is None:
+        # Trust pins supplied with no proof and no anchor
+        # record: never silently dropped into the
+        # hash-only path.
+        blocked.append(
+            "external_proof_trust_without_proof"
+            if role == "current" else
+            f"{role}_external_proof_trust_without_proof")
+        verdict["findings"] = list(blocked)
+        verdict["external_proof"] = None
+        verdict["proven_at"] = None
         return verdict, blocked, owed
     if expected_index_hash is not None and (
             not isinstance(expected_index_hash, str)
@@ -2382,6 +2522,11 @@ def judge_role_anchor(index, *, role="current",
                 f"{role}_index_anchor_disagreement")
             verdict["declared_match"] = False
             verdict["scope"] = "none"
+            verdict["anchored"] = False
+            if str(verdict.get("externality", "")).startswith(
+                    "proven_"):
+                verdict["externality"] = \
+                    "declared_not_proven"
         elif not anchor_verdict["declared_match"]:
             blocked += [
                 f if role == "current" else f"{role}:{f}"
@@ -3324,7 +3469,8 @@ def audit_archive(bundles, *, index=None, now=None,
             } if expected_index_hash is None
             and index_anchor is None
             and prev_index_anchor is None
-            and external_proof is None else {
+            and external_proof is None
+            and external_trust is None else {
                 "anchored": bool(
                     anchor_verdict.get("anchored")),
                 "declared_match":
@@ -3361,7 +3507,8 @@ def audit_archive(bundles, *, index=None, now=None,
                     "external_proof":
                         anchor_verdict.get(
                             "external_proof")}
-                   if external_proof is not None else {}),
+                   if external_proof is not None
+                   or external_trust is not None else {}),
                 "bound": (
                     "external proof verified against "
                     "operator-pinned trust: anchor_hash "

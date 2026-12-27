@@ -266,6 +266,14 @@ ROTATION_FINDING_CLASSES = (
      "index_anchor_predates_bound"),
     ("retention_index_anchor_predates_audit",
      "index_anchor_predates_bound"),
+    ("before_index_anchor_proven_after_plan",
+     "index_anchor_proven_after_bound"),
+    ("audit_index_anchor_proven_after_audit",
+     "index_anchor_proven_after_bound"),
+    ("audit_index_anchor_proven_before_plan",
+     "index_anchor_proven_before_bound"),
+    ("retention_index_anchor_proven_before_audit",
+     "index_anchor_proven_before_bound"),
     ("index_anchor_retention_binding_unbound_legacy",
      "index_anchor_retention_binding_unbound_legacy"),
     ("index_anchor_retention_binding_unbound_hash_only",
@@ -345,6 +353,18 @@ ROTATION_FINDING_CLASSES = (
     ("external_proof_trust_anchor_unpinned", "external_proof_trust_anchor_unpinned"),
     ("external_proof_trust_without_proof", "external_proof_trust_without_proof"),
     ("external_proof_without_anchor", "external_proof_without_anchor"),
+    ("external_proof_live_allowed_claimed",
+     "external_proof_live_allowed_claimed"),
+    ("external_proof_promotion_authorized_claimed",
+     "external_proof_promotion_authorized_claimed"),
+    ("external_proof_sent_claimed",
+     "external_proof_sent_claimed"),
+    ("external_proof_external_send_claimed",
+     "external_proof_external_send_claimed"),
+    ("external_proof_deleted_claimed",
+     "external_proof_deleted_claimed"),
+    ("index_anchor_proof_aliased_across_roles",
+     "index_anchor_proof_aliased_across_roles"),
 )
 ANCHOR_FINDING_CLASSES = {
     klass for prefix, klass in ROTATION_FINDING_CLASSES
@@ -726,7 +746,12 @@ def audit_health_alert_delivery(
                        prev_audit_index_anchor=None,
                        expected_retention_index_hash=None,
                        retention_index_anchor=None,
-                       prev_retention_index_anchor=None) -> dict:
+                       prev_retention_index_anchor=None,
+                       index_external_proof=None,
+                       before_index_external_proof=None,
+                       audit_index_external_proof=None,
+                       retention_index_external_proof=None,
+                       external_trust=None) -> dict:
     """Audit declared delivery/ack against the recomputed decision.
 
     ``alert_acknowledgements`` are the acks the *decision* was
@@ -782,7 +807,15 @@ def audit_health_alert_delivery(
         expected_retention_index_hash,
         retention_index_anchor=retention_index_anchor,
         prev_retention_index_anchor=
-        prev_retention_index_anchor)
+        prev_retention_index_anchor,
+        index_external_proof=index_external_proof,
+        before_index_external_proof=
+        before_index_external_proof,
+        audit_index_external_proof=
+        audit_index_external_proof,
+        retention_index_external_proof=
+        retention_index_external_proof,
+        external_trust=external_trust)
     if not isinstance(alert_receipt, dict):
         inconsistent.append("alert_receipt_not_object")
         alert_receipt = {}
@@ -1185,7 +1218,12 @@ def verify_health_alert_delivery(
                        prev_audit_index_anchor=None,
                        expected_retention_index_hash=None,
                        retention_index_anchor=None,
-                       prev_retention_index_anchor=None) -> dict:
+                       prev_retention_index_anchor=None,
+                       index_external_proof=None,
+                       before_index_external_proof=None,
+                       audit_index_external_proof=None,
+                       retention_index_external_proof=None,
+                       external_trust=None) -> dict:
     """Recompute a delivery audit; compare exact, never soften.
 
     Recomputation happens at the receipt's own ``audited_at``
@@ -1312,7 +1350,15 @@ def verify_health_alert_delivery(
         expected_retention_index_hash,
         retention_index_anchor=retention_index_anchor,
         prev_retention_index_anchor=
-        prev_retention_index_anchor)
+        prev_retention_index_anchor,
+        index_external_proof=index_external_proof,
+        before_index_external_proof=
+        before_index_external_proof,
+        audit_index_external_proof=
+        audit_index_external_proof,
+        retention_index_external_proof=
+        retention_index_external_proof,
+        external_trust=external_trust)
         except (ValueError, OverflowError, RecursionError, MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid")
     blocked: list[str] = []

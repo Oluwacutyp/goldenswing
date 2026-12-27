@@ -273,7 +273,12 @@ def evaluate_health_alert(health_receipts, bundles, *,
                        prev_audit_index_anchor=None,
                        expected_retention_index_hash=None,
                        retention_index_anchor=None,
-                       prev_retention_index_anchor=None) -> dict:
+                       prev_retention_index_anchor=None,
+                       index_external_proof=None,
+                       before_index_external_proof=None,
+                       audit_index_external_proof=None,
+                       retention_index_external_proof=None,
+                       external_trust=None) -> dict:
     """Decide alert severity/escalation; send nothing, ever.
 
     ``health_receipts`` is oldest-to-latest; the last is the
@@ -391,7 +396,15 @@ def evaluate_health_alert(health_receipts, bundles, *,
         expected_retention_index_hash,
         retention_index_anchor=retention_index_anchor,
         prev_retention_index_anchor=
-        prev_retention_index_anchor)
+        prev_retention_index_anchor,
+        index_external_proof=index_external_proof,
+        before_index_external_proof=
+        before_index_external_proof,
+        audit_index_external_proof=
+        audit_index_external_proof,
+        retention_index_external_proof=
+        retention_index_external_proof,
+        external_trust=external_trust)
     recomputed = None
     verify_status = None
     if receipts:
@@ -725,7 +738,17 @@ def evaluate_health_alert(health_receipts, bundles, *,
             "fingerprint": fingerprint,
             **({"index_anchors": {
                 role: {
-                    "anchored": False,
+                    # anchored only where the recomputed
+                    # verdict verified an external proof
+                    # against operator-pinned trust; the
+                    # proven keys ride along only then,
+                    # so legacy summaries keep the exact
+                    # 4/7-key shapes and a summary claiming
+                    # anchored without them is incoherent
+                    # downstream by construction.
+                    "anchored": bool(
+                        (verdict or {}).get("anchored") is True
+                        and (verdict or {}).get("declared_match")),
                     "declared_match": bool(
                         (verdict or {}).get("declared_match")),
                     "scope": (verdict or {}).get("scope")
@@ -764,6 +787,39 @@ def evaluate_health_alert(health_receipts, bundles, *,
                         else None}
                        if isinstance(verdict, dict)
                        and "binding_status" in verdict
+                       else {}),
+                    **({
+                        "externality":
+                        verdict.get("externality")
+                        if verdict.get("externality") in (
+                            "none", "declared_not_proven",
+                            "proven_rfc3161",
+                            "proven_transparency")
+                        else "none",
+                        "proven_at":
+                        verdict.get("proven_at")
+                        if isinstance(
+                            verdict.get("proven_at"), str)
+                        else None,
+                        "anchor_hash":
+                        verdict.get("anchor_hash")
+                        if isinstance(
+                            verdict.get("anchor_hash"), str)
+                        and _HEX64.match(
+                            verdict["anchor_hash"])
+                        else None,
+                        "trust_pin":
+                        (verdict.get("external_proof")
+                         or {}).get("trust_pin")
+                        if isinstance(
+                            (verdict.get("external_proof")
+                             or {}).get("trust_pin"), str)
+                        and _HEX64.match(
+                            (verdict.get("external_proof")
+                             or {})["trust_pin"])
+                        else None}
+                       if isinstance(verdict, dict)
+                       and "external_proof" in verdict
                        else {})}
                 for role, verdict in
                 recomputed["archive"]["index_anchors"].items()}}
@@ -849,7 +905,12 @@ def verify_health_alert(receipt, health_receipts, bundles, *,
                        prev_audit_index_anchor=None,
                        expected_retention_index_hash=None,
                        retention_index_anchor=None,
-                       prev_retention_index_anchor=None) -> dict:
+                       prev_retention_index_anchor=None,
+                       index_external_proof=None,
+                       before_index_external_proof=None,
+                       audit_index_external_proof=None,
+                       retention_index_external_proof=None,
+                       external_trust=None) -> dict:
     """Recompute an alert decision; compare exact, never soften.
 
     Recomputation happens at the receipt's own ``decided_at``
@@ -953,7 +1014,15 @@ def verify_health_alert(receipt, health_receipts, bundles, *,
         expected_retention_index_hash,
         retention_index_anchor=retention_index_anchor,
         prev_retention_index_anchor=
-        prev_retention_index_anchor)
+        prev_retention_index_anchor,
+        index_external_proof=index_external_proof,
+        before_index_external_proof=
+        before_index_external_proof,
+        audit_index_external_proof=
+        audit_index_external_proof,
+        retention_index_external_proof=
+        retention_index_external_proof,
+        external_trust=external_trust)
         except (ValueError, OverflowError, RecursionError, MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid")
     blocked: list[str] = []

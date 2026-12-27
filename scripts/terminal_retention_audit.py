@@ -423,6 +423,19 @@ def _add_common(parser):
                              "for the rebuilt current index")
     parser.add_argument("--prev-retention-index-anchor",
                         default=None, metavar="PATH")
+    parser.add_argument("--before-index-external-proof",
+                        default=None, metavar="PATH",
+                        help="before-role external proof JSON; "
+                             "invalid proof blocks")
+    parser.add_argument("--retention-index-external-proof",
+                        default=None, metavar="PATH",
+                        help="retention-role external proof "
+                             "JSON (post-receipt layer; "
+                             "judged in continuity)")
+    parser.add_argument("--external-trust", default=None,
+                        metavar="PATH",
+                        help="OPERATOR-pinned trust JSON; "
+                             "never presenter-supplied")
     parser.add_argument("--out", default=None,
                         help="output JSON path (default stdout)")
 
@@ -445,6 +458,9 @@ def main(argv=None) -> int:
         args.prev_before_index_anchor,
         args.retention_index_anchor,
         args.prev_retention_index_anchor,
+        args.before_index_external_proof,
+        args.retention_index_external_proof,
+        args.external_trust,
         args.out, getattr(args, "receipt", None)) if p}
     try:
         _refuse_out_over_input(
@@ -454,6 +470,9 @@ def main(argv=None) -> int:
              args.prev_before_index_anchor,
              args.retention_index_anchor,
              args.prev_retention_index_anchor,
+             args.before_index_external_proof,
+             args.retention_index_external_proof,
+             args.external_trust,
              getattr(args, "receipt", None)]
             + list(args.before_bundle or [])
             + list(args.current_bundle or []),
@@ -583,7 +602,16 @@ def main(argv=None) -> int:
                 args.expected_retention_index_hash,
                 retention_index_anchor=retention_anchor,
                 prev_retention_index_anchor=
-                prev_retention_anchor)
+                prev_retention_anchor,
+                before_index_external_proof=_anchor(
+                    args.before_index_external_proof,
+                    "before_index_external_proof"),
+                retention_index_external_proof=_anchor(
+                    args.retention_index_external_proof,
+                    "retention_index_external_proof"),
+                external_trust=_anchor(
+                    args.external_trust,
+                    "external_trust"))
         else:
             result = verify_retention_audit(
                 receipt, plan, before, current,
@@ -609,7 +637,16 @@ def main(argv=None) -> int:
                 args.expected_retention_index_hash,
                 retention_index_anchor=retention_anchor,
                 prev_retention_index_anchor=
-                prev_retention_anchor)
+                prev_retention_anchor,
+                before_index_external_proof=_anchor(
+                    args.before_index_external_proof,
+                    "before_index_external_proof"),
+                retention_index_external_proof=_anchor(
+                    args.retention_index_external_proof,
+                    "retention_index_external_proof"),
+                external_trust=_anchor(
+                    args.external_trust,
+                    "external_trust"))
     except (ValueError, OverflowError, RecursionError,
             MemoryError) as exc:
         print(f"usage: {exc}", file=sys.stderr)
