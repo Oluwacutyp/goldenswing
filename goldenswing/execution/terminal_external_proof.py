@@ -27,11 +27,23 @@ writer cannot mint alone:
 Pure standard library, offline: strict DER parsing,
 RSA PKCS#1 v1.5 and ECDSA (P-256/384/521) and Ed25519
 signature verification, X.509 chain building. No
-network, no revocation check (named owed: CRL/OCSP
-status of the TSA chain at genTime is unchecked), no
-consistency proof against a prior tree head (named
-owed: split-view detection needs the kept STH
-sequence). SHA-1/MD5 anywhere refuse by name; RSASSA-PSS
+network. Revocation: presenter-supplied CRLs
+(``revocation_crls_b64``) are checked offline for
+every non-root chain certificate at genTime -- a
+revoked-at-genTime entry blocks, supplied-but-
+incomplete coverage blocks, and the operator may
+require CRLs in trust (``rfc3161_revocation_required``);
+withholding a newer CRL is undetectable offline, so
+freshness stays named owed even when checked.
+Consistency: a supplied RFC 6962 consistency proof
+against a prior signed tree head is verified; the
+operator may pin that prior head in trust
+(``transparency_prior_sth``) or require consistency
+(``transparency_consistency_required``) -- an
+unpinned prior head proves append-only between two
+signed heads, never split-view freedom against the
+operator's kept sequence, and that stays named owed.
+SHA-1/MD5 anywhere refuse by name; RSASSA-PSS
 refuses by name (not implemented, never silently
 accepted). A verified proof proves the anchor_hash
 existed by the proven time under the pinned trust
@@ -54,6 +66,10 @@ MAX_TOKEN_BYTES = 65536
 MAX_CERTS = 8
 MAX_CHAIN_DEPTH = 6
 MAX_INCLUSION_PATH = 64
+MAX_CRLS = 8
+MAX_CRL_BYTES = 1048576
+MAX_CRL_ENTRIES = 50000
+MAX_CONSISTENCY_PATH = 64
 MAX_DER_DEPTH = 24
 MAX_DER_NODES = 4096
 CLOCK_SKEW_SECONDS = 300
@@ -67,8 +83,9 @@ _HONESTY = (
     "anchor (RFC 3161 TSA chain or transparency log "
     "key). It proves the anchor record existed by then; "
     "it never proves capture authenticity, index truth, "
-    "or live/promotion. Revocation (RFC 3161) and "
-    "tree-head consistency (transparency) remain owed.")
+    "or live/promotion. CRL freshness (withheld newer "
+    "CRLs) and split-view against an unpinned prior "
+    "tree head remain owed where named.")
 
 # OIDs
 _OID_SIGNED_DATA = "1.2.840.113549.1.7.2"
@@ -95,6 +112,13 @@ _OID_TIME_STAMPING = "1.3.6.1.5.5.7.3.8"
 _OID_EKU = "2.5.29.37"
 _OID_BASIC_CONSTRAINTS = "2.5.29.19"
 _OID_KEY_USAGE = "2.5.29.15"
+_OID_AKI = "2.5.29.35"
+_OID_CRL_NUMBER = "2.5.29.20"
+_OID_DELTA_CRL = "2.5.29.27"
+_OID_ISSUING_DP = "2.5.29.28"
+_OID_REASON_CODE = "2.5.29.21"
+_OID_INVALIDITY_DATE = "2.5.29.24"
+_OID_CERT_ISSUER = "2.5.29.29"
 _DIGEST_OIDS = {_OID_SHA256: "sha256", _OID_SHA384: "sha384",
                 _OID_SHA512: "sha512"}
 _DIGEST_INFO_PREFIX = {
@@ -732,7 +756,7 @@ def _chain_to_pin(leaf, certs, pin_fingerprint, at_time):
     Name matching is DER byte equality; every link's
     signature verifies over the raw TBS bytes; validity
     is judged at ``at_time`` (genTime), never now.
-    Returns (root_cert, findings)."""
+    Returns (root_cert, findings, path leaf..root)."""
     findings = []
     by_subject = {}
     for cert in certs:
@@ -810,13 +834,363 @@ def _chain_to_pin(leaf, certs, pin_fingerprint, at_time):
                 cert.key[0].bit_length() > MAX_RSA_BITS:
             findings.append("external_proof_rsa_key_too_large")
             break
-    return (path[-1] if not findings else None), findings
+    return (path[-1] if not findings else None), findings, path
 
 
-def _verify_rfc3161(anchor_hash, token_der, trust, now):
+# --- CRL revocation (offline, supplied evidence) ---
+
+class _Crl:
+    __slots__ = ("issuer_raw", "this_update", "next_update",
+                 "entries", "tbs_raw", "sig_alg", "signature",
+                 "aki_key_id", "delta", "covers_user",
+                 "covers_ca", "number", "reasons")
+
+
+def _extension_fields(seq_node):
+    """[(oid, critical, value_bytes)] or raise _DerError."""
+    _expect(seq_node, 16, constructed=True)
+    out = []
+    seen = set()
+    for ext in seq_node.children:
+        _expect(ext, 16, constructed=True)
+        if len(ext.children) not in (2, 3):
+            raise _DerError("bad_extension")
+        ext_oid = _oid(ext.children[0])
+        if ext_oid in seen:
+            raise _DerError("duplicate_extension")
+        seen.add(ext_oid)
+        critical = False
+        if len(ext.children) == 3:
+            bool_node = ext.children[1]
+            _expect(bool_node, 1, constructed=False)
+            if bool_node.content not in (b"\x00", b"\xff"):
+                raise _DerError("bad_boolean")
+            critical = bool_node.content == b"\xff"
+        out.append((ext_oid, critical,
+                    _octets(ext.children[-1])))
+    return out
+
+
+def _crl_time(node):
+    """RFC 5280: UTCTime through 2049, else Generalized."""
+    moment = _parse_time_node(node)
+    if node.tag == 23 and moment.year >= 2050:
+        raise _DerError("crl_utctime_year_out_of_range")
+    if node.tag == 24 and moment.year < 2050:
+        raise _DerError("crl_gentime_year_out_of_range")
+    return moment
+
+
+def _parse_crl(raw: bytes) -> _Crl:
+    """RFC 5280 CertificateList, strict DER.
+
+    Delta and indirect CRLs are refused by the caller /
+    here: neither alone proves status. Entry effective
+    time is invalidityDate when present (it may precede
+    revocationDate), else revocationDate."""
+    crl = _Crl()
+    crl.aki_key_id = None
+    crl.delta = False
+    crl.covers_user = True
+    crl.covers_ca = True
+    crl.entries = {}
+    crl.reasons = {}
+    crl.number = None
+    crl.next_update = None
+    root = _parse_der(raw, _budget=[MAX_CRL_ENTRIES * 8])
+    _expect(root, 16, constructed=True)
+    if len(root.children) != 3:
+        raise _DerError("bad_certificate_list")
+    tbs, alg_node, sig_node = root.children
+    _expect(tbs, 16, constructed=True)
+    crl.tbs_raw = tbs.raw
+    crl.sig_alg = _alg_oid(alg_node)
+    if crl.sig_alg in (_OID_SHA1, _OID_MD5) or \
+            crl.sig_alg.startswith("1.2.840.113549.1.1.5") \
+            or crl.sig_alg == "1.2.840.113549.1.1.4" \
+            or crl.sig_alg == _OID_RSA_PSS:
+        raise _DerError("weak_crl_signature_algorithm")
+    crl.signature = _bit_string(sig_node)
+    fields = list(tbs.children)
+    pos = 0
+    if pos < len(fields) and fields[pos].cls == 0 \
+            and fields[pos].tag == 2:
+        if _int(fields[pos]) != 1:  # v2
+            raise _DerError("crl_version_not_v2")
+        pos += 1
+    if len(fields) - pos < 3:
+        raise _DerError("bad_tbs_cert_list")
+    if _alg_oid(fields[pos]) != crl.sig_alg:
+        raise _DerError("crl_signature_algorithm_mismatch")
+    pos += 1
+    _expect(fields[pos], 16, constructed=True)
+    crl.issuer_raw = fields[pos].raw
+    pos += 1
+    crl.this_update = _crl_time(fields[pos])
+    pos += 1
+    if pos < len(fields) and fields[pos].cls == 0 \
+            and fields[pos].tag in (23, 24):
+        crl.next_update = _crl_time(fields[pos])
+        pos += 1
+        if crl.next_update < crl.this_update:
+            raise _DerError("crl_window_inverted")
+    if pos < len(fields) and fields[pos].cls == 0 \
+            and fields[pos].tag == 16:
+        revoked = fields[pos]
+        pos += 1
+        if len(revoked.children) > MAX_CRL_ENTRIES:
+            raise _DerError("crl_too_many_entries")
+        for entry in revoked.children:
+            _expect(entry, 16, constructed=True)
+            if len(entry.children) not in (2, 3):
+                raise _DerError("bad_crl_entry")
+            serial = _int(entry.children[0])
+            if serial < 0:
+                raise _DerError("negative_crl_serial")
+            revoked_at = _crl_time(entry.children[1])
+            effective = revoked_at
+            reason_code = None
+            invalidity = None
+            if len(entry.children) == 3:
+                for ext_oid, critical, value in \
+                        _extension_fields(entry.children[2]):
+                    if ext_oid == _OID_INVALIDITY_DATE:
+                        invalidity_node = _parse_der(value)
+                        _expect(invalidity_node, 24,
+                                constructed=False)
+                        invalidity = _parse_time_node(
+                            invalidity_node)
+                        effective = invalidity
+                    elif ext_oid == _OID_REASON_CODE:
+                        reason = _parse_der(value)
+                        _expect(reason, 10, constructed=False)
+                        if len(reason.content) != 1:
+                            raise _DerError("bad_reason_code")
+                        reason_code = reason.content[0]
+                        if reason_code == 8:
+                            # removeFromCRL is delta-only.
+                            raise _DerError(
+                                "remove_from_crl_in_base")
+                    elif ext_oid == _OID_CERT_ISSUER:
+                        raise _DerError("indirect_crl_entry")
+                    elif critical:
+                        raise _DerError(
+                            "unknown_critical_crl_entry_ext")
+            if invalidity is not None \
+                    and invalidity > revoked_at:
+                raise _DerError(
+                    "invalidity_after_revocation_date")
+            if serial in crl.entries:
+                raise _DerError("duplicate_crl_entry")
+            crl.entries[serial] = effective
+            crl.reasons[serial] = (reason_code, invalidity)
+    if pos < len(fields):
+        ext_node = fields[pos]
+        pos += 1
+        if ext_node.cls != 2 or ext_node.tag != 0 \
+                or not ext_node.children \
+                or len(ext_node.children) != 1:
+            raise _DerError("bad_crl_extensions")
+        for ext_oid, critical, value in _extension_fields(
+                ext_node.children[0]):
+            if ext_oid == _OID_DELTA_CRL:
+                crl.delta = True
+            elif ext_oid == _OID_AKI:
+                aki = _parse_der(value)
+                _expect(aki, 16, constructed=True)
+                for item in aki.children:
+                    if item.cls == 2 and item.tag == 0:
+                        crl.aki_key_id = item.content
+            elif ext_oid == _OID_CRL_NUMBER:
+                crl.number = _int(_parse_der(value))
+                if crl.number < 0:
+                    raise _DerError("negative_crl_number")
+            elif ext_oid == _OID_ISSUING_DP:
+                idp = _parse_der(value)
+                _expect(idp, 16, constructed=True)
+                for item in idp.children:
+                    if item.cls != 2:
+                        raise _DerError("bad_issuing_dp")
+                    flag = item.content not in (b"", b"\x00")
+                    if item.tag == 1 and flag:
+                        crl.covers_ca = False
+                    elif item.tag == 2 and flag:
+                        crl.covers_user = False
+                    elif item.tag == 3:
+                        raise _DerError(
+                            "crl_partial_reasons_unsupported")
+                    elif item.tag == 4 and flag:
+                        raise _DerError("indirect_crl")
+                    elif item.tag == 5 and flag:
+                        raise _DerError(
+                            "crl_attribute_certs_only")
+            elif critical:
+                raise _DerError(
+                    "unknown_critical_crl_extension")
+    if pos != len(fields):
+        raise _DerError("bad_tbs_cert_list_tail")
+    return crl
+
+
+def _check_revocation(path, crls_b64, trust, gen_time, now):
+    """Judge supplied CRLs for path[:-1] at gen_time.
+
+    The pinned root is the operator's trust decision and
+    is not CRL-checked. Supplied evidence must cover
+    every non-root certificate or it blocks; absent
+    evidence blocks only when the operator required it.
+    Returns (findings, status, checked_as_of)."""
+    required = trust.get("rfc3161_revocation_required") \
+        if isinstance(trust, dict) else None
+    if required is not None and not isinstance(required, bool):
+        return ["external_proof_revocation_requirement_"
+                "malformed"], "invalid", None
+    if crls_b64 is None:
+        if required:
+            return ["external_proof_revocation_required_"
+                    "missing"], "unchecked", None
+        return [], "unchecked", None
+    if not isinstance(crls_b64, list) or not crls_b64 \
+            or len(crls_b64) > MAX_CRLS:
+        return ["external_proof_crl_malformed"], "invalid", None
+    findings = []
+    crls = []
+    for item in crls_b64:
+        if not isinstance(item, str):
+            findings.append("external_proof_crl_malformed")
+            continue
+        try:
+            raw = base64.b64decode(item, validate=True)
+        except (binascii.Error, ValueError):
+            findings.append("external_proof_crl_malformed")
+            continue
+        if not raw or len(raw) > MAX_CRL_BYTES:
+            findings.append("external_proof_crl_malformed")
+            continue
+        try:
+            crl = _parse_crl(raw)
+        except _DerError:
+            findings.append("external_proof_crl_malformed")
+            continue
+        if crl.delta:
+            findings.append(
+                "external_proof_crl_delta_unsupported")
+            continue
+        crls.append(crl)
+    if findings:
+        return sorted(set(findings)), "invalid", None
+    # Same issuer + CRL number, different bytes: the
+    # presenter may not choose between conflicting CRLs.
+    seen_numbers = {}
+    for crl in crls:
+        if crl.number is None:
+            continue
+        key = (crl.issuer_raw, crl.number)
+        fingerprint = hashlib.sha256(crl.tbs_raw).digest()
+        if key in seen_numbers \
+                and seen_numbers[key] != fingerprint:
+            findings.append(
+                "external_proof_crl_conflicting")
+        seen_numbers[key] = fingerprint
+    if findings:
+        return sorted(set(findings)), "invalid", None
+    from datetime import timedelta
+    checked_as_of = None
+    for index, cert in enumerate(path[:-1]):
+        issuer = path[index + 1]
+        usable = []
+        matched_issuer = False
+        for crl in crls:
+            if crl.issuer_raw != cert.issuer_raw:
+                continue
+            matched_issuer = True
+            if not _verify_with_key(
+                    issuer.key_kind, issuer.key,
+                    issuer.curve_oid, crl.sig_alg,
+                    crl.tbs_raw, crl.signature):
+                findings.append(
+                    "external_proof_crl_signature_invalid")
+                continue
+            if crl.number is None:
+                findings.append(
+                    "external_proof_crl_number_missing")
+                continue
+            if issuer.key_usage is not None:
+                usage = issuer.key_usage
+                # cRLSign is bit 6 (0x02 in first byte).
+                if len(usage) < 2 or not usage[1] & 0x02:
+                    findings.append(
+                        "external_proof_crl_issuer_key_usage_"
+                        "no_crl_sign")
+                    continue
+            ski = hashlib.sha1(_bit_string(_children(
+                _parse_der(issuer.spki_raw), 2)[1])).digest()
+            if crl.aki_key_id != ski:
+                # Absent AKI cannot bind this CRL to the
+                # exact issuer key in the validated path.
+                findings.append(
+                    "external_proof_crl_aki_mismatch")
+                continue
+            if cert.is_ca and not crl.covers_ca:
+                continue
+            if not cert.is_ca and not crl.covers_user:
+                continue
+            # Coverage: CRL current at genTime, or issued
+            # after genTime but before cert expiry (entry
+            # removal happens only after expiry, so absence
+            # still speaks for genTime). Future-dated and
+            # nextUpdate-less CRLs never cover.
+            if crl.next_update is None \
+                    or crl.next_update < gen_time \
+                    or crl.this_update < cert.not_before \
+                    or crl.this_update > cert.not_after \
+                    or crl.this_update > now + timedelta(
+                        seconds=CLOCK_SKEW_SECONDS):
+                continue
+            usable.append(crl)
+        if not matched_issuer:
+            findings.append(
+                "external_proof_crl_issuer_unmatched")
+        if not usable:
+            findings.append(
+                "external_proof_revocation_coverage_"
+                "incomplete")
+            continue
+        for crl in usable:
+            if checked_as_of is None \
+                    or crl.this_update < checked_as_of:
+                checked_as_of = crl.this_update
+            effective = crl.entries.get(cert.serial)
+            if effective is None:
+                continue
+            if effective <= gen_time:
+                findings.append(
+                    "external_proof_certificate_revoked_at_"
+                    "proven_time")
+            else:
+                reason_code, invalidity = crl.reasons.get(
+                    cert.serial, (None, None))
+                if reason_code in (1, 2) \
+                        and invalidity is None:
+                    # keyCompromise/cACompromise with no
+                    # invalidityDate: compromise may predate
+                    # genTime; revocationDate alone cannot
+                    # clear a historically valid token.
+                    findings.append(
+                        "external_proof_certificate_"
+                        "compromise_time_unknown")
+    if findings:
+        return sorted(set(findings)), "invalid", None
+    return [], "checked_supplied_crls", checked_as_of
+
+
+def _verify_rfc3161(anchor_hash, token_der, trust, now,
+                    crls_b64=None):
     findings = []
     detail = {"policy_oid": None, "gen_time": None,
-              "accuracy_seconds": None, "serial": None}
+              "accuracy_seconds": None, "serial": None,
+              "revocation_status": "unchecked",
+              "revocation_checked_as_of": None}
     pin = trust.get("rfc3161_trust_anchor_fingerprint") \
         if isinstance(trust, dict) else None
     if not isinstance(pin, str) or not _HEX64.match(pin):
@@ -1086,9 +1460,18 @@ def _verify_rfc3161(anchor_hash, token_der, trust, now):
                 sig_alg, signed_bytes, signature):
             findings.append(
                 "external_proof_token_signature_invalid")
-        _root, chain_findings = _chain_to_pin(
+        _root, chain_findings, chain_path = _chain_to_pin(
             leaf, certs, pin, gen_time)
         findings += chain_findings
+        if not chain_findings:
+            rev_findings, rev_status, rev_as_of = \
+                _check_revocation(
+                    chain_path, crls_b64, trust, gen_time, now)
+            findings += rev_findings
+            detail["revocation_status"] = rev_status
+            detail["revocation_checked_as_of"] = (
+                rev_as_of.strftime("%Y-%m-%dT%H:%M:%SZ")
+                if rev_as_of is not None else None)
     except _DerError:
         findings.append("external_proof_token_invalid")
     except (ValueError, OverflowError, RecursionError,
@@ -1144,10 +1527,160 @@ def _expected_path_len(leaf_index, tree_size):
     return length
 
 
+
+def _consistency_roots(first, second, first_hash, path):
+    """RFC 6962 section 2.1.2 verification.
+
+    Returns (computed_first, computed_second) or None.
+    ``path`` is the consistency_path node list; when
+    ``first`` is an exact power of two the first root
+    itself is prepended per the RFC."""
+    if first == 0 or first > second:
+        return None
+    nodes = list(path)
+    if first & (first - 1) == 0:
+        nodes = [first_hash] + nodes
+    if not nodes:
+        return None
+    fn = first - 1
+    sn = second - 1
+    while fn & 1:
+        fn >>= 1
+        sn >>= 1
+    fr = sr = nodes[0]
+    for node in nodes[1:]:
+        if sn == 0:
+            return None
+        if fn & 1 or fn == sn:
+            fr = hashlib.sha256(b"\x01" + node + fr).digest()
+            sr = hashlib.sha256(b"\x01" + node + sr).digest()
+            while not fn & 1 and fn != 0:
+                fn >>= 1
+                sn >>= 1
+        else:
+            sr = hashlib.sha256(b"\x01" + sr + node).digest()
+        fn >>= 1
+        sn >>= 1
+    if sn != 0:
+        return None
+    return fr, sr
+
+
+_CONSISTENCY_KEYS = {
+    "prior_tree_size", "prior_root_hash",
+    "prior_sth_timestamp_ms", "prior_sth_signature_b64",
+    "consistency_path"}
+_EMPTY_ROOT = hashlib.sha256(b"").hexdigest()
+
+
+def _check_consistency(proof, trust, tree_size, root_hex,
+                       sth_timestamp_ms, verify_sth,
+                       now_ms=None):
+    """Judge supplied consistency vs a prior signed head.
+
+    ``verify_sth(ts_ms, size, root_hex, sig_b64)`` returns
+    a finding name or None. Returns (findings, status):
+    unchecked / checked_unpinned / checked_pinned /
+    invalid. Absent evidence blocks only when the
+    operator required it or pinned a prior head."""
+    required = trust.get("transparency_consistency_required") \
+        if isinstance(trust, dict) else None
+    if required is not None and not isinstance(required, bool):
+        return ["external_proof_consistency_requirement_"
+                "malformed"], "invalid"
+    pin = trust.get("transparency_prior_sth") \
+        if isinstance(trust, dict) else None
+    if pin is not None and (
+            not isinstance(pin, dict)
+            or set(pin) != {"tree_size", "root_hash"}
+            or isinstance(pin.get("tree_size"), bool)
+            or not isinstance(pin.get("tree_size"), int)
+            or pin["tree_size"] < 0
+            or not isinstance(pin.get("root_hash"), str)
+            or not _HEX64.match(pin["root_hash"])):
+        return ["external_proof_consistency_pin_malformed"], \
+            "invalid"
+    consistency = proof.get("consistency")
+    if consistency is None:
+        if required or pin is not None:
+            return ["external_proof_consistency_required_"
+                    "missing"], "unchecked"
+        return [], "unchecked"
+    if not isinstance(consistency, dict) \
+            or set(consistency) != _CONSISTENCY_KEYS:
+        return ["external_proof_consistency_malformed"], \
+            "invalid"
+    prior_size = consistency["prior_tree_size"]
+    prior_root = consistency["prior_root_hash"]
+    prior_ts = consistency["prior_sth_timestamp_ms"]
+    path_hex = consistency["consistency_path"]
+    if isinstance(prior_size, bool) \
+            or not isinstance(prior_size, int) \
+            or prior_size < 0 or prior_size > (1 << 63) \
+            or not isinstance(prior_root, str) \
+            or not _HEX64.match(prior_root) \
+            or isinstance(prior_ts, bool) \
+            or not isinstance(prior_ts, int) or prior_ts < 0 \
+            or not isinstance(path_hex, list) \
+            or len(path_hex) > MAX_CONSISTENCY_PATH \
+            or any(not isinstance(item, str)
+                   or not _HEX64.match(item)
+                   for item in path_hex):
+        return ["external_proof_consistency_malformed"], \
+            "invalid"
+    findings = []
+    if pin is not None and (
+            pin["tree_size"] != prior_size
+            or pin["root_hash"] != prior_root):
+        findings.append(
+            "external_proof_consistency_prior_pin_mismatch")
+    if prior_size > tree_size:
+        findings.append(
+            "external_proof_consistency_prior_larger")
+    if prior_ts > sth_timestamp_ms + CLOCK_SKEW_SECONDS * 1000:
+        findings.append(
+            "external_proof_consistency_time_regression")
+    if now_ms is not None \
+            and prior_ts > now_ms + CLOCK_SKEW_SECONDS * 1000:
+        findings.append("external_proof_in_future")
+    sig_finding = verify_sth(
+        prior_ts, prior_size, prior_root,
+        consistency["prior_sth_signature_b64"])
+    if sig_finding:
+        findings.append(sig_finding)
+    path = [bytes.fromhex(item) for item in path_hex]
+    if prior_size == 0:
+        if prior_root != _EMPTY_ROOT or path:
+            findings.append(
+                "external_proof_consistency_root_mismatch")
+    elif prior_size == tree_size:
+        if prior_root != root_hex or path:
+            findings.append(
+                "external_proof_consistency_root_mismatch")
+    elif prior_size < tree_size:
+        computed = _consistency_roots(
+            prior_size, tree_size,
+            bytes.fromhex(prior_root), path)
+        if computed is None \
+                or computed[0].hex() != prior_root \
+                or computed[1].hex() != root_hex:
+            findings.append(
+                "external_proof_consistency_root_mismatch")
+    if findings:
+        return sorted(set(findings)), "invalid"
+    # Consistency with the empty tree proves nothing and
+    # never discharges the owed, pinned or not.
+    return [], ("checked_pinned"
+                if pin is not None and prior_size > 0
+                else "checked_unpinned")
+
+
 def _verify_transparency(anchor_hash, proof, trust, now):
     findings = []
     detail = {"log_id": None, "leaf_index": None,
-              "tree_size": None, "sth_time": None}
+              "tree_size": None, "sth_time": None,
+              "consistency_status": "unchecked",
+              "prior_tree_size": None}
     pin = trust.get("transparency_log_key_fingerprint") \
         if isinstance(trust, dict) else None
     spki_b64 = trust.get("transparency_log_spki_b64") \
@@ -1217,55 +1750,68 @@ def _verify_transparency(anchor_hash, proof, trust, now):
     if (sth_time - now).total_seconds() > CLOCK_SKEW_SECONDS:
         findings.append("external_proof_in_future")
     signature_b64 = proof.get("sth_signature_b64")
-    if not isinstance(signature_b64, str):
-        findings.append("external_proof_sth_signature_missing")
-        return sorted(set(findings)), detail
-    try:
-        signature = base64.b64decode(
-            signature_b64, validate=True)
-    except (binascii.Error, ValueError):
-        findings.append(
-            "external_proof_sth_signature_malformed")
-        return sorted(set(findings)), detail
-    if len(signature) > 4096:
-        findings.append(
-            "external_proof_sth_signature_malformed")
-        return sorted(set(findings)), detail
     # RFC 6962 section 3.5 signed struct: version(0),
     # signature_type tree_hash(1), timestamp, tree_size,
     # root_hash. Any other domain refuses by construction.
-    payload = b"\x00\x01" \
-        + timestamp_ms.to_bytes(8, "big") \
-        + tree_size.to_bytes(8, "big") \
-        + bytes.fromhex(root_hex)
     try:
         kind, key, curve_oid = _parse_spki(
             _parse_der(spki_der))
     except _DerError:
         findings.append("external_proof_log_key_malformed")
         return sorted(set(findings)), detail
-    if kind == "rsa":
-        verified = _rsa_verify(key, "sha256", payload,
-                               signature)
-    elif kind == "ec":
-        verified = _ecdsa_verify(
-            curve_oid, key, "sha256", payload, signature)
-    elif kind == "ed25519":
-        verified = _ed25519_verify(key, payload, signature)
-    else:
-        verified = False
-    if not verified:
-        findings.append("external_proof_sth_signature_invalid")
+
+    def verify_sth(ts_ms, size, root, sig_b64):
+        if not isinstance(sig_b64, str):
+            return "external_proof_sth_signature_missing"
+        try:
+            sig = base64.b64decode(sig_b64, validate=True)
+        except (binascii.Error, ValueError):
+            return "external_proof_sth_signature_malformed"
+        if len(sig) > 4096:
+            return "external_proof_sth_signature_malformed"
+        payload = b"\x00\x01" + ts_ms.to_bytes(8, "big") \
+            + size.to_bytes(8, "big") + bytes.fromhex(root)
+        if kind == "rsa":
+            ok = _rsa_verify(key, "sha256", payload, sig)
+        elif kind == "ec":
+            ok = _ecdsa_verify(
+                curve_oid, key, "sha256", payload, sig)
+        elif kind == "ed25519":
+            ok = _ed25519_verify(key, payload, sig)
+        else:
+            ok = False
+        return None if ok else \
+            "external_proof_sth_signature_invalid"
+
+    sig_finding = verify_sth(
+        timestamp_ms, tree_size, root_hex, signature_b64)
+    if sig_finding:
+        findings.append(sig_finding)
+    cons_findings, cons_status = _check_consistency(
+        proof, trust, tree_size, root_hex, timestamp_ms,
+        verify_sth,
+        now_ms=int(now.timestamp() * 1000))
+    findings += cons_findings
+    detail["consistency_status"] = cons_status
+    consistency = proof.get("consistency")
+    if isinstance(consistency, dict) and isinstance(
+            consistency.get("prior_tree_size"), int) \
+            and not isinstance(
+                consistency.get("prior_tree_size"), bool):
+        detail["prior_tree_size"] = \
+            consistency["prior_tree_size"]
     return sorted(set(findings)), detail
 
 
 _RFC3161_KEYS = {"schema", "kind", "anchor_hash",
                  "token_b64"} | set(_FALSE_FLAGS)
+_RFC3161_OPTIONAL = {"revocation_crls_b64"}
 _TRANSPARENCY_KEYS = {
     "schema", "kind", "anchor_hash", "log_id",
     "leaf_index", "tree_size", "inclusion_path",
     "root_hash", "sth_timestamp_ms",
     "sth_signature_b64"} | set(_FALSE_FLAGS)
+_TRANSPARENCY_OPTIONAL = {"consistency"}
 
 
 def verify_external_proof(anchor, proof, trust, *,
@@ -1281,7 +1827,12 @@ def verify_external_proof(anchor, proof, trust, *,
     ``transparency_log_key_fingerprint`` +
     ``transparency_log_spki_b64`` (pin = SHA-256 of the
     SPKI DER, the CT log_id). Without a pin the proof is
-    declared, never verified. ``proven_at`` is genTime
+    declared, never verified. Optional proof evidence:
+    ``revocation_crls_b64`` (RFC 3161) and ``consistency``
+    (transparency); optional trust requirements:
+    ``rfc3161_revocation_required``,
+    ``transparency_consistency_required`` and
+    ``transparency_prior_sth`` (pinned prior head). ``proven_at`` is genTime
     plus accuracy (RFC 3161) or the STH time
     (transparency): existence *by* that time, and the
     only time deadline consumers may trust.
@@ -1320,7 +1871,10 @@ def verify_external_proof(anchor, proof, trust, *,
     result["kind"] = kind
     expected_keys = _RFC3161_KEYS if kind == "rfc3161" \
         else _TRANSPARENCY_KEYS
-    if set(proof) != expected_keys:
+    optional_keys = _RFC3161_OPTIONAL if kind == "rfc3161" \
+        else _TRANSPARENCY_OPTIONAL
+    if not expected_keys <= set(proof) \
+            or not set(proof) <= expected_keys | optional_keys:
         findings.append("external_proof_keys_mismatch")
     for flag in _FALSE_FLAGS:
         if proof.get(flag) is not False:
@@ -1359,7 +1913,8 @@ def verify_external_proof(anchor, proof, trust, *,
             result["findings"] = findings
             return result
         proof_findings, detail = _verify_rfc3161(
-            anchor_hash, token_der, trust, now)
+            anchor_hash, token_der, trust, now,
+            crls_b64=proof.get("revocation_crls_b64"))
         findings += proof_findings
         result["policy_oid"] = detail["policy_oid"]
         result["accuracy_seconds"] = \
@@ -1378,8 +1933,15 @@ def verify_external_proof(anchor, proof, trust, *,
                     > CLOCK_SKEW_SECONDS:
                 findings.append(
                     "external_proof_before_anchored_at")
+        result["revocation_status"] = \
+            detail["revocation_status"]
+        result["revocation_checked_as_of"] = \
+            detail["revocation_checked_as_of"]
         result["owed"] = [
-            "external_proof_revocation_unchecked_owed"]
+            "external_proof_revocation_freshness_owed"
+            if detail["revocation_status"]
+            == "checked_supplied_crls"
+            else "external_proof_revocation_unchecked_owed"]
     else:
         proof_findings, detail = _verify_transparency(
             anchor_hash, proof, trust, now)
@@ -1398,8 +1960,16 @@ def verify_external_proof(anchor, proof, trust, *,
                     ).total_seconds() > CLOCK_SKEW_SECONDS:
                 findings.append(
                     "external_proof_before_anchored_at")
-        result["owed"] = [
-            "external_proof_log_consistency_owed"]
+        result["consistency_status"] = \
+            detail["consistency_status"]
+        result["prior_tree_size"] = detail["prior_tree_size"]
+        result["owed"] = {
+            "checked_pinned": [],
+            "checked_unpinned": [
+                "external_proof_log_consistency_"
+                "unpinned_owed"],
+        }.get(detail["consistency_status"],
+              ["external_proof_log_consistency_owed"])
     result["findings"] = sorted(set(findings))
     result["verified"] = not result["findings"] \
         and result["proven_at"] is not None

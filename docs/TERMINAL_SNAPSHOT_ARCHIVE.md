@@ -330,8 +330,22 @@ unpinned or invalid proof blocks by name and never
 falls back to declared match. `proven_at`
 (genTime+accuracy, or STH time) is the only trusted
 time; `anchored_at` stays self-declared. Revocation
-(RFC 3161) and tree-head consistency (transparency)
-remain owed by name. Per-role proofs thread through
+and consistency evidence ride in the proof JSON and
+are judged offline: `revocation_crls_b64` CRLs are
+checked for every non-root chain certificate at
+genTime (revoked-at-genTime, delta, wrong-signer,
+AKI/number-missing, and supplied-but-incomplete
+coverage all block by name; the operator may require
+CRLs with `rfc3161_revocation_required` in trust),
+and a `consistency` RFC 6962 proof against a prior
+signed tree head is verified for both roots (the
+operator may pin that head with
+`transparency_prior_sth` or require consistency with
+`transparency_consistency_required`). Withheld newer
+CRLs and split-view against an unpinned prior head
+remain owed by name (`..._revocation_freshness_owed`,
+`..._log_consistency_unpinned_owed`); absent evidence
+keeps the original unchecked/consistency owed. Per-role proofs thread through
 continuity/health/alert/delivery (and the retention
 audit's before/retention slots) as
 `--<role>-index-external-proof` plus one shared
