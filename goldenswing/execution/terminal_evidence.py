@@ -32,17 +32,28 @@ only when it is honestly blocked: every field problem re-derived at
 verify time must already be named in its declared findings, so
 garbage fields hiding behind unrelated findings fail named.  Live
 proof stays owed until a real snapshot producer runs against a
-demo/real terminal.  Account login and server are HMAC-bound with a
-caller-supplied identity key of at least 16 bytes (never echoed, not
+demo/real terminal.  ``terminal_snapshot.py`` is the capture
+producer (read-only, attach-only; injected fakes can only
+rehearse): a ``live_terminal`` manifest must carry its
+``producer_receipt_hash`` (bound both ways and checked pairwise by
+``terminal_snapshot.verify_pair``), so a hand-written live snapshot
+built directly here blocks as ``producer_receipt_unbound``.  That
+binding is not downstream authentication on its own -- the receipt
+hash is unkeyed, so a fabricated matching receipt+manifest pair is
+only caught when ``verify_pair`` checks the identity-key HMAC.
+Account login and server are HMAC-bound with a caller-supplied
+identity key of at least 32 bytes (never echoed, not
 dictionary-reversible without the key); a missing, empty, short, or
-wrong-typed key leaves identity unbound and blocks.  Findings never
+wrong-typed key leaves identity unbound and blocks by name.  Findings never
 echo raw snapshot values.  ``promotion_authorized`` and
 ``live_allowed`` are always False -- forecast/execution gates own
 that decision.
 
 Schema /2 embeds the sanitised book rows and ``built_at`` so counts,
-hashes, and age are bindable at verify time; /1 manifests fail named
-(schema/keys mismatch) rather than verifying on trust.
+hashes, and age are bindable at verify time, and carries
+``producer_receipt_hash``; /1 manifests fail named (schema/keys
+mismatch) rather than verifying on trust.  Books over
+``MAX_BOOK_ROWS`` block named, never truncated.
 """
 from __future__ import annotations
 
@@ -59,7 +70,8 @@ MAX_TICK_AGE_SECONDS = 900
 # A spread wider than 10% of bid is a broken/illiquid quote, not
 # terminal evidence (probe leg: bid 100 / ask 10000).
 MAX_SPREAD_FRACTION = 0.10
-MIN_IDENTITY_KEY_BYTES = 16
+MIN_IDENTITY_KEY_BYTES = 32
+MAX_BOOK_ROWS = 10_000
 _SOURCES = {"live_terminal", "fake_terminal", "rehearsal"}
 _ENVIRONMENTS = {"demo", "real", "contest"}
 _SYMBOL_FIELDS = ("digits", "point", "volume_min", "volume_max",
@@ -77,13 +89,15 @@ _TOP_KEYS = {"schema", "proof_level", "source", "captured_at",
              "symbol", "tick", "positions", "orders",
              "positions_count", "orders_count", "positions_hash",
              "orders_hash", "findings", "live_allowed",
-             "promotion_authorized", "manifest_hash"}
+             "promotion_authorized", "producer_receipt_hash",
+             "manifest_hash"}
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 # Declared build findings that explain an unbound identity at verify
 # time (the manifest carries only HMACs, never the cause).
-_IDENTITY_CAUSES = {"identity_key_missing", "identity_key_too_short",
-                    "identity_key_invalid", "account_login_missing",
+_IDENTITY_CAUSES = {"identity_key_missing", "account_login_missing",
                     "terminal_server_missing"}
+_IDENTITY_CAUSE_PREFIXES = ("identity_key_too_short",
+                            "identity_key_invalid_type")
 # Book row schema.  ticket/symbol are required; every other known
 # field is validated when present.  Unknown fields block named and
 # are dropped from the embedded sanitised rows (never echoed).
@@ -104,9 +118,38 @@ _ORDER_TYPE_NAMES = {"buy", "sell", "buy_limit", "sell_limit",
 _ROW_DROPPED = {"comment", "external_id"}
 
 
+def _safe(value, depth=0):
+    """JSON-safe form for hashing: never bare NaN/Inf, never crash.
+
+    Valid JSON values pass through unchanged (hashes of genuine
+    manifests are stable); non-finite floats, non-string dict keys,
+    exotic objects and pathological nesting become named markers so
+    a forged/garbage claim hashes to a mismatch, not a crash or a
+    bare ``NaN`` token.
+    """
+    if depth > 50:
+        return {"__too_deep__": True}
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value
+        return {"__non_finite__":
+                "nan" if math.isnan(value)
+                else "inf" if value > 0 else "-inf"}
+    if isinstance(value, dict):
+        return {(k if isinstance(k, str)
+                 else f"__key__:{type(k).__name__}"):
+                _safe(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_safe(v, depth + 1) for v in value]
+    return {"__type__": type(value).__name__}
+
+
 def _canonical(value) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=True, default=str)
+    return json.dumps(_safe(value), sort_keys=True,
+                      separators=(",", ":"), ensure_ascii=True,
+                      allow_nan=False)
 
 
 def _hash(value) -> str:
@@ -121,20 +164,27 @@ def _hash(value) -> str:
         return hashlib.sha256(b"unhashable-value").hexdigest()
 
 
-def _valid_identity_key(key):
-    """(key_bytes, finding): empty/short/wrong-typed keys refused."""
+def identity_key_bytes(key):
+    """(key_bytes, finding): validated identity key or named refusal.
+
+    ``None``/empty/whitespace-only is missing; a non-str/bytes key
+    is invalid by type (never fed to HMAC, where it crashed);
+    fewer than ``MIN_IDENTITY_KEY_BYTES`` bytes is too short to
+    bind a small-space login against dictionary reversal.
+    """
     if key is None or (isinstance(key, str) and not key.strip()) \
             or (isinstance(key, (bytes, bytearray)) and not key):
         return None, "identity_key_missing"
     if isinstance(key, str):
-        key = key.encode()
-    elif isinstance(key, bytearray):
-        key = bytes(key)
-    elif not isinstance(key, bytes):
-        return None, "identity_key_invalid"
-    if len(key) < MIN_IDENTITY_KEY_BYTES:
-        return None, "identity_key_too_short"
-    return key, None
+        raw = key.encode("utf-8")
+    elif isinstance(key, (bytes, bytearray)):
+        raw = bytes(key)
+    else:
+        return None, f"identity_key_invalid_type:{type(key).__name__}"
+    if len(raw) < MIN_IDENTITY_KEY_BYTES:
+        return None, (f"identity_key_too_short:{len(raw)}"
+                      f"<{MIN_IDENTITY_KEY_BYTES}")
+    return raw, None
 
 
 def _identity_hmac(key_bytes, label, value):
@@ -310,6 +360,8 @@ def _row_field_valid(label, field, value) -> bool:
 def _book_findings(label, rows) -> list[str]:
     if not isinstance(rows, list):
         return [f"{label}_not_list"]
+    if len(rows) > MAX_BOOK_ROWS:
+        return [f"{label}_oversized:{len(rows)}>{MAX_BOOK_ROWS}"]
     findings = []
     seen_tickets = set()
     duplicate = False
@@ -374,8 +426,16 @@ def _sanitise_row(label, row) -> dict:
     return clean
 
 
-def build_manifest(snapshot, *, now=None, identity_key=None) -> dict:
-    """Classify + checksum-bind one captured terminal snapshot."""
+def build_manifest(snapshot, *, now=None, identity_key=None,
+                   producer_receipt_hash=None) -> dict:
+    """Classify + checksum-bind one captured terminal snapshot.
+
+    ``producer_receipt_hash`` is the capturing producer's receipt
+    hash (see ``terminal_snapshot.produce_manifest``); a
+    live-terminal source without a well-formed one blocks as
+    ``producer_receipt_unbound`` -- live proof is never minted
+    from a hand-written snapshot alone.
+    """
     findings: list[str] = []
     if not isinstance(snapshot, dict):
         snapshot = {}
@@ -388,6 +448,12 @@ def build_manifest(snapshot, *, now=None, identity_key=None) -> dict:
     if not isinstance(source, str) or source not in _SOURCES:
         findings.append("source_unknown")
         source = None
+    receipt_hash_valid = isinstance(producer_receipt_hash, str) \
+        and bool(_HEX64.match(producer_receipt_hash))
+    if producer_receipt_hash is not None and not receipt_hash_valid:
+        findings.append("producer_receipt_hash_invalid")
+    if source == "live_terminal" and not receipt_hash_valid:
+        findings.append("producer_receipt_unbound")
     captured = _parse_time(snapshot.get("captured_at"))
     age = None
     if captured is None:
@@ -435,7 +501,7 @@ def build_manifest(snapshot, *, now=None, identity_key=None) -> dict:
             or not re.fullmatch(r"[A-Z]{3}", currency or ""):
         findings.append("account_currency_missing")
         currency = None
-    key_bytes, key_finding = _valid_identity_key(identity_key)
+    key_bytes, key_finding = identity_key_bytes(identity_key)
     if key_finding:
         findings.append(key_finding)
 
@@ -522,6 +588,8 @@ def build_manifest(snapshot, *, now=None, identity_key=None) -> dict:
         "findings": findings,
         "live_allowed": False,
         "promotion_authorized": False,
+        "producer_receipt_hash":
+            producer_receipt_hash if receipt_hash_valid else None,
     }
     body["manifest_hash"] = _hash(body)
     return body
@@ -534,7 +602,8 @@ def _covered(finding, declared) -> bool:
         return True
     if finding in ("login_identity_unbound",
                    "server_identity_unbound"):
-        return bool(declared & _IDENTITY_CAUSES)
+        return bool(declared & _IDENTITY_CAUSES) or any(
+            f.startswith(_IDENTITY_CAUSE_PREFIXES) for f in declared)
     if finding.startswith("symbol_"):
         return "symbol_not_object" in declared
     if finding.startswith("tick_"):
@@ -599,6 +668,20 @@ def verify_manifest(manifest, *, now=None) -> dict:
     if proof == "rehearsal" \
             and source not in ("fake_terminal", "rehearsal"):
         findings.append("rehearsal_proof_from_non_fake_source")
+    receipt_hash = manifest.get("producer_receipt_hash")
+    receipt_hash_valid = isinstance(receipt_hash, str) \
+        and bool(_HEX64.match(receipt_hash))
+    if receipt_hash is not None and not receipt_hash_valid:
+        field.append("producer_receipt_hash_invalid")
+    if source == "live_terminal" and not receipt_hash_valid:
+        # A live claim with no capturing-producer receipt bound in
+        # is hand-written, however consistent its checksum.  As a
+        # declared finding it honestly blocks; as live proof it is
+        # structural and never coverable.
+        if proof == "live_terminal":
+            findings.append("producer_receipt_unbound")
+        else:
+            field.append("producer_receipt_unbound")
 
     captured = _parse_time(manifest.get("captured_at")) \
         if isinstance(manifest.get("captured_at"), str) else None
@@ -701,7 +784,8 @@ def verify_manifest(manifest, *, now=None) -> dict:
         rows = manifest.get(label)
         field += _book_findings(label, rows)
         count = manifest.get(f"{label}_count")
-        if _int(count) is None or count < 0:
+        if _int(count) is None or count < 0 \
+                or count > MAX_BOOK_ROWS:
             field.append(f"{label}_count_invalid")
         elif isinstance(rows, list) and count != len(rows):
             field.append(f"{label}_count_inconsistent")

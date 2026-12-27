@@ -1,0 +1,573 @@
+"""Live terminal snapshot producer: read-only capture, honest proof.
+
+PR #9 built the terminal-evidence *manifest* but nothing captured a
+snapshot from a real terminal, so ``live_terminal`` was reachable by
+hand-writing JSON.  This producer is the capture half:
+
+- It talks to the official ``MetaTrader5`` package only through
+  read-only calls: ``initialize`` (attach to the already logged-in
+  terminal; this module never takes or sends login/password),
+  ``terminal_info``, ``account_info``, ``symbol_info``,
+  ``symbol_info_tick``, ``positions_get``, ``orders_get``,
+  ``last_error``, and ``shutdown`` iff it initialized.  It never
+  calls ``order_send``/``order_check`` or any trade function; the
+  receipt lists every call made so a reviewer can audit that.
+- Source labelling is derived, not caller-claimed: importing the
+  real ``MetaTrader5`` package here yields ``live_terminal``; an
+  injected module/object (tests, rehearsal fakes) yields
+  ``fake_terminal`` and can therefore only ever produce a
+  ``rehearsal`` manifest.  Asking for a live source from an injected
+  object is refused named.  Honesty bound: a fake module that
+  spoofs ``__name__ == "MetaTrader5"`` and is passed in explicitly
+  is still labelled fake -- only this module's own import counts --
+  but nothing here can prove the terminal on the other end is a
+  broker's rather than a local simulator; that remains host proof.
+- Account environment is derived from ``account_info.trade_mode``
+  (0 demo / 1 contest / 2 real); an unknown value blocks named,
+  never defaults to demo.
+- MT5 tick times are broker-server wall time encoded as epoch.
+  The caller declares ``server_utc_offset_seconds`` (named in the
+  receipt); the tick is converted with exactly that offset, so a
+  wrong offset blocks as tick stale/future instead of passing.
+- Raw login/server live only in the in-memory snapshot (and an
+  explicitly requested snapshot file).  The manifest HMAC-binds
+  them; the receipt carries hashes and counts only.
+- Every failure (package missing, initialize refused, a call
+  returning None or raising, a struct field whose property raises,
+  disconnected terminal, oversized book, a symbol spec for the
+  wrong symbol) is a named producer finding and the manifest
+  blocks.  Capture is total: it does not crash on hostile terminal
+  objects.  Nothing is defaulted, clamped, or silently truncated;
+  the book cap is enforced while iterating, never after
+  materializing an unbounded book.
+- ``terminal_path`` is passed to ``initialize(path=...)``, which
+  launches/executes that pinned binary.  Pin only a trusted MT5
+  terminal executable; the receipt records that a path was pinned
+  (never the path itself).
+- Receipt and manifest are bound both ways by
+  ``produce_manifest``: the manifest carries
+  ``producer_receipt_hash`` and the receipt carries the final
+  ``manifest_hash`` plus a binding hash, and -- when the identity
+  key is valid -- an HMAC over the pair.  ``verify_pair`` checks
+  the pair; without the identity key that is consistency, not
+  authentication, and it says so (``authenticated`` is False).
+
+``live_allowed``/``promotion_authorized`` stay False: capturing a
+terminal snapshot is evidence, not permission to trade.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import math
+import re
+from datetime import datetime, timedelta, timezone
+
+from goldenswing.execution.terminal_evidence import (
+    _hash, build_manifest, identity_key_bytes, verify_manifest)
+
+SCHEMA = "goldenswing-terminal-snapshot-producer/1"
+MAX_BOOK_ROWS = 10_000
+MAX_OFFSET_SECONDS = 14 * 3600
+_TRADE_MODE_ENV = {0: "demo", 1: "contest", 2: "real"}
+_SYMBOL_FIELDS = ("digits", "point", "volume_min", "volume_max",
+                  "volume_step", "trade_mode", "filling_mode",
+                  "trade_stops_level", "trade_freeze_level")
+_POSITION_FIELDS = ("ticket", "symbol", "type", "volume",
+                    "price_open", "sl", "tp", "magic")
+_ORDER_FIELDS = ("ticket", "symbol", "type", "volume_initial",
+                 "price_open", "sl", "tp", "magic")
+_READ_ONLY_CALLS = {"initialize", "shutdown", "terminal_info",
+                    "account_info", "symbol_info", "symbol_select",
+                    "symbol_info_tick", "positions_get",
+                    "orders_get", "last_error"}
+
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+# Receipt fields filled in after the manifest exists; the receipt
+# hash binds the core receipt without them (no circular hash).
+_RECEIPT_BINDING_KEYS = ("manifest_hash", "manifest_binding_hash",
+                         "receipt_binding_hmac")
+
+
+def _receipt_hash(receipt) -> str:
+    core = {k: v for k, v in receipt.items()
+            if k not in _RECEIPT_BINDING_KEYS and k != "receipt_hash"}
+    return _hash(core)
+
+
+def _field(struct, name, cap=None, label="field"):
+    """Struct field read that cannot crash capture.
+
+    A raising property (or a hostile dict subclass) is a named
+    producer finding and reads as missing, never a traceback.
+    """
+    if struct is None:
+        return None
+    try:
+        if isinstance(struct, dict):
+            return struct.get(name)
+        return getattr(struct, name, None)
+    except Exception as exc:  # noqa: BLE001 - capture is total
+        if cap is not None:
+            cap.findings.append(
+                f"{label}_field_raised:{name}:{type(exc).__name__}")
+        return None
+
+
+def _json_number(value):
+    """Finite int/float or None (bool is not a measurement)."""
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _json_str(value):
+    return value if isinstance(value, str) else None
+
+
+def _json_int(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _strict_bool(value):
+    return value if isinstance(value, bool) else None
+
+
+class _Capture:
+    """One capture attempt: records calls, findings, never raises."""
+
+    def __init__(self, mt5):
+        self.mt5 = mt5
+        self.calls: list[str] = []
+        self.findings: list[str] = []
+
+    def call(self, name, *args, **kwargs):
+        assert name in _READ_ONLY_CALLS, name
+        self.calls.append(name)
+        try:
+            fn = getattr(self.mt5, name, None)
+        except Exception as exc:  # noqa: BLE001 - raising attr
+            self.findings.append(
+                f"mt5_call_raised:{name}:{type(exc).__name__}")
+            return None
+        if not callable(fn):
+            self.findings.append(f"mt5_call_missing:{name}")
+            return None
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - capture is total
+            self.findings.append(
+                f"mt5_call_raised:{name}:{type(exc).__name__}")
+            return None
+
+    def last_error(self):
+        err = self.call("last_error")
+        if isinstance(err, (tuple, list)) and err:
+            try:
+                return str(err[0])[:64]
+            except Exception:  # noqa: BLE001 - lying __str__
+                return type(err[0]).__name__
+        return None
+
+
+def _book_rows(cap, label, raw, fields):
+    """Book rows under the cap, enforced while iterating.
+
+    A sized book over the cap is refused from its length alone; an
+    unsized iterable is consumed at most ``MAX_BOOK_ROWS + 1``
+    items, never materialized whole first.  Non-finite or
+    non-primitive values are sanitized to ``None`` with a named
+    finding (the manifest then blocks on the missing value), so
+    the snapshot is always strict-JSON safe -- no bare ``NaN``.
+    """
+    if raw is None:
+        cap.findings.append(f"{label}_unavailable:"
+                            f"{cap.last_error() or 'none'}")
+        return []
+    if isinstance(raw, (str, bytes, dict)):
+        cap.findings.append(f"{label}_not_iterable")
+        return []
+    try:
+        sized = len(raw)
+    except Exception:  # noqa: BLE001 - unsized or hostile __len__
+        sized = None
+    if sized is not None and sized > MAX_BOOK_ROWS:
+        cap.findings.append(
+            f"{label}_oversized:{sized}>{MAX_BOOK_ROWS}")
+        return []
+    rows = []
+    try:
+        for index, row in enumerate(raw):
+            if index >= MAX_BOOK_ROWS:
+                cap.findings.append(
+                    f"{label}_oversized:>{MAX_BOOK_ROWS}")
+                return []
+            clean = {}
+            for field in fields:
+                value = _field(row, field, cap, label)
+                if field == "symbol":
+                    clean[field] = _json_str(value)
+                elif field in ("ticket", "type", "magic"):
+                    clean[field] = _json_int(value)
+                else:
+                    clean[field] = _json_number(value)
+                    if value is not None and clean[field] is None:
+                        cap.findings.append(
+                            f"{label}_{field}_non_finite:{index}")
+            rows.append(clean)
+    except Exception as exc:  # noqa: BLE001 - capture is total
+        cap.findings.append(
+            f"{label}_iteration_raised:{type(exc).__name__}")
+        return []
+    return rows
+
+
+def capture_snapshot(mt5=None, *, symbol, now=None, initialize=False,
+                     terminal_path=None, select_symbol=False,
+                     server_utc_offset_seconds=0):
+    """Capture one snapshot.  Returns (snapshot, producer_receipt).
+
+    ``mt5=None`` imports the real MetaTrader5 package (live source);
+    an injected object is always a fake/rehearsal source.
+    ``initialize=True`` attaches to the already logged-in terminal;
+    no credentials are accepted anywhere in this module.
+    ``terminal_path`` pins ``initialize(path=...)``, which
+    launches/executes that binary -- pin only a trusted MT5
+    terminal executable (a ``.exe`` path is required).  It is
+    named in the receipt as pinned, never echoed.
+    ``select_symbol=True`` is the one opt-in terminal-state touch
+    (MarketWatch add); a successful select is recorded in the
+    receipt (``select_symbol_used``) and can still succeed -- only
+    a refused select or a still-missing symbol blocks.
+    """
+    now = now or datetime.now(timezone.utc)
+    if not isinstance(now, datetime) or now.tzinfo is None:
+        raise ValueError("now must be a timezone-aware datetime")
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError("symbol must be a non-empty string")
+    symbol = symbol.strip()
+    if not isinstance(initialize, bool) \
+            or not isinstance(select_symbol, bool):
+        raise ValueError("initialize/select_symbol must be bool")
+    if terminal_path is not None and (
+            not isinstance(terminal_path, str)
+            or not terminal_path.strip()
+            or not terminal_path.strip().lower().endswith(".exe")):
+        raise ValueError(
+            "terminal_path must pin a trusted MT5 terminal .exe; "
+            "initialize(path=...) launches/executes that binary")
+    if isinstance(server_utc_offset_seconds, bool) \
+            or not isinstance(server_utc_offset_seconds, int) \
+            or abs(server_utc_offset_seconds) > MAX_OFFSET_SECONDS:
+        raise ValueError("server_utc_offset_seconds must be an int "
+                         f"within +/-{MAX_OFFSET_SECONDS}")
+
+    findings: list[str] = []
+    if mt5 is None:
+        source = "live_terminal"
+        try:
+            import MetaTrader5 as mt5  # noqa: N813 - package name
+        except Exception as exc:  # noqa: BLE001 - named, blocked
+            findings.append(
+                f"mt5_package_unavailable:{type(exc).__name__}")
+            mt5 = None
+    else:
+        source = "fake_terminal"
+
+    snapshot = {"source": source, "captured_at": now.isoformat(),
+                "terminal": {}, "account": {}, "symbol": {},
+                "tick": {}, "positions": [], "orders": []}
+    cap = _Capture(mt5) if mt5 is not None else None
+    initialized_here = False
+    select_symbol_used = False
+    if cap is not None:
+        try:
+            if initialize:
+                kwargs = {}
+                if terminal_path:
+                    kwargs["path"] = terminal_path
+                started = cap.call("initialize", **kwargs)
+                if started is True:
+                    initialized_here = True
+                else:
+                    cap.findings.append(
+                        "mt5_initialize_refused:"
+                        f"{cap.last_error() or 'not_true'}")
+            terminal = cap.call("terminal_info")
+            if terminal is None:
+                cap.findings.append("terminal_info_unavailable")
+            account = cap.call("account_info")
+            if account is None:
+                cap.findings.append("account_info_unavailable")
+            symbol_info = cap.call("symbol_info", symbol)
+            if symbol_info is None and select_symbol:
+                select_symbol_used = True
+                if cap.call("symbol_select", symbol, True) is True:
+                    symbol_info = cap.call("symbol_info", symbol)
+                else:
+                    cap.findings.append(
+                        "symbol_select_refused:"
+                        f"{cap.last_error() or 'not_true'}")
+            if symbol_info is None:
+                cap.findings.append("symbol_info_unavailable:"
+                                    f"{cap.last_error() or 'none'}")
+            else:
+                spec_name = _field(symbol_info, "name", cap, "symbol")
+                if not isinstance(spec_name, str) \
+                        or not spec_name.strip():
+                    cap.findings.append("symbol_name_missing")
+                elif spec_name.strip() != symbol:
+                    # A spec for another symbol (XAUUSD asked,
+                    # EURUSD returned) is not this symbol's spec.
+                    cap.findings.append(
+                        f"symbol_name_mismatch:{symbol}"
+                        f"!={spec_name.strip()[:32]}")
+            tick = cap.call("symbol_info_tick", symbol)
+            if tick is None:
+                cap.findings.append("symbol_info_tick_unavailable")
+            positions = _book_rows(cap, "positions",
+                                   cap.call("positions_get"),
+                                   _POSITION_FIELDS)
+            orders = _book_rows(cap, "orders",
+                                cap.call("orders_get"),
+                                _ORDER_FIELDS)
+
+            trade_mode = _field(account, "trade_mode", cap, "account")
+            environment = _TRADE_MODE_ENV.get(trade_mode) \
+                if isinstance(trade_mode, int) \
+                and not isinstance(trade_mode, bool) else None
+            if account is not None and environment is None:
+                cap.findings.append(
+                    "account_trade_mode_unknown:"
+                    f"{trade_mode if isinstance(trade_mode, int) else type(trade_mode).__name__}")
+            login = _field(account, "login", cap, "account")
+            snapshot["terminal"] = {
+                "connected": _strict_bool(
+                    _field(terminal, "connected", cap,
+                           "terminal")) is True,
+                "build": _json_int(
+                    _field(terminal, "build", cap, "terminal")),
+                "server": _json_str(
+                    _field(account, "server", cap, "account")),
+            }
+            snapshot["account"] = {
+                "environment": environment,
+                "login": login if isinstance(login, (int, str))
+                and not isinstance(login, bool) else None,
+                "balance": _json_number(
+                    _field(account, "balance", cap, "account")),
+                "equity": _json_number(
+                    _field(account, "equity", cap, "account")),
+                "margin_free": _json_number(
+                    _field(account, "margin_free", cap, "account")),
+                "currency": _json_str(
+                    _field(account, "currency", cap, "account")),
+            }
+            spec_name = _field(symbol_info, "name", cap, "symbol")
+            snapshot["symbol"] = {
+                "name": spec_name.strip()
+                if isinstance(spec_name, str) and spec_name.strip()
+                else symbol}
+            for field in _SYMBOL_FIELDS:
+                snapshot["symbol"][field] = _json_number(
+                    _field(symbol_info, field, cap, "symbol"))
+            tick_time = _field(tick, "time", cap, "tick")
+            tick_iso = None
+            if isinstance(tick_time, (int, float)) \
+                    and not isinstance(tick_time, bool):
+                try:
+                    epoch = float(tick_time)
+                    if not math.isfinite(epoch):
+                        raise ValueError("non-finite tick time")
+                    tick_iso = (datetime.fromtimestamp(
+                        epoch, tz=timezone.utc)
+                        - timedelta(
+                            seconds=server_utc_offset_seconds)
+                    ).isoformat()
+                except (OverflowError, OSError, ValueError):
+                    cap.findings.append("tick_time_unconvertible")
+            snapshot["tick"] = {
+                "bid": _json_number(_field(tick, "bid", cap, "tick")),
+                "ask": _json_number(_field(tick, "ask", cap, "tick")),
+                "time": tick_iso}
+            snapshot["positions"] = positions
+            snapshot["orders"] = orders
+        finally:
+            if initialized_here:
+                cap.call("shutdown")
+
+    findings += cap.findings if cap is not None else []
+    receipt = {
+        "schema": SCHEMA,
+        "source": source,
+        "symbol": symbol,
+        "captured_at": now.isoformat(),
+        "server_utc_offset_seconds": server_utc_offset_seconds,
+        "initialize_requested": initialize is True,
+        "initialized_here": initialized_here,
+        "terminal_path_pinned": terminal_path is not None,
+        "select_symbol_requested": select_symbol is True,
+        "select_symbol_used": select_symbol_used,
+        "calls_made": list(cap.calls) if cap is not None else [],
+        "read_only": True,
+        "trade_calls_made": 0,
+        "producer_findings": sorted(set(findings)),
+        "positions_count": len(snapshot["positions"]),
+        "orders_count": len(snapshot["orders"]),
+        "snapshot_hash": _hash(snapshot),
+        "live_allowed": False,
+        "promotion_authorized": False,
+        # Filled by produce_manifest once the manifest exists;
+        # excluded from receipt_hash (see _receipt_hash).
+        "manifest_hash": None,
+        "manifest_binding_hash": None,
+        "receipt_binding_hmac": None,
+    }
+    receipt["receipt_hash"] = _receipt_hash(receipt)
+    return snapshot, receipt
+
+
+def produce_manifest(mt5=None, *, symbol, identity_key=None, now=None,
+                     **capture_kwargs):
+    """Capture + manifest + verify, bound into one result.
+
+    A manifest only earns ``live_terminal``/``rehearsal`` when the
+    producer itself had zero findings *and* the manifest builder
+    found none; producer findings force ``blocked`` by name even if
+    the partial snapshot happened to look complete.
+    """
+    now = now or datetime.now(timezone.utc)
+    snapshot, receipt = capture_snapshot(
+        mt5, symbol=symbol, now=now, **capture_kwargs)
+    manifest = build_manifest(
+        snapshot, now=now, identity_key=identity_key,
+        producer_receipt_hash=receipt["receipt_hash"])
+    if receipt["producer_findings"] \
+            and manifest["proof_level"] != "blocked":
+        manifest = dict(manifest)
+        manifest["findings"] = sorted(set(
+            manifest["findings"]
+            + [f"producer:{f}"
+               for f in receipt["producer_findings"]]))
+        manifest["proof_level"] = "blocked"
+        body = {k: v for k, v in manifest.items()
+                if k != "manifest_hash"}
+        manifest["manifest_hash"] = _hash(body)
+    # Bind the receipt to the final manifest (both directions:
+    # manifest -> producer_receipt_hash above, receipt ->
+    # manifest_hash here), with an identity-key HMAC over the pair
+    # when the key is valid.
+    receipt = dict(receipt)
+    receipt["manifest_hash"] = manifest["manifest_hash"]
+    receipt["manifest_binding_hash"] = _hash({
+        "receipt_hash": receipt["receipt_hash"],
+        "manifest_hash": manifest["manifest_hash"]})
+    key_bytes, _key_finding = identity_key_bytes(identity_key)
+    receipt["receipt_binding_hmac"] = hmac.new(
+        key_bytes,
+        f"receipt:{receipt['receipt_hash']}"
+        f":{manifest['manifest_hash']}".encode(),
+        hashlib.sha256).hexdigest() if key_bytes is not None else None
+    verification = verify_manifest(manifest, now=now)
+    pair = verify_pair(receipt, manifest,
+                       identity_key=identity_key, now=now)
+    return {"snapshot": snapshot, "receipt": receipt,
+            "manifest": manifest, "verification": verification,
+            "pair_verification": pair}
+
+
+def verify_pair(receipt, manifest, *, identity_key=None,
+                now=None) -> dict:
+    """Check a producer receipt + manifest as one bound pair.
+
+    Cross-checks both hash directions, source/symbol/capture time/
+    book counts, read-only calls, and producer findings against
+    the proof level, on top of ``verify_manifest``.  With a valid
+    ``identity_key`` the receipt binding HMAC is checked and
+    ``authenticated`` is True; without one this is consistency
+    only -- a fabricated matching pair is not caught -- and
+    ``authenticated`` says False.
+    """
+    findings: list[str] = []
+    if not isinstance(receipt, dict):
+        return {"ok": False, "findings": ["receipt_not_object"],
+                "authenticated": False, "proof_level": None}
+    if not isinstance(manifest, dict):
+        return {"ok": False, "findings": ["manifest_not_object"],
+                "authenticated": False, "proof_level": None}
+    if receipt.get("schema") != SCHEMA:
+        findings.append("receipt_schema_mismatch")
+    if receipt.get("live_allowed") is not False \
+            or receipt.get("promotion_authorized") is not False:
+        findings.append("receipt_live_or_promotion_claimed")
+    if receipt.get("read_only") is not True \
+            or receipt.get("trade_calls_made") != 0:
+        findings.append("receipt_not_read_only")
+    calls = receipt.get("calls_made")
+    if not isinstance(calls, list) or not all(
+            isinstance(c, str) and c in _READ_ONLY_CALLS
+            for c in calls):
+        findings.append("receipt_calls_not_read_only")
+    receipt_hash = receipt.get("receipt_hash")
+    if not isinstance(receipt_hash, str) \
+            or not _HEX64.match(receipt_hash) \
+            or receipt_hash != _receipt_hash(receipt):
+        findings.append("receipt_hash_mismatch")
+    if manifest.get("producer_receipt_hash") != receipt_hash:
+        findings.append("manifest_receipt_unbound")
+    manifest_hash = manifest.get("manifest_hash")
+    if receipt.get("manifest_hash") != manifest_hash:
+        findings.append("receipt_manifest_unbound")
+    elif receipt.get("manifest_binding_hash") != _hash({
+            "receipt_hash": receipt_hash,
+            "manifest_hash": manifest_hash}):
+        findings.append("manifest_binding_hash_mismatch")
+    if receipt.get("source") != manifest.get("source"):
+        findings.append("receipt_source_mismatch")
+    symbol = manifest.get("symbol")
+    symbol_name = symbol.get("name") if isinstance(symbol, dict) \
+        else None
+    if receipt.get("symbol") != symbol_name:
+        findings.append("receipt_symbol_mismatch")
+    if receipt.get("captured_at") != manifest.get("captured_at"):
+        findings.append("receipt_captured_at_mismatch")
+    for label in ("positions", "orders"):
+        if receipt.get(f"{label}_count") != manifest.get(
+                f"{label}_count"):
+            findings.append(f"receipt_{label}_count_mismatch")
+    producer_findings = receipt.get("producer_findings")
+    if not isinstance(producer_findings, list) or not all(
+            isinstance(f, str) for f in producer_findings):
+        findings.append("receipt_producer_findings_malformed")
+        producer_findings = []
+    proof = manifest.get("proof_level")
+    if proof in ("live_terminal", "rehearsal") \
+            and producer_findings:
+        findings.append("proof_with_producer_findings")
+    verification = verify_manifest(manifest, now=now)
+    findings += [f"manifest:{f}" for f in verification["findings"]]
+    authenticated = False
+    if identity_key is not None:
+        key_bytes, key_finding = identity_key_bytes(identity_key)
+        if key_finding is not None:
+            findings.append(key_finding)
+        else:
+            expected = hmac.new(
+                key_bytes,
+                f"receipt:{receipt_hash}:{manifest_hash}".encode(),
+                hashlib.sha256).hexdigest()
+            claimed = receipt.get("receipt_binding_hmac")
+            if isinstance(claimed, str) and hmac.compare_digest(
+                    claimed, expected):
+                authenticated = True
+            else:
+                findings.append("receipt_binding_hmac_mismatch")
+    findings = sorted(set(findings))
+    return {"ok": not findings, "findings": findings,
+            "authenticated": authenticated, "proof_level": proof}

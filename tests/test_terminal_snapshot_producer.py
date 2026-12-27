@@ -1,0 +1,523 @@
+"""Producer proof: injected fake can only rehearse, never go live."""
+import copy
+import importlib.util
+import json
+import math
+import os
+import stat
+from collections import namedtuple
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from goldenswing.execution import terminal_evidence
+from goldenswing.execution.terminal_snapshot import (
+    capture_snapshot, produce_manifest, verify_pair)
+
+ROOT = Path(__file__).resolve().parent.parent
+
+NOW = datetime(2026, 12, 26, 5, 0, tzinfo=timezone.utc)
+KEY = "test-identity-key-0123456789abcdef"  # >= 32 bytes
+
+Terminal = namedtuple("Terminal", "connected build")
+Account = namedtuple(
+    "Account",
+    "login server balance equity margin_free currency trade_mode")
+Symbol = namedtuple(
+    "Symbol",
+    "name digits point volume_min volume_max volume_step "
+    "trade_mode filling_mode trade_stops_level trade_freeze_level")
+Tick = namedtuple("Tick", "bid ask time")
+Position = namedtuple(
+    "Position", "ticket symbol type volume price_open sl tp magic")
+
+
+class FakeMT5:
+    __name__ = "MetaTrader5"  # spoof attempt: still fake
+
+    def __init__(self, **over):
+        self.calls = []
+        self.terminal = over.get("terminal", Terminal(True, 4755))
+        self.account = over.get("account", Account(
+            123456, "Broker-Demo", 10000.0, 10010.0, 9990.0,
+            "USD", 0))
+        self.symbol = over.get(
+            "symbol", Symbol("XAUUSD", 2, 0.01, 0.01, 50.0, 0.01,
+                             4, 2, 0, 0))
+        self.tick = over.get(
+            "tick", Tick(2650.10, 2650.40, NOW.timestamp() - 30))
+        self.positions = over.get("positions", (
+            Position(11, "XAUUSD", 0, 0.01, 2640.0, 0.0, 0.0, 7),))
+        self.orders = over.get("orders", ())
+        self.init_ok = over.get("init_ok", True)
+        self.raise_on = over.get("raise_on")
+
+    def _hit(self, name, value):
+        self.calls.append(name)
+        if self.raise_on == name:
+            raise RuntimeError("boom")
+        return value
+
+    def initialize(self, **kw):
+        return self._hit("initialize", self.init_ok)
+
+    def shutdown(self):
+        return self._hit("shutdown", None)
+
+    def terminal_info(self):
+        return self._hit("terminal_info", self.terminal)
+
+    def account_info(self):
+        return self._hit("account_info", self.account)
+
+    def symbol_info(self, symbol):
+        return self._hit("symbol_info", self.symbol)
+
+    def symbol_select(self, symbol, enable):
+        return self._hit("symbol_select", True)
+
+    def symbol_info_tick(self, symbol):
+        return self._hit("symbol_info_tick", self.tick)
+
+    def positions_get(self):
+        return self._hit("positions_get", self.positions)
+
+    def orders_get(self):
+        return self._hit("orders_get", self.orders)
+
+    def last_error(self):
+        return self._hit("last_error", (1, "ok"))
+
+    def order_send(self, request):  # must never be called
+        raise AssertionError("trade call from snapshot producer")
+
+
+def produce(fake=None, **kw):
+    return produce_manifest(fake or FakeMT5(), symbol="XAUUSD",
+                            identity_key=KEY, now=NOW, **kw)
+
+
+def test_injected_fake_only_rehearses_even_spoofing_name():
+    result = produce()
+    assert result["receipt"]["source"] == "fake_terminal"
+    assert result["manifest"]["proof_level"] == "rehearsal"
+    assert result["verification"]["ok"] is True
+    assert result["manifest"]["live_allowed"] is False
+    assert result["manifest"]["promotion_authorized"] is False
+    assert result["receipt"]["trade_calls_made"] == 0
+    assert "order_send" not in result["receipt"]["calls_made"]
+
+
+def test_receipt_and_manifest_never_echo_login_or_server():
+    result = produce()
+    blob = repr(result["receipt"]) + repr(result["manifest"])
+    assert "123456" not in blob
+    assert "Broker-Demo" not in blob
+
+
+def test_environment_derived_from_trade_mode():
+    for mode, env in ((0, "demo"), (1, "contest"), (2, "real")):
+        fake = FakeMT5(account=Account(
+            1, "S", 1.0, 1.0, 1.0, "USD", mode))
+        result = produce(fake)
+        assert result["manifest"]["account"]["environment"] == env
+        assert result["manifest"]["proof_level"] == "rehearsal"
+
+
+def test_unknown_trade_mode_blocks_named():
+    fake = FakeMT5(account=Account(1, "S", 1.0, 1.0, 1.0, "USD", 9))
+    result = produce(fake)
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert any("account_trade_mode_unknown" in f
+               for f in result["receipt"]["producer_findings"])
+
+
+def test_disconnected_terminal_blocks():
+    result = produce(FakeMT5(terminal=Terminal(False, 4755)))
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert "terminal_not_connected" in result["manifest"]["findings"]
+
+
+def test_initialize_pairing_and_refusal():
+    fake = FakeMT5()
+    result = produce(fake, initialize=True)
+    assert result["receipt"]["initialized_here"] is True
+    assert fake.calls[0] == "initialize"
+    assert fake.calls[-1] == "shutdown"
+
+    fake = FakeMT5(init_ok=False)
+    result = produce(fake, initialize=True)
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert "shutdown" not in fake.calls
+    assert any("mt5_initialize_refused" in f
+               for f in result["receipt"]["producer_findings"])
+
+
+def test_no_initialize_no_shutdown():
+    fake = FakeMT5()
+    produce(fake)
+    assert "initialize" not in fake.calls
+    assert "shutdown" not in fake.calls
+
+
+def test_tick_server_offset_conversion():
+    # Broker server UTC+2: tick epoch is wall time, 2h ahead of UTC.
+    tick = Tick(2650.10, 2650.40, NOW.timestamp() - 30 + 7200)
+    ok = produce(FakeMT5(tick=tick), server_utc_offset_seconds=7200)
+    assert ok["manifest"]["proof_level"] == "rehearsal"
+    wrong = produce(FakeMT5(tick=tick))
+    assert wrong["manifest"]["proof_level"] == "blocked"
+    assert any("tick_time_in_future" in f
+               for f in wrong["manifest"]["findings"])
+
+
+def test_stale_tick_blocks():
+    tick = Tick(2650.10, 2650.40, NOW.timestamp() - 7200)
+    result = produce(FakeMT5(tick=tick))
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert any(f.startswith("tick_stale")
+               for f in result["manifest"]["findings"])
+
+
+def test_missing_symbol_and_select_opt_in():
+    result = produce(FakeMT5(symbol=None))
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert any("symbol_info_unavailable" in f
+               for f in result["receipt"]["producer_findings"])
+    assert "symbol_select" not in result["receipt"]["calls_made"]
+
+
+def test_raising_call_named_not_crash():
+    result = produce(FakeMT5(raise_on="account_info"))
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert any("mt5_call_raised:account_info" in f
+               for f in result["receipt"]["producer_findings"])
+
+
+def test_oversized_book_refused_not_truncated():
+    rows = tuple(Position(i + 1, "XAUUSD", 0, 0.01, 1.0, 0, 0, 0)
+                 for i in range(10_001))
+    result = produce(FakeMT5(positions=rows))
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert any("positions_oversized" in f
+               for f in result["receipt"]["producer_findings"])
+
+
+def test_missing_identity_key_blocks():
+    result = produce_manifest(FakeMT5(), symbol="XAUUSD",
+                              identity_key=None, now=NOW)
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert "identity_key_missing" in result["manifest"]["findings"]
+
+
+def test_bad_arguments_refused():
+    with pytest.raises(ValueError):
+        capture_snapshot(FakeMT5(), symbol=" ", now=NOW)
+    with pytest.raises(ValueError):
+        capture_snapshot(FakeMT5(), symbol="XAUUSD", now=NOW,
+                         server_utc_offset_seconds=999_999)
+    with pytest.raises(ValueError):
+        capture_snapshot(FakeMT5(), symbol="XAUUSD",
+                         now=datetime(2026, 1, 1))
+
+
+def test_positions_orders_counts_and_hashes():
+    result = produce()
+    assert result["manifest"]["positions_count"] == 1
+    assert result["manifest"]["orders_count"] == 0
+    assert len(result["manifest"]["positions_hash"]) == 64
+    assert result["receipt"]["snapshot_hash"]
+
+
+def test_real_package_missing_here_blocks_honestly():
+    # On a host without MetaTrader5 this is the live path failing
+    # named; on a Windows host with the package it would capture.
+    try:
+        import MetaTrader5  # noqa: F401
+    except Exception:
+        result = produce_manifest(symbol="XAUUSD",
+                                  identity_key=KEY, now=NOW)
+        assert result["receipt"]["source"] == "live_terminal"
+        assert result["manifest"]["proof_level"] == "blocked"
+        assert any("mt5_package_unavailable" in f
+                   for f in result["receipt"]["producer_findings"])
+    else:
+        pytest.skip("MetaTrader5 installed; live capture is host proof")
+
+
+def test_select_symbol_success_can_succeed():
+    # Breaker: symbol_select_used was itself a producer finding, so
+    # the opt-in select path could never earn rehearsal/live.
+    class SelectFake(FakeMT5):
+        def __init__(self):
+            super().__init__(symbol=None)
+            self.selected = False
+
+        def symbol_info(self, symbol):
+            self.calls.append("symbol_info")
+            if not self.selected:
+                return None
+            return Symbol("XAUUSD", 2, 0.01, 0.01, 50.0, 0.01,
+                          4, 2, 0, 0)
+
+        def symbol_select(self, symbol, enable):
+            self.calls.append("symbol_select")
+            self.selected = True
+            return True
+
+    result = produce(SelectFake(), select_symbol=True)
+    assert result["receipt"]["select_symbol_used"] is True
+    assert result["receipt"]["producer_findings"] == []
+    assert result["manifest"]["proof_level"] == "rehearsal"
+    assert result["pair_verification"]["ok"] is True
+
+
+def test_wrong_symbol_spec_blocks_named():
+    fake = FakeMT5(symbol=Symbol(
+        "EURUSD", 5, 0.00001, 0.01, 50.0, 0.01, 4, 2, 0, 0))
+    result = produce(fake)
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert any(f.startswith("symbol_name_mismatch:XAUUSD!=EURUSD")
+               for f in result["receipt"]["producer_findings"])
+
+
+def test_identity_key_empty_short_and_wrong_type_block():
+    # Carried evidence naming: empty is missing, short is
+    # too_short:<n><32, wrong type is invalid_type:<type>.
+    for key, marker in (("", "identity_key_missing"),
+                        ("short", "identity_key_too_short"),
+                        (12345, "identity_key_invalid_type"),
+                        (["x" * 40], "identity_key_invalid_type")):
+        result = produce_manifest(FakeMT5(), symbol="XAUUSD",
+                                  identity_key=key, now=NOW)
+        assert result["manifest"]["proof_level"] == "blocked"
+        assert any(marker in f
+                   for f in result["manifest"]["findings"]), key
+        assert result["manifest"]["account"]["login_hmac"] is None
+
+
+def test_book_values_validated_not_verified_ok():
+    bad_rows = [
+        Position(11, "XAUUSD", 0, math.nan, 2640.0, 0.0, 0.0, 7),
+        Position(11, "XAUUSD", 0, math.inf, 2640.0, 0.0, 0.0, 7),
+        Position(11, "XAUUSD", 0, -0.01, 2640.0, 0.0, 0.0, 7),
+        Position(11, "XAUUSD", 0, 0.01, -2640.0, 0.0, 0.0, 7),
+        Position(11, "XAUUSD", 0, 0.01, 2640.0, -1.0, 0.0, 7),
+        Position(11, "XAUUSD", 9, 0.01, 2640.0, 0.0, 0.0, 7),
+        Position(0, "XAUUSD", 0, 0.01, 2640.0, 0.0, 0.0, 7),
+    ]
+    for row in bad_rows:
+        result = produce(FakeMT5(positions=(row,)))
+        assert result["manifest"]["proof_level"] == "blocked", row
+        # Snapshot is strict-JSON safe: no bare NaN/Inf tokens.
+        json.dumps(result["snapshot"], allow_nan=False)
+        json.dumps(result["manifest"], allow_nan=False)
+    dup = (Position(11, "XAUUSD", 0, 0.01, 2640.0, 0.0, 0.0, 7),
+           Position(11, "XAUUSD", 1, 0.02, 2650.0, 0.0, 0.0, 7))
+    result = produce(FakeMT5(positions=dup))
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert any("positions_duplicate_ticket" in f
+               for f in result["manifest"]["findings"])
+
+
+def test_book_cap_enforced_while_iterating():
+    consumed = []
+
+    def endless():
+        index = 0
+        while True:
+            index += 1
+            consumed.append(index)
+            yield Position(index, "XAUUSD", 0, 0.01, 1.0, 0, 0, 0)
+
+    result = produce(FakeMT5(positions=endless()))
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert any("positions_oversized" in f
+               for f in result["receipt"]["producer_findings"])
+    assert len(consumed) <= 10_001
+
+
+def test_raising_property_named_not_crash():
+    class ExplodingAccount:
+        server = "Broker-Demo"
+        balance = equity = margin_free = 10000.0
+        currency = "USD"
+        trade_mode = 0
+
+        @property
+        def login(self):
+            raise RuntimeError("boom")
+
+    result = produce(FakeMT5(account=ExplodingAccount()))
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert any("account_field_raised:login" in f
+               for f in result["receipt"]["producer_findings"])
+
+    class ExplodingMT5(FakeMT5):
+        @property
+        def terminal_info(self):
+            raise RuntimeError("boom")
+
+    result = produce(ExplodingMT5())
+    assert result["manifest"]["proof_level"] == "blocked"
+    assert any("mt5_call_raised:terminal_info" in f
+               for f in result["receipt"]["producer_findings"])
+
+
+def test_receipt_manifest_bound_both_ways():
+    result = produce()
+    receipt, manifest = result["receipt"], result["manifest"]
+    assert manifest["producer_receipt_hash"] == \
+        receipt["receipt_hash"]
+    assert receipt["manifest_hash"] == manifest["manifest_hash"]
+    pair = verify_pair(receipt, manifest, identity_key=KEY, now=NOW)
+    assert pair["ok"] is True and pair["authenticated"] is True
+    # Without the key: consistency only, honestly unauthenticated.
+    pair = verify_pair(receipt, manifest, now=NOW)
+    assert pair["ok"] is True and pair["authenticated"] is False
+    # Tampering either side breaks the pair by name.
+    forged = copy.deepcopy(receipt)
+    forged["manifest_hash"] = "0" * 64
+    pair = verify_pair(forged, manifest, identity_key=KEY, now=NOW)
+    assert pair["ok"] is False
+    assert "receipt_manifest_unbound" in pair["findings"]
+    forged_manifest = copy.deepcopy(manifest)
+    forged_manifest["producer_receipt_hash"] = "0" * 64
+    body = {k: v for k, v in forged_manifest.items()
+            if k != "manifest_hash"}
+    forged_manifest["manifest_hash"] = terminal_evidence._hash(body)
+    pair = verify_pair(receipt, forged_manifest,
+                       identity_key=KEY, now=NOW)
+    assert pair["ok"] is False
+    assert "manifest_receipt_unbound" in pair["findings"]
+
+
+def test_hand_written_live_snapshot_blocks_unbound():
+    result = produce()
+    snapshot = copy.deepcopy(result["snapshot"])
+    snapshot["source"] = "live_terminal"
+    manifest = terminal_evidence.build_manifest(
+        snapshot, now=NOW, identity_key=KEY)
+    assert manifest["proof_level"] == "blocked"
+    assert "producer_receipt_unbound" in manifest["findings"]
+    # Even a re-hashed live claim without a receipt fails verify.
+    manifest["proof_level"] = "live_terminal"
+    manifest["findings"] = []
+    body = {k: v for k, v in manifest.items()
+            if k != "manifest_hash"}
+    manifest["manifest_hash"] = terminal_evidence._hash(body)
+    verdict = terminal_evidence.verify_manifest(manifest, now=NOW)
+    assert verdict["ok"] is False
+    assert "producer_receipt_unbound" in verdict["findings"]
+
+
+def test_terminal_path_must_pin_exe_and_is_named():
+    with pytest.raises(ValueError, match="launches/executes"):
+        capture_snapshot(FakeMT5(), symbol="XAUUSD", now=NOW,
+                         initialize=True,
+                         terminal_path="/tmp/evil.sh")
+    result = produce(initialize=True,
+                     terminal_path="C:/MT5/terminal64.exe")
+    assert result["receipt"]["terminal_path_pinned"] is True
+    assert "terminal64" not in repr(result["receipt"])
+
+
+def _cli_module(monkeypatch, result=None):
+    spec = importlib.util.spec_from_file_location(
+        "terminal_snapshot_cli",
+        ROOT / "scripts" / "terminal_snapshot.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    calls = []
+
+    def fake_produce(**kwargs):
+        calls.append(kwargs)
+        return result if result is not None else produce()
+
+    monkeypatch.setattr(module, "produce_manifest", fake_produce)
+    monkeypatch.setenv("GS_TERMINAL_IDENTITY_KEY", KEY)
+    return module, calls
+
+
+def test_cli_write_guards_alias_symlink_and_existing(tmp_path,
+                                                      monkeypatch):
+    module, calls = _cli_module(monkeypatch)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me")
+    # Aliased outputs refused before any terminal contact.
+    same = tmp_path / "same.json"
+    assert module.main(["--symbol", "XAUUSD", "--out", str(same),
+                        "--receipt-out", str(same)]) == 2
+    assert calls == []
+    # Symlink output never written through.
+    link = tmp_path / "link.json"
+    link.symlink_to(victim)
+    assert module.main(["--symbol", "XAUUSD",
+                        "--out", str(link)]) == 2
+    assert victim.read_text() == "keep me"
+    # Existing non-artifact files refused, whatever the suffix.
+    for name in ("ci.yml", "evidence.json", "run.sh"):
+        target = tmp_path / name
+        target.write_text("keep me")
+        assert module.main(["--symbol", "XAUUSD",
+                            "--out", str(target)]) == 2
+        assert target.read_text() == "keep me"
+    assert calls == []
+
+
+def test_cli_atomic_write_ignores_planted_tmp_and_snapshot_perms(
+        tmp_path, monkeypatch):
+    module, _calls = _cli_module(monkeypatch)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me")
+    out = tmp_path / "manifest.json"
+    planted = tmp_path / "manifest.json.tmp"
+    planted.symlink_to(victim)
+    snapshot_out = tmp_path / "snapshot.json"
+    snapshot_out.write_text(json.dumps(
+        {"source": "fake_terminal", "positions": [], "orders": []}))
+    os.chmod(snapshot_out, 0o644)
+    assert module.main(["--symbol", "XAUUSD", "--out", str(out),
+                        "--snapshot-out", str(snapshot_out)]) == 0
+    assert victim.read_text() == "keep me"
+    assert json.loads(out.read_text())["proof_level"] == "rehearsal"
+    mode = stat.S_IMODE(snapshot_out.lstat().st_mode)
+    assert mode == 0o600
+    # Re-running over its own artifacts is allowed.
+    assert module.main(["--symbol", "XAUUSD", "--out", str(out),
+                        "--snapshot-out", str(snapshot_out)]) == 0
+
+
+def test_carried_evidence_schema2_checks_preserved():
+    # Adaptation: fix15 evidence merged onto carried /2 -- embedded
+    # sanitised rows, built_at, tradable/grid spec, spread bound,
+    # and account reconciliation must not regress to /1.
+    result = produce()
+    manifest = result["manifest"]
+    assert manifest["schema"] == "goldenswing-terminal-evidence/2"
+    assert manifest["built_at"] == NOW.isoformat()
+    assert manifest["positions"][0]["ticket"] == 11
+    assert result["verification"]["ok"] is True
+    snapshot = copy.deepcopy(result["snapshot"])
+    snapshot["symbol"]["trade_mode"] = 0  # disabled: not tradable
+    blocked = terminal_evidence.build_manifest(
+        snapshot, now=NOW, identity_key=KEY,
+        producer_receipt_hash="a" * 64)
+    assert blocked["proof_level"] == "blocked"
+    assert "symbol_trade_mode_disabled" in blocked["findings"]
+    # Honestly blocked verifies ok; garbage hiding behind it fails.
+    assert terminal_evidence.verify_manifest(
+        blocked, now=NOW)["ok"] is True
+    snapshot = copy.deepcopy(result["snapshot"])
+    snapshot["account"]["margin_free"] = 999999.0
+    blocked = terminal_evidence.build_manifest(
+        snapshot, now=NOW, identity_key=KEY,
+        producer_receipt_hash="a" * 64)
+    assert "account_margin_free_above_equity" in blocked["findings"]
+    snapshot = copy.deepcopy(result["snapshot"])
+    snapshot["tick"]["ask"] = snapshot["tick"]["bid"] * 2
+    blocked = terminal_evidence.build_manifest(
+        snapshot, now=NOW, identity_key=KEY,
+        producer_receipt_hash="a" * 64)
+    assert "tick_spread_too_wide" in blocked["findings"]

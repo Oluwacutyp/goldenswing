@@ -1,11 +1,15 @@
 """Terminal evidence manifest: rehearsal can never dress as live."""
+import hmac
+from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 
 from goldenswing.execution.terminal_evidence import (
-    SCHEMA, build_manifest, verify_manifest)
+    SCHEMA, _hash, build_manifest, verify_manifest)
+from goldenswing.execution.terminal_snapshot import (
+    capture_snapshot, verify_pair)
 
 NOW = datetime(2026, 12, 26, 5, 0, tzinfo=timezone.utc)
-KEY = "test-identity-key"
+KEY = "test-identity-key-0123456789abcdef"  # >= 32 bytes (#15 floor)
 
 
 def _snapshot(**over):
@@ -31,17 +35,135 @@ def _snapshot(**over):
     return snap
 
 
+# --- #15 bound-pair fixture for legit-live-intent manifests ---
+# A hand-written live snapshot built directly now blocks
+# producer_receipt_unbound: live proof must carry the capturing
+# producer's receipt hash, bound both ways.  Capture through the
+# producer with an injected fake mirroring _snapshot, declare the
+# live source the fake cannot earn, then rebuild the manifest with
+# build_manifest(producer_receipt_hash=...) and bind the receipt
+# to it exactly as produce_manifest does.  Still a fixture, not
+# live proof -- but in the current bound schema, so the evidence
+# classifier is tested against the real shapes.  Forged-live tests
+# below stay forged (no receipt) and assert the block.
+_Terminal = namedtuple("Terminal", "connected build")
+_Account = namedtuple(
+    "Account",
+    "login server balance equity margin_free currency trade_mode")
+_Symbol = namedtuple(
+    "Symbol",
+    "name digits point volume_min volume_max volume_step "
+    "trade_mode filling_mode trade_stops_level trade_freeze_level")
+_Tick = namedtuple("Tick", "bid ask time")
+_Position = namedtuple(
+    "Position", "ticket symbol type volume price_open sl tp magic")
+_RECEIPT_BINDING_KEYS = {"manifest_hash", "manifest_binding_hash",
+                         "receipt_binding_hmac"}
+
+
+class _FakeMT5:
+    __name__ = "MetaTrader5"  # spoof attempt: still fake
+
+    def __init__(self, captured_at, symbol_trade_mode):
+        self.terminal = _Terminal(True, 3815)
+        self.account = _Account(
+            12345678, "Broker-Live01", 10000.0, 10010.0, 9990.0,
+            "USD", 0)  # trade_mode 0 -> demo
+        self.symbol = _Symbol(
+            "XAUUSDm", 3, 0.001, 0.01, 50.0, 0.01,
+            symbol_trade_mode, 3, 0, 0)
+        self.tick = _Tick(3733.76, 3734.00, captured_at.timestamp())
+        self.positions = (_Position(
+            1, "XAUUSDm", 0, 0.01, 3733.76, 0.0, 0.0, 0),)
+        self.orders = ()
+
+    def terminal_info(self):
+        return self.terminal
+
+    def account_info(self):
+        return self.account
+
+    def symbol_info(self, symbol):
+        return self.symbol
+
+    def symbol_info_tick(self, symbol):
+        return self.tick
+
+    def positions_get(self):
+        return self.positions
+
+    def orders_get(self):
+        return self.orders
+
+    def last_error(self):
+        return (1, "ok")
+
+    def order_send(self, request):  # must never be called
+        raise AssertionError("trade call from snapshot producer")
+
+
+def _bound_live_pair(captured_at=NOW, built_at=NOW,
+                     symbol_trade_mode=4):
+    snapshot, receipt = capture_snapshot(
+        _FakeMT5(captured_at, symbol_trade_mode),
+        symbol="XAUUSDm", now=captured_at)
+    assert receipt["producer_findings"] == [], receipt
+    snapshot["source"] = "live_terminal"
+    receipt["source"] = "live_terminal"
+    receipt["snapshot_hash"] = _hash(snapshot)
+    receipt["receipt_hash"] = _hash({
+        k: v for k, v in receipt.items()
+        if k != "receipt_hash" and k not in _RECEIPT_BINDING_KEYS})
+    manifest = build_manifest(
+        snapshot, now=built_at, identity_key=KEY,
+        producer_receipt_hash=receipt["receipt_hash"])
+    assert manifest["proof_level"] == "live_terminal", manifest
+    receipt["manifest_hash"] = manifest["manifest_hash"]
+    receipt["manifest_binding_hash"] = _hash({
+        "receipt_hash": receipt["receipt_hash"],
+        "manifest_hash": manifest["manifest_hash"]})
+    receipt["receipt_binding_hmac"] = hmac.new(
+        KEY.encode(),
+        f"receipt:{receipt['receipt_hash']}"
+        f":{manifest['manifest_hash']}".encode(),
+        "sha256").hexdigest()
+    return {"manifest": manifest, "receipt": receipt,
+            "snapshot": snapshot}
+
+
+def _bound_live_manifest(**kw):
+    return _bound_live_pair(**kw)["manifest"]
+
+
 def test_live_demo_is_terminal_evidence_never_promotion():
-    manifest = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
+    pair = _bound_live_pair()
+    manifest, receipt = pair["manifest"], pair["receipt"]
     assert manifest["proof_level"] == "live_terminal"
     assert manifest["account"]["environment"] == "demo"
     assert manifest["live_allowed"] is False
     assert manifest["promotion_authorized"] is False
+    assert receipt["live_allowed"] is False
+    assert receipt["promotion_authorized"] is False
+    assert manifest["producer_receipt_hash"] == \
+        receipt["receipt_hash"]
     assert verify_manifest(manifest, now=NOW)["ok"]
+    verdict = verify_pair(receipt, manifest, identity_key=KEY,
+                          now=NOW)
+    assert verdict["ok"] is True
+    assert verdict["authenticated"] is True
+    # The same snapshot hand-written, without a producer receipt,
+    # blocks named and never earns live proof (#15 supersession).
+    hand_written = build_manifest(_snapshot(), now=NOW,
+                                  identity_key=KEY)
+    assert hand_written["proof_level"] == "blocked"
+    assert hand_written["findings"] == ["producer_receipt_unbound"]
+    assert hand_written["live_allowed"] is False
+    assert hand_written["promotion_authorized"] is False
+    assert verify_manifest(hand_written, now=NOW)["ok"]
 
 
 def test_login_and_server_hashed_never_echoed():
-    manifest = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
+    manifest = _bound_live_manifest()
     text = str(manifest)
     assert "12345678" not in text and "Broker-Live01" not in text
     assert manifest["account"]["login_hmac"]
@@ -70,11 +192,11 @@ def test_stale_disconnected_and_incomplete_block_named():
 
 
 def test_tamper_and_promotion_claim_fail_named():
-    manifest = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
+    manifest = _bound_live_manifest()
     manifest["positions_count"] = 99
     assert "manifest_hash_mismatch" in \
         verify_manifest(manifest, now=NOW)["findings"]
-    forged = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
+    forged = _bound_live_manifest()
     forged["promotion_authorized"] = True
     findings = verify_manifest(forged, now=NOW)["findings"]
     assert "promotion_claimed" in findings
@@ -113,6 +235,18 @@ def test_forged_live_flip_fails_verify_even_rehashed():
     assert "live_proof_from_non_live_source" in result["findings"]
     assert "proof_with_findings" in result["findings"]
     assert "age_seconds_inconsistent" in result["findings"]
+    # Declaring the live source too still fails even rehashed:
+    # no producer receipt is bound, so the live claim is unbound.
+    declared = build_manifest(_snapshot(source="fake_terminal"),
+                              now=NOW, identity_key=KEY)
+    declared["source"] = "live_terminal"
+    declared["proof_level"] = "live_terminal"
+    declared["findings"] = []
+    result = verify_manifest(_rehash(declared), now=NOW)
+    assert not result["ok"]
+    assert result["findings"] == ["producer_receipt_unbound"]
+    assert declared["live_allowed"] is False
+    assert declared["promotion_authorized"] is False
 
 
 def test_minimal_manifest_fails_verify_even_rehashed():
@@ -125,7 +259,7 @@ def test_minimal_manifest_fails_verify_even_rehashed():
 
 
 def test_verify_expires_stale_manifest():
-    manifest = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
+    manifest = _bound_live_manifest()
     later = NOW + timedelta(hours=2)
     result = verify_manifest(manifest, now=later)
     assert not result["ok"]
@@ -142,7 +276,8 @@ def test_tick_time_bound_and_fresh():
         assert manifest["proof_level"] == "blocked", bad_time
         assert any(f.startswith(("tick_stale", "tick_time_in_future"))
                    for f in manifest["findings"])
-    good = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
+    good = _bound_live_manifest()
+    assert good["proof_level"] == "live_terminal"
     assert good["tick"]["time"] == NOW.isoformat()
 
 
@@ -217,14 +352,20 @@ def test_empty_short_and_wrong_typed_identity_key_refused_named():
     for key, finding in (("", "identity_key_missing"),
                          (b"", "identity_key_missing"),
                          ("   ", "identity_key_missing"),
-                         ("short", "identity_key_too_short"),
-                         (b"123456789012345", "identity_key_too_short"),
-                         (12345678901234567890, "identity_key_invalid"),
-                         (["k"] * 20, "identity_key_invalid")):
+                         ("short", "identity_key_too_short:5<32"),
+                         (b"123456789012345",
+                          "identity_key_too_short:15<32"),
+                         (12345678901234567890,
+                          "identity_key_invalid_type:int"),
+                         (["k"] * 20,
+                          "identity_key_invalid_type:list")):
         manifest = build_manifest(_snapshot(), now=NOW,
                                   identity_key=key)
         assert manifest["proof_level"] == "blocked", key
-        assert finding in manifest["findings"], (key, manifest)
+        # Hand-written live snapshot: unbound on top of the key
+        # finding, exactly -- no other findings hide here.
+        assert set(manifest["findings"]) == \
+            {finding, "producer_receipt_unbound"}, (key, manifest)
         assert manifest["account"]["login_hmac"] is None
         assert manifest["terminal"]["server_hmac"] is None
         assert manifest["live_allowed"] is False
@@ -268,10 +409,10 @@ def test_nonsense_spec_blocks_named():
         assert finding in manifest["findings"], manifest
     # Long-only/short-only are tradable modes, not nonsense.
     for mode in (1, 2, 4):
-        manifest = build_manifest(
-            _snapshot(symbol=_symbol(trade_mode=mode)),
-            now=NOW, identity_key=KEY)
+        manifest = _bound_live_manifest(symbol_trade_mode=mode)
         assert manifest["proof_level"] == "live_terminal", mode
+        assert manifest["live_allowed"] is False
+        assert manifest["promotion_authorized"] is False
 
 
 def test_huge_spread_blocks_named():
@@ -312,11 +453,8 @@ def test_garbage_book_rows_and_duplicate_tickets_block_named():
 
 def test_verify_binds_age_count_and_hash_even_rehashed():
     captured = NOW - timedelta(seconds=800)
-    manifest = build_manifest(_snapshot(
-        captured_at=captured.isoformat(),
-        tick={"bid": 3733.76, "ask": 3734.0,
-              "time": captured.isoformat()}),
-        now=NOW, identity_key=KEY)
+    manifest = _bound_live_manifest(captured_at=captured,
+                                    built_at=NOW)
     assert manifest["proof_level"] == "live_terminal"
     assert manifest["age_seconds"] == 800
     forged_age = _rehash(dict(manifest, age_seconds=0))
@@ -333,8 +471,7 @@ def test_verify_binds_age_count_and_hash_even_rehashed():
                     "orders_count_inconsistent",
                     "orders_hash_inconsistent"):
         assert finding in result["findings"], finding
-    forged_rows = build_manifest(_snapshot(), now=NOW,
-                                 identity_key=KEY)
+    forged_rows = _bound_live_manifest()
     forged_rows["positions"] = [
         {"ticket": 1, "symbol": "XAUUSDm", "volume": -5},
         {"ticket": 1, "symbol": "XAUUSDm"}]
@@ -348,7 +485,7 @@ def test_verify_binds_age_count_and_hash_even_rehashed():
 
 
 def test_blocked_garbage_fails_verify_named():
-    manifest = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
+    manifest = _bound_live_manifest()
     manifest.update(
         proof_level="blocked", findings=["whatever"],
         positions_count=-5,
@@ -383,7 +520,7 @@ def test_unhashable_and_secret_values_never_crash_or_echo():
                             now=NOW, identity_key=KEY)
     assert secret["findings"] == ["source_unknown"]
     assert "SECRET_TOKEN_VALUE" not in str(secret)
-    forged = build_manifest(_snapshot(), now=NOW, identity_key=KEY)
+    forged = _bound_live_manifest()
     forged["source"] = ["live_terminal"]
     forged["account"]["environment"] = ["demo"]
     result = verify_manifest(_rehash(forged), now=NOW)
@@ -439,6 +576,12 @@ def test_script_input_errors_named_exit3_and_empty_env_missing():
             assert run.returncode == 0, run.stderr
             manifest = json.loads(run.stdout)
             assert manifest["proof_level"] == "blocked"
-            assert "identity_key_missing" in manifest["findings"]
+            # Hand-written snapshot via CLI: no producer receipt
+            # can be bound here, so unbound blocks alongside the
+            # missing key (snapshot may also read stale vs the
+            # real clock, hence subset not exact list).
+            assert {"identity_key_missing",
+                    "producer_receipt_unbound"} <= \
+                set(manifest["findings"])
             assert manifest["live_allowed"] is False
             assert manifest["promotion_authorized"] is False
