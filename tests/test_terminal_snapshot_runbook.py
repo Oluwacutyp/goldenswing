@@ -10,6 +10,8 @@ import hmac
 import json
 import os
 import subprocess
+
+import pytest
 import sys
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
@@ -982,3 +984,92 @@ def test_short_key_with_snapshot_blocked_not_inconsistent():
     verdict = verify_bundle(
         bundle(), now=NOW, identity_key=bytearray(KEY.encode()))
     assert verdict["status"] == "complete"
+
+
+def test_verdict_frame_sources_bound_and_owed():
+    kept = bundle()
+    frames = [{"timeframe": tf, "sha256": "a" * 64}
+              for tf in ("M5", "M15", "H1", "H4", "D1")]
+    verdict = verify_bundle(
+        kept, now=NOW, identity_key=KEY,
+        frame_sources=list(reversed(frames)))
+    assert verdict["frame_sources"] == frames
+    assert "verdict_frames_unbound" not in verdict["owed"]
+    from goldenswing.execution.terminal_snapshot_runbook import (
+        verdict_hmac)
+    assert verdict["verdict_hmac"] == verdict_hmac(
+        verdict, KEY.encode())
+    swapped = copy.deepcopy(verdict)
+    swapped["frame_sources"][0]["sha256"] = "b" * 64
+    assert verdict_hmac(swapped, KEY.encode()) != \
+        verdict["verdict_hmac"]
+    unbound = verify_bundle(kept, now=NOW, identity_key=KEY)
+    assert unbound["frame_sources"] is None
+    assert "verdict_frames_unbound" in unbound["owed"]
+    junk = verify_bundle(
+        kept, now=NOW, identity_key=KEY,
+        frame_sources=[{"timeframe": "H1",
+                        "sha256": "a" * 64}])
+    assert junk["frame_sources"] is None
+    assert "verdict_frames_unbound" in junk["owed"]
+
+
+def test_key_map_verify_old_sign_current_only():
+    from goldenswing.execution.terminal_evidence import (
+        identity_key_map)
+    kept = bundle()  # captured under KEY
+    new_key = "n" * 40
+    key_map = identity_key_map(new_key, KEY)
+    verdict = verify_bundle(
+        kept, now=NOW, identity_key=new_key,
+        identity_keys=key_map)
+    # Old generation verifies via map, never signed current.
+    assert "identity_key_generation_mismatch" not in \
+        verdict["findings"]
+    assert verdict["verdict_hmac"] is None
+    assert "verdict_hmac_unverified" in verdict["owed"]
+    # Unknown generation in map: mismatch stands.
+    other_map = identity_key_map(new_key, "z" * 40)
+    verdict2 = verify_bundle(
+        kept, now=NOW, identity_key=new_key,
+        identity_keys=other_map)
+    assert verdict2["verdict_hmac"] is None
+    with pytest.raises(ValueError):
+        identity_key_map("short")
+    with pytest.raises(ValueError):
+        identity_key_map(new_key, "short")
+
+
+def test_key_rebind_proof_dual_signed_only():
+    from goldenswing.execution.terminal_evidence import (
+        identity_key_map, make_key_rebind_proof,
+        verify_key_rebind_proof)
+    old_key, new_key = "o" * 40, "n" * 40
+    proof = make_key_rebind_proof(
+        old_key=old_key, new_key=new_key,
+        environment="real", symbol="XAUUSDm",
+        old_login_hmac="1" * 64, old_server_hmac="2" * 64,
+        new_login_hmac="3" * 64, new_server_hmac="4" * 64,
+        old_bundle_hash="5" * 64, new_bundle_hash="6" * 64,
+        rebound_at="2026-12-27T00:00:00+00:00")
+    key_map = identity_key_map(new_key, old_key)
+    assert verify_key_rebind_proof(proof, key_map)
+    assert proof["live_allowed"] is False
+    assert proof["capture_authenticity_proven"] is False
+    # Transplant / tamper / missing old key refuse.
+    tampered = dict(proof, new_login_hmac="7" * 64)
+    assert not verify_key_rebind_proof(tampered, key_map)
+    assert not verify_key_rebind_proof(
+        proof, identity_key_map(new_key))
+    relabelled = dict(proof, environment="demo")
+    assert not verify_key_rebind_proof(relabelled, key_map)
+    extra = dict(proof, extra=1)
+    assert not verify_key_rebind_proof(extra, key_map)
+    with pytest.raises(ValueError):
+        make_key_rebind_proof(
+            old_key=old_key, new_key=old_key,
+            environment="real", symbol="XAUUSDm",
+            old_login_hmac="1" * 64, old_server_hmac="2" * 64,
+            new_login_hmac="3" * 64, new_server_hmac="4" * 64,
+            old_bundle_hash="5" * 64, new_bundle_hash="6" * 64,
+            rebound_at="2026-12-27T00:00:00+00:00")

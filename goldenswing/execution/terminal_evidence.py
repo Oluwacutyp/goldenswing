@@ -214,6 +214,135 @@ def identity_key_id(key_bytes):
     return f"gsik1-{digest[:16]}"
 
 
+def identity_key_map(active_key, *previous_keys):
+    """{key_id: key_bytes} verify map; active first.
+
+    Operator-pinned only: labels are derived from the keys
+    themselves, never caller-asserted, so a map entry cannot
+    relabel an attacker key as a retired generation. Short
+    keys and two different keys colliding on one 64-bit
+    key_id fingerprint raise ValueError (fail closed, never
+    silently shadow). Retired keys verify old bundles only;
+    signing/minting stays active-key-only everywhere.
+    """
+    result = {}
+    for key in (active_key, *previous_keys):
+        raw, finding = identity_key_bytes(key)
+        if raw is None:
+            raise ValueError(f"identity_key_map:{finding}")
+        kid = identity_key_id(raw)
+        if kid in result and result[kid] != raw:
+            raise ValueError("identity_key_map:key_id_collision")
+        result[kid] = raw
+    return result
+
+
+REBIND_SCHEMA = "goldenswing-identity-key-rebind/1"
+_REBIND_FIELDS = {
+    "schema", "old_key_id", "new_key_id", "environment",
+    "symbol", "old_login_hmac", "old_server_hmac",
+    "new_login_hmac", "new_server_hmac", "old_bundle_hash",
+    "new_bundle_hash", "rebound_at", "claim_scope",
+    "capture_authenticity_proven", "live_allowed",
+    "promotion_authorized", "hmac_old", "hmac_new"}
+
+
+def _rebind_hmac(raw, side, body):
+    return hmac.new(
+        raw, f"gs-identity-key-rebind-v1:{side}:".encode()
+        + _canonical(body).encode(),
+        hashlib.sha256).hexdigest()
+
+
+def make_key_rebind_proof(*, old_key, new_key, environment,
+                          symbol, old_login_hmac,
+                          old_server_hmac, new_login_hmac,
+                          new_server_hmac, old_bundle_hash,
+                          new_bundle_hash, rebound_at):
+    """Dual-signed rotation attestation (operator-held keys).
+
+    Proves one operator held both keys and attests the
+    login/server HMAC pairing across the rotation; it does
+    not prove same-login from HMACs alone and never proves
+    capture authenticity. Raises ValueError on junk input.
+    """
+    old_raw, f1 = identity_key_bytes(old_key)
+    new_raw, f2 = identity_key_bytes(new_key)
+    if old_raw is None or new_raw is None:
+        raise ValueError(f"rebind_key:{f1 or f2}")
+    if old_raw == new_raw:
+        raise ValueError("rebind_same_key")
+    hexes = (old_login_hmac, old_server_hmac, new_login_hmac,
+             new_server_hmac, old_bundle_hash, new_bundle_hash)
+    if environment not in ("demo", "real", "contest") \
+            or not isinstance(symbol, str) or not symbol \
+            or len(symbol) > 32 \
+            or not isinstance(rebound_at, str) \
+            or _parse_time(rebound_at) is None \
+            or any(not isinstance(h, str)
+                   or not re.fullmatch(r"[0-9a-f]{64}", h)
+                   for h in hexes):
+        raise ValueError("rebind_fields_invalid")
+    body = {
+        "schema": REBIND_SCHEMA,
+        "old_key_id": identity_key_id(old_raw),
+        "new_key_id": identity_key_id(new_raw),
+        "environment": environment, "symbol": symbol,
+        "old_login_hmac": old_login_hmac,
+        "old_server_hmac": old_server_hmac,
+        "new_login_hmac": new_login_hmac,
+        "new_server_hmac": new_server_hmac,
+        "old_bundle_hash": old_bundle_hash,
+        "new_bundle_hash": new_bundle_hash,
+        "rebound_at": rebound_at,
+        "claim_scope":
+            "operator_attested_rotation_consistency_only_"
+            "not_capture_authenticity",
+        "capture_authenticity_proven": False,
+        "live_allowed": False, "promotion_authorized": False}
+    _hmac_old = _rebind_hmac(old_raw, "old", body)
+    _hmac_new = _rebind_hmac(new_raw, "new", body)
+    body["hmac_old"] = _hmac_old
+    body["hmac_new"] = _hmac_new
+    return body
+
+
+def verify_key_rebind_proof(proof, key_map) -> bool:
+    """True only if both generations in the operator map
+    dual-signed this exact body. Labels select keys; the
+    HMACs are the authority. Unknown generation, transplant,
+    replay under other labels, or any extra/missing field
+    refuses."""
+    if not isinstance(proof, dict) \
+            or set(proof) != _REBIND_FIELDS \
+            or proof.get("schema") != REBIND_SCHEMA \
+            or proof.get("capture_authenticity_proven") is not False \
+            or proof.get("live_allowed") is not False \
+            or proof.get("promotion_authorized") is not False \
+            or proof.get("claim_scope") != (
+                "operator_attested_rotation_consistency_only_"
+                "not_capture_authenticity") \
+            or not isinstance(key_map, dict):
+        return False
+    old_raw = key_map.get(proof.get("old_key_id"))
+    new_raw = key_map.get(proof.get("new_key_id"))
+    if old_raw is None or new_raw is None \
+            or identity_key_id(old_raw) != proof["old_key_id"] \
+            or identity_key_id(new_raw) != proof["new_key_id"] \
+            or proof["old_key_id"] == proof["new_key_id"]:
+        return False
+    body = {k: v for k, v in proof.items()
+            if k not in ("hmac_old", "hmac_new")}
+    try:
+        return hmac.compare_digest(
+            _rebind_hmac(old_raw, "old", body),
+            proof["hmac_old"]) and hmac.compare_digest(
+            _rebind_hmac(new_raw, "new", body),
+            proof["hmac_new"])
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
 def _identity_hmac(key_bytes, label, value):
     if key_bytes is None:
         return None

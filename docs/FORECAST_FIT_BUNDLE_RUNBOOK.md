@@ -121,7 +121,21 @@ same `--manifest` + `--identity` pair applies to
   generation refuses to mint provenance, and minting
   requires the verdict's own HMAC (`verdict_hmac`, signed
   by `verify_bundle` under the matching generation) —
-  a copied public key_id label mints nothing.
+  a copied public key_id label mints nothing. The signed
+  verdict also binds the exact evaluated frames
+  (`frame_sources` per timeframe inside `verdict_hmac`;
+  absent = owed `verdict_frames_unbound`, mint refuses),
+  so a genuine verdict cannot bless swapped tape.
+  Rotation-spanning archives verify with an operator-pinned
+  key map (`identity_key_map(active, *previous)`;
+  `GS_TERMINAL_PREV_IDENTITY_KEY` in the runner): retired
+  keys verify old bundles only, signing/minting stays
+  active-generation-only, unknown generations block by
+  name. A generation transition is accepted only with a
+  dual-signed rebind proof (`make_key_rebind_proof`,
+  both keys, exact identity HMACs either side) —
+  operator attestation, never capture authenticity and
+  never a substitute for demo-first re-capture.
 - Every persisted verdict/artifact names the evaluated
   tape: `cap_timestamp` (decision clock), per-timeframe
   `evaluated_frame_sources_sha256`, `evaluated_rows` and

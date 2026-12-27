@@ -497,11 +497,38 @@ def _symbol_agrees(receipt_symbol, manifest_symbol):
         and receipt_symbol == manifest_symbol
 
 
+_FRAME_TFS = ("M5", "M15", "H1", "H4", "D1")
+
+
+def _clean_frame_sources(value):
+    """Canonical [{timeframe, sha256}] for exactly the MTF
+    stack, or None. Caller-precomputed hashes only: this
+    module never imports the forecast stack."""
+    if not isinstance(value, (list, tuple)) \
+            or len(value) != len(_FRAME_TFS):
+        return None
+    by_tf = {}
+    for entry in value:
+        if not isinstance(entry, dict) \
+                or set(entry) != {"timeframe", "sha256"} \
+                or entry.get("timeframe") not in _FRAME_TFS \
+                or entry["timeframe"] in by_tf \
+                or not isinstance(entry.get("sha256"), str) \
+                or not _HEX64.match(entry["sha256"]):
+            return None
+        by_tf[entry["timeframe"]] = entry["sha256"]
+    if set(by_tf) != set(_FRAME_TFS):
+        return None
+    return [{"timeframe": tf, "sha256": by_tf[tf]}
+            for tf in _FRAME_TFS]
+
+
 def verify_bundle(bundle, *, now=None, identity_key=None,
                   expected_environment=None, require_live=False,
                   demo_bundle=None, demo_proof_hash=None,
                   allow_demo_identity_change=False,
                   demo_max_gap_seconds=DEMO_MAX_GAP_SECONDS,
+                  frame_sources=None, identity_keys=None,
                   _demo_recursion=False) -> dict:
     """Verify one kept bundle against the runbook.
 
@@ -540,6 +567,36 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
             "identity_key must be str, bytes or None")
     if isinstance(identity_key, bytearray):
         identity_key = bytes(identity_key)
+    # Frame binding: hashes of the exact tape that will be
+    # evaluated ride inside the signed verdict body, so a
+    # genuine verdict cannot later bless swapped frames.
+    # Absent/misshapen binds nothing and is owed by name;
+    # mint_live_provenance refuses unbound verdicts.
+    _frame_sources = _clean_frame_sources(frame_sources)
+    # Key map (verify-old, sign-current): identity_keys is
+    # an operator-pinned {key_id: key} map; the bundle's
+    # generation selects its verification key, labels are
+    # never authority (HMAC recompute decides), and the
+    # verdict is signed only under the active identity_key
+    # generation. Unknown generation keeps the active key
+    # and blocks generation_mismatch as before.
+    _active_key = identity_key
+    if identity_keys is not None:
+        if not isinstance(identity_keys, dict) or any(
+                not isinstance(k, str)
+                or not isinstance(v, (str, bytes, bytearray))
+                for k, v in identity_keys.items()):
+            raise ValueError(
+                "identity_keys must be {key_id: key} or None")
+        _manifest_peek = bundle.get("manifest") \
+            if isinstance(bundle, dict) else None
+        _kid_peek = _manifest_peek.get("key_id") \
+            if isinstance(_manifest_peek, dict) else None
+        if isinstance(_kid_peek, str) \
+                and _kid_peek in identity_keys:
+            identity_key = identity_keys[_kid_peek]
+            if isinstance(identity_key, bytearray):
+                identity_key = bytes(identity_key)
     if not isinstance(allow_demo_identity_change, bool):
         raise ValueError(
             "allow_demo_identity_change must be a bool")
@@ -1192,7 +1249,8 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 demo_now = now
             demo_verdict = verify_bundle(
                 demo_bundle, now=demo_now,
-                identity_key=identity_key,
+                identity_key=_active_key,
+                identity_keys=identity_keys,
                 expected_environment="demo", require_live=True,
                 _demo_recursion=True)
             if demo_verdict["status"] == "complete" \
@@ -1287,6 +1345,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         if isinstance(receipt.get("snapshot_hash"), str)
         and _HEX64.match(receipt["snapshot_hash"]) else None,
         "bundle_hash": bundle_hash,
+        "frame_sources": _frame_sources,
         "key_id": manifest.get("key_id")
         if isinstance(manifest.get("key_id"), str)
         and KEY_ID_RE.match(manifest["key_id"]) else None,
@@ -1317,9 +1376,14 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         "deleted": False,
         "verdict_hmac": None,
     }
+    if _frame_sources is None:
+        verdict["owed"] = _cap(
+            verdict["owed"] + ["verdict_frames_unbound"])
+    # Sign-current only: a retired-generation bundle verified
+    # via the key map is never signed under the active key.
     _sign_key, _sign_finding = (None, "identity_key_missing") \
-        if identity_key is None else identity_key_bytes(
-            identity_key)
+        if _active_key is None else identity_key_bytes(
+            _active_key)
     if _sign_key is None or verdict["key_id"] != \
             identity_key_id(_sign_key):
         # No key, or a rotated/unlabelled bundle: the

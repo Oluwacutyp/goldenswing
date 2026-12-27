@@ -87,7 +87,7 @@ from goldenswing.execution.terminal_retention_audit import (
     SCHEMA as AUDIT_SCHEMA, verify_retention_audit)
 from goldenswing.execution.terminal_snapshot_archive import (
     MAX_ARCHIVE_BUNDLES, _scan_index, _symbol_base,
-    _verify_all, audit_archive)
+    _verify_all, audit_archive, rebind_covers)
 from goldenswing.execution.terminal_snapshot_retention import (
     SCHEMA as PLAN_SCHEMA, verify_retention_plan)
 
@@ -311,7 +311,8 @@ def monitor_continuity(bundles, *, index=None,
                        retention_audit=None,
                        before_bundles=None, before_index=None,
                        audit_index=None, now=None, policy=None,
-                       identity_key=None, bundle_paths=None,
+                       identity_key=None, identity_keys=None,
+                       rebind_proofs=None, bundle_paths=None,
                        before_bundle_paths=None) -> dict:
     """Monitor capture continuity over archive + retention chain.
 
@@ -370,7 +371,8 @@ def monitor_continuity(bundles, *, index=None,
             before_bundles = before_bundles[:MAX_ARCHIVE_BUNDLES]
 
     records = _verify_all(
-        bundles, identity_key=identity_key, audit_now=now,
+        bundles, identity_key=identity_key,
+        identity_keys=identity_keys, audit_now=now,
         bundle_paths=_parallel_paths(bundle_paths, bundles))
     current_hashes = [r["verdict"].get("bundle_hash")
                       for r in records]
@@ -379,6 +381,8 @@ def monitor_continuity(bundles, *, index=None,
 
     archive = audit_archive(
         bundles, index=index, now=now, identity_key=identity_key,
+        identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs,
         expected_symbol=policy["expected_symbol"],
         require_index=policy["require_index"],
         require_live_demo=policy["require_live_demo"],
@@ -572,6 +576,7 @@ def monitor_continuity(bundles, *, index=None,
     if before_bundles is not None:
         before_records = _verify_all(
             before_bundles, identity_key=identity_key,
+            identity_keys=identity_keys,
             audit_now=now,
             bundle_paths=_parallel_paths(
                 before_bundle_paths, before_bundles))
@@ -710,7 +715,25 @@ def monitor_continuity(bundles, *, index=None,
             "key_id_transitions": generation_changes,
             "login_transitions": login_changes,
             "server_transitions": server_changes}
+        _by_seq = {r["sequence"]: r for r in scoped}
         for change in generation_changes:
+            _from = _by_seq.get(change["from_sequence"], {})
+            _to = _by_seq.get(change["to_sequence"], {})
+            if rebind_covers(
+                    rebind_proofs, identity_keys,
+                    environment=environment,
+                    old_key_id=_from.get("key_id"),
+                    new_key_id=_to.get("key_id"),
+                    old_login_hmac=_from.get("login_hmac"),
+                    old_server_hmac=_from.get("server_hmac"),
+                    new_login_hmac=_to.get("login_hmac"),
+                    new_server_hmac=_to.get("server_hmac")):
+                warnings.append(
+                    "identity_key_rotation_rebind_attested:"
+                    f"{environment}:entry_"
+                    f"{change['from_sequence']}->entry_"
+                    f"{change['to_sequence']}")
+                continue
             blocked.append(
                 "identity_key_generation_transition:"
                 f"{environment}:entry_{change['from_sequence']}"
@@ -1019,7 +1042,8 @@ def verify_continuity(receipt, bundles, *, index=None,
                       retention_plan=None, retention_audit=None,
                       before_bundles=None, before_index=None,
                       audit_index=None, now=None, policy=None,
-                      identity_key=None, bundle_paths=None,
+                      identity_key=None, identity_keys=None,
+                      rebind_proofs=None, bundle_paths=None,
                       before_bundle_paths=None) -> dict:
     """Recompute a continuity receipt; compare exact, never upgrade.
 
@@ -1102,6 +1126,8 @@ def verify_continuity(receipt, bundles, *, index=None,
                 policy=policy if policy is not None
                 else receipt.get("policy"),
                 identity_key=identity_key,
+                identity_keys=identity_keys,
+                rebind_proofs=rebind_proofs,
                 bundle_paths=bundle_paths,
                 before_bundle_paths=before_bundle_paths)
         except (ValueError, OverflowError, RecursionError,

@@ -70,7 +70,7 @@ import re
 from datetime import datetime, timezone
 
 from goldenswing.execution.terminal_evidence import (
-    KEY_ID_RE, MAX_AGE_SECONDS)
+    KEY_ID_RE, MAX_AGE_SECONDS, verify_key_rebind_proof)
 from goldenswing.execution.terminal_snapshot_runbook import (
     verify_bundle)
 
@@ -252,7 +252,33 @@ def _demo_binding(demo, record, max_demo_age_seconds,
     return reasons
 
 
+def rebind_covers(rebind_proofs, identity_keys, *,
+                  environment, old_key_id, new_key_id,
+                  old_login_hmac, old_server_hmac,
+                  new_login_hmac, new_server_hmac):
+    """Valid dual-signed proof covering this exact rotation
+    transition (generation pair, environment, identity
+    HMACs either side), else False. Operator attestation
+    only; never capture authenticity, never demo-first."""
+    if not isinstance(rebind_proofs, (list, tuple)) \
+            or not isinstance(identity_keys, dict):
+        return False
+    for proof in rebind_proofs:
+        if isinstance(proof, dict) \
+                and proof.get("environment") == environment \
+                and proof.get("old_key_id") == old_key_id \
+                and proof.get("new_key_id") == new_key_id \
+                and proof.get("old_login_hmac") == old_login_hmac \
+                and proof.get("old_server_hmac") == old_server_hmac \
+                and proof.get("new_login_hmac") == new_login_hmac \
+                and proof.get("new_server_hmac") == new_server_hmac \
+                and verify_key_rebind_proof(proof, identity_keys):
+            return True
+    return False
+
+
 def _verify_all(bundles, *, identity_key, audit_now,
+                identity_keys=None,
                 bundle_paths=None,
                 max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
                 allow_demo_identity_change=False):
@@ -352,6 +378,7 @@ def _verify_all(bundles, *, identity_key, audit_now,
             verdict = verify_bundle(
                 record["bundle"], now=verify_now,
                 identity_key=identity_key,
+                identity_keys=identity_keys,
                 demo_bundle=demo_used["bundle"]
                 if demo_used is not None else None,
                 allow_demo_identity_change=
@@ -447,7 +474,8 @@ def _entry(record, prev_entry_hash):
 
 
 def build_archive_index(bundles, *, created_at=None,
-                        identity_key=None, bundle_paths=None,
+                        identity_key=None, identity_keys=None,
+                        bundle_paths=None,
                         max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
                         allow_demo_identity_change=False) -> dict:
     """Hash-chained index of kept bundles, hashes only.
@@ -475,6 +503,7 @@ def build_archive_index(bundles, *, created_at=None,
         raise ValueError("bundle_paths must parallel bundles")
     records = _verify_all(
         list(bundles), identity_key=identity_key,
+        identity_keys=identity_keys,
         audit_now=created_at, bundle_paths=bundle_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)
@@ -708,7 +737,8 @@ def _audit_index(index, records, audit_now):
 
 
 def audit_archive(bundles, *, index=None, now=None,
-                  identity_key=None, expected_symbol=None,
+                  identity_key=None, identity_keys=None,
+                  rebind_proofs=None, expected_symbol=None,
                   max_gap_seconds=None, max_retention_seconds=None,
                   require_index=False, require_live_demo=False,
                   require_snapshot_recompute=False,
@@ -757,7 +787,8 @@ def audit_archive(bundles, *, index=None, now=None,
         bundle_paths = None
 
     records = _verify_all(
-        bundles, identity_key=identity_key, audit_now=now,
+        bundles, identity_key=identity_key,
+        identity_keys=identity_keys, audit_now=now,
         bundle_paths=bundle_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)
@@ -900,9 +931,38 @@ def audit_archive(bundles, *, index=None, now=None,
         # generations (or mixing unlabelled) blocks by its
         # own name, never as identity change.
         if len(generations) > 1:
-            blocked.append(
-                "identity_key_generation_changed_in_archive:"
-                f"{environment}")
+            # Accepted only if every adjacent generation
+            # transition in capture order is covered by a
+            # valid dual-signed rebind proof matching the
+            # identity HMACs either side.
+            _covered = True
+            _prev = None
+            for _r in scoped:
+                if not _r.get("key_id"):
+                    continue
+                if _prev is not None \
+                        and _r["key_id"] != _prev["key_id"] \
+                        and not rebind_covers(
+                            rebind_proofs, identity_keys,
+                            environment=environment,
+                            old_key_id=_prev["key_id"],
+                            new_key_id=_r["key_id"],
+                            old_login_hmac=_prev["login_hmac"],
+                            old_server_hmac=_prev["server_hmac"],
+                            new_login_hmac=_r["login_hmac"],
+                            new_server_hmac=_r["server_hmac"]):
+                    _covered = False
+                _prev = _r
+            if _covered:
+                notes.append(
+                    "identity_key_rotation_rebind_attested:"
+                    f"{environment}")
+                owed.append(
+                    "capture_authenticity_owed")
+            else:
+                blocked.append(
+                    "identity_key_generation_changed_in_archive:"
+                    f"{environment}")
         if generations and unlabelled:
             blocked.append(
                 "identity_key_generation_unknown_in_archive:"

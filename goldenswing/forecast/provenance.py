@@ -459,10 +459,9 @@ class ProvenanceToken:
             "evaluated_last_bar_close": list(
                 ev.get("evaluated_last_bar_close") or []
                 if ev else self._frame_last_closes),
-            # Export tokens carry the binding generation;
-            # live tokens are labelled by the signing key
-            # present when the verdict is persisted.
-            "key_id": self._key_id or identity_key_id(),
+            # Never stamp the current generation onto an
+            # unlabelled token: rotation must not relabel.
+            "key_id": self._key_id,
             "manifest_hash": self._manifest_hash,
             "verification_hash": self._verification_hash,
             "bundle_hash": self._bundle_hash,
@@ -690,9 +689,47 @@ def mint_live_provenance(verdict, frames, *, symbol):
     if not hmac.compare_digest(_expected, _claimed):
         return None
     if "verdict_hmac_unverified" in (verdict.get("owed")
-                                     or []):
+                                     or []) \
+            or "verdict_frames_unbound" in (
+                verdict.get("owed") or []):
+        return None
+    # verdict_hash is excluded from the HMAC; recompute it
+    # so per-replay mutation cannot defeat dedupe.
+    _vh = _hex(verdict.get("verdict_hash"))
+    # runbook hashes the verdict with verdict_hash absent
+    # (assigned after); recompute over that exact shape.
+    _vbody = {k: v for k, v in verdict.items()
+              if k != "verdict_hash"}
+    try:
+        _vcanon = json.dumps(
+            _vbody, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True, default=str).encode()
+    except (TypeError, ValueError, RecursionError,
+            MemoryError, OverflowError):
+        return None
+    if _vh is None or hashlib.sha256(
+            _vcanon).hexdigest() != _vh:
         return None
     sources = frame_sources(frames)
+    # Frame binding: the signed verdict must name exactly
+    # these frames per timeframe (export-lane parity). A
+    # genuine verdict beside swapped/doctored tape refuses.
+    _stated = verdict.get("frame_sources")
+    if sources is None or type(_stated) is not list \
+            or len(_stated) != len(MTF_TFS):
+        return None
+    _stated_by_tf = {}
+    for _entry in _stated:
+        if type(_entry) is not dict \
+                or set(_entry) != {"timeframe", "sha256"} \
+                or _entry.get("timeframe") not in MTF_TFS \
+                or _entry["timeframe"] in _stated_by_tf \
+                or _hex(_entry.get("sha256")) is None:
+            return None
+        _stated_by_tf[_entry["timeframe"]] = _entry["sha256"]
+    if _stated_by_tf != {s["timeframe"]: s["sha256"]
+                         for s in sources}:
+        return None
     closes = frame_last_closes(frames)
     if closes is None:
         return None

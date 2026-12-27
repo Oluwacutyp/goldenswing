@@ -13593,11 +13593,33 @@ class MT5Runner:
                                 bundle = json.load(fh)
                             from .terminal_snapshot_runbook \
                                 import verify_bundle
-                            from ..forecast.provenance import \
-                                mint_live_provenance
+                            from ..forecast.provenance import (
+                                frame_sources,
+                                mint_live_provenance)
+                            from .terminal_evidence import \
+                                identity_key_map
+                            _demo_bundle = None
+                            _demo_path = os.environ.get(
+                                "GS_FORECAST_TERMINAL_"
+                                "DEMO_BUNDLE")
+                            if _demo_path:
+                                with open(
+                                        _demo_path,
+                                        encoding="utf-8") as fh:
+                                    _demo_bundle = json.load(fh)
+                            _prev_key = os.environ.get(
+                                "GS_TERMINAL_PREV_"
+                                "IDENTITY_KEY")
+                            _key_map = identity_key_map(
+                                identity_key, _prev_key) \
+                                if _prev_key else None
                             verdict = verify_bundle(
                                 bundle, now=now,
                                 identity_key=identity_key,
+                                identity_keys=_key_map,
+                                demo_bundle=_demo_bundle,
+                                frame_sources=frame_sources(
+                                    frames_copy),
                                 require_live=True)
                             provenance = mint_live_provenance(
                                 verdict, frames_copy,

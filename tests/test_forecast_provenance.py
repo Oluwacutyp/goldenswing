@@ -149,6 +149,7 @@ def _verdict(**over):
         "promotion_authorized": False, "sent": False,
         "external_send": False, "deleted": False,
         "manifest_hash": "f" * 64, "bundle_hash": "0" * 64,
+        "frame_sources": frame_sources(_frames()),
         "key_id": identity_key_id(IDENTITY_KEY)}
     verdict.update(over)
     if "verdict_hmac" not in over:
@@ -160,6 +161,11 @@ def _verdict(**over):
                 body, sort_keys=True, separators=(",", ":"),
                 ensure_ascii=True, default=str).encode(),
             hashlib.sha256).hexdigest()
+    if "verdict_hash" not in over:
+        verdict["verdict_hash"] = hashlib.sha256(json.dumps(
+            verdict, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True, default=str).encode()
+        ).hexdigest()
     return verdict
 
 
@@ -490,3 +496,27 @@ def test_live_tape_fresh_check_time_recompute():
     # wall-clock live trust refuses the aged tape.
     assert _live_tape_fresh(cap, closes, at=cap)
     assert not _live_tape_fresh(cap, closes)
+
+
+def test_mint_live_refuses_frames_not_in_verdict():
+    frames = _frames()
+    doctored = _frames()
+    doctored["H1"] = doctored["H1"].copy()
+    doctored["H1"].iloc[0, doctored["H1"].columns.get_loc(
+        "close")] = 999.0
+    # Genuine signed verdict, swapped tape: refuses.
+    assert mint_live_provenance(
+        _verdict(), doctored, symbol="XAUUSD") is None
+    # Unbound verdict (no frame_sources) refuses even signed.
+    assert mint_live_provenance(
+        _verdict(frame_sources=None), frames,
+        symbol="XAUUSD") is None
+    assert mint_live_provenance(
+        _verdict(owed=["capture_authenticity_owed",
+                       "verdict_frames_unbound"]),
+        frames, symbol="XAUUSD") is None
+    # verdict_hash mutation refuses (replay dedupe).
+    mutated = _verdict()
+    mutated["verdict_hash"] = "1" * 64
+    assert mint_live_provenance(
+        mutated, frames, symbol="XAUUSD") is None
