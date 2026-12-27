@@ -65,10 +65,15 @@ def _sig(direction, entry, stop, target, score):
     return SimpleNamespace(
         direction=direction, score=score, entry_ref=entry,
         invalidation=stop,
-        # Ladder advances past tp1 (one more R): entry +/- 2.2R
-        # sat NEARER than tp1 for these geometries and the desk
-        # rightly rejects a degenerate ladder (intel3).
-        targets=[target, target + direction * abs(entry - stop)],
+        # Ladder advances past tp1 by one BROKER R: placement
+        # spacing (geo14b) judges rung distance on the buffered
+        # broker stop (structural + 0.25 ATR), so a synthetic
+        # second rung one structural R past tp1 (7.13 on qm_m5
+        # vs 8.38 broker risk) is refused order.invalid_stops.
+        # First target stays verbatim live geometry; only this
+        # synthetic stand-in rung moves, explicitly.
+        targets=[target, target + direction * (
+            abs(entry - stop) + 0.25 * 5.0)],
         atr=5.0, index=100, timestamp=_BAR)
 
 
@@ -132,11 +137,17 @@ def test_pending_limit_and_stop_shapes_place_and_cancel():
         order_kind="limit", order_price=3738.0))
     assert limit.ok, limit.message
     # SELL_STOP below the bid (breakdown through the neckline).
+    # Trigger 3730.0, not 3720.0: at 3720 the unchanged
+    # 3741.01 stop / 3707.33 target pays 12.67/21.01 = 0.60R,
+    # below the 1.50R placement floor (geo14b) and rightly
+    # refused.  At 3730 it pays 22.67/11.01 = 2.06R; stop and
+    # target geometry are unchanged, only the shape-rehearsal
+    # trigger moves to a level the floor admits.
     stop = ex.place_order(OrderRequest(
         symbol="XAUUSDm", direction=-1, volume=0.01,
-        stop_loss=3741.01, entry_ref=3720.0, targets=[3707.33],
+        stop_loss=3741.01, entry_ref=3730.0, targets=[3707.33],
         take_profit=3707.33, atr=5.0, alert_id=alert, magic=260101,
-        order_kind="stop", order_price=3720.0))
+        order_kind="stop", order_price=3730.0))
     assert stop.ok, stop.message
     # BUY_LIMIT below the ask (owner_ema_dir pullback).
     buy = ex.place_order(OrderRequest(
