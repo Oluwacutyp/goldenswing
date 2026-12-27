@@ -90,7 +90,8 @@ import re
 from datetime import datetime, timezone
 
 from goldenswing.execution.terminal_continuity import (
-    SCHEMA as CONTINUITY_SCHEMA, monitor_continuity,
+    LEGACY_POLICY_FINDING, SCHEMA as CONTINUITY_SCHEMA,
+    legacy_policy_filled, monitor_continuity,
     normalize_continuity_policy)
 from goldenswing.execution.terminal_retention_audit import (
     SCHEMA as AUDIT_SCHEMA)
@@ -365,7 +366,28 @@ def score_terminal_health(bundles, *, index=None,
                     "continuity_receipt_alert_send_claimed")
         agrees = supplied == recomputed
         summary["agrees"] = agrees
-        if not agrees:
+        # Legacy-exact supplied continuity receipt (pre
+        # allow-key policy, otherwise exact vs recompute):
+        # blocked by name, never complete over it and never
+        # tamper for the missing key alone.  agrees stays
+        # False -- the stored receipt does not equal the
+        # current-shape recomputation.
+        _legacy_continuity = False
+        if label == "continuity_receipt" and not agrees:
+            _filled = legacy_policy_filled(
+                supplied.get("policy"))
+            if _filled is not None \
+                    and recomputed.get("policy") == _filled:
+                _expected = dict(recomputed)
+                _expected["policy"] = supplied["policy"]
+                _legacy_continuity = all(
+                    supplied.get(k) == _expected.get(k)
+                    for k in set(supplied) | set(_expected)
+                    if k != "continuity_hash")
+        if _legacy_continuity:
+            blocked.append(LEGACY_POLICY_FINDING)
+            owed.append("continuity_receipt_remint_owed")
+        elif not agrees:
             inconsistent.append(
                 f"{label}_mismatch_recomputed_at_scored_at")
             if supplied.get("status") == "complete" \
@@ -949,7 +971,56 @@ def verify_terminal_health(receipt, bundles, *, index=None,
             inconsistent.append(f"receipt_policy_invalid:{exc}")
     blocked: list[str] = []
     if recomputed is not None:
+        # Legacy-exact health policy (pre-allow-key mint):
+        # policy field excused by the filled False, the
+        # embedded continuity hash excused (it was computed
+        # under the old policy shape), and the consumed
+        # continuity recomputed-hash/agrees pair excused
+        # only in the honest direction (stored agrees True
+        # under the old shape, recompute agrees False).
+        # Every other field must match exactly.  Blocked,
+        # never complete, never tamper for the missing key
+        # alone; caller allow=true mismatches as before.
+        _legacy_filled = legacy_policy_filled(
+            receipt.get("policy"),
+            extra_keys=_EXTRA_POLICY_KEYS)
+        _legacy_policy = _legacy_filled is not None \
+            and recomputed["policy"] == _legacy_filled
+        if _legacy_policy:
+            blocked.append(LEGACY_POLICY_FINDING)
         for key in sorted(_RECEIPT_KEYS - {"health_hash"}):
+            if key == "policy" and _legacy_policy:
+                continue
+            if key == "continuity" and _legacy_policy:
+                _stored = receipt.get(key) \
+                    if isinstance(receipt.get(key), dict) \
+                    else {}
+                _fresh = recomputed[key]
+                if all(_stored.get(k) == _fresh.get(k)
+                       for k in set(_stored) | set(_fresh)
+                       if k != "continuity_hash"):
+                    continue
+            if key == "consumed_verdicts" and _legacy_policy:
+                _stored = receipt.get(key) \
+                    if isinstance(receipt.get(key), dict) \
+                    else {}
+                _fresh = recomputed[key]
+                _s_cont = _stored.get("continuity") \
+                    if isinstance(_stored.get("continuity"),
+                                  dict) else {}
+                _f_cont = _fresh.get("continuity") or {}
+                _cont_ok = all(
+                    _s_cont.get(k) == _f_cont.get(k)
+                    for k in set(_s_cont) | set(_f_cont)
+                    if k not in ("recomputed_hash", "agrees")) \
+                    and _s_cont.get("agrees") in (True, None) \
+                    and _f_cont.get("agrees") in (False, None)
+                _rest_ok = all(
+                    _stored.get(k) == _fresh.get(k)
+                    for k in set(_stored) | set(_fresh)
+                    if k != "continuity")
+                if _cont_ok and _rest_ok:
+                    continue
             if receipt.get(key) != recomputed[key]:
                 inconsistent.append(f"receipt_{key}_mismatch")
         if receipt.get("status") == "complete" \

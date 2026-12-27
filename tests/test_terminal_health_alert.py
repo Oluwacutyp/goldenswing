@@ -1036,3 +1036,23 @@ def test_pattern_hardening_read_write_out(tmp_path):
         "goldenswing.execution.terminal_health_alert")
     assert own.CLAIM_SCOPE == \
         "consistency_only_not_capture_authenticity"
+
+
+def test_legacy_policy_current_health_not_quiet():
+    bundles = hourly_bundles()
+    receipt = score(bundles)
+    legacy = copy.deepcopy(receipt)
+    del legacy["policy"]["allow_demo_identity_change"]
+    legacy["health_hash"] = _hash({
+        k: v for k, v in legacy.items()
+        if k != "health_hash"})
+    decided = evaluate([legacy], bundles)
+    assert decided["status"] == "blocked", decided["findings"]
+    assert "current_verify:receipt_legacy_policy_allow_demo_" \
+        "identity_change_unbound" in decided["blocked_findings"]
+    assert "health_receipt_remint_owed" in decided["owed"]
+    assert "legacy_policy_receipt_not_quiet" in \
+        decided["reasons"]
+    assert decided["escalation_level"] >= 1
+    assert decided["action"] != "no_action"
+    assert decided["live_allowed"] is False

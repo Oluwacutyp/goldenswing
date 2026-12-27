@@ -246,6 +246,40 @@ def normalize_continuity_policy(policy=None) -> dict:
     return merged
 
 
+LEGACY_POLICY_FINDING = (
+    "receipt_legacy_policy_allow_demo_identity_change_unbound")
+
+
+def legacy_policy_filled(policy, extra_keys=()):
+    """Filled policy for an exact pre-allow-key policy, or None.
+
+    Receipts minted before ``allow_demo_identity_change``
+    joined the continuity policy carry the exact old key set
+    (continuity keys minus that key, plus any caller layer's
+    extra keys).  Pre-key semantics had no demo identity
+    waiver at all, so filling ``False`` is semantically
+    exact, not an approximation.  Anything else -- a missing
+    second key, an unknown key, an invalid value -- is not
+    the legacy shape and returns None.  The legacy shape
+    verifies blocked, never complete and never tamper for
+    the missing key alone (the legacy identity_key_id
+    receipt decision): a new receipt stripped of the key
+    and rehashed is indistinguishable and lands in the same
+    blocked class, so acceptance cannot launder; where
+    ``allow=true`` mattered, recompute under ``False``
+    diverges and stays inconsistent.
+    """
+    if not isinstance(policy, dict):
+        return None
+    expected = (_POLICY_KEYS
+                - {"allow_demo_identity_change"}) | set(extra_keys)
+    if set(policy) != expected:
+        return None
+    filled = dict(policy)
+    filled["allow_demo_identity_change"] = False
+    return filled
+
+
 def _claim_findings(label, obj, schema, hash_field):
     """Forgery-shaped claims in a plan/audit receipt itself."""
     inconsistent = []
@@ -1161,7 +1195,22 @@ def verify_continuity(receipt, bundles, *, index=None,
             inconsistent.append(f"receipt_policy_invalid:{exc}")
     blocked: list[str] = []
     if recomputed is not None:
+        # Legacy-exact policy (pre-allow-key mint): the policy
+        # field alone may differ by the filled False; every
+        # other field must still match recompute exactly.
+        # Blocked, never complete, never tamper for the
+        # missing key alone; a caller declaring allow=true
+        # against a legacy receipt mismatches as before
+        # (recomputed policy then differs from the fill).
+        _legacy_filled = legacy_policy_filled(
+            receipt.get("policy"))
+        _legacy_policy = _legacy_filled is not None \
+            and recomputed["policy"] == _legacy_filled
+        if _legacy_policy:
+            blocked.append(LEGACY_POLICY_FINDING)
         for key in sorted(_RECEIPT_KEYS - {"continuity_hash"}):
+            if key == "policy" and _legacy_policy:
+                continue
             if receipt.get(key) != recomputed[key]:
                 inconsistent.append(f"receipt_{key}_mismatch")
         if receipt.get("status") == "complete" \

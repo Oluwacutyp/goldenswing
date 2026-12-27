@@ -224,6 +224,10 @@ ROTATION_FINDING_CLASSES = (
      "demo_proof_key_generation_mismatch"),
     ("demo_rebind_identity_binding_unbound",
      "identity_binding_unbound_legacy_not_actionable"),
+    ("receipt_legacy_policy_allow_demo_identity_change_"
+     "unbound",
+     "receipt_legacy_policy_allow_demo_identity_change_"
+     "unbound"),
 )
 # Closed suffix grammar after a rotation prefix: env /
 # entry location / field names only. Arbitrary suffix
@@ -675,7 +679,11 @@ def audit_health_alert_delivery(
                 + verdict.get("inconsistent_findings", []))
             if klass})
         warnings += _rotation
-        if _rotation:
+        if any(k.startswith("receipt_legacy_policy_")
+               for k in _rotation):
+            owed.append("receipt_remint_owed")
+        if any(not k.startswith("receipt_legacy_policy_")
+               for k in _rotation):
             owed.append(
                 "active_generation_capture_or_rebind_proof")
             if any(k.startswith("identity_binding_")

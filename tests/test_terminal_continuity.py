@@ -1167,3 +1167,49 @@ def test_continuity_identity_key_id_grouping():
         assert block["distinct_key_ids"] == 1
         assert block["key_id_transitions"] == []
         assert block["unlabelled_key_id_bundles"] == 0
+
+
+def test_legacy_policy_receipt_blocked_never_tamper():
+    # Pre-allow-key mint: exact old policy key set, self-hash
+    # over the legacy body.  Verifies blocked by name, never
+    # complete, never inconsistent for the missing key alone.
+    bundles = hourly_bundles()
+    index = indexed_archive(
+        bundles, NOW + 2 * HOUR + timedelta(minutes=30))
+    receipt = monitor(bundles, index=index)
+    assert receipt["status"] == "complete"
+    legacy = copy.deepcopy(receipt)
+    del legacy["policy"]["allow_demo_identity_change"]
+    legacy = _rehash_continuity(legacy)
+    verdict = verify_continuity(
+        legacy, bundles, index=index, identity_key=KEY)
+    assert verdict["status"] == "blocked", verdict
+    assert verdict["ok"] is False
+    assert verdict["blocked_findings"] == [
+        "receipt_legacy_policy_allow_demo_identity_change_"
+        "unbound"]
+    assert verdict["inconsistent_findings"] == []
+    assert verdict["live_allowed"] is False
+    # Caller declaring allow=true against legacy mismatches.
+    declared = verify_continuity(
+        legacy, bundles, index=index, identity_key=KEY,
+        policy=dict(HOURLY, allow_demo_identity_change=True))
+    assert declared["status"] == "inconsistent"
+    assert "receipt_policy_mismatch" in \
+        declared["inconsistent_findings"]
+    # Any other divergence stays tamper-class.
+    tampered = copy.deepcopy(legacy)
+    tampered["counts"] = dict(tampered["counts"], bundles=99)
+    verdict = verify_continuity(
+        _rehash_continuity(tampered), bundles, index=index,
+        identity_key=KEY)
+    assert verdict["status"] == "inconsistent"
+    # Missing a second policy key is not the legacy shape.
+    shrunk = copy.deepcopy(legacy)
+    del shrunk["policy"]["require_index"]
+    verdict = verify_continuity(
+        _rehash_continuity(shrunk), bundles, index=index,
+        identity_key=KEY)
+    assert verdict["status"] == "inconsistent"
+    assert "receipt_policy_mismatch" in \
+        verdict["inconsistent_findings"]

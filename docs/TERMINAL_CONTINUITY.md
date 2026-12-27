@@ -152,6 +152,21 @@ alert-sent claim, and deleted/live/promotion claims are
 inconsistent by name. An authentic blocked or inconsistent
 receipt verifies as exactly that — authentic, not complete.
 
+Receipts minted before `allow_demo_identity_change` joined
+the policy carry the exact old policy key set. Those verify
+**blocked** named
+`receipt_legacy_policy_allow_demo_identity_change_unbound`
+-- never complete, never tamper for the missing key alone
+(pre-key semantics had no waiver, so recompute under
+`allow=false` is exact; a stripped-and-rehashed new receipt
+lands in the same blocked class). Re-mint from the bundles
+to clear it; declaring `--allow-demo-identity-change`
+against a legacy receipt mismatches by name. Stored
+alert/delivery/watch receipts minted from a legacy health
+receipt predate this class and verify inconsistent by
+mismatch -- re-mint the chain from the bundles, never
+upgrade a stored receipt.
+
 Exit codes: `0` continuity complete / receipt verified
 complete, `3` blocked or inconsistent, `2` usage or unreadable
 input. Inputs are size-capped (5 MB), regular-file, no-follow

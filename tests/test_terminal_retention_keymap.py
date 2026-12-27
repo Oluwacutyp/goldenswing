@@ -1523,3 +1523,117 @@ def test_demo_rebind_retired_expiry_and_continuity_policy():
                "undeclared" in f
                for f in undeclared["blocked_findings"]), \
         undeclared["blocked_findings"]
+
+
+def test_demo_recapture_after_real_two_proofs_clears_archive(
+        tmp_path):
+    # Operator recapture sequence: demo-old + real-new with
+    # demo rebind proof blocks latest-record; re-capturing
+    # demo under the active generation after the real
+    # capture clears it only with BOTH proofs -- the demo
+    # proof (demo->real) and a same-environment proof
+    # binding demo-old -> demo-recap exact hashes.
+    bundles, _ = rotated_archive()
+    demo_old, _, real_new = bundles
+    demo_recap = _fix_receipt_hmac(
+        forged(NOW + timedelta(hours=3), 0, NEW), NEW)
+    demo_proof = demo_rebind_proof(demo_old, real_new)
+    same_env_proof = make_key_rebind_proof(
+        old_key=OLD, new_key=NEW, environment="demo",
+        symbol="XAUUSD",
+        old_login_hmac=demo_old["manifest"]["account"][
+            "login_hmac"],
+        old_server_hmac=demo_old["manifest"]["terminal"][
+            "server_hmac"],
+        new_login_hmac=demo_recap["manifest"]["account"][
+            "login_hmac"],
+        new_server_hmac=demo_recap["manifest"]["terminal"][
+            "server_hmac"],
+        old_bundle_hash=_bundle_hash(demo_old),
+        new_bundle_hash=_bundle_hash(demo_recap),
+        rebound_at=(NOW + timedelta(minutes=30)).isoformat())
+    key_map = identity_key_map(NEW, OLD)
+    archive = [demo_old, real_new, demo_recap]
+    # Demo proof only: latest gate clears, generation
+    # transition in demo still blocks by name.
+    one_proof = audit_archive(
+        archive, now=NOW + timedelta(hours=4),
+        identity_key=NEW, identity_keys=key_map,
+        rebind_proofs=[demo_proof],
+        allow_demo_identity_change=True)
+    assert one_proof["status"] != "complete"
+    assert "archive_latest_record_not_active_generation:demo" \
+        not in one_proof["blocked_findings"]
+    assert any(f.startswith(
+        "identity_key_generation_changed_in_archive")
+        for f in one_proof["blocked_findings"]), \
+        one_proof["blocked_findings"]
+    # Both proofs: complete, stale demo-capture owed gone.
+    verdict = audit_archive(
+        archive, now=NOW + timedelta(hours=4),
+        identity_key=NEW, identity_keys=key_map,
+        rebind_proofs=[demo_proof, same_env_proof],
+        allow_demo_identity_change=True)
+    assert verdict["status"] == "complete", \
+        verdict["findings"]
+    assert "active_generation_demo_capture_owed" not in \
+        verdict["owed"]
+    assert verdict["live_allowed"] is False
+    # Archive CLI proves the same sequence end to end
+    # (wall-clock freshness makes the dated fixture
+    # expired-at-audit; assert the named gates, not exit 0).
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    paths = []
+    for name, bundle in (("demo_old", demo_old),
+                         ("real", real_new),
+                         ("demo_recap", demo_recap)):
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(bundle))
+        paths.append(path)
+    proof_paths = []
+    for name, proof in (("demo_proof", demo_proof),
+                        ("same_env", same_env_proof)):
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(proof))
+        proof_paths.append(path)
+    script = Path(__file__).resolve().parents[1] / "scripts" / \
+        "terminal_snapshot_archive.py"
+    env = dict(os.environ, GS_TERMINAL_IDENTITY_KEY=NEW,
+               GS_TERMINAL_PREV_IDENTITY_KEY=OLD)
+    cmd = [sys.executable, str(script),
+           "--allow-demo-identity-change"]
+    for path in paths:
+        cmd += ["--bundle", str(path)]
+    for path in proof_paths:
+        cmd += ["--rebind-proof", str(path)]
+    run = subprocess.run(cmd, capture_output=True, text=True,
+                         env=env)
+    cli = json.loads(run.stdout)
+    assert "archive_latest_record_not_active_generation:demo" \
+        not in cli["blocked_findings"], run.stderr
+    assert not any(f.startswith(
+        "identity_key_generation_changed_in_archive")
+        for f in cli["blocked_findings"]), cli["blocked_findings"]
+    assert "active_generation_demo_capture_owed" not in \
+        cli["owed"]
+    assert cli["live_allowed"] is False
+
+
+def test_legacy_policy_class_survives_delivery_watch_vocab():
+    from goldenswing.execution.terminal_health_alert_delivery \
+        import rotation_finding_class
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch import (
+            _sanitize_finding)
+    finding = ("receipt_legacy_policy_allow_demo_identity_"
+               "change_unbound")
+    assert rotation_finding_class(
+        f"alert_verify:current_verify:{finding}") == finding
+    assert _sanitize_finding(
+        f"alert_verify:current_verify:{finding}") == finding
+    # Arbitrary suffix never collapse-accepted.
+    assert rotation_finding_class(
+        f"{finding}:secret_shaped_suffix") is None

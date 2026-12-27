@@ -175,6 +175,11 @@ same `--manifest` + `--identity` pair applies to
   generation, and `mint_live_provenance` scope-allowlists
   against the rebind scope, so no live token mints from
   it. Same-environment proofs never cover demo-first.
+  Clearing the archive takes both proofs (demo proof plus
+  same-environment demo-old -> demo-recap proof; see
+  TERMINAL_SNAPSHOT_ARCHIVE.md), and minting then needs a
+  fresh real capture after the recap demo, verified
+  against the active demo -- recapture alone never mints.
 - Every persisted verdict/artifact names the evaluated
   tape: `cap_timestamp` (decision clock), per-timeframe
   `evaluated_frame_sources_sha256`, `evaluated_rows` and

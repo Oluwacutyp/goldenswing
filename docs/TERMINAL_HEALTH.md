@@ -160,6 +160,26 @@ are inconsistent by name. An authentic blocked, inconsistent,
 or degraded receipt verifies as exactly that — authentic, not
 healthy.
 
+Receipts minted before `allow_demo_identity_change` joined
+the policy carry the exact old policy key set. Those verify
+**blocked** named
+`receipt_legacy_policy_allow_demo_identity_change_unbound`
+-- never complete, never tamper for the missing key alone
+(pre-key semantics had no waiver, so recompute under
+`allow=false` is exact; a stripped-and-rehashed new receipt
+lands in the same blocked class). Re-mint from the bundles
+to clear it; declaring `--allow-demo-identity-change`
+against a legacy receipt mismatches by name. Stored
+alert/delivery/watch receipts minted from a legacy health
+receipt predate this class and verify inconsistent by
+mismatch -- re-mint the chain from the bundles, never
+upgrade a stored receipt.
+A new score consuming a legacy continuity
+receipt blocks the same way (`continuity_receipt_remint_owed`,
+`agrees: false`), and an alert over a legacy current health
+receipt is never a quiet level 0
+(`health_receipt_remint_owed`).
+
 Exit codes: `0` evidence complete / receipt verified complete
 (the grade may still be `degraded` — read it), `3` blocked or
 inconsistent, `2` usage or unreadable input. Inputs are

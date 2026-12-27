@@ -1096,7 +1096,24 @@ def audit_archive(bundles, *, index=None, now=None,
                 != "snapshot_recomputed":
             blocked.append(f"{label}:snapshot_recompute_required")
         for item in verdict.get("owed", []):
-            if item == "demo_bundle_reverify_owed" \
+            if item == "active_generation_demo_capture_owed" \
+                    and _active_kid is not None and any(
+                        r.get("environment") == "demo"
+                        and r.get("proof_level")
+                        == "live_terminal"
+                        and r.get("key_id") == _active_kid
+                        for r in records) and not any(
+                        f == "archive_latest_record_not_"
+                        "active_generation:demo"
+                        for f in blocked):
+                # Demo re-captured under the active
+                # generation: the real bundle's stale owed
+                # is discharged, named as a note so cleared
+                # is distinguishable from still-owed.
+                notes.append(
+                    f"{label}:active_generation_demo_"
+                    "recapture_discharges_owed")
+            elif item == "demo_bundle_reverify_owed" \
                     and record["demo_used_sequence"] is not None:
                 # The archive re-verified that demo at its own
                 # capture and supplied the bundle itself.

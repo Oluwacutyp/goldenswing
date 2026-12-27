@@ -1366,3 +1366,49 @@ def test_owed_and_claim_scope_consumed_not_silently_healthy():
     assert verdict["deleted"] is False
     assert verdict["live_allowed"] is False
     assert verdict["promotion_authorized"] is False
+
+
+def test_legacy_policy_health_blocked_and_continuity_consume():
+    bundles = hourly_bundles()
+    index = indexed_archive(
+        bundles, NOW + 2 * HOUR + timedelta(minutes=30))
+    receipt = score(bundles, index=index)
+    assert receipt["status"] == "complete", receipt["findings"]
+    # Faithful pre-allow-key health mint: policy key absent,
+    # embedded continuity hash computed under old shape.
+    continuity = monitor_continuity(
+        bundles, index=index, now=NOW + 3 * HOUR,
+        policy=HOURLY, identity_key=KEY)
+    legacy_continuity = copy.deepcopy(continuity)
+    del legacy_continuity["policy"][
+        "allow_demo_identity_change"]
+    legacy_continuity["continuity_hash"] = _hash({
+        k: v for k, v in legacy_continuity.items()
+        if k != "continuity_hash"})
+    legacy = copy.deepcopy(receipt)
+    del legacy["policy"]["allow_demo_identity_change"]
+    legacy["continuity"]["continuity_hash"] = \
+        legacy_continuity["continuity_hash"]
+    legacy = _rehash_health(legacy)
+    verdict = verify_terminal_health(
+        legacy, bundles, index=index, identity_key=KEY)
+    assert verdict["status"] == "blocked", verdict
+    assert verdict["ok"] is False
+    assert verdict["blocked_findings"] == [
+        "receipt_legacy_policy_allow_demo_identity_change_"
+        "unbound"]
+    assert verdict["inconsistent_findings"] == []
+    assert verdict["live_allowed"] is False
+    # New score consuming the legacy continuity receipt:
+    # blocked by name, agrees False, never tamper-class.
+    scored = score(
+        bundles, index=index,
+        continuity_receipt=legacy_continuity)
+    assert scored["status"] == "blocked", scored["findings"]
+    assert "receipt_legacy_policy_allow_demo_identity_" \
+        "change_unbound" in scored["blocked_findings"]
+    assert "continuity_receipt_remint_owed" in scored["owed"]
+    assert scored["consumed_verdicts"]["continuity"][
+        "agrees"] is False
+    assert not any("mismatch_recomputed" in f
+                   for f in scored["inconsistent_findings"])

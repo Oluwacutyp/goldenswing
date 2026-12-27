@@ -394,6 +394,14 @@ def evaluate_health_alert(health_receipts, bundles, *,
             blocked += [
                 f"current_verify:{f}"
                 for f in verdict["blocked_findings"]]
+            if any("receipt_legacy_policy_" in f
+                   for f in verdict["blocked_findings"]):
+                # Legacy-policy current receipt: evidence
+                # recomputes, but the stored receipt is
+                # blocked-class -- never a quiet level 0.
+                owed.append("health_receipt_remint_owed")
+                reasons.append(
+                    "legacy_policy_receipt_not_quiet")
     grade = recomputed["health_grade"] if recomputed else "unknown"
     current_status = recomputed["status"] if recomputed else None
     score_bps = recomputed["score_bps"] if recomputed else None
@@ -462,6 +470,9 @@ def evaluate_health_alert(health_receipts, bundles, *,
                 >= policy["critical_escalate_after"]:
             level = 3
             reasons.append("critical_persistence_pages")
+    if "health_receipt_remint_owed" in owed and level < 1 \
+            and not inconsistent:
+        level = 1
     if score_delta is not None and grade != "healthy" \
             and -score_delta >= policy["score_drop_escalate_bps"] \
             and level < 3:

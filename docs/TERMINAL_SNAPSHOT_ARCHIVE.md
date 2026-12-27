@@ -70,6 +70,41 @@ python scripts/terminal_snapshot_archive.py \
     --require-index --require-live-demo
 ```
 
+After an identity-key rotation the audit also needs the
+previous key and rebind proofs (repeatable):
+`--prev-identity-key-env GS_TERMINAL_PREV_IDENTITY_KEY
+--rebind-proof <proof.json>`, plus
+`--allow-demo-identity-change` when demo/real logins
+legitimately differ. The latest live record in each
+environment must carry the active generation
+(`archive_latest_record_not_active_generation:<env>`);
+any-active is not enough.
+
+**Demo re-capture after rotation (operator sequence).**
+Demo-old + real-new with a dual-signed demo rebind proof
+attests demo-first in the core verifier, but the archive
+still blocks until the demo is re-captured under the active
+generation. Re-capture alone does not clear the archive:
+keep both proofs -- the demo proof (demo-old -> real-new)
+**and** a same-environment proof binding demo-old ->
+demo-recap exact bundle hashes -- or the demo generation
+transition blocks named
+(`identity_key_generation_changed_in_archive:demo`). The
+recap must be `live_terminal` and strictly later than the
+old demo (a same-instant tie blocks); rebuild the index
+after adding it, then re-audit with both `--rebind-proof`
+files. A complete archive no longer owes
+`active_generation_demo_capture_owed` (discharged by note).
+Proofs are minted with the library functions
+`make_demo_key_rebind_proof` / `make_key_rebind_proof`
+(`goldenswing.execution.terminal_evidence`) -- there is no
+proof-mint CLI; both keys stay in the operator's hands,
+env-only, never in a file or command line. Minting live
+provenance needs more than the recap: capture a **fresh
+real bundle after** the recap demo and verify it against
+the active demo within the demo gap window; the old
+rebind-attested real verdict never mints.
+
 Each bundle is re-verified **at its own capture time**. Archived
 bundles are expected to be expired by audit time; expiry is
 counted (`expired_at_audit`), not treated as tampering. On top
