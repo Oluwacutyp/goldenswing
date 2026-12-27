@@ -283,7 +283,10 @@ def test_consistency_unpinned_pinned_required():
         anchor, proof, pinned, now=NOW + timedelta(hours=7))
     assert verdict["verified"] is True
     assert verdict["consistency_status"] == "checked_pinned"
-    assert verdict["owed"] == []
+    # Pinned prior proves append-only from the operator
+    # sequence; fork after the pin stays split-view owed.
+    assert verdict["owed"] == [
+        "external_proof_log_split_view_owed"]
     # Pin mismatch / required-missing / tampered path /
     # prior larger / time regression all block by name.
     wrong_pin = {**trust, "transparency_prior_sth": {

@@ -34,7 +34,17 @@ revoked-at-genTime entry blocks, supplied-but-
 incomplete coverage blocks, and the operator may
 require CRLs in trust (``rfc3161_revocation_required``);
 withholding a newer CRL is undetectable offline, so
-freshness stays named owed even when checked.
+freshness stays named owed even when checked. An
+archival sequence claim (``revocation_crl_archive``)
+is judged strictly -- consecutive CRL numbers,
+gapless thisUpdate/nextUpdate coverage from genTime,
+path-entry persistence -- and freshness is discharged
+only when the operator pins the archival head per
+issuer key in trust (``rfc3161_crl_archive_pins``:
+AKI, issuer-name hash, CRL number, thisUpdate,
+tbs hash), or
+requires it (``rfc3161_crl_freshness_required``);
+presenter-only sequence evidence never discharges.
 Consistency: a supplied RFC 6962 consistency proof
 against a prior signed tree head is verified; the
 operator may pin that prior head in trust
@@ -43,6 +53,16 @@ operator may pin that prior head in trust
 unpinned prior head proves append-only between two
 signed heads, never split-view freedom against the
 operator's kept sequence, and that stays named owed.
+Gossip evidence (``gossip_sths``: log-signed heads
+with consistency paths to/from the presented head)
+is cross-checked for split view -- same size with a
+different root blocks by name -- and discharges only
+when the operator pins a gossip head they observed
+independently (``transparency_gossip_pin``) equal to
+the presented head itself, or
+requires gossip (``transparency_gossip_required``);
+presenter-only gossip never discharges, and no
+witness countersignature is claimed.
 SHA-1/MD5 anywhere refuse by name; RSASSA-PSS
 refuses by name (not implemented, never silently
 accepted). A verified proof proves the anchor_hash
@@ -66,10 +86,12 @@ MAX_TOKEN_BYTES = 65536
 MAX_CERTS = 8
 MAX_CHAIN_DEPTH = 6
 MAX_INCLUSION_PATH = 64
-MAX_CRLS = 8
+MAX_CRLS = 32
+MAX_CRL_TOTAL_BYTES = 8388608
 MAX_CRL_BYTES = 1048576
 MAX_CRL_ENTRIES = 50000
 MAX_CONSISTENCY_PATH = 64
+MAX_GOSSIP_STHS = 8
 MAX_DER_DEPTH = 24
 MAX_DER_NODES = 4096
 CLOCK_SKEW_SECONDS = 300
@@ -843,7 +865,8 @@ class _Crl:
     __slots__ = ("issuer_raw", "this_update", "next_update",
                  "entries", "tbs_raw", "sig_alg", "signature",
                  "aki_key_id", "delta", "covers_user",
-                 "covers_ca", "number", "reasons")
+                 "covers_ca", "number", "reasons",
+                 "raw_sha256")
 
 
 def _extension_fields(seq_node):
@@ -897,6 +920,7 @@ def _parse_crl(raw: bytes) -> _Crl:
     crl.reasons = {}
     crl.number = None
     crl.next_update = None
+    crl.raw_sha256 = hashlib.sha256(raw).hexdigest()
     root = _parse_der(raw, _budget=[MAX_CRL_ENTRIES * 8])
     _expect(root, 16, constructed=True)
     if len(root.children) != 3:
@@ -1032,20 +1056,213 @@ def _parse_crl(raw: bytes) -> _Crl:
     return crl
 
 
-def _check_revocation(path, crls_b64, trust, gen_time, now):
+_HEX40 = __import__("re").compile(r"^[0-9a-f]{40}$")
+
+
+def _crl_archive_trust(trust):
+    """(pins_by_aki, freshness_required, findings).
+
+    Pins are operator configuration: the archival head
+    (AKI + CRL number + SHA-256 of full CRL DER) the
+    operator independently archived per issuer key.
+    Presenter data can never mint a pin."""
+    if not isinstance(trust, dict):
+        return {}, False, []
+    required = trust.get("rfc3161_crl_freshness_required")
+    if required is not None and not isinstance(required, bool):
+        return {}, False, [
+            "external_proof_crl_freshness_requirement_"
+            "malformed"]
+    raw_pins = trust.get("rfc3161_crl_archive_pins")
+    if raw_pins is None:
+        return {}, bool(required), []
+    if not isinstance(raw_pins, list) or not raw_pins \
+            or len(raw_pins) > MAX_CRLS:
+        return {}, bool(required), [
+            "external_proof_crl_archive_pin_malformed"]
+    pins = {}
+    for pin in raw_pins:
+        if not isinstance(pin, dict) or set(pin) != {
+                "issuer_key_id", "issuer_name_sha256",
+                "crl_number", "this_update",
+                "tbs_sha256"} \
+                or not isinstance(pin["issuer_key_id"], str) \
+                or not _HEX40.match(pin["issuer_key_id"]) \
+                or isinstance(pin["crl_number"], bool) \
+                or not isinstance(pin["crl_number"], int) \
+                or pin["crl_number"] < 0 \
+                or not isinstance(
+                    pin["issuer_name_sha256"], str) \
+                or not _HEX64.match(
+                    pin["issuer_name_sha256"]) \
+                or not isinstance(pin["this_update"], str) \
+                or not isinstance(pin["tbs_sha256"], str) \
+                or not _HEX64.match(pin["tbs_sha256"]) \
+                or pin["issuer_key_id"] in pins:
+            return {}, bool(required), [
+                "external_proof_crl_archive_pin_malformed"]
+        pins[pin["issuer_key_id"]] = pin
+    return pins, bool(required), []
+
+
+
+def _judge_crl_archive(cert, validated, pins, gen_time, now):
+    """Strict archival sequence for one path cert.
+
+    Scope is the path certificate serial only (entry
+    persistence/mutation); whole-CRL monotonicity is
+    not claimed. Returns (findings, pinned_head_time):
+    the operator-pinned head's thisUpdate when a pin
+    binds this issuer, else None. A tail beyond the
+    pin is judged but never upgrades the discharge."""
+    from datetime import timedelta
+    findings = []
+    # Exact duplicates dedupe; same number with
+    # different tbs already blocked as conflicting.
+    by_sha = {}
+    for crl in validated:
+        by_sha.setdefault(crl.raw_sha256, crl)
+    sequence = sorted(by_sha.values(),
+                      key=lambda crl: crl.number)
+    if not sequence:
+        return ["external_proof_crl_archive_sequence_"
+                "missing"], None
+    for crl in sequence:
+        if cert.is_ca and not crl.covers_ca:
+            findings.append(
+                "external_proof_crl_archive_scope_mismatch")
+        if not cert.is_ca and not crl.covers_user:
+            findings.append(
+                "external_proof_crl_archive_scope_mismatch")
+        if crl.next_update is None:
+            findings.append(
+                "external_proof_crl_archive_next_update_"
+                "missing")
+        if crl.this_update > now + timedelta(
+                seconds=CLOCK_SKEW_SECONDS):
+            findings.append(
+                "external_proof_crl_archive_future_crl")
+        if crl.this_update < cert.not_before \
+                or crl.this_update > cert.not_after:
+            findings.append(
+                "external_proof_crl_archive_outside_"
+                "validity")
+    for prev, cur in zip(sequence, sequence[1:]):
+        if cur.number != prev.number + 1:
+            findings.append(
+                "external_proof_crl_archive_sequence_gap")
+        if cur.this_update <= prev.this_update:
+            findings.append(
+                "external_proof_crl_archive_time_"
+                "regression")
+        # Path-serial entry persistence: disappearance
+        # before expiry blocks (certificateHold release
+        # excepted); any mutation of effective time or
+        # reason blocks.
+        prev_entry = prev.entries.get(cert.serial)
+        cur_entry = cur.entries.get(cert.serial)
+        if prev_entry is not None and cur_entry is None:
+            prev_reason = prev.reasons.get(
+                cert.serial, (None, None))[0]
+            if prev_reason != 6:
+                findings.append(
+                    "external_proof_crl_archive_entry_"
+                    "disappeared")
+        elif prev_entry is not None and cur_entry is not None:
+            if prev_entry != cur_entry or prev.reasons.get(
+                    cert.serial) != cur.reasons.get(
+                        cert.serial):
+                findings.append(
+                    "external_proof_crl_archive_entry_"
+                    "mutated")
+    if not any(crl.this_update <= gen_time
+               and crl.next_update is not None
+               and crl.next_update >= gen_time
+               for crl in sequence):
+        findings.append(
+            "external_proof_crl_archive_no_covering_crl")
+    pinned_time = None
+    if pins:
+        aki_hex = sequence[0].aki_key_id.hex() \
+            if sequence[0].aki_key_id else None
+        pin = pins.get(aki_hex)
+        if pin is None:
+            findings.append(
+                "external_proof_crl_archive_pin_missing")
+        else:
+            head = [crl for crl in sequence
+                    if crl.number == pin["crl_number"]]
+            if not head:
+                # Sequence ends before the pinned head:
+                # withholding is now known, not owed.
+                findings.append(
+                    "external_proof_crl_archive_pin_"
+                    "not_reached")
+            else:
+                crl = head[0]
+                if hashlib.sha256(
+                        crl.issuer_raw).hexdigest() \
+                        != pin["issuer_name_sha256"] \
+                        or hashlib.sha256(
+                            crl.tbs_raw).hexdigest() \
+                        != pin["tbs_sha256"] \
+                        or crl.this_update.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ") \
+                        != pin["this_update"]:
+                    findings.append(
+                        "external_proof_crl_archive_pin_"
+                        "mismatch")
+                elif crl.this_update < gen_time:
+                    findings.append(
+                        "external_proof_crl_archive_pin_"
+                        "stale_before_gen_time")
+                else:
+                    pinned_time = crl.this_update
+    return sorted(set(findings)), pinned_time
+
+
+
+def _check_revocation(path, crls_b64, trust, gen_time, now,
+                      archive_claim=None):
     """Judge supplied CRLs for path[:-1] at gen_time.
 
     The pinned root is the operator's trust decision and
     is not CRL-checked. Supplied evidence must cover
     every non-root certificate or it blocks; absent
     evidence blocks only when the operator required it.
+    Archival claim / operator archive pins / freshness
+    requirement force strict sequence judging (see
+    module docstring); status then distinguishes
+    pinned from presenter-only sequence evidence.
     Returns (findings, status, checked_as_of)."""
     required = trust.get("rfc3161_revocation_required") \
         if isinstance(trust, dict) else None
     if required is not None and not isinstance(required, bool):
         return ["external_proof_revocation_requirement_"
                 "malformed"], "invalid", None
+    pins, freshness_required, pin_findings = \
+        _crl_archive_trust(trust)
+    if pin_findings:
+        return pin_findings, "invalid", None
+    if archive_claim is not None and (
+            not isinstance(archive_claim, dict)
+            or archive_claim != {"sequence": True}):
+        return ["external_proof_crl_archive_claim_"
+                "malformed"], "invalid", None
+    # Operator pins/requirement force archival judging:
+    # no presenter downgrade to supplied-only checking.
+    archive_judged = archive_claim is not None \
+        or bool(pins) or freshness_required
+    if freshness_required and not pins:
+        return ["external_proof_crl_freshness_required_"
+                "missing"], "invalid", None
     if crls_b64 is None:
+        if freshness_required or pins:
+            return ["external_proof_crl_archive_required_"
+                    "missing"], "unchecked", None
+        if archive_claim is not None:
+            return ["external_proof_crl_archive_required_"
+                    "missing"], "unchecked", None
         if required:
             return ["external_proof_revocation_required_"
                     "missing"], "unchecked", None
@@ -1055,6 +1272,7 @@ def _check_revocation(path, crls_b64, trust, gen_time, now):
         return ["external_proof_crl_malformed"], "invalid", None
     findings = []
     crls = []
+    total_bytes = 0
     for item in crls_b64:
         if not isinstance(item, str):
             findings.append("external_proof_crl_malformed")
@@ -1064,7 +1282,9 @@ def _check_revocation(path, crls_b64, trust, gen_time, now):
         except (binascii.Error, ValueError):
             findings.append("external_proof_crl_malformed")
             continue
-        if not raw or len(raw) > MAX_CRL_BYTES:
+        total_bytes += len(raw)
+        if not raw or len(raw) > MAX_CRL_BYTES \
+                or total_bytes > MAX_CRL_TOTAL_BYTES:
             findings.append("external_proof_crl_malformed")
             continue
         try:
@@ -1096,9 +1316,13 @@ def _check_revocation(path, crls_b64, trust, gen_time, now):
         return sorted(set(findings)), "invalid", None
     from datetime import timedelta
     checked_as_of = None
+    validated_ids = set()
+    path_akis = set()
+    pinned_times = []
     for index, cert in enumerate(path[:-1]):
         issuer = path[index + 1]
         usable = []
+        validated = []
         matched_issuer = False
         for crl in crls:
             if crl.issuer_raw != cert.issuer_raw:
@@ -1131,6 +1355,9 @@ def _check_revocation(path, crls_b64, trust, gen_time, now):
                 findings.append(
                     "external_proof_crl_aki_mismatch")
                 continue
+            validated.append(crl)
+            validated_ids.add(id(crl))
+            path_akis.add(ski.hex())
             if cert.is_ca and not crl.covers_ca:
                 continue
             if not cert.is_ca and not crl.covers_user:
@@ -1151,6 +1378,13 @@ def _check_revocation(path, crls_b64, trust, gen_time, now):
         if not matched_issuer:
             findings.append(
                 "external_proof_crl_issuer_unmatched")
+        if archive_judged:
+            archive_findings, pinned_time = \
+                _judge_crl_archive(
+                    cert, validated, pins, gen_time, now)
+            findings += archive_findings
+            if pinned_time is not None:
+                pinned_times.append(pinned_time)
         if not usable:
             findings.append(
                 "external_proof_revocation_coverage_"
@@ -1179,13 +1413,29 @@ def _check_revocation(path, crls_b64, trust, gen_time, now):
                     findings.append(
                         "external_proof_certificate_"
                         "compromise_time_unknown")
+    if archive_judged:
+        if any(id(crl) not in validated_ids for crl in crls):
+            findings.append(
+                "external_proof_crl_archive_unmatched_crl")
+        if pins and set(pins) - path_akis:
+            findings.append(
+                "external_proof_crl_archive_pin_unmatched")
     if findings:
         return sorted(set(findings)), "invalid", None
+    if archive_judged:
+        if pins:
+            # Discharge anchored at the pinned heads:
+            # earliest pinned thisUpdate, never a tail.
+            return [], "checked_archival_pinned", \
+                min(pinned_times) if pinned_times \
+                else checked_as_of
+        return [], "checked_archival_sequence_" \
+            "unpinned", checked_as_of
     return [], "checked_supplied_crls", checked_as_of
 
 
 def _verify_rfc3161(anchor_hash, token_der, trust, now,
-                    crls_b64=None):
+                    crls_b64=None, archive_claim=None):
     findings = []
     detail = {"policy_oid": None, "gen_time": None,
               "accuracy_seconds": None, "serial": None,
@@ -1466,7 +1716,8 @@ def _verify_rfc3161(anchor_hash, token_der, trust, now,
         if not chain_findings:
             rev_findings, rev_status, rev_as_of = \
                 _check_revocation(
-                    chain_path, crls_b64, trust, gen_time, now)
+                    chain_path, crls_b64, trust, gen_time, now,
+                    archive_claim=archive_claim)
             findings += rev_findings
             detail["revocation_status"] = rev_status
             detail["revocation_checked_as_of"] = (
@@ -1675,12 +1926,177 @@ def _check_consistency(proof, trust, tree_size, root_hex,
                 else "checked_unpinned")
 
 
+_GOSSIP_KEYS = {"tree_size", "root_hash",
+                "sth_timestamp_ms", "sth_signature_b64"}
+_GOSSIP_OPTIONAL = {"consistency_path"}
+
+
+def _check_gossip(proof, trust, tree_size, root_hex,
+                  sth_timestamp_ms, verify_sth, now_ms=None):
+    """Judge log-signed gossip heads vs presented head.
+
+    Gossip STHs carry only the log signature -- no
+    witness identity/countersignature is claimed or
+    read. Presenter gossip can detect equivocation
+    (same size, different root blocks) but never
+    discharge split-view: only an operator pin equal
+    to the presented head itself does. Returns
+    (findings, status, distinct_count)."""
+    required = trust.get("transparency_gossip_required") \
+        if isinstance(trust, dict) else None
+    if required is not None and not isinstance(required, bool):
+        return ["external_proof_gossip_requirement_"
+                "malformed"], "invalid", 0
+    pin = trust.get("transparency_gossip_pin") \
+        if isinstance(trust, dict) else None
+    if pin is not None and (
+            not isinstance(pin, dict)
+            or set(pin) != {"tree_size", "root_hash"}
+            or isinstance(pin.get("tree_size"), bool)
+            or not isinstance(pin.get("tree_size"), int)
+            or pin["tree_size"] < 0
+            or not isinstance(pin.get("root_hash"), str)
+            or not _HEX64.match(pin["root_hash"])):
+        return ["external_proof_gossip_pin_malformed"], \
+            "invalid", 0
+    gossip = proof.get("gossip_sths")
+    if gossip is None:
+        if required or pin is not None:
+            return ["external_proof_gossip_required_"
+                    "missing"], "unchecked", 0
+        return [], "unchecked", 0
+    if not isinstance(gossip, list) or not gossip \
+            or len(gossip) > MAX_GOSSIP_STHS:
+        return ["external_proof_gossip_malformed"], \
+            "invalid", 0
+    findings = []
+    heads = []
+    seen = set()
+    for item in gossip:
+        if not isinstance(item, dict) \
+                or not _GOSSIP_KEYS <= set(item) \
+                or not set(item) <= _GOSSIP_KEYS \
+                | _GOSSIP_OPTIONAL:
+            findings.append("external_proof_gossip_malformed")
+            continue
+        size = item["tree_size"]
+        root = item["root_hash"]
+        ts = item["sth_timestamp_ms"]
+        path_hex = item.get("consistency_path", [])
+        if isinstance(size, bool) or not isinstance(size, int) \
+                or size < 0 or size > (1 << 63) \
+                or not isinstance(root, str) \
+                or not _HEX64.match(root) \
+                or isinstance(ts, bool) \
+                or not isinstance(ts, int) or ts < 0 \
+                or not isinstance(path_hex, list) \
+                or len(path_hex) > MAX_CONSISTENCY_PATH \
+                or any(not isinstance(node, str)
+                       or not _HEX64.match(node)
+                       for node in path_hex):
+            findings.append("external_proof_gossip_malformed")
+            continue
+        key = (size, root, ts)
+        if key in seen:
+            continue
+        seen.add(key)
+        heads.append((size, root, ts, path_hex,
+                      item["sth_signature_b64"]))
+    if findings:
+        return sorted(set(findings)), "invalid", len(heads)
+    # Split view: same size, different root, among
+    # gossip heads and the presented head. No voting.
+    by_size = {tree_size: root_hex}
+    for size, root, _ts, _path, _sig in heads:
+        if size in by_size and by_size[size] != root:
+            findings.append(
+                "external_proof_log_split_view_detected")
+        by_size.setdefault(size, root)
+    skew_ms = CLOCK_SKEW_SECONDS * 1000
+    ordered = sorted(
+        heads + [(tree_size, root_hex, sth_timestamp_ms,
+                  [], None)],
+        key=lambda head: (head[0], head[2]))
+    for (size_a, _r, ts_a, _p, _s), \
+            (size_b, _r2, ts_b, _p2, _s2) in zip(
+                ordered, ordered[1:]):
+        if size_a < size_b and ts_a > ts_b + skew_ms:
+            findings.append(
+                "external_proof_gossip_time_regression")
+    for size, root, ts, path_hex, sig in heads:
+        if now_ms is not None and ts > now_ms + skew_ms:
+            findings.append("external_proof_in_future")
+        sig_finding = verify_sth(ts, size, root, sig)
+        if sig_finding:
+            findings.append(sig_finding)
+        path = [bytes.fromhex(node) for node in path_hex]
+        if size == 0:
+            if root != _EMPTY_ROOT or path:
+                findings.append(
+                    "external_proof_gossip_root_mismatch")
+        elif size == tree_size:
+            if path:
+                findings.append(
+                    "external_proof_gossip_root_mismatch")
+            # root equality judged as split-view above
+        elif size < tree_size:
+            if not path:
+                findings.append(
+                    "external_proof_gossip_consistency_"
+                    "missing")
+            else:
+                computed = _consistency_roots(
+                    size, tree_size, bytes.fromhex(root),
+                    path)
+                if computed is None \
+                        or computed[0].hex() != root \
+                        or computed[1].hex() != root_hex:
+                    findings.append(
+                        "external_proof_gossip_root_"
+                        "mismatch")
+        else:  # size > tree_size: presented -> gossip
+            if not path:
+                findings.append(
+                    "external_proof_gossip_consistency_"
+                    "missing")
+            else:
+                computed = _consistency_roots(
+                    tree_size, size,
+                    bytes.fromhex(root_hex), path)
+                if computed is None \
+                        or computed[0].hex() != root_hex \
+                        or computed[1].hex() != root:
+                    findings.append(
+                        "external_proof_gossip_root_"
+                        "mismatch")
+    pinned = False
+    if pin is not None:
+        if pin["tree_size"] != tree_size \
+                or pin["root_hash"] != root_hex \
+                or tree_size == 0:
+            findings.append(
+                "external_proof_gossip_pin_mismatch")
+        elif not any(size == tree_size and root == root_hex
+                     for size, root, _t, _p, _s in heads):
+            findings.append(
+                "external_proof_gossip_pin_not_presented")
+        else:
+            pinned = True
+    if findings:
+        return sorted(set(findings)), "invalid", len(heads)
+    return [], ("checked_pinned" if pinned
+                else "checked_unpinned"), len(heads)
+
+
+
 def _verify_transparency(anchor_hash, proof, trust, now):
     findings = []
     detail = {"log_id": None, "leaf_index": None,
               "tree_size": None, "sth_time": None,
               "consistency_status": "unchecked",
-              "prior_tree_size": None}
+              "prior_tree_size": None,
+              "gossip_status": "unchecked",
+              "gossip_count": 0}
     pin = trust.get("transparency_log_key_fingerprint") \
         if isinstance(trust, dict) else None
     spki_b64 = trust.get("transparency_log_spki_b64") \
@@ -1800,18 +2216,27 @@ def _verify_transparency(anchor_hash, proof, trust, now):
                 consistency.get("prior_tree_size"), bool):
         detail["prior_tree_size"] = \
             consistency["prior_tree_size"]
+    gossip_findings, gossip_status, gossip_count = \
+        _check_gossip(
+            proof, trust, tree_size, root_hex,
+            timestamp_ms, verify_sth,
+            now_ms=int(now.timestamp() * 1000))
+    findings += gossip_findings
+    detail["gossip_status"] = gossip_status
+    detail["gossip_count"] = gossip_count
     return sorted(set(findings)), detail
 
 
 _RFC3161_KEYS = {"schema", "kind", "anchor_hash",
                  "token_b64"} | set(_FALSE_FLAGS)
-_RFC3161_OPTIONAL = {"revocation_crls_b64"}
+_RFC3161_OPTIONAL = {"revocation_crls_b64",
+                     "revocation_crl_archive"}
 _TRANSPARENCY_KEYS = {
     "schema", "kind", "anchor_hash", "log_id",
     "leaf_index", "tree_size", "inclusion_path",
     "root_hash", "sth_timestamp_ms",
     "sth_signature_b64"} | set(_FALSE_FLAGS)
-_TRANSPARENCY_OPTIONAL = {"consistency"}
+_TRANSPARENCY_OPTIONAL = {"consistency", "gossip_sths"}
 
 
 def verify_external_proof(anchor, proof, trust, *,
@@ -1828,11 +2253,18 @@ def verify_external_proof(anchor, proof, trust, *,
     ``transparency_log_spki_b64`` (pin = SHA-256 of the
     SPKI DER, the CT log_id). Without a pin the proof is
     declared, never verified. Optional proof evidence:
-    ``revocation_crls_b64`` (RFC 3161) and ``consistency``
+    ``revocation_crls_b64`` + ``revocation_crl_archive``
+    (RFC 3161) and ``consistency`` + ``gossip_sths``
     (transparency); optional trust requirements:
     ``rfc3161_revocation_required``,
-    ``transparency_consistency_required`` and
-    ``transparency_prior_sth`` (pinned prior head). ``proven_at`` is genTime
+    ``rfc3161_crl_archive_pins`` /
+    ``rfc3161_crl_freshness_required``,
+    ``transparency_consistency_required``,
+    ``transparency_prior_sth`` (pinned prior head),
+    ``transparency_gossip_required`` /
+    ``transparency_gossip_pin`` (pinned presented
+    head). Presenter-only archive/gossip evidence
+    never discharges an owed. ``proven_at`` is genTime
     plus accuracy (RFC 3161) or the STH time
     (transparency): existence *by* that time, and the
     only time deadline consumers may trust.
@@ -1914,7 +2346,9 @@ def verify_external_proof(anchor, proof, trust, *,
             return result
         proof_findings, detail = _verify_rfc3161(
             anchor_hash, token_der, trust, now,
-            crls_b64=proof.get("revocation_crls_b64"))
+            crls_b64=proof.get("revocation_crls_b64"),
+            archive_claim=proof.get(
+                "revocation_crl_archive"))
         findings += proof_findings
         result["policy_oid"] = detail["policy_oid"]
         result["accuracy_seconds"] = \
@@ -1935,7 +2369,16 @@ def verify_external_proof(anchor, proof, trust, *,
                     "external_proof_before_anchored_at")
         # Conditional keys only: legacy proof verdicts
         # stay byte-identical for receipt recompute.
+        archive_inputs = (
+            proof.get("revocation_crl_archive") is not None
+            or (isinstance(trust, dict) and (
+                trust.get("rfc3161_crl_archive_pins")
+                is not None
+                or trust.get(
+                    "rfc3161_crl_freshness_required")
+                is not None)))
         if proof.get("revocation_crls_b64") is not None \
+                or archive_inputs \
                 or (isinstance(trust, dict) and trust.get(
                     "rfc3161_revocation_required")
                     is not None):
@@ -1943,11 +2386,19 @@ def verify_external_proof(anchor, proof, trust, *,
                 detail["revocation_status"]
             result["revocation_checked_as_of"] = \
                 detail["revocation_checked_as_of"]
-        result["owed"] = [
-            "external_proof_revocation_freshness_owed"
-            if detail["revocation_status"]
-            == "checked_supplied_crls"
-            else "external_proof_revocation_unchecked_owed"]
+        if archive_inputs:
+            result["revocation_archive_scope"] = \
+                "path_certificates"
+        result["owed"] = {
+            "checked_archival_pinned": [],
+            "checked_archival_sequence_unpinned": [
+                "external_proof_revocation_freshness_owed",
+                "external_proof_revocation_archive_"
+                "unpinned_owed"],
+            "checked_supplied_crls": [
+                "external_proof_revocation_freshness_owed"],
+        }.get(detail["revocation_status"],
+              ["external_proof_revocation_unchecked_owed"])
     else:
         proof_findings, detail = _verify_transparency(
             anchor_hash, proof, trust, now)
@@ -1977,13 +2428,41 @@ def verify_external_proof(anchor, proof, trust, *,
                 detail["consistency_status"]
             result["prior_tree_size"] = \
                 detail["prior_tree_size"]
-        result["owed"] = {
-            "checked_pinned": [],
+        # Pinned prior head proves append-only from the
+        # operator sequence; fork after the pin remains
+        # split-view owed (deliberate verdict change
+        # from owed=[] for that lane only).
+        owed = {
+            "checked_pinned": [
+                "external_proof_log_split_view_owed"],
             "checked_unpinned": [
                 "external_proof_log_consistency_"
                 "unpinned_owed"],
         }.get(detail["consistency_status"],
               ["external_proof_log_consistency_owed"])
+        gossip_inputs = (
+            proof.get("gossip_sths") is not None
+            or (isinstance(trust, dict) and (
+                trust.get("transparency_gossip_required")
+                is not None
+                or trust.get("transparency_gossip_pin")
+                is not None)))
+        if gossip_inputs:
+            result["gossip_status"] = detail["gossip_status"]
+            result["gossip_count"] = detail["gossip_count"]
+            if detail["gossip_status"] == "checked_pinned":
+                owed = [item for item in owed if item
+                        != "external_proof_log_split_view_"
+                        "owed"]
+            elif detail["gossip_status"] \
+                    == "checked_unpinned":
+                for item in (
+                        "external_proof_log_gossip_"
+                        "unpinned_owed",
+                        "external_proof_log_split_view_owed"):
+                    if item not in owed:
+                        owed.append(item)
+        result["owed"] = owed
     result["findings"] = sorted(set(findings))
     result["verified"] = not result["findings"] \
         and result["proven_at"] is not None

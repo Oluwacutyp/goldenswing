@@ -345,7 +345,33 @@ operator may pin that head with
 CRLs and split-view against an unpinned prior head
 remain owed by name (`..._revocation_freshness_owed`,
 `..._log_consistency_unpinned_owed`); absent evidence
-keeps the original unchecked/consistency owed. Per-role proofs thread through
+keeps the original unchecked/consistency owed. An
+archival CRL sequence claim (`revocation_crl_archive`)
+is judged strictly (consecutive numbers, covering
+CRL at genTime, path-serial entry persistence --
+scope named `path_certificates`, future/scope/gap/
+disappeared/mutated entries block) and freshness
+discharges only against operator-pinned archival
+heads (`rfc3161_crl_archive_pins`: AKI, issuer-name
+hash, number, thisUpdate, tbs hash;
+`rfc3161_crl_freshness_required` makes pins
+mandatory; a tail beyond the pin is judged but
+`revocation_checked_as_of` stays at the pin).
+Presenter-only sequence evidence keeps freshness
+owed. Gossip heads (`gossip_sths`, log-signed only --
+no witness countersignature is read or claimed) are
+cross-checked against the presented head: same size
+with a different root blocks as
+`external_proof_log_split_view_detected`, smaller/
+larger heads need consistency paths in the correct
+direction, and split-view discharges only when the
+operator pins the presented head itself
+(`transparency_gossip_pin`;
+`transparency_gossip_required` makes gossip
+mandatory). A pinned prior head now keeps
+`..._log_split_view_owed` (fork after the pin;
+deliberate verdict change for that lane). Consumers
+gate on `owed`/status, never `verified` alone. Per-role proofs thread through
 continuity/health/alert/delivery (and the retention
 audit's before/retention slots) as
 `--<role>-index-external-proof` plus one shared
