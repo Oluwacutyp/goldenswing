@@ -382,8 +382,41 @@ known expiry precedes the gate, and pruned entries
 may never reappear. Scope
 `whole_crl_entries_expired_certs_on_crl_gated` is
 strictly weaker than strict: for non-path serials
-the excuse rests on the CA-signed scope assertion.
-An operator `rfc3161_crl_whole_required` stays
+the excuse rests on the CA-signed scope assertion,
+and the verdict owes
+`..._revocation_expired_pruning_assertion_owed`.
+That assertion is bound: an assertion hash covers
+the exact judged CRLs (numbers, this/next updates,
+gates, tbs hashes, entry counts, IDP/coverage) and
+the exact pruned-entry transitions excused (serials
+only inside the hash; bounds expose hash +
+`pruned_count` only under operator assertion
+trust, so gated-unpinned verdicts are unchanged).
+Only operator pins
+(`rfc3161_crl_expired_pruning_assertion_pins`: AKI,
+issuer-name hash, pinned interval/thisUpdates/
+gates, IDP hash, assertion hash, minted by
+`crl_expired_pruning_assertion_pin` from CRLs the
+operator fetched themselves -- never presenter
+data; `rfc3161_crl_expired_pruning_assertion_
+required` makes pins mandatory) exactly matching
+every issuer assertion discharge the assertion
+owed (`revocation_expired_pruning_assertion_
+status: checked_pinned`). A sequence extending
+beyond a pin with a matching pinned subinterval
+verifies but keeps the owed
+(`checked_unpinned_beyond_pin`); not covering a
+pin, a differing covered subinterval,
+missing/unmatched pins, a pin without pruning
+opt-in, and a pin conflicting with strict
+whole-required block by name. Pinning proves the
+presented sequence is the operator-archived
+sequence over exactly the pinned interval with
+exactly the pinned pruned set; it never proves a
+pruned serial was expired and never upgrades
+gated scope to strict -- a strict-requiring
+consumer checks scope, not `owed` alone. An
+operator `rfc3161_crl_whole_required` stays
 strict; a presenter claim never downgrades it. Gossip heads
 (`gossip_sths`, log-signed only) are
 cross-checked against the presented head: same size

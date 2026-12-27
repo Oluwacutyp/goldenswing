@@ -83,8 +83,34 @@ disappearance is excused only when the gate advanced, and for
 the path certificate only when its known expiry precedes the
 gate -- for non-path serials the excuse rests on the
 CA-signed scope assertion, strictly weaker than strict scope,
-and named so; a pinned gated verdict still owes
-``external_proof_revocation_expired_pruning_assertion_owed``.
+and named so. That assertion is bound, not ambient: each
+issuer's judged sequence yields an assertion hash over the
+exact CRLs (numbers, this/next updates, gates, tbs hashes,
+entry counts, IDP/coverage) and the exact pruned-entry
+transitions excused under it (serials ride only inside the
+hash; bounds expose hash + pruned_count only under operator
+assertion trust). Presenter evidence never discharges the
+assertion owed; only operator pins in trust
+(``rfc3161_crl_expired_pruning_assertion_pins``: AKI, issuer
+name hash, pinned interval/thisUpdates/gates, IDP hash,
+assertion hash -- minted by
+``crl_expired_pruning_assertion_pin`` from CRLs the
+operator fetched themselves, never presenter data) exactly
+matching every issuer assertion discharge
+``external_proof_revocation_expired_pruning_assertion_owed``
+(status ``checked_pinned``). A sequence extending beyond a
+pin with a matching pinned subinterval verifies but keeps
+the owed (``checked_unpinned_beyond_pin``); not covering a
+pin, a covered subinterval that differs, missing/unmatched
+pins, a pin without pruning opt-in, or a pin conflicting
+with strict whole-required all block by name, and
+``rfc3161_crl_expired_pruning_assertion_required`` makes
+pins mandatory. Pinning proves the presented sequence is
+the operator-archived sequence over exactly the pinned
+interval with exactly the pinned pruned set; it never
+proves a pruned serial was expired, never upgrades gated
+scope to strict, and the scope name stays gated -- a
+strict-requiring consumer checks scope, not owed alone.
 Sequence CRLs must lie within path-cert validity and the
 gate cannot exceed thisUpdate, so path-serial pruning is
 never excused in a passing sequence (no relaxation). Witness cosignatures may carry a prior head +
@@ -107,6 +133,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 import re
 from datetime import datetime, timezone
 
@@ -1154,31 +1181,379 @@ def _crl_archive_trust(trust):
     return pins, bool(required), []
 
 
+_ASSERTION_PIN_KEYS = {
+    "issuer_key_id", "issuer_name_sha256",
+    "first_crl_number", "last_crl_number",
+    "first_this_update", "last_this_update",
+    "expired_certs_on_crl_first",
+    "expired_certs_on_crl_last", "idp_sha256",
+    "assertion_sha256"}
+
+
+def _parse_iso_z(value):
+    """Strict %Y-%m-%dT%H:%M:%SZ or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.strptime(
+            value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+    if moment.strftime("%Y-%m-%dT%H:%M:%SZ") != value:
+        return None
+    return moment.replace(tzinfo=timezone.utc)
+
+
+def _crl_assertion_trust(trust):
+    """(pins_by_aki, required, findings) for gated scope.
+
+    An assertion pin is operator configuration: the
+    exact CA completeness assertion (issuer key/name,
+    pinned interval and gates, IDP, assertion hash
+    over the judged sequence and its excused pruned
+    set) the operator accepted out-of-band, minted
+    from CRLs the operator fetched themselves (see
+    crl_expired_pruning_assertion_pin). Presenter data
+    can never mint a pin, and a pin is never silently
+    ignored: unmatched, missing, not-reached, or
+    mismatched pins block."""
+    if not isinstance(trust, dict):
+        return {}, False, []
+    required = trust.get(
+        "rfc3161_crl_expired_pruning_assertion_required")
+    if required is not None and not isinstance(required, bool):
+        return {}, False, [
+            "external_proof_crl_expired_pruning_assertion_"
+            "requirement_malformed"]
+    raw_pins = trust.get(
+        "rfc3161_crl_expired_pruning_assertion_pins")
+    if raw_pins is None:
+        return {}, bool(required), []
+    malformed = (({}, bool(required), [
+        "external_proof_crl_expired_pruning_assertion_"
+        "pin_malformed"]))
+    if not isinstance(raw_pins, list) or not raw_pins \
+            or len(raw_pins) > MAX_CRLS:
+        return malformed
+    pins = {}
+    for pin in raw_pins:
+        if not isinstance(pin, dict) \
+                or set(pin) != _ASSERTION_PIN_KEYS:
+            return malformed
+        numbers = (pin["first_crl_number"],
+                   pin["last_crl_number"])
+        times = [_parse_iso_z(pin[field]) for field in (
+            "first_this_update", "last_this_update",
+            "expired_certs_on_crl_first",
+            "expired_certs_on_crl_last")]
+        if not isinstance(pin["issuer_key_id"], str) \
+                or not _HEX40.match(pin["issuer_key_id"]) \
+                or pin["issuer_key_id"] in pins \
+                or any(isinstance(number, bool)
+                       or not isinstance(number, int)
+                       or number < 0 for number in numbers) \
+                or numbers[0] > numbers[1] \
+                or any(moment is None for moment in times) \
+                or times[0] > times[1] \
+                or times[2] > times[3] \
+                or times[3] > times[1] \
+                or not isinstance(
+                    pin["issuer_name_sha256"], str) \
+                or not _HEX64.match(
+                    pin["issuer_name_sha256"]) \
+                or not isinstance(pin["assertion_sha256"], str) \
+                or not _HEX64.match(pin["assertion_sha256"]) \
+                or not (pin["idp_sha256"] is None
+                        or (isinstance(pin["idp_sha256"], str)
+                            and _HEX64.match(
+                                pin["idp_sha256"]))):
+            return malformed
+        pins[pin["issuer_key_id"]] = pin
+    return pins, bool(required), []
+
+
+def _iso_z(moment):
+    if moment is None:
+        return None
+    return (f"{moment.year:04d}-{moment.month:02d}-"
+            f"{moment.day:02d}T{moment.hour:02d}:"
+            f"{moment.minute:02d}:{moment.second:02d}Z")
+
+
+def _expired_pruning_assertion(sequence, pruned):
+    """Hash binding one issuer's gated completeness claim.
+
+    The record names the issuer, every judged CRL
+    (number, this/next update, gate, tbs hash, entry
+    count, IDP/coverage), and every entry whose
+    disappearance the gate excused (serial as decimal
+    string, reason, revocation/effective dates, the
+    CRL pair and gates it vanished under). Any change
+    -- tail extension, different excused set, spliced
+    partition -- changes the hash. Serials ride only
+    inside the hash; bounds expose hash + count."""
+    record = {
+        "schema":
+            "goldenswing-crl-expired-pruning-assertion/1",
+        "issuer_key_id": sequence[0].aki_key_id.hex()
+            if sequence[0].aki_key_id else None,
+        "issuer_name_sha256": hashlib.sha256(
+            sequence[0].issuer_raw).hexdigest(),
+        "crls": [{
+            "number": crl.number,
+            "this_update": _iso_z(crl.this_update),
+            "next_update": _iso_z(crl.next_update),
+            "expired_certs_on_crl":
+                _iso_z(crl.expired_certs_on_crl),
+            "tbs_sha256": hashlib.sha256(
+                crl.tbs_raw).hexdigest(),
+            "entry_count": len(crl.entries),
+            "idp_sha256": hashlib.sha256(
+                crl.idp_raw).hexdigest()
+                if crl.idp_raw is not None else None,
+            "covers_ca": crl.covers_ca,
+            "covers_user": crl.covers_user,
+        } for crl in sequence],
+        "pruned": sorted(
+            pruned,
+            key=lambda item: (
+                item["disappeared_in_crl_number"],
+                int(item["serial"]))),
+        "pruned_count": len(pruned),
+        "total_entry_count": sum(
+            len(crl.entries) for crl in sequence),
+    }
+    canonical = json.dumps(
+        record, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True).encode()
+    digest = hashlib.sha256(
+        b"goldenswing-crl-expired-pruning-assertion/1\x00"
+        + canonical).hexdigest()
+    return digest, record["issuer_name_sha256"]
+
+def _pruned_transitions(sequence):
+    """Excused pruned transitions, or raise ValueError.
+
+    Shared shape with _judge_crl_archive's gated excuse
+    (non-hold disappearance only on an advancing gate;
+    hold releases are not prunes), without a path
+    serial: a pin minted here still cannot excuse the
+    path certificate at verify time."""
+    pruned = []
+    pruned_serials = set()
+    first_seen = {}
+    for crl in sequence:
+        for serial in crl.entries:
+            first_seen.setdefault(serial, (
+                crl.entries[serial],
+                crl.reasons.get(serial),
+                crl.entry_dates.get(serial)))
+    present = [set(crl.entries) for crl in sequence]
+    for serial, seen in first_seen.items():
+        seen_present = False
+        absent_after = False
+        for crl, here in zip(sequence, present):
+            if serial in here:
+                if absent_after and (
+                        crl.entries[serial],
+                        crl.reasons.get(serial),
+                        crl.entry_dates.get(serial)) != seen:
+                    raise ValueError("entry_mutated")
+                seen_present = True
+            elif seen_present:
+                absent_after = True
+    for prev, cur in zip(sequence, sequence[1:]):
+        for serial in cur.entries:
+            if serial in pruned_serials:
+                raise ValueError("pruned_entry_reappeared")
+        for serial, prev_entry in prev.entries.items():
+            cur_entry = cur.entries.get(serial)
+            if cur_entry is None:
+                if prev.reasons.get(
+                        serial, (None, None))[0] == 6:
+                    continue
+                if not (cur.expired_certs_on_crl
+                        > prev.expired_certs_on_crl):
+                    raise ValueError(
+                        "entry_disappeared_without_gate_"
+                        "advance")
+                pruned_serials.add(serial)
+                pruned.append({
+                    "serial": str(serial),
+                    "reason_code": prev.reasons.get(
+                        serial, (None, None))[0],
+                    "revoked_at": _iso_z(
+                        prev.entry_dates.get(serial)),
+                    "effective_at": _iso_z(prev_entry),
+                    "last_seen_crl_number": prev.number,
+                    "disappeared_in_crl_number": cur.number,
+                    "gate_before": _iso_z(
+                        prev.expired_certs_on_crl),
+                    "gate_at_disappearance": _iso_z(
+                        cur.expired_certs_on_crl)})
+            elif prev_entry != cur_entry \
+                    or prev.reasons.get(serial) \
+                    != cur.reasons.get(serial) \
+                    or prev.entry_dates.get(serial) \
+                    != cur.entry_dates.get(serial):
+                prev_reason, prev_inv = prev.reasons.get(
+                    serial, (None, None))
+                cur_reason, cur_inv = cur.reasons.get(
+                    serial, (None, None))
+                same_revoked = prev.entry_dates.get(
+                    serial) == cur.entry_dates.get(serial)
+                if cur_reason == 6 and prev_reason != 6:
+                    raise ValueError("entry_mutated")
+                allowed = same_revoked and (
+                    prev_reason == 6
+                    or (prev_inv is None
+                        and cur_inv is not None
+                        and cur_entry <= prev_entry
+                        and (cur_reason or 0)
+                        == (prev_reason or 0))
+                    or ((prev_reason or 0) == 0
+                        and prev_entry == cur_entry
+                        and prev_inv == cur_inv))
+                if not allowed:
+                    raise ValueError("entry_mutated")
+        for serial in cur.entries:
+            if serial not in prev.entries and min(
+                    cur.entry_dates[serial],
+                    cur.entries[serial]) <= prev.this_update:
+                raise ValueError("entry_backdated")
+    return pruned
+
+
+def crl_expired_pruning_assertion_pin(crl_ders):
+    """Mint an operator assertion pin from archived CRLs.
+
+    Operator tooling only: call this on CRL DER bytes
+    the operator fetched/archived themselves, then
+    place the returned pin in trust under
+    ``rfc3161_crl_expired_pruning_assertion_pins``.
+    A presenter-computed pin in proof data is never
+    read. Raises ValueError naming why the sequence
+    is not gated-claimable. The pin binds the exact
+    interval/gates/IDP and assertion hash; it accepts
+    that excused set as operator-bound, never proves
+    a pruned serial was expired, and never upgrades
+    gated scope to strict. The helper cannot check
+    signature validity, path-serial pruning (never
+    excused at verify), cert-validity windows, or
+    genTime coverage; a minted pin over a sequence
+    failing those still blocks at verify by name."""
+    if not isinstance(crl_ders, (list, tuple)) \
+            or not crl_ders or len(crl_ders) > MAX_CRLS:
+        raise ValueError("crl_sequence_malformed")
+    by_number = {}
+    for raw in crl_ders:
+        if not isinstance(raw, (bytes, bytearray)) \
+                or not raw or len(raw) > MAX_CRL_BYTES:
+            raise ValueError("crl_malformed")
+        try:
+            crl = _parse_crl(bytes(raw))
+        except _DerError:
+            raise ValueError("crl_malformed") from None
+        if crl.delta:
+            raise ValueError("crl_delta_unsupported")
+        if crl.number is None:
+            raise ValueError("crl_number_missing")
+        if crl.aki_key_id is None:
+            raise ValueError("crl_aki_missing")
+        if len(crl.aki_key_id) != 20:
+            raise ValueError("crl_aki_malformed")
+        if crl.expired_certs_on_crl is None:
+            raise ValueError("pruning_gate_missing")
+        if crl.expired_certs_on_crl > crl.this_update:
+            raise ValueError("pruning_gate_future")
+        if crl.next_update is None:
+            raise ValueError("crl_next_update_missing")
+        if any(reason not in (None, 0, 1, 2, 3, 4, 5, 6,
+                              9, 10)
+               for reason, _inv in crl.reasons.values()):
+            raise ValueError("entry_reason_unknown")
+        if any(revoked_at > crl.this_update
+               for revoked_at in crl.entry_dates.values()):
+            raise ValueError("entry_future")
+        existing = by_number.get(crl.number)
+        if existing is not None:
+            if existing.tbs_raw != crl.tbs_raw:
+                raise ValueError("crl_conflicting")
+            continue  # duplicate padding is inert
+        by_number[crl.number] = crl
+    sequence = [by_number[number]
+                for number in sorted(by_number)]
+    if len({crl.issuer_raw for crl in sequence}) != 1 \
+            or len({crl.aki_key_id for crl in sequence}) != 1:
+        raise ValueError("crl_issuer_mismatch")
+    if len({crl.idp_raw for crl in sequence}) != 1:
+        raise ValueError("crl_partition_mismatch")
+    for prev, cur in zip(sequence, sequence[1:]):
+        if cur.number != prev.number + 1:
+            raise ValueError("crl_sequence_gap")
+        if cur.this_update <= prev.this_update:
+            raise ValueError("crl_time_regression")
+        if prev.next_update < cur.this_update:
+            raise ValueError("crl_next_update_gap")
+        if cur.expired_certs_on_crl \
+                < prev.expired_certs_on_crl:
+            raise ValueError("pruning_gate_regression")
+    pruned = _pruned_transitions(sequence)
+    digest, name_hash = _expired_pruning_assertion(
+        sequence, pruned)
+    return {
+        "issuer_key_id": sequence[0].aki_key_id.hex(),
+        "issuer_name_sha256": name_hash,
+        "first_crl_number": sequence[0].number,
+        "last_crl_number": sequence[-1].number,
+        "first_this_update": _iso_z(
+            sequence[0].this_update),
+        "last_this_update": _iso_z(
+            sequence[-1].this_update),
+        "expired_certs_on_crl_first": _iso_z(
+            sequence[0].expired_certs_on_crl),
+        "expired_certs_on_crl_last": _iso_z(
+            sequence[-1].expired_certs_on_crl),
+        "idp_sha256": hashlib.sha256(
+            sequence[0].idp_raw).hexdigest()
+            if sequence[0].idp_raw is not None else None,
+        "assertion_sha256": digest}
+
 
 def _judge_crl_archive(cert, validated, pins, gen_time, now,
-                       whole=False, expired_gated=False):
+                       whole=False, expired_gated=False,
+                       assertion_bound=False):
     """Strict archival sequence for one path cert.
 
     Default scope is the path certificate serial only;
     ``whole`` judges entry monotonicity for every serial
     (disappearance except certificateHold release,
     mutation, backdated/future additions). Returns
-    (findings, pinned_head_time):
+    (findings, pinned_head_time, bounds, assertion):
     the operator-pinned head's thisUpdate when a pin
     binds this issuer, else None. A tail beyond the
-    pin is judged but never upgrades the discharge."""
+    pin is judged but never upgrades the discharge.
+    ``assertion`` carries the gated sequence + pruned
+    transitions for operator assertion-pin judging;
+    bounds gain assertion fields only when the
+    operator supplied assertion trust, preserving
+    gated-unpinned verdict shapes."""
     from datetime import timedelta
     findings = []
-    # Exact duplicates dedupe; same number with
-    # different tbs already blocked as conflicting.
+    # Duplicate padding dedupes by (number, tbs): a
+    # re-signed copy of the same CRL is the same
+    # assertion; same number with different tbs
+    # already blocked as conflicting.
     by_sha = {}
     for crl in validated:
-        by_sha.setdefault(crl.raw_sha256, crl)
+        by_sha.setdefault(
+            (crl.number,
+             hashlib.sha256(crl.tbs_raw).digest()), crl)
     sequence = sorted(by_sha.values(),
                       key=lambda crl: crl.number)
     if not sequence:
         return ["external_proof_crl_archive_sequence_"
-                "missing"], None, None
+                "missing"], None, None, None
     bounds = {
         "issuer_key_id": sequence[0].aki_key_id.hex()
             if sequence[0].aki_key_id else None,
@@ -1281,6 +1656,7 @@ def _judge_crl_archive(cert, validated, pins, gen_time, now,
                 elif seen_present:
                     absent_after = True
     pruned_serials = set()
+    pruned = []
     for prev, cur in zip(sequence, sequence[1:]):
         if cur.number != prev.number + 1:
             findings.append(
@@ -1316,6 +1692,27 @@ def _judge_crl_archive(cert, validated, pins, gen_time, now,
                              cur.expired_certs_on_crl)
                         if excused:
                             pruned_serials.add(serial)
+                            pruned.append({
+                                "serial": str(serial),
+                                "reason_code":
+                                    prev.reasons.get(
+                                        serial,
+                                        (None, None))[0],
+                                "revoked_at": _iso_z(
+                                    prev.entry_dates.get(
+                                        serial)),
+                                "effective_at":
+                                    _iso_z(prev_entry),
+                                "last_seen_crl_number":
+                                    prev.number,
+                                "disappeared_in_crl_number":
+                                    cur.number,
+                                "gate_before": _iso_z(
+                                    prev.expired_certs_on_crl),
+                                "gate_at_disappearance":
+                                    _iso_z(
+                                        cur.expired_certs_on_crl),
+                            })
                         else:
                             findings.append(
                                 "external_proof_crl_archive_"
@@ -1434,7 +1831,20 @@ def _judge_crl_archive(cert, validated, pins, gen_time, now,
                         "stale_before_gen_time")
                 else:
                     pinned_time = crl.this_update
-    return sorted(set(findings)), pinned_time, bounds
+    assertion = None
+    if expired_gated:
+        digest, name_hash = _expired_pruning_assertion(
+            sequence, pruned)
+        assertion = {
+            "issuer_key_id": bounds["issuer_key_id"],
+            "issuer_name_sha256": name_hash,
+            "sequence": sequence, "pruned": pruned,
+            "assertion_sha256": digest}
+        if assertion_bound:
+            bounds["pruned_count"] = len(pruned)
+            bounds["assertion_sha256"] = digest
+    return sorted(set(findings)), pinned_time, bounds, \
+        assertion
 
 
 
@@ -1450,18 +1860,22 @@ def _check_revocation(path, crls_b64, trust, gen_time, now,
     requirement force strict sequence judging (see
     module docstring); status then distinguishes
     pinned from presenter-only sequence evidence.
-    Returns (findings, status, checked_as_of, scope, bounds)."""
+    Returns (findings, status, checked_as_of, scope,
+    bounds, assertion_status); assertion_status is
+    None unless operator assertion trust was supplied."""
     required = trust.get("rfc3161_revocation_required") \
         if isinstance(trust, dict) else None
     if required is not None and not isinstance(required, bool):
         return ["external_proof_revocation_requirement_"
-                "malformed"], "invalid", None, "path_certificates", []
+                "malformed"], "invalid", None, \
+            "path_certificates", [], None
     whole_required = trust.get("rfc3161_crl_whole_required") \
         if isinstance(trust, dict) else None
     if whole_required is not None and not isinstance(
             whole_required, bool):
         return ["external_proof_crl_whole_requirement_"
-                "malformed"], "invalid", None, "path_certificates", []
+                "malformed"], "invalid", None, \
+            "path_certificates", [], None
     pruning_allowed = trust.get(
         "rfc3161_crl_expired_pruning_allowed") \
         if isinstance(trust, dict) else None
@@ -1469,11 +1883,17 @@ def _check_revocation(path, crls_b64, trust, gen_time, now,
             pruning_allowed, bool):
         return ["external_proof_crl_expired_pruning_"
                 "requirement_malformed"], "invalid", None, \
-            "path_certificates", []
+            "path_certificates", [], None
     pins, freshness_required, pin_findings = \
         _crl_archive_trust(trust)
     if pin_findings:
-        return pin_findings, "invalid", None, "path_certificates", []
+        return pin_findings, "invalid", None, \
+            "path_certificates", [], None
+    assertion_pins, assertion_required, \
+        assertion_findings = _crl_assertion_trust(trust)
+    if assertion_findings:
+        return assertion_findings, "invalid", None, \
+            "path_certificates", [], "invalid"
     whole_claim = False
     pruning_claim = False
     if archive_claim is not None:
@@ -1492,7 +1912,10 @@ def _check_revocation(path, crls_b64, trust, gen_time, now,
                         "whole_crl") is not True):
             return ["external_proof_crl_archive_claim_"
                     "malformed"], "invalid", None, \
-                "path_certificates", []
+                "path_certificates", [], \
+                "invalid" if (assertion_pins
+                              or assertion_required) \
+                else None
         whole_claim = archive_claim.get("whole_crl") is True
         pruning_claim = archive_claim.get(
             "expired_certs_on_crl_pruning") is True
@@ -1514,26 +1937,55 @@ def _check_revocation(path, crls_b64, trust, gen_time, now,
              else "path_certificates")
     # Operator pins/requirement force archival judging:
     # no presenter downgrade to supplied-only checking.
+    assertion_inputs = bool(
+        assertion_pins or assertion_required)
     archive_judged = archive_claim is not None \
-        or bool(pins) or freshness_required or whole
+        or bool(pins) or freshness_required or whole \
+        or assertion_inputs
+    if assertion_required and not assertion_pins:
+        return ["external_proof_crl_expired_pruning_"
+                "assertion_required_missing"], "invalid", \
+            None, scope, [], "invalid"
+    if assertion_pins and whole_required:
+        # Contradictory operator config, named: strict
+        # whole scope is never downgraded to gated.
+        return ["external_proof_crl_expired_pruning_"
+                "assertion_pin_conflicts_whole_required"], \
+            "invalid", None, scope, [], "invalid"
+    if assertion_pins and not pruning_allowed:
+        # A pin never silently enables weaker scope;
+        # opt-in stays a separate deliberate act.
+        return ["external_proof_crl_expired_pruning_"
+                "assertion_pin_unallowed"], "invalid", \
+            None, scope, [], "invalid"
     if freshness_required and not pins:
         return ["external_proof_crl_freshness_required_"
-                "missing"], "invalid", None, scope, []
+                "missing"], "invalid", None, scope, [], \
+            "invalid" if assertion_inputs else None
     if crls_b64 is None:
-        if freshness_required or pins or whole:
+        assertion_status = "unchecked" \
+            if assertion_inputs else None
+        if archive_judged:
             return ["external_proof_crl_archive_required_"
-                    "missing"], "unchecked", None, scope, []
-        if archive_claim is not None:
-            return ["external_proof_crl_archive_required_"
-                    "missing"], "unchecked", None, scope, []
+                    "missing"], "unchecked", None, scope, \
+                [], assertion_status
         if required:
             return ["external_proof_revocation_required_"
-                    "missing"], "unchecked", None, scope, []
-        return [], "unchecked", None, scope, []
+                    "missing"], "unchecked", None, scope, \
+                [], assertion_status
+        return [], "unchecked", None, scope, [], \
+            assertion_status
+    if assertion_inputs and not expired_gated:
+        # Pin present, gated claim dropped: presenter
+        # cannot evaporate operator config.
+        return ["external_proof_crl_expired_pruning_"
+                "assertion_required_missing"], "invalid", \
+            None, scope, [], "invalid"
     if not isinstance(crls_b64, list) or not crls_b64 \
             or len(crls_b64) > MAX_CRLS:
         return ["external_proof_crl_malformed"], "invalid", \
-            None, scope, []
+            None, scope, [], \
+            "invalid" if assertion_inputs else None
     findings = []
     crls = []
     total_bytes = 0
@@ -1562,7 +2014,9 @@ def _check_revocation(path, crls_b64, trust, gen_time, now,
             continue
         crls.append(crl)
     if findings:
-        return sorted(set(findings)), "invalid", None, scope, []
+        return sorted(set(findings)), "invalid", None, \
+            scope, [], \
+            "invalid" if assertion_inputs else None
     # Same issuer + CRL number, different bytes: the
     # presenter may not choose between conflicting CRLs.
     seen_numbers = {}
@@ -1577,13 +2031,16 @@ def _check_revocation(path, crls_b64, trust, gen_time, now,
                 "external_proof_crl_conflicting")
         seen_numbers[key] = fingerprint
     if findings:
-        return sorted(set(findings)), "invalid", None, scope, []
+        return sorted(set(findings)), "invalid", None, \
+            scope, [], \
+            "invalid" if assertion_inputs else None
     from datetime import timedelta
     checked_as_of = None
     validated_ids = set()
     path_akis = set()
     pinned_times = []
     bounds = []
+    assertions = []
     for index, cert in enumerate(path[:-1]):
         issuer = path[index + 1]
         usable = []
@@ -1644,11 +2101,14 @@ def _check_revocation(path, crls_b64, trust, gen_time, now,
             findings.append(
                 "external_proof_crl_issuer_unmatched")
         if archive_judged:
-            archive_findings, pinned_time, seq_bounds = \
-                _judge_crl_archive(
+            archive_findings, pinned_time, seq_bounds, \
+                assertion = _judge_crl_archive(
                     cert, validated, pins, gen_time, now,
                     whole=whole,
-                    expired_gated=expired_gated)
+                    expired_gated=expired_gated,
+                    assertion_bound=assertion_inputs)
+            if assertion is not None:
+                assertions.append(assertion)
             findings += archive_findings
             if seq_bounds is not None and seq_bounds \
                     not in bounds:
@@ -1690,20 +2150,114 @@ def _check_revocation(path, crls_b64, trust, gen_time, now,
         if pins and set(pins) - path_akis:
             findings.append(
                 "external_proof_crl_archive_pin_unmatched")
+    assertion_status = None
+    if assertion_pins:
+        # Judge each issuer assertion against its pin.
+        # Exact interval + hash discharges; a presented
+        # sequence extending beyond the pinned interval
+        # with a matching pinned subinterval verifies
+        # but never discharges (unbound transitions);
+        # not covering the pin, or a covered subinterval
+        # that differs, blocks by name.
+        by_aki = {}
+        for assertion in assertions:
+            aki = assertion["issuer_key_id"]
+            if aki in by_aki and by_aki[aki][
+                    "assertion_sha256"] != assertion[
+                    "assertion_sha256"]:
+                findings.append(
+                    "external_proof_crl_expired_pruning_"
+                    "assertion_conflicting")
+            by_aki[aki] = assertion
+        beyond_pin = False
+        for aki, assertion in by_aki.items():
+            pin = assertion_pins.get(aki)
+            if pin is None:
+                findings.append(
+                    "external_proof_crl_expired_pruning_"
+                    "assertion_pin_missing")
+                continue
+            for bound in bounds:
+                if bound.get("issuer_key_id") == aki:
+                    bound["pinned_first_crl_number"] = \
+                        pin["first_crl_number"]
+                    bound["pinned_last_crl_number"] = \
+                        pin["last_crl_number"]
+            sequence = assertion["sequence"]
+            first = sequence[0].number
+            last = sequence[-1].number
+            if first > pin["first_crl_number"] \
+                    or last < pin["last_crl_number"]:
+                findings.append(
+                    "external_proof_crl_expired_pruning_"
+                    "assertion_pin_not_reached")
+                continue
+            sub = [crl for crl in sequence
+                   if pin["first_crl_number"]
+                   <= crl.number
+                   <= pin["last_crl_number"]]
+            if not sub:
+                # Gapped sequence straddling the pinned
+                # interval covers none of it.
+                findings.append(
+                    "external_proof_crl_expired_pruning_"
+                    "assertion_pin_not_reached")
+                continue
+            sub_pruned = [
+                item for item in assertion["pruned"]
+                if pin["first_crl_number"]
+                <= item["last_seen_crl_number"]
+                and item["disappeared_in_crl_number"]
+                <= pin["last_crl_number"]]
+            digest, name_hash = \
+                _expired_pruning_assertion(sub, sub_pruned)
+            idp_hash = hashlib.sha256(
+                sub[0].idp_raw).hexdigest() \
+                if sub[0].idp_raw is not None else None
+            if name_hash != pin["issuer_name_sha256"] \
+                    or digest != pin["assertion_sha256"] \
+                    or idp_hash != pin["idp_sha256"] \
+                    or _iso_z(sub[0].this_update) \
+                    != pin["first_this_update"] \
+                    or _iso_z(sub[-1].this_update) \
+                    != pin["last_this_update"] \
+                    or _iso_z(sub[0].expired_certs_on_crl) \
+                    != pin["expired_certs_on_crl_first"] \
+                    or _iso_z(sub[-1].expired_certs_on_crl) \
+                    != pin["expired_certs_on_crl_last"]:
+                findings.append(
+                    "external_proof_crl_expired_pruning_"
+                    "assertion_pin_mismatch")
+            elif first < pin["first_crl_number"] \
+                    or last > pin["last_crl_number"]:
+                beyond_pin = True
+        if set(assertion_pins) - set(by_aki):
+            findings.append(
+                "external_proof_crl_expired_pruning_"
+                "assertion_pin_unmatched")
+        assertion_status = (
+            "invalid" if findings else
+            "checked_unpinned_beyond_pin" if beyond_pin
+            else "checked_pinned")
+    elif assertion_inputs:
+        assertion_status = "invalid" if findings \
+            else "checked_unpinned_beyond_pin"
     if findings:
-        return sorted(set(findings)), "invalid", None, scope, \
-            bounds
+        return sorted(set(findings)), "invalid", None, \
+            scope, bounds, assertion_status
     if archive_judged:
         if pins:
             # Discharge anchored at the pinned heads:
             # earliest pinned thisUpdate, never a tail.
             return [], "checked_archival_pinned", \
                 min(pinned_times) if pinned_times \
-                else checked_as_of, scope, bounds
+                else checked_as_of, scope, bounds, \
+                assertion_status
         return [], "checked_archival_sequence_" \
-            "unpinned", checked_as_of, scope, bounds
-    return [], "checked_supplied_crls", checked_as_of, scope, []
-
+            "unpinned", checked_as_of, scope, bounds, \
+            assertion_status
+    return [], "checked_supplied_crls", checked_as_of, \
+        scope, [], assertion_status
 
 def _verify_rfc3161(anchor_hash, token_der, trust, now,
                     crls_b64=None, archive_claim=None):
@@ -1714,7 +2268,9 @@ def _verify_rfc3161(anchor_hash, token_der, trust, now,
               "revocation_checked_as_of": None,
               "revocation_archive_scope":
                   "path_certificates",
-              "revocation_archive_bounds": []}
+              "revocation_archive_bounds": [],
+              "revocation_expired_pruning_assertion_"
+              "status": None}
     pin = trust.get("rfc3161_trust_anchor_fingerprint") \
         if isinstance(trust, dict) else None
     if not isinstance(pin, str) or not _HEX64.match(pin):
@@ -1989,7 +2545,7 @@ def _verify_rfc3161(anchor_hash, token_der, trust, now,
         findings += chain_findings
         if not chain_findings:
             rev_findings, rev_status, rev_as_of, \
-                rev_scope, rev_bounds = \
+                rev_scope, rev_bounds, rev_assertion = \
                 _check_revocation(
                     chain_path, crls_b64, trust, gen_time, now,
                     archive_claim=archive_claim)
@@ -1997,6 +2553,8 @@ def _verify_rfc3161(anchor_hash, token_der, trust, now,
             detail["revocation_status"] = rev_status
             detail["revocation_archive_scope"] = rev_scope
             detail["revocation_archive_bounds"] = rev_bounds
+            detail["revocation_expired_pruning_"
+                   "assertion_status"] = rev_assertion
             detail["revocation_checked_as_of"] = (
                 rev_as_of.strftime("%Y-%m-%dT%H:%M:%SZ")
                 if rev_as_of is not None else None)
@@ -2967,8 +3525,13 @@ def verify_external_proof(anchor, proof, trust, *,
     ``transparency_witness_quorum`` /
     ``transparency_witness_required`` (pinned witness
     quorum), ``rfc3161_crl_whole_required`` (whole-CRL
-    entry monotonicity). Presenter-only archive/gossip/
-    witness evidence
+    entry monotonicity),
+    ``rfc3161_crl_expired_pruning_allowed`` +
+    ``rfc3161_crl_expired_pruning_assertion_pins`` /
+    ``rfc3161_crl_expired_pruning_assertion_required``
+    (gated pruning + operator-bound completeness
+    assertion). Presenter-only archive/gossip/
+    witness/assertion evidence
     never discharges an owed. ``proven_at`` is genTime
     plus accuracy (RFC 3161) or the STH time
     (transparency): existence *by* that time, and the
@@ -3086,7 +3649,14 @@ def verify_external_proof(anchor, proof, trust, *,
                 is not None
                 or trust.get(
                     "rfc3161_crl_expired_pruning_allowed")
-                is not None)))
+                is not None
+                or trust.get(
+                    "rfc3161_crl_expired_pruning_"
+                    "assertion_pins") is not None
+                or trust.get(
+                    "rfc3161_crl_expired_pruning_"
+                    "assertion_required")
+                not in (None, False))))
         if proof.get("revocation_crls_b64") is not None \
                 or archive_inputs \
                 or (isinstance(trust, dict) and trust.get(
@@ -3113,11 +3683,31 @@ def verify_external_proof(anchor, proof, trust, *,
                 "external_proof_revocation_freshness_owed"],
         }.get(detail["revocation_status"],
               ["external_proof_revocation_unchecked_owed"])
+        # Explicit required=False is no assertion
+        # trust, matching _check_revocation.
+        assertion_inputs = isinstance(trust, dict) and (
+            trust.get("rfc3161_crl_expired_pruning_"
+                      "assertion_pins") is not None
+            or trust.get("rfc3161_crl_expired_pruning_"
+                         "assertion_required")
+            not in (None, False))
+        if assertion_inputs:
+            # Conditional key only under operator
+            # assertion trust: gated-unpinned verdicts
+            # stay byte-identical to the prior lane.
+            result["revocation_expired_pruning_"
+                   "assertion_status"] = detail[
+                "revocation_expired_pruning_"
+                "assertion_status"] or "invalid"
         if detail["revocation_archive_scope"] == \
                 "whole_crl_entries_expired_certs_on_crl_" \
-                "gated":
-            # CA-asserted pruning scope never discharges
-            # to strict-equivalent owed == [].
+                "gated" and detail[
+                "revocation_expired_pruning_"
+                "assertion_status"] != "checked_pinned":
+            # CA-asserted pruning scope discharges the
+            # assertion owed only against operator pins
+            # exactly matching every issuer assertion;
+            # scope stays gated, never strict-equivalent.
             result["owed"] = list(result["owed"]) + [
                 "external_proof_revocation_expired_"
                 "pruning_assertion_owed"]
@@ -3260,4 +3850,11 @@ def verify_external_proof(anchor, proof, trust, *,
                 "").startswith("whole_crl_entries"):
             result["revocation_archive_scope"] = \
                 "whole_crl_entries_unverified"
+        if result.get("revocation_expired_pruning_"
+                      "assertion_status", "").startswith(
+                "checked_"):
+            # Blocked verdicts never carry a checked
+            # assertion status, whatever blocked them.
+            result["revocation_expired_pruning_"
+                   "assertion_status"] = "invalid"
     return result
