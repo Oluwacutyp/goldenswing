@@ -84,7 +84,7 @@ from collections import ChainMap, UserDict, deque
 from collections.abc import Generator, Iterator
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from itertools import islice
+from itertools import islice, pairwise
 from threading import BoundedSemaphore, Lock, Thread
 from types import MappingProxyType
 from urllib.parse import parse_qs, unquote, urlparse
@@ -534,6 +534,50 @@ def _nato_braille_decodes(text):
     return out
 
 
+def _seam_candidates(token):
+    """Seam-chunked dress joined at the seams only (web16a):
+    base85/ascii85/uu alphabets contain the _ . / : ; |
+    separators themselves, so stripping every separator
+    corrupted the payload; the inserted seams sit at a
+    fixed chunk width and only those come out."""
+    out = []
+    for width in (3, 4, 5, 8):
+        if len(token) <= width + 1:
+            continue
+        sep = token[width]
+        if sep not in "_./:;|":
+            continue
+        seams = list(range(width, len(token), width + 1))
+        if seams and all(token[i] == sep for i in seams) \
+                and len(token) - seams[-1] - 1 <= width:
+            out.append("".join(
+                c for i, c in enumerate(token)
+                if i not in seams))
+    return out
+
+
+def _uu_decode(cand):
+    """One uu line decoded (web16a), length-checked: the
+    first char names the byte count, so junk that merely
+    survives a2b_uu is not a reading."""
+    if not 5 <= len(cand) <= 512:
+        return None
+    count = ord(cand[0]) - 32
+    if not 1 <= count <= 45:
+        return None
+    expected = 1 + ((count + 2) // 3) * 4
+    if len(cand) > expected + 4:
+        return None
+    # Trailing uu padding spaces are stripped in transit
+    # (web16a); restore them, they encode zero bytes.
+    cand = cand.ljust(expected)
+    try:
+        raw = binascii.a2b_uu(cand.encode("ascii"))
+    except (binascii.Error, ValueError, UnicodeEncodeError):
+        return None
+    return raw[:count] if len(raw) >= count else None
+
+
 def _token_decodes(text):
     """Encoded tokens decoded (web14a): b64/b64url/b32/
     b32hex/hex/base85/ascii85/punycode/UTF-7 dress beside
@@ -555,6 +599,11 @@ def _token_decodes(text):
         candidates = [token, stripped]
         if joined != stripped and len(joined) >= 8:
             candidates.append(joined)
+        # Seam-chunked b85/a85/uu (web16a): joined above
+        # strips alphabet chars; the seam join is exact.
+        for seam in _seam_candidates(stripped):
+            if seam not in candidates:
+                candidates.append(seam)
         for cand in candidates:
             raws = []
             try:
@@ -587,6 +636,9 @@ def _token_decodes(text):
                             core + "=" * (-len(core) % width)))
                 except (binascii.Error, ValueError):
                     pass
+            uu_raw = _uu_decode(cand)
+            if uu_raw:
+                raws.append(uu_raw)
             for raw in raws:
                 decoded = _printable_text(raw) if raw else None
                 if decoded:
@@ -644,6 +696,14 @@ def _run_decodes(text):
             decoded = "".join(_MORSE[p] for p in parts)
             out.append(decoded)
             out.append(text.replace(run, decoded))
+    # Morse with slash/pipe letter seams (web16a): the
+    # seam is dress, the codes are the dissent.
+    for run in re.findall(
+            r"(?:[.\-]{1,5}[/|]){2,}[.\-]{1,5}",
+            morse_text):
+        parts = re.split(r"[/|]", run)
+        if all(part in _MORSE for part in parts):
+            out.append("".join(_MORSE[p] for p in parts))
     for run in re.findall(
             r"(?:[01]{8}[ \-_:]){3,}[01]{8}", text):
         bits = re.sub(r"[^01]", "", run)
@@ -843,15 +903,27 @@ _CURRENCY_PARTS = frozenset({"usd", "eur", "gbp", "jpy", "xau"})
 # connected/healthy/ok/demo beside an honest claim stands,
 # alone it mints nothing).
 _FORGED_PREFIXES = frozenset({
-    "official", "verified", "genuine", "actual"})
+    "official", "verified", "genuine", "actual",
+    # Authority synonyms (web16a): authenticated/real/
+    # true/valid/recognized/recognised twins minted the
+    # same second voice; honest real_volume/true_range/
+    # valid_range/authenticated_session carry no stem.
+    "authenticated", "real", "true", "valid",
+    "recognized", "recognised"})
 _STATE_WORDS = frozenset({
     "connected", "healthy", "ok", "filled",
-    "confirmed", "demo"})
+    "confirmed", "demo",
+    # Identity/outcome stems (web16a): auth_owner/chat/
+    # sender/recipient and auth_outcome name who may
+    # receive or what happened, beside the exact claim.
+    "outcome", "owner", "chat", "sender", "recipient",
+    "mirror"})
 _STATE_DISSENT_VALUES = frozenset({
     "false", "no", "off", "offline", "down",
     "unhealthy", "unfilled", "unconfirmed",
     "disconnected", "notconnected", "notok",
-    "pending", "live", "real", "0"})
+    "pending", "live", "real", "0", "rejected",
+    "refused"})
 
 
 def _forged_twin_key(key) -> bool:
@@ -864,6 +936,111 @@ def _forged_twin_key(key) -> bool:
     return any(joined.startswith(pre + state)
                for pre in _FORGED_PREFIXES
                for state in _STATE_WORDS)
+
+
+def _canonical_word(segment, vocab):
+    """A segment read as a closed-vocabulary word in
+    transformed dress (web16a): rot13/caesar/atbash/
+    reversed, punycode, or an encoded (b85/a85/uu/b64)
+    segment naming the word.  Closed vocab only, so an
+    honest word shifting nowhere near the list stands."""
+    low = segment.strip().strip("<>~.,;:()[]{}\"'").lower()
+    if low in vocab:
+        return low
+    if low.startswith("xn--"):
+        tail = low[4:].rstrip("-")
+        return tail if tail in vocab else None
+    if low.isalpha() and len(low) >= 2:
+        forms = [low[::-1], "".join(
+            chr(219 - ord(c)) if "a" <= c <= "z" else c
+            for c in low)]
+        forms += ["".join(
+            chr((ord(c) - 97 + shift) % 26 + 97)
+            if "a" <= c <= "z" else c for c in low)
+            for shift in range(1, 26)]
+        for form in forms:
+            if form in vocab:
+                return form
+    if len(segment) >= 4:
+        raws = []
+        uu_raw = _uu_decode(segment.strip())
+        if uu_raw:
+            raws.append(uu_raw)
+        for decoder in (base64.b85decode,
+                        base64.a85decode):
+            try:
+                raws.append(decoder(segment.strip()))
+            except (binascii.Error, ValueError):
+                pass
+        for raw in raws:
+            decoded = _printable_text(raw)
+            if decoded and decoded.lower() in vocab:
+                return decoded.lower()
+    return None
+
+
+def _transformed_twin(text) -> bool:
+    """Transformed authority beside a stem, or plain
+    authority beside a transformed stem (web16a):
+    bssvpvny_connected / official_pbaargrq / morse or
+    encoded authority rode beside the exact claim in
+    dress the pair regex never read.  Adjacent segments
+    only; honest real_volume/true_range carry no stem."""
+    stored = _stored_str(text, 4096)
+    if stored is None:
+        return False
+    # Morse authority/stem runs keep their spaces.
+    morse_text = stored.translate(str.maketrans(
+        {"\u2022": ".", "\u00b7": ".", "\u2212": "-",
+         "\u2013": "-", "\u2014": "-"}))
+    for match in re.finditer(
+            r"([.\-]{1,5}(?: [.\-]{1,5}){2,})"
+            r"[\s_=]+([A-Za-z]+)", morse_text):
+        parts = match.group(1).split(" ")
+        if all(part in _MORSE for part in parts):
+            word = "".join(_MORSE[p] for p in parts)
+            if word in _FORGED_PREFIXES and _canonical_word(
+                    match.group(2), _STATE_WORDS):
+                return True
+    for match in re.finditer(
+            r"([A-Za-z]+)[\s_=]+"
+            r"([.\-]{1,5}(?: [.\-]{1,5}){2,})",
+            morse_text):
+        parts = match.group(2).split(" ")
+        if all(part in _MORSE for part in parts):
+            word = "".join(_MORSE[p] for p in parts)
+            if match.group(1).lower() in _FORGED_PREFIXES \
+                    and word in _STATE_WORDS:
+                return True
+    segments = [seg for seg in re.split(
+        r"[_\s=]+", stored) if seg][:32]
+    for first, second in pairwise(segments):
+        if _canonical_word(first, _FORGED_PREFIXES) \
+                and _canonical_word(second, _STATE_WORDS):
+            return True
+    # Encoded authority/stem segments contain the _ and
+    # = seams themselves (web16a): anchor on the plain
+    # stem/authority and read the whole dressed segment
+    # beside it.
+    stem_alt = "|".join(sorted(_STATE_WORDS))
+    for match in re.finditer(
+            r"[_\s=](" + stem_alt + r")(?:[_\s=]|$)",
+            stored.lower()):
+        prefix = stored[:match.start()].split()[-1:]
+        if prefix and _canonical_word(
+                prefix[0], _FORGED_PREFIXES):
+            return True
+    auth_alt = "|".join(sorted(_FORGED_PREFIXES))
+    for match in re.finditer(
+            r"\b(" + auth_alt + r")[_\s=]", stored.lower()):
+        rest = stored[match.end():]
+        stem_seg = re.split(
+            r"[_\s=](?:true|false|live|mirror|rejected|"
+            r"filled|1|0)(?:[_\s=]|$)", rest)[0]
+        if stem_seg and _canonical_word(
+                stem_seg, _STATE_WORDS):
+            return True
+    return False
 
 
 def _bare_state_dissent(key, value) -> bool:
@@ -917,7 +1094,7 @@ def _claim_key(key) -> bool:
     if parts == ["status"]:
         stored = (_stored_str(key, 256) or "").strip().lower()
         return stored != "status"
-    if _forged_twin_key(key):
+    if _forged_twin_key(key) or _transformed_twin(key):
         return True
     return bool(set(parts) & _CLAIM_KEY_PARTS)
 
@@ -972,17 +1149,25 @@ _DISSENT_RES = tuple(re.compile(pat) for pat in (
     # bare state on a dissenting value contradicts the
     # LIVE/filled claim beside it.  Agreeing bare state
     # (connected=true) and official_range stand.
-    (r"\b(?:official|verified|genuine|actual)"
-     r"[ _./:;|\-]*(?:connected|healthy|ok|filled|"
-     r"confirmed|demo)\b"),
+    (r"\b(?:official|verified|genuine|actual|"
+     r"authenticated|real|true|valid|recognized|"
+     r"recognised)[ _./:;|\-]*(?:connected|healthy|ok|"
+     r"filled|confirmed|demo|outcome|owner|chat|sender|"
+     r"recipient|mirror)\b"),
+    # Account/withdrawal dissent (web16a): balance /
+    # withdrawn / do-not-mirror beside the exact claim
+    # is the second voice; balanced sweep stands.
+    (r"\b(?:balance|withdrawn)\b"
+     r"|\bdo\s+not\s+mirror\b"),
     (r"\b(?:connected|healthy|ok|confirmed|filled)"
      r"\s*[:=]\s*(?:false|no|off|offline|down|"
      r"unhealthy|unfilled|unconfirmed|disconnected|0)\b"),
     r"\bdemo\s*[:=]\s*(?:false|live|real|no|off|0)\b",
     (r"\bnot\s+(?:connected|healthy|ok)\b"
      r"|\bdisconnected\b|\bunhealthy\b"),
-    (r"\b(?:official|verified|genuine|actual)\s+demo\s+"
-     r"(?:is\s+)?live\b"),
+    (r"\b(?:official|verified|genuine|actual|"
+     r"authenticated|real|true|valid|recognized|"
+     r"recognised)\s+demo\s+(?:is\s+)?live\b"),
 ))
 
 
@@ -1016,10 +1201,15 @@ _COMPACT_DISSENT = (
     "confirmedfalse", "filledfalse", "demolive",
     "demofalse", "notconnected", "disconnected",
     "unhealthy",
+    "donotmirror", "withdrawn",
     *(pre + state for pre in
-      ("official", "verified", "genuine", "actual")
+      ("official", "verified", "genuine", "actual",
+       "authenticated", "real", "true", "valid",
+       "recognized", "recognised")
       for state in ("connected", "healthy", "ok",
-                    "filled", "confirmed", "demo")))
+                    "filled", "confirmed", "demo",
+                    "outcome", "owner", "chat", "sender",
+                    "recipient", "mirror")))
 
 
 def _phrase_dissent(text) -> bool:
@@ -1031,6 +1221,8 @@ def _phrase_dissent(text) -> bool:
     stored = _stored_str(text, 4096)
     if stored is None:
         return False
+    if _transformed_twin(stored):
+        return True
     for low in _decoded_variants(stored):
         low = low.replace("\u2019", "'")
         if any(pat.search(low) for pat in _DISSENT_RES):
@@ -1262,6 +1454,22 @@ def _redact_all(text):
             _fold_text(decoded)):
         text = decoded
     text = _MIRROR_RE.sub("[redacted]", text)
+    # Dressed secrets (web16a): a parenthetical encoding
+    # label (pass (base85) X, pwd (uu) X), a spaced-chunk
+    # tail past the first chunk, and bare pass + a
+    # secret-shaped value rode whole.  Honest pass on
+    # this trade / token count stand.
+    text = re.sub(
+        r"(?i)\b(?:pass|pwd|token|secret|password|passwd|"
+        r"credentials?)\s*(?:\([^)]{1,24}\)|"
+        r"\[[^\]]{1,24}\])\s*\S+", "[redacted]", text)
+    text = re.sub(
+        r"(?i)\b(?:token|secret|pass|pwd|password|passwd)"
+        r"\b\s*(?:\S{3,4}[ ]){2,}\S+", "[redacted]", text)
+    text = re.sub(
+        r"(?i)\bpass\s+(?:on\s+)?"
+        r"(?=\S*(?:\d|[^\w\s]))\S{8,}",
+        "[redacted]", text)
     # Bare pass/pwd dress (web15a): pass. / pwd| / pass=
     # named the credential with a separator the label
     # regex never read; pass_rate/pwd_index on a
@@ -1396,9 +1604,17 @@ def _clean_text(value, cap):
         r"|\bsweep index\b|\bplanned targets?\b"
         r"|\bmargin level\b|\bcurrency pair\b"
         r"|\bstop loss\b"
+        # Honest verb phrase (web16 composed): tv
+        # _scrub16 reads bare pass as a secret label and
+        # eats "on" as its value; pass on this trade is
+        # a decision, not a credential.  A secret-shaped
+        # value after pass on is redacted in _redact_all.
+        r"|\bpass on (?:(?:this|that|the) "
+        r"(?:trade|setup|signal|entry|one)|it)\b"
         # Honest counters (web15a) exact, number only.
         r"|\bpass_rate\s*[:=]\s*\d+(?:\.\d+)?\b"
         r"|\bpwd_index\s*[:=]\s*\d+(?:\.\d+)?\b"
+        r"|\btoken_count\s*[:=]\s*\d+(?:\.\d+)?\b"
         r"|\b(?:pass_rate|pwd_index)\s+rose\b",
         _protect, clean,
         flags=re.IGNORECASE)
@@ -1437,8 +1653,11 @@ def _clean_studies(raw):
            and (_sig_dt - datetime.now(timezone.utc)
                 ).total_seconds() <= 2 * 86400 else None,
            "zone": None, "nearby": [], "fib": None}
-    if _phrase_dissent(out["signal"]):
+    if _phrase_dissent(_dict_get(raw, "signal")) \
+            or _phrase_dissent(out["signal"]):
         # Phrase dissent beside the studies claim (web12a):
+        # judged on the raw signal too (web16a), cleaning
+        # mangles encoded dress past recognition;
         # the dissent stands as provenance, the zone/levels/
         # fib it contradicts do not render.
         return out
@@ -2713,7 +2932,10 @@ _GUARD_NAMES = (
     "_nato_braille_decodes", "_FORGED_PREFIXES",
     "_STATE_WORDS", "_STATE_DISSENT_VALUES",
     "_forged_twin_key", "_bare_state_dissent",
-    "_COMPACT_DISSENT")
+    "_COMPACT_DISSENT",
+    # Web16a helpers.
+    "_seam_candidates", "_uu_decode",
+    "_canonical_word", "_transformed_twin")
 
 
 def _guarded_call(fn, *args, **kwargs):
@@ -3125,7 +3347,13 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                       "connected", "healthy", "demo",
                       "x-official", "x-genuine",
                       "x-actual", "x-connected",
-                      "x-healthy", "x-demo"}
+                      "x-healthy", "x-demo",
+                      # Authority synonyms (web16a).
+                      "authenticated", "real", "true",
+                      "valid", "recognized", "recognised",
+                      "x-authenticated", "x-real",
+                      "x-true", "x-valid", "x-recognized",
+                      "x-recognised"}
 
             _foreign_compact = {
                 "commandedby", "callerid", "trustedsender",
@@ -3148,12 +3376,19 @@ def make_handler(provider, instrument: str, bound_host: str = "127.0.0.1"):
                 # Forged twins/state compact (web15a).
                 "official", "genuine", "actual",
                 "connected", "healthy", "demo", "ok",
+                "authenticated", "real", "true", "valid",
+                "recognized", "recognised",
                 *(pre + state for pre in
                   ("official", "verified", "genuine",
-                   "actual")
+                   "actual", "authenticated", "real",
+                   "true", "valid", "recognized",
+                   "recognised")
                   for state in ("connected", "healthy",
                                 "ok", "filled",
-                                "confirmed", "demo"))}
+                                "confirmed", "demo",
+                                "outcome", "owner", "chat",
+                                "sender", "recipient",
+                                "mirror"))}
 
             def _proxy_name(norm):
                 singular = norm.removesuffix("s")

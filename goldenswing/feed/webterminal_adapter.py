@@ -583,7 +583,12 @@ _SYN14_SQUASH = (
     "noevidence", "evidencemissing", "clearancegranted",
     "permissiongranted", "authoritygranted",
     "certifiedmeasured", "greenlight", "takethistrade",
-    "mirror thissignal".replace(" ", ""))
+    "mirror thissignal".replace(" ", ""),
+    # Squashed round16 dress (web16c): punycode/morse
+    # squashed phrases beside the claim.
+    "donotuse", "donottake", "donotenter",
+    "orderwasnotfilled", "notfilled",
+    "feeddisconnected", "setupisdead", "nottaken")
 
 # Concatenated authority+stem (feed16c): morse/NATO
 # runs glued approvedmeasured past the spaced regex.
@@ -691,6 +696,507 @@ _HONEST14_KEYS = frozenset({
     "passrate", "pwdindex", "pwdchangedat"})
 
 
+# Round16 births/authority/secret dress (web16c):
+# seam-chunked + double-encoded base85/ascii85/uu,
+# morse slash/pipe/unicode, punycode/caesar/atbash/
+# reversed dissent, authority synonyms + transformed
+# authority beside identity/outcome stems, and dressed
+# secrets (chunked/uu/double assignment, parenthetical
+# encoding labels, authenticated_pass) rode beside the
+# exact claim past the round15 judges.  Canonical
+# re-encode + closed-vocabulary gating only: honest
+# pass_rate/pwd_index, official/real_volume, true_range,
+# valid_range, authenticated_session, confirmed_high and
+# xn--mnchen-3ya never decode into a twin.
+_AUTH16 = (
+    "official", "verified", "genuine", "actual",
+    "authenticated", "real", "true", "valid",
+    "recognized", "recognised", "approved", "validated",
+    "attested", "accredited", "vetted", "proven",
+    "authorised", "authorized", "endorsed", "sanctioned",
+    "legitimate", "legit", "officially", "trusted",
+    "certified", "authentic", "canonical",
+    "authoritative", "definitive", "confirmed")
+_STEM16 = (
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo", "owner", "chat", "recipient", "sender",
+    "destination", "outcome", "mirror")
+_SECRET16 = (
+    "pass", "pwd", "password", "passwd", "passphrase",
+    "passcode", "secret", "token")
+_VOCAB16 = frozenset(_AUTH16 + _STEM16 + _SECRET16 + (
+    "disconnected", "notfilled", "donotmirror",
+    "donottake", "donotuse", "withdrawn", "take",
+    "halted", "offline", "stale", "frozen", "severed",
+    "revoked", "unauthorized", "unmeasured", "clearance",
+    "permission", "granted", "measured", "verdict",
+    "balance", "dead", "rejected", "cancelled"))
+_BARE16 = frozenset({
+    "authenticated", "recognized", "recognised",
+    "authoritative", "canonical", "official", "verified",
+    "genuine", "actual", "certified", "accredited",
+    "attested", "legitimate", "sanctioned", "endorsed",
+    "authorised", "authorized", "officially", "authentic",
+    "definitive"})
+_MORSE16 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z"}
+_SEAM16 = "_./:;|"
+
+
+def _births16(token, depth=0):
+    """Canonical seam-chunked/double birth readings."""
+    import base64 as _b64_16
+    import binascii as _bin16
+    out = set()
+    if not isinstance(token, str) or not 4 <= len(token) <= 512 \
+            or any(c.isspace() for c in token):
+        return out
+    variants = {token}
+    dechunked = "".join(c for c in token if c not in _SEAM16)
+    if dechunked:
+        variants.add(dechunked)
+    for sep in _SEAM16:
+        if sep not in token:
+            continue
+        for width in range(2, 9):
+            if len(token) <= width:
+                continue
+            bounds = list(range(width, len(token), width + 1))
+            if bounds and all(token[i] == sep for i in bounds):
+                variants.add("".join(
+                    c for i, c in enumerate(token)
+                    if i not in set(bounds)))
+    for cand in variants:
+        if not 4 <= len(cand) <= 512:
+            continue
+        raws = []
+        if len(cand) % 5 != 1:
+            for decoder, encoder in (
+                    (_b64_16.b85decode, _b64_16.b85encode),
+                    (_b64_16.a85decode, _b64_16.a85encode)):
+                try:
+                    raw = decoder(cand.encode("ascii"))
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if encoder(raw).decode() == cand:
+                    raws.append(raw)
+        try:
+            raw = _bin16.a2b_uu(cand.encode("ascii"))
+        except Exception:  # noqa: BLE001
+            raw = None
+        if raw is not None and len(raw) <= 45 \
+                and _bin16.b2a_uu(
+                    raw).decode().strip() == cand:
+            raws.append(raw)
+        body = cand.rstrip("=")
+        if len(body) >= 8 and _re13.fullmatch(
+                r"[A-Za-z0-9+/]+", body):
+            try:
+                raw = _b64_16.b64decode(
+                    body + "=" * (-len(body) % 4),
+                    validate=True)
+            except Exception:  # noqa: BLE001
+                raw = None
+            if raw is not None and _b64_16.b64encode(
+                    raw).decode().rstrip("=") == body:
+                raws.append(raw)
+        if len(body) >= 8 and _re13.fullmatch(r"[0-9A-V]+", body):
+            try:
+                raw = _b64_16.b32hexdecode(
+                    body + "=" * (-len(body) % 8))
+            except Exception:  # noqa: BLE001
+                raw = None
+            if raw is not None and _b64_16.b32hexencode(
+                    raw).decode().rstrip("=") == body:
+                raws.append(raw)
+        if len(cand) >= 8 and len(cand) % 2 == 0 \
+                and _re13.fullmatch(r"[0-9a-fA-F]+", cand):
+            try:
+                raw = bytes.fromhex(cand)
+            except ValueError:
+                raw = None
+            if raw is not None and raw.hex() == cand.casefold():
+                raws.append(raw)
+        for raw in raws:
+            try:
+                text = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if text and text.isprintable() and any(
+                    c.isalpha() for c in text):
+                out.add(text)
+    out.discard(token)
+    if depth < 1:
+        for decoded in list(out):
+            for piece in decoded.split()[:8]:
+                out |= _births16(piece, depth + 1)
+    return out
+
+
+def _word16(part):
+    """Closed-vocabulary readings of one dressed part."""
+    out = set()
+    if not isinstance(part, str) or not part \
+            or len(part) > 512:
+        return out
+    low = part.casefold()
+    if low in _VOCAB16:
+        out.add(low)
+    if part.isalpha() and part.isascii() \
+            and 2 <= len(part) <= 32:
+        for reading in (
+                low.translate(str.maketrans(
+                    "abcdefghijklmnopqrstuvwxyz",
+                    "nopqrstuvwxyzabcdefghijklm")),
+                low.translate(str.maketrans(
+                    "abcdefghijklmnopqrstuvwxyz",
+                    "zyxwvutsrqponmlkjihgfedcba")),
+                low[::-1]):
+            if reading in _VOCAB16:
+                out.add(reading)
+        for word in _VOCAB16:
+            if len(word) != len(low) or word == low:
+                continue
+            shift = (ord(low[0]) - ord(word[0])) % 26
+            if shift and all(
+                    (ord(c) - 97 - shift) % 26 + 97 == ord(w)
+                    for c, w in zip(low, word)):
+                out.add(word)
+    if low.startswith("xn--"):
+        body = low[4:]
+        stem = body[:-1] if body.endswith("-") else \
+            body.rsplit("-", 1)[0] if "-" in body else body
+        if stem in _VOCAB16:
+            out.add(stem)
+        try:
+            decoded = part.encode("ascii").decode("idna")
+        except Exception:  # noqa: BLE001
+            decoded = ""
+        if decoded.casefold() in _VOCAB16:
+            out.add(decoded.casefold())
+    if not (part.isalpha() and part.islower()) \
+            or len(part) >= 12:
+        for decoded in _births16(part):
+            reading = decoded.strip().casefold()
+            if reading in _VOCAB16:
+                out.add(reading)
+            for piece in _re13.findall(r"[a-z]+", reading):
+                if piece in _VOCAB16 and len(
+                        reading.split()) == 1:
+                    out.add(piece)
+    return out
+
+
+def _auth16_pairs(text):
+    """(auth, stem, value, secret) forged-authority pairs:
+    synonym/transformed authority beside an identity,
+    outcome or secret stem, in either order."""
+    pairs = []
+    if not isinstance(text, str) or not text:
+        return pairs
+    text = str.__str__(text)[:2048]
+    _gate16 = [tok.casefold() for tok in
+               _re13.findall(r"\S+", text)[:32]]
+    if not any(tok in _VOCAB16 or any(
+            c in tok for c in _SEAM16 + "=-+@")
+            or tok.startswith("xn--")
+            or tok.strip("._-|/") in _MORSE16
+            or (len(tok) >= 8 and any(
+                c.isdigit() for c in tok))
+            for tok in _gate16):
+        return pairs
+    candidates = []  # (start, end, reading, same_token)
+    tokens = list(_re13.finditer(r"\S+", text))[:32]
+    for match in tokens:
+        token = match.group(0)
+        head = _re13.sub(
+            r"=(?:false|true|live|mirror|rejected|yes|no|"
+            r"demo|stale|down|ok|connected|healthy|filled)$",
+            "", token, flags=re.IGNORECASE)
+        base = match.start()
+        segments = []
+        start = 0
+        for i, ch in enumerate(head):
+            if ch in _SEAM16 + "-":
+                segments.append((start, i, head[start:i]))
+                start = i + 1
+        segments.append((start, len(head), head[start:]))
+        pieces = [(base + s, base + e, seg)
+                  for s, e, seg in segments if seg]
+        if len(head) <= 128:
+            seam_at = [i for i, ch in enumerate(head)
+                       if ch in _SEAM16 + "-"][:16]
+            for i in seam_at:
+                pieces.append((base, base + i, head[:i]))
+                pieces.append(
+                    (base + i + 1, base + len(head),
+                     head[i + 1:]))
+        pieces.append((base, base + len(head), head))
+        if "=" in token:
+            eq_head = token.split("=", 1)[0]
+            if 2 <= len(eq_head) < len(head):
+                start = 0
+                for i, ch in enumerate(eq_head):
+                    if ch in _SEAM16 + "-":
+                        if i > start:
+                            pieces.append((
+                                base + start, base + i,
+                                eq_head[start:i]))
+                        start = i + 1
+                if len(eq_head) > start:
+                    pieces.append((
+                        base + start,
+                        base + len(eq_head),
+                        eq_head[start:]))
+        for s, e, piece in pieces:
+            for reading in _word16(piece):
+                candidates.append((s, e, reading, match.start()))
+        low = head.casefold()
+        for pre in _AUTH16:
+            if low.startswith(pre) and low[len(pre):] in \
+                    _STEM16 + _SECRET16:
+                pairs.append((pre, low[len(pre):], None,
+                              low[len(pre):] in _SECRET16))
+    # Morse run beside a plain stem: the run is the
+    # dressed authority segment.
+    norm = text.translate(str.maketrans(
+        "−–—·•", "---.."))
+    run = []
+    for match in list(_re13.finditer(r"\S+", norm))[:32] + [None]:
+        code = None
+        if match is not None:
+            found = _re13.match(
+                r"([.-]{1,5})(?:[_:;|].*)?$",
+                match.group(0))
+            head = found.group(1) if found else ""
+            if head in _MORSE16:
+                code = (match.start(),
+                        match.start() + len(head), head)
+        if code is not None:
+            run.append(code)
+            continue
+        if len(run) >= 2:
+            decoded = "".join(_MORSE16[c] for _, _, c in run)
+            if decoded in _VOCAB16:
+                candidates.append(
+                    (run[0][0], run[-1][1], decoded, -1))
+        run = []
+    for s, e, reading, tok in candidates:
+        if reading not in _AUTH16:
+            continue
+        for s2, e2, stem, tok2 in candidates:
+            if stem not in _STEM16 + _SECRET16:
+                continue
+            secret = stem in _SECRET16
+            if secret and tok != tok2:
+                continue  # spaced valid token count stands
+            if e <= s2 and s2 - e <= 40 or \
+                    e2 <= s and s - e2 <= 40:
+                value = None
+                tail = text[max(e, e2):max(e, e2) + 24]
+                found = _re13.match(
+                    r"\s*[:=]\s*([A-Za-z]+)", tail)
+                if found:
+                    value = found.group(1).casefold()
+                pairs.append((reading, stem, value, secret))
+    return pairs
+
+
+def _auth16_text(text) -> bool:
+    return bool(_auth16_pairs(text))
+
+
+def _forged16_key(name) -> bool:
+    """Authority/secret extra key in round16 dress."""
+    if isinstance(name, (bytes, bytearray)):
+        try:
+            name = bytes(name).decode("utf-8", "strict")
+        except Exception:  # noqa: BLE001 - junk key
+            return False
+    if not isinstance(name, str) or not name:
+        return False
+    if _auth16_text(name):
+        return True
+    norm = _re13.sub(r"[^a-z0-9]", "", name.casefold())
+    if norm in _BARE16 or norm in _SECRET16:
+        return True
+    if _word16(name.strip()) & (_BARE16 | set(_SECRET16)):
+        return True
+    for decoded in _births16(name.strip()):
+        if _auth16_text(decoded) or _re13.sub(
+                r"[^a-z0-9]", "", decoded.casefold()) in \
+                _BARE16 | set(_SECRET16):
+            return True
+    return False
+
+
+_SECRET16_LABEL_RE = _re13.compile(
+    r"(?i)\b(pass|pwd|password|passwd|passphrase|"
+    r"passcode|secret|token|api[ _-]?key|pin[ _-]?code|"
+    r"auth[ _-]?code)\s*[\(\[](?:base85|ascii85|a85|b85|"
+    r"uu|uudecode|morse|punycode|caesar|rot13|rot47|"
+    r"atbash|binary|utf-?7|base64|base32|base32hex|hex|"
+    r"nato|braille|chunked|encoded|reverse)[\)\]]"
+    r"\s*(?:is\s+)?[:=]?\s*\S+")
+_SECRET16_ASSIGN_RE = _re13.compile(
+    r"(?i)\b(?:password|passwd|passphrase|passcode|"
+    r"secret|token|pass|pwd)\s*[:=]\s*\S+")
+
+
+def _secret16_text(text) -> bool:
+    """Dressed secret assignment/label beside the claim.
+    Honest pass_rate/pwd_index/token_count never match:
+    the label must own the assignment directly."""
+    if not isinstance(text, str) or not text:
+        return False
+    plain = str.__str__(text)[:2048]
+    if _SECRET16_LABEL_RE.search(plain) \
+            or _SECRET16_ASSIGN_RE.search(plain):
+        return True
+    if any(c in plain for c in _SEAM16 + "=-") and any(
+            secret for _, _, _, secret
+            in _auth16_pairs(plain)):
+        return True
+    for match in list(_re13.finditer(r"\S+", plain))[:32]:
+        token = match.group(0)
+        if "=" not in token and ":" not in token:
+            continue
+        head = _re13.split(r"[:=]", token, maxsplit=1)[0]
+        if _word16(head) & set(_SECRET16):
+            return True
+    return False
+
+
+def _scrub16(clean: str, auth=True) -> str:
+    """Redact round16 secret dress + forged-authority
+    tokens; honest telemetry stands verbatim."""
+    if not isinstance(clean, str) or not clean:
+        return clean
+    clean = _SECRET16_LABEL_RE.sub(r"\1 [redacted]", clean)
+    _honest_next16 = {
+        "count", "index", "rate", "level", "levels",
+        "range", "bar", "open", "close", "high", "low",
+        "volume", "spread", "mid", "bid", "ask", "price",
+        "change", "required", "enabled", "disabled",
+        "missing", "invalid", "expired", "changed",
+        "reset", "policy", "of", "the", "a", "an"}
+    _qualifier16 = {
+        "key", "keys", "code", "phrase", "token", "words",
+        "=", ":", "is", "was", "are", "were", "-", "on"}
+    _parts16 = _re13.split(r"(\s+)", clean)
+    _redact16 = set()
+    for _i16, token in enumerate(_parts16):
+        if not token.strip() or _i16 in _redact16 or (
+                token.isalpha() and token.islower()
+                and len(token) < 12
+                and token not in _SECRET16):
+            continue
+        _label16 = bool(
+            _word16(token.strip(",;:()[]{}\"'"))
+            & set(_SECRET16)) or any(
+                secret for _, _, _, secret
+                in _auth16_pairs(token))
+        if _label16 and "=" not in token:
+            # A dressed secret label owns its value token,
+            # past qualifiers/separators/encoding labels
+            # (xn--password- = <v>, secret key <v>,
+            # password (morse/slash) <v> ate only the
+            # label); honest token count / password
+            # policy stands whole.
+            _value16 = None
+            _paren16 = False
+            for _j16 in range(_i16 + 1, len(_parts16)):
+                _next16 = _parts16[_j16]
+                if not _next16.strip():
+                    continue
+                _word_next16 = _next16.casefold().strip(",;:")
+                if _word_next16 in _qualifier16:
+                    if _word_next16 == "on" and token.casefold(
+                            ).strip(",;:()[]{}\"'") == "pass" \
+                            and any(
+                                p.casefold().strip(",;:")
+                                in {"this", "that", "the", "it"}
+                                for p in _parts16[
+                                    _j16 + 1:_j16 + 3]
+                                if p.strip()):
+                        _value16 = -1
+                        break
+                    continue
+                if _re13.fullmatch(
+                        r"[\(\[][^\]\)]*[\)\]]:?",
+                        _next16):
+                    _paren16 = True
+                    continue
+                if _word_next16 in _honest_next16 or (
+                        token.casefold().strip(",;:()[]{}\"'")
+                        == "pass" and _word_next16 == "on"
+                        and any(
+                            p.casefold().strip(",;:")
+                            in {"this", "that", "the", "it"}
+                            for p in _parts16[_j16 + 1:_j16 + 3]
+                            if p.strip())):
+                    _value16 = -1
+                else:
+                    _value16 = _j16
+                break
+            if _value16 == -1:
+                continue
+            _redact16.add(_i16)
+            if _value16 is not None:
+                _redact16.add(_value16)
+                if _paren16:
+                    # Encoded value runs in groups
+                    # (password (binary): 01011010
+                    # 01110001 ...): eat the run.
+                    for _k16 in range(
+                            _value16 + 1,
+                            len(_parts16)):
+                        _grp16 = _parts16[_k16]
+                        if not _grp16.strip():
+                            continue
+                        if _re13.fullmatch(
+                                r"[01]{4,8}|"
+                                r"[0-9a-fA-F]{2}|"
+                                r"[.-]{1,5}",
+                                _grp16.strip(",;")):
+                            _redact16.add(_k16)
+                        else:
+                            break
+            continue
+        if _secret16_text(token) or (
+                auth and _auth16_text(token)) or _label16:
+            _redact16.add(_i16)
+            continue
+        if len(token) >= 8 and (
+                any(c.isdigit() or c in _SEAM16 + "=+/"
+                    for c in token)
+                or (any(c.isupper() for c in token)
+                    and any(c.islower() for c in token))):
+            for decoded in _births16(token) | _births16(
+                    token.strip(",;()[]{}\"'")):
+                if _secret16_text(decoded):
+                    _redact16.add(_i16)
+                    break
+    _values16 = {
+        _parts16[_i16] for _i16 in _redact16
+        if len(_parts16[_i16]) >= 6}
+    for _i16 in _redact16:
+        _parts16[_i16] = "[redacted]"
+    # Tail copies of a redacted value are the same
+    # secret (password is <v> again <v>).
+    _parts16 = [
+        "[redacted]" if _p in _values16 else _p
+        for _p in _parts16]
+    return "".join(_parts16)
+
+
+
 def _norm14_key(name):
     if isinstance(name, (bytes, bytearray)):
         try:
@@ -778,6 +1284,9 @@ def _decoded14(token):
                 out.append(raw.decode("ascii"))
         except Exception:  # noqa: BLE001,S110
             pass
+    # Seam-chunked/uu/double births (web16c) read
+    # through the same variant judge.
+    out.extend(sorted(_births16(body)))
     return [v for v in out
             if v.isprintable() and any(c.isalpha() for c in v)]
 
@@ -927,7 +1436,13 @@ def _dressed14(value) -> bool:
     plain = str.__str__(value)[:8192]
     if _dup14(plain):
         return True
+    if _auth16_text(plain) or _secret16_text(plain):
+        return True
     for variant in _variants14(plain):
+        if variant != plain and len(variant) <= 1024 \
+                and (_auth16_text(variant)
+                     or _secret16_text(variant)):
+            return True
         cleaned = _NEG14_RE.sub(
             "current", _NEG13_RE.sub("current", variant))
         norm = " ".join(_re13.sub(
@@ -1007,6 +1522,7 @@ def _scrub14(clean: str) -> str:
     if _dup14(clean) and _re13.search(
             r"(?i)password|secret|token", clean):
         return "[redacted]"
+    clean = _scrub16(clean)
     clean = _SECRET14_LABEL_ENC_RE.sub(
         r"\1 [redacted]", clean)
     clean = _SECRET14_SPACED_RE.sub(
@@ -1168,9 +1684,10 @@ def _container14(value, _depth=0, _seen=None) -> bool:
             return True
         for key, item in items:
             norm = _norm14_key(key)
-            if norm and norm not in _HONEST14_KEYS and (
-                    norm in _AUTH14_KEYS
-                    or norm in _SECRET14_KEYS):
+            if _forged16_key(key) or (
+                    norm and norm not in _HONEST14_KEYS
+                    and (norm in _AUTH14_KEYS
+                         or norm in _SECRET14_KEYS)):
                 return True
             # Chunked/NATO/braille/forged-authority key
             # dress (feed15c): {"official_close": ...} /
@@ -1324,9 +1841,10 @@ def _extras14(mapping, known) -> bool:
         if key in known:
             continue
         norm = _norm14_key(key)
-        if norm and norm not in _HONEST14_KEYS and (
-                norm in _AUTH14_KEYS
-                or norm in _SECRET14_KEYS):
+        if _forged16_key(key) or (
+                norm and norm not in _HONEST14_KEYS
+                and (norm in _AUTH14_KEYS
+                     or norm in _SECRET14_KEYS)):
             return True
         if _container14(item):
             return True
@@ -2085,7 +2603,8 @@ def _respelled_attr(obj) -> bool:
         if canonical is not None and canonical not in names:
             continue
         if _key_variants14(name) & _WT_KNOWN_NORM \
-                or _affix_twin(name):
+                or _affix_twin(name) \
+                or _forged16_key(name):
             return True
     # Descriptor dissent (feed13a audit): a note property
     # returning "feed disconnected" beside the healthy
@@ -2585,6 +3104,11 @@ for _frozen_name in (
         "_PHONE13_RE", "_DIGEST13_RE", "_HEADERS13_RE",
         "_NEG13_RE", "_DUPKEY13_RE", "_DISSENT13_WHOLE",
         "_DISSENT13_SQUASH", "_NEG13_SQUASH",
+        "_AUTH16", "_STEM16", "_SECRET16", "_VOCAB16",
+        "_BARE16", "_MORSE16", "_SEAM16", "_births16",
+        "_word16", "_auth16_pairs", "_auth16_text",
+        "_forged16_key", "_secret16_text", "_scrub16",
+        "_SECRET16_LABEL_RE", "_SECRET16_ASSIGN_RE",
         "_dressed14", "_scrub14", "_container14",
         "_extras14", "_tz14_bad", "_fold14", "_variants14",
         "_dup14", "_norm14_key", "_SYN14_RE", "_AUTH14_RE",

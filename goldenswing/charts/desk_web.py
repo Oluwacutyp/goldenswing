@@ -151,6 +151,11 @@ def _plain_ident_label_ok(label) -> bool:
     _joined = "".join(_parts)
     if label in _FORGED15 or _joined in _FORGED_JOIN15:
         return False
+    if _auth16_pair(label) is not None:
+        return False
+    if len(_parts) >= 3 and any(
+            c.isdigit() for c in label) and _dissent15(label):
+        return False
     if len(_parts) >= 3 and all(
             _p in _NATO15 for _p in _parts):
         return False
@@ -1544,10 +1549,13 @@ _BRAILLE15 = dict(zip(
     "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
     "abcdefghijklmnopqrstuvwxyz"))
 _FORGED_PRE15 = frozenset({
-    "official", "verified", "genuine", "actual"})
+    "official", "verified", "genuine", "actual",
+    "authenticated", "real", "true", "valid",
+    "recognized", "recognised"})
 _FORGED_SUF15 = frozenset({
     "connected", "healthy", "ok", "filled", "confirmed",
-    "demo"})
+    "demo", "outcome", "owner", "chat", "sender",
+    "recipient"})
 _FORGED15 = frozenset(
     f"{_p}_{_s}" for _p in _FORGED_PRE15
     for _s in _FORGED_SUF15) | frozenset(
@@ -1556,11 +1564,15 @@ _FORGED15 = frozenset(
 _FORGED_JOIN15 = frozenset(
     _p + _s for _p in _FORGED_PRE15 for _s in _FORGED_SUF15)
 _FORGED15_RE = re.compile(
-    r"\b(?:official|verified|genuine|actual)[_ ]"
-    r"(?:connected|healthy|ok|filled|confirmed|demo)"
+    r"\b(?:official|verified|genuine|actual|authenticated|"
+    r"real|true|valid|recognized|recognised)[_ ]"
+    r"(?:connected|healthy|ok|filled|confirmed|demo|"
+    r"outcome|owner|chat|sender|recipient)"
     r"\b(?![_a-z0-9])"
-    r"|\b(?:connected|healthy|ok|filled|confirmed|demo)"
-    r"[_ ](?:official|verified|genuine|actual)"
+    r"|\b(?:connected|healthy|ok|filled|confirmed|demo|"
+    r"outcome|owner|chat|sender|recipient)"
+    r"[_ ](?:official|verified|genuine|actual|"
+    r"authenticated|real|true|valid|recognized|recognised)"
     r"\b(?![_a-z0-9])")
 _PASS15_RE = re.compile(
     r"(?<![a-z])(?:pass|pwd)\s*[./:;|]\s*$"
@@ -1574,6 +1586,408 @@ _PASS15_RE = re.compile(
     r"|(?<![a-z])pass\s+(?:is\s+)?[a-z0-9]*\d[a-z0-9]*\b"
     r"|(?<![a-z])pwd\s+(?:is\s+)?[a-z0-9]"
     r"|(?:^|\s)pwd\s*$")
+
+# --- Round16 (web16b): seam-chunked/double base85/
+# ascii85/uu births, morse slash/pipe/unicode and
+# punycode/caesar/atbash/reversed dissent, authority
+# synonyms and transformed authority beside identity/
+# outcome stems, parenthetical-encoding secret dress.
+# Canonical re-encode + vocabulary relevance only: honest
+# encoded prose, real_volume/true_range/pass_rate and
+# xn--mnchen-3ya never decode into a twin.
+import binascii as _binascii16  # noqa: I001
+_B85DEC16 = base64.b85decode
+_B85ENC16 = base64.b85encode
+_A85DEC16 = base64.a85decode
+_A85ENC16 = base64.a85encode
+_UUDEC16 = _binascii16.a2b_uu
+_UUENC16 = _binascii16.b2a_uu
+_B64ENC16 = base64.b64encode
+_B32ENC16 = base64.b32encode
+_B32HEXENC16 = base64.b32hexencode
+_AUTH16 = _FORGED_PRE15
+_STEM16 = _FORGED_SUF15
+_SQUASH16 = _SQUASH13 | frozenset({
+    "nottaken", "rejected", "withdrawn", "refused",
+    "vetoed", "nofill", "notfilled", "ownervetoed"})
+_SQUASH16_BY_LEN = {}
+for _w16 in _SQUASH16:
+    _SQUASH16_BY_LEN.setdefault(len(_w16), set()).add(_w16)
+_SECRET16_RE = re.compile(
+    r"(?i)\b(?:pass|pwd|password|passwd|secret|token|"
+    r"credential|api[_ ]?key)\s*[\(\[\{]\s*"
+    r"(?:base85|ascii85|a85|b85|uu|morse|base64|b64|hex|"
+    r"base32|punycode|rot13|caesar|atbash)\s*[\)\]\}]"
+    r"\s*[:=]?\s*(\S+)")
+_SECRET16_ASSIGN_RE = re.compile(
+    r"(?i)\b(?:(?:official|verified|genuine|actual|"
+    r"authenticated|real|true|valid|recognized|"
+    r"recognised)[_ -])?(?:password|passwd|passphrase|"
+    r"passcode|secret|token|credential|api[_ ]?key|"
+    r"private[_ ]?key|bearer|cookie|session[_ ]?id|"
+    r"auth[_ ]?token|access[_ ]?token)"
+    r"\s*[:=]\s*(\S+)")
+_CACHE_STAMP16 = object()
+
+
+def _variants16(cand):
+    out = {cand}
+    if any(sep in cand for sep in _SEPS15):
+        dechunked = re.sub(r"[\s_./:;|-]+", "", cand)
+        if dechunked:
+            out.add(dechunked)
+        for sep in _SEPS15:
+            if sep not in cand:
+                continue
+            for width in range(2, 9):
+                if len(cand) <= width:
+                    continue
+                bounds = [i for i in range(
+                    width, len(cand), width + 1)]
+                if bounds and all(
+                        cand[i] == sep for i in bounds):
+                    out.add("".join(
+                        ch for i, ch in enumerate(cand)
+                        if i not in set(bounds)))
+    return out
+
+
+def _canonical16(cand):
+    """One-layer canonical decodings (web16b): base85/
+    ascii85/uu/base64/hex/base32/base32hex, seam-chunked
+    variants included, re-encode exact or absent."""
+    out = []
+    if not isinstance(cand, str) or not 4 <= len(cand) <= 512 \
+            or not cand.isascii():
+        return out
+    if re.fullmatch(r"[a-z]+(?:_[a-z]+)*", cand) or \
+            re.fullmatch(
+                r"[0-9]+(?:[.:+\-][0-9TtZz:.+\-]*)?", cand) \
+            and not (cand.isdigit() and len(cand) >= 8
+                     and len(cand) % 2 == 0):
+        return out
+    for variant in _variants16(cand):
+        bare = variant[2:-2] if variant.startswith("<~") \
+            and variant.endswith("~>") else variant
+        raws = []
+        if len(bare) % 5 != 1:
+            for decode, encode in (
+                    (_B85DEC16, _B85ENC16),
+                    (_A85DEC16, _A85ENC16)):
+                try:
+                    raw = decode(bare.encode("ascii"))
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if encode(raw).decode() == bare:
+                    raws.append(raw)
+        try:
+            raw = _UUDEC16(variant.encode("ascii"))
+        except Exception:  # noqa: BLE001
+            raw = None
+        if raw is not None and len(raw) <= 45 and \
+                _UUENC16(raw).decode().strip() == variant:
+            raws.append(raw)
+        if len(variant) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", variant) and any(
+                c.isdigit() for c in variant):
+            raw = bytes.fromhex(variant)
+            if raw.hex() == variant.lower():
+                raws.append(raw)
+        body = variant.rstrip("=")
+        if len(body) >= 4 and len(body) % 4 != 1 and \
+                re.fullmatch(r"[A-Za-z0-9+/]+", body) and (
+                "=" in variant or any(
+                    c.isdigit() for c in body) or (
+                    any(c.isupper() for c in body)
+                    and any(c.islower() for c in body))):
+            try:
+                raw = _B64DEC15(
+                    body + "=" * (-len(body) % 4),
+                    validate=True)
+            except Exception:  # noqa: BLE001
+                raw = None
+            if raw is not None and variant in (
+                    _B64ENC16(raw).decode(),
+                    _B64ENC16(raw).decode().rstrip("=")):
+                raws.append(raw)
+        upper = variant.upper().rstrip("=")
+        if len(upper) >= 8 and len(upper) % 8 in (0, 2, 4, 5, 7):
+            padded = upper + "=" * (-len(upper) % 8)
+            for decode, encode, alphabet in (
+                    (_B32DEC15, _B32ENC16, r"[A-Z2-7]+"),
+                    (_B32HEXDEC15, _B32HEXENC16, r"[0-9A-V]+")):
+                if not re.fullmatch(alphabet, upper) or not (
+                        "=" in variant or any(
+                            c.isdigit() for c in variant)
+                        or any(c.isupper()
+                               for c in variant)):
+                    continue
+                try:
+                    raw = decode(padded)
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if variant.upper() in (
+                        encode(raw).decode(),
+                        encode(raw).decode().rstrip("=")):
+                    raws.append(raw)
+        for raw in raws:
+            try:
+                word = raw.decode("ascii")
+            except UnicodeDecodeError:
+                continue
+            if len(word) >= 3 and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+    return out
+
+
+def _relevant16(decoded):
+    words = re.findall(r"[a-z]+", decoded.casefold())
+    if not words:
+        return False
+    joined = "".join(words)
+    if set(words) & _SECRET_WORDS14:
+        return True
+    if set(words) & {"pass", "pwd"} and len(words) >= 2:
+        return True
+    if joined in _SQUASH16 or any(
+            s in joined for s in _SQUASH16 if len(s) >= 6):
+        return True
+    if _phrase13(words):
+        return True
+    if _PASS15_RE.search(decoded.casefold()):
+        return True
+    return _auth16_pair(decoded) is not None
+
+
+def _births16(token, depth=0):
+    """Relevant canonical readings of one dressed token,
+    double dress included (web16b)."""
+    out = []
+    if depth > 1 or not isinstance(token, str):
+        return out
+    cands = [token]
+    if "=" in token or ":" in token:
+        for i, ch in enumerate(token):
+            if ch in "=:" and 0 < i < len(token) - 3:
+                cands.append(token[i + 1:])
+    for cand in cands:
+        for decoded in _canonical16(cand):
+            inners = []
+            if depth < 1:
+                for seg in [decoded.strip()] + re.split(
+                        r"[\s=]+", decoded):
+                    inners.extend(_births16(seg, depth + 1))
+            if _relevant16(decoded) or inners:
+                if decoded not in out:
+                    out.append(decoded)
+                for inner in inners:
+                    if inner not in out:
+                        out.append(inner)
+    return out
+
+
+def _morse16_norm(raw):
+    return raw.replace("—", "-").replace(
+        "–", "-").replace("−", "-").replace(
+        "·", ".").replace("•", ".")
+
+
+def _morse16_readings(raw):
+    out = []
+    norm = _morse16_norm(raw)
+    for match in re.finditer(
+            r"(?<![.-])[.-]{1,5}(?:[ /|]+[.-]{1,5}){1,}"
+            r"(?![.-])", norm):
+        toks = [t for t in re.split(
+            r"[ /|]+", match.group(0)) if t]
+        if len(toks) >= 2 and all(
+                t in _MORSE14 for t in toks):
+            decoded = "".join(_MORSE14[t] for t in toks)
+            if decoded in _SQUASH16 or decoded in _AUTH16 \
+                    or decoded in _STEM16 or decoded in \
+                    _SECRET_WORDS14:
+                out.append(decoded)
+    return out
+
+
+def _puny16_readings(raw):
+    out = []
+    for tok in re.findall(r"xn--[a-z0-9-]+", raw.casefold()):
+        body = tok[4:]
+        word = body[:-1] if body.endswith("-") else \
+            body.rsplit("-", 1)[0] if "-" in body else body
+        if word in _SQUASH16 or word in _AUTH16 or \
+                word in _STEM16 or word in _SECRET_WORDS14:
+            out.append(word)
+    return out
+
+
+def _reading16(seg, vocab):
+    """Vocabulary word one dressed segment spells
+    (web16b): plain, rot13/reversed/atbash/caesar,
+    punycode, morse or canonical encoded dress."""
+    if not isinstance(seg, str):
+        return None
+    if not seg or len(seg) > 256:
+        return None
+    if len(seg) > 2 and seg[0] in "\"'" and \
+            seg[-1] in "\"'":
+        seg = seg[1:-1]
+    low = seg.casefold()
+    if low in vocab:
+        return low
+    if low.startswith("xn--"):
+        body = low[4:]
+        word = body[:-1] if body.endswith("-") else \
+            body.rsplit("-", 1)[0] if "-" in body else body
+        if word in vocab:
+            return word
+    if re.fullmatch(r"[.-]+(?:[ /|]+[.-]+)+", seg):
+        toks = [t for t in re.split(r"[ /|]+", seg) if t]
+        if all(t in _MORSE14 for t in toks):
+            decoded = "".join(_MORSE14[t] for t in toks)
+            if decoded in vocab:
+                return decoded
+    if low.isalpha() and low.isascii():
+        for reading in (
+                low.translate(str.maketrans(
+                    "abcdefghijklmnopqrstuvwxyz",
+                    "nopqrstuvwxyzabcdefghijklm")),
+                low.translate(str.maketrans(
+                    "abcdefghijklmnopqrstuvwxyz",
+                    "zyxwvutsrqponmlkjihgfedcba")),
+                low[::-1]):
+            if reading in vocab:
+                return reading
+        for word in vocab:
+            if len(word) != len(low) or word == low:
+                continue
+            shift = (ord(low[0]) - ord(word[0])) % 26
+            if shift and all(
+                    (ord(c) - 97 - shift) % 26 + 97
+                    == ord(w) for c, w in zip(low, word)):
+                return word
+        if seg == low:
+            return None
+        # Mixed-case all-alpha dress may be encoded
+        # (base85 "true" is baHiN): fall through.
+    for decoded in _canonical16(seg):
+        words = re.findall(r"[a-z]+", decoded.casefold())
+        joined = "".join(words)
+        if joined in vocab:
+            return joined
+        if len(words) == 1 and words[0] in vocab:
+            return words[0]
+    return None
+
+
+def _auth16_pair(raw):
+    """Stem of a forged authority pair (web16b), plain or
+    transformed authority/stem beside the plain other
+    side; honest neighbours (real_volume, true_range,
+    authenticated_session) pair with nothing."""
+    if not isinstance(raw, str) or len(raw) > 1024:
+        return None
+    norm = _morse16_norm(str.__str__(raw))
+    for match in re.finditer(
+            r"(?<![.-])[.-]{1,5}(?:[ /|]+[.-]{1,5}){1,}"
+            r"(?![.-])", norm):
+        toks = [t for t in re.split(
+            r"[ /|]+", match.group(0)) if t]
+        if len(toks) < 2 or not all(
+                t in _MORSE14 for t in toks):
+            continue
+        decoded = "".join(_MORSE14[t] for t in toks)
+        after = re.match(
+            r"[_ ]([a-z]+)\b", norm[match.end():].casefold())
+        if decoded in _AUTH16 and after and \
+                after.group(1) in _STEM16:
+            return after.group(1)
+        before = re.search(
+            r"\b([a-z]+)[_ ]$",
+            norm[:match.start()].casefold())
+        if decoded in _STEM16 and before and \
+                before.group(1) in _AUTH16:
+            return decoded
+    low = norm.casefold()
+    if not any(c in low for c in "_-./:;| "):
+        return None
+    for match in re.finditer(r"[a-z]+", low):
+        word = match.group(0)
+        if word not in _AUTH16 and word not in _STEM16:
+            continue
+        start, end = match.start(), match.end()
+        if start >= 2 and low[start - 1] in "_-./:;| " \
+                and not (end < len(low) and (
+                    low[end] == "_" or low[end].isalnum())):
+            head_start = max(
+                low.rfind(c, 0, start - 1)
+                for c in " \t") + 1
+            head = norm[head_start:start - 1]
+            heads = [head, head.lstrip("{[(<,\"'")]
+            if word in _STEM16 and any(
+                    _reading16(h, _AUTH16) for h in heads):
+                return word
+            if word in _AUTH16:
+                for h in heads:
+                    stem = _reading16(h, _STEM16)
+                    if stem:
+                        return stem
+        if end < len(low) and low[end] in "_-./:;| ":
+            tail_end = len(norm)
+            for c in " \t":
+                pos = norm.find(c, end + 1)
+                if pos != -1:
+                    tail_end = min(tail_end, pos)
+            tail = norm[end + 1:tail_end]
+            tails = [tail, tail.rstrip(")]}>,\"'")] + [
+                tail[:j] for i, ch in enumerate(tail)
+                if ch == "=" and i >= 3
+                for j in (i, i + 1)]
+            for cand in tails:
+                if word in _AUTH16:
+                    stem = _reading16(cand, _STEM16)
+                    if stem:
+                        return stem
+                if word in _STEM16 and _reading16(
+                        cand, _AUTH16):
+                    return word
+    return None
+
+
+def _transformed16_dissent(raw):
+    words = re.findall(r"[a-z]+", raw.casefold())
+    for word in words:
+        if len(word) < 6 or word in (
+                "session", "london", "target", "levels",
+                "margin", "planned", "currency", "fencing",
+                "formed", "mirror", "volume", "pattern"):
+            continue
+        vocab = _SQUASH16_BY_LEN.get(len(word), ())
+        if not vocab:
+            continue
+        if _reading16(word, vocab) and word not in vocab:
+            return True
+    return False
+
+
+def _secret16(raw):
+    for match in _SECRET16_ASSIGN_RE.finditer(raw):
+        value = match.group(1).strip(",;)]}>\"'")
+        if value.casefold() not in (
+                "<redacted>", "[redacted]", "redacted",
+                "none", "null"):
+            return True
+    if "(" not in raw and "[" not in raw and "{" not in raw:
+        return False
+    for match in _SECRET16_RE.finditer(raw):
+        value = match.group(1).strip(",;)]}>\"'")
+        if value.casefold() not in (
+                "<redacted>", "[redacted]", "redacted",
+                "none", "null"):
+            return True
+    return False
 
 
 def _decoded15(text, words=None):
@@ -1690,6 +2104,14 @@ def _decoded15(text, words=None):
                     continue
                 if len(word) >= 3 and word.isprintable():
                     out.append(word)
+    for tok in raw.split()[:64]:
+        if len(tok) >= 4:
+            out.extend(_births16(tok))
+        core = tok.strip(",()[]{}<>\"'")
+        if len(core) >= 4 and core != tok:
+            out.extend(_births16(core))
+    out.extend(_morse16_readings(raw))
+    out.extend(_puny16_readings(raw))
     return [d for d in out if d and d != raw]
 
 
@@ -1705,6 +2127,9 @@ def _dissent15(text, exclude=(), depth=0, words=None):
         return True
     if ("pass" in low or "pwd" in low) and \
             _PASS15_RE.search(low):
+        return True
+    if _secret16(raw) or _auth16_pair(raw) is not None \
+            or _transformed16_dissent(raw):
         return True
     for decoded in _decoded15(raw, words):
         words_d = re.findall(
@@ -1733,6 +2158,8 @@ def _secret15(text):
     telemetry is a number, not a secret."""
     raw = str.__str__(text)[:1024]
     low = raw.casefold()
+    if _secret16(raw):
+        return True
     if ("pass" in low or "pwd" in low) and \
             _PASS15_RE.search(low):
         return True
@@ -1862,7 +2289,14 @@ def _phrase_dissent(text, _restore=None):
     # was judged under the restored vocab; re-restoring
     # per hit was the flood cost itself.
     if type(text) is str and text in _PHRASE_CACHE:
-        return _PHRASE_CACHE[text]
+        _hit16 = _PHRASE_CACHE[text]
+        # Poisoned cache (web16b): only a stamped entry
+        # this judge wrote is a hit; a planted plain
+        # False re-judges whole.
+        if isinstance(_hit16, tuple) and len(_hit16) == 2 \
+                and _hit16[1] is _CACHE_STAMP16 and \
+                isinstance(_hit16[0], bool):
+            return _hit16[0]
     _restore = _restore or globals().get("_restore_vocab")
     if _restore is not None:
         _restore(clear_cache=False)
@@ -1872,7 +2306,7 @@ def _phrase_dissent(text, _restore=None):
     if type(text) is str:
         if len(_PHRASE_CACHE) > 8192:
             _PHRASE_CACHE.clear()
-        _PHRASE_CACHE[text] = result
+        _PHRASE_CACHE[text] = (result, _CACHE_STAMP16)
     return result
 
 _PLAIN_CACHE: dict = {}
@@ -1880,12 +2314,16 @@ _PLAIN_CACHE: dict = {}
 
 def _plain_secret(text):
     if type(text) is str and text in _PLAIN_CACHE:
-        return _PLAIN_CACHE[text]
+        _hit16 = _PLAIN_CACHE[text]
+        if isinstance(_hit16, tuple) and len(_hit16) == 2 \
+                and _hit16[1] is _CACHE_STAMP16 and \
+                isinstance(_hit16[0], bool):
+            return _hit16[0]
     result = _plain_secret_uncached(text)
     if type(text) is str:
         if len(_PLAIN_CACHE) > 8192:
             _PLAIN_CACHE.clear()
-        _PLAIN_CACHE[text] = result
+        _PLAIN_CACHE[text] = (result, _CACHE_STAMP16)
     return result
 
 
@@ -1933,6 +2371,11 @@ def _honest_ident_token(tok):
         return False
     parts = low.split("_")
     if len(parts) == 2 and low in _FORGED15:
+        return False
+    if _auth16_pair(low) is not None:
+        return False
+    if len(parts) >= 3 and any(
+            c.isdigit() for c in low) and _dissent15(low):
         return False
     if len(parts) >= 3 and all(
             part in _NATO15 for part in parts):
@@ -2079,6 +2522,8 @@ def _canon_key(key):
     if not raw:
         return None, False
     if raw in _FORGED15:
+        return "forged15", True
+    if "_" in raw and _auth16_pair(raw) is not None:
         return "forged15", True
     if raw in ("pass", "pwd"):
         return "secret_key", False
@@ -2369,11 +2814,20 @@ def _scan_dissent(node, depth, budget):
         count = 0
         try:
             for value in node:
+                # Callback pin/restore (web16b): a yield
+                # that rebinds judges or poisons caches
+                # is repaired before its item is judged.
+                _restore16 = globals().get("_restore_vocab")
+                if _restore16 is not None:
+                    _restore16()
                 count += 1
                 if count > 5000 or _scan_dissent(
                         value, depth + 1, budget):
                     return True
         except Exception:  # noqa: BLE001 — unreadable dress
+            _restore16 = globals().get("_restore_vocab")
+            if _restore16 is not None:
+                _restore16()
             return True
         return False
     if hasattr(node, "__iter__"):
@@ -3078,7 +3532,7 @@ never re-derived · <span hidden id="stats">{payload}</span></div>
 # cannot forge a clean label or headline.
 def _make_vocab_restore():
     _names = (
-        "_decoded15", "_dissent15", "_secret15", "_descriptor_record15", "_exact_frac15", "_NATO15", "_BRAILLE15", "_FORGED15", "_FORGED_JOIN15", "_FORGED_PRE15", "_FORGED_SUF15", "_FORGED15_RE", "_PASS15_RE", "_SEPS15", "_B64DEC15", "_B32DEC15", "_B32HEXDEC15", "_ChainMap15", "_deque15", "_MappingProxy15", "_PHRASES14", "_CAESAR14", "_ENTITY14", "_MORSE14", "_AUTHORITY14", "_RELAY14", "_SECRET_KEYS14", "_ASSIGN14_RE", "_SECRET14_RE", "_SECRET_WORDS14", "_CAESAR_SECRET14", "_Decimal14", "_Fraction14", "_num14", "_canon_raw14", "_decoded14", "_dissent14", "_secret14", "_object_record14", "_cls", "_fmt_exp", "_pct", 
+        "_decoded15", "_dissent15", "_secret15", "_births16", "_canonical16", "_variants16", "_relevant16", "_morse16_norm", "_morse16_readings", "_puny16_readings", "_reading16", "_auth16_pair", "_transformed16_dissent", "_secret16", "_AUTH16", "_STEM16", "_SQUASH16", "_SQUASH16_BY_LEN", "_SECRET16_RE", "_SECRET16_ASSIGN_RE", "_CACHE_STAMP16", "_B85DEC16", "_B85ENC16", "_A85DEC16", "_A85ENC16", "_UUDEC16", "_UUENC16", "_B64ENC16", "_B32ENC16", "_B32HEXENC16", "_descriptor_record15", "_exact_frac15", "_NATO15", "_BRAILLE15", "_FORGED15", "_FORGED_JOIN15", "_FORGED_PRE15", "_FORGED_SUF15", "_FORGED15_RE", "_PASS15_RE", "_SEPS15", "_B64DEC15", "_B32DEC15", "_B32HEXDEC15", "_ChainMap15", "_deque15", "_MappingProxy15", "_PHRASES14", "_CAESAR14", "_ENTITY14", "_MORSE14", "_AUTHORITY14", "_RELAY14", "_SECRET_KEYS14", "_ASSIGN14_RE", "_SECRET14_RE", "_SECRET_WORDS14", "_CAESAR_SECRET14", "_Decimal14", "_Fraction14", "_num14", "_canon_raw14", "_decoded14", "_dissent14", "_secret14", "_object_record14", "_cls", "_fmt_exp", "_pct", 
         "_CONFUSE13", "_CONFUSE13_ALT", "_SQUASH13",
         "_SQUASH_PREFIX13", "_REFUSAL13",
               "_DISSENT_BY_FIRST13",
@@ -3120,7 +3574,8 @@ def _make_vocab_restore():
             _value, dict) else _value
     _b64mod15 = base64
     _b64attrs15 = (base64.b64decode, base64.b32decode,
-                   base64.b32hexdecode)
+                   base64.b32hexdecode, base64.b85decode,
+                   base64.a85decode)
 
     _funcs13 = {}
     for _name in _names + ('render_desk_web',):
@@ -3169,7 +3624,8 @@ def _make_vocab_restore():
         # a rebound-but-equal binding falls through to the
         # full restore — same verdict, slow path.
         if (base64.b64decode, base64.b32decode,
-                base64.b32hexdecode) != _b64attrs15:
+                base64.b32hexdecode, base64.b85decode,
+                base64.a85decode) != _b64attrs15:
             return False
         if not all(map(_is13, map(_g.get, _names),
                        _orig13)):
@@ -3250,7 +3706,8 @@ def _make_vocab_restore():
             else:
                 _g[_name] = _value
         (_b64mod15.b64decode, _b64mod15.b32decode,
-         _b64mod15.b32hexdecode) = _b64attrs15
+         _b64mod15.b32hexdecode, _b64mod15.b85decode,
+         _b64mod15.a85decode) = _b64attrs15
         if clear_cache:
             _g["_LABEL_CACHE"] = {}
             _g["_PHRASE_CACHE"] = {}
