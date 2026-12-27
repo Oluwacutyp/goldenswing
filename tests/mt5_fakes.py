@@ -65,6 +65,8 @@ class FakeMT5:
     POSITION_TYPE_SELL = 1
     TRADE_RETCODE_DONE = 10009
     TRADE_RETCODE_PLACED = 10008
+    TRADE_RETCODE_REQUOTE = 10004
+    TRADE_RETCODE_MARKET_CLOSED = 10018
     # Symbol trade modes (SYMBOL_TRADE_MODE_*): FULL (4) is the only
     # mode in which the broker accepts new orders.
     SYMBOL_TRADE_MODE_DISABLED = 0
@@ -89,7 +91,11 @@ class FakeMT5:
                  digits: int = 2,
                  point: float = 0.01,
                  balance: float = 10000.0,
-                 equity: float | None = None):
+                 equity: float | None = None,
+                 volume_min: float = 0.01,
+                 volume_max: float = 50.0,
+                 volume_step: float = 0.01,
+                 send_script: list | None = None):
         self.server_offset_seconds = server_offset_seconds
         self.base_price = base_price
         self.trade_mode = trade_mode
@@ -107,6 +113,18 @@ class FakeMT5:
         self.freeze_level_points = int(freeze_level_points)
         self.digits = int(digits)
         self.point = float(point)
+        # Broker volume spec knobs (digits/step variant rehearsal):
+        # a step != 0.01 broker must be rehearsable, not assumed.
+        self.volume_min = float(volume_min)
+        self.volume_max = float(volume_max)
+        self.volume_step = float(volume_step)
+        # Scripted broker retcodes consumed one per order_send
+        # AFTER local shape validation passes (requote 10004,
+        # market closed 10018, ...): the refusal classes a shape-
+        # only fake never produced.  Entries are int retcodes or
+        # (retcode, comment) pairs; a scripted refusal mutates no
+        # position/order state, exactly as a broker refusal.
+        self.send_script = list(send_script) if send_script else []
         self.balance = float(balance)
         self.equity = float(balance if equity is None else equity)
         self._last_error = (0, "ok")
@@ -143,8 +161,9 @@ class FakeMT5:
 
     def symbol_info(self, symbol):
         return SimpleNamespace(
-            trade_tick_value=1.0, trade_tick_size=self.point, volume_min=0.01,
-            volume_max=50.0, volume_step=0.01, digits=self.digits,
+            trade_tick_value=1.0, trade_tick_size=self.point,
+            volume_min=self.volume_min, volume_max=self.volume_max,
+            volume_step=self.volume_step, digits=self.digits,
             point=self.point,
             filling_mode=3, trade_mode=self.symbol_trade_mode,
             trade_stops_level=self.stops_level_points,
@@ -527,6 +546,18 @@ class FakeMT5:
         if self._validate(request) is not None:
             return None
         self._last_error = (0, "ok")
+        if self.send_script:
+            entry = self.send_script.pop(0)
+            code, comment = entry if isinstance(entry, tuple) \
+                else (entry, f"scripted retcode {entry}")
+            if not self._is_int(code):
+                raise ValueError(
+                    f"send_script retcode must be int, got {code!r}")
+            # Broker refusal: no ticket/deal/price/volume claim,
+            # no state mutation — the order did not execute.
+            return SimpleNamespace(retcode=code, comment=str(comment),
+                                   order=0, deal=0, price=0.0,
+                                   volume=0.0)
         action = request.get("action")
         if action == self.TRADE_ACTION_SLTP:
             for p in self.positions_store:
