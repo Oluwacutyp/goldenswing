@@ -69,3 +69,31 @@ def test_workflow_runs_all_eight_shards_without_fail_fast():
     assert "--run" in workflow
     assert "if: always()" in workflow
     assert "contents: read" in workflow
+
+
+def test_manifest_build_identity_and_shrinking_args_refused():
+    manifest = MODULE.build_manifest(ROOT, 8, 0, build_sha="b8e65701")
+    assert manifest["build_sha"] == "b8e65701"
+    assert manifest["build_identity_status"] == "configured"
+    assert MODULE.build_manifest(ROOT, 8, 0)[
+        "build_identity_status"] == "unconfigured"
+    for kwargs, code in [
+            ({"build_sha": "secret-shaped!!"}, "bad_input:build_sha"),
+            ({"expected_build_sha": "b8e65701"}, "build_sha_unconfigured"),
+            ({"build_sha": "b8e65701",
+              "expected_build_sha": "deadbeef"}, "build_sha_mismatch")]:
+        try:
+            MODULE.build_manifest(ROOT, 8, 0, **kwargs)
+        except ValueError as exc:
+            assert str(exc) == code
+            assert "secret" not in str(exc)
+        else:
+            raise AssertionError(kwargs)
+    for bad in (["-k", "x"], ["--deselect=x"], ["--collect-only"],
+                ["-o", "addopts=-k x"], ["tests/test_a.py"]):
+        try:
+            MODULE.validate_pytest_args(bad)
+        except ValueError as exc:
+            assert str(exc) == "bad_input:pytest_args"
+        else:
+            raise AssertionError(bad)

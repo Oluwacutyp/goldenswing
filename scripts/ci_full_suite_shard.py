@@ -14,18 +14,50 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
+import re
 import json
 import subprocess
 import sys
 from pathlib import Path
 
 SCHEMA = "goldenswing-full-suite-shard/v1"
+BUILD_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_SHRINKING_LONG = {
+    "--collect-only", "--co", "--deselect", "--ignore",
+    "--ignore-glob", "--last-failed", "--lf", "--exitfirst",
+    "--maxfail", "--override-ini", "--rootdir", "--confcutdir",
+}
+_SHRINKING_SHORT = set("kmxop")
+
+
+def validate_build_sha(value: object) -> tuple[str | None, str]:
+    if value is None or value == "":
+        return None, "unconfigured"
+    if not isinstance(value, str) or not BUILD_SHA_RE.fullmatch(value):
+        raise ValueError("bad_input:build_sha")
+    return value, "configured"
+
+
+def validate_pytest_args(args: list[str]) -> list[str]:
+    """Refuse args that shrink the full-suite population; no echo."""
+    out = list(args)
+    for arg in out:
+        if not isinstance(arg, str) or not arg.startswith("-") or arg == "-":
+            raise ValueError("bad_input:pytest_args")
+        name = arg.split("=", 1)[0]
+        if name in _SHRINKING_LONG:
+            raise ValueError("bad_input:pytest_args")
+        if not name.startswith("--") and any(
+                ch in _SHRINKING_SHORT for ch in name[1:]):
+            raise ValueError("bad_input:pytest_args")
+    return out
 
 
 def discover_test_files(root: Path) -> list[str]:
     tests = root / "tests"
     if not tests.is_dir():
-        raise ValueError(f"tests directory not found under {root}")
+        raise ValueError("bad_input:root")
     return sorted(
         path.relative_to(root).as_posix()
         for path in tests.rglob("test_*.py")
@@ -58,18 +90,30 @@ def assignment_hash(buckets: list[list[str]]) -> str:
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
-def build_manifest(root: Path, shards: int, shard: int) -> dict:
+def build_manifest(root: Path, shards: int, shard: int,
+                   build_sha: str | None = None,
+                   expected_build_sha: str | None = None) -> dict:
+    build_sha, build_status = validate_build_sha(build_sha)
+    expected, _ = validate_build_sha(expected_build_sha)
+    if expected is not None:
+        if build_sha is None:
+            raise ValueError("build_sha_unconfigured")
+        if not (build_sha.startswith(expected)
+                or expected.startswith(build_sha)):
+            raise ValueError("build_sha_mismatch")
     if not 0 <= shard < shards:
-        raise ValueError(f"shard must be in [0, {shards}), got {shard}")
+        raise ValueError("bad_input:shard")
     files = discover_test_files(root)
     if not files:
         raise ValueError("no tests/**/test_*.py files discovered")
     buckets = partition(files, shards)
     selected = buckets[shard]
     if not selected:
-        raise ValueError(f"shard {shard}/{shards} selected no test files")
+        raise ValueError("bad_input:shard_empty")
     return {
         "schema": SCHEMA,
+        "build_sha": build_sha,
+        "build_identity_status": build_status,
         "shards": shards,
         "shard": shard,
         "total_test_files": len(files),
@@ -90,13 +134,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--junit", type=Path)
     parser.add_argument("--run", action="store_true",
                         help="run pytest on this shard after writing manifest")
+    parser.add_argument("--build-sha",
+                        default=os.environ.get("GS_BUILD_SHA"))
+    parser.add_argument("--expected-build-sha")
     parser.add_argument("--pytest-arg", action="append", default=[],
                         help="extra pytest argument (repeatable)")
     args = parser.parse_args(argv)
 
     try:
-        manifest = build_manifest(args.root.resolve(), args.shards, args.shard)
+        validate_pytest_args(args.pytest_arg)
+        manifest = build_manifest(
+            args.root.resolve(), args.shards, args.shard,
+            build_sha=args.build_sha,
+            expected_build_sha=args.expected_build_sha)
     except ValueError as exc:
+        # Named refusal only; garbage values are never echoed.
         parser.error(str(exc))
 
     if args.manifest:
