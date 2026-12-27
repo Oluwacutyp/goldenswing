@@ -225,6 +225,8 @@ def main(argv=None) -> int:
           f"symbol_digits={_prov.get('symbol_digits')} "
           f"symbol_point={_prov.get('symbol_point')} "
           f"terminal_build={_prov.get('terminal_build')} "
+          f"identity_binding_version="
+          f"{_prov.get('identity_binding_version')} "
           f"friction_spread_source="
           f"{artifact.get('friction_spread_source')} "
           f"tape_first_bar_open="

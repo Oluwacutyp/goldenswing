@@ -442,7 +442,7 @@ def runbook() -> dict:
          "GS_FORECAST_ALLOW_DEMO_IDENTITY_CHANGE=1 exactly. "
          "Compare the verdict demo_first fields (scope, "
          "demo_bundle_hash, demo_captured_at, demo_key_id, "
-         "gap/max-gap) with the journaled 31-key provenance "
+         "gap/max-gap) with the journaled 32-key provenance "
          "demo_* fields, and symbol_name/symbol_digits/"
          "symbol_point with the verdict symbol fields "
          "(exact XAUUSD/2/0.01 or XAUUSDm/3/0.001 pairing; "
@@ -821,6 +821,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
     captured = _parse_time(manifest.get("captured_at"))
     age_at_verify = int((now - captured).total_seconds()) \
         if captured is not None else None
+    _binding_version = None
 
     # --- manifest consistency / freshness ---------------------
     if manifest:
@@ -984,7 +985,14 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
             "identity_binding_hmac")
         _binding_v1_ok = False
         _binding_v2_ok = False
+        # Which binding generation recomputed, surfaced in
+        # the verdict so live minting can require v3 by
+        # name and the persisted token states it: 3 spec-
+        # bound, 2 capture-bound/spec-unbound, 1 context-
+        # only, 0 unbound legacy, None unverified/mismatch
+        # (no generation proved -- never guessed).
         if _claimed_binding is None:
+            _binding_version = 0
             owed.append("identity_binding_unbound_legacy")
             if manifest.get("key_id") is not None \
                     or account.get("login_hmac") is not None:
@@ -1043,6 +1051,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 if _claimed_ok and hmac.compare_digest(
                         _claimed_binding,
                         _expected_binding or ""):
+                    _binding_version = 3
                     # v3 spec+capture-bound binding. An
                     # unknown canonical spec binds
                     # (None, None): named owed so no
@@ -1070,6 +1079,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     # clean. Dual-accept owed, never
                     # spec-bound proof.
                     _binding_v2_ok = True
+                    _binding_version = 2
                     owed.append(
                         "identity_binding_v2_"
                         "symbol_spec_unbound")
@@ -1083,6 +1093,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     # but not source/capture/receipt.
                     # Dual-accept owed, never capture proof.
                     _binding_v1_ok = True
+                    _binding_version = 1
                     owed.append(
                         "identity_binding_v1_"
                         "source_capture_receipt_unbound")
@@ -1932,6 +1943,12 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         if type(terminal.get("build")) is int
         and 0 < terminal["build"] <= 999_999_999
         else None,
+        # Identity-binding generation that recomputed
+        # (3/2/1/0, None unverified/mismatch), inside the
+        # verdict HMAC. Minting live provenance requires
+        # exactly 3; a verdict naming no version cannot
+        # prove its binding was spec-bound.
+        "identity_binding_version": _binding_version,
         "captured_at": manifest.get("captured_at")
         if captured is not None else None,
         "age_seconds_at_verify": age_at_verify,

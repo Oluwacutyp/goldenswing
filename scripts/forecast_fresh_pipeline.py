@@ -23,7 +23,7 @@ parsed), matching the fit-bundle runbook and export
 verification. --out must be a new .json path outside the
 export directory; it is written even when zero fresh blocks
 evaluate (exit 3), so the inconclusive verdict is evidence,
-not a missing file. The --out artifact carries the producer's full 31-key
+not a missing file. The --out artifact carries the producer's full 32-key
 provenance block verbatim only when the original payload
 passes the exact key-set, payload-clean, verified-state
 and attestation checks and binds to the minted token;
@@ -33,7 +33,7 @@ never be read back as a verified one. The label is
 consistency naming, not capture authenticity.
 --check-provenance validates one persisted artifact
 standalone (no export, no evaluation, no minting): current
-31-key provenance verifies only with state + payload-clean
+32-key provenance verifies only with state + payload-clean
 + attestation under the signing key generation; legacy
 17-key/partial labels refuse by name (re-run, never
 relabel, no dual-accept -- a recomputing legacy attestation
@@ -504,13 +504,13 @@ _PROVENANCE_KEYS = {
     "demo_identity_change_declared",
     "account_environment",
     "symbol_name", "symbol_digits", "symbol_point",
-    "terminal_build",
+    "terminal_build", "identity_binding_version",
     "capture_authenticity_proven", "claim_scope",
     "attestation_hmac"}
 
 
 def _unverified_provenance():
-    """Canonical zeroed 31-key fixture/unverified block."""
+    """Canonical zeroed 32-key fixture/unverified block."""
     return {
         "verified": False,
         "kind": "fixture_or_unverified",
@@ -538,6 +538,7 @@ def _unverified_provenance():
         "account_environment": None,
         "symbol_name": None, "symbol_digits": None,
         "symbol_point": None, "terminal_build": None,
+        "identity_binding_version": None,
         "capture_authenticity_proven": False,
         "claim_scope":
             "consistency_only_not_capture_authenticity",
@@ -571,7 +572,7 @@ def _token_binds(provenance, prov) -> bool:
         "demo_identity_change_declared",
         "account_environment",
         "symbol_name", "symbol_digits", "symbol_point",
-        "terminal_build",
+        "terminal_build", "identity_binding_version",
         "capture_authenticity_proven", "claim_scope"))
 
 
@@ -749,7 +750,7 @@ def _verified_payload(result, provenance,
                       evaluated=None):
     """Verbatim copy of the signed producer payload, or None.
 
-    Full 31-key provenance is emitted only when the original
+    Full 32-key provenance is emitted only when the original
     payload passes every check the consumer gate applies:
     exact root/provenance key-sets, _payload_clean,
     _provenance_verified_state and verify_payload_attestation
@@ -1051,7 +1052,7 @@ def _check_provenance_file(path: Path) -> int:
     (a second stated value beside the judged one is the
     respelled-twin forgery in file form), as do symlinked,
     oversize (>1MB, the producer bound) or non-UTF-8 files.
-    Exit 0 = current 31-key provenance verified under the
+    Exit 0 = current 32-key provenance verified under the
     signing key generation; 3 = not verified (legacy
     17-key/partial, fixture, attestation absent/rotated/
     mismatched, live claim the gate refuses); 2 = usage /
@@ -1331,6 +1332,8 @@ def main(argv: list[str] | None = None) -> int:
           f"symbol_digits={label.get('symbol_digits')} "
           f"symbol_point={label.get('symbol_point')} "
           f"terminal_build={label.get('terminal_build')} "
+          f"identity_binding_version="
+          f"{label.get('identity_binding_version')} "
           f"friction_spread_source="
           f"{artifact.get('friction_spread_source')} "
           f"tape_first_bar_open="

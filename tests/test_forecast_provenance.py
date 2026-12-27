@@ -138,6 +138,7 @@ def _verdict(**over):
             "consistency_only_not_capture_authenticity",
         "symbol": "XAUUSD", "symbol_digits": 2,
         "symbol_point": 0.01, "terminal_build": 4755,
+        "identity_binding_version": 3,
         "environment": "real",
         "source": "live_terminal",
         "captured_at": _CAPTURED.isoformat(),

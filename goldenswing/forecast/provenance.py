@@ -398,7 +398,8 @@ class ProvenanceToken:
                  "_demo_identity_change_declared",
                  "_account_environment", "_symbol_name",
                  "_symbol_digits", "_symbol_point",
-                 "_terminal_build", "_frozen")
+                 "_terminal_build", "_identity_binding_version",
+                 "_frozen")
 
     def __init__(self, sentinel, kind, sources, manifest_hash,
                  verification_hash, bundle_hash,
@@ -413,7 +414,8 @@ class ProvenanceToken:
                  demo_identity_change_declared=(),
                  account_environment=None, symbol_name=None,
                  symbol_digits=None, symbol_point=None,
-                 terminal_build=None):
+                 terminal_build=None,
+                 identity_binding_version=None):
         if sentinel is not _SENTINEL:
             raise TypeError("provenance tokens are minted, "
                             "not constructed")
@@ -532,6 +534,22 @@ class ProvenanceToken:
         self._terminal_build = terminal_build \
             if type(terminal_build) is int \
             and 0 < terminal_build <= 999_999_999 else None
+        # Identity-binding version, explicit slot from each
+        # minter (live: verdict identity_binding_version,
+        # mint requires exactly 3 -- the spec-bound v3;
+        # export: None, the export identity block carries
+        # no identity_binding_hmac and exact rebind is its
+        # guard). The persisted label dropped it, so a
+        # token minted before v3 (when a v2 spec-unbound
+        # binding still read complete) grandfathered as
+        # indistinguishable from a v3 one downstream.
+        # Only exact int 3 binds; bool/float/str/legacy
+        # versions empty the slot and verified live state
+        # refuses -- re-verify/re-mint, never relabel.
+        self._identity_binding_version = \
+            identity_binding_version \
+            if type(identity_binding_version) is int \
+            and identity_binding_version == 3 else None
         object.__setattr__(self, "_frozen", True)
 
     def __setattr__(self, name, value):
@@ -597,6 +615,11 @@ class ProvenanceToken:
 
         The terminal version, not the producer build_sha."""
         return self._terminal_build
+
+    @property
+    def identity_binding_version(self):
+        """Bound identity-binding version: 3 live, None export."""
+        return self._identity_binding_version
 
     @property
     def symbol_point(self):
@@ -709,6 +732,8 @@ class ProvenanceToken:
             "symbol_digits": self._symbol_digits,
             "symbol_point": self._symbol_point,
             "terminal_build": self._terminal_build,
+            "identity_binding_version":
+                self._identity_binding_version,
             "capture_authenticity_proven": False,
             "claim_scope":
                 "consistency_only_not_capture_authenticity",
@@ -893,6 +918,7 @@ MINT_REFUSAL_REASONS = frozenset({
     "manifest_or_bundle_hash",
     "symbol_point_unbound",
     "terminal_build_unbound",
+    "identity_binding_version_unbound",
 })
 
 
@@ -1162,6 +1188,27 @@ def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
     _build = verdict.get("terminal_build")
     if type(_build) is not int or not 0 < _build <= 999_999_999:
         return None, "terminal_build_unbound"
+    # Identity-binding version: the verdict must name the
+    # exact binding generation that recomputed (verify_
+    # bundle surfaces it). Only v3 binds the quoting spec;
+    # a legacy verdict naming no version (minted when v2
+    # still read complete) or naming 0/1/2 refuses --
+    # the persisted token must state its binding
+    # generation, never grandfather a spec-unbound one.
+    # Re-verify, never relabel. (Owed identity_binding*
+    # already refused above; this closes the signed
+    # verdict that simply omits the field.)
+    # Demo-side generation is implied-by-complete, not
+    # label-recomputable: demo-first satisfaction requires
+    # a complete demo verdict, and v1/v2/unbound demo
+    # bindings block that verdict (owed propagation), so
+    # a mintable verdict's demo was v3 -- but the label
+    # states only the real generation. Named residual.
+    _binding_version = verdict.get(
+        "identity_binding_version")
+    if type(_binding_version) is not int \
+            or _binding_version != 3:
+        return None, "identity_binding_version_unbound"
     manifest_hash = _hex(verdict.get("manifest_hash"))
     bundle_hash = _hex(verdict.get("bundle_hash"))
     if sources is None or manifest_hash is None \
@@ -1192,7 +1239,8 @@ def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
         symbol_name=verdict["symbol"],
         symbol_digits=_digits,
         symbol_point=_point,
-        terminal_build=_build), None)
+        terminal_build=_build,
+        identity_binding_version=_binding_version), None)
 
 def mint_live_provenance(verdict, frames, *, symbol):
     token, _reason = mint_live_provenance_diagnosed(
@@ -1210,6 +1258,11 @@ def sign_payload(payload, key=None):
     """HMAC over payload with attestation_hmac blanked.
 
     Returns hex digest or None without a valid identity key.
+    Signs any shape with a matching key_id, legacy labels
+    included: attestation alone proves key-holder
+    production, never provenance -- consumers must gate on
+    verified-state/check first (a re-signed legacy 31-key
+    label still refuses there).
     """
     raw = identity_key_bytes(key)
     if raw is None or type(payload) is not dict:

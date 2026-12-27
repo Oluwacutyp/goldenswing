@@ -70,6 +70,7 @@
     "symbol_digits": null,
     "symbol_point": null,
     "terminal_build": null,
+    "identity_binding_version": null,
     "capture_authenticity_proven": false,
     "claim_scope": "consistency_only_not_capture_authenticity",
     "attestation_hmac": null

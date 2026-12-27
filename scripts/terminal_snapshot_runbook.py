@@ -359,10 +359,6 @@ def main(argv=None) -> int:
             if args.expected_build_sha is not None
             else os.environ.get("GS_BUILD_SHA") or None,
             "expected_build_sha")
-        if expected_build_sha is not None \
-                and len(expected_build_sha) != 40:
-            raise ValueError(
-                "bad_input:expected_build_sha")
     except ValueError:
         print("usage: bad_input:expected_build_sha",
               file=sys.stderr)
@@ -453,6 +449,8 @@ def main(argv=None) -> int:
           f"captured_at={verdict.get('captured_at')} "
           f"terminal_build="
           f"{verdict.get('terminal_build') if type(verdict.get('terminal_build')) is int and 0 < verdict['terminal_build'] <= 999999999 else None} "
+          f"identity_binding_version="
+          f"{verdict.get('identity_binding_version') if type(verdict.get('identity_binding_version')) is int and verdict['identity_binding_version'] in (0, 1, 2, 3) else None} "
           f"build_sha={verdict.get('build_sha')} "
           f"demo_identity_change_declared="
           f"{[o.split(':', 1)[1] for o in verdict['owed'] if o.startswith('demo_identity_change_declared:')]} "

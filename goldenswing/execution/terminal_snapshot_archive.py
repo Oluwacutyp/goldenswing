@@ -3185,16 +3185,30 @@ def audit_archive(bundles, *, index=None, now=None,
     if any("identity_binding_v1_"
            "source_capture_receipt_unbound"
            in (r.get("verdict", {}).get("owed") or [])
+           or r.get("verdict", {}).get(
+               "identity_binding_version") == 1
            for r in records):
         blocked.append("identity_binding_v1_not_actionable")
         owed.append("identity_binding_rebind_owed")
     if any("identity_binding_v2_"
            "symbol_spec_unbound"
            in (r.get("verdict", {}).get("owed") or [])
+           or r.get("verdict", {}).get(
+               "identity_binding_version") == 2
            for r in records):
         # v2 binds capture but not quoting spec: same-name
         # digits/point transplant shape, never complete.
         blocked.append("identity_binding_v2_not_actionable")
+        owed.append("identity_binding_rebind_owed")
+    if any("identity_binding_v3_"
+           "symbol_spec_unknown"
+           in (r.get("verdict", {}).get("owed") or [])
+           for r in records):
+        # v3 HMAC over unknown (None, None) spec: version
+        # alone is not spec-bound proof, never actionable.
+        blocked.append(
+            "identity_binding_v3_symbol_spec_unknown_"
+            "not_actionable")
         owed.append("identity_binding_rebind_owed")
     # All-prev-generation archive never completes: labelled
     # bundles exist but none carries the active generation,

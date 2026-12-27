@@ -151,11 +151,11 @@ python scripts/forecast_fresh_pipeline.py \
   --check-provenance <artifact.json>
 ```
 
-Exit 0 = current 31-key provenance verified (state +
+Exit 0 = current 32-key provenance verified (state +
 payload-clean + attestation under the signing key
 generation; `gate_live` in the printed verdict is the
 deep gate's own answer, never the stated live claim);
-exit 3 = not verified — legacy 17/25/26/29/30-key/partial label
+exit 3 = not verified — legacy 17/25/26/29/30/31-key/partial label
 (re-run to re-mint, never relabel; a recomputing legacy
 attestation does not upgrade the shape), honest fixture
 (measurement only), key absent/short/rotated, attestation
@@ -174,6 +174,14 @@ terminal version that produced the tape (bounded
 positive int, null fixture; never `build_sha`, which
 names our producer code). Legacy 30-key labels refuse
 (`legacy_30key_no_terminal_build`) even when re-signed.
+The label also names `identity_binding_version`: exactly
+3 on a live label (the spec-bound v3 identity binding;
+a pre-v3 token minted when v2 read complete must not
+grandfather), null on export (no `identity_binding_hmac`
+on that lane; exact identity-block rebind is its guard)
+and fixture. Legacy 31-key labels refuse
+(`legacy_31key_no_identity_binding_version`) even when
+re-signed — re-mint, never relabel.
 The payload root also names `friction_spread_source`:
 bound symbol point on verified export/live paths,
 fixture-default point on fixture frames, absent-column
@@ -338,6 +346,7 @@ on fresh blocks.
   `account_environment` too. All four summaries print
   `symbol=`/`symbol_digits=`/`symbol_point=`/
   `terminal_build=`; pipeline/remeasure summaries also
+  print `identity_binding_version=` and also
   print `friction_spread_source=` — check the
   point matches the symbol (0.01 XAUUSD, 0.001 XAUUSDm)
   and the build is the terminal version you captured on
@@ -349,7 +358,7 @@ on fresh blocks.
   `account_environment=None`; a live label must name its
   demo scope and any declared identity-change fields on
   that line with `account_environment=real`, matching
-  the artifact's 31-key provenance block and the
+  the artifact's 32-key provenance block and the
   terminal verdict's `demo_first`. If the summary and
-  artifact disagree, or the block is a legacy 17/25/26/29/30-key
+  artifact disagree, or the block is a legacy 17/25/26/29/30/31-key
   label, treat the run as unverified and re-mint.
