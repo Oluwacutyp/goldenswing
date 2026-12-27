@@ -214,6 +214,10 @@ def test_demo_then_real_archive_complete_and_expired_named():
     assert verdict["demo_first"]["satisfied"] is True
     assert verdict["demo_first"]["scope"] == \
         "demo_reverified_at_capture_by_archive"
+    # Demo generation stated in the archive summary, not
+    # implied-by-complete.
+    assert verdict["demo_first"][
+        "demo_identity_binding_version"] == 3
     assert verdict["index"]["ok"] is True
     assert verdict["live_allowed"] is False
     assert verdict["promotion_authorized"] is False

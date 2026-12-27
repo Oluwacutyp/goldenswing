@@ -56,6 +56,7 @@ def _token(scope="demo_bundle_reverified_bound", owed=None):
         "demo_captured_at": (
             CAPTURED - pd.Timedelta(seconds=3600)).isoformat(),
         "demo_key_id": identity_key_id(KEY),
+        "demo_identity_binding_version": 3,
         "demo_rebind_proof_hash": None,
         "demo_rebound_at": None}
     verdict = {
@@ -117,7 +118,7 @@ def _state(token=None):
 def test_live_token_state_binds_exact_demo():
     token = _token()
     state = _state(token)
-    assert len(state) == 32
+    assert len(state) == 33
     assert state["captured_at"] == CAPTURED.isoformat()
     assert state["demo_scope"] == \
         "demo_bundle_reverified_bound"
@@ -211,6 +212,7 @@ def test_demo_mutants_and_legacy_refuse_verified_state():
         "account_environment", "symbol_name",
         "symbol_digits", "symbol_point",
         "terminal_build", "identity_binding_version",
+                "demo_identity_binding_version",
             "evaluated_first_bar_open")}
     assert len(legacy) == 17
     assert _provenance_verified_state(legacy) is False
@@ -227,7 +229,7 @@ def test_demo_mutants_and_legacy_refuse_verified_state():
 
 def test_export_and_fixture_carry_no_demo():
     zeroed = _provenance_state(None)
-    assert len(zeroed) == 32
+    assert len(zeroed) == 33
     assert zeroed["demo_scope"] is None
     assert zeroed["demo_bundle_hash"] is None
     assert zeroed["demo_identity_change_declared"] == []
@@ -242,7 +244,8 @@ def test_export_and_fixture_carry_no_demo():
                 "demo_bundle_hash", "demo_captured_at",
                 "demo_key_id", "demo_gap_seconds",
                 "demo_max_gap_seconds",
-                    "identity_binding_version"):
+                    "identity_binding_version",
+                    "demo_identity_binding_version"):
         export[key] = None
     export["demo_identity_change_declared"] = []
     assert _provenance_verified_state(export) is True
@@ -255,7 +258,7 @@ def test_script_token_binds_demo_fields():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     token = _token()
-    assert len(module._unverified_provenance()) == 32
+    assert len(module._unverified_provenance()) == 33
     assert module._token_binds(token, token.state()) is True
     # Transplanted demo beside the same token refuses.
     transplanted = {**token.state(),

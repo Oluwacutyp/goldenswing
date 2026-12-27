@@ -115,7 +115,7 @@ def _export_payload(monkeypatch, build=4755):
 def test_export_build_bound_and_checked(monkeypatch):
     payload, token = _export_payload(monkeypatch)
     prov = payload["provenance"]
-    assert len(prov) == 32
+    assert len(prov) == 33
     assert prov["terminal_build"] == 4755
     assert token.terminal_build == 4755
     assert _provenance_verified_state(prov) is True
@@ -157,6 +157,8 @@ def test_legacy_30key_refused_even_resigned(monkeypatch):
     legacy = copy.deepcopy(payload)
     del legacy["provenance"]["terminal_build"]
     del legacy["provenance"]["identity_binding_version"]
+    del legacy["provenance"][
+        "demo_identity_binding_version"]
     assert len(legacy["provenance"]) == 30
     legacy["provenance"]["attestation_hmac"] = \
         sign_payload(legacy)
@@ -167,7 +169,7 @@ def test_legacy_30key_refused_even_resigned(monkeypatch):
     assert verdict["verified"] is False
     assert verdict["findings"] == [
         "legacy_30key_no_terminal_build"]
-    assert "32key" in verdict["remedy"]
+    assert "33key" in verdict["remedy"]
     assert "never_relabel" in verdict["remedy"]
     assert verdict["terminal_build"] is None
 
@@ -196,6 +198,7 @@ def _live_verdict(**over):
                 CAPTURED
                 - pd.Timedelta(seconds=3600)).isoformat(),
             "demo_key_id": identity_key_id(KEY),
+            "demo_identity_binding_version": 3,
             "demo_rebind_proof_hash": None,
             "demo_rebound_at": None},
         "owed": ["capture_authenticity_owed"],
@@ -228,7 +231,7 @@ def test_live_build_mints_and_unbound_refuses(monkeypatch):
     assert reason is None and token is not None
     assert token.terminal_build == 4755
     state = token.state()
-    assert len(state) == 32
+    assert len(state) == 33
     assert state["terminal_build"] == 4755
     # No-build legacy verdict and respelled builds refuse
     # by name; build_sha beside it never substitutes.
@@ -250,14 +253,14 @@ def test_live_build_mints_and_unbound_refuses(monkeypatch):
 
 def test_fixture_null_dressed_refuses():
     zeroed = _provenance_state(None)
-    assert len(zeroed) == 32
+    assert len(zeroed) == 33
     assert zeroed["terminal_build"] is None
     spec = importlib.util.spec_from_file_location(
         "forecast_fresh_pipeline_termbuild",
         ROOT / "scripts" / "forecast_fresh_pipeline.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert len(module._unverified_provenance()) == 32
+    assert len(module._unverified_provenance()) == 33
     assert module._unverified_provenance()[
         "terminal_build"] is None
     dressed = copy.deepcopy(
@@ -280,7 +283,7 @@ def test_summaries_and_docs_name_terminal_build():
             / "FORECAST_FIT_BUNDLE_RUNBOOK.md").read_text()
     assert "terminal_build" in docs
     assert "legacy_30key_no_terminal_build" in docs
-    assert "32-key" in docs
+    assert "33-key" in docs
     terminal = (ROOT / "docs"
                 / "TERMINAL_SNAPSHOT_RUNBOOK.md").read_text()
     assert "terminal_build_unbound" in terminal

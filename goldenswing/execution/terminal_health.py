@@ -808,6 +808,14 @@ def score_terminal_health(bundles, *, index=None,
                     chronology["proof_downgrade_sequences"],
                 "demo_scope": chronology.get("demo_scope"),
                 "demo_binding": chronology.get("demo_binding"),
+                "demo_identity_binding_version":
+                    chronology.get(
+                        "demo_identity_binding_version")
+                    if type(chronology.get(
+                        "demo_identity_binding_version"))
+                    is int and chronology[
+                        "demo_identity_binding_version"]
+                    in (0, 1, 2, 3) else None,
                 "demo_age_seconds":
                     chronology.get("demo_age_seconds"),
                 "max_demo_age_seconds":
@@ -844,6 +852,14 @@ def score_terminal_health(bundles, *, index=None,
                     chronology["proof_downgrade_sequences"],
                 "demo_scope": chronology.get("demo_scope"),
                 "demo_binding": chronology.get("demo_binding"),
+                "demo_identity_binding_version":
+                    chronology.get(
+                        "demo_identity_binding_version")
+                    if type(chronology.get(
+                        "demo_identity_binding_version"))
+                    is int and chronology[
+                        "demo_identity_binding_version"]
+                    in (0, 1, 2, 3) else None,
                 "demo_age_seconds":
                     chronology.get("demo_age_seconds"),
                 "max_demo_age_seconds":

@@ -13675,7 +13675,9 @@ class MT5Runner:
                                     "demo_bundle_hash=%s "
                                     "symbol=%s symbol_point=%s "
                                     "terminal_build=%s "
-                                    "identity_binding_version=%s",
+                                    "identity_binding_version=%s "
+                                    "demo_identity_binding_"
+                                    "version=%s",
                                     provenance.demo_first.get(
                                         "demo_scope"),
                                     provenance.demo_first.get(
@@ -13685,7 +13687,9 @@ class MT5Runner:
                                     provenance.symbol_point,
                                     provenance.terminal_build,
                                     provenance.
-                                    identity_binding_version)
+                                    identity_binding_version,
+                                    provenance.
+                                    demo_identity_binding_version)
                             if provenance is None:
                                 # Operator walk: a silent
                                 # fixture downgrade hid why

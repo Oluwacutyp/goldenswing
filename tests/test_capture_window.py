@@ -113,7 +113,7 @@ def _export_payload(monkeypatch):
 def test_export_window_bound_and_checked(monkeypatch):
     payload, token, frames = _export_payload(monkeypatch)
     prov = payload["provenance"]
-    assert len(prov) == 32
+    assert len(prov) == 33
     assert prov["evaluated_first_bar_open"] == \
         frame_first_opens(frames)
     assert token.tape_window["first_bar_open"] == \
@@ -157,6 +157,8 @@ def test_legacy_29key_refused_even_resigned(monkeypatch):
     del legacy["provenance"]["evaluated_first_bar_open"]
     del legacy["provenance"]["terminal_build"]
     del legacy["provenance"]["identity_binding_version"]
+    del legacy["provenance"][
+        "demo_identity_binding_version"]
     assert len(legacy["provenance"]) == 29
     legacy["provenance"]["attestation_hmac"] = \
         sign_payload(legacy)
@@ -167,7 +169,7 @@ def test_legacy_29key_refused_even_resigned(monkeypatch):
     assert verdict["verified"] is False
     assert verdict["findings"] == [
         "legacy_29key_no_tape_window"]
-    assert "32key" in verdict["remedy"]
+    assert "33key" in verdict["remedy"]
     assert "never_relabel" in verdict["remedy"]
 
 
@@ -195,6 +197,7 @@ def _live_verdict(**over):
                 CAPTURED
                 - pd.Timedelta(seconds=3600)).isoformat(),
             "demo_key_id": identity_key_id(KEY),
+            "demo_identity_binding_version": 3,
             "demo_rebind_proof_hash": None,
             "demo_rebound_at": None},
         "owed": ["capture_authenticity_owed"],
@@ -235,7 +238,7 @@ def test_live_window_and_captured_recency(monkeypatch):
         "evaluated_last_bar_close": [now] * 5,
         "evaluated_first_bar_open":
             frame_first_opens(frames)})
-    assert len(state) == 32
+    assert len(state) == 33
     assert state["evaluated_first_bar_open"] == \
         frame_first_opens(frames)
     state["attestation_hmac"] = "a" * 64
@@ -276,14 +279,14 @@ def test_cap_invariant_first_opens_and_partial():
 
 def test_fixture_window_named_not_verified():
     zeroed = _provenance_state(None)
-    assert len(zeroed) == 32
+    assert len(zeroed) == 33
     assert zeroed["evaluated_first_bar_open"] == []
     spec = importlib.util.spec_from_file_location(
         "forecast_fresh_pipeline_window",
         ROOT / "scripts" / "forecast_fresh_pipeline.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert len(module._unverified_provenance()) == 32
+    assert len(module._unverified_provenance()) == 33
     assert module._unverified_provenance()[
         "evaluated_first_bar_open"] == []
     # Fixture dressed with firsts but no hashes refuses
@@ -308,7 +311,7 @@ def test_summaries_and_docs_name_window():
             / "FORECAST_FIT_BUNDLE_RUNBOOK.md").read_text()
     assert "evaluated_first_bar_open" in docs
     assert "legacy_29key_no_tape_window" in docs
-    assert "32-key" in docs
+    assert "33-key" in docs
     terminal = (ROOT / "docs"
                 / "TERMINAL_SNAPSHOT_RUNBOOK.md").read_text()
     assert "evaluated_first_bar_open" in terminal

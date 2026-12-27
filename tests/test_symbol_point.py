@@ -121,7 +121,7 @@ def test_export_symbol_bound_and_checked(
     payload = _export_payload(
         monkeypatch, symbol, digits, point)
     prov = payload["provenance"]
-    assert len(prov) == 32
+    assert len(prov) == 33
     assert prov["symbol_name"] == symbol
     assert prov["symbol_digits"] == digits
     assert prov["symbol_point"] == point
@@ -159,6 +159,7 @@ def test_legacy_26key_refused_even_resigned(monkeypatch):
     for key in ("symbol_name", "symbol_digits",
                 "symbol_point", "terminal_build",
                 "identity_binding_version",
+                "demo_identity_binding_version",
                 "evaluated_first_bar_open"):
         del legacy["provenance"][key]
     assert len(legacy["provenance"]) == 26
@@ -171,7 +172,7 @@ def test_legacy_26key_refused_even_resigned(monkeypatch):
     assert verdict["verified"] is False
     assert verdict["findings"] == [
         "legacy_26key_no_symbol_point"]
-    assert "32key" in verdict["remedy"]
+    assert "33key" in verdict["remedy"]
     assert "never_relabel" in verdict["remedy"]
     assert verdict["symbol_name"] is None
 
@@ -200,6 +201,7 @@ def _live_verdict(**over):
                 CAPTURED
                 - pd.Timedelta(seconds=3600)).isoformat(),
             "demo_key_id": identity_key_id(KEY),
+            "demo_identity_binding_version": 3,
             "demo_rebind_proof_hash": None,
             "demo_rebound_at": None},
         "owed": ["capture_authenticity_owed"],
@@ -234,7 +236,7 @@ def test_live_symbol_point_mints_and_legacy_refuses(
     assert token.symbol == {"name": "XAUUSD", "digits": 2,
                             "point": 0.01}
     state = token.state()
-    assert len(state) == 32
+    assert len(state) == 33
     assert state["symbol_name"] == "XAUUSD"
     assert state["symbol_point"] == 0.01
     # Symbol-only legacy verdict, swapped pairing, 10x
@@ -286,7 +288,7 @@ def test_live_friction_prices_bound_point(monkeypatch):
 
 def test_fixture_null_dressed_refuses():
     zeroed = _provenance_state(None)
-    assert len(zeroed) == 32
+    assert len(zeroed) == 33
     assert zeroed["symbol_name"] is None
     assert zeroed["symbol_digits"] is None
     assert zeroed["symbol_point"] is None
@@ -343,7 +345,7 @@ def test_summaries_and_docs_name_symbol_point():
     docs = (ROOT / "docs"
             / "FORECAST_FIT_BUNDLE_RUNBOOK.md").read_text()
     assert "symbol_point" in docs
-    assert "32-key" in docs
+    assert "33-key" in docs
     terminal = (ROOT / "docs"
                 / "TERMINAL_SNAPSHOT_RUNBOOK.md").read_text()
     assert "symbol_point_unbound" in terminal

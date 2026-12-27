@@ -81,6 +81,7 @@ def _live_verdict(**over):
                 CAPTURED
                 - pd.Timedelta(seconds=3600)).isoformat(),
             "demo_key_id": identity_key_id(KEY),
+            "demo_identity_binding_version": 3,
             "demo_rebind_proof_hash": None,
             "demo_rebound_at": None},
         "owed": ["capture_authenticity_owed"],
@@ -128,7 +129,7 @@ def _live_state(monkeypatch):
 def test_live_v3_mints_and_label_names_it(monkeypatch):
     token, state = _live_state(monkeypatch)
     assert token.identity_binding_version == 3
-    assert len(state) == 32
+    assert len(state) == 33
     assert state["identity_binding_version"] == 3
     assert _provenance_verified_state(state) is True
     assert _payload_clean({"provenance": state}) is True
@@ -186,6 +187,8 @@ def test_legacy_31key_refused_even_resigned(monkeypatch):
             "h1_bar_spread_points_x_bound_symbol_point"}
     legacy = copy.deepcopy(payload)
     del legacy["provenance"]["identity_binding_version"]
+    del legacy["provenance"][
+        "demo_identity_binding_version"]
     assert len(legacy["provenance"]) == 31
     legacy["provenance"]["attestation_hmac"] = \
         sign_payload(legacy)
@@ -196,7 +199,7 @@ def test_legacy_31key_refused_even_resigned(monkeypatch):
     assert verdict["verified"] is False
     assert verdict["findings"] == [
         "legacy_31key_no_identity_binding_version"]
-    assert "32key" in verdict["remedy"]
+    assert "33key" in verdict["remedy"]
     assert "never_relabel" in verdict["remedy"]
     assert verdict["identity_binding_version"] is None
     # Current shape echoes exact 3 only.
@@ -216,7 +219,8 @@ def test_export_and_fixture_null(monkeypatch):
                 "demo_bundle_hash", "demo_captured_at",
                 "demo_key_id", "demo_gap_seconds",
                 "demo_max_gap_seconds",
-                "identity_binding_version"):
+                "identity_binding_version",
+                "demo_identity_binding_version"):
         export[key] = None
     export["demo_identity_change_declared"] = []
     assert _provenance_verified_state(export) is True
@@ -225,14 +229,14 @@ def test_export_and_fixture_null(monkeypatch):
     export["identity_binding_version"] = 3
     assert _provenance_verified_state(export) is False
     zeroed = _provenance_state(None)
-    assert len(zeroed) == 32
+    assert len(zeroed) == 33
     assert zeroed["identity_binding_version"] is None
     spec = importlib.util.spec_from_file_location(
         "forecast_fresh_pipeline_bindver",
         ROOT / "scripts" / "forecast_fresh_pipeline.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert len(module._unverified_provenance()) == 32
+    assert len(module._unverified_provenance()) == 33
     assert module._unverified_provenance()[
         "identity_binding_version"] is None
     dressed = copy.deepcopy(
@@ -274,7 +278,7 @@ def test_summaries_and_docs_name_binding_version():
     assert "identity_binding_version" in docs
     assert "legacy_31key_no_identity_binding_version" \
         in docs
-    assert "32-key" in docs
+    assert "33-key" in docs
     terminal = (ROOT / "docs"
                 / "TERMINAL_SNAPSHOT_RUNBOOK.md").read_text()
     assert "identity_binding_version_unbound" in terminal

@@ -776,6 +776,15 @@ def _verify_all(bundles, *, identity_key, audit_now,
             if demo_used is not None else None,
             "demo_captured_at": _iso(demo_used["captured"])
             if demo_used is not None else None,
+            "demo_identity_binding_version":
+                demo_used["verdict"].get(
+                    "identity_binding_version")
+                if demo_used is not None
+                and type(demo_used["verdict"].get(
+                    "identity_binding_version")) is int
+                and demo_used["verdict"][
+                    "identity_binding_version"]
+                in (0, 1, 2, 3) else None,
             "demo_age_seconds": math.ceil(
                 (record["captured"] - demo_used["captured"])
                 .total_seconds())
@@ -3777,6 +3786,9 @@ def audit_archive(bundles, *, index=None, now=None,
             if first_real is not None else None,
             "demo_captured_at": first_real.get(
                 "demo_captured_at")
+            if first_real is not None else None,
+            "demo_identity_binding_version": first_real.get(
+                "demo_identity_binding_version")
             if first_real is not None else None,
             "binding": (
                 "symbol+symbol_spec+demo_rebind_attested"

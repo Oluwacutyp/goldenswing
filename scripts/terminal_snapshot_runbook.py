@@ -449,6 +449,8 @@ def main(argv=None) -> int:
           f"captured_at={verdict.get('captured_at')} "
           f"terminal_build="
           f"{verdict.get('terminal_build') if type(verdict.get('terminal_build')) is int and 0 < verdict['terminal_build'] <= 999999999 else None} "
+          f"demo_identity_binding_version="
+          f"{_demo.get('demo_identity_binding_version') if type(_demo.get('demo_identity_binding_version')) is int and _demo['demo_identity_binding_version'] in (0, 1, 2, 3) else None} "
           f"identity_binding_version="
           f"{verdict.get('identity_binding_version') if type(verdict.get('identity_binding_version')) is int and verdict['identity_binding_version'] in (0, 1, 2, 3) else None} "
           f"build_sha={verdict.get('build_sha')} "

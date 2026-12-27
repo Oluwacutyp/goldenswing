@@ -168,6 +168,7 @@ def _honest_gate():
                 "symbol_digits": 3, "symbol_point": 0.001,
                 "terminal_build": 4755,
                 "identity_binding_version": None,
+                "demo_identity_binding_version": None,
                 "capture_authenticity_proven": False,
                 "claim_scope":
                     "consistency_only_not_capture_authenticity",

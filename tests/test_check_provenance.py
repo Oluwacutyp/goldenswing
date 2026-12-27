@@ -38,6 +38,7 @@ DEMO_KEYS = (
     "account_environment", "symbol_name", "symbol_digits",
     "symbol_point", "terminal_build",
     "identity_binding_version",
+    "demo_identity_binding_version",
     "evaluated_first_bar_open")
 
 
@@ -105,7 +106,7 @@ def _verified_blocked(monkeypatch):
         provenance=token, evaluated=evaluated)
     assert payload["live_allowed"] is False
     assert payload["provenance"]["verified"] is True
-    assert len(payload["provenance"]) == 32
+    assert len(payload["provenance"]) == 33
     assert verify_payload_attestation(payload)
     return payload
 

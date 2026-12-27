@@ -442,7 +442,8 @@ def runbook() -> dict:
          "GS_FORECAST_ALLOW_DEMO_IDENTITY_CHANGE=1 exactly. "
          "Compare the verdict demo_first fields (scope, "
          "demo_bundle_hash, demo_captured_at, demo_key_id, "
-         "gap/max-gap) with the journaled 32-key provenance "
+         "demo_identity_binding_version, "
+         "gap/max-gap) with the journaled 33-key provenance "
          "demo_* fields, and symbol_name/symbol_digits/"
          "symbol_point with the verdict symbol fields "
          "(exact XAUUSD/2/0.01 or XAUUSDm/3/0.001 pairing; "
@@ -1490,6 +1491,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
     _demo_rebind_info = {"demo_bundle_hash": None,
                          "demo_captured_at": None,
                          "demo_key_id": None,
+                         "demo_identity_binding_version": None,
                          "demo_rebind_proof_hash": None,
                          "demo_rebound_at": None}
     if demo_required:
@@ -1621,6 +1623,10 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                             if demo_captured is not None
                             else None,
                         "demo_key_id": _demo_key_id,
+                        # Filled from the demo verdict below:
+                        # the demo binding generation is
+                        # stated, never implied-by-complete.
+                        "demo_identity_binding_version": None,
                         "demo_rebind_proof_hash": _hash(_proof),
                         "demo_rebound_at": _proof[
                             "rebound_at"]}
@@ -1804,8 +1810,26 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     if isinstance(_demo_key_id, str)
                     and KEY_ID_RE.match(_demo_key_id)
                     else None,
+                    "demo_identity_binding_version":
+                        demo_verdict.get(
+                            "identity_binding_version")
+                        if type(demo_verdict.get(
+                            "identity_binding_version")) is int
+                        and demo_verdict[
+                            "identity_binding_version"]
+                        in (0, 1, 2, 3) else None,
                     "demo_rebind_proof_hash": None,
                     "demo_rebound_at": None}
+            if _demo_rebind_accepted:
+                _demo_rebind_info[
+                    "demo_identity_binding_version"] = \
+                    demo_verdict.get(
+                        "identity_binding_version") \
+                    if type(demo_verdict.get(
+                        "identity_binding_version")) is int \
+                    and demo_verdict[
+                        "identity_binding_version"] \
+                    in (0, 1, 2, 3) else None
             # Demo owed that bears on identity binding
             # propagates; it never vanishes into the real
             # verdict. Rebind acceptance additionally
@@ -1836,6 +1860,17 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                         if demo_captured is not None else None,
                     "demo_bundle_hash": None,
                     "demo_key_id": None,
+                    # Version still stated: it is the
+                    # evidence for the refusal, never
+                    # acceptance (scope stays unsatisfied).
+                    "demo_identity_binding_version":
+                        demo_verdict.get(
+                            "identity_binding_version")
+                        if type(demo_verdict.get(
+                            "identity_binding_version")) is int
+                        and demo_verdict[
+                            "identity_binding_version"]
+                        in (0, 1, 2, 3) else None,
                     "demo_rebind_proof_hash": None,
                     "demo_rebound_at": None}
             if demo_verdict["status"] == "complete" \

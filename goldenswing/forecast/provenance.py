@@ -399,6 +399,7 @@ class ProvenanceToken:
                  "_account_environment", "_symbol_name",
                  "_symbol_digits", "_symbol_point",
                  "_terminal_build", "_identity_binding_version",
+                 "_demo_identity_binding_version",
                  "_frozen")
 
     def __init__(self, sentinel, kind, sources, manifest_hash,
@@ -415,7 +416,8 @@ class ProvenanceToken:
                  account_environment=None, symbol_name=None,
                  symbol_digits=None, symbol_point=None,
                  terminal_build=None,
-                 identity_binding_version=None):
+                 identity_binding_version=None,
+                 demo_identity_binding_version=None):
         if sentinel is not _SENTINEL:
             raise TypeError("provenance tokens are minted, "
                             "not constructed")
@@ -550,6 +552,21 @@ class ProvenanceToken:
             identity_binding_version \
             if type(identity_binding_version) is int \
             and identity_binding_version == 3 else None
+        # Demo-side identity-binding version, explicit slot
+        # from the live minter (verdict demo_first
+        # demo_identity_binding_version, mint requires
+        # exactly 3; export: None, no demo precondition on
+        # that lane). The label stated only the real
+        # generation, so the demo generation was
+        # implied-by-complete, not label-recomputable -- a
+        # token whose demo was spec-unbound read exactly
+        # like a v3-demo one downstream. Only exact int 3
+        # binds; respellings/legacy empty the slot and
+        # verified live state refuses.
+        self._demo_identity_binding_version = \
+            demo_identity_binding_version \
+            if type(demo_identity_binding_version) is int \
+            and demo_identity_binding_version == 3 else None
         object.__setattr__(self, "_frozen", True)
 
     def __setattr__(self, name, value):
@@ -622,6 +639,11 @@ class ProvenanceToken:
         return self._identity_binding_version
 
     @property
+    def demo_identity_binding_version(self):
+        """Demo binding version: 3 live, None export."""
+        return self._demo_identity_binding_version
+
+    @property
     def symbol_point(self):
         """Canonical point for friction pricing, or None."""
         return self._symbol_point
@@ -656,6 +678,8 @@ class ProvenanceToken:
                 self._demo_max_gap_seconds,
             "demo_identity_change_declared": list(
                 self._demo_identity_change_declared),
+            "demo_identity_binding_version":
+                self._demo_identity_binding_version,
         }
 
     def frames_bound(self, frames) -> bool:
@@ -734,6 +758,8 @@ class ProvenanceToken:
             "terminal_build": self._terminal_build,
             "identity_binding_version":
                 self._identity_binding_version,
+            "demo_identity_binding_version":
+                self._demo_identity_binding_version,
             "capture_authenticity_proven": False,
             "claim_scope":
                 "consistency_only_not_capture_authenticity",
@@ -919,6 +945,7 @@ MINT_REFUSAL_REASONS = frozenset({
     "symbol_point_unbound",
     "terminal_build_unbound",
     "identity_binding_version_unbound",
+    "demo_identity_binding_version_unbound",
 })
 
 
@@ -991,12 +1018,33 @@ def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
     # agreement on any declared identity change. Legacy
     # verdicts without the bound demo fields refuse; the
     # remedy is re-verify, never relabel.
-    if set(_demo) != {
+    if set(_demo) == {
             "required", "satisfied", "scope", "gap_seconds",
             "max_gap_seconds", "demo_bundle_hash",
             "demo_captured_at", "demo_key_id",
             "demo_rebind_proof_hash", "demo_rebound_at"}:
+        # Exact legacy shape missing only the demo
+        # generation: distinct refusal, not demo_shape --
+        # the demo generation was implied-by-complete.
+        return None, \
+            "demo_identity_binding_version_unbound"
+    if set(_demo) != {
+            "required", "satisfied", "scope", "gap_seconds",
+            "max_gap_seconds", "demo_bundle_hash",
+            "demo_captured_at", "demo_key_id",
+            "demo_identity_binding_version",
+            "demo_rebind_proof_hash", "demo_rebound_at"}:
         return None, "demo_shape"
+    # Demo-side generation stated, not implied: exactly 3.
+    # Judged here, before owed, so an honest legacy demo
+    # (v0/v1/v2 with propagated owed) refuses by its
+    # generation name, not only identity_binding_owed.
+    _demo_binding_version = _demo.get(
+        "demo_identity_binding_version")
+    if type(_demo_binding_version) is not int \
+            or _demo_binding_version != 3:
+        return None, \
+            "demo_identity_binding_version_unbound"
     _gap = _demo.get("gap_seconds")
     _max_gap = _demo.get("max_gap_seconds")
     if type(_gap) is not int or type(_max_gap) is not int \
@@ -1198,12 +1246,6 @@ def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
     # Re-verify, never relabel. (Owed identity_binding*
     # already refused above; this closes the signed
     # verdict that simply omits the field.)
-    # Demo-side generation is implied-by-complete, not
-    # label-recomputable: demo-first satisfaction requires
-    # a complete demo verdict, and v1/v2/unbound demo
-    # bindings block that verdict (owed propagation), so
-    # a mintable verdict's demo was v3 -- but the label
-    # states only the real generation. Named residual.
     _binding_version = verdict.get(
         "identity_binding_version")
     if type(_binding_version) is not int \
@@ -1240,7 +1282,9 @@ def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
         symbol_digits=_digits,
         symbol_point=_point,
         terminal_build=_build,
-        identity_binding_version=_binding_version), None)
+        identity_binding_version=_binding_version,
+        demo_identity_binding_version=
+        _demo_binding_version), None)
 
 def mint_live_provenance(verdict, frames, *, symbol):
     token, _reason = mint_live_provenance_diagnosed(

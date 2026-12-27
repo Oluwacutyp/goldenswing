@@ -227,6 +227,8 @@ def main(argv=None) -> int:
           f"terminal_build={_prov.get('terminal_build')} "
           f"identity_binding_version="
           f"{_prov.get('identity_binding_version')} "
+          f"demo_identity_binding_version="
+          f"{_prov.get('demo_identity_binding_version')} "
           f"friction_spread_source="
           f"{artifact.get('friction_spread_source')} "
           f"tape_first_bar_open="

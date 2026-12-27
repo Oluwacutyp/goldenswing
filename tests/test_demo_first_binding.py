@@ -43,6 +43,7 @@ def _demo(**over):
         "demo_captured_at": (
             CAPTURED - pd.Timedelta(seconds=3600)).isoformat(),
         "demo_key_id": identity_key_id(KEY),
+        "demo_identity_binding_version": 3,
         "demo_rebind_proof_hash": None,
         "demo_rebound_at": None}
     demo.update(over)

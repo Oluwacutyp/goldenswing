@@ -1,4 +1,4 @@
-"""Pipeline --out full 32-key provenance fidelity.
+"""Pipeline --out full 33-key provenance fidelity.
 
 The landed 10-key label could not pass fresh_gate_live /
 verify_payload_attestation as written: no sources/frame/
@@ -113,14 +113,14 @@ def _live_payload(token):
         np.full(1400, 0.24), fit_predict=perfect,
         provenance=token, evaluated=_evaluated(token))
     assert out["live_allowed"] is True
-    assert len(out["provenance"]) == 32
+    assert len(out["provenance"]) == 33
     return out
 
 
 def _zeroed(module, payload):
     assert payload["provenance"] == \
         module._unverified_provenance()
-    assert len(payload["provenance"]) == 32
+    assert len(payload["provenance"]) == 33
     assert payload["evidence_level"].startswith(
         "fixture_or_unverified")
     assert payload["live_allowed"] is False
@@ -137,7 +137,7 @@ def test_verified_payload_copied_verbatim_full_block(
     artifact = module._artifact_payload(original, token)
     # Verbatim: sanitising would orphan the attestation.
     assert artifact == original
-    assert len(artifact["provenance"]) == 32
+    assert len(artifact["provenance"]) == 33
     for key in ("sources_sha256",
                 "frame_sources_sha256", "cap_timestamp",
                 "evaluated_frame_sources_sha256",
@@ -286,7 +286,7 @@ def test_verified_live_refused_by_gate_is_downgraded(
         assert entry["verdict"]["live_allowed"] is False
         assert entry["verdict"]["status"] == "blocked"
     assert artifact["provenance"]["verified"] is True
-    assert len(artifact["provenance"]) == 32
+    assert len(artifact["provenance"]) == 33
     assert verify_payload_attestation(artifact)
     assert fresh_gate_live(artifact) is False
     # Root already blocked, nested live (honest stale-tape

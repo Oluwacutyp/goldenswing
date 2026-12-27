@@ -350,6 +350,7 @@ def _provenance_state(provenance, evaluated=None) -> dict:
                   "symbol_point": None,
                   "terminal_build": None,
                   "identity_binding_version": None,
+                  "demo_identity_binding_version": None,
                   "capture_authenticity_proven": False,
                   "claim_scope":
                       "consistency_only_not_capture_authenticity",
@@ -378,6 +379,7 @@ def _provenance_verified_state(state) -> bool:
             "account_environment",
             "symbol_name", "symbol_digits", "symbol_point",
             "terminal_build", "identity_binding_version",
+            "demo_identity_binding_version",
             "capture_authenticity_proven", "claim_scope",
             "attestation_hmac"}:
         return False
@@ -414,7 +416,9 @@ def _provenance_verified_state(state) -> bool:
         and state.get("demo_key_id") is None
         and state.get("demo_gap_seconds") is None
         and state.get("demo_max_gap_seconds") is None
-        and state.get("demo_identity_change_declared") == [])
+        and state.get("demo_identity_change_declared") == []
+        and state.get("demo_identity_binding_version")
+        is None)
     # Account environment recomputes by kind: an export
     # label names the bound account environment
     # (demo/real/contest -- a demo-account fit export must
@@ -460,7 +464,10 @@ def _provenance_verified_state(state) -> bool:
                     for v in _declared)
             and bool(_declared) == (
                 _scope == "demo_bundle_reverified_"
-                "identity_change_declared"))
+                "identity_change_declared")
+            and type(state.get(
+                "demo_identity_binding_version")) is int
+            and state["demo_identity_binding_version"] == 3)
         if demo_ok:
             _real_ts = pd.Timestamp(state["captured_at"])
             _demo_ts = pd.Timestamp(
@@ -2751,7 +2758,7 @@ def _payload_clean(state) -> bool:
     closed vocabularies / sentence shapes; every other
     string, and every respelled known key, is forged.
     Kind-blind by design (shape/vocabulary only): e.g.
-    identity_binding_version null-or-exact-3 is clean for
+    identity/demo binding versions null-or-exact-3 clean for
     any kind here -- kind semantics (live exactly 3,
     export/fixture null) are enforced only in combination
     with _provenance_verified_state / fixture-canonical.
@@ -2876,6 +2883,7 @@ def _payload_clean(state) -> bool:
                        "symbol_name", "symbol_digits",
                        "symbol_point", "terminal_build",
                        "identity_binding_version",
+                       "demo_identity_binding_version",
                        "capture_authenticity_proven",
                        "claim_scope", "attestation_hmac"},
         "variants": {spec["name"] for spec in VARIANTS},
@@ -2986,7 +2994,8 @@ def _payload_clean(state) -> bool:
         if type(value) in (int, float) or (
                 isinstance(value, (np.integer, np.floating))
                 and type(value).__module__ == "numpy"):
-            if key == "identity_binding_version":
+            if key in ("identity_binding_version",
+                       "demo_identity_binding_version"):
                 # Exact int 3 only (bool/float/legacy
                 # generations refuse; null handled above).
                 return type(value) is int and value == 3
@@ -3383,6 +3392,7 @@ PROVENANCE_CHECK_FINDINGS = frozenset({
     "legacy_29key_no_tape_window",
     "legacy_30key_no_terminal_build",
     "legacy_31key_no_identity_binding_version",
+    "legacy_32key_no_demo_identity_binding_version",
     "legacy_partial_provenance_label",
     "provenance_not_verified_fixture",
     "fixture_block_not_canonical",
@@ -3401,7 +3411,7 @@ PROVENANCE_CHECK_FINDINGS = frozenset({
     "friction_spread_source_inconsistent",
 })
 
-_PROVENANCE_32_KEYS = frozenset({
+_PROVENANCE_33_KEYS = frozenset({
     "verified", "kind", "label", "source_count",
     "sources_sha256", "frame_sources_sha256",
     "cap_timestamp", "evaluated_frame_sources_sha256",
@@ -3414,15 +3424,18 @@ _PROVENANCE_32_KEYS = frozenset({
     "account_environment",
     "symbol_name", "symbol_digits", "symbol_point",
     "terminal_build", "identity_binding_version",
+    "demo_identity_binding_version",
     "capture_authenticity_proven", "claim_scope",
     "attestation_hmac"})
-# Pre-binding-version label: the 32-key block minus the
-# identity-binding generation. A token minted before v3
-# (when a v2 spec-unbound binding still read complete)
-# is indistinguishable from a v3 one; it refuses here
-# exactly as every consumer does -- re-mint, never
+# Pre-demo-binding-version label: the 33-key block minus
+# the demo binding generation. Its demo generation was
+# implied-by-complete, not label-recomputable; it refuses
+# here exactly as every consumer does -- re-mint, never
 # relabel/grandfather.
-_LEGACY_31_KEYS = _PROVENANCE_32_KEYS - {
+_LEGACY_32_KEYS = _PROVENANCE_33_KEYS - {
+    "demo_identity_binding_version"}
+# Pre-binding-version label: minus the real generation too.
+_LEGACY_31_KEYS = _LEGACY_32_KEYS - {
     "identity_binding_version"}
 # Pre-terminal-build label: the 31-key block minus the
 # MT5 build. It names symbol/environment/window but not
@@ -3465,25 +3478,28 @@ _LEGACY_ROOT_KEYS = _ARTIFACT_ROOT_KEYS - {
 _CHECK_REMEDIES = {
     "legacy_17key_no_demo_binding":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "32key_provenance_never_relabel_legacy",
+        "33key_provenance_never_relabel_legacy",
     "legacy_25key_no_account_environment":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "32key_provenance_never_relabel_legacy",
+        "33key_provenance_never_relabel_legacy",
     "legacy_26key_no_symbol_point":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "32key_provenance_never_relabel_legacy",
+        "33key_provenance_never_relabel_legacy",
     "legacy_29key_no_tape_window":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "32key_provenance_never_relabel_legacy",
+        "33key_provenance_never_relabel_legacy",
     "legacy_30key_no_terminal_build":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "32key_provenance_never_relabel_legacy",
+        "33key_provenance_never_relabel_legacy",
     "legacy_31key_no_identity_binding_version":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "32key_provenance_never_relabel_legacy",
+        "33key_provenance_never_relabel_legacy",
+    "legacy_32key_no_demo_identity_binding_version":
+        "re_run_pipeline_or_remeasure_to_mint_current_"
+        "33key_provenance_never_relabel_legacy",
     "legacy_partial_provenance_label":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "32key_provenance_never_relabel_legacy",
+        "33key_provenance_never_relabel_legacy",
     "provenance_not_verified_fixture":
         "mint_fit_export_or_live_terminal_provenance_"
         "then_re_run_measurement_only_until_then",
@@ -3516,10 +3532,10 @@ def check_provenance_artifact(payload, key=None) -> dict:
 
     The standalone door the runbook lacked: given only the
     artifact JSON (no export, no re-evaluation, no minting),
-    name exactly what its provenance is -- current 32-key
+    name exactly what its provenance is -- current 33-key
     verified (state + payload-clean + attestation under the
     signing key generation), honest fixture/unverified,
-    legacy 17/25/26/29/30/31-key/partial label refused, or
+    legacy 17/25/26/29/30/31/32-key/partial label refused, or
     inconsistent -- with closed findings and a remedy.
     Findings and echoed fields carry no artifact strings
     beyond closed vocabularies (kind/demo_scope/
@@ -3540,6 +3556,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
                 account_environment=None, symbol_name=None,
                 symbol_digits=None, symbol_point=None,
                 terminal_build=None, identity_binding_version=None,
+                demo_identity_binding_version=None,
                 claimed_live=None, gate_live=False,
                 attestation_valid=False):
         remedy = "re_run_from_the_bundle"
@@ -3563,6 +3580,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
             "terminal_build": terminal_build,
             "identity_binding_version":
                 identity_binding_version,
+            "demo_identity_binding_version":
+                demo_identity_binding_version,
             "friction_spread_source": _spread_source_echo,
             "stated_live_claim": claimed_live,
             "attestation_valid": attestation_valid,
@@ -3672,6 +3691,13 @@ def check_provenance_artifact(payload, key=None) -> dict:
         kind == "mt5_live"
         and type(prov.get("identity_binding_version")) is int
         and prov["identity_binding_version"] == 3) else None
+    demo_identity_binding_version = prov.get(
+        "demo_identity_binding_version") if (
+        kind == "mt5_live"
+        and type(prov.get(
+            "demo_identity_binding_version")) is int
+        and prov["demo_identity_binding_version"] == 3) \
+        else None
     nested_live = False
     variants = payload.get("variants")
     if type(variants) is dict:
@@ -3699,6 +3725,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        terminal_build=terminal_build,
                        identity_binding_version=
                        identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
                        claimed_live=claimed_live)
     if prov_keys == _LEGACY_25_KEYS:
         findings.append(
@@ -3714,6 +3742,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        terminal_build=terminal_build,
                        identity_binding_version=
                        identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
                        claimed_live=claimed_live)
     if prov_keys == _LEGACY_26_KEYS:
         findings.append("legacy_26key_no_symbol_point")
@@ -3728,6 +3758,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        terminal_build=terminal_build,
                        identity_binding_version=
                        identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
                        claimed_live=claimed_live)
     if prov_keys == _LEGACY_29_KEYS:
         findings.append("legacy_29key_no_tape_window")
@@ -3742,6 +3774,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        terminal_build=terminal_build,
                        identity_binding_version=
                        identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
                        claimed_live=claimed_live)
     if prov_keys == _LEGACY_30_KEYS:
         findings.append("legacy_30key_no_terminal_build")
@@ -3756,6 +3790,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        terminal_build=terminal_build,
                        identity_binding_version=
                        identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
                        claimed_live=claimed_live)
     if prov_keys == _LEGACY_31_KEYS:
         findings.append(
@@ -3771,9 +3807,28 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        terminal_build=terminal_build,
                        identity_binding_version=
                        identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
                        claimed_live=claimed_live)
-    if prov_keys != _PROVENANCE_32_KEYS:
-        if prov_keys < _PROVENANCE_32_KEYS \
+    if prov_keys == _LEGACY_32_KEYS:
+        findings.append(
+            "legacy_32key_no_demo_identity_binding_version")
+        if live_claim:
+            findings.append("live_claim_gate_refused")
+        return _result("legacy_32key_refused", kind=kind,
+                       key_id=key_id, demo_scope=demo_scope,
+                       account_environment=account_environment,
+                       symbol_name=symbol_name,
+                       symbol_digits=symbol_digits,
+                       symbol_point=symbol_point,
+                       terminal_build=terminal_build,
+                       identity_binding_version=
+                       identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
+                       claimed_live=claimed_live)
+    if prov_keys != _PROVENANCE_33_KEYS:
+        if prov_keys < _PROVENANCE_33_KEYS \
                 and prov.get("verified") is True:
             findings.append(
                 "legacy_partial_provenance_label")
@@ -3789,6 +3844,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        terminal_build=terminal_build,
                        identity_binding_version=
                        identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
                            claimed_live=claimed_live)
         findings.append("provenance_key_set")
         if live_claim:
@@ -3803,6 +3860,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        terminal_build=terminal_build,
                        identity_binding_version=
                        identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
                        claimed_live=claimed_live)
     if kind == "fixture_or_unverified":
         eval_hashes = prov.get(
@@ -3873,6 +3932,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
             and prov.get("symbol_point") is None
             and prov.get("terminal_build") is None
             and prov.get("identity_binding_version") is None
+            and prov.get("demo_identity_binding_version")
+            is None
             and prov.get("capture_authenticity_proven")
             is False
             and prov.get("claim_scope") ==
@@ -3908,6 +3969,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        terminal_build=terminal_build,
                        identity_binding_version=
                        identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
                            claimed_live=claimed_live)
         return _result("unverified_or_inconsistent",
                        kind=kind, key_id=key_id,
@@ -3919,6 +3982,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        terminal_build=terminal_build,
                        identity_binding_version=
                        identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
                        claimed_live=claimed_live)
     # Verified kinds (or a kind outside the vocabulary,
     # which the state check refuses by name below).
@@ -3986,6 +4051,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        terminal_build=terminal_build,
                        identity_binding_version=
                        identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
                        claimed_live=claimed_live,
                        gate_live=gate_live,
                        attestation_valid=attestation_valid)
@@ -3999,6 +4066,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        terminal_build=terminal_build,
                        identity_binding_version=
                        identity_binding_version,
+                       demo_identity_binding_version=
+                       demo_identity_binding_version,
                    claimed_live=claimed_live,
                    gate_live=gate_live,
                    attestation_valid=attestation_valid)

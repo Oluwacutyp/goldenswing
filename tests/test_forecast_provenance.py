@@ -154,6 +154,7 @@ def _verdict(**over):
                            ).isoformat(),
                        "demo_key_id":
                            identity_key_id(IDENTITY_KEY),
+                       "demo_identity_binding_version": 3,
                        "demo_rebind_proof_hash": None,
                        "demo_rebound_at": None},
         "owed": ["capture_authenticity_owed"],
@@ -214,6 +215,7 @@ def test_live_token_bound_to_frames_and_honesty():
             _CAPTURED - pd.Timedelta(seconds=3600)
             ).isoformat(),
         "demo_key_id": "gsik1-" + "2" * 16,
+        "demo_identity_binding_version": 3,
         "demo_rebind_proof_hash": "3" * 64,
         "demo_rebound_at": "2026-12-26T05:30:00+00:00"}
     assert mint_live_provenance(

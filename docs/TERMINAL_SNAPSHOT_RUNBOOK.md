@@ -125,7 +125,7 @@ trading decision. Where this runbook disagrees with
    as `demo_first.max_gap_seconds` and remains archive
    evidence only. Every scope binds the exact demo into the
    signed verdict (`demo_bundle_hash`, `demo_captured_at`,
-   `demo_key_id`); live-provenance minting requires that
+   `demo_key_id`, `demo_identity_binding_version`); live-provenance minting requires that
    exact shape, gap/max-gap within the 86400s runbook
    window, the gap recomputing from the two capture
    instants, the demo on the active key generation, and
@@ -196,7 +196,7 @@ trading decision. Where this runbook disagrees with
    and owed when minting fails; silence plus a fixture
    label is not a pass. After a gate evaluation, check
    the journaled `forecast_fresh_gate` payload's
-   32-key `provenance`: `demo_scope`,
+   33-key `provenance`: `demo_scope`,
    `demo_bundle_hash`, `demo_captured_at`, `demo_key_id`,
    `demo_gap_seconds`, `demo_max_gap_seconds` and
    `demo_identity_change_declared` must match the step-6
@@ -223,7 +223,13 @@ trading decision. Where this runbook disagrees with
    verdict naming no version or a legacy generation
    refuses minting as
    `identity_binding_version_unbound` — a stored pre-v3
-   token never grandfathers);
+   token never grandfathers), and
+   `demo_identity_binding_version` =
+   `demo_first.demo_identity_binding_version`, exactly 3
+   (the demo binding generation stated in the signed
+   verdict, not implied-by-complete; a verdict naming no
+   demo version or a legacy demo generation refuses
+   minting as `demo_identity_binding_version_unbound`);
    `evaluated_first_bar_open`/`evaluated_last_bar_close`
    name the graded capture window per timeframe (first
    opens cap-invariant; captured-minus-close lag
@@ -232,7 +238,7 @@ trading decision. Where this runbook disagrees with
    strings (canonical UTC respelling is expected). The
    CLI summary line (stderr) prints them; a declared-change scope with an empty declared
    list, an `account_environment` other than `real`
-   on the live label, or any legacy 17/25/26/29/30/31-key label, is refused
+   on the live label, or any legacy 17/25/26/29/30/31/32-key label, is refused
    state —
    re-verify and re-mint, never relabel. Forecast stays
    BLOCKED / `live_allowed=false` until the gate passes.

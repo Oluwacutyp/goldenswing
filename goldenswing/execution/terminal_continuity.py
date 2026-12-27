@@ -1591,6 +1591,14 @@ def monitor_continuity(bundles, *, index=None,
             "proof_downgrade_sequences": proof_downgrades,
             "demo_scope": archive["demo_first"].get("scope"),
             "demo_binding": archive["demo_first"].get("binding"),
+            "demo_identity_binding_version":
+                archive["demo_first"].get(
+                    "demo_identity_binding_version")
+                if type(archive["demo_first"].get(
+                    "demo_identity_binding_version")) is int
+                and archive["demo_first"][
+                    "demo_identity_binding_version"]
+                in (0, 1, 2, 3) else None,
             "demo_age_seconds":
                 archive["demo_first"].get("demo_age_seconds"),
             "max_demo_age_seconds":

@@ -100,7 +100,7 @@ def test_export_environment_bound_and_checked(
         monkeypatch, environment):
     payload = _payload(monkeypatch, environment)
     prov = payload["provenance"]
-    assert len(prov) == 32
+    assert len(prov) == 33
     assert prov["account_environment"] == environment
     assert _provenance_verified_state(prov) is True
     assert _payload_clean(payload) is True
@@ -131,6 +131,7 @@ def test_legacy_25key_refused_even_resigned(monkeypatch):
     for _k in ("account_environment", "symbol_name",
                "symbol_digits", "symbol_point",
                "terminal_build", "identity_binding_version",
+               "demo_identity_binding_version",
                "evaluated_first_bar_open"):
         del legacy["provenance"][_k]
     assert len(legacy["provenance"]) == 25
@@ -143,14 +144,14 @@ def test_legacy_25key_refused_even_resigned(monkeypatch):
     assert verdict["verified"] is False
     assert verdict["findings"] == [
         "legacy_25key_no_account_environment"]
-    assert "32key" in verdict["remedy"]
+    assert "33key" in verdict["remedy"]
     assert "never_relabel" in verdict["remedy"]
 
 
 def test_live_real_fixture_null_dressed_refuses():
     # Fixture constructors state null.
     zeroed = _provenance_state(None)
-    assert len(zeroed) == 32
+    assert len(zeroed) == 33
     assert zeroed["account_environment"] is None
     spec = importlib.util.spec_from_file_location(
         "forecast_fresh_pipeline_acctenv",
@@ -196,7 +197,7 @@ def test_summaries_and_docs_name_environment():
     docs = (ROOT / "docs"
             / "FORECAST_FIT_BUNDLE_RUNBOOK.md").read_text()
     assert "account_environment" in docs
-    assert "32-key" in docs
+    assert "33-key" in docs
     terminal = (ROOT / "docs"
                 / "TERMINAL_SNAPSHOT_RUNBOOK.md").read_text()
     assert "account_environment" in terminal
