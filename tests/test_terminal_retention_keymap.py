@@ -645,6 +645,8 @@ def test_watch_rotation_vocab_and_baseline_declaration():
         "status": "blocked", "ok": False,
         "audited_at": NOW.isoformat(),
         "policy": normalize_delivery_policy(),
+        "identity_key_present": False,
+        "identity_key_id": None,
         "alert": {"action": "notify_owner",
                   "severity": "warning",
                   "escalation_level": 1,
@@ -767,6 +769,8 @@ def test_watch_rotation_real_chain_wrappers_and_warnings():
         "status": "complete", "ok": True,
         "audited_at": NOW.isoformat(),
         "policy": normalize_delivery_policy(),
+        "identity_key_present": False,
+        "identity_key_id": None,
         "alert": {"action": "notify_owner",
                   "severity": "warning",
                   "escalation_level": 1,
@@ -1037,3 +1041,62 @@ def test_cascade_watch_key_id_binding():
     assert "receipt_identity_key_owed" in \
         wdw_owed["blocked_findings"]
     assert watch["live_allowed"] is False
+
+
+def test_cross_layer_generation_and_v1_vocab():
+    from goldenswing.execution.\
+        terminal_health_alert_delivery import (
+            rotation_finding_class)
+    from goldenswing.execution.terminal_health import (
+        score_terminal_health)
+    from goldenswing.execution.terminal_health_alert import (
+        evaluate_health_alert)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery import (
+            audit_health_alert_delivery)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch import (
+            watch_health_alert_delivery)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch_delivery import (
+            audit_health_alert_delivery_watch_delivery)
+    # v1 class survives vocab with wrappers + idempotent.
+    assert rotation_finding_class(
+        "archive:identity_binding_v1_not_actionable") == \
+        "identity_binding_v1_not_actionable"
+    assert rotation_finding_class(
+        "identity_key_rotation_unattested") == \
+        "identity_key_rotation_unattested"
+    bundles = _downgrade_v1(_single_gen_archive())
+    at = NOW + timedelta(hours=3)
+    index = build_archive_index(
+        bundles, created_at=at, identity_key=NEW)
+    health = score_terminal_health(
+        bundles, index=index, now=at, identity_key=NEW)
+    alert = evaluate_health_alert(
+        [health], bundles, index=index, now=at,
+        identity_key=NEW)
+    delivery = audit_health_alert_delivery(
+        alert, [health], bundles, index=index, now=at,
+        identity_key=NEW)
+    assert "identity_binding_v1_not_actionable" in \
+        delivery["warnings"], delivery
+    assert "identity_binding_rebind_owed" in delivery["owed"]
+    watch = watch_health_alert_delivery(
+        delivery, None, now=at, identity_key=NEW)
+    assert watch["status"] == "blocked", watch
+    assert "identity_binding_v1_not_actionable" in \
+        watch["blocked_findings"]
+    # Cross-layer: keyed watch audited keyless / retired
+    # generation blocks by name, never complete.
+    wd_keyless = \
+        audit_health_alert_delivery_watch_delivery(
+            watch, [], [], [], authorize=False, now=at)
+    assert "receipt_identity_key_owed" in \
+        wd_keyless["blocked_findings"], wd_keyless
+    wd_old = audit_health_alert_delivery_watch_delivery(
+        watch, [], [], [], authorize=False, now=at,
+        identity_key=OLD)
+    assert "receipt_identity_key_generation_mismatch" in \
+        wd_old["blocked_findings"], wd_old
+    assert wd_old["live_allowed"] is False

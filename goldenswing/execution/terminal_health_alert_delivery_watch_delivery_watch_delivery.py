@@ -234,7 +234,7 @@ def _iso(moment):
 def _is_digest(value) -> bool:
     return isinstance(value, str) and bool(_HEX64.match(value))
 
-_KEY_ID = re.compile(r"^gsik1-[0-9a-f]{16}$")
+_KEY_ID = re.compile(r"^gsik1-[0-9a-f]{16}\Z")
 
 
 def _identity_key_id(identity_key):
@@ -256,6 +256,27 @@ def _identity_key_id(identity_key):
 def _key_id_shape_ok(value):
     return value is None or (isinstance(value, str)
                              and bool(_KEY_ID.match(value)))
+
+def _upstream_key_blocked(upstream, identity_key):
+    """Blocked names when upstream generation != own key.
+
+    Upstream keyed + own missing/short owes the key;
+    both keyed and differing is a generation mismatch.
+    Keyless upstream is named by caller as warning/owed,
+    never silently upgraded.
+    """
+    upstream_id = upstream.get("identity_key_id") \
+        if isinstance(upstream, dict) else None
+    if not _key_id_shape_ok(upstream_id) \
+            or upstream_id is None:
+        return []
+    own_id = _identity_key_id(identity_key)
+    if own_id is None:
+        return ["receipt_identity_key_owed"]
+    if own_id != upstream_id:
+        return ["receipt_identity_key_generation_mismatch"]
+    return []
+
 
 
 def normalize_watch_delivery_watch_delivery_policy(policy=None) -> dict:
@@ -391,7 +412,9 @@ def _watch_summary(watch_receipt, now):
                       bool):
         inconsistent.append(
             "watch_receipt_identity_key_present_not_bool")
-    if not _key_id_shape_ok(
+    if not isinstance(
+            watch_receipt.get("identity_key_present"), bool) \
+            or not _key_id_shape_ok(
             watch_receipt.get("identity_key_id")) \
             or (watch_receipt.get(
                 "identity_key_present") is True) \
@@ -898,6 +921,8 @@ def audit_health_alert_delivery_watch_delivery_watch_delivery(
 
     watch_findings, summary = _watch_summary(watch_receipt, now)
     inconsistent += watch_findings
+    blocked += _upstream_key_blocked(
+        watch_receipt, identity_key)
     watched_at = _parse_time(summary["watched_at"])
     dedupe_key = dedupe_key_for(summary) \
         if summary["hash_verified"] else None
@@ -1398,7 +1423,8 @@ def verify_health_alert_delivery_watch_delivery_watch_delivery(
     inconsistent += _collapse_scan(scan, "receipt")
     if set(receipt) != _RECEIPT_KEYS:
         inconsistent.append("receipt_keys_mismatch")
-    if not _key_id_shape_ok(receipt.get("identity_key_id")) \
+    if not isinstance(receipt.get("identity_key_present"), bool) \
+            or not _key_id_shape_ok(receipt.get("identity_key_id")) \
             or (receipt.get("identity_key_present") is True) \
             != (receipt.get("identity_key_id") is not None):
         inconsistent.append(
@@ -1495,6 +1521,13 @@ def verify_health_alert_delivery_watch_delivery_watch_delivery(
         except (ValueError, OverflowError, RecursionError, MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid")
     blocked: list[str] = []
+    _key_blocked = recomputed is not None and (
+        (receipt.get("identity_key_id") is not None
+         and recomputed.get("identity_key_id") is None)
+        or (receipt.get("identity_key_id") is not None
+            and recomputed.get("identity_key_id") is not None
+            and receipt.get("identity_key_id")
+            != recomputed.get("identity_key_id")))
     if recomputed is not None:
         for key in sorted(_RECEIPT_KEYS
                           - {"watch_delivery_watch_delivery_hash"}):
@@ -1521,7 +1554,9 @@ def verify_health_alert_delivery_watch_delivery_watch_delivery(
                         "receipt_identity_key_"
                         "generation_mismatch")
                     continue
-                inconsistent.append(f"receipt_{key}_mismatch")
+                if not _key_blocked:
+                    inconsistent.append(
+                        f"receipt_{key}_mismatch")
         recomputed_state = recomputed["delivery"]["state"]
         if state in ("delivered_declared",
                      "suppressed_cooldown", "not_required") \

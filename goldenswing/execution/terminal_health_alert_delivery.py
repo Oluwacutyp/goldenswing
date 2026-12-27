@@ -120,6 +120,7 @@ _RECORD_KEYS = {
     "promotion_authorized", "record_hash"}
 _RECEIPT_KEYS = {
     "schema", "status", "ok", "audited_at", "policy",
+    "identity_key_present", "identity_key_id",
     "alert", "delivery", "acknowledgement", "reasons",
     "findings", "inconsistent_findings", "blocked_findings",
     "warnings", "owed", "deleted", "sent", "external_send",
@@ -145,6 +146,20 @@ _HONESTY = ("Delivery consistency over the evidence "
             "owed. Live proof is the host run, demo first, "
             "bundles kept.")
 
+
+
+_KEY_ID_RE = re.compile(r"^gsik1-[0-9a-f]{16}\Z")
+
+
+def _identity_key_id(identity_key):
+    if not isinstance(identity_key, str):
+        return None
+    raw = identity_key.encode("utf-8")
+    if len(raw) < 32:
+        return None
+    digest = hashlib.sha256(
+        b"gs-identity-key-id-v1:" + raw).hexdigest()
+    return f"gsik1-{digest[:16]}"
 
 
 # Closed identity-key rotation finding classes. The chain
@@ -180,6 +195,14 @@ ROTATION_FINDING_CLASSES = (
      "receipt_identity_key_binding_incoherent"),
     ("watch_receipt_identity_key_binding_incoherent",
      "receipt_identity_key_binding_incoherent"),
+    ("identity_binding_v1_not_actionable",
+     "identity_binding_v1_not_actionable"),
+    ("identity_binding_unbound_legacy_not_actionable",
+     "identity_binding_unbound_legacy_not_actionable"),
+    ("identity_binding_v1_source_capture_receipt_unbound",
+     "identity_binding_v1_not_actionable"),
+    ("identity_binding_unbound_legacy",
+     "identity_binding_unbound_legacy_not_actionable"),
     ("demo_proof_key_generation_mismatch",
      "demo_proof_key_generation_mismatch"),
     ("demo_proof_unbound",
@@ -223,6 +246,8 @@ def rotation_finding_class(item):
         if stripped == nested:
             break
         nested = stripped
+    if nested in {k for _, k in ROTATION_FINDING_CLASSES}:
+        return nested
     for prefix, klass in ROTATION_FINDING_CLASSES:
         if nested == prefix:
             return klass
@@ -642,6 +667,9 @@ def audit_health_alert_delivery(
         if _rotation:
             owed.append(
                 "active_generation_capture_or_rebind_proof")
+            if any(k.startswith("identity_binding_")
+                   for k in _rotation):
+                owed.append("identity_binding_rebind_owed")
 
     truth = recomputed or {}
     alert_hash = truth.get("alert_hash")
@@ -889,6 +917,10 @@ def audit_health_alert_delivery(
         "ok": status == "complete",
         "audited_at": _iso(now),
         "policy": policy,
+        "identity_key_present": isinstance(
+            identity_key, str)
+        and len(identity_key.encode()) >= 32,
+        "identity_key_id": _identity_key_id(identity_key),
         "alert": {
             "alert_hash": alert_receipt.get("alert_hash")
             if isinstance(
@@ -980,6 +1012,16 @@ def verify_health_alert_delivery(
                      for f in scan]
     if set(receipt) != _RECEIPT_KEYS:
         inconsistent.append("receipt_keys_mismatch")
+    if not isinstance(receipt.get("identity_key_present"), bool) \
+            or not (receipt.get("identity_key_id") is None
+                    or (isinstance(
+                        receipt.get("identity_key_id"), str)
+                        and _KEY_ID_RE.match(
+                            receipt["identity_key_id"]))) \
+            or (receipt.get("identity_key_present") is True) \
+            != (receipt.get("identity_key_id") is not None):
+        inconsistent.append(
+            "receipt_identity_key_binding_incoherent")
     if receipt.get("schema") != SCHEMA:
         inconsistent.append("receipt_schema_mismatch")
     if receipt.get("status") not in STATUSES:
@@ -1059,11 +1101,37 @@ def verify_health_alert_delivery(
         except (ValueError, OverflowError, RecursionError, MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid")
     blocked: list[str] = []
+    _key_blocked = recomputed is not None and (
+        (receipt.get("identity_key_id") is not None
+         and recomputed.get("identity_key_id") is None)
+        or (receipt.get("identity_key_id") is not None
+            and recomputed.get("identity_key_id") is not None
+            and receipt.get("identity_key_id")
+            != recomputed.get("identity_key_id")))
     if recomputed is not None:
         for key in sorted(_RECEIPT_KEYS
                           - {"delivery_audit_hash"}):
             if receipt.get(key) != recomputed[key]:
-                inconsistent.append(f"receipt_{key}_mismatch")
+                if key == "identity_key_present" \
+                        and receipt.get(key) is True \
+                        and recomputed[key] is False:
+                    blocked.append("receipt_identity_key_owed")
+                    continue
+                if key == "identity_key_id" \
+                        and receipt.get(key) is not None \
+                        and recomputed[key] is None:
+                    blocked.append("receipt_identity_key_owed")
+                    continue
+                if key == "identity_key_id" \
+                        and receipt.get(key) is not None \
+                        and recomputed[key] is not None:
+                    blocked.append(
+                        "receipt_identity_key_"
+                        "generation_mismatch")
+                    continue
+                if not _key_blocked:
+                    inconsistent.append(
+                        f"receipt_{key}_mismatch")
         if delivery.get("state") == "delivered_declared" \
                 and recomputed["delivery"]["state"] != \
                 "delivered_declared":

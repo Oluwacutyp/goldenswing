@@ -243,7 +243,7 @@ def _iso(moment):
 def _is_digest(value) -> bool:
     return isinstance(value, str) and bool(_HEX64.match(value))
 
-_KEY_ID = re.compile(r"^gsik1-[0-9a-f]{16}$")
+_KEY_ID = re.compile(r"^gsik1-[0-9a-f]{16}\Z")
 
 
 def _identity_key_id(identity_key):
@@ -265,6 +265,27 @@ def _identity_key_id(identity_key):
 def _key_id_shape_ok(value):
     return value is None or (isinstance(value, str)
                              and bool(_KEY_ID.match(value)))
+
+def _upstream_key_blocked(upstream, identity_key):
+    """Blocked names when upstream generation != own key.
+
+    Upstream keyed + own missing/short owes the key;
+    both keyed and differing is a generation mismatch.
+    Keyless upstream is named by caller as warning/owed,
+    never silently upgraded.
+    """
+    upstream_id = upstream.get("identity_key_id") \
+        if isinstance(upstream, dict) else None
+    if not _key_id_shape_ok(upstream_id) \
+            or upstream_id is None:
+        return []
+    own_id = _identity_key_id(identity_key)
+    if own_id is None:
+        return ["receipt_identity_key_owed"]
+    if own_id != upstream_id:
+        return ["receipt_identity_key_generation_mismatch"]
+    return []
+
 
 
 def _is_count(value) -> bool:
@@ -519,7 +540,8 @@ def _receipt_summary(label, receipt, now):
                       bool):
         inconsistent.append(
             f"{label}_receipt_identity_key_present_not_bool")
-    if not _key_id_shape_ok(receipt.get("identity_key_id")) \
+    if not isinstance(receipt.get("identity_key_present"), bool) \
+            or not _key_id_shape_ok(receipt.get("identity_key_id")) \
             or (receipt.get("identity_key_present") is True) \
             != (receipt.get("identity_key_id") is not None):
         inconsistent.append(
@@ -843,6 +865,21 @@ def watch_health_alert_delivery_watch_delivery(
     previous_findings, previous = _receipt_summary(
         "previous", previous_receipt, now)
     inconsistent += previous_findings
+    blocked += _upstream_key_blocked(
+        current_receipt, identity_key)
+    if previous_receipt is not None:
+        blocked += _upstream_key_blocked(
+            previous_receipt, identity_key)
+        _cur_id = current_receipt.get("identity_key_id") \
+            if isinstance(current_receipt, dict) else None
+        _prev_id = previous_receipt.get("identity_key_id") \
+            if isinstance(previous_receipt, dict) else None
+        if _cur_id is not None and _prev_id is not None \
+                and _cur_id != _prev_id:
+            blocked.append(
+                "receipt_identity_key_generation_mismatch")
+            reasons.append(
+                "identity_key_generation_changed_in_watch")
 
     current_at = _parse_time(current["audited_at"])
     previous_at = _parse_time(previous["audited_at"])
@@ -1182,7 +1219,8 @@ def verify_health_alert_delivery_watch_delivery_watch(
     inconsistent += _collapse_scan(scan, "receipt")
     if set(receipt) != _WATCH_RECEIPT_KEYS:
         inconsistent.append("receipt_keys_mismatch")
-    if not _key_id_shape_ok(receipt.get("identity_key_id")) \
+    if not isinstance(receipt.get("identity_key_present"), bool) \
+            or not _key_id_shape_ok(receipt.get("identity_key_id")) \
             or (receipt.get("identity_key_present") is True) \
             != (receipt.get("identity_key_id") is not None):
         inconsistent.append(
@@ -1264,6 +1302,13 @@ def verify_health_alert_delivery_watch_delivery_watch(
         except (ValueError, OverflowError, RecursionError, MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid")
     blocked: list[str] = []
+    _key_blocked = recomputed is not None and (
+        (receipt.get("identity_key_id") is not None
+         and recomputed.get("identity_key_id") is None)
+        or (receipt.get("identity_key_id") is not None
+            and recomputed.get("identity_key_id") is not None
+            and receipt.get("identity_key_id")
+            != recomputed.get("identity_key_id")))
     if recomputed is not None:
         for key in sorted(_WATCH_RECEIPT_KEYS - {"watch_hash"}):
             if receipt.get(key) != recomputed[key]:
@@ -1289,7 +1334,9 @@ def verify_health_alert_delivery_watch_delivery_watch(
                         "receipt_identity_key_"
                         "generation_mismatch")
                     continue
-                inconsistent.append(f"receipt_{key}_mismatch")
+                if not _key_blocked:
+                    inconsistent.append(
+                        f"receipt_{key}_mismatch")
         for event in ("recovered", "no_change", "baseline"):
             if event in events \
                     and event not in recomputed["events"]:
