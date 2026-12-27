@@ -21,12 +21,14 @@ parsed), matching the fit-bundle runbook and export
 verification. --out must be a new .json path outside the
 export directory; it is written even when zero fresh blocks
 evaluate (exit 3), so the inconclusive verdict is evidence,
-not a missing file. The --out artifact carries a closed
-provenance label derived from the minted token itself
-(verified mt5_export_verified/mt5_live, or
-fixture_or_unverified) plus evidence_level, so a fixture
-measurement can never be read back as a verified one; the
-label is consistency naming, not capture authenticity.
+not a missing file. The --out artifact carries the producer's full 17-key
+provenance block verbatim only when the original payload
+passes the exact key-set, payload-clean, verified-state
+and attestation checks and binds to the minted token;
+otherwise it carries the canonical zeroed
+fixture_or_unverified block, so a fixture measurement can
+never be read back as a verified one. The label is
+consistency naming, not capture authenticity.
 Exit codes: 0 = blocks evaluated;
 3 = zero fresh blocks (inconclusive); 2 = cannot evaluate
 or a refused flag/path. Promotes nothing.
@@ -349,6 +351,13 @@ _JSON_COUNT_KEYS = {
     "fresh_rows_graded", "horizon"}
 
 
+def _fresh_gate_live_safe(obj) -> bool:
+    try:
+        return fresh_gate_live(obj)
+    except Exception:  # noqa: BLE001 - crafted counts
+        return False
+
+
 def _json_safe(obj, _seen=None, _depth=0, _key=None):
     """JSON-safe copy: non-finite floats become None, numpy
     scalars become plain, cycles/depth bombs become None
@@ -361,7 +370,7 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
                 and out.get("live_allowed") is True \
                 and ("variants" in out
                      or "live_variant" in out) \
-                and not fresh_gate_live(obj):
+                and not _fresh_gate_live_safe(obj):
             out["live_allowed"] = False
             if "status" in out:
                 out["status"] = "blocked"
@@ -466,25 +475,34 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
 
 
 _PROVENANCE_KINDS = {"mt5_live", "mt5_export_verified"}
-_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_ROOT_KEYS = {
+    "fresh_start", "block_bars", "blocks_evaluated",
+    "fresh_rows_graded", "variants", "live_variant",
+    "live_allowed", "status", "provenance",
+    "evidence_level"}
+_PROVENANCE_KEYS = {
+    "verified", "kind", "label", "source_count",
+    "sources_sha256", "frame_sources_sha256",
+    "cap_timestamp", "evaluated_frame_sources_sha256",
+    "evaluated_rows", "evaluated_last_bar_close", "key_id",
+    "manifest_hash", "verification_hash", "bundle_hash",
+    "capture_authenticity_proven", "claim_scope",
+    "attestation_hmac"}
 
 
-def _provenance_label(provenance):
-    """Closed provenance label for the --out artifact.
-
-    Derived from the minted ProvenanceToken in main, never
-    from the result dict: _json_safe strips any provenance a
-    crafted result claims, and this label is injected after
-    sanitising, so fixture tape cannot dress as verified.
-    Hashes/key_id are pattern-checked before they reach the
-    file; capture authenticity stays unproven by design.
-    """
-    from goldenswing.forecast.provenance import ProvenanceToken
-    unverified = {
+def _unverified_provenance():
+    """Canonical zeroed 17-key fixture/unverified block."""
+    return {
         "verified": False,
         "kind": "fixture_or_unverified",
         "label": "fixture_or_unverified",
         "source_count": 0,
+        "sources_sha256": [],
+        "frame_sources_sha256": [],
+        "cap_timestamp": None,
+        "evaluated_frame_sources_sha256": [],
+        "evaluated_rows": [],
+        "evaluated_last_bar_close": [],
         "key_id": None,
         "manifest_hash": None,
         "verification_hash": None,
@@ -492,32 +510,327 @@ def _provenance_label(provenance):
         "capture_authenticity_proven": False,
         "claim_scope":
             "consistency_only_not_capture_authenticity",
+        "attestation_hmac": None,
     }
+
+
+def _provenance_label(provenance=None):
+    """A label alone never verifies: without the signed
+    payload there is nothing to attest, so this is always
+    the canonical zeroed block. Verified provenance reaches
+    the artifact only through _artifact_payload."""
+    return _unverified_provenance()
+
+
+def _token_binds(provenance, prov) -> bool:
+    """The payload's provenance is the minted token's, not a
+    transplanted block beside a different (or no) token."""
+    from goldenswing.forecast.provenance import ProvenanceToken
     if type(provenance) is not ProvenanceToken \
             or provenance.kind not in _PROVENANCE_KINDS:
-        return unverified
+        return False
     state = provenance.state()
+    return all(prov.get(key) == state.get(key) for key in (
+        "verified", "kind", "label", "source_count",
+        "sources_sha256", "frame_sources_sha256", "key_id",
+        "manifest_hash", "verification_hash", "bundle_hash",
+        "capture_authenticity_proven", "claim_scope"))
 
-    def _hash(value):
-        return value if type(value) is str \
-            and _HEX64_RE.fullmatch(value) else None
 
-    key_id = state.get("key_id")
-    return {
-        "verified": True,
-        "kind": provenance.kind,
-        "label": "verified",
-        "source_count": len(provenance.sources),
-        "key_id": key_id if type(key_id) is str and re.fullmatch(
-            r"gsik1-[0-9a-f]{16}", key_id) else None,
-        "manifest_hash": _hash(state.get("manifest_hash")),
-        "verification_hash": _hash(
-            state.get("verification_hash")),
-        "bundle_hash": _hash(state.get("bundle_hash")),
-        "capture_authenticity_proven": False,
-        "claim_scope":
-            "consistency_only_not_capture_authenticity",
-    }
+_VARIANT_NAMES = ("expanding_all", "trend_matched",
+                  "vol_matched", "trend_vol_matched")
+_ENTRY_REQUIRED = {
+    "n_scored", "abstained", "fit_failures", "auc_up",
+    "auc_dn", "ece_up", "fired", "hit_rate", "verdict"}
+_ENTRY_OPTIONAL = {"ece_dn", "base_up", "base_dn"}
+_VERDICT_KEYS = {"live_allowed", "status", "blockers",
+                 "gates", "gate_set_version", "system"}
+_GATE_NAMES = ("out_of_sample", "calibration", "friction",
+               "stability")
+_MEASURED = {
+    "out_of_sample": ({"n_holdout", "auc_up", "auc_dn",
+                       "horizon"}, {"auc"}),
+    "calibration": ({"n", "ece"}, {"ece_dn"}),
+    "friction": ({"n_signals", "n_refused",
+                  "refused_ratio", "hit_rate"}, set()),
+    "stability": ({"chunks", "pooled_auc"},
+                  {"pooled_auc_up", "pooled_auc_dn"}),
+}
+
+
+def _producer_consistent(result, evaluated) -> bool:
+    """Exact producer shape at every level + cross-field
+    consistency apart from freshness. _payload_clean admits
+    honest-scalar extras (note/session) nested, value
+    unchecked: a re-signed secret there rode verbatim.
+    Exact key-sets everywhere, impossible counts/metrics
+    zero instead of being re-signed into attested form.
+    A key holder can still fabricate a consistent payload:
+    that is signer trust, named, not capture proof."""
+    from goldenswing.forecast.fresh_pipeline import (
+        BLOCK_BARS, FRESH_START, HORIZON, _entry_possible)
+    if result.get("fresh_start") != str(FRESH_START) \
+            or type(result.get("block_bars")) is not int \
+            or result["block_bars"] != BLOCK_BARS:
+        return False
+    blocks = result.get("blocks_evaluated")
+    graded = result.get("fresh_rows_graded")
+    if type(blocks) is not int or type(graded) is not int \
+            or blocks < 0 or graded != blocks * BLOCK_BARS:
+        return False
+    max_blocks = int(
+        (pd.Timestamp.now(tz="UTC") - FRESH_START)
+        / pd.Timedelta(hours=BLOCK_BARS)) + 1
+    if blocks > max(1, max_blocks):
+        return False
+    live = result.get("live_allowed")
+    variant = result.get("live_variant")
+    if type(live) is not bool:
+        return False
+    if live:
+        if result.get("status") != "live" \
+                or variant not in _VARIANT_NAMES:
+            return False
+    elif result.get("status") != "blocked" \
+            or variant is not None:
+        return False
+    prov = result["provenance"]
+    # Cap binds to this run: a same-token signed payload
+    # replayed later is not this measurement.
+    cap_raw = prov.get("cap_timestamp")
+    if type(cap_raw) is not str:
+        return False
+    cap = pd.Timestamp(cap_raw)
+    now = pd.Timestamp.now(tz="UTC")
+    if cap > now + pd.Timedelta(seconds=60) \
+            or cap < now - pd.Timedelta(hours=2):
+        return False
+    if evaluated is not None:
+        if type(evaluated) is not dict or any(
+                prov.get(key) != evaluated.get(key)
+                for key in (
+                    "cap_timestamp",
+                    "evaluated_frame_sources_sha256",
+                    "evaluated_rows",
+                    "evaluated_last_bar_close")):
+            return False
+    variants = result.get("variants")
+    if type(variants) is not dict \
+            or set(variants) != set(_VARIANT_NAMES):
+        return False
+    first_live = None
+    for name in _VARIANT_NAMES:
+        entry = variants[name]
+        if type(entry) is not dict \
+                or not _ENTRY_REQUIRED <= set(entry) \
+                or set(entry) - _ENTRY_REQUIRED \
+                - _ENTRY_OPTIONAL \
+                or not _entry_possible(entry, graded):
+            return False
+        verdict = entry["verdict"]
+        if type(verdict) is not dict \
+                or set(verdict) != _VERDICT_KEYS \
+                or type(verdict.get("live_allowed")) is not bool \
+                or verdict.get("gate_set_version") != \
+                "p5-gates-v1" \
+                or verdict.get("system") != \
+                f"forecast-fresh-{name}":
+            return False
+        gates = verdict.get("gates")
+        if type(gates) is not dict \
+                or set(gates) != set(_GATE_NAMES):
+            return False
+        blockers = []
+        for gate_name in _GATE_NAMES:
+            gate = gates[gate_name]
+            if type(gate) is not dict or set(gate) != {
+                    "verdict", "detail", "measured"} \
+                    or gate.get("verdict") not in (
+                        "PASS", "FAIL"):
+                return False
+            measured = gate.get("measured")
+            required, optional = _MEASURED[gate_name]
+            if type(measured) is not dict \
+                    or not required <= set(measured) \
+                    or set(measured) - required - optional:
+                return False
+            if gate["verdict"] != "PASS":
+                blockers.append(gate_name)
+        if verdict.get("blockers") != blockers:
+            return False
+        nested_live = verdict["live_allowed"]
+        if nested_live != (not blockers) or verdict.get(
+                "status") != ("live" if nested_live
+                              else "blocked"):
+            return False
+        if nested_live and first_live is None:
+            first_live = name
+        # Measured counts/metrics are the entry's own.
+        oos = gates["out_of_sample"]["measured"]
+        cal = gates["calibration"]["measured"]
+        fric = gates["friction"]["measured"]
+        stab = gates["stability"]["measured"]
+        chunks = stab.get("chunks")
+        if oos.get("n_holdout") != entry["n_scored"] \
+                or oos.get("horizon") != HORIZON \
+                or oos.get("auc_up") != entry["auc_up"] \
+                or oos.get("auc_dn") != entry["auc_dn"] \
+                or cal.get("n") != entry["n_scored"] \
+                or cal.get("ece") != entry["ece_up"] \
+                or ("ece_dn" in cal and cal["ece_dn"] !=
+                    entry.get("ece_dn")) \
+                or fric.get("n_signals") != entry["fired"] \
+                or fric.get("hit_rate") != entry["hit_rate"] \
+                or type(fric.get("n_refused")) is not int \
+                or not 0 <= fric["n_refused"] \
+                <= entry["fired"] \
+                or type(chunks) is not list \
+                or len(chunks) not in (0, 3) \
+                or any(type(c) is not dict
+                       or set(c) != {"n", "auc"}
+                       or type(c.get("n")) is not int
+                       or c["n"] < 0 for c in chunks) \
+                or sum(c["n"] for c in chunks) not in (
+                    0, entry["n_scored"]):
+            return False
+    if live and first_live != variant:
+        return False
+    return True
+
+
+
+def _verified_payload(result, provenance,
+                      evaluated=None):
+    """Verbatim copy of the signed producer payload, or None.
+
+    Full 17-key provenance is emitted only when the original
+    payload passes every check the consumer gate applies:
+    exact root/provenance key-sets, _payload_clean,
+    _provenance_verified_state and verify_payload_attestation
+    (absent/rotated identity key therefore zeroes), and the
+    block binds to the token minted in main. The copy is
+    never sanitised: _json_safe alters signed fields and
+    would orphan the attestation it sits beside.
+    """
+    if type(result) is not dict \
+            or set(result) != _ROOT_KEYS \
+            or result.get("evidence_level") != \
+            "verified_provenance":
+        return None
+    prov = result.get("provenance")
+    if type(prov) is not dict \
+            or set(prov) != _PROVENANCE_KEYS \
+            or not _token_binds(provenance, prov):
+        return None
+    from goldenswing.forecast.fresh_pipeline import (
+        _payload_clean, _provenance_verified_state)
+    from goldenswing.forecast.provenance import (
+        verify_payload_attestation)
+    try:
+        # Bounded before cleaning: a 10**400 count crashed
+        # _payload_clean instead of zeroing.
+        if len(json.dumps(result, default=str)) > 1_000_000 \
+                or not _producer_consistent(
+                    result, evaluated) \
+                or not _provenance_verified_state(prov) \
+                or not _payload_clean(result) \
+                or not verify_payload_attestation(result):
+            return None
+    except Exception:  # noqa: BLE001 - fail closed
+        return None
+    try:
+        payload = json.loads(json.dumps(
+            result, allow_nan=False))
+    except (TypeError, ValueError):
+        return None
+    # The written copy itself must still attest: a value the
+    # JSON round-trip respelled is not the signed payload.
+    if payload != result \
+            or not verify_payload_attestation(payload):
+        return None
+    return payload
+
+
+def _artifact_payload(result, provenance,
+                      evaluated=None):
+    """The --out payload: signed producer payload verbatim
+    on the verified path, sanitised + zeroed otherwise.
+
+    The live triple stands only when the original payload
+    is verified AND fresh_gate_live(original); a verified
+    payload claiming live that the deep gate refuses is
+    downgraded and re-signed under the same identity key
+    (the attestation then covers the downgraded artifact,
+    never a live claim the gate rejected). A verified
+    blocked payload (zero blocks included) is copied
+    untouched. Unverified artifacts state live_allowed
+    false at every level, variant verdicts included.
+    """
+    payload = _verified_payload(
+        result, provenance, evaluated)
+    if payload is not None:
+        nested_live = any(
+            entry["verdict"]["live_allowed"]
+            for entry in payload["variants"].values())
+        if not _fresh_gate_live_safe(result) and (
+                payload.get("live_allowed") is True
+                or payload.get("status") == "live"
+                or payload.get("live_variant") is not None
+                or nested_live):
+            payload["live_allowed"] = False
+            payload["live_variant"] = None
+            payload["status"] = "blocked"
+            # Nested verdicts too: root-blocked/nested-live
+            # is the honest stale-tape shape, and a consumer
+            # reading variants.*.verdict got a live PASS.
+            for entry in payload["variants"].values():
+                verdict = entry["verdict"]
+                if verdict["live_allowed"]:
+                    verdict["live_allowed"] = False
+                    verdict["status"] = "blocked"
+            from goldenswing.forecast.provenance import (
+                sign_payload)
+            attestation = sign_payload(payload)
+            if attestation is None:
+                # Cannot attest the downgrade: zero rather
+                # than ship a verified block whose
+                # attestation no longer covers the payload.
+                payload = None
+            else:
+                payload["provenance"] = {
+                    **payload["provenance"],
+                    "attestation_hmac": attestation}
+        if payload is not None:
+            return payload
+    payload = _json_safe(result)
+    if type(payload) is not dict:
+        payload = {}
+    # Canonical blocked skeleton: shallow/crafted input
+    # still writes every root key, stated blocked.
+    payload.setdefault("fresh_start",
+                       "2026-12-12 00:00:00+00:00")
+    payload.setdefault("block_bars", 168)
+    payload.setdefault("blocks_evaluated", 0)
+    payload.setdefault("fresh_rows_graded", 0)
+    if type(payload.get("variants")) is not dict:
+        payload["variants"] = {}
+    payload["provenance"] = _unverified_provenance()
+    payload["evidence_level"] = (
+        "fixture_or_unverified: measurement only, "
+        "live blocked")
+    payload["live_allowed"] = False
+    payload["live_variant"] = None
+    payload["status"] = "blocked"
+    variants = payload.get("variants")
+    if type(variants) is dict:
+        for entry in variants.values():
+            verdict = entry.get("verdict") \
+                if type(entry) is dict else None
+            if type(verdict) is dict:
+                verdict["live_allowed"] = False
+                if "status" in verdict:
+                    verdict["status"] = "blocked"
+    return payload
 
 
 def _out_refused(out: Path, export: Path, extra=()) -> bool:
@@ -800,7 +1113,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"cannot evaluate export: {str(exc)[:300]}",
               file=sys.stderr)
         return 2
-    label = _provenance_label(provenance)
+    evaluated = None
+    if provenance is not None:
+        # Bind cap/evaluated record to the frames this run
+        # actually loaded, recomputed at the stated cap.
+        try:
+            from goldenswing.forecast.fresh_pipeline import (
+                _evaluated_record, cap_frames)
+            _cap = result["provenance"]["cap_timestamp"]
+            _capped, _cap_ts = cap_frames(frames, _cap)
+            evaluated = _evaluated_record(_capped, _cap_ts)
+        except Exception:  # noqa: BLE001 - mismatch zeroes
+            evaluated = {}
+    artifact = _artifact_payload(
+        result, provenance, evaluated)
+    label = artifact["provenance"]
     for name, v in result["variants"].items():
         # Variant verdicts are gate arithmetic only; beside
         # an unverified provenance they are not a live claim
@@ -808,12 +1135,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[{name}] n={v['n_scored']} abstained="
               f"{v['abstained']} AUC up {v['auc_up']} dn "
               f"{v['auc_dn']} hit {v['hit_rate']} "
-              f"gate_live={v['verdict']['live_allowed']} "
+              f"gate_live={artifact['variants'].get(name, {}).get('verdict', {}).get('live_allowed', False)} "
               f"provenance={label['kind']} "
               f"blockers={v['verdict']['blockers']}")
     print(f"blocks={result['blocks_evaluated']} "
-          f"live_allowed={result['live_allowed']} "
-          f"live_variant={result['live_variant']} "
+          f"live_allowed={artifact['live_allowed']} "
+          f"live_variant={artifact['live_variant']} "
           f"provenance={label['kind']} "
           f"verified={label['verified']}")
     if args.out:
@@ -835,44 +1162,10 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 2
         from goldenswing.forecast._guard import atomic_write_text
-        payload = _json_safe(result)
+        payload = artifact
         if type(payload) is not dict:
             print("cannot write report", file=sys.stderr)
             return 2
-        # Provenance label injected from the token after
-        # sanitising (see _provenance_label): an unverified
-        # artifact can never state live, whatever the result
-        # dict claimed.
-        payload["provenance"] = label
-        payload["evidence_level"] = (
-            "verified_provenance" if label["verified"] else
-            "fixture_or_unverified: measurement only, "
-            "live blocked")
-        if not label["verified"]:
-            payload["live_allowed"] = False
-            payload["live_variant"] = None
-            if "status" in payload:
-                payload["status"] = "blocked"
-            # Nested variant verdicts too (Breaker): gate
-            # arithmetic on fixture tape wrote verdict
-            # live_allowed=true/status=live with no provenance
-            # anywhere in the file -- an unqualified live PASS
-            # to any consumer reading variants.*.verdict.
-            variants = payload.get("variants")
-            if type(variants) is dict:
-                for entry in variants.values():
-                    verdict = entry.get("verdict") \
-                        if type(entry) is dict else None
-                    if type(verdict) is dict:
-                        verdict["live_allowed"] = False
-                        if "status" in verdict:
-                            verdict["status"] = "blocked"
-        # status/live_allowed/live_variant agree, always.
-        if payload.get("live_allowed") is not True:
-            payload["live_allowed"] = False
-            payload["live_variant"] = None
-            if "status" in payload:
-                payload["status"] = "blocked"
         try:
             atomic_write_text(
                 args.out,
