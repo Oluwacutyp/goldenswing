@@ -816,6 +816,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
             owed.append("identity_key_owed")
         _claimed_binding = manifest.get(
             "identity_binding_hmac")
+        _binding_v1_ok = False
         if _claimed_binding is None:
             owed.append("identity_binding_unbound_legacy")
         elif identity_key is None:
@@ -830,20 +831,50 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 _terminal = manifest.get("terminal") \
                     if isinstance(manifest.get("terminal"),
                                   dict) else {}
-                _expected_binding = identity_binding_hmac(
-                    _bk, environment=environment,
+                _binding_ctx = dict(
+                    environment=environment,
                     symbol=manifest_symbol,
                     login_hmac=account.get("login_hmac"),
                     server_hmac=_terminal.get("server_hmac"),
                     key_id=manifest.get("key_id"),
                     currency=account.get("currency"),
                     terminal_build=_terminal.get("build"))
-                if not isinstance(_claimed_binding, str) \
-                        or not _HEX64.match(
-                            _claimed_binding) \
-                        or not hmac.compare_digest(
-                            _claimed_binding,
-                            _expected_binding or ""):
+                # Normalize exactly as build_manifest does:
+                # invalid source/capture/receipt bind as
+                # None, so an honestly blocked bundle is
+                # blocked-with-findings, never tamper-class.
+                _expected_binding = identity_binding_hmac(
+                    _bk, **_binding_ctx,
+                    source=source if source in (
+                        "live_terminal", "fake_terminal",
+                        "rehearsal") else None,
+                    captured_at=captured.isoformat()
+                    if captured is not None else None,
+                    producer_receipt_hash=manifest.get(
+                        "producer_receipt_hash")
+                    if isinstance(manifest.get(
+                        "producer_receipt_hash"), str)
+                    and _HEX64.match(manifest[
+                        "producer_receipt_hash"]) else None)
+                _claimed_ok = isinstance(
+                    _claimed_binding, str) and bool(
+                    _HEX64.match(_claimed_binding))
+                if _claimed_ok and hmac.compare_digest(
+                        _claimed_binding,
+                        _expected_binding or ""):
+                    pass  # v2 capture-bound binding
+                elif _claimed_ok and hmac.compare_digest(
+                        _claimed_binding,
+                        identity_binding_hmac(
+                            _bk, **_binding_ctx) or ""):
+                    # v1 binding: identity bound to context
+                    # but not source/capture/receipt.
+                    # Dual-accept owed, never capture proof.
+                    _binding_v1_ok = True
+                    owed.append(
+                        "identity_binding_v1_"
+                        "source_capture_receipt_unbound")
+                else:
                     inconsistent.append(
                         "identity_binding_mismatch:"
                         "identity_binding_hmac")
@@ -1087,10 +1118,12 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
             elif rebuilt != manifest:
                 differing = [k for k in set(rebuilt) | set(manifest)
                              if rebuilt.get(k) != manifest.get(k)]
-                if manifest.get("identity_binding_hmac") is None:
-                    # Legacy pre-binding manifest: rebuilt
-                    # adds the binding; absence is owed
-                    # legacy above, never recompute tamper.
+                if manifest.get("identity_binding_hmac") is None \
+                        or _binding_v1_ok:
+                    # Legacy pre-binding / v1 manifest:
+                    # rebuilt adds/upgrades the binding;
+                    # absence/v1 is owed legacy above,
+                    # never recompute tamper.
                     differing = [k for k in differing if k not in
                                  ("identity_binding_hmac",
                                   "manifest_hash")]

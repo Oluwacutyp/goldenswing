@@ -6,6 +6,7 @@ from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 
 from goldenswing.execution.terminal_evidence import (
+    identity_binding_hmac, identity_key_bytes,
     identity_key_map, make_key_rebind_proof)
 from goldenswing.execution.terminal_snapshot import produce_manifest
 from goldenswing.execution.terminal_snapshot_archive import (
@@ -99,6 +100,22 @@ def forged(at, trade_mode, key):
             "receipt_binding_hmac", "key_id",
             "receipt_binding_version")})
     manifest["producer_receipt_hash"] = receipt["receipt_hash"]
+    # Genuine-live fixture: the producer key holder binds
+    # identity to the relabelled source/capture/receipt
+    # (v2); a later transplant without rebind is caught.
+    _kb, _ = identity_key_bytes(key)
+    manifest["identity_binding_hmac"] = identity_binding_hmac(
+        _kb, environment=manifest["account"]["environment"],
+        symbol=manifest["symbol"]["name"],
+        login_hmac=manifest["account"]["login_hmac"],
+        server_hmac=manifest["terminal"]["server_hmac"],
+        key_id=manifest["key_id"],
+        currency=manifest["account"]["currency"],
+        terminal_build=manifest["terminal"]["build"],
+        source=manifest["source"],
+        captured_at=manifest["captured_at"],
+        producer_receipt_hash=manifest[
+            "producer_receipt_hash"])
     manifest["manifest_hash"] = _hash({
         k: v for k, v in manifest.items()
         if k != "manifest_hash"})
@@ -215,4 +232,200 @@ def test_identity_transplant_environment_flip_inconsistent():
     assert verdict["status"] == "inconsistent"
     assert any("identity_binding_mismatch" in f
                for f in verdict["inconsistent_findings"])
+    assert verdict["live_allowed"] is False
+
+
+def test_binding_v2_capture_splice_inconsistent():
+    # Non-key-holder splice: refresh captured_at on a
+    # genuine bundle, fix only unkeyed hashes + receipt
+    # HMAC (key-holder receipt fix): v2 binding still
+    # names the capture transplant.
+    bundles, _ = rotated_archive()
+    demo = copy.deepcopy(bundles[2])
+    demo["manifest"]["captured_at"] = (
+        NOW + timedelta(hours=2, minutes=30)).isoformat()
+    demo["receipt"]["captured_at"] = \
+        demo["manifest"]["captured_at"]
+    demo["snapshot"]["captured_at"] = \
+        demo["manifest"]["captured_at"]
+    receipt, manifest = demo["receipt"], demo["manifest"]
+    receipt["snapshot_hash"] = _hash(demo["snapshot"])
+    receipt["receipt_hash"] = _hash({
+        k: v for k, v in receipt.items()
+        if k != "receipt_hash" and k not in (
+            "manifest_hash", "manifest_binding_hash",
+            "receipt_binding_hmac", "key_id",
+            "receipt_binding_version")})
+    manifest["producer_receipt_hash"] = receipt["receipt_hash"]
+    manifest["manifest_hash"] = _hash({
+        k: v for k, v in manifest.items()
+        if k != "manifest_hash"})
+    receipt["manifest_hash"] = manifest["manifest_hash"]
+    receipt["manifest_binding_hash"] = _hash({
+        "receipt_hash": receipt["receipt_hash"],
+        "manifest_hash": manifest["manifest_hash"]})
+    _fix_receipt_hmac(demo, NEW)
+    verdict = verify_bundle(
+        demo, now=NOW + timedelta(hours=3), identity_key=NEW)
+    assert verdict["status"] == "inconsistent"
+    assert any("identity_binding_mismatch" in f
+               for f in verdict["inconsistent_findings"])
+    assert verdict["live_allowed"] is False
+
+
+def test_binding_v1_dual_accept_owed_not_actionable():
+    # Downgrade a genuine v2 binding to v1 (key holder):
+    # audit dual-accepts owed, retention never actionable.
+    bundles, proof = rotated_archive()
+    key_map = identity_key_map(NEW, OLD)
+    for kept, key in zip(bundles, (OLD, NEW, NEW)):
+        manifest = kept["manifest"]
+        _kb, _ = identity_key_bytes(key)
+        manifest["identity_binding_hmac"] = \
+            identity_binding_hmac(
+                _kb,
+                environment=manifest["account"]["environment"],
+                symbol=manifest["symbol"]["name"],
+                login_hmac=manifest["account"]["login_hmac"],
+                server_hmac=manifest["terminal"]["server_hmac"],
+                key_id=manifest["key_id"],
+                currency=manifest["account"]["currency"],
+                terminal_build=manifest["terminal"]["build"])
+        manifest["manifest_hash"] = _hash({
+            k: v for k, v in manifest.items()
+            if k != "manifest_hash"})
+        kept["receipt"]["manifest_hash"] = \
+            manifest["manifest_hash"]
+        kept["receipt"]["manifest_binding_hash"] = _hash({
+            "receipt_hash": kept["receipt"]["receipt_hash"],
+            "manifest_hash": manifest["manifest_hash"]})
+        _fix_receipt_hmac(kept, key)
+    verdict = verify_bundle(
+        bundles[2], now=NOW + timedelta(hours=3),
+        identity_key=NEW)
+    assert verdict["status"] != "inconsistent", verdict
+    assert "identity_binding_v1_source_capture_receipt_unbound" \
+        in verdict["owed"]
+    index = build_archive_index(
+        bundles, created_at=NOW + timedelta(hours=3),
+        identity_key=NEW, identity_keys=key_map)
+    plan = plan_retention(
+        bundles, index=index, now=NOW + timedelta(days=30),
+        policy={"max_age_seconds": 86400},
+        identity_key=NEW, identity_keys=key_map,
+        rebind_proofs=[proof])
+    assert plan["status"] != "complete"
+    assert "identity_binding_v1_not_actionable" in \
+        plan["blocked_findings"]
+    assert plan["counts"]["actionable_prune_candidate"] == 0
+    assert plan["live_allowed"] is False
+
+
+def test_health_alert_delivery_thread_key_map():
+    from goldenswing.execution.terminal_health import (
+        score_terminal_health)
+    from goldenswing.execution.terminal_health_alert import (
+        evaluate_health_alert, verify_health_alert)
+    from goldenswing.execution.terminal_health_alert_delivery \
+        import audit_health_alert_delivery
+    bundles, proof = rotated_archive()
+    key_map = identity_key_map(NEW, OLD)
+    index = build_archive_index(
+        bundles, created_at=NOW + timedelta(hours=3),
+        identity_key=NEW, identity_keys=key_map)
+    at = NOW + timedelta(hours=3)
+    health = score_terminal_health(
+        bundles, index=index, now=at, identity_key=NEW,
+        identity_keys=key_map, rebind_proofs=[proof])
+    # Without the map the rotated archive cannot verify
+    # complete through the alert layer.
+    bare = evaluate_health_alert(
+        [health], bundles, index=index, now=at,
+        identity_key=NEW)
+    mapped = evaluate_health_alert(
+        [health], bundles, index=index, now=at,
+        identity_key=NEW, identity_keys=key_map,
+        rebind_proofs=[proof])
+    assert mapped["status"] != "inconsistent", mapped
+    assert bare["status"] == "inconsistent" or \
+        bare["severity"] != mapped["severity"] or \
+        bare["escalation_level"] >= mapped["escalation_level"]
+    verified = verify_health_alert(
+        mapped, [health], bundles, index=index, now=at,
+        identity_key=NEW, identity_keys=key_map,
+        rebind_proofs=[proof])
+    assert verified["status"] == mapped["status"], verified
+    delivery = audit_health_alert_delivery(
+        mapped, [health], bundles, index=index, now=at,
+        identity_key=NEW, identity_keys=key_map,
+        rebind_proofs=[proof])
+    assert delivery["status"] != "inconsistent", delivery
+    assert delivery["live_allowed"] is False
+    assert mapped["live_allowed"] is False
+
+
+def test_health_cli_prev_key_and_rebind_proof(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    bundles, proof = rotated_archive()
+    current = tmp_path / "current"
+    current.mkdir()
+    names = ["a.json", "b.json", "c.json"]
+    for name, kept in zip(names, bundles):
+        (current / name).write_text(json.dumps(kept))
+    key_map = identity_key_map(NEW, OLD)
+    index = build_archive_index(
+        bundles, created_at=NOW + timedelta(hours=3),
+        identity_key=NEW, identity_keys=key_map,
+        bundle_paths=names)
+    index_path = tmp_path / "index.json"
+    index_path.write_text(json.dumps(index))
+    proof_path = tmp_path / "rebind.json"
+    proof_path.write_text(json.dumps(proof))
+    script = Path(__file__).resolve().parents[1] / "scripts" / \
+        "terminal_health.py"
+    env = dict(os.environ, GS_TERMINAL_IDENTITY_KEY=NEW,
+               GS_TERMINAL_PREV_IDENTITY_KEY=OLD)
+    # Captures are historical (2026-12-26): score at wall
+    # clock will block on staleness, but must not be
+    # inconsistent from the rotated generation, and the
+    # prev-key/rebind inputs must be accepted.
+    run = subprocess.run(
+        [sys.executable, str(script), "score",
+         "--current-dir", str(current),
+         "--index", str(index_path),
+         "--rebind-proof", str(proof_path)],
+        capture_output=True, text=True, env=env)
+    assert run.returncode in (0, 3), run.stderr
+    result = json.loads(run.stdout)
+    assert result["status"] != "inconsistent", result
+    assert result["live_allowed"] is False
+    # Unreadable proof is a usage refusal, never ignored.
+    bad = subprocess.run(
+        [sys.executable, str(script), "score",
+         "--current-dir", str(current),
+         "--index", str(index_path),
+         "--rebind-proof", str(tmp_path / "missing.json")],
+        capture_output=True, text=True, env=env)
+    assert bad.returncode == 2, bad.stdout + bad.stderr
+
+
+def test_prev_generation_captured_after_rebind_blocked():
+    # Fresh bundles minted under the retired key after
+    # rebound_at never complete, even with map + proof.
+    bundles, proof = rotated_archive()
+    fresh_old = _fix_receipt_hmac(
+        forged(NOW + timedelta(hours=3), 0, OLD), OLD)
+    archive = bundles + [fresh_old]
+    verdict = audit_archive(
+        archive, now=NOW + timedelta(hours=4),
+        identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[proof])
+    assert verdict["status"] != "complete"
+    assert any(
+        f.startswith("prev_generation_captured_after_rebind")
+        for f in verdict["blocked_findings"])
     assert verdict["live_allowed"] is False

@@ -357,7 +357,9 @@ def _identity_hmac(key_bytes, label, value):
 
 def identity_binding_hmac(key_bytes, *, environment, symbol,
                           login_hmac, server_hmac, key_id,
-                          currency=None, terminal_build=None):
+                          currency=None, terminal_build=None,
+                          source=None, captured_at=None,
+                          producer_receipt_hash=None):
     """Bind identity HMACs to this bundle's context.
 
     login/server HMACs alone are context-free: a demo
@@ -367,6 +369,13 @@ def identity_binding_hmac(key_bytes, *, environment, symbol,
     generation under the identity key, so a
     transplant without the key fails by name. Legacy
     manifests without it dual-accept as unbound/owed.
+
+    v2 (any of source/captured_at/producer_receipt_hash
+    supplied) also binds the capture context, so a
+    same-environment identity splice across captures,
+    sources, or producer receipts fails by name too.
+    v1 bindings dual-accept at verify as owed, never as
+    capture-bound proof.
     """
     if key_bytes is None:
         return None
@@ -376,9 +385,19 @@ def identity_binding_hmac(key_bytes, *, environment, symbol,
         "server_hmac": server_hmac, "key_id": key_id,
         "currency": currency,
         "terminal_build": terminal_build}
+    if source is None and captured_at is None \
+            and producer_receipt_hash is None:
+        return hmac.new(
+            key_bytes,
+            b"gs-identity-binding-v1:"
+            + _canonical(body).encode(),
+            hashlib.sha256).hexdigest()
+    body.update({
+        "source": source, "captured_at": captured_at,
+        "producer_receipt_hash": producer_receipt_hash})
     return hmac.new(
         key_bytes,
-        b"gs-identity-binding-v1:"
+        b"gs-identity-binding-v2:"
         + _canonical(body).encode(),
         hashlib.sha256).hexdigest()
 
@@ -795,7 +814,12 @@ def build_manifest(snapshot, *, now=None, identity_key=None,
             key_id=identity_key_id(key_bytes),
             currency=currency,
             terminal_build=build
-            if _int(build) is not None else None),
+            if _int(build) is not None else None,
+            source=source,
+            captured_at=captured.isoformat()
+            if captured else None,
+            producer_receipt_hash=producer_receipt_hash
+            if receipt_hash_valid else None),
     }
     body["manifest_hash"] = _hash(body)
     return body

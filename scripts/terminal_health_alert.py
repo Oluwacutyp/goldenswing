@@ -47,6 +47,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.execution.terminal_health_alert import (
     evaluate_health_alert, verify_health_alert,
     SCHEMA, VERIFY_SCHEMA)
+from goldenswing.execution.terminal_evidence import (
+    identity_key_map)
 from goldenswing.execution.terminal_snapshot_archive import (
     MAX_ARCHIVE_BUNDLES)
 
@@ -290,7 +292,7 @@ def _refuse_out_over_input(args):
         raise InputRefused(f"out_is_symlink:{args.out}")
     out_resolved = out.resolve()
     skip = {"out", "mode", "expected_symbol",
-            "identity_key_env"}
+            "identity_key_env", "prev_identity_key_env"}
     inputs = []
     for name, value in vars(args).items():
         if name in skip:
@@ -470,8 +472,52 @@ def _add_common(parser):
                         action="store_true")
     parser.add_argument("--identity-key-env",
                         default="GS_TERMINAL_IDENTITY_KEY")
+    parser.add_argument("--prev-identity-key-env",
+                        default="GS_TERMINAL_PREV_IDENTITY_KEY",
+                        help="env var holding retired identity "
+                             "key (verify-old only)")
+    parser.add_argument("--rebind-proof", action="append",
+                        default=[], metavar="PATH",
+                        help="dual-signed key rebind proof JSON "
+                             "(repeatable)")
     parser.add_argument("--out", default=None,
                         help="output JSON path (default stdout)")
+
+
+def _keymap_from_args(args, identity_key):
+    """Verify-old key map + rebind proofs from CLI inputs.
+
+    Retired key is env-only, never argv; proofs are JSON
+    objects. Raises InputRefused on unreadable proofs or a
+    key map that cannot be built (short/colliding keys).
+    """
+    prev_key = os.environ.get(
+        getattr(args, "prev_identity_key_env", "") or "") or None
+    if prev_key and not identity_key:
+        raise InputRefused(
+            "prev_identity_key_without_active_key")
+    if prev_key and prev_key == identity_key:
+        raise InputRefused(
+            "prev_identity_key_equals_active_key")
+    identity_keys = None
+    if identity_key and prev_key:
+        try:
+            identity_keys = identity_key_map(
+                identity_key, prev_key)
+        except ValueError as exc:
+            raise InputRefused(str(exc))
+    if getattr(args, "rebind_proof", None) \
+            and identity_keys is None:
+        raise InputRefused(
+            "rebind_proof_without_prev_identity_key")
+    proofs = []
+    for proof_path in getattr(args, "rebind_proof", []) or []:
+        proof = _read_optional(proof_path, "rebind_proof")
+        if proof is None:
+            raise InputRefused(
+                f"rebind_proof_not_object:{proof_path}")
+        proofs.append(proof)
+    return identity_keys, proofs or None
 
 
 def main(argv=None) -> int:
@@ -492,6 +538,12 @@ def main(argv=None) -> int:
     if getattr(args, "identity_key_env", "GS_TERMINAL_IDENTITY_KEY") != "GS_TERMINAL_IDENTITY_KEY":
         print("usage: identity_key_env_not_allowed", file=sys.stderr)
         return 2
+    if getattr(args, "prev_identity_key_env",
+               "GS_TERMINAL_PREV_IDENTITY_KEY") \
+            != "GS_TERMINAL_PREV_IDENTITY_KEY":
+        print("usage: prev_identity_key_env_not_allowed",
+              file=sys.stderr)
+        return 2
     try:
         _refuse_out_over_input(args)
     except InputRefused as exc:
@@ -503,7 +555,8 @@ def main(argv=None) -> int:
         args.continuity_receipt, args.archive_verdict, args.out,
         args.prior_alert, args.out,
         getattr(args, "receipt", None),
-        *args.health_receipt, *args.ack) if p}
+        *args.health_receipt, *args.ack,
+        *args.rebind_proof) if p}
     try:
         current, current_labels = _load_bundles(args.current_bundle,
                                 args.current_dir, excluded,
@@ -539,7 +592,12 @@ def main(argv=None) -> int:
             policy=_alert_policy_from_args(args),
             health_policy=_health_policy_from_args(args),
             identity_key=os.environ.get(
-                args.identity_key_env) or None, bundle_paths=current_labels, before_bundle_paths=before_labels)
+                args.identity_key_env) or None,
+            bundle_paths=current_labels,
+            before_bundle_paths=before_labels)
+        (common["identity_keys"],
+         common["rebind_proofs"]) = _keymap_from_args(
+            args, common["identity_key"])
         receipt = None
         if args.mode == "verify":
             receipt = _read_optional(args.receipt, "receipt")

@@ -67,7 +67,12 @@ policy (`--expected-cadence-seconds`, `--max-gap-seconds`,
 `--require-continuity-receipt` and `--require-archive-verdict`.
 The identity key is read from the named environment variable
 (`--identity-key-env`, default `GS_TERMINAL_IDENTITY_KEY`),
-never argv. An incoherent policy is a usage error (exit 2),
+never argv. A retired key for verify-old bundles is read from
+`--prev-identity-key-env` (default
+`GS_TERMINAL_PREV_IDENTITY_KEY`), never argv, and
+dual-signed rotation proofs are repeatable
+`--rebind-proof <path>` JSON inputs; retired keys
+verify only, never sign or mint. An incoherent policy is a usage error (exit 2),
 never silently adjusted. Every policy seconds bound
 (cadence, max gap, stale-after) is capped at
 `MAX_POLICY_SECONDS` (five leap years); an over-cap bound is

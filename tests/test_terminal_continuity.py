@@ -137,6 +137,30 @@ def rehash(kept):
         {k: v for k, v in receipt.items()
          if k != "receipt_hash" and k not in _BINDING_KEYS})
     manifest["producer_receipt_hash"] = receipt["receipt_hash"]
+    if manifest.get("identity_binding_hmac") is not None:
+        # Key-holder forger also rebinds identity to the
+        # (possibly relabelled) source/capture/receipt:
+        # v2 binding is no defence against the key holder,
+        # only against non-key-holder transplants.
+        from goldenswing.execution.terminal_evidence import (
+            identity_binding_hmac, identity_key_bytes)
+        _kb, _ = identity_key_bytes(KEY)
+        _acct = manifest.get("account") or {}
+        _term = manifest.get("terminal") or {}
+        manifest["identity_binding_hmac"] = \
+            identity_binding_hmac(
+                _kb, environment=_acct.get("environment"),
+                symbol=(manifest.get("symbol") or {}).get(
+                    "name"),
+                login_hmac=_acct.get("login_hmac"),
+                server_hmac=_term.get("server_hmac"),
+                key_id=manifest.get("key_id"),
+                currency=_acct.get("currency"),
+                terminal_build=_term.get("build"),
+                source=manifest.get("source"),
+                captured_at=manifest.get("captured_at"),
+                producer_receipt_hash=manifest[
+                    "producer_receipt_hash"])
     manifest["manifest_hash"] = _hash(
         {k: v for k, v in manifest.items() if k != "manifest_hash"})
     receipt["manifest_hash"] = manifest["manifest_hash"]

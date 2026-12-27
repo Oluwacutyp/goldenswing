@@ -461,7 +461,8 @@ def audit_health_alert_delivery(
         archive_verdict=None, prior_alert=None,
         alert_acknowledgements=None,
         now=None, policy=None, alert_policy=None,
-        health_policy=None, identity_key=None, bundle_paths=None,
+        health_policy=None, identity_key=None, identity_keys=None,
+                          rebind_proofs=None, bundle_paths=None,
                           before_bundle_paths=None) -> dict:
     """Audit declared delivery/ack against the recomputed decision.
 
@@ -501,7 +502,9 @@ def audit_health_alert_delivery(
         prior_alert=prior_alert,
         acknowledgements=alert_acknowledgements,
         health_policy=health_policy,
-        identity_key=identity_key, bundle_paths=bundle_paths,
+        identity_key=identity_key,
+        identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs, bundle_paths=bundle_paths,
         before_bundle_paths=before_bundle_paths)
     if not isinstance(alert_receipt, dict):
         inconsistent.append("alert_receipt_not_object")
@@ -853,7 +856,8 @@ def verify_health_alert_delivery(
         archive_verdict=None, prior_alert=None,
         alert_acknowledgements=None,
         now=None, policy=None, alert_policy=None,
-        health_policy=None, identity_key=None, bundle_paths=None,
+        health_policy=None, identity_key=None, identity_keys=None,
+                          rebind_proofs=None, bundle_paths=None,
                           before_bundle_paths=None) -> dict:
     """Recompute a delivery audit; compare exact, never soften.
 
@@ -945,7 +949,10 @@ def verify_health_alert_delivery(
                 else receipt.get("policy"),
                 alert_policy=alert_policy,
                 health_policy=health_policy,
-                identity_key=identity_key, bundle_paths=bundle_paths,
+                identity_key=identity_key,
+                identity_keys=identity_keys,
+                rebind_proofs=rebind_proofs,
+                bundle_paths=bundle_paths,
                 before_bundle_paths=before_bundle_paths)
         except (ValueError, OverflowError, RecursionError, MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid")

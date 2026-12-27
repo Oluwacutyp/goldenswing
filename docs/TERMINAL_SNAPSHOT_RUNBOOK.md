@@ -87,7 +87,12 @@ trading decision. Where this runbook disagrees with
    `receipt_binding_hmac` (checked when a valid >=32-byte
    identity key is supplied; a short key blocks named
    `identity_key_too_short`, no key names the HMAC unverified
-   owed). A demo/real pair whose logins legitimately differ
+   owed). The identity binding HMAC (v2) also binds
+   source, captured_at, and producer_receipt_hash, so a
+   non-key-holder identity splice across captures fails
+   by name; v1 bindings dual-accept as owed
+   (`identity_binding_v1_source_capture_receipt_unbound`)
+   and are never retention-actionable. A demo/real pair whose logins legitimately differ
    blocks named here unless the caller explicitly declares
    the identity change (`allow_demo_identity_change`, the
    archive layer's `--allow-demo-identity-change`), which is

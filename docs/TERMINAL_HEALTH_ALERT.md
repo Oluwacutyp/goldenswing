@@ -117,7 +117,12 @@ exit 2 = usage/unreadable input. Inputs are size-capped,
 regular-file, no-follow where supported; duplicate JSON keys
 and NaN/Infinity are refused; the identity key is read from
 the named environment variable, never argv (abbreviated flags
-are refused, so `--identity-key` cannot smuggle a key).
+are refused, so `--identity-key` cannot smuggle a key). A retired key for verify-old bundles is read from
+`--prev-identity-key-env` (default
+`GS_TERMINAL_PREV_IDENTITY_KEY`), never argv, and
+dual-signed rotation proofs are repeatable
+`--rebind-proof <path>` JSON inputs; retired keys
+verify only, never sign or mint.
 
 ## Honesty bound
 

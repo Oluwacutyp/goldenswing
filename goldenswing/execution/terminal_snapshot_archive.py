@@ -1012,6 +1012,28 @@ def audit_archive(bundles, *, index=None, now=None,
                 blocked.append(
                     "server_identity_changed_in_archive:"
                     f"{environment}")
+    # Retired generation expiry: a valid rebind proof
+    # retires its old generation at rebound_at. Old-gen
+    # bundles captured after that are fresh mints under a
+    # retired key, never complete rotation evidence.
+    if isinstance(rebind_proofs, (list, tuple)) \
+            and isinstance(identity_keys, dict):
+        for proof in rebind_proofs:
+            if not isinstance(proof, dict) \
+                    or not verify_key_rebind_proof(
+                        proof, identity_keys):
+                continue
+            _rebound = _parse_time(proof.get("rebound_at"))
+            if _rebound is None:
+                continue
+            for record in records:
+                if record.get("key_id") == proof.get(
+                        "old_key_id") \
+                        and record.get("captured") is not None \
+                        and record["captured"] > _rebound:
+                    blocked.append(
+                        "prev_generation_captured_after_rebind:"
+                        f"entry_{record['sequence']}")
     symbols = sorted({base for base in
                       (_symbol_base(r["symbol"]) for r in records)
                       if base})

@@ -50,7 +50,12 @@ index. `--before-dir` / `--before-index` are the exact archive
 and index the retention plan was made against. The identity key
 is read from the named environment variable
 (`--identity-key-env`, default `GS_TERMINAL_IDENTITY_KEY`),
-never argv.
+never argv. A retired key for verify-old bundles is read from
+`--prev-identity-key-env` (default
+`GS_TERMINAL_PREV_IDENTITY_KEY`), never argv, and
+dual-signed rotation proofs are repeatable
+`--rebind-proof <path>` JSON inputs; retired keys
+verify only, never sign or mint.
 
 Policy bounds are caller-declared and strictly validated:
 `--expected-cadence-seconds`, `--max-gap-seconds` (must be at
