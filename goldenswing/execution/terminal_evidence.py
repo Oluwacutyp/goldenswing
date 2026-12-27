@@ -41,7 +41,9 @@ built directly here blocks as ``producer_receipt_unbound``.  That
 binding is not downstream authentication on its own -- the receipt
 hash is unkeyed, so a fabricated matching receipt+manifest pair is
 only caught when ``verify_pair`` checks the identity-key HMAC.
-Account login and server are HMAC-bound with a caller-supplied
+Account login and server spelling canonicalises first
+(identity_canon, same rules as export identity) and are
+HMAC-bound with a caller-supplied
 identity key of at least 32 bytes (never echoed, not
 dictionary-reversible without the key); a missing, empty, short, or
 wrong-typed key leaves identity unbound and blocks by name.  Findings never
@@ -67,6 +69,8 @@ import json
 import math
 import re
 from datetime import datetime, timezone
+
+from ..identity_canon import canonical_login, canonical_server
 
 SCHEMA = "goldenswing-terminal-evidence/2"
 MAX_AGE_SECONDS = 900
@@ -925,10 +929,12 @@ def build_manifest(snapshot, *, now=None, identity_key=None,
     build = terminal.get("build")
     if _int(build) is None or build <= 0:
         findings.append("terminal_build_missing")
-    server = terminal.get("server")
-    if not isinstance(server, str) or not server.strip():
+    # Canonical spelling (identity_canon), same rules the
+    # export identity binds under: stray whitespace in either
+    # claim must not split one server into two HMACs.
+    server = canonical_server(terminal.get("server"))
+    if server is None:
         findings.append("terminal_server_missing")
-        server = None
 
     account = snapshot.get("account") or {}
     if not isinstance(account, dict):
@@ -938,13 +944,9 @@ def build_manifest(snapshot, *, now=None, identity_key=None,
             or environment not in _ENVIRONMENTS:
         findings.append("account_environment_unknown")
         environment = None
-    login = account.get("login")
-    if login is None or isinstance(login, bool) \
-            or not isinstance(login, (int, str)) \
-            or (isinstance(login, str) and not login.strip()) \
-            or (_int(login) is not None and login <= 0):
+    login = canonical_login(account.get("login"))
+    if login is None:
         findings.append("account_login_missing")
-        login = None
     findings += _account_amount_findings(
         account.get("balance"), account.get("equity"),
         account.get("margin_free"))

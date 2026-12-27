@@ -32,7 +32,10 @@ ingest manifest: login and server appear only as HMACs under
 the identity key (same ``login:``/``server:`` labels terminal
 evidence uses, so an export identity can be matched against a
 terminal snapshot identity without revealing either), symbol
-digits/point must agree (point == 10**-digits). Absent,
+digits/point must agree (point == 10**-digits). Login/server
+spelling canonicalises first (identity_canon: numeric login,
+server whitespace collapsed, case exact) so the operator-typed
+claim HMAC-matches the terminal snapshot identity. Absent,
 misshapen or unkeyed identity blocks by name and the bundle
 is never ready/fit. This binds an operator-attested claim to
 the bundle under the key; it does not prove the export was
@@ -63,6 +66,8 @@ import re
 
 import numpy as np
 import pandas as pd
+
+from ..identity_canon import canonical_login, canonical_server
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MTF_TFS = ("M5", "M15", "H1", "H4", "D1")
@@ -167,15 +172,17 @@ def bind_export_identity(identity, key=None):
         block["terminal"]["build"] = build
     elif "terminal_build" in identity:
         blockers.append("terminal_build_invalid")
-    server = identity.get("server")
-    server_ok = type(server) is str and bool(server.strip()) \
-        and len(server) <= 128 and server.isprintable()
+    # Canonical spelling before HMAC (identity_canon): the
+    # operator-typed login/server must bind to the same HMAC
+    # the terminal snapshot derives from MT5's own values,
+    # so int/digit-string/leading-zero logins and stray
+    # server whitespace are one identity, not several.
+    server = canonical_server(identity.get("server"))
+    server_ok = server is not None
     if "server" in identity and not server_ok:
         blockers.append("terminal_server_invalid")
-    login = identity.get("login")
-    login_ok = (type(login) is int and login > 0) or (
-        type(login) is str and bool(login.strip())
-        and len(login) <= 64 and login.isprintable())
+    login = canonical_login(identity.get("login"))
+    login_ok = login is not None
     if "login" in identity and not login_ok:
         blockers.append("account_login_invalid")
     environment = identity.get("environment")

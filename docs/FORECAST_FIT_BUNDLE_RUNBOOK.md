@@ -42,6 +42,19 @@ was captured from that terminal (capture authenticity owed).
   exact (`XAUUSDm`/3 or `XAUUSD`/2, gold only). Bar `spread`
   is in points (integer >= 1), priced at points x point. Login and server reach
   manifests/reports only as HMACs under the identity key.
+  Login is numeric: an integer or ASCII digit string (leading
+  zeros and stray outer whitespace canonicalise to the same
+  account; signs, embedded spaces, unicode digits and
+  non-numeric logins refuse by name). Server whitespace
+  canonicalises the same way, but case is exact — copy the
+  server name from the terminal character for character.
+  Canonicalisation is what lets the export identity HMAC
+  match the terminal snapshot identity for the same account.
+  The pipeline `--out` artifact carries the provenance label
+  (`verified` only from a minted fit/live token, otherwise
+  `fixture_or_unverified`) and evidence level; an unverified
+  artifact states `live_allowed: false` at every level,
+  variant verdicts included.
 
 ## 1. Export
 
