@@ -209,6 +209,10 @@ def test_protections_and_actionable_candidate_never_deleted():
     assert "Broker" not in repr(plan)
     assert plan["live_allowed"] is False
     assert plan["promotion_authorized"] is False
+    assert plan["claim_scope"] == \
+        "consistency_only_not_capture_authenticity"
+    assert plan["capture_authenticity_proven"] is False
+    assert "capture_authenticity_owed" in plan["owed"]
 
 
 def test_after_prune_simulation_chronology_and_anchors():

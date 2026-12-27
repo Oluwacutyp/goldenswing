@@ -811,6 +811,7 @@ def audit_archive(bundles, *, index=None, now=None,
                    for r in records)
     if not has_live:
         owed.append("host_live_capture_owed")
+    owed.append("capture_authenticity_owed")
     if require_live_demo and not has_live_demo:
         blocked.append("live_demo_required_missing")
     if any(r["has_snapshot"] for r in records):
@@ -1005,6 +1006,9 @@ def audit_archive(bundles, *, index=None, now=None,
         "blocked_findings": blocked,
         "notes": sorted(set(notes)),
         "owed": sorted(set(owed)),
+        "claim_scope":
+            "consistency_only_not_capture_authenticity",
+        "capture_authenticity_proven": False,
         "honesty_bound": _HONESTY,
         "live_allowed": False,
         "promotion_authorized": False,

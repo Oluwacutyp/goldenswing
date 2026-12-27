@@ -74,6 +74,12 @@ def _honest_gate():
                     "gates": {}}}
     return {"live_allowed": True, "status": "live",
             "live_variant": "expanding_all",
+            "provenance": {
+                "verified": True,
+                "kind": "mt5_export_verified",
+                "label": "verified", "source_count": 1,
+                "sources_sha256": ["a" * 64]},
+            "evidence_level": "verified_provenance",
             "blocks_evaluated": 1, "fresh_rows_graded": 168,
             "variants": {
                 "expanding_all": live_entry,

@@ -905,6 +905,10 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         blocked.append("require_live_not_met")
     if proof != "live_terminal":
         owed.append("host_live_capture_owed")
+    # Always owed, live proof included: consistency checks
+    # cannot prove capture authenticity, so a forged-live
+    # bundle that verifies complete still names this owed.
+    owed.append("capture_authenticity_owed")
 
     demo_required = proof == "live_terminal" \
         and environment == "real" and not _demo_recursion

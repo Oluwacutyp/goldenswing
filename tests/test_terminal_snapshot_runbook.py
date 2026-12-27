@@ -330,6 +330,9 @@ def test_forged_live_passes_consistency_only_honesty_bound():
     assert verdict["claim_scope"] == \
         "consistency_only_not_capture_authenticity"
     assert verdict["capture_authenticity_proven"] is False
+    # Forged-live regression: capture authenticity stays owed
+    # even when proof_level is live_terminal and ok/complete.
+    assert "capture_authenticity_owed" in verdict["owed"]
     assert "authenticity" in verdict["honesty_bound"]
     assert verdict["live_allowed"] is False
     assert verdict["promotion_authorized"] is False

@@ -98,8 +98,9 @@ _AUDIT_KEYS = {
     "remaining_bundle_hashes", "protected_anchors",
     "chronology", "index", "current_archive", "findings",
     "inconsistent_findings", "blocked_findings", "owed",
-    "deleted", "execution", "honesty_bound", "live_allowed",
-    "promotion_authorized", "audit_hash"}
+    "deleted", "execution", "claim_scope",
+    "capture_authenticity_proven", "honesty_bound",
+    "live_allowed", "promotion_authorized", "audit_hash"}
 _HONESTY = ("Consistency at capture, chronology, continuity, "
             "index agreement, policy selection and "
             "prune-matches-plan only; self-declared source "
@@ -176,6 +177,12 @@ def _plan_claim_findings(plan):
         inconsistent.append("plan_live_allowed_claimed")
     if plan.get("promotion_authorized") is not False:
         inconsistent.append("plan_promotion_claimed")
+    if plan.get("claim_scope") != \
+            "consistency_only_not_capture_authenticity":
+        inconsistent.append("plan_claim_scope_mismatch")
+    if plan.get("capture_authenticity_proven") is not False:
+        inconsistent.append(
+            "plan_capture_authenticity_claimed")
     body = {k: v for k, v in plan.items() if k != "plan_hash"}
     try:
         claimed_hash_ok = isinstance(plan.get("plan_hash"), str) \
@@ -612,7 +619,8 @@ def audit_retention(plan, before_bundles, current_bundles, *,
         "findings": sorted(set(inconsistent + blocked)),
         "inconsistent_findings": inconsistent,
         "blocked_findings": blocked,
-        "owed": sorted(set(owed)),
+        "owed": sorted(set(owed)
+                       | {"capture_authenticity_owed"}),
         "deleted": False,
         "execution": {
             "deleted": False,
@@ -624,6 +632,9 @@ def audit_retention(plan, before_bundles, current_bundles, *,
                 if phase in ("not_executed",
                              "partially_executed") else None),
         },
+        "claim_scope":
+            "consistency_only_not_capture_authenticity",
+        "capture_authenticity_proven": False,
         "honesty_bound": _HONESTY,
         "live_allowed": False,
         "promotion_authorized": False,
@@ -675,6 +686,12 @@ def verify_retention_audit(receipt, plan, before_bundles,
         inconsistent.append("receipt_live_allowed_claimed")
     if receipt.get("promotion_authorized") is not False:
         inconsistent.append("receipt_promotion_claimed")
+    if receipt.get("claim_scope") != \
+            "consistency_only_not_capture_authenticity":
+        inconsistent.append("receipt_claim_scope_mismatch")
+    if receipt.get("capture_authenticity_proven") is not False:
+        inconsistent.append(
+            "receipt_capture_authenticity_claimed")
     body = {k: v for k, v in receipt.items()
             if k != "audit_hash"}
     try:
@@ -760,7 +777,11 @@ def verify_retention_audit(receipt, plan, before_bundles,
         "findings": sorted(set(inconsistent + blocked)),
         "inconsistent_findings": inconsistent,
         "blocked_findings": blocked,
+        "owed": ["capture_authenticity_owed"],
         "deleted": False,
+        "claim_scope":
+            "consistency_only_not_capture_authenticity",
+        "capture_authenticity_proven": False,
         "honesty_bound": _HONESTY,
         "live_allowed": False,
         "promotion_authorized": False,

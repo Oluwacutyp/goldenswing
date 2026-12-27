@@ -187,6 +187,10 @@ def test_demo_then_real_archive_complete_and_expired_named():
     assert verdict["index"]["ok"] is True
     assert verdict["live_allowed"] is False
     assert verdict["promotion_authorized"] is False
+    assert verdict["claim_scope"] == \
+        "consistency_only_not_capture_authenticity"
+    assert verdict["capture_authenticity_proven"] is False
+    assert "capture_authenticity_owed" in verdict["owed"]
 
 
 def test_real_before_or_without_demo_blocks_named():

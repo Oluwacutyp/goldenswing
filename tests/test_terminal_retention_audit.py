@@ -233,6 +233,10 @@ def test_executed_exact_complete_rebuild_and_chronology():
     assert receipt["observed_pruned_bundle_hashes"] == [candidate]
     assert receipt["added_bundle_hashes"] == []
     assert receipt["counts"]["candidates_remaining"] == 0
+    assert receipt["claim_scope"] == \
+        "consistency_only_not_capture_authenticity"
+    assert receipt["capture_authenticity_proven"] is False
+    assert "capture_authenticity_owed" in receipt["owed"]
     assert receipt["index"]["rebuild_verified"] is True
     assert receipt["index"]["rebuild_created_after_plan"] is True
     assert receipt["chronology"]["preserved_post_prune"] is True

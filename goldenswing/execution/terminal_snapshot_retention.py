@@ -79,8 +79,9 @@ _PLAN_KEYS = {
     "bundle_count", "counts", "entries", "index",
     "archive_audit", "after_prune", "findings",
     "inconsistent_findings", "blocked_findings", "owed",
-    "deleted", "execution", "honesty_bound", "live_allowed",
-    "promotion_authorized", "plan_hash"}
+    "deleted", "execution", "claim_scope",
+    "capture_authenticity_proven", "honesty_bound",
+    "live_allowed", "promotion_authorized", "plan_hash"}
 _ENVIRONMENTS = ("demo", "contest", "real")
 _PROOF_LEVELS = ("live_terminal", "rehearsal", "blocked")
 _HONESTY = ("Consistency at capture, chronology, continuity, "
@@ -484,7 +485,8 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
         "findings": sorted(set(inconsistent + blocked)),
         "inconsistent_findings": inconsistent,
         "blocked_findings": blocked,
-        "owed": sorted(set(owed)),
+        "owed": sorted(set(owed)
+                       | {"capture_authenticity_owed"}),
         "deleted": False,
         "execution": {
             "deleted": False,
@@ -494,6 +496,9 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
                 "owner_deletes_named_candidate_bundles_personally"
                 "_then_rebuilds_index" if candidates else None,
         },
+        "claim_scope":
+            "consistency_only_not_capture_authenticity",
+        "capture_authenticity_proven": False,
         "honesty_bound": _HONESTY,
         "live_allowed": False,
         "promotion_authorized": False,
@@ -540,6 +545,12 @@ def verify_retention_plan(plan, bundles, *, index=None, now=None,
         inconsistent.append("plan_live_allowed_claimed")
     if plan.get("promotion_authorized") is not False:
         inconsistent.append("plan_promotion_claimed")
+    if plan.get("claim_scope") != \
+            "consistency_only_not_capture_authenticity":
+        inconsistent.append("plan_claim_scope_mismatch")
+    if plan.get("capture_authenticity_proven") is not False:
+        inconsistent.append(
+            "plan_capture_authenticity_claimed")
     body = {k: v for k, v in plan.items() if k != "plan_hash"}
     try:
         claimed_hash_ok = isinstance(plan.get("plan_hash"), str) \
@@ -625,7 +636,11 @@ def verify_retention_plan(plan, bundles, *, index=None, now=None,
         "findings": sorted(set(inconsistent + blocked)),
         "inconsistent_findings": inconsistent,
         "blocked_findings": blocked,
+        "owed": ["capture_authenticity_owed"],
         "deleted": False,
+        "claim_scope":
+            "consistency_only_not_capture_authenticity",
+        "capture_authenticity_proven": False,
         "honesty_bound": _HONESTY,
         "live_allowed": False,
         "promotion_authorized": False,

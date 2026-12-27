@@ -38,6 +38,7 @@ import numpy as np
 import pandas as pd
 
 from .fresh_pipeline import (
+    _provenance_state,
     BLOCK_BARS,
     FRESH_START,
     HORIZON,
@@ -217,14 +218,25 @@ def causal_audit(frames: dict) -> dict:
 
 
 def remeasure(frames: dict, sources: list[dict] | None = None,
-              *, now=None) -> dict:
+              *, now=None, provenance=None) -> dict:
     """Run the fresh gate on ``frames`` and return the artifact.
 
     Never promotes: ``live_allowed`` is the gate verdict AND a
-    passing causal audit AND at least one complete fresh block.
+    passing causal audit AND at least one complete fresh block
+    AND verified provenance whose source hashes match the
+    stated sources. Absent/empty/unverified sources are
+    fixture_or_unverified: labelled, live blocked.
     """
+    prov = _provenance_state(provenance)
+    stated = [s.get("sha256") for s in sources or []
+              if isinstance(s, dict)]
+    if prov["verified"] and (
+            not stated
+            or sorted(stated) != sorted(prov["sources_sha256"])):
+        provenance = None
     audit = causal_audit(frames)
-    result = evaluate_frames(frames, now=now)
+    result = evaluate_frames(frames, now=now,
+                             provenance=provenance)
     X = build_mtf_frame(frames)
     blocks = int(result["blocks_evaluated"])
     variants = {}
@@ -264,6 +276,7 @@ def remeasure(frames: dict, sources: list[dict] | None = None,
         "selection_rule": "first predeclared variant passing all "
                           "gates; never best score, never flipped",
         "sources": sources or [],
+        "provenance": result["provenance"],
         "frames_used": used,
         "frames_missing_from_full_stack": [
             tf for tf in MTF_TFS if tf not in used],
@@ -279,11 +292,14 @@ def remeasure(frames: dict, sources: list[dict] | None = None,
         "status": status,
         "causal_audit": audit,
         "evidence_level": (
-            "repo-data causal audit + fresh block count; not a "
-            "gate measurement until complete fresh blocks exist"
-            if blocks == 0 else
-            "prequential fresh-window gate measurement on the "
-            "frames named above"),
+            ("" if result["provenance"]["verified"] else
+             "fixture_or_unverified: ")
+            + ("repo-data causal audit + fresh block count; "
+               "not a gate measurement until complete fresh "
+               "blocks exist"
+               if blocks == 0 else
+               "prequential fresh-window gate measurement on "
+               "the frames named above")),
         "limits": [
             "Unmeasured gate values are null, never invented.",
             "Zero complete fresh blocks measures nothing; the "
@@ -293,5 +309,8 @@ def remeasure(frames: dict, sources: list[dict] | None = None,
             "measurement.",
             "Absent spread stays unknown and refuses at the "
             "friction gate; it is never read as zero friction.",
+            "Absent, empty or unverified provenance is "
+            "fixture_or_unverified and forces live_allowed "
+            "false; only verified provenance may pass.",
         ],
     }

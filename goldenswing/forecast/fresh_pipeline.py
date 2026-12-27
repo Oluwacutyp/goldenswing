@@ -38,7 +38,10 @@ exists, and frozen in code:
   cumulative verdict passes all four gates goes live.
   Picking the best-scoring variant after seeing the numbers
   would be selection on the test set; order is the rule.
-- No shadow: live_allowed is True only on that honest PASS.
+- No shadow: live_allowed is True only on that honest PASS
+  AND verified provenance (mt5_live / mt5_export_verified
+  with source hashes). Absent/empty/unverified provenance is
+  fixture_or_unverified: measurement only, live blocked.
   Until then the evidence vote stays blocked (see
   execution/forecast_evidence.forecast_block's fresh_gate).
   Flipping an anti-predictive signal is tuning to the fresh
@@ -80,6 +83,61 @@ VARIANTS = (
     {"name": "vol_matched", "match": ("vol",)},
     {"name": "trend_vol_matched", "match": ("trend", "vol")},
 )
+
+PROVENANCE_VERIFIED_KINDS = ("mt5_live", "mt5_export_verified")
+_HEX64 = _re16.compile(r"^[0-9a-f]{64}$")
+
+
+def _provenance_state(provenance) -> dict:
+    """Closed provenance label for a verdict.
+
+    Only an explicit verified attestation -- kind
+    mt5_live/mt5_export_verified, verified=True, non-empty
+    sources each carrying a SHA-256 -- counts as verified.
+    Anything else (absent, empty, fixture, hashless) is
+    fixture_or_unverified and can never go live: a synthetic
+    passing tape is a measurement, not a promotion.
+    """
+    unverified = {"verified": False,
+                  "kind": "fixture_or_unverified",
+                  "label": "fixture_or_unverified",
+                  "source_count": 0, "sources_sha256": []}
+    if type(provenance) is not dict \
+            or set(provenance) != {"verified", "kind", "sources"} \
+            or provenance.get("verified") is not True \
+            or provenance.get("kind") \
+            not in PROVENANCE_VERIFIED_KINDS:
+        return unverified
+    sources = provenance.get("sources")
+    if type(sources) is not list or not sources:
+        return unverified
+    hashes = []
+    for entry in sources:
+        if type(entry) is not dict \
+                or type(entry.get("sha256")) is not str \
+                or not _HEX64.match(entry["sha256"]):
+            return unverified
+        hashes.append(entry["sha256"])
+    return {"verified": True, "kind": provenance["kind"],
+            "label": "verified",
+            "source_count": len(hashes),
+            "sources_sha256": hashes}
+
+
+def _provenance_verified_state(state) -> bool:
+    """Persisted provenance label is a verified one, exact."""
+    if type(state) is not dict or set(state) != {
+            "verified", "kind", "label", "source_count",
+            "sources_sha256"}:
+        return False
+    hashes = state.get("sources_sha256")
+    return state.get("verified") is True \
+        and state.get("kind") in PROVENANCE_VERIFIED_KINDS \
+        and state.get("label") == "verified" \
+        and type(hashes) is list and bool(hashes) \
+        and state.get("source_count") == len(hashes) \
+        and all(type(h) is str and _HEX64.match(h)
+                for h in hashes)
 
 
 
@@ -2206,6 +2264,13 @@ def _payload_clean(state) -> bool:
         "blockers": {"out_of_sample", "calibration",
                      "friction", "stability",
                      "cross_field", "system"},
+        "kind": {"mt5_live", "mt5_export_verified",
+                 "fixture_or_unverified"},
+        "label": {"verified", "fixture_or_unverified"},
+        "evidence_level": {
+            "verified_provenance",
+            "fixture_or_unverified: measurement only, "
+            "live blocked"},
     }
     # Producer PASS and FAIL sentence shapes (blocked
     # variants in an honest payload carry FAIL details);
@@ -2249,6 +2314,7 @@ def _payload_clean(state) -> bool:
     )
 
     count_keys = {
+        "source_count",
         "block_bars", "blocks_evaluated", "fresh_rows_graded",
         "trigger_blocks", "n_scored", "abstained",
         "fit_failures", "fired", "fired_up", "fired_dn",
@@ -2269,7 +2335,10 @@ def _payload_clean(state) -> bool:
         "root": {"fresh_start", "block_bars",
                  "blocks_evaluated", "fresh_rows_graded",
                  "trigger_blocks", "variants", "live_variant",
-                 "live_allowed", "status"},
+                 "live_allowed", "status", "provenance",
+                 "evidence_level"},
+        "provenance": {"verified", "kind", "label",
+                       "source_count", "sources_sha256"},
         "variants": {spec["name"] for spec in VARIANTS},
         "entry": {"n_scored", "abstained", "fit_failures",
                   "auc_up", "auc_dn", "ece_up", "ece_dn",
@@ -2293,6 +2362,8 @@ def _payload_clean(state) -> bool:
     }
 
     def child_context(context, key):
+        if context == "root" and key == "provenance":
+            return "provenance"
         if context == "root" and key == "variants":
             return "variants"
         if context == "variants":
@@ -2343,9 +2414,14 @@ def _payload_clean(state) -> bool:
                 return all(type(v) is dict
                            and walk(v, key, depth + 1, "chunk")
                            for v in value)
+            if key == "sources_sha256":
+                return bool(value) and all(
+                    type(v) is str
+                    and _re.fullmatch(r"[0-9a-f]{64}", v)
+                    for v in value)
             return False
         if type(value) is bool:
-            return key == "live_allowed"
+            return key in ("live_allowed", "verified")
         if value is None:
             return True
         if type(value) in (int, float) or (
@@ -2412,6 +2488,8 @@ def fresh_gate_live(state) -> bool:
             or state.get("live_allowed") is not True \
             or type(state.get("status")) is not str \
             or state.get("status") != "live" \
+            or not _provenance_verified_state(
+                state.get("provenance")) \
             or not _payload_clean(state):
         return False
     variant = state.get("live_variant")
@@ -2845,7 +2923,8 @@ def _exact_prob_array(values):
 def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
                    regimes=None, fit_predict=None,
                    fresh_start=FRESH_START,
-                   block_bars=BLOCK_BARS) -> dict:
+                   block_bars=BLOCK_BARS,
+                   provenance=None) -> dict:
     """Prequential cumulative verdict over complete fresh
     blocks. ``fit_predict(Xv, y_up, y_dn, train_mask, rows)``
     returns (p_up, p_dn, p_up_calibrated) for ``rows``."""
@@ -3041,7 +3120,11 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
             and block_bars == BLOCK_BARS
     except Exception:  # noqa: BLE001 — junk start is not fresh
         predeclared = False
-    live_variant = select_live(variants) if predeclared else None
+    prov = _provenance_state(provenance)
+    # Provenance gate: gate arithmetic on fixture/unverified
+    # tape is a measurement, never a live promotion.
+    live_variant = select_live(variants) \
+        if predeclared and prov["verified"] else None
     return {
         "fresh_start": str(fresh_start),
         "block_bars": block_bars,
@@ -3051,6 +3134,11 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
         "live_variant": live_variant,
         "live_allowed": live_variant is not None,
         "status": "live" if live_variant else "blocked",
+        "provenance": prov,
+        "evidence_level": (
+            "verified_provenance" if prov["verified"] else
+            "fixture_or_unverified: measurement only, "
+            "live blocked"),
     }
 
 
@@ -3140,7 +3228,8 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
 # ------------------------------------------------------------ frames
 
 @_pinned16
-def evaluate_frames(frames: dict, now=None) -> dict:
+def evaluate_frames(frames: dict, now=None,
+                    provenance=None) -> dict:
     """Live adapter: stack frames -> MTF frame + labels +
     regimes -> cumulative fresh verdict. Same frame/label
     convention as scripts/forecast_fresh_gate.py.
@@ -3234,7 +3323,8 @@ def evaluate_frames(frames: dict, now=None) -> dict:
         h1_close["close"].reindex(X.index),
         atr.reindex(X.index))
     return evaluate_fresh(X, y_up, y_dn, atr_row, spread_row,
-                          regimes=regimes)
+                          regimes=regimes,
+                          provenance=provenance)
 
 
 def fresh_block_count(h1_index, now=None) -> int:

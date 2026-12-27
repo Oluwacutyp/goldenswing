@@ -85,7 +85,7 @@ _SELECTION_RULE = ("first predeclared variant passing all "
 _REMEASURE_KEYS = {
     "artifact", "gate_set_version", "fresh_start",
     "block_bars", "horizon", "threshold", "variant_order",
-    "selection_rule", "sources", "frames_used",
+    "selection_rule", "sources", "provenance", "frames_used",
     "frames_missing_from_full_stack", "feature_rows",
     "feature_columns", "feature_span", "blocks_evaluated",
     "fresh_rows_graded", "variants", "live_variant",
@@ -151,6 +151,9 @@ _LIMITS = [
     "measurement.",
     "Absent spread stays unknown and refuses at the "
     "friction gate; it is never read as zero friction.",
+    "Absent, empty or unverified provenance is "
+    "fixture_or_unverified and forces live_allowed "
+    "false; only verified provenance may pass.",
 ]
 
 
@@ -738,7 +741,8 @@ def _variant_gate_state(name, entry, findings, graded=None):
 
 
 def verify_remeasure_artifact(artifact: dict, frames=None,
-                              sources=None) -> dict:
+                              sources=None,
+                              provenance=None) -> dict:
     """Consistency + optional exact recomputation check.
 
     Findings name every load-bearing inconsistency. A live
@@ -824,9 +828,31 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
     if artifact.get("limits") != _LIMITS:
         findings.append(
             "limits are not the producer limits")
+    prov = artifact.get("provenance")
+    prov_verified = isinstance(prov, dict) \
+        and prov.get("verified") is True \
+        and prov.get("kind") in ("mt5_live",
+                                 "mt5_export_verified") \
+        and prov.get("label") == "verified" \
+        and isinstance(prov.get("sources_sha256"), list) \
+        and bool(prov["sources_sha256"]) \
+        and prov.get("source_count") \
+        == len(prov["sources_sha256"])
+    if not isinstance(prov, dict) or set(prov) != {
+            "verified", "kind", "label", "source_count",
+            "sources_sha256"} or (
+            not prov_verified and prov != {
+                "verified": False,
+                "kind": "fixture_or_unverified",
+                "label": "fixture_or_unverified",
+                "source_count": 0, "sources_sha256": []}):
+        findings.append(
+            "provenance is not the producer provenance label")
     if blocks is not None:
-        want_evidence = _EVIDENCE_ZERO_BLOCKS \
-            if blocks == 0 else _EVIDENCE_BLOCKS
+        want_evidence = (
+            "" if prov_verified else "fixture_or_unverified: ") \
+            + (_EVIDENCE_ZERO_BLOCKS
+               if blocks == 0 else _EVIDENCE_BLOCKS)
         if artifact.get("evidence_level") != want_evidence:
             findings.append(
                 "evidence_level is not the producer "
@@ -973,14 +999,18 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
             "live" if live is True else
             "blocked_causal_audit"
             if causal_status != "pass" else "blocked")
+        if live is True and not prov_verified:
+            findings.append(
+                "live claim without verified provenance; "
+                "fixture_or_unverified forces blocked")
         if status in _REMEASURE_STATUSES and \
                 status != expected_status:
             findings.append(
                 f"status {status!r} inconsistent with "
                 f"blocks/live/causal state; expected "
                 f"{expected_status!r}")
-        if passing and causal_status == "pass" and \
-                live is not True:
+        if passing and causal_status == "pass" \
+                and prov_verified and live is not True:
             findings.append(
                 "a variant clears every gate and the causal "
                 "audit passes, but the artifact does not "
@@ -1012,7 +1042,10 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
     recomputed = None
     if frames is not None:
         from .remeasure import remeasure
-        fresh = remeasure(frames, sources)
+        fresh = remeasure(frames, sources,
+                          provenance=provenance) \
+            if provenance is not None else \
+            remeasure(frames, sources)
         recomputed = _safe_hash(fresh, findings,
                                 "recomputed artifact")
         # Exact means every key: fresh_start, threshold,

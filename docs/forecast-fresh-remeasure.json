@@ -17,6 +17,7 @@
       "timeframe": "H1",
       "path": "data/OANDA_XAU_USD_H1_20241001_20261012.csv",
       "sha256": "d8a0f77345c5029dffb1f30afa835789b40f8659ee53f18893ec3903cbe9d570",
+      "bytes": 786864,
       "rows": 11987,
       "start": "2024-10-01 00:00:00+00:00",
       "end": "2026-10-11 23:00:00+00:00"
@@ -25,6 +26,7 @@
       "timeframe": "M15",
       "path": "data/OANDA_XAU_USD_M15_20241001_20261012.csv",
       "sha256": "cc15a7579938866cc4c80cc6b80080e54ac75a87a357567fced4c4cb7f7e6510",
+      "bytes": 3112714,
       "rows": 47923,
       "start": "2024-10-01 00:00:00+00:00",
       "end": "2026-10-11 23:45:00+00:00"
@@ -33,11 +35,19 @@
       "timeframe": "M5",
       "path": "data/OANDA_XAU_USD_M5_20260401_20261012.csv",
       "sha256": "2db7b60b14a583a0591624fe18b62bc44a0a8d1b2138dd69aed13293fe57bc32",
+      "bytes": 2435097,
       "rows": 37656,
       "start": "2026-04-01 00:00:00+00:00",
       "end": "2026-10-11 23:55:00+00:00"
     }
   ],
+  "provenance": {
+    "verified": false,
+    "kind": "fixture_or_unverified",
+    "label": "fixture_or_unverified",
+    "source_count": 0,
+    "sources_sha256": []
+  },
   "frames_used": [
     "M5",
     "M15",
@@ -170,11 +180,12 @@
     "regime_labels_unchanged": true,
     "method": "scale every bar opening after the cut by 1.05; past feature rows and regime labels must be identical"
   },
-  "evidence_level": "repo-data causal audit + fresh block count; not a gate measurement until complete fresh blocks exist",
+  "evidence_level": "fixture_or_unverified: repo-data causal audit + fresh block count; not a gate measurement until complete fresh blocks exist",
   "limits": [
     "Unmeasured gate values are null, never invented.",
     "Zero complete fresh blocks measures nothing; the forecast stays blocked.",
     "Frames missing from the full MTF stack are named; a partial-stack verdict is not the live-stack measurement.",
-    "Absent spread stays unknown and refuses at the friction gate; it is never read as zero friction."
+    "Absent spread stays unknown and refuses at the friction gate; it is never read as zero friction.",
+    "Absent, empty or unverified provenance is fixture_or_unverified and forces live_allowed false; only verified provenance may pass."
   ]
 }

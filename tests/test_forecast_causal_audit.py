@@ -262,6 +262,10 @@ def _consistent_live():
     artifact["evidence_level"] = (
         "prequential fresh-window gate measurement on the "
         "frames named above")
+    artifact["provenance"] = {
+        "verified": True, "kind": "mt5_export_verified",
+        "label": "verified", "source_count": 1,
+        "sources_sha256": ["a" * 64]}
     artifact["status"] = "live"
     artifact["live_allowed"] = True
     artifact["live_variant"] = "expanding_all"

@@ -60,10 +60,16 @@ def test_prequential_train_never_sees_block_or_its_labels():
         assert train_max + 24 < block_min  # horizon purge
 
 
+VERIFIED_PROVENANCE = {
+    "verified": True, "kind": "mt5_export_verified",
+    "sources": [{"sha256": "a" * 64}]}
+
+
 def test_honest_pass_selects_first_predeclared_variant():
     X, y_up, y_dn, atr, spread = _frame()
     out = evaluate_fresh(X, y_up, y_dn, atr, spread,
-                         fit_predict=_perfect_fit)
+                         fit_predict=_perfect_fit,
+                         provenance=VERIFIED_PROVENANCE)
     assert out["live_allowed"] is True
     assert out["live_variant"] == VARIANTS[0]["name"]
     assert out["fresh_start"] == str(FRESH_START)
@@ -151,10 +157,37 @@ def test_vote_blocked_until_fresh_gate_passes():
     assert b["fresh_gate"] == "blocked"
     X, y_up, y_dn, atr, spread = _frame()
     honest = evaluate_fresh(X, y_up, y_dn, atr, spread,
-                            fit_predict=_perfect_fit)
+                            fit_predict=_perfect_fit,
+                            provenance=VERIFIED_PROVENANCE)
     assert honest["live_allowed"] is True
     b = forecast_block(ranks=hot, direction=1, horizon=24,
                        fresh=True, book_view=_trusted_book(),
                        fresh_gate=honest)
     assert b["weighed"] is True
     assert b["fresh_gate"] == "live"
+
+
+def test_synthetic_passing_tape_without_provenance_stays_blocked():
+    # Regression: a synthetic tape clearing every gate is a
+    # measurement, never live, without verified provenance.
+    from goldenswing.forecast.fresh_pipeline import (
+        fresh_gate_live)
+    X, y_up, y_dn, atr, spread = _frame()
+    for provenance in (None, {}, {"verified": True,
+                                  "kind": "mt5_live",
+                                  "sources": []},
+                       {"verified": False,
+                        "kind": "mt5_export_verified",
+                        "sources": [{"sha256": "a" * 64}]}):
+        out = evaluate_fresh(X, y_up, y_dn, atr, spread,
+                             fit_predict=_perfect_fit,
+                             provenance=provenance)
+        assert out["variants"]["expanding_all"]["verdict"][
+            "live_allowed"] is True  # gate arithmetic passes
+        assert out["live_allowed"] is False
+        assert out["live_variant"] is None
+        assert out["status"] == "blocked"
+        assert out["provenance"]["label"] == \
+            "fixture_or_unverified"
+        assert "fixture_or_unverified" in out["evidence_level"]
+        assert fresh_gate_live(out) is False

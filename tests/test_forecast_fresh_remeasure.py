@@ -74,7 +74,12 @@ def test_remeasure_reproduces_committed_artifact():
     frames, sources = rm.load_repo_frames(ROOT)
     fresh = rm.remeasure(frames, sources)
     committed = _artifact()
+    assert fresh["provenance"]["label"] == \
+        "fixture_or_unverified"
+    assert fresh["evidence_level"].startswith(
+        "fixture_or_unverified: ")
     for key in ("status", "blocks_evaluated", "live_allowed",
+                "provenance", "evidence_level", "limits",
                 "frames_used", "frames_missing_from_full_stack",
                 "feature_rows", "feature_span", "variants",
                 "causal_audit"):
