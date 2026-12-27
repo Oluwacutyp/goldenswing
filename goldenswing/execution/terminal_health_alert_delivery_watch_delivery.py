@@ -225,6 +225,12 @@ def _upstream_key_blocked(upstream, identity_key):
     Keyless upstream is named by caller as warning/owed,
     never silently upgraded.
     """
+    if isinstance(upstream, dict) \
+            and "identity_key_id" not in upstream \
+            and "identity_key_present" in upstream:
+        # Legacy upstream receipt: named blocked, never
+        # silently upgraded to the current generation.
+        return ["receipt_legacy_identity_key_id_unbound"]
     upstream_id = upstream.get("identity_key_id") \
         if isinstance(upstream, dict) else None
     if not _key_id_shape_ok(upstream_id) \
@@ -302,16 +308,20 @@ def _watch_summary(watch_receipt, now):
     scan: list[str] = []
     _scan_index(watch_receipt, "watch", 0, [0], scan)
     inconsistent += _collapse_scan(scan, "watch")
-    if set(watch_receipt) != _WATCH_KEYS:
+    _legacy_upstream = set(watch_receipt) == \
+        _WATCH_KEYS - {"identity_key_id"}
+    if set(watch_receipt) != _WATCH_KEYS \
+            and not _legacy_upstream:
         inconsistent.append("watch_receipt_keys_mismatch")
-    if not isinstance(
+    if (not isinstance(
             watch_receipt.get("identity_key_present"), bool) \
             or not _key_id_shape_ok(
             watch_receipt.get("identity_key_id")) \
             or (watch_receipt.get(
                 "identity_key_present") is True) \
             != (watch_receipt.get(
-                "identity_key_id") is not None):
+                "identity_key_id") is not None)) \
+            and not _legacy_upstream:
         inconsistent.append(
             "watch_receipt_identity_key_binding_incoherent")
     if watch_receipt.get("schema") != WATCH_SCHEMA:
@@ -431,7 +441,8 @@ def _watch_summary(watch_receipt, now):
         summary["watch_hash"] = declared
     if not _is_digest(declared) or declared != _hash(body):
         inconsistent.append("watch_hash_mismatch")
-    summary["hash_verified"] = not inconsistent
+    summary["hash_verified"] = not inconsistent \
+        and not _legacy_upstream
     return sorted(set(inconsistent)), summary
 
 
@@ -561,7 +572,13 @@ def _prior_summaries(prior_receipts, dedupe_key, now):
         scan: list[str] = []
         _scan_index(receipt, label, 0, [0], scan)
         findings += _collapse_scan(scan, label)
-        if set(receipt) != _RECEIPT_KEYS:
+        if set(receipt) == _RECEIPT_KEYS - {
+                "identity_key_id"}:
+            # Legacy prior never suppresses via cooldown.
+            findings.append(
+                f"{label}_receipt_legacy_"
+                "identity_key_id_unbound")
+        elif set(receipt) != _RECEIPT_KEYS:
             findings.append(f"{label}_receipt_keys_mismatch")
         if receipt.get("schema") != SCHEMA:
             findings.append(f"{label}_receipt_schema_mismatch")
@@ -1150,7 +1167,12 @@ def deliver_health_alert_delivery_watch(
         raise ValueError("authorize_must_be_strict_bool")
     policy = normalize_watch_delivery_policy(policy)
     watch_findings, summary = _watch_summary(watch_receipt, now)
+    # Legacy / key-owed / generation-mismatched watch
+    # never reaches the sender: audit-after-send does
+    # not un-send.
     required = not watch_findings and \
+        not _upstream_key_blocked(
+            watch_receipt, identity_key) and \
         summary["recommended_action"] in _REQUIRED_ACTIONS
     watched_at = _parse_time(summary["watched_at"])
     stale = required and watched_at is not None and \
@@ -1254,12 +1276,20 @@ def verify_health_alert_delivery_watch_delivery(
     scan: list[str] = []
     _scan_index(receipt, "receipt", 0, [0], scan)
     inconsistent += _collapse_scan(scan, "receipt")
-    if set(receipt) != _RECEIPT_KEYS:
+    # Legacy stored receipt decision: exact pre-key_id
+    # key set verifies as named blocked (recapture owed),
+    # never complete and never tamper-class. A new receipt
+    # stripped of identity_key_id and rehashed is
+    # indistinguishable, so it lands in the same blocked
+    # class -- legacy acceptance can never launder.
+    _legacy_receipt = set(receipt) == _RECEIPT_KEYS - {
+        "identity_key_id"}
+    if set(receipt) != _RECEIPT_KEYS and not _legacy_receipt:
         inconsistent.append("receipt_keys_mismatch")
-    if not isinstance(receipt.get("identity_key_present"), bool) \
+    if (not isinstance(receipt.get("identity_key_present"), bool) \
             or not _key_id_shape_ok(receipt.get("identity_key_id")) \
             or (receipt.get("identity_key_present") is True) \
-            != (receipt.get("identity_key_id") is not None):
+            != (receipt.get("identity_key_id") is not None)) and not _legacy_receipt:
         inconsistent.append(
             "receipt_identity_key_binding_incoherent")
     if receipt.get("schema") != SCHEMA:
@@ -1354,6 +1384,8 @@ def verify_health_alert_delivery_watch_delivery(
         except (ValueError, OverflowError, RecursionError, MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid")
     blocked: list[str] = []
+    if _legacy_receipt:
+        blocked.append("receipt_legacy_identity_key_id_unbound")
     _key_blocked = recomputed is not None and (
         (receipt.get("identity_key_id") is not None
          and recomputed.get("identity_key_id") is None)
@@ -1365,6 +1397,10 @@ def verify_health_alert_delivery_watch_delivery(
         for key in sorted(_RECEIPT_KEYS
                           - {"watch_delivery_hash"}):
             if receipt.get(key) != recomputed[key]:
+                if key == "identity_key_id" \
+                        and _legacy_receipt:
+                    blocked.append("receipt_legacy_identity_key_id_unbound")
+                    continue
                 if key == "identity_key_present" \
                         and receipt.get(key) is True \
                         and recomputed[key] is False:

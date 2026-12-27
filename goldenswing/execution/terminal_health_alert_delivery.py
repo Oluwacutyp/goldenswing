@@ -189,6 +189,7 @@ ROTATION_FINDING_CLASSES = (
      "archive_identity_key_required"),
     ("receipt_identity_key_owed",
      "receipt_identity_key_owed"),
+    ("receipt_legacy_identity_key_id_unbound", "receipt_legacy_identity_key_id_unbound"),
     ("receipt_identity_key_generation_mismatch",
      "receipt_identity_key_generation_mismatch"),
     ("receipt_identity_key_binding_incoherent",
@@ -1010,16 +1011,24 @@ def verify_health_alert_delivery(
     _scan_index(receipt, "receipt", 0, [0], scan)
     inconsistent += [f.replace("index", "receipt", 1)
                      for f in scan]
-    if set(receipt) != _RECEIPT_KEYS:
+    # Legacy stored receipt decision: exact pre-key_id
+    # key set verifies as named blocked (recapture owed),
+    # never complete and never tamper-class. A new receipt
+    # stripped of identity_key_id and rehashed is
+    # indistinguishable, so it lands in the same blocked
+    # class -- legacy acceptance can never launder.
+    _legacy_receipt = set(receipt) == _RECEIPT_KEYS - {
+        "identity_key_id"}
+    if set(receipt) != _RECEIPT_KEYS and not _legacy_receipt:
         inconsistent.append("receipt_keys_mismatch")
-    if not isinstance(receipt.get("identity_key_present"), bool) \
+    if (not isinstance(receipt.get("identity_key_present"), bool) \
             or not (receipt.get("identity_key_id") is None
                     or (isinstance(
                         receipt.get("identity_key_id"), str)
                         and _KEY_ID_RE.match(
                             receipt["identity_key_id"]))) \
             or (receipt.get("identity_key_present") is True) \
-            != (receipt.get("identity_key_id") is not None):
+            != (receipt.get("identity_key_id") is not None)) and not _legacy_receipt:
         inconsistent.append(
             "receipt_identity_key_binding_incoherent")
     if receipt.get("schema") != SCHEMA:
@@ -1101,6 +1110,8 @@ def verify_health_alert_delivery(
         except (ValueError, OverflowError, RecursionError, MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid")
     blocked: list[str] = []
+    if _legacy_receipt:
+        blocked.append("receipt_legacy_identity_key_id_unbound")
     _key_blocked = recomputed is not None and (
         (receipt.get("identity_key_id") is not None
          and recomputed.get("identity_key_id") is None)
@@ -1112,6 +1123,10 @@ def verify_health_alert_delivery(
         for key in sorted(_RECEIPT_KEYS
                           - {"delivery_audit_hash"}):
             if receipt.get(key) != recomputed[key]:
+                if key == "identity_key_id" \
+                        and _legacy_receipt:
+                    blocked.append("receipt_legacy_identity_key_id_unbound")
+                    continue
                 if key == "identity_key_present" \
                         and receipt.get(key) is True \
                         and recomputed[key] is False:

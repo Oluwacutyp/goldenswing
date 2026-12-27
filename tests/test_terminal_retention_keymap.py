@@ -1100,3 +1100,215 @@ def test_cross_layer_generation_and_v1_vocab():
     assert "receipt_identity_key_generation_mismatch" in \
         wd_old["blocked_findings"], wd_old
     assert wd_old["live_allowed"] is False
+
+
+def _legacy(receipt, hash_key):
+    legacy = copy.deepcopy(receipt)
+    legacy.pop("identity_key_id")
+    legacy[hash_key] = _hash({
+        k: v for k, v in legacy.items() if k != hash_key})
+    return legacy
+
+
+def _cascade_receipts():
+    from goldenswing.execution.terminal_health import (
+        score_terminal_health)
+    from goldenswing.execution.terminal_health_alert import (
+        evaluate_health_alert)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery import (
+            audit_health_alert_delivery)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch import (
+            watch_health_alert_delivery)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch_delivery import (
+            audit_health_alert_delivery_watch_delivery)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch_delivery_watch \
+        import watch_health_alert_delivery_watch_delivery
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch_delivery_watch_delivery \
+        import (
+            audit_health_alert_delivery_watch_delivery_watch_delivery)
+    bundles = _single_gen_archive()
+    at = NOW + timedelta(hours=3)
+    index = build_archive_index(
+        bundles, created_at=at, identity_key=NEW)
+    health = score_terminal_health(
+        bundles, index=index, now=at, identity_key=NEW)
+    alert = evaluate_health_alert(
+        [health], bundles, index=index, now=at,
+        identity_key=NEW)
+    delivery = audit_health_alert_delivery(
+        alert, [health], bundles, index=index, now=at,
+        identity_key=NEW)
+    watch = watch_health_alert_delivery(
+        delivery, None, now=at, identity_key=NEW)
+    wd = audit_health_alert_delivery_watch_delivery(
+        watch, [], [], [], authorize=False, now=at,
+        identity_key=NEW)
+    wdw = watch_health_alert_delivery_watch_delivery(
+        wd, None, now=at, identity_key=NEW)
+    wdwd = \
+        audit_health_alert_delivery_watch_delivery_watch_delivery(
+            wdw, [], [], [], authorize=False, now=at,
+            identity_key=NEW)
+    return at, bundles, index, health, alert, delivery, \
+        watch, wd, wdw, wdwd
+
+
+def test_legacy_receipt_verify_blocked_not_tamper():
+    # Decision: exact pre-key_id receipt (or stripped +
+    # rehashed new receipt -- indistinguishable) verifies
+    # blocked by name at every cascade layer, never
+    # complete, never inconsistent/tamper for legacy alone.
+    from goldenswing.execution.\
+        terminal_health_alert_delivery import (
+            verify_health_alert_delivery)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch import (
+            verify_health_alert_delivery_watch)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch_delivery import (
+            verify_health_alert_delivery_watch_delivery)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch_delivery_watch \
+        import verify_health_alert_delivery_watch_delivery_watch
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch_delivery_watch_delivery \
+        import (
+            verify_health_alert_delivery_watch_delivery_watch_delivery)
+    (at, bundles, index, health, alert, delivery, watch,
+     wd, wdw, wdwd) = _cascade_receipts()
+    legacy = "receipt_legacy_identity_key_id_unbound"
+    verdicts = [
+        verify_health_alert_delivery(
+            _legacy(delivery, "delivery_audit_hash"), alert,
+            [health], bundles, index=index, now=at,
+            identity_key=NEW),
+        verify_health_alert_delivery_watch(
+            _legacy(watch, "watch_hash"), delivery, None,
+            now=at, identity_key=NEW),
+        verify_health_alert_delivery_watch_delivery(
+            _legacy(wd, "watch_delivery_hash"), watch, [],
+            [], [], authorize=False, now=at,
+            identity_key=NEW),
+        verify_health_alert_delivery_watch_delivery_watch(
+            _legacy(wdw, "watch_hash"), wd, None, now=at,
+            identity_key=NEW),
+        verify_health_alert_delivery_watch_delivery_watch_delivery(
+            _legacy(wdwd, "watch_delivery_watch_delivery_hash"), wdw, [],
+            [], [], authorize=False, now=at,
+            identity_key=NEW),
+    ]
+    for verdict in verdicts:
+        assert verdict["status"] == "blocked", verdict
+        assert legacy in verdict["blocked_findings"], verdict
+        assert not verdict["inconsistent_findings"], verdict
+        assert verdict["live_allowed"] is False
+
+
+def test_legacy_upstream_blocked_not_upgraded():
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch import (
+            watch_health_alert_delivery)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch_delivery import (
+            audit_health_alert_delivery_watch_delivery)
+    (at, bundles, index, health, alert, delivery, watch,
+     wd, wdw, wdwd) = _cascade_receipts()
+    legacy = "receipt_legacy_identity_key_id_unbound"
+    watched = watch_health_alert_delivery(
+        _legacy(delivery, "delivery_audit_hash"), None,
+        now=at, identity_key=NEW)
+    assert watched["status"] == "blocked", watched
+    assert legacy in watched["blocked_findings"], watched
+    audited = audit_health_alert_delivery_watch_delivery(
+        _legacy(watch, "watch_hash"), [], [], [],
+        authorize=False, now=at, identity_key=NEW)
+    assert audited["status"] == "blocked", audited
+    assert legacy in audited["blocked_findings"], audited
+    assert audited["live_allowed"] is False
+
+
+def test_no_orphan_cascade_modules_or_scripts():
+    # Production cascade ends at watch-delivery-watch-
+    # delivery; every terminal cascade module/script on
+    # disk must import only modules that exist (no mega
+    # orphan, no dangling CLI).
+    import ast
+    import os
+    root = os.path.join(os.path.dirname(__file__), "..")
+    for folder in ("goldenswing/execution", "scripts"):
+        for name in os.listdir(os.path.join(root, folder)):
+            if "terminal_health_alert" not in name:
+                continue
+            path = os.path.join(root, folder, name)
+            tree = ast.parse(open(path).read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and \
+                        node.module and node.module.startswith(
+                            "goldenswing."):
+                    parts = node.module.split(".")[1:]
+                    target = os.path.join(
+                        root, "goldenswing", *parts) + ".py"
+                    assert os.path.exists(target), (
+                        path, node.module)
+    # Docs must not instruct importing deleted cascade
+    # modules or running dangling cascade scripts.
+    import re
+    docs = os.path.join(root, "docs")
+    for name in os.listdir(docs):
+        text = open(os.path.join(docs, name),
+                    errors="ignore").read()
+        for mod in re.findall(
+                r"goldenswing\.execution\."
+                r"(terminal_health_alert[\w]*)", text):
+            assert os.path.exists(os.path.join(
+                root, "goldenswing", "execution",
+                mod + ".py")), (name, mod)
+        for script in re.findall(
+                r"scripts/(terminal_health_alert[\w]*\.py)",
+                text):
+            assert os.path.exists(os.path.join(
+                root, "scripts", script)), (name, script)
+
+
+def test_legacy_watch_never_reaches_sender_or_diff():
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch import (
+            watch_health_alert_delivery)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch_delivery import (
+            deliver_health_alert_delivery_watch)
+    (at, bundles, index, health, alert, delivery, watch,
+     wd, wdw, wdwd) = _cascade_receipts()
+    legacy_watch = _legacy(watch, "watch_hash")
+    legacy_watch["escalation"]["recommended_action"] = \
+        "escalate_owner"
+    legacy_watch["watch_hash"] = _hash({
+        k: v for k, v in legacy_watch.items()
+        if k != "watch_hash"})
+    calls = []
+
+    def sender(payload):
+        calls.append(payload)
+        return {"outcome": "delivered",
+                "provider_message_digest": "a" * 64}
+
+    result = deliver_health_alert_delivery_watch(
+        legacy_watch, sender, authorize=True,
+        sender_digest="b" * 64, now=at, identity_key=NEW)
+    assert calls == [], result
+    assert result["status"] == "blocked", result
+    assert "receipt_legacy_identity_key_id_unbound" in \
+        result["blocked_findings"], result
+    # Legacy baseline manufactures no recovered/no_change.
+    watched = watch_health_alert_delivery(
+        delivery, _legacy(delivery, "delivery_audit_hash"),
+        now=at, identity_key=NEW)
+    assert watched["comparable"] is False, watched
+    assert "recovered" not in watched["events"], watched
+    assert "no_change" not in watched["events"], watched
+    assert watched["status"] == "blocked", watched
