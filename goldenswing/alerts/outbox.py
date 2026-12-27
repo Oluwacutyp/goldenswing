@@ -35,6 +35,7 @@ from types import MappingProxyType
 from ..state_io import replace_with_retry
 from .model import (
     Alert,
+    _config16_readings,
     _protect_registry_names,
     _restore_registry_names,
     clean_multiline_text,
@@ -365,9 +366,23 @@ _FOLD_ENV_KEY_CACHE: dict = {}
 def _seal16(key, value):
     # Checksummed cache seal (tg16c): a planted entry
     # whose checksum does not bind it to its key is
-    # recomputed, never read as authority.
+    # recomputed, never read as authority.  Config16c:
+    # the seal also binds the judge vocab the verdict
+    # was computed under, so a verdict cached while the
+    # authority synonyms were tampered never reads
+    # clean after restore.
+    vocab = (
+        globals().get("_FORGED15_PRES"),
+        hash(tuple(_OWNER_SYNONYMS)),
+        hash(tuple(_MIRROR_SYNONYMS)),
+        hash(frozenset(
+            (canon, tuple(synonyms))
+            for canon, synonyms
+            in _ENV_SYNONYMS.items())),
+    )
     return hashlib.sha256(
-        (repr(key) + "\0" + repr(value)).encode()
+        (repr(key) + "\0" + repr(value) + "\0"
+         + repr(vocab)).encode()
     ).hexdigest()
 
 
@@ -714,6 +729,15 @@ def _classify_env_key15(reading: str):
     if not tokens:
         return None
     joined = "".join(tokens)
+    # Glued prefix dress (config16c): a morse/caesar
+    # reading of GS_TELEGRAM_OWNER_ID arrives as one
+    # glued word; strip the service prefixes it spells.
+    for prefix in ("GOLDENSWINGTELEGRAM", "GSTELEGRAM",
+                   "GOLDENSWING", "TELEGRAM", "GS"):
+        if joined.startswith(prefix) \
+                and len(joined) > len(prefix):
+            joined = joined[len(prefix):]
+            break
     for pre in _FORGED15_PRES:
         if joined.startswith(pre):
             rest = joined[len(pre):]
@@ -777,7 +801,9 @@ def _env_key_kind15(key):
                                  or c == "_")
                             for c in key))))
         if dressed:
-            for reading in decoded_readings(key):
+            for reading in (
+                    _config16_readings(key)
+                    + list(decoded_readings(key))):
                 kind = _classify_env_key15(reading)
                 if kind is not None:
                     break
@@ -992,6 +1018,46 @@ def _container_leaves(value, depth: int = 0) -> list:
     return out
 
 
+def _config16_dissent(text: str) -> bool:
+    """Config16c seam dress (morse slash/pipe/unicode,
+    per-word xn-- punycode, reversed/caesar-of-encoded)
+    judged by the same phrase judge on its plain
+    reading; honest lifecycle readings stay live."""
+    for reading in _config16_readings(text):
+        if phrase_dissent(reading) \
+                or _PHRASE_MIRROR_AUTHORITY_RE.search(
+                    reading):
+            return True
+    return False
+
+
+def _config16_whole_dissent(text: str):
+    """Verdict when the whole text is one seam dress
+    (morse-only, per-word xn--, or a single encoded
+    token): its plain reading is the whole claim, so
+    the narrator fragment hunt — which pays a full
+    decode per fragment and read honest morse for a
+    minute — has nothing beside it to find.  None
+    when the dress is only part of the text."""
+    stripped = text.strip()
+    tokens = stripped.split()
+    whole = (
+        bool(tokens) and (
+            re.fullmatch(r"[.\-•·—–−/| ]+", stripped)
+            or all(tok.lower().startswith("xn--")
+                   for tok in tokens)
+            or len(tokens) == 1))
+    if not whole:
+        return None
+    readings = _config16_readings(text)
+    if not readings:
+        return None
+    return any(
+        phrase_dissent(reading)
+        or _PHRASE_MIRROR_AUTHORITY_RE.search(reading)
+        for reading in readings)
+
+
 def _phrase_dissent_countermand(snapshot, *, email=False) -> bool:
     """config12b: phrase dissent in ANY GS_/service env row
     beside exact config (a NOTE/COMMENT var reading "the
@@ -1061,7 +1127,14 @@ def _phrase_dissent_countermand(snapshot, *, email=False) -> bool:
                     if isinstance(leaf, str) else None
                 if leaf_text is None or len(leaf_text) > 4096:
                     continue
+                whole = _config16_whole_dissent(leaf_text)
+                if whole is not None:
+                    if whole or _canon_id_text(
+                            leaf_text.strip()) == _MIRROR_ID:
+                        return True
+                    continue
                 if _canon_id_text(leaf_text.strip()) == _MIRROR_ID \
+                        or _config16_dissent(leaf_text) \
                         or phrase_dissent(leaf_text) \
                         or duplicate_key_dissent(leaf_text):
                     return True
@@ -1069,10 +1142,17 @@ def _phrase_dissent_countermand(snapshot, *, email=False) -> bool:
         text = exact_str(val) if isinstance(val, str) else None
         if text is None or len(text) > 4096:
             continue
+        whole = _config16_whole_dissent(text)
+        if whole is not None:
+            if whole:
+                return True
+            continue
         # config13b encoded dress + duplicate-key JSON: the
         # reading beside honest config is the claim.
         # config14b: plain synonym phrase dissent too.
-        if duplicate_key_dissent(text) or phrase_dissent(text):
+        if _config16_dissent(text) \
+                or duplicate_key_dissent(text) \
+                or phrase_dissent(text):
             return True
         # config15b: fragment readings (a decoded word beside
         # the still-encoded chunks) are not a second claim —
@@ -1634,7 +1714,8 @@ _DRESSED_SECRET_LABELS = frozenset({
     # and basic/digest/wallet/keystore/vault/pass beside
     # a secret-shaped value persisted verbatim.
     "pin", "signingkey", "encryptionkey", "accesskey",
-    "chatid", "ownerid", "wallet", "keystore", "vault",
+    "chatid", "ownerid", "bottoken", "wallet", "keystore",
+    "vault",
     "basic", "digest", "pass",
     # config14b synonym authority-id labels.
     "overlordid", "gatekeeperid", "sudoid", "sovereignid",
@@ -1762,7 +1843,7 @@ def _redact_secret_shapes_inner(text: str,
     # counters are protected by _HONEST_SHAPE_RE below
     # and survive the model pass exactly.
     text = re.sub(
-        r"(?i)\b((?:[a-z]+_)?(?:pass_rate|pwd_index|token_count))"
+        r"(?i)\b((?:[a-z]+_)?(?:pass_rate|pwd_index|token_count|real_volume|true_range|official|session))"
         r"(\s*[:=]\s*)(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
         r"[^\s\"',}()\[\]<>]{4,}",
         r"\1\2<redacted>", text)
@@ -1771,6 +1852,19 @@ def _redact_secret_shapes_inner(text: str,
         r"(?=[^\s\"',}()\[\]<>]*\d)"
         r"[^\s\"',}()\[\]<>]{6,}",
         r"\1\2<redacted>", text)
+    # config16c seam dress: a morse/puny/reversed/
+    # caesar-of-encoded api_key/bot_token/password label
+    # beside a plain value is the assignment it reads
+    # as; honest counters manufacture no such reading.
+    if len(text) <= 8192 and any(
+            re.search(
+                r"(?i)\b(?:password|passwd|passphrase|"
+                r"passcode|api[ _-]?key|bot[ _-]?token|"
+                r"secret|token|credential|chat[ _-]?id|"
+                r"owner[ _-]?id)\b\s*(?:is|was|:|=)\s*\S+",
+                reading)
+            for reading in _config16_readings(text)):
+        return "<redacted>"
     # tg14c spaced-label dress ("p a s s w o r d is X")
     # carries no trigger substring for the shape pass;
     # the model redactor owns that reading.

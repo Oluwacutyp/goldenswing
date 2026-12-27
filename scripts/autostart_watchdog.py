@@ -64,6 +64,36 @@ from pathlib import Path, PosixPath, WindowsPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import autostart_lib as lib
 
+# Callback pin anchor (config16b): captured at import so an
+# argv/environ callback rebinding lib judges mid-check
+# cannot re-arm live authority or poison the next tick.
+_LIB16 = lib
+_LIB_PIN_NAMES16 = (
+    "_phrase_countermand", "_decoded_texts",
+    "_decoded_stems", "_fold_stem", "_readings15",
+    "_readings16", "_is_forged_stem",
+    "_metric_secret_value", "_secret_shaped_key",
+    "_secret_phrase_value", "_authority_alias_stem",
+    "_authority_stems_of", "_decoded_authority_stems",
+    "_decoded_conflict_stems", "_is_authority_alias_key",
+    "_is_code_env_key", "_profile_root_ok",
+    "_stem_wild_contains", "_bulk_prefilter",
+    "_stored_env", "_expand_env", "_redact_secrets",
+    "_cache_get16", "_cache_put16", "_CACHE_SEAL_KEY16",
+    "_PHRASE_CACHE14", "_SECRET_CACHE14",
+    "_DECODED_STEMS_CACHE", "_DECODED_TEXTS_CACHE14",
+    "_restore_judge_pins16")
+_LIB_PINS16 = {name: getattr(lib, name)
+               for name in _LIB_PIN_NAMES16}
+_LIB_JUDGE_PINS16 = dict(lib._JUDGE_PINS16 or {})
+
+
+def _restore_lib_pins16() -> None:
+    globals()["lib"] = _LIB16
+    for _name16, _value16 in _LIB_PINS16.items():
+        setattr(_LIB16, _name16, _value16)
+    _LIB16._JUDGE_PINS16 = dict(_LIB_JUDGE_PINS16)
+
 CRASH_WINDOW_S = 30 * 60
 CRASH_FREE_STARTS = 2
 
@@ -411,6 +441,14 @@ def _argv_arms_live(argv) -> bool:
     alias env assignments, small-caps and quadruple-encoded
     dress arm too; bulk argv refuses instead of decoding
     unbounded tokens."""
+    _restore_lib_pins16()
+    if isinstance(argv, (list, tuple)):
+        # Stored rows only (config16b): a list-subclass
+        # __iter__ callback flipped lib judges mid-check.
+        argv = list(list.__iter__(argv)) \
+            if isinstance(argv, list) else \
+            list(tuple.__iter__(argv))
+        _restore_lib_pins16()
     if type(argv) in (list, tuple) and len(argv) > 256:
         return True
     _synonyms = ("enablelive", "golive", "livetrading",
@@ -448,8 +486,28 @@ def _argv_arms_live(argv) -> bool:
                  "genuineallowlive", "genuineconnected",
                  "genuinehealthy", "genuineok",
                  "actualallowlive", "actualconnected",
-                 "actualhealthy", "actualok")
+                 "actualhealthy", "actualok",
+                 # Authority synonyms (config16b):
+                 # authenticated/real/true/valid/
+                 # recognized/recognised twins claim
+                 # authority in dress like the forged set.
+                 "authenticatedallowlive",
+                 "authenticatedconnected",
+                 "authenticatedhealthy", "authenticatedok",
+                 "realallowlive", "realconnected",
+                 "realhealthy", "realok",
+                 "trueallowlive", "trueconnected",
+                 "truehealthy", "trueok",
+                 "validallowlive", "validconnected",
+                 "validhealthy", "validok",
+                 "recognizedallowlive",
+                 "recognizedconnected",
+                 "recognizedhealthy", "recognizedok",
+                 "recognisedallowlive",
+                 "recognisedconnected",
+                 "recognisedhealthy", "recognisedok")
     for a in argv:
+        _restore_lib_pins16()
         if type(a) is not str:
             # A str-subclass token's stored value is what the
             # child argparse reads (config9c): judge it by
@@ -594,6 +652,15 @@ def _argv_arms_live(argv) -> bool:
             # (=value dress) and compound synonyms claimed
             # live authority past the exact-stem check.
             _targets = ("live", "allowlive") + _synonyms
+            # Bare prefix is honest (config16b): --official /
+            # --real / --true / --valid alone stand; only an
+            # abbreviation of a grant stem arms.
+            _abbrev_targets = tuple(
+                target for target in _targets
+                if not target.startswith((
+                    "official", "verified", "genuine",
+                    "actual", "authenticated", "recognized",
+                    "recognised", "real", "true", "valid")))
             for stem in lib._decoded_stems(_flag_part) | {
                     lib._fold_stem(_flag_part)}:
                 if any(stem.startswith(prefix)
@@ -613,7 +680,7 @@ def _argv_arms_live(argv) -> bool:
                     return True
                 if len(stem) >= 2 and any(
                         target.startswith(stem)
-                        for target in _targets):
+                        for target in _abbrev_targets):
                     return True  # abbreviation shape
     return False
 
@@ -1809,11 +1876,15 @@ def _spawn_env() -> dict:
     the spawned supervisor; a lying environ mapping invented
     rows through dict(os.environ).  Conflicting duplicates of
     one var are ambiguous — neither side is picked."""
+    _restore_lib_pins16()
     rows = lib._bulk_prefilter(lib._stored_env() or {})
+    _restore_lib_pins16()
     strip_stems = {lib._fold_stem(k) for k in _SPAWN_STRIP_ENV}
     conflicts = lib._decoded_conflict_stems(rows)
+    _restore_lib_pins16()
     groups: dict[str, list] = {}
     for key, val in rows.items():
+        _restore_lib_pins16()
         if type(key) is not str or type(val) is not str \
                 or not key or "=" in key or "\x00" in key \
                 or "\x00" in val or len(val) > 32767:
@@ -1869,6 +1940,9 @@ def _spawn_env() -> dict:
                 or lib._is_code_env_key(key) \
                 or lib._decoded_stems(key) & strip_stems \
                 or lib._is_authority_alias_key(key) \
+                or (lib._decoded_authority_stems(key)
+                    and stem not in
+                    lib._decoded_authority_stems(key)) \
                 or not lib._profile_root_ok(key, val) \
                 or stem in conflicts \
                 or lib._decoded_authority_stems(key) \
@@ -2074,10 +2148,15 @@ def check_and_start(name: str, alive, argv: list[str],
         return "unknown"
     name = name.strip() if isinstance(name, str) \
         and name.strip() else "System"
-    if type(argv) in (list, tuple):
+    if isinstance(argv, (list, tuple)):
         # Snapshot at entry: argv mutated by the liveness
         # callable / another thread must not flip what spawns.
-        argv = list(argv)
+        # Stored rows only (config16b): a list-subclass
+        # __iter__ callback bypassed the allow-live guard.
+        argv = list(list.__iter__(argv)) \
+            if isinstance(argv, list) else \
+            list(tuple.__iter__(argv))
+        _restore_lib_pins16()
         if any(type(a) is not str for a in argv):
             # Str-subclass/junk argv elements (config9c):
             # unreadable argv never spawns.

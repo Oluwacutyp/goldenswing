@@ -54,7 +54,13 @@ from types import MappingProxyType
 from . import outbox
 from .callbacks import AlertAction, _redact_text, make_callback_data
 from .markup import _clean_text, _exact_text, caption_parts, render_messages
-from .model import Alert, SendResult, _readings16, direction_value
+from .model import (
+    Alert,
+    SendResult,
+    _config16_readings,
+    _readings16,
+    direction_value,
+)
 from .narrator import decoded_readings, duplicate_key_dissent, phrase_dissent
 
 _API_PHOTO = "https://api.telegram.org/bot{token}/sendPhoto"
@@ -2979,6 +2985,14 @@ def _dissent_blocked(text, _tg16=_tg16_text_dissent) -> bool:
     # redactor can erase it (tg13b mirror_id dress).
     if "8858363750" in exact:
         return True
+    # config16c seam dress first (cheap supplement):
+    # morse slash/pipe/unicode, per-word xn-- punycode
+    # and reversed/caesar-of-encoded dissent judged on
+    # its plain reading, before the narrator fragment
+    # hunt pays a full decode per morse fragment.
+    if any(phrase_dissent(reading)
+           for reading in _config16_readings(exact)):
+        return True
     # config13b encoded/confusable phrase dissent and
     # duplicate-key JSON beside the exact claim.  Registry
     # names are neutralised for the phrase judge only
@@ -3283,7 +3297,16 @@ def _plain_secret_blocked(text) -> bool:
                 if w.lower() not in _PLAIN_SECRET_STOP]
         if _plain_secret_value_ok(label, value, tail):
             return True
-    return False
+    # config16c dressed config label (api_key/bot_token
+    # in seam dress) beside a plain value blocks the
+    # mirror leg like the plain label.
+    return any(
+        re.search(
+            r"(?i)\b(?:password|passwd|passphrase|"
+            r"passcode|api[ _-]?key|bot[ _-]?token|"
+            r"secret|token|credential)\b"
+            r"\s*(?:is|was|:|=)\s*\S+", reading)
+        for reading in _config16_readings(exact))
 
 
 def _redact_plain_secrets(text: str) -> str:

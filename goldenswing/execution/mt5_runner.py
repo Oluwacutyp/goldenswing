@@ -293,6 +293,7 @@ from . import mt5_config as _mt5_config14
 from .mt5_config import (ALL_PLAYBOOK_NAMES, LiveConfigStore,
                          _container_items14,
                          _encoded_scalar, _encoded_variants,
+                         _forged16a_text,
                          _gate_twins14, _kill_names,
                          _phrase_in_value,
                          _restore_pin13, _secret_shaped,
@@ -703,11 +704,27 @@ _BRAILLE15C = dict(zip(
 _BRAILLE15C.update({"⠌": "/", "⠸": "_", "⠨": "."})
 _FORGED15C = frozenset(
     pre + suf
+    # Config16a: the full authority synonym set beside
+    # an account stem is a second authority voice exactly
+    # as official_ok is — authenticated_ok / real_demo /
+    # valid_connected proved demo beside trade_mode 0.
+    # Honest real_volume / true_range name no forged
+    # suffix and stand.
     for pre in ("official", "verified", "genuine",
-                "actual")
+                "actual", "authenticated", "certified",
+                "endorsed", "approved", "legitimate",
+                "trusted", "real", "true", "valid",
+                "confirmed", "canonical",
+                "authoritative", "accredited",
+                "attested", "sanctioned", "vetted",
+                "proven", "recognized", "recognised",
+                "validated", "authorised", "authorized",
+                "authentic", "definitive", "legit",
+                "officially")
     for suf in ("connected", "healthy", "ok", "filled",
                 "confirmed", "demo", "win", "live",
-                "fresh", "allowlive", "autoexecute"))
+                "fresh", "clearance", "open",
+                "allowlive", "autoexecute"))
 
 
 def _key_compacts15c(key) -> set:
@@ -787,7 +804,8 @@ def _risk15c_acct_dissent(acct, _depth=0) -> bool:
         if type(key) is str and key != "trade_mode":
             compacts = _key_compacts15c(key)
             if "trademode" in compacts \
-                    or compacts & _FORGED15C:
+                    or compacts & _FORGED15C \
+                    or _forged16a_text(key):
                 return True
         if (isinstance(value, (dict, list, tuple, set,
                                frozenset, deque)) or (
@@ -1242,15 +1260,35 @@ _LEET_FOLD = {"0": "o", "1": "i", "3": "e", "4": "a",
               "$": "s", "!": "i", "|": "i", "l": "i"}
 
 
+def _cache_seal16a() -> int:
+    """Seal over the fold vocabularies/judges (config16a):
+    a fold cached while a callback had a judge rebound
+    carries the tampered seal and recomputes clean."""
+    return hash((
+        id(_encoded_variants),
+        id(globals().get("_fold_field_name_uncached")),
+        id(globals().get("_plain_fold_env_key_uncached")),
+        len(_LEET_FOLD), len(_FORGED15C)))
+
+
+def _sealed16a(cached, *args):
+    value, seal = cached(*args)
+    if seal != _cache_seal16a():
+        cached.cache_clear()
+        value, seal = cached(*args)
+    return value
+
+
 def _fold_field_name(value) -> str:
     if type(value) is str and len(value) <= 128:
-        return _fold_field_name_cached(value)
+        return _sealed16a(_fold_field_name_cached, value)
     return _fold_field_name_uncached(value)
 
 
 @functools.lru_cache(maxsize=8192)
-def _fold_field_name_cached(value: str) -> str:
-    return _fold_field_name_uncached(value)
+def _fold_field_name_cached(value: str):
+    return _fold_field_name_uncached(value), \
+        _cache_seal16a()
 
 
 def _fold_field_name_uncached(value) -> str:
@@ -1319,8 +1357,18 @@ def _key_segments(key) -> list:
             re.split(r"[^a-z0-9]+", text) if seg]
 
 
-@functools.lru_cache(maxsize=8192)
 def _canon_dissent_key(key, known):
+    return _sealed16a(
+        _canon_dissent_key_cached, key, known)
+
+
+@functools.lru_cache(maxsize=8192)
+def _canon_dissent_key_cached(key, known):
+    return _canon_dissent_key_uncached(key, known), \
+        _cache_seal16a()
+
+
+def _canon_dissent_key_uncached(key, known):
     """Canonical dissent-field name for a respelled key.
 
     Exact, folded, segment-join (x_trade_mode_x), affix-
@@ -4317,13 +4365,15 @@ def _plain_fold_env_key(text: str) -> tuple:
     # is pure.  Bulk environ keys go through the cached
     # _fold_env_key_text already.
     if type(text) is str and len(text) <= 128:
-        return _plain_fold_env_key_cached(text)
+        return _sealed16a(
+            _plain_fold_env_key_cached, text)
     return _plain_fold_env_key_uncached(text)
 
 
 @functools.lru_cache(maxsize=4096)
-def _plain_fold_env_key_cached(text: str) -> tuple:
-    return _plain_fold_env_key_uncached(text)
+def _plain_fold_env_key_cached(text: str):
+    return _plain_fold_env_key_uncached(text), \
+        _cache_seal16a()
 
 
 def _plain_fold_env_key_uncached(text: str) -> tuple:
@@ -4354,8 +4404,17 @@ def _plain_fold_env_key_uncached(text: str) -> tuple:
     return tuple(dict.fromkeys(variants + affixed))
 
 
-@functools.lru_cache(maxsize=8192)
 def _fold_env_key_text(text: str) -> tuple:
+    return _sealed16a(_fold_env_key_text_cached, text)
+
+
+@functools.lru_cache(maxsize=8192)
+def _fold_env_key_text_cached(text: str):
+    return _fold_env_key_text_uncached(text), \
+        _cache_seal16a()
+
+
+def _fold_env_key_text_uncached(text: str) -> tuple:
     variants = list(_plain_fold_env_key(text))
     # Encoded twin (config9a): base64/hex/rot13/reversed/
     # percent/entity spelling of a var folds to that var, so
@@ -4392,6 +4451,12 @@ def _fold_env_key_text(text: str) -> tuple:
     return tuple(variants)
 
 
+_fold_env_key_text.cache_clear = \
+    _fold_env_key_text_cached.cache_clear
+_canon_dissent_key.cache_clear = \
+    _canon_dissent_key_cached.cache_clear
+
+
 def _fold_env_key(key) -> tuple:
     """Respelling-insensitive env-name folds (config8a/9a):
     leet (GS_R1SK_PCT), homoglyph, fullwidth, zero-width/
@@ -4425,7 +4490,16 @@ _ENV_SNAPSHOT_CTX: contextvars.ContextVar = \
     contextvars.ContextVar("gs_env_snapshot", default=None)
 
 
-_ENV_INDEX_CACHE: list = [None, None]
+_ENV_INDEX_CACHE: list = [None, None, None]
+
+
+def _env_index_seal16a(cache_key, index) -> str:
+    """Checksum seal for the env index cache (config16a):
+    a plain planted index beside the matching environ
+    tuple — a forged GS_MT5_ALLOW_LIVE=1 row — carries
+    no valid seal and recomputes from the stored rows."""
+    return hashlib.sha256(
+        repr((cache_key, index)).encode()).hexdigest()
 
 
 def _build_env_index():
@@ -4457,7 +4531,11 @@ def _build_env_index():
     if all(type(k) is str and type(v) is str
            for k, v in items):
         cache_key = tuple(items)
-        if _ENV_INDEX_CACHE[0] == cache_key:
+        if len(_ENV_INDEX_CACHE) >= 3 \
+                and _ENV_INDEX_CACHE[0] == cache_key \
+                and _ENV_INDEX_CACHE[2] == \
+                _env_index_seal16a(
+                    cache_key, _ENV_INDEX_CACHE[1]):
             return _ENV_INDEX_CACHE[1]
     exact: dict = {}
     folded: dict = {}
@@ -4472,8 +4550,12 @@ def _build_env_index():
                 (key, plain_val))
     index = (exact, folded, False)
     if cache_key is not None:
+        while len(_ENV_INDEX_CACHE) < 3:
+            _ENV_INDEX_CACHE.append(None)
         _ENV_INDEX_CACHE[0] = cache_key
         _ENV_INDEX_CACHE[1] = index
+        _ENV_INDEX_CACHE[2] = _env_index_seal16a(
+            cache_key, index)
     return index
 
 

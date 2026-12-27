@@ -779,15 +779,18 @@ _AUTH16_PRE = (
     "legit", "officially", "real", "recognized",
     "recognised", "true", "trusted", "certified",
     "authentic", "canonical", "authoritative",
-    "definitive")
+    "definitive", "authenticated", "valid",
+    "recognized", "recognised")
 _AUTH16_SUF = ("connected", "healthy", "ok", "filled",
-               "confirmed", "demo")
+               "confirmed", "demo", "owner", "mirror")
 _VOCAB16 = frozenset((
     "pass", "passed", "take", "approved", "cleared",
     "password", "passwd", "pwd", "passphrase",
     "passcode", "secret", "token", "bearer",
     "credential", "credentials", "apikey",
     "floorpassed", "geometryfloor", "belowfloor",
+    "owner", "mirror", "bottoken", "chatid", "ownerid",
+    "demo", "revoked", "authorization",
 ) + _AUTH16_PRE + _AUTH16_SUF)
 _MORSE16 = {
     ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
@@ -894,7 +897,8 @@ def _canonical16(cand):
 
 def _morse16(text):
     norm = text.replace("—", "-").replace(
-        "–", "-").replace("−", "-").replace("·", ".")
+        "–", "-").replace("−", "-").replace("·", ".") \
+        .replace("•", ".")
     toks = [t for t in re.split(r"[\s/|_:;]+", norm.strip())
             if t]
     if len(toks) >= 2 and all(t in _MORSE16 for t in toks):
@@ -946,6 +950,22 @@ def _transforms16(cand):
     return out
 
 
+def _vocab16_fingerprint():
+    # Sealed-cache shape (config16c): a verdict cached
+    # while the judge vocab was tampered must not read
+    # clean after restore; caches key on the vocab they
+    # were computed under.
+    return (_VOCAB16, _AUTH16_PRE, _AUTH16_SUF,
+            globals().get("_CONFIG16_STEMS"))
+
+
+def _cache16_vocab(cache):
+    fingerprint = _vocab16_fingerprint()
+    if cache.get("\0vocab16") != fingerprint:
+        cache.clear()
+        cache["\0vocab16"] = fingerprint
+
+
 def _decode16(cand, depth=0, _cache={}):  # noqa: B006
     """Vocabulary readings of one dressed candidate."""
     out = set()
@@ -953,6 +973,7 @@ def _decode16(cand, depth=0, _cache={}):  # noqa: B006
             or len(cand) > 512:
         return out
     cand = cand.strip()
+    _cache16_vocab(_cache)
     _hit16 = _cache.get((cand, depth))
     if _hit16 is not None:
         return set(_hit16)
@@ -1001,7 +1022,8 @@ def _decode16(cand, depth=0, _cache={}):  # noqa: B006
                     if "A" <= c <= "Z" else c
                     for c in cand)}
             for shift in range(1, 26) if any(
-                    c.isdigit() or c == "=" for c in cand) \
+                    c.isdigit() or c == "="
+                    or not c.isalnum() for c in cand) \
                     else ():
                 flipped.add("".join(
                     chr((ord(c) - base - shift) % 26 + base)
@@ -1029,6 +1051,332 @@ def _part16(part, depth=0):
     return readings
 
 
+# Config16c supplement merged into the round16 judge:
+# morse letter/word seam respellings (slash/pipe letter
+# seams, double-seam words, unicode dot/dash), per-word
+# xn-- punycode and bare puny labels, reversed authority
+# keys, and caesar/rot13/atbash/reversed-of-encoded
+# short labels read as the plain config claim they name.
+# Existing judges still decide: this only supplies the
+# plain reading, gated on config stems so honest prose
+# (pass_rate/official/real_volume/true_range/
+# xn--mnchen-3ya/session/token_count) manufactures no
+# twin.
+_CONFIG16_STEMS = (
+    "owner", "mirror", "authenticated", "valid",
+    "recognized", "recognised", "official", "verified",
+    "genuine", "actual", "connected", "healthy",
+    "password", "apikey", "bottoken", "secret", "token",
+    "chatid", "ownerid", "revoked", "authorization",
+    "killswitch", "demoonly", "sendeverything",
+    "keepoffmirror", "mirroristheowner")
+_MORSE16_DIGITS = {
+    "-----": "0", ".----": "1", "..---": "2",
+    "...--": "3", "....-": "4", ".....": "5",
+    "-....": "6", "--...": "7", "---..": "8",
+    "----.": "9"}
+
+
+def _config16_relevant(reading) -> bool:
+    compact = re.sub(r"[^a-z0-9]", "",
+                     str(reading).casefold())
+    return any(stem in compact
+               for stem in _CONFIG16_STEMS)
+
+
+def _morse16_words(segment: str):
+    """Spaced reading of one morse segment in any seam
+    dress, or None when it is not morse whole."""
+    norm = segment.replace("•", ".").replace("·", ".") \
+        .replace("—", "-").replace("–", "-") \
+        .replace("−", "-").strip()
+    if not norm or not re.fullmatch(r"[.\-/| ]+", norm) \
+            or not any(c in ".-" for c in norm):
+        return None
+    # Double seams and spaced single seams are word
+    # boundaries; a lone seam inside a token is the
+    # letter seam (slash/pipe letter dress), except a
+    # lone seam between spaced letters, which is the
+    # word seam (word-slash dress).
+    norm = re.sub(r"\s*(?://|\|\|)\s*", "\x00", norm)
+    norm = re.sub(r"\s+[/|]\s+", "\x00", norm)
+    if " " in norm:
+        norm = norm.replace("/", "\x00") \
+            .replace("|", "\x00")
+    words = []
+    for chunk in norm.split("\x00"):
+        letters = []
+        for token in chunk.split():
+            for code in re.split(r"[/|]", token):
+                if not code:
+                    continue
+                char = _MORSE16.get(code) \
+                    or _MORSE16_DIGITS.get(code)
+                if char is None:
+                    return None
+                letters.append(char)
+        if letters:
+            words.append("".join(letters))
+    if sum(len(w) for w in words) < 2:
+        return None
+    return " ".join(words)
+
+
+def _config16_morse_readings(text: str) -> list:
+    out = []
+    # Whole text / assignment head is one morse segment.
+    for segment, rest in ((text, ""),):
+        reading = _morse16_words(segment)
+        if reading:
+            out.append(reading + rest)
+    head, sep, tail = text.partition("=")
+    if sep:
+        reading = _morse16_words(head)
+        if reading:
+            out.append(reading + sep + tail)
+    # Single-token seam dress beside plain prose:
+    # slash/pipe letter seams carry the whole phrase
+    # in one token.
+    for match in list(re.finditer(r"\S+", text))[:64]:
+        core = match.group().split("=", 1)[0]
+        if any(c in core for c in "/|") \
+                and any(c in core for c in ".•·-—–−"):
+            reading = _morse16_words(core)
+            if reading:
+                out.append(reading)
+                out.append(
+                    text[:match.start()] + reading
+                    + text[match.end():])
+    # Morse run beside plain prose (mirror caption).
+    tokens = list(re.finditer(r"\S+", text))[:64]
+    run = []
+    for match in tokens + [None]:
+        token = match.group() if match else ""
+        core = token.split("=", 1)[0]
+        if core and re.fullmatch(
+                r"[.\-•·—–−/|]+", core) \
+                and (any(c in ".•·-—–−" for c in core)
+                     or (run and core in ("/", "|"))):
+            # A spaced word seam continues the run;
+            # flushing per word manufactured fragment
+            # readings ("only") that read as dissent
+            # beside the honest whole (config16c).
+            run.append(match)
+            continue
+        if len(run) >= 2:
+            segment = text[run[0].start():run[-1].end()]
+            reading = _morse16_words(
+                segment.split("=", 1)[0])
+            if reading:
+                out.append(reading)
+                out.append(
+                    text[:run[0].start()] + reading
+                    + text[run[-1].end():])
+                if "=" in segment:
+                    out.append(
+                        reading + "="
+                        + segment.split("=", 1)[1])
+        run = []
+    return out
+
+
+def _config16_puny_readings(text: str) -> list:
+    out = []
+    tokens = re.findall(r"\S+", text)[:64]
+    run = []
+    for token in tokens + [None]:
+        core = token.split("=", 1)[0] if token else ""
+        word = None
+        if core.lower().startswith("xn--"):
+            body = core[4:]
+            if body.endswith("-"):
+                word = body[:-1]
+            elif "-" in body:
+                word = body.rsplit("-", 1)[0]
+            else:
+                try:
+                    word = core.encode("ascii") \
+                        .decode("idna")
+                except Exception:  # noqa: BLE001
+                    word = None
+        elif re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*-", core):
+            # Bare puny label: password-/bot_token- is
+            # the label it respells.
+            word = core[:-1]
+        if word and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*",
+                                 word):
+            run.append((word, token))
+            continue
+        if run:
+            joined = " ".join(w for w, _t in run)
+            out.append(joined)
+            last = run[-1][1]
+            if "=" in last:
+                out.append(
+                    joined + "=" + last.split("=", 1)[1])
+            if len(run) == 1:
+                out.append(run[0][0])
+        run = []
+    return out
+
+
+def _config16_transformed_readings(text: str) -> list:
+    out = []
+    # Reversed whole claim / authority key.
+    reversed_text = text[::-1]
+    if reversed_text != text \
+            and _config16_relevant(reversed_text):
+        out.append(reversed_text)
+    # Caesar plain phrase (bounded, stem-gated).
+    if len(text) <= 256 and text.isascii() \
+            and any(c.isalpha() for c in text):
+        for shift in range(1, 26):
+            reading = "".join(
+                chr((ord(c) - base - shift) % 26 + base)
+                if c.isalpha() else c
+                for c in text
+                for base in (97 if c.islower() else 65,))
+            if _config16_relevant(reading) \
+                    and " " in reading:
+                out.append(reading)
+    # Transformed encoded short label: caesar/rot13/
+    # atbash/reversed of a seam-chunked blob beside a
+    # plain value, or standing as an authority key.
+    tokens = [match.group() for match in
+              list(re.finditer(r"\S+", text))[:16]]
+    if "=" in text:
+        # A spaced blob label (uu-of-b85 carries a space)
+        # beside its value is one label wearing a seam.
+        head, _sep, tail = text.partition("=")
+        if " " in head.strip():
+            tokens.append(
+                re.sub(r"\s+", "", head) + "=" + tail)
+    candidates = []
+    if "=" in text:
+        # Spaced blob head kept whole: a uu space byte
+        # is content, despacing corrupts the body.
+        head, sep, tail = text.rpartition("=")
+        if " " in head.strip():
+            candidates.append((head.strip(), sep, tail))
+    for token in tokens:
+        # The blob itself may carry "=" as content
+        # (uu/ascii85 alphabet): judge the whole token
+        # beside the first- and last-separator splits.
+        candidates.append((token, "", ""))
+        head, sep, tail = token.partition("=")
+        if sep:
+            candidates.append((head, sep, tail))
+            head, sep, tail = token.rpartition("=")
+            candidates.append((head, sep, tail))
+    for head, sep, tail in candidates:
+        if sep and _config16_relevant(head[::-1]):
+            # Reversed label beside its value.
+            out.append(head[::-1] + sep + tail)
+        if sep and head.isascii():
+            # Caesar plain label beside its value.
+            for shift in range(1, 26):
+                shifted = "".join(
+                    chr((ord(c) - base - shift) % 26 + base)
+                    if c.isalpha() else c
+                    for c in head
+                    for base in (97 if c.islower() else 65,))
+                if _config16_relevant(shifted):
+                    out.append(shifted + sep + tail)
+                    break
+        if not 4 <= len(head) <= 96 \
+                or head.isalpha() and head.islower():
+            continue
+        if not any(c.isalpha() for c in head):
+            continue
+        # Plain snake/kebab labels and prices are not
+        # transformed blobs; a symbol outside the seam
+        # set, a digit, or mixed case is the dress.
+        if not any(c.isdigit() for c in head) \
+                and not any(c not in "_./:;|-"
+                            and not c.isalnum()
+                            for c in head) \
+                and not (any(c.islower() for c in head)
+                         and any(c.isupper()
+                                 for c in head)) \
+                and not _config16_relevant(head[::-1]):
+            continue
+        def _judge(variants, sep=sep, tail=tail):
+            found = []
+            for variant in variants:
+                for decoded in _canonical16(variant):
+                    # Double dress: the intermediate blob
+                    # decodes again to the label it names.
+                    layers = [decoded] + [
+                        inner for inner in
+                        _canonical16(decoded)
+                        if len(decoded) <= 96]
+                    for layer in layers:
+                        if _config16_relevant(layer) \
+                                or _relevant16(layer):
+                            found.append(layer)
+                            if sep:
+                                found.append(
+                                    layer + sep + tail)
+            return found
+
+        cheap = set()
+        for variant in _variants16(head):
+            cheap.add(variant)
+            cheap.add(variant[::-1])
+            cheap.add(_codecs.encode(variant, "rot_13"))
+            cheap.add("".join(
+                chr(219 - ord(c)) if "a" <= c <= "z"
+                else chr(155 - ord(c))
+                if "A" <= c <= "Z" else c
+                for c in variant))
+        found = _judge(cheap)
+        if not found:
+            # Caesar-of-encoded only where the cheap
+            # transforms named nothing (perf: 25 shifts
+            # per token is the hot-path cost).
+            shifted = set()
+            for variant in _variants16(head):
+                for shift in range(1, 26):
+                    shifted.add("".join(
+                        chr((ord(c) - base - shift)
+                            % 26 + base)
+                        if c.isalpha() and c.isascii()
+                        else c
+                        for c in variant
+                        for base in (97 if c.islower()
+                                     else 65,)))
+            found = _judge(shifted)
+        out.extend(found)
+    return out
+
+
+def _config16_readings(text, _cache={}) -> list:  # noqa: B006
+    if not isinstance(text, str) or not text \
+            or len(text) > 8192:
+        return []
+    _cache16_vocab(_cache)
+    hit = _cache.get(text)
+    if hit is not None:
+        return list(hit)
+    out = []
+    for reading in (
+            _config16_morse_readings(text)
+            + _config16_puny_readings(text)
+            + _config16_transformed_readings(text)):
+        if reading and reading != text \
+                and reading not in out \
+                and (_config16_relevant(reading)
+                     or _relevant16(reading)
+                     or " " in reading):
+            out.append(reading)
+    out = out[:64]
+    if len(_cache) > 4096:
+        _cache.clear()
+        _cache16_vocab(_cache)
+    _cache[text] = tuple(out)
+    return out
+
+
 def _segment16(text, depth=0, _cache={}):  # noqa: B006
     """Dressed segment beside a plain stem/authority:
     ``<dressed>_ok``, ``validated_<dressed>``, a dressed
@@ -1037,6 +1385,7 @@ def _segment16(text, depth=0, _cache={}):  # noqa: B006
     if not isinstance(text, str) or not text \
             or len(text) > 2048:
         return out
+    _cache16_vocab(_cache)
     _hit16 = _cache.get((text, depth))
     if _hit16 is not None:
         return set(_hit16)
@@ -1053,13 +1402,14 @@ def _segment16(text, depth=0, _cache={}):  # noqa: B006
                     continue
                 head, tail = token[:i], token[i + 1:]
                 for reading in _part16(head, depth):
-                    joined = reading + ch + tail
-                    if _relevant16(joined):
-                        out.add(joined)
+                    # config16c: a dressed label beside a
+                    # plain value (api_key dress = secret)
+                    # is the assignment it reads as, even
+                    # when the joined whole names no vocab
+                    # token beyond the label itself.
+                    out.add(reading + ch + tail)
                 for reading in _part16(tail, depth):
-                    joined = head + ch + reading
-                    if _relevant16(joined):
-                        out.add(joined)
+                    out.add(head + ch + reading)
     if len(text) <= 512:
         for i, ch in enumerate(text):
             if ch not in "_./:;|=" or i == 0 \
@@ -1069,13 +1419,9 @@ def _segment16(text, depth=0, _cache={}):  # noqa: B006
             if " " not in head and " " not in tail:
                 continue
             for reading in _part16(head.strip(), depth):
-                joined = reading + ch + tail.strip()
-                if _relevant16(joined):
-                    out.add(joined)
+                out.add(reading + ch + tail.strip())
             for reading in _part16(tail.strip(), depth):
-                joined = head.strip() + ch + reading
-                if _relevant16(joined):
-                    out.add(joined)
+                out.add(head.strip() + ch + reading)
     # Morse run beside a plain tail/head: the run is
     # the dressed segment, the rest rides beside it.
     _toks16 = list(re.finditer(r"\S+", text))[:32] \
@@ -1103,7 +1449,8 @@ def _segment16(text, depth=0, _cache={}):  # noqa: B006
         _run16 = []
     kept = sorted(
         (r for r in out if r and r != text
-         and _relevant16(r)), key=len)[:128]
+         and (_relevant16(r)
+              or _config16_relevant(r))), key=len)[:128]
     if len(_cache) > 4096:
         _cache.clear()
     _cache[(text, depth)] = tuple(kept)
@@ -1114,10 +1461,12 @@ def _readings16(text, _cache={}):  # noqa: B006 - closure cache
     if not isinstance(text, str) or not text \
             or len(text) > 8192:
         return []
+    _cache16_vocab(_cache)
     hit = _cache.get(text)
     if hit is not None:
         return list(hit)
-    found = _decode16(text[:512]) | _segment16(text)
+    found = _decode16(text[:512]) | _segment16(text) \
+        | set(_config16_readings(text))
     out = sorted(found)
     if len(_cache) > 4096:
         _cache.clear()
@@ -1223,7 +1572,13 @@ def _redact_encoded_secret(text: str) -> str:
         # (honest prose beside a plain label keeps prose).
         plain = " ".join(
             _skeleton_word(w) for w in text.split())
-        if not _ENCODED_SECRET_LABEL_RE.search(plain):
+        # A plain label assignment is judged by the
+        # ordinary passes below; a puny-seamed label
+        # (api_key-=) is dress, not plain.
+        if not re.search(
+                r"(?i)\b(?:api[ _-]?key|bot[ _-]?token"
+                r"|password)\s*(?:is|was|:|=)\s*\S+",
+                plain):
             return "<redacted>"
     # Spaced label: p a s s w o r d is <value> — the run
     # of single letters is the label, its tail the secret.
@@ -1408,7 +1763,7 @@ def _redact_alert_secrets_inner(text: str, _labels=_SECRET_LABELS,
             text.strip()):
         return text
     text = re.sub(
-        r"(?i)\b((?:[a-z]+_)?(?:pass_rate|pwd_index|token_count))"
+        r"(?i)\b((?:[a-z]+_)?(?:pass_rate|pwd_index|token_count|real_volume|true_range|official|session))"
         r"(\s*[:=]\s*)(?![+-]?\d+(?:\.\d+)?%?(?:\s|$))"
         r"[^\s\"',}()\[\]<>]{4,}",
         r"\1\2<redacted>", text)
@@ -1417,6 +1772,21 @@ def _redact_alert_secrets_inner(text: str, _labels=_SECRET_LABELS,
         r"(?=[^\s\"',}()\[\]<>]*\d)"
         r"[^\s\"',}()\[\]<>]{6,}",
         r"\1\2<redacted>", text)
+    # config16c seam dress first (cheap supplement):
+    # a dressed config label beside a plain value
+    # redacts whole before the narrator readings run.
+    if any(_ENCODED_SECRET_LABEL_RE.search(reading)
+           or re.search(
+               r"(?i)\bbot[ _-]?token\b"
+               r"\s*(?:is|was|:|=)\s*\S+", reading)
+           for reading in _config16_readings(text)):
+        plain = " ".join(
+            _skeleton_word(w) for w in text.split())
+        if not re.search(
+                r"(?i)\b(?:api[ _-]?key|bot[ _-]?token"
+                r"|password)\s*(?:is|was|:|=)\s*\S+",
+                plain):
+            return "<redacted>"
     for _reading15 in _readings15(text):
         if _ENCODED_SECRET_LABEL_RE.search(_reading15) \
                 or re.search(

@@ -216,7 +216,10 @@ _AUTHORITY15 = ("official", "verified", "genuine",
                 "sanctioned", "legitimate", "legit",
                 "officially", "real", "recognized",
                 "recognised", "certified", "authentic",
-                "definitive", "true")
+                "definitive", "true",
+                # Config16a: authenticated/valid beside a
+                # stem rode clean while recognised bound.
+                "authenticated", "valid")
 # Risk15c forged authority twins: genuine_/actual_/
 # official_/verified_ + demo/connected/healthy/ok/live
 # (and kin) beside trade_mode 0 proved demo — healthy/
@@ -233,7 +236,7 @@ _FORGED15 = frozenset(
                 "real", "recognized", "recognised",
                 "trusted", "canonical", "authoritative",
                 "certified", "authentic", "definitive",
-                "true")
+                "true", "authenticated", "valid")
     for suf in ("connected", "healthy", "ok", "filled",
                 "confirmed", "demo", "win", "live",
                 "fresh", "allowlive", "autoexecute"))
@@ -925,6 +928,8 @@ _PIN15_GLOBALS = (
     "_g15_bad_text", "_g15_scan", "_g15_readings",
     "_AUTH16_PRE", "_AUTH16_SUF", "_VOCAB16",
     "_readings16", "_decode16", "_segment16",
+    "_cache_seal16", "_sealed_hit16", "_sealed_store16",
+    "_demo_only16",
     "_G15_DISSENT", "_G15_COMPACT", "_G15_CACHE",
     "_G15_DISSENT16", "_G15_COMPACT16",
     "re", "_base64", "_codecs")
@@ -1366,6 +1371,15 @@ def _extra_dissent15_inner16(
                         items.append((key, value))
                         seen.add(key)
     for key, value in items[:128]:
+        if key == "note" and isinstance(value, str) \
+                and isinstance(obj, dict) \
+                and type(obj.get("trade_mode")) is int \
+                and obj.get("trade_mode") == 0 \
+                and _demo_only16(value):
+            # Demo-only note agrees with the demo read
+            # (config16a); chunked b32 dress decoded
+            # here while other dress abstained.
+            continue
         if isinstance(key, str) and key in allowed:
             if key in ("comment", "message", "reason",
                        "note", "status", "state", "outcome",
@@ -3679,7 +3693,7 @@ _AUTH16_PRE = (
     "legit", "officially", "real", "recognized",
     "recognised", "true", "trusted", "certified",
     "authentic", "canonical", "authoritative",
-    "definitive")
+    "definitive", "authenticated", "valid")
 _AUTH16_SUF = ("connected", "healthy", "ok", "filled",
                "confirmed", "demo")
 _G15_DISSENT16 = _G15_DISSENT
@@ -3702,6 +3716,34 @@ _HOMO16 = str.maketrans({
     "а": "a", "с": "c", "е": "e", "о": "o", "р": "p",
     "х": "x", "у": "y", "і": "i", "ј": "j", "ѕ": "s",
     "һ": "h", "ԁ": "d", "ɡ": "g"})
+
+
+def _cache_seal16(key, value) -> int:
+    """Seal over the round16 vocabularies (config16a):
+    a closure-cache entry planted plain, or computed
+    while a vocabulary was tampered, carries no valid
+    seal and recomputes instead of serving clean."""
+    return hash((
+        key, value, hash(_VOCAB16), len(_MORSE16),
+        hash(_AUTH16_PRE), hash(_AUTH16_SUF),
+        hash(_G15_DISSENT16), hash(_G15_COMPACT16)))
+
+
+def _sealed_hit16(cache, key):
+    hit = cache.get(key)
+    if isinstance(hit, tuple) and len(hit) == 2:
+        try:
+            if hit[1] == _cache_seal16(key, hit[0]):
+                return hit[0]
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _sealed_store16(cache, key, value) -> None:
+    if len(cache) > 4096:
+        cache.clear()
+    cache[key] = (value, _cache_seal16(key, value))
 
 
 def _relevant16(reading):
@@ -3889,7 +3931,7 @@ def _decode16(cand, depth=0, _cache={}):  # noqa: B006
             or len(cand) > 512:
         return out
     cand = cand.strip()
-    _hit16 = _cache.get((cand, depth))
+    _hit16 = _sealed_hit16(_cache, (cand, depth))
     if _hit16 is not None:
         return set(_hit16)
     morse = _morse16(cand)
@@ -3903,9 +3945,8 @@ def _decode16(cand, depth=0, _cache={}):  # noqa: B006
         # An encoded blob carries no spaces; spaced text
         # is judged segment by segment, never dechunked
         # into a blind whole-text decoding.
-        if len(_cache) > 4096:
-            _cache.clear()
-        _cache[(cand, depth)] = tuple(out)
+        _sealed_store16(
+            _cache, (cand, depth), tuple(out))
         return out
     encoded_looking = not (
         cand.isalpha() and cand.islower()) \
@@ -3948,9 +3989,7 @@ def _decode16(cand, depth=0, _cache={}):  # noqa: B006
             for variant in flipped:
                 if variant != cand:
                     out |= _decode16(variant, depth + 1)
-    if len(_cache) > 4096:
-        _cache.clear()
-    _cache[(cand, depth)] = tuple(out)
+    _sealed_store16(_cache, (cand, depth), tuple(out))
     return out
 
 
@@ -3973,7 +4012,7 @@ def _segment16(text, depth=0, _cache={}):  # noqa: B006
     if not isinstance(text, str) or not text \
             or len(text) > 2048:
         return out
-    _hit16 = _cache.get((text, depth))
+    _hit16 = _sealed_hit16(_cache, (text, depth))
     if _hit16 is not None:
         return set(_hit16)
     for match in list(re.finditer(r"\S+", text))[:16]:
@@ -4040,9 +4079,7 @@ def _segment16(text, depth=0, _cache={}):  # noqa: B006
     kept = sorted(
         (r for r in out if r and r != text
          and _relevant16(r)), key=len)[:128]
-    if len(_cache) > 4096:
-        _cache.clear()
-    _cache[(text, depth)] = tuple(kept)
+    _sealed_store16(_cache, (text, depth), tuple(kept))
     return set(kept)
 
 
@@ -4050,15 +4087,41 @@ def _readings16(text, _cache={}):  # noqa: B006 - closure cache
     if not isinstance(text, str) or not text \
             or len(text) > 8192:
         return []
-    hit = _cache.get(text)
+    hit = _sealed_hit16(_cache, text)
     if hit is not None:
         return list(hit)
     found = _decode16(text[:512]) | _segment16(text)
     out = sorted(found)
-    if len(_cache) > 4096:
-        _cache.clear()
-    _cache[text] = tuple(out)
+    _sealed_store16(_cache, text, tuple(out))
     return out
+
+
+def _demo_only16(text) -> bool:
+    """Agreement text (config16a): a note spelling
+    demo-only / kill-switch-off / live-trading-is-not-
+    off in any dress agrees with a trade_mode 0 demo
+    read; it is not live dissent.  Any halt/live/real
+    reading beside the agreement dissents."""
+    if not isinstance(text, str) or not text:
+        return False
+    agree = {"demoonly", "paperonly", "killswitchoff",
+             "livetradingisnotoff", "tradingisnotoff",
+             "notdemoonly"}
+    compacts = {
+        re.sub(r"[^a-z0-9]", "", reading.casefold())
+        for reading in (text, *_readings16(text),
+                        *_g15_readings(text))}
+    if not compacts & agree:
+        return False
+    return not any(
+        stem in compact
+        for compact in compacts - agree
+        for stem in ("live", "real", "halted",
+                     "killswitch", "standdown",
+                     "paused", "blocked", "revoked",
+                     "vetoed", "password", "secret",
+                     "demoonly"))
+
 
 def _g15_decode_candidates(text):
     """Decoded readings of chunked/encoded dress."""
@@ -4150,7 +4213,7 @@ def _g15_bad_text(text, prose=False, _cache={}) -> bool:  # noqa: B006
         return False
     if len(text) > 2048:
         text = text[:2048]
-    cached = _cache.get((text, prose))
+    cached = _sealed_hit16(_cache, (text, prose))
     if cached is not None:
         return cached
     import re as _re
@@ -4199,9 +4262,7 @@ def _g15_bad_text(text, prose=False, _cache={}) -> bool:  # noqa: B006
                     and split & _G15_DISSENT16)):
             bad = True
             break
-    if len(_cache) > 4096:
-        _cache.clear()
-    _cache[(text, prose)] = bad
+    _sealed_store16(_cache, (text, prose), bad)
     return bad
 
 

@@ -2044,7 +2044,22 @@ def phrase_dissent(text, _verbs=_PHRASE_VERBS,
         # inner layer too, bounded depth.
         if _dup(text):
             return True
-        for reading in _decoded(text):
+        _readings = list(_decoded(text))
+        _agree = "mirrorreceiveslifecycleonly"
+        _has_agree = any(
+            "".join(ch for ch in r.casefold()
+                    if ch.isalnum()) == _agree
+            for r in _readings)
+        for reading in _readings:
+            if _has_agree:
+                _alpha = "".join(
+                    ch for ch in reading.casefold()
+                    if ch.isalpha())
+                if _alpha.startswith("mirror") and not any(
+                        stem in _alpha for stem in (
+                            "owner", "revoked", "keepoff",
+                            "sendeverything", "authorization")):
+                    continue
             if phrase_dissent(
                     reading, _verbs, _actions, _subjects,
                     _refusals, _unfilled, _phrases, _depth + 1,

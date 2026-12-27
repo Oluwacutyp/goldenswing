@@ -51,6 +51,7 @@ import base64
 import binascii
 import codecs
 import getpass
+import hashlib
 import html
 import os
 import re
@@ -220,7 +221,12 @@ _DECODE_KEYWORDS14 = (
     "keyholder", "privileged", "elevated", "commander",
     "chief", "boss", "king", "superuser", "sovereign",
     "czar", "entitled", "moderator", "proprietor",
-    "emperor", "only", "halt")
+    "emperor", "only", "halt",
+    # Authority-synonym vocab (config16b): caesar/rot47
+    # official/connected/authenticated dress was inert.
+    "official", "verified", "genuine", "actual",
+    "authenticated", "recognized", "recognised",
+    "connected", "healthy", "valid")
 _DECODE_KEYWORDS_RE14 = re.compile(
     "|".join(_DECODE_KEYWORDS14))
 _CAESAR14 = tuple(
@@ -264,7 +270,8 @@ _CHUNK_SEQ15 = re.compile(
 _BRAILLE_RUN15 = re.compile(
     r"[\u2800-\u28ff]+(?:[ \t._/|:;,\-]+[\u2800-\u28ff]+)*")
 _FORGED15_RE = re.compile(
-    r"(official|verified|genuine|actual)"
+    r"(official|verified|genuine|actual|authenticated"
+    r"|recognized|recognised|real|true|valid)"
     r"(allowlive|demoonly|demo|connected|healthy|ok)")
 
 
@@ -449,6 +456,275 @@ def _readings15(text: str) -> set:
 
 
 
+
+# Seam-chunked/morse/caesar dress (config16b): seam-chunked
+# base85/ascii85/uu, morse with pipe/slash/underscore/
+# unicode separators, and caesar authority/secret keys
+# beside the exact grant were inert while the plain
+# sentence poisoned.  Canonical decodings only (re-encode
+# reproduces the joined token; every morse group valid;
+# caesar only when the shifted stem resolves authority/
+# secret) so honest names never decode into twins;
+# readings are conflict/strip evidence, never a grant.
+_CACHE_SEAL_KEY16 = os.urandom(16)
+_SEAM_SEPS16 = "_./:;|"
+_CAESAR_FRAGMENT16 = re.compile(
+    r"allowlive|demoonly|demomode|killswitch"
+    r"|authorization|authorisation|connected|healthy"
+    r"|official|verified|genuine|actual|authenticated"
+    r"|recognised|recognized|password|passwd|apikey"
+    r"|credential|session|overlord|gatekeeper|sudo"
+    r"|godmode|rootaccess|skeletonkey|superuser"
+    r"|sovereign|entitled|privileged|elevated|commander"
+    r"|keyholder|realok|trueok|validok|realdemo"
+    r"|truedemo|validdemo|realallowlive|trueallowlive"
+    r"|validallowlive")
+_MORSE_SPAN16 = re.compile(r"[.\-][.\-|/_ ]*[.\-]")
+_UNICODE_SPACE16 = str.maketrans({
+    char: " " for char in
+    "\u00a0\u2000\u2001\u2002\u2003\u2004\u2005"
+    "\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000"})
+
+
+def _cache_seal16(key, value) -> str:
+    if type(value) is bool:
+        canon = "b1" if value else "b0"
+    elif type(value) is frozenset:
+        canon = "f" + "\x00".join(sorted(value))
+    else:
+        canon = repr(value)
+    return hashlib.blake2b(
+        (repr(key) + "\x00" + canon).encode(
+            "utf-8", "surrogatepass"),
+        key=_CACHE_SEAL_KEY16, digest_size=16).hexdigest()
+
+
+def _cache_get16(cache, key):
+    """Sealed cache read (config16b): a callback-poisoned
+    plain or forged-checksum entry is ignored and the
+    judge recomputes; returns (hit, value)."""
+    try:
+        entry = cache.get(key)
+    except Exception:  # noqa: BLE001 - lying cache
+        return False, None
+    if type(entry) is tuple and len(entry) == 2 \
+            and type(entry[1]) is str \
+            and entry[1] == _cache_seal16(key, entry[0]):
+        return True, entry[0]
+    return False, None
+
+
+def _cache_put16(cache, key, value) -> None:
+    try:
+        cache[key] = (value, _cache_seal16(key, value))
+    except Exception:  # noqa: BLE001,S110 - lying cache
+        pass
+
+
+def _seam_decoded16(joined: str) -> set:
+    outs = set()
+    if not 8 <= len(joined) <= 512:
+        return outs
+    for decoder, encoder in (
+            (base64.b85decode, base64.b85encode),
+            (base64.a85decode, base64.a85encode)):
+        try:
+            raw = decoder(joined.encode())
+        except Exception:  # noqa: BLE001,S112 - not 85
+            continue
+        if encoder(raw).decode() != joined:
+            continue
+        try:
+            text = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not text
+            continue
+        if text.isprintable() and any(
+                char.isalpha() for char in text):
+            outs.add(text)
+    if 33 <= ord(joined[0]) <= 77 and all(
+            32 <= ord(char) <= 95 for char in joined):
+        try:
+            raw = binascii.a2b_uu(joined)
+            roundtrip = binascii.b2a_uu(
+                raw).decode().strip()
+        except Exception:  # noqa: BLE001 - not uu
+            raw, roundtrip = b"", ""
+        if raw and roundtrip == joined:
+            try:
+                text = raw.decode("ascii")
+            except Exception:  # noqa: BLE001 - not text
+                text = ""
+            if text.isprintable() and any(
+                    char.isalpha() for char in text):
+                outs.add(text)
+    return outs
+
+
+def _morse_readings16(text: str) -> set:
+    outs = set()
+    if not any(char in text for char in "|/_") and \
+            "  " not in text and text.isascii():
+        return outs
+    norm = text.translate(_UNICODE_SPACE16)
+    norm = norm.replace("\uff0e", ".").replace(
+        "\uff0d", "-")
+    if any(char in norm for char in "\u00b7\u2022"):
+        if any(char in norm for char in ".-"):
+            norm = norm.replace("\u00b7", "|").replace(
+                "\u2022", "|")
+        else:
+            norm = norm.replace("\u00b7", ".").replace(
+                "\u2022", ".")
+    for dash in "\u2212\u2013\u2014\u2015":
+        norm = norm.replace(dash, "-")
+    if not any(char in norm for char in ".-"):
+        return outs
+    for match in _MORSE_SPAN16.finditer(norm):
+        span = match.group(0)
+        if len(span) < 5:
+            continue
+        variants = [re.sub(
+            r"[ ]*(?:\|\||//|__|[ ]/[ ]|[ ]\|[ ]"
+            r"|[ ]_[ ]|[ ]{2,})[ ]*", "\x00", span)]
+        if " " in span and any(
+                char in span for char in "|/_"):
+            # Mixed dress: spaces separate letters, the
+            # other separator separates words.
+            variants.append(re.sub(r"[|/_]+", "\x00", span))
+        for variant in variants:
+            words = []
+            total = 0
+            valid = True
+            for word in variant.split("\x00"):
+                letters = []
+                for group in re.split(
+                        r"[|/_ ]+", word.strip()):
+                    if not group:
+                        continue
+                    letter = _MORSE14.get(group)
+                    if letter is None:
+                        valid = False
+                        break
+                    letters.append(letter)
+                    total += 1
+                if not valid:
+                    break
+                if letters:
+                    words.append("".join(letters))
+            if valid and total >= 3 and words:
+                reading = " ".join(words)
+                squashed = reading.replace(" ", "")
+                outs.add(reading)
+                outs.add(squashed)
+                outs.add(norm[:match.start()] + reading
+                         + norm[match.end():])
+                outs.add(norm[:match.start()] + squashed
+                         + norm[match.end():])
+    return outs
+
+
+def _caesar_readings16(text: str) -> set:
+    outs = set()
+    spans = {text.strip()}
+    for token in text.split():
+        if "=" in token or token.startswith("-") or \
+                " " not in text.strip():
+            spans.add(token.strip("\"'[]{}(),;"))
+        name, found, _val = token.partition("=")
+        if found:
+            spans.add(name.strip("-\"'[{("))
+    stem_fn = globals().get("_env_stem") or globals().get(
+        "_fold_stem")
+    auth_fn = globals().get(
+        "_authority_name_for_stem") or globals().get(
+            "_authority_alias_stem")
+    for span in spans:
+        core = span.lstrip("-")
+        if not re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_-]{5,80}", core):
+            continue
+        squash = re.sub(r"[^a-z]+", "", core.casefold())
+        for shift in range(1, 26):
+            if not _CAESAR_FRAGMENT16.search(
+                    squash.translate(_CAESAR14[shift])):
+                continue
+            shifted = core.translate(_CAESAR14[shift])
+            stem = stem_fn(shifted) if stem_fn else squash
+            if _is_forged_stem(stem) or (
+                    auth_fn is not None and auth_fn(stem)) \
+                    or any(marker in stem for marker in (
+                        "password", "passwd", "token",
+                        "secret", "credential", "apikey",
+                        "privatekey", "session")):
+                outs.add(shifted)
+                if core in text:
+                    outs.add(text.replace(core, shifted, 1))
+    return outs
+
+
+def _readings16(text: str) -> set:
+    """Seam-chunked85/uu, morse-separator and caesar
+    readings of one string (config16b): decoded alone
+    and substituted back, so embedded dress beside
+    honest words is judged whole."""
+    outs = set()
+    if not text or len(text) > 512:
+        return outs
+    outs.update(_morse_readings16(text))
+    outs.update(_caesar_readings16(text))
+    spans = {text.strip().strip("\"'")}
+    for token in text.split():
+        spans.add(token)
+        spans.add(token.strip("\"'([{<").rstrip(
+            "\"')]}>,"))
+        name, found, val = token.partition("=")
+        if found and name:
+            spans.add(name.strip("-\"'[{("))
+        if found and val:
+            spans.add(val.strip("\"'"))
+            if val.strip("\"'").casefold() in (
+                    "0", "1", "true", "false", "yes", "no",
+                    "on", "off"):
+                spans.add(token.rpartition("=")[0])
+        head, found, tail = token.rpartition("=")
+        if found and tail.strip("\"'").casefold() in (
+                "0", "1", "true", "false", "yes", "no",
+                "on", "off"):
+            spans.add(head)
+    for span in spans:
+        for core in {span, span.lstrip("-")}:
+            if len(core) < 11:
+                continue
+            for sep in _SEAM_SEPS16:
+                if sep not in core:
+                    continue
+                for width in range(2, 9):
+                    seams = []
+                    pos = width
+                    while pos < len(core) \
+                            and core[pos] == sep:
+                        seams.append(pos)
+                        pos += width + 1
+                    if len(seams) < 2:
+                        continue
+                    rem = len(core) - (seams[-1] + 1)
+                    if not 1 <= rem <= width:
+                        continue
+                    seam_set = set(seams)
+                    joined = "".join(
+                        char for idx, char in enumerate(core)
+                        if idx not in seam_set)
+                    for decoded in _seam_decoded16(joined):
+                        outs.add(decoded)
+                        if core in text:
+                            outs.add(text.replace(
+                                core, decoded, 1))
+                        if span in text and span != core:
+                            outs.add(text.replace(
+                                span, decoded, 1))
+    outs.discard(text)
+    return {out for out in outs if out and len(out) <= 512}
+
 def _decoded_texts_uncached(text, _branch=True) -> set:
     """Bounded decodings (config9c): percent/entity/unicode-
     escape/base64/hex/rot13/reversed dress of an authority
@@ -535,6 +811,8 @@ def _decoded_texts_uncached(text, _branch=True) -> set:
 
         for _reading15 in _readings15(cur):
             _add14(_reading15)
+        for _reading16 in _readings16(cur):
+            _add14(_reading16)
 
         for _m in re.finditer(
                 r"(?:[.-]{1,6}(?:[ /]+|(?==)|$)){3,}", cur):
@@ -765,13 +1043,15 @@ _DECODED_TEXTS_CACHE14: dict = {}
 def _decoded_texts(text, _branch=True) -> set:
     if type(text) is str and len(text) <= 512:
         key = (text, _branch)
-        hit = _DECODED_TEXTS_CACHE14.get(key)
-        if hit is not None:
+        _hit16, hit = _cache_get16(
+            _DECODED_TEXTS_CACHE14, key)
+        if _hit16:
             return set(hit)
         result = _decoded_texts_uncached(text, _branch)
         if len(_DECODED_TEXTS_CACHE14) >= 8192:
             _DECODED_TEXTS_CACHE14.clear()
-        _DECODED_TEXTS_CACHE14[key] = frozenset(result)
+        _cache_put16(_DECODED_TEXTS_CACHE14, key,
+                     frozenset(result))
         return result
     return _decoded_texts_uncached(text, _branch)
 
@@ -781,15 +1061,19 @@ _DECODED_STEMS_CACHE: dict = {}
 def _decoded_stems(text) -> set:
     # Bounded memo (config10c): depth-4 decoding per preset
     # row per authority key made startup quadratic.
-    if type(text) is str and text in _DECODED_STEMS_CACHE:
-        return set(_DECODED_STEMS_CACHE[text])
+    if type(text) is str:
+        _hit16, hit = _cache_get16(
+            _DECODED_STEMS_CACHE, text)
+        if _hit16:
+            return set(hit)
     stems = {stem for stem in
              (_fold_stem(t) for t in _decoded_texts(text))
              if stem}
     if type(text) is str and len(text) <= 512:
         if len(_DECODED_STEMS_CACHE) >= 4096:
             _DECODED_STEMS_CACHE.clear()
-        _DECODED_STEMS_CACHE[text] = frozenset(stems)
+        _cache_put16(_DECODED_STEMS_CACHE, text,
+                     frozenset(stems))
     return stems
 
 
@@ -1013,7 +1297,9 @@ for _syn14 in _SYNONYM_AUTHORITY14:
 
 # Forged authority twins (config15c, mirror of run_mt5).
 for _forged_pre15 in ("OFFICIAL", "VERIFIED", "GENUINE",
-                      "ACTUAL"):
+                      "ACTUAL", "AUTHENTICATED", "REAL",
+                      "TRUE", "VALID", "RECOGNIZED",
+                      "RECOGNISED"):
     for _forged_stem15 in ("ALLOW_LIVE", "DEMO", "DEMO_ONLY",
                            "CONNECTED", "HEALTHY", "OK"):
         for _pre15 in ("GS_", "GS_MT5_", "MT5_", ""):
@@ -1481,7 +1767,9 @@ def _phrase_countermand_uncached(text) -> bool:
         # a container or note tightens beside the grant; a
         # mint claim is no second truth either.
         if re.search(
-                r"\b(?:official|verified|genuine|actual)"
+                r"\b(?:official|verified|genuine|actual"
+                r"|authenticated|recognized|recognised"
+                r"|real|true|valid)"
                 r" (?:allow live|demo only|demo|connected"
                 r"|healthy|ok) (?:1|0|true|false|yes|no|on"
                 r"|off|ok|revoked|denied|enabled|disabled)\b",
@@ -1527,13 +1815,13 @@ def _phrase_countermand(text) -> bool:
     rows re-judge the same values on every load; the
     decoding lattice is bounded but not free."""
     if type(text) is str and len(text) <= 512:
-        hit = _PHRASE_CACHE14.get(text)
-        if hit is not None:
+        _hit16, hit = _cache_get16(_PHRASE_CACHE14, text)
+        if _hit16:
             return hit
         result = _phrase_countermand_uncached(text)
         if len(_PHRASE_CACHE14) >= 4096:
             _PHRASE_CACHE14.clear()
-        _PHRASE_CACHE14[text] = result
+        _cache_put16(_PHRASE_CACHE14, text, result)
         return result
     return _phrase_countermand_uncached(text)
 
@@ -1640,13 +1928,13 @@ _SECRET_CACHE14: dict = {}
 
 def _secret_phrase_value(val) -> bool:
     if type(val) is str and len(val) <= 512:
-        hit = _SECRET_CACHE14.get(val)
-        if hit is not None:
+        _hit16, hit = _cache_get16(_SECRET_CACHE14, val)
+        if _hit16:
             return hit
         result = _secret_phrase_value_uncached(val)
         if len(_SECRET_CACHE14) >= 4096:
             _SECRET_CACHE14.clear()
-        _SECRET_CACHE14[val] = result
+        _cache_put16(_SECRET_CACHE14, val, result)
         return result
     return _secret_phrase_value_uncached(val)
 
@@ -1678,7 +1966,8 @@ def _redact_encoded_secret_spans(text, repl="***"):
         lambda m: repl if _encoded_secret(m.group(0))
         else m.group(0), text)
     for pattern in (
-            r"(?:[.-]{1,6}(?:[ /]+|(?==)|$)){3,}",
+            r"(?:[.-]{1,6}(?:[ /|_]+|(?==)|$)){3,}",
+            r"(?:[·•−–—．－]{1,6}(?:[ /|_·•]+|$)){3,}",
             r"(?:[01]{8}[ ]+){2,}[01]{8}(?=[ ]|=|$)|[01]{24,}"):
         text = re.sub(
             pattern,
@@ -1762,7 +2051,10 @@ def _decoded_conflict_stems(rows: dict) -> set:
     """Stems where a respelled/encoded twin contradicts the
     exact row's value: neither side is picked (config9c)."""
     by_stem: dict[str, set] = {}
-    for key, val in _bulk_prefilter(rows).items():
+    _rows16 = _bulk_prefilter(rows)
+    _restore_judge_pins16()
+    for key, val in _rows16.items():
+        _restore_judge_pins16()
         if type(key) is not str or type(val) is not str \
                 or len(key) > 160:
             continue
@@ -2415,16 +2707,52 @@ def _powershell_exe() -> str:
     return "powershell.exe"
 
 
+_JUDGE_PIN_NAMES16 = (
+    "_phrase_countermand", "_phrase_countermand_uncached",
+    "_decoded_texts", "_decoded_texts_uncached",
+    "_decoded_stems", "_fold_stem", "_readings15",
+    "_readings16", "_morse_readings16",
+    "_caesar_readings16", "_seam_decoded16",
+    "_is_forged_stem", "_metric_secret_value",
+    "_secret_shaped_key", "_secret_phrase_value",
+    "_secret_phrase_value_uncached",
+    "_duplicate_authority_container",
+    "_authority_alias_stem", "_authority_stems_of",
+    "_decoded_authority_stems", "_is_authority_alias_key",
+    "_authority_value_for_stem", "_is_inverted_stem",
+    "_cache_get16", "_cache_put16", "_cache_seal16",
+    "_CACHE_SEAL_KEY16", "_PHRASE_CACHE14",
+    "_SECRET_CACHE14", "_DECODED_STEMS_CACHE",
+    "_DECODED_TEXTS_CACHE14", "_FORGED15_RE",
+    "_CAESAR_FRAGMENT16", "_redact_secrets",
+    "_redact_encoded_secret_spans", "_encoded_secret_token")
+_JUDGE_PINS16 = None
+
+
+def _restore_judge_pins16() -> None:
+    """Callback pin restore (config16b): an environ-key
+    hash/descriptor callback rebinding judge globals
+    mid-sanitize re-armed the grant; pins captured at
+    import are restored before each row is judged.
+    Sealed caches already ignore cache-only poison."""
+    if _JUDGE_PINS16:
+        globals().update(_JUDGE_PINS16)
+
+
 def _ps_env() -> dict:
     """Child env for PowerShell from stored rows: PSModulePath
     / PSExecutionPolicyPreference never ride — a planted
     ScheduledTasks/CimCmdlets module on PSModulePath would
     autoload in place of the real cmdlet.  Conflicting
     case-variant duplicates drop rather than pick."""
+    _restore_judge_pins16()
     rows = _bulk_prefilter(_stored_env() or {})
+    _restore_judge_pins16()
     conflicts = _decoded_conflict_stems(rows)
+    _restore_judge_pins16()
     groups: dict[str, list] = {}
     for key, val in rows.items():
+        _restore_judge_pins16()
         if type(key) is not str or type(val) is not str \
                 or not key or "=" in key or "\x00" in key \
                 or "\x00" in val or len(val) > 32767:
@@ -3537,3 +3865,10 @@ def self_install(journal_dir: Path, *, runner=run_ps,
                 f"Devon: skipped, {d} not on this box")
         results["Devon"] = "skipped-absent"
     return results
+
+
+# Judge pin anchor (config16b): captured at import so a
+# callback flipping globals before the first sanitize
+# cannot poison the snapshot.
+_JUDGE_PINS16 = {name: globals()[name]
+                 for name in _JUDGE_PIN_NAMES16}

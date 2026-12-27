@@ -419,8 +419,37 @@ def _decoded_note_fields(value):
     return merged or None
 
 
-@functools.lru_cache(maxsize=8192)
+def _cache_seal16a() -> int:
+    """Seal over the fold judges (config16a): a fold
+    cached while a callback had a judge rebound carries
+    the tampered seal and recomputes clean."""
+    return hash((
+        id(_encoded_variants),
+        id(globals().get("_fold_field")),
+        id(globals().get("_canon_word")),
+        id(globals().get("_plain_fold_env_key"))))
+
+
+def _sealed16a(cached, *args):
+    value, seal = cached(*args)
+    if seal != _cache_seal16a():
+        cached.cache_clear()
+        value, seal = cached(*args)
+    return value
+
+
 def _canon_dissent_key(key, known):
+    return _sealed16a(
+        _canon_dissent_key_cached, key, known)
+
+
+@functools.lru_cache(maxsize=8192)
+def _canon_dissent_key_cached(key, known):
+    return _canon_dissent_key_uncached(key, known), \
+        _cache_seal16a()
+
+
+def _canon_dissent_key_uncached(key, known):
     if type(key) is str and key in known:
         return key
     if type(key) is str and key.startswith(
@@ -586,8 +615,17 @@ def _plain_fold_env_key(text: str) -> tuple:
     return tuple(dict.fromkeys(variants + affixed))
 
 
-@functools.lru_cache(maxsize=8192)
 def _fold_env_key_text(text: str) -> tuple:
+    return _sealed16a(_fold_env_key_text_cached, text)
+
+
+@functools.lru_cache(maxsize=8192)
+def _fold_env_key_text_cached(text: str):
+    return _fold_env_key_text_uncached(text), \
+        _cache_seal16a()
+
+
+def _fold_env_key_text_uncached(text: str) -> tuple:
     variants = list(_plain_fold_env_key(text))
     # Encoded twin (config9a) folds to the var it respells;
     # cached so a bulk environ folds once per key.
@@ -622,6 +660,12 @@ def _fold_env_key_text(text: str) -> tuple:
                     if variant not in variants:
                         variants.append(variant)
     return tuple(variants)
+
+
+_fold_env_key_text.cache_clear = \
+    _fold_env_key_text_cached.cache_clear
+_canon_dissent_key.cache_clear = \
+    _canon_dissent_key_cached.cache_clear
 
 
 def _fold_env_key(key) -> tuple:

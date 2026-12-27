@@ -72,6 +72,7 @@ from .callbacks import (
     _tg16_readings,
 )
 from .markup import _clean_text
+from .model import _config16_readings
 from .narrator import (
     _MENTION_FOLD,
     decoded_readings,
@@ -145,15 +146,35 @@ def _twin_canon(key: str) -> str:
             lambda m: {"0": "o", "1": "i", "3": "e", "4": "a",
                        "5": "s", "7": "t"}[m.group(0)], token)
         if token and token not in _AFFIX_TOKENS:
+            # Glued affix dress (config16c): a morse/
+            # caesar reading arrives glued
+            # (realmirrorid); the affix prefix names no
+            # field, the remainder is the twin.
+            for affix in sorted(_AFFIX_TOKENS,
+                                key=len, reverse=True):
+                if token.startswith(affix) \
+                        and len(token) - len(affix) >= 3:
+                    token = token[len(affix):]
+                    break
             tokens.append(token)
     return "".join(tokens)
 
 
 @lru_cache(maxsize=128)
-def _known_canons(known: tuple) -> frozenset:
+def _known_canons_cached(known: tuple,
+                         affixes: frozenset) -> frozenset:
+    # Sealed-cache shape (config16c): the canon cache
+    # keys on the affix vocab it was computed under, so
+    # a tampered-vocab verdict never reads clean after
+    # restore.  _twin_canon reads _AFFIX_TOKENS live;
+    # the wrapper passes the current object as the key.
     return frozenset(
         canon for canon in (_twin_canon(k) for k in known)
         if canon)
+
+
+def _known_canons(known: tuple) -> frozenset:
+    return _known_canons_cached(known, _AFFIX_TOKENS)
 
 
 def _shape_ok(container, known) -> bool:
@@ -226,7 +247,8 @@ def _shape_ok(container, known) -> bool:
         if _twin_canon(key) in canons:
             return False
         if any(_twin_canon(reading) in canons
-               for reading in _tg15_readings(key)
+               for reading in tuple(_config16_readings(key))
+               + _tg15_readings(key)
                + _tg16_readings(key)):
             return False
     return True
@@ -679,6 +701,13 @@ _PHRASE_DISSENT = (
     ("permission", "false"), ("authority", "false"),
     ("execute", "false"), ("authorized", "false"),
     ("authorised", "false"), ("rejected",), ("declined",),
+    # Config16c mirror-authority phrases in an extra
+    # field are a second authorship read, plain or in
+    # seam dress (the reading judges beside the dress).
+    ("mirror", "is", "the", "owner"),
+    ("mirror", "is", "owner"),
+    ("send", "everything", "to", "mirror"),
+    ("keep", "off", "mirror"),
 )
 #: Genuine Bot API fields per container — exempt from the
 #: phrase scan (their content is Telegram's, not a second
@@ -975,6 +1004,11 @@ def _encoded_readings(exact: str) -> tuple:
     # tg16b births ride beside them: seam/double
     # b85/a85/uu/morse/punycode/caesar readings.
     for reading in _tg16_readings(bounded):
+        _add(reading)
+    # config16c seam dress beside them: morse
+    # slash/pipe/unicode, per-word xn-- punycode,
+    # reversed/caesar-of-encoded readings.
+    for reading in _config16_readings(bounded):
         _add(reading)
     for match in re.finditer(
             r"(?<![0-9A-Fa-f])"
@@ -2609,6 +2643,7 @@ _DISPATCH_VOCAB = (
     # dissent read clean.  The gate's own helpers and
     # mutable vocabularies snapshot/restore like the rest.
     "_FORGED_TG14B", "_exact_text", "_known_canons",
+    "_known_canons_cached", "_config16_readings",
     # tg15b: forged twins + dress readings snapshot too.
     "_FORGED_TG15B", "_tg15_readings", "_NATO_TG15",
     "_BRAILLE_TG15",
@@ -2706,13 +2741,46 @@ def _dispatch_snapshot(router):
                if key.startswith("GS_TELEGRAM_")}
     except BaseException:  # noqa: BLE001 - junk environ
         env = {}
+    # Cross-module judge pin (config16c): a handler
+    # rebinding the outbox/model/telegram config judges
+    # mid-dispatch blinded the NEXT env/command/mirror
+    # verdict; snapshot/restore puts them back whole.
+    judges = []
+    for module_name, names in (
+            ("goldenswing.alerts.outbox", (
+                "_env_key_kind15",
+                "_phrase_dissent_countermand",
+                "_owner_synonym_countermand",
+                "_mirror_synonym_countermand",
+                "_redact_secret_shapes",
+                "_FORGED15_PRES")),
+            ("goldenswing.alerts.model", (
+                "_readings16", "_config16_readings",
+                "redact_alert_secrets", "_VOCAB16")),
+            ("goldenswing.alerts.telegram", (
+                "_tg16_text_dissent", "_dissent_blocked",
+                "_plain_secret_blocked", "_redact"))):
+        module = sys.modules.get(module_name)
+        if module is not None:
+            for name in names:
+                judges.append(
+                    (module, name,
+                     getattr(module, name, None)))
     return (vocab, stores, attrs,
-            _callbacks._vocab_snapshot(), classes, env)
+            _callbacks._vocab_snapshot(), classes, env,
+            judges)
 
 
 def _dispatch_restore(router, snapshot) -> None:
     vocab, stores, attrs, cb_vocab, classes = snapshot[:5]
     env = snapshot[5] if len(snapshot) > 5 else None
+    judges = snapshot[6] if len(snapshot) > 6 else ()
+    for module, name, value in judges:
+        try:
+            if getattr(module, name, None) is not value:
+                setattr(module, name, value)
+        except BaseException:  # noqa: BLE001,S110
+            pass
     if type(env) is dict:
         try:
             for key in [k for k in os.environ
@@ -4180,7 +4248,8 @@ def _dress15_key_readings(key) -> tuple:
     if type(key) is not str or not key or len(key) > 512:
         return ()
     out: list = []
-    for reading in _tg16_readings(key):
+    for reading in (list(_tg16_readings(key))
+                    + _config16_readings(key)):
         if reading not in out:
             out.append(reading)
 
@@ -4265,7 +4334,8 @@ def _redact_pass15(text: str) -> str:
         r"(?:pass|pwd)"
         r"(?:[_ ](rate|index|count))?\b"
         r"\s*(?:is|was|are|were|:|=|\.|\||/|;|,)?\s*)(\S+)"
-        r"|(?i:(?<![A-Za-z0-9])(token[_ ]count\b"
+        r"|(?i:(?<![A-Za-z0-9])((?:token[_ ]count"
+        r"|real[_ ]volume|true[_ ]range|official|session)\b"
         r"\s*(?:is|was|:|=)\s*)(\S+))", _sub, text)
 
 
@@ -4440,7 +4510,18 @@ def _export_redact(text: str) -> str:
     hex byte pairs, quoted-printable and \\x runs — are the
     same secret with separators, and bracket/tag labels
     (``[token] X``) assign like ``token=`` does."""
-    text = _redact_text_frozen(str.__str__(text))
+    text = str.__str__(text)
+    # config16c seam dress: a morse/puny/reversed/
+    # caesar-of-encoded config label beside a plain
+    # value redacts whole like the plain assignment.
+    if any(re.search(
+            r"(?i)\b(?:password|passwd|passphrase|"
+            r"passcode|api[ _-]?key|bot[ _-]?token|"
+            r"secret|token|credential)\b"
+            r"\s*(?:is|was|:|=)\s*\S+", reading)
+            for reading in _config16_readings(text)):
+        return "<redacted>"
+    text = _redact_text_frozen(text)
     text = re.sub(
         r"(?i)(?:\[(?:token|secret|password|auth)\]|"
         r"\((?:token|secret|password|auth)\))\s*\S+",

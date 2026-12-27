@@ -33,9 +33,6 @@ blind-retried.
   solvency, valid stop geometry). A failed limit is never converted
   to a market order.
 - **Registry: 139 playbooks, all live on demo, no shadow tier.**
-  Scope: 139 registered playbooks + 2 connected order routes
-  outside the registry (`hot_scalp`, `arrival_zone`) = 141 live
-  order paths; "139" alone undercounts the executing surface.
   sweep_reversal, fvg_midline, trendline_retest, fvg_limit, inversion,
   killzone_open, judas_swing, turtle_soup, v_reversal,
   retracement_trap, order_block, range_sweep_reclaim, range_qm,
@@ -84,6 +81,9 @@ blind-retried.
   ha_bearish_harami_m15_hier_retest, qm_m5_hier_retest.
   The per-playbook kill switch (`/set playbook.<name> off`) is the
   opt-out. Registry: `goldenswing/execution/playbook_registry.py`.
+  Scope: 139 registered playbooks + 2 connected order routes
+  outside the registry (`hot_scalp`, `arrival_zone`) = 141 live
+  order paths; "139" alone undercounts the executing surface.
 - **Consolidated desk** (`execution/consolidated_desk.py`): one
   intelligence over all playbooks — overlap/conflict resolution,
   low/medium/high risk class on every trade (measurable criteria),
@@ -237,6 +237,6 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (22,634 test
-functions in 1468 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
+before anything earns a wire. The test suite (22,679 test
+functions in 1471 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.

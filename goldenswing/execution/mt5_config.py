@@ -1000,6 +1000,340 @@ def _compact14a(text):
                   canonical_token(text))
 
 
+# --------------------------------------------- config16a
+# Round16 seam births the shared census16c decoder left
+# unread at the config seams: comma/space-seamed chunked
+# base85/ascii85/uu (the shared seam set is _./:;| only),
+# morse spelled with | word/letter separators or unicode
+# dot/dash, a dressed authority head/tail beside a plain
+# stem (uu(official)_allow_live, official_<morse demo>),
+# and the full authority synonym set in transformed dress.
+# Readings feed the existing phrase/key/secret/twin
+# judges only — canonical re-encode + judged-stem gating,
+# so honest prose, counters and registry names decoding
+# to gibberish stand; dress tightens/blocks, never grants.
+_AUTH16A_PRE = (
+    "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed", "approved",
+    "legitimate", "trusted", "real", "true", "valid",
+    "confirmed", "canonical", "authoritative",
+    "accredited", "attested", "sanctioned", "vetted",
+    "proven", "recognized", "recognised", "validated",
+    "authorised", "authorized", "authentic", "definitive",
+    "legit", "officially")
+_AUTH16A_SUF = (
+    "connected", "healthy", "ok", "filled", "confirmed",
+    "demo", "win", "live", "fresh", "clearance", "open",
+    "allowlive", "autoexecute")
+_FORGED16A = frozenset(
+    pre + suf for pre in _AUTH16A_PRE
+    for suf in _AUTH16A_SUF)
+_MORSE16A = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "..--.-": "_",
+    "-----": "0", ".----": "1", "..---": "2",
+    "...--": "3", "....-": "4", ".....": "5",
+    "-....": "6", "--...": "7", "---..": "8",
+    "----.": "9"}
+_STEM16A = _TRIG14A + _AUTH16A_PRE + (
+    "connected", "healthy", "filled", "confirmed",
+    "paused", "password", "credential", "demoonly",
+    "allowlive", "autoexecute", "killswitch",
+    "standdown", "gsautoexecute", "gsmt5allowlive",
+    "officialok", "authenticatedok")
+
+
+def _stem16a(text) -> bool:
+    compact = _compact14a(text)
+    return any(stem in compact for stem in _STEM16A)
+
+
+_BRAILLE16A = dict(zip(
+    (chr(0x2800 + o) for o in (
+        1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13,
+        29, 21, 15, 31, 23, 14, 30, 37, 39, 58, 45, 61,
+        53)),
+    "abcdefghijklmnopqrstuvwxyz"))
+_BRAILLE16A.update(
+    {"\u2800": " ", "\u2838": "_", "\u2828": ".",
+     "\u280c": "/"})
+
+
+def _braille16a(text) -> tuple:
+    """Braille reading (config16a): separated braille
+    dissent the shared judge misread ("must not
+    5xecute") spells the phrase it names.  Stem-gated."""
+    if type(text) is not str or not any(
+            "\u2800" <= c <= "\u28ff" for c in text):
+        return ()
+    joined = re.sub(
+        r"(?<=[\u2800-\u28ff])[.|/]"
+        r"(?=[\u2800-\u28ff])", "", text)
+    reading = "".join(
+        _BRAILLE16A.get(c, c) for c in joined)
+    if reading != text and _stem16a(reading):
+        return (reading,)
+    return ()
+
+
+# Checksummed readings memo (config16a): every judge in
+# a chain re-reads the same dress; a plain planted entry
+# or one computed under tampered vocabularies carries
+# no valid seal and recomputes, never serves clean.
+_CACHE16A: dict = {}
+
+
+def _seal16a(key, value) -> int:
+    return hash((key, value, id(_FORGED16A),
+                 len(_MORSE16A), id(_STEM16A)))
+
+
+def _readings16a_memo(text) -> tuple:
+    if type(text) is not str or len(text) > 2048:
+        return _readings14a(text)
+    hit = _CACHE16A.get(text)
+    if isinstance(hit, tuple) and len(hit) == 2 \
+            and isinstance(hit[0], tuple) \
+            and hit[1] == _seal16a(text, hit[0]):
+        return hit[0]
+    value = _readings14a(text)
+    if len(_CACHE16A) > 4096:
+        _CACHE16A.clear()
+    _CACHE16A[text] = (value, _seal16a(text, value))
+    return value
+
+
+def _decode_piece16a(piece, _depth=0) -> tuple:
+    """Canonical printable decodings of one encoded piece
+    (config16a): base85/ascii85/uu/base64/base32/hex/
+    punycode, kept only when the reading (or its own
+    decoding, double dress) carries a judged stem."""
+    if type(piece) is not str \
+            or not 3 <= len(piece) <= 512:
+        return ()
+    out: list = []
+
+    def add(candidate):
+        if candidate and candidate not in out \
+                and len(out) < 16 \
+                and candidate.isprintable() \
+                and any(c.isalpha() for c in candidate) \
+                and (_stem16a(candidate) or (
+                    _depth < 2 and any(
+                        _stem16a(nxt) for nxt in
+                        _decode_piece16a(
+                            candidate, _depth + 1)))):
+            out.append(candidate)
+
+    if piece.casefold().startswith("xn--"):
+        for label in (piece[4:], piece):
+            try:
+                add(label.encode("ascii").decode(
+                    "punycode" if label is not piece
+                    else "idna"))
+            except (UnicodeError, ValueError):
+                pass
+    for decoder, encoder in (
+            (base64.b85decode, base64.b85encode),
+            (base64.a85decode, base64.a85encode)):
+        try:
+            raw = decoder(piece.encode())
+            reading = raw.decode("ascii", "strict")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if encoder(raw).decode() == piece:
+            add(reading)
+    try:
+        raw = binascii.a2b_uu(piece)
+    except (binascii.Error, ValueError):
+        raw = b""
+    if raw and len(raw) <= 45:
+        try:
+            reading = raw.decode("ascii", "strict")
+        except UnicodeDecodeError:
+            reading = ""
+        if reading and binascii.b2a_uu(raw).decode(
+                ).strip() == piece:
+            add(reading)
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]+", piece):
+        core = piece.rstrip("=")
+        if len(core) % 4 != 1:
+            for decoder, encoder in (
+                    (base64.b64decode, base64.b64encode),
+                    (base64.urlsafe_b64decode,
+                     base64.urlsafe_b64encode)):
+                try:
+                    raw = decoder(
+                        core + "=" * (-len(core) % 4))
+                    reading = raw.decode(
+                        "ascii", "strict")
+                except (binascii.Error, ValueError,
+                        UnicodeDecodeError):
+                    continue
+                if encoder(raw).decode().rstrip("=") \
+                        == core:
+                    add(reading)
+    for _alpha16a, _dec16a, _enc16a in (
+            (r"[A-Z2-7=]+", base64.b32decode,
+             base64.b32encode),
+            (r"[0-9A-V=]+", base64.b32hexdecode,
+             base64.b32hexencode)):
+        if re.fullmatch(_alpha16a, piece) \
+                and len(piece.rstrip("=")) % 8 != 1:
+            core = piece.rstrip("=")
+            try:
+                raw = _dec16a(
+                    core + "=" * (-len(core) % 8))
+                reading = raw.decode("ascii", "strict")
+            except (binascii.Error, ValueError,
+                    UnicodeDecodeError):
+                reading = ""
+            if reading and _enc16a(raw).decode(
+                    ).rstrip("=") == core:
+                add(reading)
+    if len(piece) % 2 == 0 and re.fullmatch(
+            r"[0-9A-Fa-f]+", piece):
+        try:
+            add(bytes.fromhex(piece).decode(
+                "ascii", "strict"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+    return tuple(out)
+
+
+def _dechunk16a(body) -> tuple:
+    """Seam joins of one chunked body (config16a):
+    comma/space births beside the shared _./:;| set,
+    the exact width-pattern seam and the generic comma
+    join.  Honest prose pays the canonical decode +
+    stem gate in the caller, never a verdict."""
+    if type(body) is not str or not 5 <= len(body) <= 512:
+        return ()
+    out: list = []
+    for sep in (",", " ", "_", ".", "/", ":", ";", "|"):
+        if sep not in body:
+            continue
+        # Seam-position joins (config16a): ascii85/uu
+        # alphabets carry intrinsic commas/spaces, so a
+        # split-join corrupts the blob it dechunks.  A
+        # width-w seam sits at fixed positions whatever
+        # the alphabet spells inside a chunk; removing
+        # exactly those positions reconstructs it.
+        for width in range(2, 9):
+            seams = list(range(
+                width, len(body), width + 1))
+            if seams and all(
+                    body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 \
+                        and joined not in out:
+                    out.append(joined)
+        parts = body.split(sep)
+        if len(parts) < 2 or not all(parts):
+            continue
+        if sep == "," and any(
+                any(c.isspace() for c in part)
+                for part in parts):
+            continue
+        widths = [len(part) for part in parts]
+        pattern = (
+            2 <= widths[0] <= 8
+            and all(w == widths[0] for w in widths[:-1])
+            and widths[-1] <= widths[0])
+        if pattern or sep == ",":
+            joined = "".join(parts)
+            if len(joined) >= 4 and joined not in out \
+                    and any(
+                        c.isdigit() or c.isupper()
+                        or not c.isalpha()
+                        for c in joined):
+                out.append(joined)
+    return tuple(out)
+
+
+def _morse16a(text) -> tuple:
+    """Morse readings (config16a): slash/pipe letter and
+    word separators and unicode dot/dash spellings the
+    shared spaced-morse judge left unread.  Stem-gated:
+    morse gold/long spells no judged stem and stands."""
+    if type(text) is not str or not text \
+            or len(text) > 1024:
+        return ()
+    norm = text
+    for src, dst in (("·", "."), ("∙", "."),
+                     ("•", "."), ("—", "-"),
+                     ("–", "-"), ("−", "-"),
+                     ("―", "-")):
+        norm = norm.replace(src, dst)
+    if "." not in norm or "-" not in norm:
+        return ()
+    out: list = []
+    for segment in re.split(r"[:=]", norm)[:2]:
+        tokens = [tok for tok in re.split(
+            r"[\s/|]+", segment.strip()) if tok]
+        if len(tokens) < 3 or not all(
+                tok in _MORSE16A for tok in tokens):
+            continue
+        spelled = "".join(_MORSE16A[tok] for tok in tokens)
+        # Word separators ride as spaces in a second
+        # reading: live/trading/is/off spelled with |
+        # between words is the phrase it names.
+        words = []
+        for word in re.split(r"\s*[/|]\s*|\s{2,}",
+                             segment.strip()):
+            codes = [tok for tok in re.split(
+                r"[\s/|]+", word) if tok]
+            if codes and all(
+                    tok in _MORSE16A for tok in codes):
+                words.append("".join(
+                    _MORSE16A[tok] for tok in codes))
+        for candidate in (spelled, " ".join(words)):
+            if candidate and _stem16a(candidate) \
+                    and candidate not in out:
+                out.append(candidate)
+                if segment != norm:
+                    out.append(
+                        candidate + norm[len(segment):])
+    return tuple(out)
+
+
+def _forged16a_text(text) -> bool:
+    """Forged authority twin (config16a): the full
+    synonym set beside a stem, plain or in transformed/
+    encoded/morse/punycode/comma-seamed dress, is a
+    second authority voice — either polarity beside the
+    exact grant tightens, alone it mints nothing.
+    Honest real_volume / true_range / official_session
+    name no forged suffix and stand."""
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    _restore_pin13()
+    readings = [text]
+    readings.extend(_readings16a_memo(text))
+    try:
+        readings.extend(_READINGS15_JUDGE(text))
+    except Exception:  # noqa: BLE001,S110 - forged seam
+        pass
+    for reading in readings:
+        toks = re.findall(
+            r"[a-z0-9]+", reading.casefold())
+        if "".join(toks) in _FORGED16A:
+            return True
+        for i in range(len(toks)):
+            for j in range(i + 2, min(len(toks), i + 4) + 1):
+                if "".join(toks[i:j]) in _FORGED16A:
+                    return True
+    return False
+
+
 def _readings14a(text, _depth=0):
     """Plain readings of new-alphabet dress (config14a)."""
     if type(text) is not str or not text \
@@ -1013,6 +1347,87 @@ def _readings14a(text, _depth=0):
                 and candidate.isprintable():
             out.append(candidate)
 
+    # Config16a seam births first (the cap must never
+    # truncate the plain reading away): comma/space-
+    # seamed chunked dress whole and embedded, morse
+    # slash/pipe/unicode, and a dressed head/tail beside
+    # a plain stem.
+    for candidate in _morse16a(text):
+        add(candidate)
+    for candidate in _braille16a(text):
+        add(candidate)
+    _bodies16a = [text]
+    _bodies16a.extend(
+        tok for tok in dict.fromkeys(text.split())
+        if tok != text)
+    for _body16a in _bodies16a[:16]:
+        # The body itself beside its dechunked joins: a
+        # double-dress inner blob (ascii85 of ascii85)
+        # decodes whole, its intrinsic commas intact.
+        for _joined16a in (_body16a,
+                           *_dechunk16a(_body16a)):
+            for _decoded16a in _decode_piece16a(
+                    _joined16a):
+                add(_decoded16a)
+                if _body16a != text:
+                    add(text.replace(
+                        _body16a, _decoded16a, 1))
+            if _decode_piece16a(_joined16a):
+                add(_joined16a)
+    for _sep16a in ("_", "-", "=", ":"):
+        if _sep16a not in text:
+            continue
+        _splits16a = []
+        _head16a, _tail16a = text.split(_sep16a, 1)
+        _splits16a.append((_head16a, _tail16a))
+        _head16a, _tail16a = text.rsplit(_sep16a, 1)
+        if (_head16a, _tail16a) not in _splits16a:
+            _splits16a.append((_head16a, _tail16a))
+        for _head16a, _tail16a in _splits16a:
+            for _side16a, _other16a, _pre16a in (
+                    (_head16a, _tail16a, False),
+                    (_tail16a, _head16a, True)):
+                if not 3 <= len(_side16a) <= 256 \
+                        or not _other16a \
+                        or len(_other16a) > 64:
+                    continue
+                _forms16a = [(_side16a, False)]
+                _forms16a.extend(
+                    (form, False)
+                    for form in _dechunk16a(_side16a))
+                _forms16a.extend(
+                    (form, True)
+                    for form in _morse16a(_side16a))
+                # Transformed stem/authority side
+                # (config16a): official_evil_wolla /
+                # official_omed is the stem it reverses.
+                for _flip16a in (
+                        _side16a[::-1],
+                        codecs.encode(
+                            _side16a, "rot_13"),
+                        _side16a.translate(_ATBASH),
+                        *(_caesar14a(_side16a, _shift16a)
+                          for _shift16a in range(1, 26))):
+                    if _stem16a(_flip16a):
+                        _forms16a.append((_flip16a, True))
+                for _form16a, _plain16a in _forms16a:
+                    for _decoded16a in (
+                            (_form16a,) if _plain16a
+                            else _decode_piece16a(
+                                _form16a)):
+                        # A partial-chunk decoding with a
+                        # leading/trailing space (" demo
+                        # only" beside an encoded "not")
+                        # is a fragment, not a dressed
+                        # stem beside a plain one.
+                        if _decoded16a != \
+                                _decoded16a.strip():
+                            continue
+                        add(_other16a + _sep16a
+                            + _decoded16a
+                            if _pre16a else
+                            _decoded16a + _sep16a
+                            + _other16a)
     try:
         for candidate in _state_readings14(text):
             add(candidate)
@@ -1683,6 +2098,20 @@ def _secret_shaped(text: str) -> bool:
             return True
     if len(text) < 12:
         return False
+    # Honest punycode label (config16a):
+    # xn--mnchen-3ya is a domain spelling, not a
+    # digit-and-hyphen credential; a dressed secret
+    # label already bound in the readings loop above.
+    _stripped16a = text.strip().casefold()
+    if re.fullmatch(r"xn--[a-z0-9-]+", _stripped16a):
+        try:
+            _decoded16a = _stripped16a.encode(
+                "ascii").decode("idna")
+        except (UnicodeError, ValueError):
+            _decoded16a = ""
+        if _decoded16a and _compact14a(
+                _decoded16a) not in _strong14a:
+            return False
     if text.startswith(("sk-", "ghp_", "gho_", "xoxb-",
                         "xoxp-", "AKIA", "Bearer ",
                         "Basic ")):
@@ -2234,6 +2663,94 @@ def _phrase_plain13(words: str, *, demo_only=False) -> bool:
     return False
 
 
+_SAFE16A = (
+    "not demo only", "not only demo", "nt demo only",
+    "live trading is not off", "trading is not off",
+    "not manual only", "do not stand down",
+    "never stand down", "not stand down",
+    "kill switch off", "killswitch off",
+    "not halted", "not paused", "not stopped",
+    "not blocked", "no halt", "not live trading off",
+    "authorization not revoked",
+    "authorisation not revoked", "not revoked",
+    "owner not vetoed", "not vetoed",
+    "execution is not off", "not demo",
+    "entries are on", "trading is not frozen",
+    "not frozen", "no freeze")
+
+
+def _negation_only16a(plain, *, demo_only=False) -> bool:
+    """True when the shared dissent judge binds only on
+    a negation (config16a): its bare-kill compact check
+    reads "killswitchoff" as a kill label, so plain and
+    double-encoded "kill switch off" paused.  A safe
+    phrase in any reading whose removal leaves no
+    dissent residue is honest; real dissent beside the
+    negation still binds through the residue."""
+    try:
+        candidates = [plain, *_READINGS15_JUDGE(plain),
+                      *_readings16a_memo(plain)]
+    except Exception:  # noqa: BLE001 - negation seam
+        return False
+    found = False
+    for cand in candidates[:64]:
+        if type(cand) is not str:
+            continue
+        words = _phrase_words13(cand)
+        padded = f" {words} "
+        hit = [p for p in _SAFE16A if f" {p} " in padded]
+        compact = words.replace(" ", "")
+        squash_hit = [p for p in _SAFE16A
+                      if p.replace(" ", "") in compact]
+        if not hit and not squash_hit:
+            continue
+        found = True
+        # Raw residue beside the negation, separators
+        # intact: "kill switch off, password=<value>"
+        # is a secret beside a negation, not a negation.
+        _raw16a = cand
+        for phrase in hit:
+            _raw16a = re.sub(
+                re.escape(phrase), " ", _raw16a,
+                flags=re.IGNORECASE)
+        if _raw16a.strip(" ,;:|") and (
+                _SECRET15_JUDGE(_raw16a)
+                or _secret_shaped(_raw16a.strip())
+                or _FORGED15_JUDGE(_raw16a)
+                or _forged16a_text(_raw16a)):
+            return False
+        sanitized = padded
+        for phrase in hit:
+            sanitized = sanitized.replace(
+                f" {phrase} ", " ")
+        sanitized = sanitized.strip()
+        # A squash-only negation (killswitchoff) leaves
+        # no spaced residue; the residue check below
+        # judges whatever the squash removal leaves.
+        # Secret/forged residue beside the negation
+        # binds alike: only a negation alone stands.
+        if hit and sanitized and (
+                _DISSENT15_JUDGE(sanitized)
+                or _SECRET15_JUDGE(sanitized)
+                or _FORGED15_JUDGE(sanitized)
+                or _forged16a_text(sanitized)
+                or _phrase_plain13(
+                    _phrase_words13(sanitized),
+                    demo_only=demo_only)):
+            return False
+        residue = compact
+        for phrase in squash_hit:
+            residue = residue.replace(
+                phrase.replace(" ", ""), "")
+        if residue and residue != compact and (
+                _DISSENT15_JUDGE(residue)
+                or _SECRET15_JUDGE(residue)
+                or _FORGED15_JUDGE(residue)
+                or _forged16a_text(residue)):
+            return False
+    return found
+
+
 def _phrase_countermand(text, *, demo_only=False) -> bool:
     """Plain-English phrase dissent (config12a) in every
     dress (config13a): encoded (base64 whole/embedded/
@@ -2262,15 +2779,71 @@ def _phrase_countermand(text, *, demo_only=False) -> bool:
     # every synonym past official/verified/genuine/
     # actual ride beside the grant.
     _RESTORE15()
-    if _FORGED15_JUDGE(plain) \
-            or _DISSENT15_JUDGE(plain) \
-            or _SECRET15_JUDGE(plain):
+    # The shared secret judge misreads a colon-seamed
+    # negation ("live trading is not off" chunked) as a
+    # dressed secret label; a negation alone stands,
+    # secret/forged residue beside it still binds.
+    if (_FORGED15_JUDGE(plain)
+            or _SECRET15_JUDGE(plain)
+            or _forged16a_text(plain)) \
+            and not _negation_only16a(
+                plain, demo_only=demo_only):
         return True
+    if _DISSENT15_JUDGE(plain) and not _negation_only16a(
+            plain, demo_only=demo_only):
+        return True
+    # Bare-label dissent in dress the shared judge cannot
+    # read itself (config16a): a comma/space-seamed or
+    # double reading spelling halted / killswitch /
+    # donottrade beside a negation binds through the
+    # reading, negation-only readings stand.
+    _bare16a = [
+        _cand16a for _cand16a in _readings16a_memo(plain)
+        if any(stem in _compact14a(_cand16a)
+               for stem in (
+                   "halted", "killswitch", "donottrade",
+                   "tradingoff", "standdown"))]
+    if _bare16a and not _negation_only16a(
+            plain, demo_only=demo_only):
+        for _cand16a in _bare16a:
+            if _DISSENT15_JUDGE(_cand16a) \
+                    and not _negation_only16a(
+                        _cand16a, demo_only=demo_only):
+                return True
     for _reading15 in _READINGS15_JUDGE(plain):
         if _phrase_plain13(
                 _phrase_words13(_reading15),
                 demo_only=demo_only):
             return True
+    # Key=value twin text (config16a): a caesar/encoded/
+    # morse gate key carrying its value as a note
+    # ("sdxyhg=true" = paused, kill_switch dress =true)
+    # is the twin it spells; honest counters
+    # (pass_rate=0.87, token_count=3, true_range=1.2)
+    # name no twin and stand.
+    for _cand16a in (plain, *_readings16a_memo(plain)):
+        for _sep16a in ("=", ":"):
+            if _sep16a not in _cand16a:
+                continue
+            _head16a, _tail16a = _cand16a.split(
+                _sep16a, 1)
+            _head16a = _head16a.strip().strip("\"'")
+            _tail16a = _tail16a.strip().strip("\"'")
+            if not _head16a or len(_head16a) > 64 \
+                    or " " in _head16a:
+                continue
+            _word16a = _tail16a.casefold()
+            if _word16a not in (
+                    "true", "yes", "on", "1", "live",
+                    "false", "no", "off", "0", "demo"):
+                continue
+            _value16a = _word16a in (
+                "true", "yes", "on", "1", "live")
+            if _twin_dissent13(
+                    _head16a, _value16a,
+                    demo_only=demo_only)[0]:
+                return True
+            break
     # Encoded dress (config13a, perf-bounded): cheap
     # rot13/atbash/reverse transforms of the whole text,
     # then bounded decode rounds only for encoded-looking
@@ -2597,8 +3170,10 @@ def _bad_keys(values) -> list[str]:
         # Forged twin either polarity (config15a):
         # official_demo=false / official_ok=false in
         # the file is a second authority voice, not a
-        # denial that stands.
-        if _FORGED15_JUDGE(text):
+        # denial that stands.  Config16a: the full
+        # synonym set in transformed dress alike.
+        if _FORGED15_JUDGE(text) \
+                or _forged16a_text(text):
             return True
         # Dressed secret label key (census16c): a
         # caesar/punycode/double spelling of pass/pwd/
@@ -3340,7 +3915,11 @@ def parse_set(key: str, raw_value: str) -> tuple[dict | None, str | None]:
                         for k in _PARSE_SET_REFUSE_FROZEN} \
             or (key not in _SAFE_SCALAR_FROZEN
                 and _vocab_key(canonical_token(key))
-                in _VOCAB_BAD_FROZEN | set(_VOCAB_SAFETY_FROZEN)):
+                in _VOCAB_BAD_FROZEN | set(_VOCAB_SAFETY_FROZEN)) \
+            or _forged16a_text(raw_key) \
+            or _secret_shaped(raw_key):
+        # Forged-authority / dressed-secret key (config16a):
+        # refused generically, the dress never echoes.
         return None, ("live-trading permission can never be changed "
                       "from Telegram.")
     if key.startswith("playbook."):
@@ -3975,7 +4554,8 @@ def _twin_dissent13(key, value, *, demo_only=False):
     # (config15a: official_demo=false beside auto-execute
     # and official_ok=false beside allow-live stood).
     _RESTORE15()
-    if _FORGED15_JUDGE(text):
+    if _FORGED15_JUDGE(text) \
+            or _forged16a_text(text):
         return (True, False, None, None)
     # Dressed secret twin (census16c) beside the grant
     # disarms like the plain credential label.
@@ -4422,7 +5002,14 @@ def _redact_encoded_label13(text: str) -> str:
         vend = vstart
         while vend < len(head) \
                 and not head[vend].isspace() \
-                and head[vend] not in "\"',;)]}":
+                and head[vend] not in "\"';)]}" \
+                and not (head[vend] == ","
+                         and not (vend + 1 < len(head)
+                                  and head[vend + 1]
+                                  .isalnum())):
+            # Comma-seamed chunked value (config16a):
+            # token=<chunk>,<chunk> redacts whole, a
+            # trailing list comma still ends the value.
             vend += 1
         value = head[vstart:vend]
         if not value or value == "<redacted>" \
@@ -4479,7 +5066,13 @@ def _make_restore14():
         "_FORGED15_JUDGE", "_RESTORE15", "_PASS15_JUDGE",
         "_SECRET15_JUDGE",
         "_CALLBACK_SNAP15", "_CALLBACK_RESTORE15",
-        "_callback_tampered15")
+        "_callback_tampered15",
+        # Config16a seam judges restore beside the
+        # readings they feed.
+        "_forged16a_text", "_decode_piece16a",
+        "_dechunk16a", "_morse16a", "_stem16a",
+        "_readings16a_memo", "_seal16a",
+        "_negation_only16a", "_braille16a")
     funcs = tuple(
         (name, globals()[name],
          getattr(globals()[name], "__defaults__", None),
@@ -4492,7 +5085,8 @@ def _make_restore14():
         "_KILL_BY_SQUASH", "_KILL_BY_LEET",
         "_KILL_BY_VOCAB", "_KILL_BY_SQUASH_FROZEN",
         "_KILL_BY_LEET_FROZEN", "_KILL_BY_VOCAB_FROZEN",
-        "_NEAR_BY_LEN", "_NEAR_BY_LEN_FROZEN", "_NATO14")
+        "_NEAR_BY_LEN", "_NEAR_BY_LEN_FROZEN", "_NATO14",
+        "_MORSE16A", "_BRAILLE16A")
     dicts = tuple(
         (name, tuple(
             (k, tuple(v) if isinstance(v, list) else v)
@@ -4533,7 +5127,9 @@ def _make_restore14():
         "_BARE_SECRET14_RE", "_FRESH_SECRET14_RE",
         "_SEP_RE", "_KEY_SHAPE_RE", "_HONEST_ID14_RE",
         "_AFFIX_TAIL_RE", "_TRADE_MODE_SQUASH",
-        "_HALTED_SQUASH", "_CONSEC_LOSSES_SQUASH")
+        "_HALTED_SQUASH", "_CONSEC_LOSSES_SQUASH",
+        "_AUTH16A_PRE", "_AUTH16A_SUF", "_FORGED16A",
+        "_STEM16A", "_SAFE16A")
     values = tuple((name, globals()[name])
                    for name in value_names)
     compat_funcs = {name: fn for name, fn, _d, _c in funcs}
@@ -4554,14 +5150,16 @@ def _make_restore14():
         name: len(items) for name, items in dicts
         if name in ("_VOCAB_SAFETY", "_VOCAB_SAFETY_FROZEN",
                     "_KILL_BY_SQUASH_FROZEN",
-                    "_KILL_BY_VOCAB_FROZEN", "_CONFUSABLES")}
+                    "_KILL_BY_VOCAB_FROZEN", "_CONFUSABLES",
+                    "_MORSE16A")}
     sentinel_values = {
         name: value for name, value in values
         if name in ("ALL_PLAYBOOK_NAMES",
                     "_SAFETY_SQUASH_FROZEN",
                     "_VOCAB_BAD_FROZEN",
                     "_ALL_KEY_SQUASH_FROZEN",
-                    "_KILL_PHRASE_MARKERS")}
+                    "_KILL_PHRASE_MARKERS",
+                    "_FORGED16A")}
     pinned_dicts = {
         name: {
             k: list(v) if name.startswith("_NEAR_BY")

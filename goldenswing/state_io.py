@@ -1028,6 +1028,8 @@ _SECRET_COMPOUNDS = (
     "securityanswer", "recoverywords", "backupphrase",
     "recoveryphrase",
     "keychain", "truststore", "dotenv", "nekot",
+    # Config16c config identity labels.
+    "bottoken", "chatid", "ownerid",
 )
 _SECRET_HOMOGLYPHS = str.maketrans({
     "\u0430": "a", "\u0435": "e", "\u043e": "o",
@@ -2198,6 +2200,11 @@ _STEMS16 = (
     "passed", "owner", "admin", "open", "close",
     "closed", "ticket", "type", "demo", "live",
     "connected", "healthy", "filled",
+    # Config16c config stems: dressed bot_token/chat_id/
+    # owner_id/mirror/revoked labels gate the same
+    # transform readings as password/api_key.
+    "bottoken", "chatid", "ownerid", "mirror",
+    "revoked", "authorization",
 ) + _AUTH16_PRE
 _STRONG16 = (
     "donottrade", "entriesforbidden", "ceasetrading",
@@ -2387,6 +2394,39 @@ def _encoded_shape16(part: str) -> bool:
         or sum(part.count(sep) for sep in _SEPS16) >= 2
 
 
+def _morse16_words(segment: str):
+    """Spaced reading of one morse segment in any seam
+    dress (config16c): slash/pipe letter seams,
+    double-seam words, unicode dot/dash respellings."""
+    norm = segment.replace("•", ".").replace("·", ".") \
+        .replace("—", "-").replace("–", "-") \
+        .replace("−", "-").strip()
+    if not norm or not re.fullmatch(r"[.\-/| ]+", norm) \
+            or not any(c in ".-" for c in norm):
+        return None
+    norm = re.sub(r"\s*(?://|\|\|)\s*", "\x00", norm)
+    norm = re.sub(r"\s+[/|]\s+", "\x00", norm)
+    if " " in norm:
+        norm = norm.replace("/", "\x00") \
+            .replace("|", "\x00")
+    words = []
+    for chunk in norm.split("\x00"):
+        letters = []
+        for token in chunk.split():
+            for code in re.split(r"[/|]", token):
+                if not code:
+                    continue
+                char = _MORSE14.get(code)
+                if char is None:
+                    return None
+                letters.append(char)
+        if letters:
+            words.append("".join(letters))
+    if sum(len(w) for w in words) < 2:
+        return None
+    return " ".join(words)
+
+
 def _step16(text: str, transforms_only: bool = False) \
         -> tuple:
     """One layer of round16 readings of ``text``."""
@@ -2409,30 +2449,25 @@ def _step16(text: str, transforms_only: bool = False) \
             for decoded in _decode_piece16(text.strip()):
                 add(decoded)
     # Morse runs, whole or a label segment before a
-    # separator, word separator / included.
-    if not transforms_only and "." in text and "-" in text:
+    # separator, word separator / included.  Config16c:
+    # slash/pipe letter seams, double-seam words and
+    # unicode dot/dash respellings read the same.
+    if not transforms_only and any(
+            c in text for c in ".•·") and any(
+            c in text for c in "-—–−"):
         for segment in re.split(r"[:=]", text)[:2]:
-            tokens = segment.split()
-            if len(tokens) >= 2 and all(
-                    tok == "/" or tok in _MORSE14
-                    for tok in tokens):
-                spelled = "".join(
-                    " " if tok == "/" else _MORSE14[tok]
-                    for tok in tokens).strip()
+            spelled = _morse16_words(segment)
+            if spelled:
                 add(spelled)
                 if segment != text:
                     add(spelled + text[len(segment):])
         for match in re.finditer(
-                r"(?:[.-]{1,6}(?:[ ]+/[ ]+|[ ]+|$)){1,}"
-                r"[.-]{1,6}", text):
-            parts = [p for p in re.split(
-                r"[ ]+", match.group(0)) if p]
-            codes = [p for p in parts if p != "/"]
-            if len(codes) >= 2 and all(
-                    p in _MORSE14 for p in codes):
-                add(text[:match.start()] + "".join(
-                    " " if p == "/" else _MORSE14[p]
-                    for p in parts).strip()
+                r"(?:[.\-•·—–−]{1,6}"
+                r"(?:[ ]+[/|][ ]+|[ ]+|$)){1,}"
+                r"[.\-•·—–−]{1,6}", text):
+            spelled = _morse16_words(match.group(0))
+            if spelled:
+                add(text[:match.start()] + spelled
                     + text[match.end():])
     # Punycode labels in place (xn--official-_ok keeps
     # its suffix; xn--mnchen-3ya folds honest).
@@ -2451,6 +2486,14 @@ def _step16(text: str, transforms_only: bool = False) \
             return label
 
         add(re.sub(r"(?i)xn--[A-Za-z0-9-]+", _puny16, text))
+    # Bare puny label (config16c): password- beside a
+    # value is the password label it respells.
+    if not transforms_only:
+        bare = re.sub(
+            r"\b([A-Za-z][A-Za-z0-9_]*)-(?=\s*(?:[:=]|$))",
+            r"\1", text)
+        if bare != text and _stem16(bare):
+            add(bare)
     # NATO/braille/code variants already decoded there.
     if not transforms_only:
         for variant in _dress14_variants(text):
@@ -3204,7 +3247,8 @@ _SECRET_TEXT_RE = re.compile(
     r"passwd|pwd|hmac|mnemonic|seed[_\- ]?phrase|"
     r"recovery[_\- ]?phrase|iban|cvv|otp|totp|"
     r"jwt|bearer|cookie|credentials?|authorization|"
-    r"private[_\- ]?key|api[_\- ]?key|master[_\- ]?key|"
+    r"private[_\- ]?key|api[_\- ]?key|bot[_\- ]?token|"
+    r"master[_\- ]?key|"
     r"signing[_\- ]?key|secret[_\- ]?key|access[_\- ]?code|"
     r"backup[_\- ]?code|recovery[_\- ]?code|authcode|"
     r"keystore|(?<!fencing_)token|secret)[\"']?"
@@ -3322,6 +3366,52 @@ def _secret_text_hit_inner(text: str) -> bool:
     base64/base32/hex) judged by the same label regex."""
     folded = _fold_secret_text(text)
     if _secret_re_search(folded):
+        return True
+    # Config16c head-label first: a seam-chunked /
+    # morse / puny / transformed config label beside
+    # its value is judged by the fast key-alias path
+    # before the dress14/16 variant floods pay a
+    # decode per fragment.
+    for sep in ("=", ":"):
+        if sep not in folded:
+            continue
+        head = folded.rpartition(sep)[0].strip()
+        candidates = [head, re.sub(r"\s+", "", head)]
+        morse = _morse16_words(head)
+        if morse:
+            candidates.append(morse)
+        for candidate in candidates:
+            if not candidate or len(candidate) > 512:
+                continue
+            alias = _decode_key_alias(candidate)
+            for reading in (candidate, alias):
+                if not reading:
+                    continue
+                compact = re.sub(
+                    r"[^a-z0-9]", "",
+                    reading.casefold())
+                if compact in _SECRET_TOKENS \
+                        or compact in _SECRET_COMPOUNDS \
+                        or any(compound in compact
+                               for compound
+                               in _SECRET_COMPOUNDS):
+                    return True
+                # Metric dress in text: a counter name
+                # carrying a non-numeric secret string.
+                value = folded.rpartition(sep)[2].strip()
+                if compact in (
+                        "passrate", "pwdindex",
+                        "tokencount", "realvolume",
+                        "truerange", "official",
+                        "session") and len(value) >= 4 \
+                        and not re.fullmatch(
+                            r"[+-]?[0-9]+(?:\.[0-9]+)?%?",
+                            value):
+                    return True
+        break
+    # Round16 readings next (config16c).
+    if any(_secret_re_search(_fold_secret_text(variant))
+           for variant in _readings16(folded)):
         return True
     # Dress14 secret labels/phrases (census14c) agree with
     # every render surface judging the same variants.
@@ -3604,14 +3694,18 @@ def _metric15_secret_value(key, value) -> bool:
     compact = re.sub(r"[^a-z0-9]", "",
                      str.__str__(key).casefold())
     if compact not in ("passrate", "pwdindex",
-                       "tokencount"):
+                       "tokencount", "realvolume",
+                       "truerange", "official",
+                       "session"):
         # Journal16c: a dressed metric key (b85/caesar/
         # morse pass_rate) carrying a secret string is
         # the credential wearing a counter's name; the
         # numeric counter stands below either way.
         dressed_metric = any(
             _compact14(r) in ("passrate", "pwdindex",
-                              "tokencount")
+                              "tokencount", "realvolume",
+                              "truerange", "official",
+                              "session")
             for r in (*_dress14_readings(key),
                       *_dress15_key_readings(key),
                       *_dress15_text_readings(key)))
