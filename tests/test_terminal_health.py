@@ -1389,6 +1389,9 @@ def test_legacy_policy_health_blocked_and_continuity_consume():
     del legacy["policy"]["allow_demo_identity_change"]
     legacy["continuity"]["continuity_hash"] = \
         legacy_continuity["continuity_hash"]
+    legacy["consumed_verdicts"]["continuity"][
+        "recomputed_hash"] = legacy_continuity[
+            "continuity_hash"]
     legacy = _rehash_health(legacy)
     verdict = verify_terminal_health(
         legacy, bundles, index=index, identity_key=KEY)

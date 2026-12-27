@@ -226,8 +226,27 @@ def _claim_findings(label, obj, schema, hash_field):
     return inconsistent
 
 
+def _legacy_drift_shape(receipt):
+    components = receipt.get("components") \
+        if isinstance(receipt, dict) else None
+    if not isinstance(components, list):
+        return False
+    for component in components:
+        if isinstance(component, dict) and component.get(
+                "name") == "identity_drift":
+            basis = component.get("basis")
+            checks = basis.get("checks") \
+                if isinstance(basis, dict) else None
+            return isinstance(checks, dict) and set(checks) == {
+                "login_stable_all_environments",
+                "server_stable_all_environments",
+                "symbol_base_stable",
+                "symbol_variant_unchanged"}
+    return False
+
+
 def _history_entry(receipt):
-    return {
+    entry = {
         "health_hash": receipt.get("health_hash")
         if isinstance(receipt.get("health_hash"), str) else None,
         "scored_at": receipt.get("scored_at")
@@ -246,6 +265,9 @@ def _history_entry(receipt):
         if isinstance(receipt.get("weakest_components"), list)
         else [],
     }
+    if _legacy_drift_shape(receipt):
+        entry["legacy_drift_shape"] = True
+    return entry
 
 
 def evaluate_health_alert(health_receipts, bundles, *,
@@ -433,14 +455,26 @@ def evaluate_health_alert(health_receipts, bundles, *,
             blocked += [
                 f"current_verify:{f}"
                 for f in verdict["blocked_findings"]]
-            if any("receipt_legacy_policy_" in f
-                   for f in verdict["blocked_findings"]):
-                # Legacy-policy current receipt: evidence
-                # recomputes, but the stored receipt is
-                # blocked-class -- never a quiet level 0.
+            _legacy_policy_receipt = any(
+                "receipt_legacy_policy_" in f
+                for f in verdict["blocked_findings"])
+            _legacy_drift_receipt = any(
+                "receipt_legacy_health_identity_drift_" in f
+                for f in verdict["blocked_findings"])
+            if _legacy_policy_receipt \
+                    or _legacy_drift_receipt:
+                # Legacy current receipt (pre-allow-key
+                # policy and/or pre-build-scoring drift):
+                # evidence recomputes, but the stored
+                # receipt is blocked-class -- never a
+                # quiet level 0, never ack/dedupe quiet.
                 owed.append("health_receipt_remint_owed")
-                reasons.append(
-                    "legacy_policy_receipt_not_quiet")
+                if _legacy_policy_receipt:
+                    reasons.append(
+                        "legacy_policy_receipt_not_quiet")
+                if _legacy_drift_receipt:
+                    reasons.append(
+                        "legacy_health_receipt_not_quiet")
     grade = recomputed["health_grade"] if recomputed else "unknown"
     current_status = recomputed["status"] if recomputed else None
     score_bps = recomputed["score_bps"] if recomputed else None
@@ -460,12 +494,17 @@ def evaluate_health_alert(health_receipts, bundles, *,
         "warnings": recomputed["warnings"] if recomputed else [],
     }
     if "health_receipt_remint_owed" in owed:
-        # Legacy-policy blocked current breaks ack/dedupe
+        # Legacy blocked current breaks ack/dedupe
         # matching against the unstripped receipt: the
         # fingerprint itself carries the legacy class.
-        # (Key absent otherwise: non-legacy fingerprints
+        # (Keys absent otherwise: non-legacy fingerprints
         # are byte-identical to before.)
-        _fingerprint_body["legacy_policy_receipt"] = True
+        if any("receipt_legacy_policy_" in f
+               for f in blocked):
+            _fingerprint_body["legacy_policy_receipt"] = True
+        if any("receipt_legacy_health_identity_drift_" in f
+               for f in blocked):
+            _fingerprint_body["legacy_health_receipt"] = True
     fingerprint = _hash(_fingerprint_body)
 
     if policy["require_history"] and not valid_priors:
@@ -474,10 +513,25 @@ def evaluate_health_alert(health_receipts, bundles, *,
 
     # --- Persistence over valid priors + recomputed current.
     # History can only raise the level, never lower it. ---
+    # Legacy-drift priors scored under the old 4-check rule:
+    # crossing that boundary, grade/score/weakest are not
+    # comparable -- break persistence, null the delta, and
+    # never call it recovery.  Historical: no remint owed.
+    _legacy_boundary = bool(valid_priors) and (
+        _legacy_drift_shape(valid_priors[-1])
+        != _legacy_drift_shape(current_claimed))
+    if _legacy_boundary:
+        reasons.append(
+            "legacy_drift_rule_boundary_not_comparable")
     trailing = {g: 0 for g in HEALTH_GRADES}
     run = []
     for receipt in reversed(valid_priors):
+        if _legacy_boundary and not run:
+            break
         if receipt["health_grade"] != grade:
+            break
+        if _legacy_drift_shape(receipt) != \
+                _legacy_drift_shape(current_claimed):
             break
         run.append(receipt)
     trailing[grade] = len(run) + (1 if receipts else 0)
@@ -489,7 +543,8 @@ def evaluate_health_alert(health_receipts, bundles, *,
         if valid_priors else None
     score_delta = score_bps - previous_score \
         if isinstance(score_bps, int) \
-        and isinstance(previous_score, int) else None
+        and isinstance(previous_score, int) \
+        and not _legacy_boundary else None
 
     if inconsistent:
         level = 3
@@ -535,6 +590,7 @@ def evaluate_health_alert(health_receipts, bundles, *,
 
     recovery = bool(
         level == 0 and valid_priors
+        and not _legacy_boundary
         and valid_priors[-1]["health_grade"] != "healthy")
     if recovery:
         reasons.append("recovery_from_prior_non_healthy")
@@ -672,12 +728,22 @@ def evaluate_health_alert(health_receipts, bundles, *,
         if ack_summary["active"] and level >= 1 \
                 and not suppressed:
             if "health_receipt_remint_owed" in owed:
-                # Legacy-policy current never ack-suppresses,
+                # Legacy current never ack-suppresses,
                 # even against its own fingerprint.
-                warnings.append(
-                    "acknowledgement_cannot_suppress_"
-                    "legacy_policy_receipt")
-                reasons.append("legacy_policy_breaks_through_ack")
+                if any("receipt_legacy_health_identity_"
+                       "drift_" in f for f in blocked):
+                    warnings.append(
+                        "acknowledgement_cannot_suppress_"
+                        "legacy_health_receipt")
+                    reasons.append(
+                        "legacy_health_breaks_through_ack")
+                if any("receipt_legacy_policy_" in f
+                       for f in blocked):
+                    warnings.append(
+                        "acknowledgement_cannot_suppress_"
+                        "legacy_policy_receipt")
+                    reasons.append(
+                        "legacy_policy_breaks_through_ack")
             elif level == 3 \
                     and not policy["ack_can_suppress_page"]:
                 warnings.append(

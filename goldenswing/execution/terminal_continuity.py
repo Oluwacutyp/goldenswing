@@ -76,6 +76,7 @@ authenticity and never that a capture will happen next.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -251,6 +252,50 @@ def normalize_continuity_policy(policy=None) -> dict:
 
 LEGACY_POLICY_FINDING = (
     "receipt_legacy_policy_allow_demo_identity_change_unbound")
+# Continuity receipts minted before identity named per-
+# environment terminal-build downgrades/unknown/latest-known/
+# latest-bundle plus environmentless bundles carry the exact
+# old identity shape.  Blocked remint class, never complete,
+# never tamper for the old shape alone.
+LEGACY_IDENTITY_FINDING = (
+    "receipt_legacy_continuity_identity_unbound")
+_LEGACY_IDENTITY_ENV_KEYS = (
+    "terminal_build_downgrades",
+    "terminal_build_unknown_bundles",
+    "latest_known_terminal_build",
+    "latest_bundle_terminal_build")
+
+
+def legacy_identity_expected(recomputed):
+    """Old identity-shape reconstruction of a continuity receipt."""
+    expected = copy.deepcopy(recomputed)
+    identity = expected.get("identity")
+    if not isinstance(identity, dict):
+        return None
+    environments = identity.get("environments")
+    if not isinstance(environments, dict):
+        return None
+    for env in environments.values():
+        if isinstance(env, dict):
+            for key in _LEGACY_IDENTITY_ENV_KEYS:
+                env.pop(key, None)
+    identity.pop("environmentless", None)
+    return expected
+
+
+def _stored_identity_is_legacy(receipt):
+    identity = receipt.get("identity")
+    if not isinstance(identity, dict) \
+            or "environmentless" in identity:
+        return False
+    environments = identity.get("environments")
+    if not isinstance(environments, dict):
+        return False
+    return all(
+        isinstance(env, dict)
+        and not any(key in env
+                    for key in _LEGACY_IDENTITY_ENV_KEYS)
+        for env in environments.values())
 
 
 def legacy_policy_filled(policy, extra_keys=()):
@@ -1751,13 +1796,27 @@ def verify_continuity(receipt, bundles, *, index=None,
             and recomputed["policy"] == _legacy_filled
         if _legacy_policy:
             blocked.append(LEGACY_POLICY_FINDING)
+        _legacy_identity = _stored_identity_is_legacy(receipt)
+        _expected = legacy_identity_expected(recomputed) \
+            if _legacy_identity else None
+        if _expected is None:
+            _legacy_identity = False
+            _expected = recomputed
+        _pre_inconsistent = bool(inconsistent)
+        _mismatches = []
         for key in sorted(_RECEIPT_KEYS - {"continuity_hash"}):
             if key == "policy" and _legacy_policy:
                 continue
-            if receipt.get(key) != recomputed[key]:
-                inconsistent.append(f"receipt_{key}_mismatch")
+            if receipt.get(key) != _expected[key]:
+                _mismatches.append(f"receipt_{key}_mismatch")
+        inconsistent += _mismatches
+        _legacy_identity_exact = _legacy_identity \
+            and not _mismatches and not _pre_inconsistent
+        if _legacy_identity_exact:
+            blocked.append(LEGACY_IDENTITY_FINDING)
         if receipt.get("status") == "complete" \
-                and recomputed["status"] != "complete":
+                and recomputed["status"] != "complete" \
+                and not _legacy_identity_exact:
             inconsistent.append(
                 "continuity_status_promoted_to_complete_over_"
                 f"{recomputed['status']}")

@@ -74,7 +74,7 @@ from goldenswing.execution.terminal_health_alert import (
     ACTIONS, SEVERITIES)
 from goldenswing.execution.terminal_health_alert_delivery import (
     ANCHOR_FINDING_CLASSES, DELIVERY_STATES,
-    ROTATION_FINDING_CLASSES,
+    REMINT_FINDING_CLASSES, ROTATION_FINDING_CLASSES,
     SCHEMA as DELIVERY_SCHEMA, normalize_delivery_policy,
     rotation_finding_class)
 from goldenswing.execution.terminal_snapshot_archive import (
@@ -962,8 +962,13 @@ def watch_health_alert_delivery(
         reasons.append(
             "rotation_baseline_declared_not_recovery")
         warnings.append("rotation_at_baseline")
-        owed.append(
-            "active_generation_capture_or_rebind_proof")
+        if any(k in REMINT_FINDING_CLASSES
+               for k in _rotation_now):
+            owed.append("receipt_remint_owed")
+        if any(k not in REMINT_FINDING_CLASSES
+               for k in _rotation_now):
+            owed.append(
+                "active_generation_capture_or_rebind_proof")
         for _klass in _rotation_now:
             blocked.append(_klass)
         # Primary event must not read as a fresh start:
@@ -1013,8 +1018,13 @@ def watch_health_alert_delivery(
         owed.append("fresh_health_score_to_prove_recovery")
     elif _rotation_now and comparable:
         reasons.append("identity_key_rotation_in_watch_window")
-        owed.append(
-            "active_generation_capture_or_rebind_proof")
+        if any(k in REMINT_FINDING_CLASSES
+               for k in _rotation_now):
+            owed.append("receipt_remint_owed")
+        if any(k not in REMINT_FINDING_CLASSES
+               for k in _rotation_now):
+            owed.append(
+                "active_generation_capture_or_rebind_proof")
 
     for event in events:
         if event == "new_finding":

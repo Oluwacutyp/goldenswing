@@ -228,6 +228,10 @@ ROTATION_FINDING_CLASSES = (
      "unbound",
      "receipt_legacy_policy_allow_demo_identity_change_"
      "unbound"),
+    ("receipt_legacy_health_identity_drift_unbound",
+     "receipt_legacy_health_identity_drift_unbound"),
+    ("receipt_legacy_continuity_identity_unbound",
+     "receipt_legacy_continuity_identity_unbound"),
     ("rebind_adjacency_index_required_missing",
      "rebind_adjacency_index_required_missing"),
     ("rebind_adjacency_index_mismatch",
@@ -468,6 +472,13 @@ ANCHOR_FINDING_CLASSES = {
                           "audit_index_anchor",
                           "retention_index_anchor",
                           "external_proof"))}
+# Legacy receipt shapes whose remedy is re-minting from the
+# bundles, enumerated exactly: other receipt_legacy_* classes
+# (identity_key_id) keep their active-generation remedy.
+REMINT_FINDING_CLASSES = {
+    "receipt_legacy_policy_allow_demo_identity_change_unbound",
+    "receipt_legacy_health_identity_drift_unbound",
+    "receipt_legacy_continuity_identity_unbound"}
 # Closed suffix grammar after a rotation prefix: env /
 # entry location / field names only. Arbitrary suffix
 # text (even secret-shaped) is not collapse-accepted.
@@ -959,13 +970,13 @@ def audit_health_alert_delivery(
                 + verdict.get("inconsistent_findings", []))
             if klass})
         warnings += _rotation
-        if any(k.startswith("receipt_legacy_policy_")
+        if any(k in REMINT_FINDING_CLASSES
                for k in _rotation):
             owed.append("receipt_remint_owed")
         if any(k in ANCHOR_FINDING_CLASSES
                for k in _rotation):
             owed.append("external_index_anchor_owed")
-        if any(not k.startswith("receipt_legacy_policy_")
+        if any(k not in REMINT_FINDING_CLASSES
                and k not in ANCHOR_FINDING_CLASSES
                for k in _rotation):
             owed.append(

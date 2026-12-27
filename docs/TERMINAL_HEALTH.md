@@ -180,6 +180,39 @@ receipt blocks the same way (`continuity_receipt_remint_owed`,
 receipt is never a quiet level 0
 (`health_receipt_remint_owed`).
 
+Receipts minted before terminal build joined the
+`identity_drift` checks carry the exact 4-check component
+shape (no `terminal_build` basis, `//4` score, upgrade
+warnings degraded the overall grade) and a continuity hash
+from before continuity named per-environment build
+downgrades/unknown/latest-known/latest-bundle/environmentless.
+Those verify **blocked** named
+`receipt_legacy_health_identity_drift_unbound` -- never
+complete, never tamper for the old shape alone; every field
+must match the reconstructed old shape, excusing only the
+embedded continuity hash and consumed continuity recomputed
+hash. The verdict grade/score are always the recomputed
+current values, so a legacy drift-healthy/full-marks receipt
+over a build downgrade reads degraded at the current score,
+never current healthy. Re-mint from the bundles to clear it;
+an alert over one is never quiet and never ack/dedupe
+suppressed (`health_receipt_remint_owed`), and delivery
+names the class with `receipt_remint_owed`. A supplied
+pre-growth continuity receipt (exact old identity shape)
+blocks the same way named
+`receipt_legacy_continuity_identity_unbound` in continuity
+verify, in a fresh health score consuming it
+(`continuity_receipt_remint_owed`, `agrees: false`), and
+when supplied alongside its mint-time legacy health
+receipt. Excused continuity hashes must cohere (embedded
+== consumed recomputed == supplied when present). The
+verify verdict carries no `owed` field (legacy-policy
+precedent): remint is named by the blocked finding here
+and as owed downstream in alert/delivery. Legacy-shape
+alert priors are historical -- no remint owed -- but
+crossing the drift-rule boundary breaks persistence,
+nulls the score delta, and never reads as recovery.
+
 Exit codes: `0` evidence complete / receipt verified complete
 (the grade may still be `degraded` — read it), `3` blocked or
 inconsistent, `2` usage or unreadable input. Inputs are

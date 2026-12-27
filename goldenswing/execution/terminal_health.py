@@ -84,15 +84,17 @@ that a capture will happen next.  ``live_allowed`` /
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
 from datetime import datetime, timezone
 
 from goldenswing.execution.terminal_continuity import (
-    LEGACY_POLICY_FINDING, SCHEMA as CONTINUITY_SCHEMA,
-    legacy_policy_filled, monitor_continuity,
-    normalize_continuity_policy)
+    LEGACY_IDENTITY_FINDING, LEGACY_POLICY_FINDING,
+    SCHEMA as CONTINUITY_SCHEMA, _stored_identity_is_legacy,
+    legacy_identity_expected, legacy_policy_filled,
+    monitor_continuity, normalize_continuity_policy)
 from goldenswing.execution.terminal_retention_audit import (
     SCHEMA as AUDIT_SCHEMA)
 from goldenswing.execution.terminal_snapshot_archive import (
@@ -126,6 +128,25 @@ _RECEIPT_KEYS = {
     "honesty_bound", "live_allowed",
     "promotion_authorized", "health_hash"}
 CLAIM_SCOPE = "consistency_only_not_capture_authenticity"
+# Health receipts minted before terminal build joined the
+# identity_drift checks carry the exact 4-check component
+# shape (no terminal_build basis, //4 score, upgrade warnings
+# degraded the overall grade) and a continuity hash computed
+# before continuity named per-environment build downgrades /
+# unknown / latest-known / latest-bundle / environmentless.
+# Those verify blocked by this name -- remint owed, never
+# complete, never tamper for the old shape alone.  A stripped
+# and rehashed new receipt lands in the same blocked class;
+# the verdict grade/score are always the recomputed current
+# values, so a legacy healthy/10000 over a build downgrade
+# never reads as current healthy.
+LEGACY_DRIFT_FINDING = (
+    "receipt_legacy_health_identity_drift_unbound")
+_LEGACY_DRIFT_CHECKS = (
+    "login_stable_all_environments",
+    "server_stable_all_environments",
+    "symbol_base_stable",
+    "symbol_variant_unchanged")
 _HONESTY = ("Consistency at capture, chronology, continuity, "
             "cadence, identity-drift location and retention-"
             "chain coherence only; unkeyed hashes and self-"
@@ -418,19 +439,34 @@ def score_terminal_health(bundles, *, index=None,
         # False -- the stored receipt does not equal the
         # current-shape recomputation.
         _legacy_continuity = False
+        _legacy_continuity_findings = []
         if label == "continuity_receipt" and not agrees:
             _filled = legacy_policy_filled(
                 supplied.get("policy"))
-            if _filled is not None \
-                    and recomputed.get("policy") == _filled:
-                _expected = dict(recomputed)
-                _expected["policy"] = supplied["policy"]
-                _legacy_continuity = all(
-                    supplied.get(k) == _expected.get(k)
-                    for k in set(supplied) | set(_expected)
-                    if k != "continuity_hash")
+            _policy_legacy = _filled is not None \
+                and recomputed.get("policy") == _filled
+            _identity_legacy = \
+                _stored_identity_is_legacy(supplied)
+            _expected = legacy_identity_expected(recomputed) \
+                if _identity_legacy else dict(recomputed)
+            if _expected is not None:
+                if _policy_legacy:
+                    _expected["policy"] = supplied["policy"]
+                _legacy_continuity = (
+                    (_policy_legacy or _identity_legacy)
+                    and all(
+                        supplied.get(k) == _expected.get(k)
+                        for k in set(supplied) | set(_expected)
+                        if k != "continuity_hash"))
+                if _legacy_continuity:
+                    if _policy_legacy:
+                        _legacy_continuity_findings.append(
+                            LEGACY_POLICY_FINDING)
+                    if _identity_legacy:
+                        _legacy_continuity_findings.append(
+                            LEGACY_IDENTITY_FINDING)
         if _legacy_continuity:
-            blocked.append(LEGACY_POLICY_FINDING)
+            blocked.extend(_legacy_continuity_findings)
             owed.append("continuity_receipt_remint_owed")
         elif not agrees:
             inconsistent.append(
@@ -976,6 +1012,120 @@ def score_terminal_health(bundles, *, index=None,
     return receipt
 
 
+def _legacy_drift_expected(recomputed):
+    """Reconstruct the pre-build-scoring health receipt.
+
+    Exact inverse of the identity_drift 4->6 change plus the
+    overall-grade upgrade-warning exemption, derived from the
+    current recomputation only.  The embedded continuity hash
+    and consumed continuity recomputed hash cannot be
+    reconstructed (continuity identity shape also grew), so
+    the caller excuses those two hash fields -- and only
+    those -- when every other field matches this shape.
+    """
+    expected = copy.deepcopy(recomputed)
+    drift = next(
+        (c for c in expected["components"]
+         if c["name"] == "identity_drift"), None)
+    if drift is None or not isinstance(
+            drift.get("basis"), dict):
+        return None
+    checks = drift["basis"].get("checks")
+    if not isinstance(checks, dict) or any(
+            name not in checks
+            for name in _LEGACY_DRIFT_CHECKS):
+        return None
+    legacy_checks = {
+        name: checks[name] for name in _LEGACY_DRIFT_CHECKS}
+    drift["basis"] = {
+        k: v for k, v in drift["basis"].items()
+        if not k.startswith("terminal_build")}
+    drift["basis"]["checks"] = legacy_checks
+    if drift["score_basis"] != \
+            "unknown_no_bundles_to_score":
+        passed = sum(1 for v in legacy_checks.values()
+                     if v is True)
+        drift["score_bps"] = passed * 10000 // 4
+        drift["score_basis"] = (
+            "drift_checks_passed*10000//4_named_checks")
+        if drift["findings"]:
+            drift["grade"] = "critical"
+        elif not legacy_checks["symbol_variant_unchanged"]:
+            drift["grade"] = "degraded"
+        else:
+            drift["grade"] = "healthy"
+        drift["warnings"] = [
+            w for w in drift["warnings"]
+            if w.startswith("symbol_variant_")]
+    # Supplied pre-growth continuity consumed today adds
+    # legacy blocked findings + remint owed the mint-time
+    # receipt never carried (it agreed then).  Strip exactly
+    # those artifacts and recompute status/ok; the consumed
+    # continuity agrees/supplied-hash pair is excused by the
+    # caller under hash coherence.
+    _consume_artifacts = {
+        LEGACY_POLICY_FINDING, LEGACY_IDENTITY_FINDING}
+    if _consume_artifacts & set(expected["blocked_findings"]) \
+            and "continuity_receipt_remint_owed" \
+            in expected["owed"]:
+        expected["blocked_findings"] = [
+            f for f in expected["blocked_findings"]
+            if f not in _consume_artifacts]
+        expected["owed"] = [
+            o for o in expected["owed"]
+            if o != "continuity_receipt_remint_owed"]
+        expected["warnings"] = [
+            w for w in expected["warnings"]
+            if w != "owed:continuity_receipt_remint_owed"]
+        expected["findings"] = sorted(set(
+            expected["inconsistent_findings"]
+            + expected["blocked_findings"]))
+        if expected["inconsistent_findings"]:
+            expected["status"] = "inconsistent"
+        elif expected["blocked_findings"]:
+            expected["status"] = "blocked"
+        else:
+            expected["status"] = "complete"
+        expected["ok"] = expected["status"] == "complete"
+    known = [c["score_bps"] for c in expected["components"]
+             if c["score_bps"] is not None]
+    expected["score_bps"] = min(known) if known else None
+    expected["weakest_components"] = [
+        c["name"] for c in expected["components"]
+        if c["score_bps"] is not None
+        and c["score_bps"] == expected["score_bps"]]
+    if expected["status"] == "inconsistent":
+        expected["health_grade"] = "critical"
+    elif expected["status"] == "blocked":
+        staleness = next(
+            c for c in expected["components"]
+            if c["name"] == "staleness")
+        expected["health_grade"] = (
+            "unknown" if staleness["basis"].get("status")
+            == "no_timed_capture" else "critical")
+    elif any(c["grade"] != "healthy"
+             for c in expected["components"]) \
+            or expected["warnings"] or expected["owed"]:
+        expected["health_grade"] = "degraded"
+    else:
+        expected["health_grade"] = "healthy"
+    return expected
+
+
+def _stored_drift_checks(receipt):
+    components = receipt.get("components")
+    if not isinstance(components, list):
+        return None
+    for component in components:
+        if isinstance(component, dict) and component.get(
+                "name") == "identity_drift":
+            basis = component.get("basis")
+            checks = basis.get("checks") \
+                if isinstance(basis, dict) else None
+            return checks if isinstance(checks, dict) else None
+    return None
+
+
 def verify_terminal_health(receipt, bundles, *, index=None,
                            retention_plan=None,
                            retention_audit=None,
@@ -1150,52 +1300,112 @@ def verify_terminal_health(receipt, bundles, *, index=None,
             and recomputed["policy"] == _legacy_filled
         if _legacy_policy:
             blocked.append(LEGACY_POLICY_FINDING)
+        # Legacy-exact identity drift (pre-build-scoring
+        # mint): stored checks are exactly the old four and
+        # every field matches the reconstructed old shape,
+        # excusing only the two continuity hash fields the
+        # continuity identity growth moved.  Blocked named
+        # remint class, never complete; any other divergence
+        # mismatches by name as before.
+        _stored_checks = _stored_drift_checks(receipt)
+        _legacy_drift_candidate = _stored_checks is not None \
+            and set(_stored_checks) == set(_LEGACY_DRIFT_CHECKS)
+        _expected = _legacy_drift_expected(recomputed) \
+            if _legacy_drift_candidate else None
+        if _expected is None:
+            _legacy_drift_candidate = False
+            _expected = recomputed
+        _pre_inconsistent = bool(inconsistent)
+        _loop_mismatches = []
+        # Excused continuity hashes must cohere: embedded ==
+        # consumed recomputed == supplied (when present),
+        # exactly as a mint carrying them would.
+        _stored_cont = receipt.get("continuity") \
+            if isinstance(receipt.get("continuity"), dict) \
+            else {}
+        _stored_consumed = receipt.get("consumed_verdicts") \
+            if isinstance(receipt.get("consumed_verdicts"),
+                          dict) else {}
+        _stored_s_cont = _stored_consumed.get("continuity") \
+            if isinstance(_stored_consumed.get("continuity"),
+                          dict) else {}
+        _cont_hash = _stored_cont.get("continuity_hash")
+        _hash_coherent = isinstance(_cont_hash, str) \
+            and bool(_HEX64.match(_cont_hash)) \
+            and _stored_s_cont.get("recomputed_hash") \
+            == _cont_hash \
+            and _stored_s_cont.get("supplied_hash") \
+            in (None, _cont_hash)
         for key in sorted(_RECEIPT_KEYS - {"health_hash"}):
             if key == "policy" and _legacy_policy:
                 continue
-            if key == "continuity" and _legacy_policy:
+            if key == "continuity" and (_legacy_policy
+                    or _legacy_drift_candidate):
                 _stored = receipt.get(key) \
                     if isinstance(receipt.get(key), dict) \
                     else {}
-                _fresh = recomputed[key]
-                if all(_stored.get(k) == _fresh.get(k)
-                       for k in set(_stored) | set(_fresh)
-                       if k != "continuity_hash"):
+                _fresh = _expected[key]
+                _hash_ok = _hash_coherent
+                if _hash_ok and all(
+                        _stored.get(k) == _fresh.get(k)
+                        for k in set(_stored) | set(_fresh)
+                        if k != "continuity_hash"):
                     continue
-            if key == "consumed_verdicts" and _legacy_policy:
+            if key == "consumed_verdicts" and (
+                    _legacy_policy or _legacy_drift_candidate):
                 _stored = receipt.get(key) \
                     if isinstance(receipt.get(key), dict) \
                     else {}
-                _fresh = recomputed[key]
+                _fresh = _expected[key]
                 _s_cont = _stored.get("continuity") \
                     if isinstance(_stored.get("continuity"),
                                   dict) else {}
                 _f_cont = _fresh.get("continuity") or {}
-                _cont_ok = all(
+                _hash_ok = _hash_coherent
+                _agrees_ok = (
+                    _s_cont.get("agrees")
+                    == _f_cont.get("agrees")
+                    or ((_legacy_policy
+                         or _legacy_drift_candidate)
+                        and _s_cont.get("agrees")
+                        in (True, None)
+                        and _f_cont.get("agrees")
+                        in (True, False, None)))
+                _cont_ok = _hash_ok and _agrees_ok and all(
                     _s_cont.get(k) == _f_cont.get(k)
                     for k in set(_s_cont) | set(_f_cont)
-                    if k not in ("recomputed_hash", "agrees")) \
-                    and _s_cont.get("agrees") in (True, None) \
-                    and _f_cont.get("agrees") in (False, None)
+                    if k not in ("recomputed_hash", "agrees",
+                                 "supplied_hash"))
                 _rest_ok = all(
                     _stored.get(k) == _fresh.get(k)
                     for k in set(_stored) | set(_fresh)
                     if k != "continuity")
                 if _cont_ok and _rest_ok:
                     continue
-            if receipt.get(key) != recomputed[key]:
-                inconsistent.append(f"receipt_{key}_mismatch")
-        if receipt.get("status") == "complete" \
+            if receipt.get(key) != _expected[key]:
+                _loop_mismatches.append(
+                    f"receipt_{key}_mismatch")
+        inconsistent += _loop_mismatches
+        _legacy_drift_exact = _legacy_drift_candidate \
+            and not _loop_mismatches \
+            and not _pre_inconsistent
+        if _legacy_drift_exact:
+            blocked.append(LEGACY_DRIFT_FINDING)
+        if not _legacy_drift_exact \
+                and receipt.get("status") == "complete" \
                 and recomputed["status"] != "complete":
             inconsistent.append(
                 "health_status_promoted_to_complete_over_"
                 f"{recomputed['status']}")
-        if receipt.get("health_grade") == "healthy" \
+        if not _legacy_drift_exact \
+                and receipt.get("health_grade") == "healthy" \
                 and recomputed["health_grade"] != "healthy":
             inconsistent.append(
                 "health_grade_promoted_to_healthy_over_"
                 f"{recomputed['health_grade']}")
-        if isinstance(score, int) and not isinstance(score, bool) \
+        if not _legacy_drift_exact \
+                and isinstance(score, int) \
+                and not isinstance(score, bool) \
                 and recomputed["score_bps"] is not None \
                 and score > recomputed["score_bps"]:
             inconsistent.append("health_score_inflated")
@@ -1206,7 +1416,9 @@ def verify_terminal_health(receipt, bundles, *, index=None,
                       "retention_audit"):
             claimed_agrees = claimed.get(label, {}).get("agrees") \
                 if isinstance(claimed.get(label), dict) else None
-            if claimed_agrees is True and recomputed[
+            if claimed_agrees is True and not (
+                    _legacy_drift_exact
+                    and label == "continuity") and recomputed[
                     "consumed_verdicts"][label]["agrees"] is not True:
                 inconsistent.append(
                     f"consumed_{label}_agreement_forged")
