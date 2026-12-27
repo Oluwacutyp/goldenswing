@@ -12,7 +12,12 @@ pattern's value is timeframe-specific:
 - pullback context: same, restricted to price within 0.5 ATR
   of the TF's EMA50 (retest character).
 - QM context (M5/M15): patterns completing at the QM touch
-  bar, aligned/against vs all touches (live _simulate exits).
+  bar, aligned/against vs all touches (live _simulate exits;
+  its R is already net of the $0.24 spread charged inside
+  _simulate — measure_qm subtracted it again
+  (double-charging 0.48/risk); QM rows measured before the fix are
+  overstated-cost, re-run never adjust. Bias/pullback rows
+  use this script's own exit walk and charge SPREAD once).
 
 Unified exits for bias/pullback: stop 1.0x Wilder ATR14,
 target 1.5R, hold 48 bars, stop-first, spread $0.24 charged
@@ -355,7 +360,7 @@ def measure_qm(tf):
     atr = atr_series(h, l, c)
     p = dataclasses.replace(params, max_pattern_bars=10 ** 9,
                             max_retrace_bars=10 ** 9,
-                            min_target_r=0.0)
+                            min_target_r=1.5)
     eng = _QMEngine(p)
     touches = []
     for t in range(len(df)):
@@ -365,11 +370,11 @@ def measure_qm(tf):
         if (_fin(tc.target_r) is None or tc.target_r < 1.5
                 or _fin(tc.risk) is None or tc.risk <= 0):
             continue
-        sim = _simulate(dataclasses.replace(tc, min_target_r=0.0),
+        sim = _simulate(dataclasses.replace(tc, min_target_r=1.5),
                         o, h, l, c)
         if sim is None:
             continue
-        r = sim[3] - SPREAD / tc.risk
+        r = sim[3]  # net: _simulate charged SPREAD/risk
         ti = tc.touch_index
         rows.append((ti, r, df.index[ti]))
         for name, pdir in patterns_at(o, h, l, c,

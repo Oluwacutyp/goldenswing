@@ -3,8 +3,12 @@
 Before: legacy bar-count expiries (max_pattern / max_retrace /
 max_hold timeout).  After: continuous conviction re-judgment
 (execution/validity.py organ, age weight 0.0) in the QM engine.
-Spread $0.24 charged per trade in R, stop-first ladder exits
-(the live _simulate), non-overlap headline, halves by time.
+Spread $0.24 charged per trade in R inside the live
+_simulate (qm_m5 SPREAD/risk, once — this script must not
+subtract it again; it did, double-charging 0.48/risk),
+stop-first ladder exits, non-overlap headline, halves by time.
+Reports written before the fix are overstated-cost; re-run,
+never adjust.
 """
 from __future__ import annotations
 
@@ -19,7 +23,6 @@ from goldenswing.playbooks.qm_m5 import M5_PARAMS, _QMEngine, _simulate
 from goldenswing.playbooks.qm_m15 import M15_PARAMS
 
 EXP = Path.home() / "workspace/gs-mt5-export-20261211"
-SPREAD = 0.24
 
 
 def load(tf):
@@ -87,7 +90,7 @@ def run(df, params):
             if sim is None:
                 continue
             _entry, _stop, _target, r, exit_idx, reason = sim
-            r_net = r - SPREAD / touch.risk
+            r_net = r  # net: _simulate charged SPREAD/risk
             trades.append({
                 "touch": touch.touch_index, "exit": exit_idx,
                 "r": r_net, "reason": reason,

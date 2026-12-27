@@ -2,8 +2,12 @@
 
 Sequenced conviction evidence (goldenswing/playbooks/
 qm_checklist.py) vs the current clock-expiry QM population.
-Spread $0.24 charged per trade in R, stop-first ladder exits
-(the live _simulate), non-overlap headline, halves by time.
+Spread $0.24 charged per trade in R inside the live
+_simulate (qm_m5 SPREAD/risk, once — this script must not
+subtract it again; it did, double-charging 0.48/risk),
+stop-first ladder exits, non-overlap headline, halves by time.
+Rows measured before the fix are overstated-cost; re-run,
+never adjust.
 """
 from __future__ import annotations
 
@@ -19,7 +23,6 @@ from goldenswing.playbooks.qm_m5 import M5_PARAMS, _QMEngine, _simulate
 from goldenswing.playbooks.qm_m15 import M15_PARAMS
 
 EXP = Path.home() / "workspace/gs-mt5-export-20261211"
-SPREAD = 0.24
 
 
 def load(tf):
@@ -112,7 +115,7 @@ def population(tf, params):
     o, h, low, c = [df[x].to_numpy(float)
                     for x in ("open", "high", "low", "close")]
     p = dataclasses.replace(params, max_pattern_bars=10 ** 9,
-                            max_retrace_bars=10 ** 9, min_target_r=0.0)
+                            max_retrace_bars=10 ** 9, min_target_r=1.5)
     eng = _QMEngine(p)
     touches = []
     for t in range(len(df)):
@@ -123,13 +126,13 @@ def population(tf, params):
                 or _fin(tc.risk) is None or tc.risk <= 0
                 or not _dir_ok(tc.direction)):
             continue
-        sim = _simulate(dataclasses.replace(tc, min_target_r=0.0),
+        sim = _simulate(dataclasses.replace(tc, min_target_r=1.5),
                         o, h, low, c)
         if sim is None:
             continue
         rows.append({"touch": tc.touch_index, "dir": tc.direction,
                          "time": df.index[tc.touch_index],
-                         "r": sim[3] - SPREAD / tc.risk,
+                         "r": sim[3],  # net: _simulate charged SPREAD/risk
                          "wait": tc.touch_index - tc.break_index,
                          "qm_level": tc.qm_level, "_tc": tc})
     R = pd.DataFrame(rows)
