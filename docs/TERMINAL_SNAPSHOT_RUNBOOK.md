@@ -31,7 +31,13 @@ trading decision. Where this runbook disagrees with
    `--identity-key-env` name is refused exit 2. It HMAC-binds
    login/server in the manifest. It is never an argv value and
    never written into the bundle. Without it the manifest
-   blocks named (`identity_key_missing`).
+   blocks named (`identity_key_missing`). After a key
+   rotation, `--prev-identity-key-env` (default
+   `GS_TERMINAL_PREV_IDENTITY_KEY`) verifies old-generation
+   bundles verify-old only; `--rebind-proof` is refused by
+   name (`rebind_proof_refused_runbook_map_only`) — this
+   verifier is map-only, dual-signed proofs belong to
+   archive/continuity/health transition audits.
 3. **Declare the broker-server UTC offset.** MT5 tick times
    are server wall time. Pass the server's offset from UTC via
    `--server-utc-offset-seconds`; a wrong offset blocks as

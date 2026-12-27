@@ -686,7 +686,8 @@ def test_watch_rotation_vocab_and_baseline_declaration():
     receipt["delivery_audit_hash"] = _hash(receipt)
     watch = watch_health_alert_delivery(
         receipt, None, now=NOW + timedelta(minutes=5))
-    assert watch["events"] == ["baseline"], watch
+    assert watch["events"] == ["baseline", "new_finding"], watch
+    assert watch["primary_event"] == "new_finding", watch
     assert watch["status"] == "blocked", watch
     assert finding in watch["blocked_findings"]
     assert "rotation_baseline_declared_not_recovery" \
@@ -809,7 +810,8 @@ def test_watch_rotation_real_chain_wrappers_and_warnings():
     receipt["delivery_audit_hash"] = _hash(receipt)
     watch = watch_health_alert_delivery(
         receipt, None, now=NOW + timedelta(minutes=5))
-    assert watch["events"] == ["baseline"], watch
+    assert watch["events"] == ["baseline", "new_finding"], watch
+    assert watch["primary_event"] == "new_finding", watch
     assert watch["status"] == "blocked", watch
     assert finding in watch["blocked_findings"]
     assert "rotation_baseline_declared_not_recovery" \
@@ -844,3 +846,26 @@ def test_latest_unlabelled_record_generation_unknown():
             "archive_latest_record_generation_unknown")
         for f in verdict["blocked_findings"]), verdict
     assert "active_generation_capture_owed" in verdict["owed"]
+
+
+def test_rotation_suffix_grammar_and_primary_event():
+    from goldenswing.execution.terminal_health_alert_delivery \
+        import rotation_finding_class
+    # Closed suffix grammar: env/entry/field only.
+    assert rotation_finding_class(
+        "identity_key_generation_transition:demo:"
+        "entry_0->entry_1") == \
+        "identity_key_rotation_unattested"
+    assert rotation_finding_class(
+        "identity_key_generation_changed_in_archive:"
+        "demo:SECRET") is None
+    assert rotation_finding_class(
+        "identity_key_generation_changed_in_archive:") \
+        is None
+    assert rotation_finding_class(
+        "identity_key_generation_mismatch") == \
+        "identity_key_generation_mismatch"
+    assert rotation_finding_class(
+        "entry_2:identity_key_generation_changed_"
+        "in_archive:demo") == \
+        "identity_key_rotation_unattested"

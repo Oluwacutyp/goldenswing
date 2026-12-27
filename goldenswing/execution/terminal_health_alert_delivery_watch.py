@@ -784,6 +784,22 @@ def watch_health_alert_delivery(
             "active_generation_capture_or_rebind_proof")
         for _klass in _rotation_now:
             blocked.append(_klass)
+        # Primary event must not read as a fresh start:
+        # a rotation finding at baseline is a new finding
+        # against no comparable baseline.
+        if "new_finding" not in events:
+            events.append("new_finding")
+    _rotation_prev = sorted(
+        set(previous["findings"]) & _ROTATION_CLASSES) \
+        if previous["hash_verified"] else []
+    if _rotation_prev and not _rotation_now \
+            and "baseline" in events:
+        # Reverse absorption: rotation disappearing across
+        # a baseline reset is declared, never recovery.
+        reasons.append(
+            "rotation_absent_at_baseline_not_recovery")
+        warnings.append("rotation_resolved_unproven")
+        owed.append("fresh_health_score_to_prove_recovery")
     elif _rotation_now and comparable:
         reasons.append("identity_key_rotation_in_watch_window")
         owed.append(

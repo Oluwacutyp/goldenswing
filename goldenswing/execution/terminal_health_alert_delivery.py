@@ -180,7 +180,18 @@ ROTATION_FINDING_CLASSES = (
      "demo_proof_key_generation_unbound"),
     ("identity_hmac_transplanted_across_generations",
      "identity_hmac_transplanted_across_generations"),
+    ("identity_key_generation_mismatch",
+     "identity_key_generation_mismatch"),
+    ("demo_binding_key_generation_mismatch",
+     "demo_proof_key_generation_mismatch"),
 )
+# Closed suffix grammar after a rotation prefix: env /
+# entry location / field names only. Arbitrary suffix
+# text (even secret-shaped) is not collapse-accepted.
+_ROTATION_SUFFIX = re.compile(
+    r"^(?::(?:demo|real|contest|unknown|login_hmac|"
+    r"server_hmac|key_generation_absent|"
+    r"entry_\d{1,6}(?:->entry_\d{1,6})?))*$")
 _ROTATION_WRAPPERS = (
     "alert_verify:", "current_verify:", "archive:",
     "health:", "continuity:", "receipt_authentic_but_blocked:",
@@ -206,7 +217,10 @@ def rotation_finding_class(item):
             break
         nested = stripped
     for prefix, klass in ROTATION_FINDING_CLASSES:
-        if nested == prefix or nested.startswith(prefix + ":"):
+        if nested == prefix:
+            return klass
+        if nested.startswith(prefix + ":") and \
+                _ROTATION_SUFFIX.match(nested[len(prefix):]):
             return klass
     return None
 
