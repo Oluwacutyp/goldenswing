@@ -17,8 +17,8 @@ from pathlib import Path
 
 from goldenswing.execution.terminal_snapshot import produce_manifest
 from goldenswing.execution.terminal_continuity import (
-    legacy_policy_filled, monitor_continuity,
-    normalize_continuity_policy, verify_continuity)
+    monitor_continuity, normalize_continuity_policy,
+    verify_continuity)
 from goldenswing.execution.terminal_retention_audit import (
     audit_retention)
 from goldenswing.execution.terminal_snapshot_archive import (
@@ -332,7 +332,7 @@ def test_complete_hourly_demo_to_real_and_verify_roundtrip():
     assert "private_snapshot_storage_owed" in receipt["owed"]
     assert receipt["archive"]["index_anchor"]["anchored"] is False
     assert receipt["chronology"]["demo_binding"] == \
-        "symbol+server_hmac+login_hmac"
+        "symbol+symbol_spec+server_hmac+login_hmac"
     assert receipt["chronology"]["demo_age_seconds"] == 3600
     assert receipt["chronology"]["max_demo_age_seconds"] == 604800
     assert "Broker" not in repr(receipt)
@@ -1380,35 +1380,3 @@ def test_per_role_anchors_before_audit_retention():
     assert any("index_anchor_aliased_across_roles" in f
                for f in receipt3["findings"])
     assert receipt3["live_allowed"] is False
-
-
-def test_legacy_policy_filled_validates_values():
-    legacy = normalize_continuity_policy()
-    del legacy["allow_demo_identity_change"]
-    filled = legacy_policy_filled(legacy)
-    assert filled == {**legacy,
-                      "allow_demo_identity_change": False}
-    # Exact key set, invalid value: not the legacy shape.
-    for key, value in (
-            ("expected_cadence_seconds", "garbage"),
-            ("max_gap_seconds", -5),
-            ("require_index", "yes"),
-            ("expected_symbol", "bad symbol")):
-        bad = dict(legacy)
-        bad[key] = value
-        assert legacy_policy_filled(bad) is None, key
-    # Health extra keys are bool policy keys.
-    with_extra = {**legacy, "require_continuity_receipt": True}
-    assert legacy_policy_filled(
-        with_extra,
-        extra_keys={"require_continuity_receipt"}) is not None
-    with_extra["require_continuity_receipt"] = "yes"
-    assert legacy_policy_filled(
-        with_extra,
-        extra_keys={"require_continuity_receipt"}) is None
-    # Garbage shapes refuse as None, never crash or echo.
-    assert legacy_policy_filled("garbage") is None
-    assert legacy_policy_filled(legacy, extra_keys=123) is None
-    assert legacy_policy_filled(legacy, extra_keys="x") is None
-    assert legacy_policy_filled(
-        legacy, extra_keys={"require_index"}) is None

@@ -374,6 +374,10 @@ def score_terminal_health(bundles, *, index=None,
         identity_keys=identity_keys,
         rebind_proofs=rebind_proofs,
         expected_symbol=policy["expected_symbol"],
+        expected_symbol_digits=policy[
+            "expected_symbol_digits"],
+        expected_symbol_point=policy[
+            "expected_symbol_point"],
         require_index=policy["require_index"],
         require_live_demo=policy["require_live_demo"],
         allow_demo_identity_change=policy[
@@ -727,7 +731,13 @@ def score_terminal_health(bundles, *, index=None,
         score = passed * 10000 // len(drift_checks)
         hard_drift = _prefixed(all_findings, (
             "account_identity_drift", "server_identity_drift",
-            "symbol_base_drift", "symbol_variant_drift"))
+            "symbol_base_drift", "symbol_variant_drift",
+            "archive:symbol_spec_changed_in_archive",
+            "archive:symbol_spec_unknown_in_archive",
+            ))
+        hard_drift = sorted(set(hard_drift) | {
+            f for f in all_findings
+            if f.endswith(":symbol_spec_mismatch_expected")})
         if hard_drift:
             grade = "critical"
         elif not drift_checks["symbol_variant_unchanged"] \

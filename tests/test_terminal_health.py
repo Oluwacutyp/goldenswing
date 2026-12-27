@@ -629,7 +629,7 @@ def test_demo_first_broken_critical_chronology_score():
     assert demo["basis"]["checks"][
         "demo_first_satisfied_or_not_required"] is False
     assert demo["basis"]["demo_binding"] == \
-        "symbol+server_hmac+login_hmac"
+        "symbol+symbol_spec+server_hmac+login_hmac"
     assert any(f.startswith("demo_before_first_real")
                for f in demo["findings"])
     assert "live_demo_capture_owed" in receipt["owed"]

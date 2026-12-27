@@ -292,6 +292,8 @@ def _refuse_out_over_input(args):
         raise InputRefused(f"out_is_symlink:{args.out}")
     out_resolved = out.resolve()
     skip = {"out", "mode", "expected_symbol",
+            "expected_symbol_digits",
+            "expected_symbol_point",
             "identity_key_env", "prev_identity_key_env"}
     inputs = []
     for name, value in vars(args).items():
@@ -374,7 +376,9 @@ def _read_optional(path, label):
 def _health_policy_from_args(args):
     policy = {}
     for name in ("expected_cadence_seconds", "max_gap_seconds",
-                 "stale_after_seconds", "expected_symbol"):
+                 "stale_after_seconds", "expected_symbol",
+                 "expected_symbol_digits",
+                 "expected_symbol_point"):
         value = getattr(args, name)
         if value is not None:
             policy[name] = value
@@ -441,6 +445,10 @@ def _add_common(parser):
     parser.add_argument("--stale-after-seconds", type=_bounded_int,
                         default=None)
     parser.add_argument("--expected-symbol", default=None)
+    parser.add_argument("--expected-symbol-digits",
+                        type=int, default=None)
+    parser.add_argument("--expected-symbol-point",
+                        type=float, default=None)
     parser.add_argument("--require-live-demo",
                         action="store_true")
     parser.add_argument("--require-retention-chain",

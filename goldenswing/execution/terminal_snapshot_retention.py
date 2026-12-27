@@ -390,6 +390,8 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
             "environment": record["environment"],
             "proof_level": record["proof_level"],
             "symbol": record["symbol"],
+            "symbol_digits": record.get("symbol_digits"),
+            "symbol_point": record.get("symbol_point"),
             "status_at_capture": verdict["status"],
             "bundle_hash": bundle_hash,
             "bundle_path": record.get("bundle_path"),
@@ -474,6 +476,8 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
             "continuity": simulated["continuity"]
             if simulated else {},
             "symbols": simulated["symbols"] if simulated else [],
+            "symbol_specs": simulated.get("symbol_specs", [])
+            if simulated else [],
             "findings": simulated["findings"] if simulated else [],
             "verdict_hash": simulated["verdict_hash"]
             if simulated else None,

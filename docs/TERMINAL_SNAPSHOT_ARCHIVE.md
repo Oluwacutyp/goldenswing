@@ -43,7 +43,8 @@ python scripts/terminal_snapshot_archive.py \
 ```
 
 Entries are capture-ordered and hash-chained: each entry binds
-the previous entry hash, its bundle's relative path, symbol and
+the previous entry hash, its bundle's relative path, symbol
+name and quoting spec (`symbol_digits`/`symbol_point`) and
 login/server HMACs, so deleting, inserting, reordering,
 renaming, swapping or editing an entry breaks agreement by
 name. The builder refuses to backdate an index before the last
@@ -53,7 +54,8 @@ inconsistent included. Exit 0 only when every indexed bundle
 was complete at capture and a complete live demo is present
 (or `--allow-rehearsal-only` explicitly accepts a
 rehearsal-only index). Audit-only flags (`--require-*`,
-`--expected-symbol`, gap/retention bounds) are refused in
+`--expected-symbol`, `--expected-symbol-digits`/
+`--expected-symbol-point`, gap/retention bounds) are refused in
 `--build-index` mode, never silently ignored. `--out` must not
 already exist or resolve to any input (index, bundle, archive
 entry); pick a new path to rebuild. Output is written through
@@ -164,8 +166,11 @@ cannot see:
   7 days) before the first real capture it proves (later
   reals are bound by identity/symbol continuity)
   (`demo_proof_expired`), and is bound by exact symbol
-  (`XAUUSD.m` demo does not prove `XAUUSD` real) and by
-  server/login HMAC. The actual demo bundle is supplied to the
+  (`XAUUSD.m` demo does not prove `XAUUSD` real), by quoting
+  spec (same name at digits 3 does not prove digits 2;
+  absent spec is `demo_proof_unbound:symbol_digits_absent` /
+  `symbol_point_absent`, never waived by identity change),
+  and by server/login HMAC. The actual demo bundle is supplied to the
   per-bundle verifier, never a demo hash alone. Demo and real accounts legitimately differ
   on a real host, so declare that explicitly with
   `--allow-demo-identity-change` (named in the verdict notes);
@@ -182,17 +187,41 @@ cannot see:
   account). Symbol changes block; continuity/expected-symbol
   compare the base instrument, but demo binding above is
   exact, so a suffix change between demo and real blocks.
+  Quoting-spec drift under one exact name blocks too
+  (`symbol_spec_changed_in_archive:<symbol>`): digits 2 /
+  point 0.01 becoming digits 3 / point 0.001 reprices
+  friction 10x and is not the same instrument spec. An
+  unknown spec beside known spec for that name blocks
+  (`symbol_spec_unknown_in_archive`); declare the expected
+  spec with `--expected-symbol-digits` +
+  `--expected-symbol-point` (a coherent pair) to bind it
+  outright (`symbol_spec_mismatch_expected`).
 - **Declared bounds.** `--max-gap-seconds` and
   `--max-retention-seconds` block by name when exceeded. The
   audit is read-only: it never deletes, rotates, or rewrites a
   bundle or the index. Retention is the owner's decision.
 - **Index agreement.** Missing bundles, unindexed bundles,
   edited or re-hashed entries that disagree with the bundles
-  (path, symbol, identity HMACs included), broken chains, a
+  (path, symbol name/spec, identity HMACs included), broken
+  chains, a
   rewritten `honesty_bound` (exact-checked), and backdated or
   future-dated indexes are inconsistent by name. Index keys and
   string values are scanned for raw identity and secret-shaped
   content; findings name the position, never echo the value.
+  Legacy entries predating the spec pair (both fields absent)
+  dual-accept as unknown spec and are never relabelled; a
+  lone digits or point field is no producer shape and is
+  inconsistent by name. Spec-present entries are the current
+  full shape only (key_id/terminal_build predate spec).
+  A legacy/mixed index owes `index_symbol_spec_unbound_legacy`
+  + `archive_index_rebuild_owed`; rebuild the index to record
+  spec. The index schema stays `/1` while the entry shape
+  grows, the key_id/terminal_build precedent: strict external
+  consumers must accept the added entry fields. Stored
+  continuity/health receipts minted before spec binding embed
+  the old archive verdict hash/binding and verify
+  inconsistent against current recomputation; remint them,
+  they never verify complete.
 - **Snapshot recomputation.** `--require-snapshot-recompute`
   demands every complete bundle carry its private snapshot and
   verify by full recomputation with the identity key.

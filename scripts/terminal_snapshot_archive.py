@@ -459,17 +459,30 @@ def _rebuild_refusal(args, old_index, built):
         return "rebuild_index_entries_malformed"
     dropped = sorted(set(old_by) - set(new_by))
     added = sorted(set(new_by) - set(old_by))
+    def _spec(entry):
+        if "symbol_digits" not in entry:
+            return None
+        return (entry.get("symbol_digits"),
+                entry.get("symbol_point"))
     changed = sorted(
         path for path in set(old_by) & set(new_by)
         if old_by[path].get("bundle_hash")
         != new_by[path].get("bundle_hash")
         or old_by[path].get("status_at_capture")
-        != new_by[path].get("status_at_capture"))
+        != new_by[path].get("status_at_capture")
+        or _spec(old_by[path]) is not None
+        and _spec(new_by[path]) is not None
+        and _spec(old_by[path]) != _spec(new_by[path]))
+    spec_upgraded = sorted(
+        path for path in set(old_by) & set(new_by)
+        if _spec(old_by[path]) is None
+        and _spec(new_by[path]) is not None)
     print(f"rebuild old_entries={len(old_by)} "
           f"new_entries={len(new_by)} added={len(added)} "
           f"dropped={len(dropped)} changed={len(changed)} "
           f"old_head={old_index.get('head_entry_hash')} "
-          f"new_head={built['head_entry_hash']}",
+          f"new_head={built['head_entry_hash']} "
+          f"symbol_spec_upgraded={len(spec_upgraded)}",
           file=sys.stderr)
     if dropped and not args.allow_entry_drop:
         return ("rebuild_entry_drop_refused:"
@@ -546,6 +559,14 @@ def main(argv=None) -> int:
     parser.add_argument("--require-snapshot-recompute",
                         action="store_true")
     parser.add_argument("--expected-symbol", default=None)
+    parser.add_argument("--expected-symbol-digits", type=int,
+                        default=None,
+                        help="expected quoting-spec digits; "
+                             "pair with --expected-symbol-point")
+    parser.add_argument("--expected-symbol-point", type=float,
+                        default=None,
+                        help="expected quoting-spec point; "
+                             "pair with --expected-symbol-digits")
     parser.add_argument("--max-gap-seconds", type=int, default=None)
     parser.add_argument("--max-retention-seconds", type=int,
                         default=None)
@@ -626,6 +647,10 @@ def main(argv=None) -> int:
                  args.require_snapshot_recompute),
                 ("--expected-symbol",
                  args.expected_symbol is not None),
+                ("--expected-symbol-digits",
+                 args.expected_symbol_digits is not None),
+                ("--expected-symbol-point",
+                 args.expected_symbol_point is not None),
                 ("--max-gap-seconds",
                  args.max_gap_seconds is not None),
                 ("--max-retention-seconds",
@@ -802,25 +827,31 @@ def main(argv=None) -> int:
         return 0 if statuses and all(
             s == "complete" for s in statuses) else 3
 
-    verdict = audit_archive(
-        bundles, index=index, identity_key=identity_key,
-        identity_keys=identity_keys,
-        rebind_proofs=rebind_proofs,
-        expected_symbol=args.expected_symbol,
-        max_gap_seconds=args.max_gap_seconds,
-        max_retention_seconds=args.max_retention_seconds,
-        require_index=args.require_index,
-        require_live_demo=not args.allow_rehearsal_only,
-        require_snapshot_recompute=args.require_snapshot_recompute,
-        bundle_paths=labels,
-        max_demo_age_seconds=args.max_demo_age_seconds,
-        allow_demo_identity_change=
-        args.allow_demo_identity_change,
-        expected_index_hash=args.expected_index_hash,
-        index_anchor=index_anchor,
-        prev_index_anchor=prev_index_anchor,
-        external_proof=external_proof,
-        external_trust=external_trust)
+    try:
+        verdict = audit_archive(
+            bundles, index=index, identity_key=identity_key,
+            identity_keys=identity_keys,
+            rebind_proofs=rebind_proofs,
+            expected_symbol=args.expected_symbol,
+            expected_symbol_digits=args.expected_symbol_digits,
+            expected_symbol_point=args.expected_symbol_point,
+            max_gap_seconds=args.max_gap_seconds,
+            max_retention_seconds=args.max_retention_seconds,
+            require_index=args.require_index,
+            require_live_demo=not args.allow_rehearsal_only,
+            require_snapshot_recompute=args.require_snapshot_recompute,
+            bundle_paths=labels,
+            max_demo_age_seconds=args.max_demo_age_seconds,
+            allow_demo_identity_change=
+            args.allow_demo_identity_change,
+            expected_index_hash=args.expected_index_hash,
+            index_anchor=index_anchor,
+            prev_index_anchor=prev_index_anchor,
+            external_proof=external_proof,
+            external_trust=external_trust)
+    except ValueError as exc:
+        print(f"usage: {exc}", file=sys.stderr)
+        return 2
     try:
         _emit(args, verdict)
     except InputRefused as exc:

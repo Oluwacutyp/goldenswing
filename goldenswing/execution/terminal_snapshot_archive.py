@@ -191,19 +191,31 @@ _INDEX_KEYS = {
     "promotion_authorized", "sent", "external_send", "deleted"}
 _ENTRY_KEYS = {
     "sequence", "captured_at", "environment", "proof_level",
-    "source", "symbol", "bundle_path", "login_hmac",
+    "source", "symbol", "symbol_digits", "symbol_point",
+    "bundle_path", "login_hmac",
     "server_hmac", "bundle_hash", "manifest_hash",
     "receipt_hash", "snapshot_hash", "has_snapshot",
     "status_at_capture", "key_id", "terminal_build",
     "prev_entry_hash", "entry_hash"}
-# Legacy index entries predate key_id / terminal_build:
-# unknown generation/version, dual-accepted like legacy
-# manifests/receipts; never relabelled with a build the
-# entry did not record.
-_LEGACY_ENTRY_KEYS = _ENTRY_KEYS - {"key_id",
-                                    "terminal_build"}
-_LEGACY_ENTRY_KEYS_KEYED = _ENTRY_KEYS - {"terminal_build"}
-_LEGACY_ENTRY_KEYS_UNKEYED = _ENTRY_KEYS - {"key_id"}
+# Legacy index entries predate key_id / terminal_build /
+# symbol spec: unknown generation/version/spec,
+# dual-accepted like legacy manifests/receipts; never
+# relabelled with a build or quoting spec the entry did
+# not record. The spec pair is both-or-neither: a lone
+# digits or point field is no producer shape, legacy or
+# current, and refuses as keys mismatch.
+_SPEC_KEYS = {"symbol_digits", "symbol_point"}
+# Era-pinned entry shapes: spec-present is the current
+# full set only (key_id/terminal_build predate spec, so
+# spec without them is no producer era); spec-absent is
+# the four historical key_id/terminal_build combinations.
+# The spec pair is both-or-neither in every era.
+_ENTRY_KEY_SETS = tuple(
+    _ENTRY_KEYS - drop
+    for drop in (
+        set(), _SPEC_KEYS, _SPEC_KEYS | {"key_id"},
+        _SPEC_KEYS | {"terminal_build"},
+        _SPEC_KEYS | {"key_id", "terminal_build"}))
 _FALSE_FLAGS = ("live_allowed", "promotion_authorized", "sent",
                 "external_send", "deleted")
 _SECRET_KEY_PARTS = ("password", "passwd", "secret", "token",
@@ -243,6 +255,58 @@ def _clean(value, allowed):
 def _clean_symbol(value):
     return value if isinstance(value, str) \
         and _SYMBOL_OK.match(value) else None
+
+
+def _clean_digits(value):
+    return value if type(value) is int \
+        and 0 <= value <= 8 else None
+
+
+def _clean_point(value):
+    if type(value) not in (int, float) \
+            or isinstance(value, bool):
+        return None
+    point = float(value)
+    return point if math.isfinite(point) and point > 0 \
+        else None
+
+
+def _spec_coherent(digits, point):
+    """Digits/point pair agreement, evidence tolerance.
+
+    Both absent is the legacy/unknown spec (coherent as
+    unknown, judged by the caller); one absent is no
+    producer shape. Point is the measured value, stored
+    as reported and tolerance-checked, never rewritten
+    to 10**-digits.
+    """
+    if digits is None and point is None:
+        return True
+    if digits is None or point is None:
+        return False
+    expected = 10.0 ** -digits
+    return abs(point - expected) <= 1e-6 * expected
+
+
+def _record_spec(symbol_obj):
+    """Coherent canonical spec, or unknown (None, None).
+
+    Incoherent or half-known manifest spec is unknown,
+    never bound verbatim into an index entry: the bundle
+    verdict already blocks the incoherence by name, and
+    unknown spec blocks continuity by its own name. The
+    point canonicalises to exactly 10**-digits (the
+    measured value was tolerance-validated in evidence),
+    so tolerance neighbours are one spec and one hash.
+    """
+    digits = _clean_digits(symbol_obj.get("digits"))
+    point = _clean_point(symbol_obj.get("point"))
+    if not _spec_coherent(digits, point) \
+            or digits is None:
+        return {"symbol_digits": None,
+                "symbol_point": None}
+    return {"symbol_digits": digits,
+            "symbol_point": 10.0 ** -digits}
 
 
 def _clean_path(value):
@@ -402,6 +466,27 @@ def _demo_binding(demo, record, max_demo_age_seconds,
             elif field == "symbol" \
                     or not allow_demo_identity_change:
                 reasons.append(f"demo_proof_{label}_mismatch")
+    # Symbol-spec binding, mirroring the runbook: name
+    # equality alone let a demo on a different quoting
+    # spec (same name, digits 3 vs real digits 2) prove
+    # the real bundle at archive level. Digits exact,
+    # measured point within tolerance, absent spec named
+    # unbound; never waived by identity change or rebind
+    # attestation (login/server only).
+    if demo.get("symbol_digits") is None \
+            or record.get("symbol_digits") is None:
+        reasons.append(
+            "demo_proof_unbound:symbol_digits_absent")
+    elif demo["symbol_digits"] != record["symbol_digits"]:
+        reasons.append("demo_proof_symbol_digits_mismatch")
+    _demo_point = demo.get("symbol_point")
+    _real_point = record.get("symbol_point")
+    if _demo_point is None or _real_point is None:
+        reasons.append(
+            "demo_proof_unbound:symbol_point_absent")
+    elif abs(_demo_point - _real_point) \
+            > 1e-6 * _real_point:
+        reasons.append("demo_proof_symbol_point_mismatch")
     # Terminal-version binding, mirroring the runbook:
     # demo build must equal real build, never waived by
     # identity change or rebind attestation.
@@ -418,7 +503,11 @@ def rebind_covers(rebind_proofs, identity_keys, *,
                   environment, old_key_id, new_key_id,
                   old_login_hmac, old_server_hmac,
                   new_login_hmac, new_server_hmac,
-                  symbol=None, old_bundle_hash=None,
+                  symbol=None, old_symbol_digits=None,
+                  old_symbol_point=None,
+                  new_symbol_digits=None,
+                  new_symbol_point=None,
+                  old_bundle_hash=None,
                   new_bundle_hash=None, old_captured=None,
                   new_captured=None, used=None):
     """Valid dual-signed proof covering this exact rotation
@@ -446,7 +535,26 @@ def rebind_covers(rebind_proofs, identity_keys, *,
             or not isinstance(new_captured, datetime) \
             or old_captured.tzinfo is None \
             or new_captured.tzinfo is None \
-            or new_captured < old_captured:
+            or new_captured < old_captured \
+            or _clean_digits(old_symbol_digits) \
+            != old_symbol_digits \
+            or _clean_digits(new_symbol_digits) \
+            != new_symbol_digits \
+            or old_symbol_digits is None \
+            or new_symbol_digits is None \
+            or not _spec_coherent(
+                old_symbol_digits,
+                _clean_point(old_symbol_point)) \
+            or not _spec_coherent(
+                new_symbol_digits,
+                _clean_point(new_symbol_point)) \
+            or old_symbol_digits != new_symbol_digits \
+            or abs(float(old_symbol_point)
+                   - float(new_symbol_point)) \
+            > 1e-6 * float(new_symbol_point):
+        # Spec continuity is part of the transition: the
+        # proof binds the symbol name only, so unknown or
+        # changed quoting spec never covers.
         return False
     for proof in rebind_proofs:
         if not isinstance(proof, dict):
@@ -516,6 +624,7 @@ def _verify_all(bundles, *, identity_key, audit_now,
             "bundle_path_supplied": position < len(paths)
             and paths[position] is not None,
             "symbol": _clean_symbol(symbol_obj.get("name")),
+            **_record_spec(symbol_obj),
             "login_hmac": account.get("login_hmac")
             if isinstance(account.get("login_hmac"), str)
             and _HEX64.match(account["login_hmac"]) else None,
@@ -706,6 +815,8 @@ def _entry(record, prev_entry_hash):
         "proof_level": record["proof_level"],
         "source": record["source"],
         "symbol": record["symbol"],
+        "symbol_digits": record.get("symbol_digits"),
+        "symbol_point": record.get("symbol_point"),
         "bundle_path": record.get("bundle_path"),
         "login_hmac": record.get("login_hmac"),
         "server_hmac": record.get("server_hmac"),
@@ -859,7 +970,8 @@ def _audit_index(index, records, audit_now):
     blocked: list[str] = []
     summary = {"present": index is not None, "ok": False,
                "entry_count": None, "head_entry_hash": None,
-               "index_hash": None}
+               "index_hash": None,
+               "symbol_spec_bound_entries": None}
     if index is None:
         return inconsistent, blocked, summary
     if not isinstance(index, dict):
@@ -919,10 +1031,21 @@ def _audit_index(index, records, audit_now):
         if not isinstance(entry, dict):
             inconsistent.append(f"{label}_not_object")
             continue
-        if set(entry) not in (_ENTRY_KEYS, _LEGACY_ENTRY_KEYS,
-                            _LEGACY_ENTRY_KEYS_KEYED,
-                                      _LEGACY_ENTRY_KEYS_UNKEYED):
+        if set(entry) not in _ENTRY_KEY_SETS:
             inconsistent.append(f"{label}_keys_mismatch")
+        if "symbol_digits" in entry and (
+                _clean_digits(entry["symbol_digits"])
+                != entry["symbol_digits"]
+                or type(entry.get("symbol_point"))
+                is not float
+                and entry.get("symbol_point") is not None
+                or _clean_point(entry.get("symbol_point"))
+                != entry.get("symbol_point")
+                or not _spec_coherent(
+                    entry["symbol_digits"],
+                    entry.get("symbol_point"))):
+            inconsistent.append(
+                f"{label}_symbol_spec_malformed")
         if "key_id" in entry and entry["key_id"] is not None \
                 and not (isinstance(entry["key_id"], str)
                          and KEY_ID_RE.match(entry["key_id"])):
@@ -979,14 +1102,16 @@ def _audit_index(index, records, audit_now):
         record = matches[0]
         expected = _entry(record, entry.get("prev_entry_hash"))
         for field in ("captured_at", "environment", "proof_level",
-                      "source", "symbol", "bundle_path",
+                      "source", "symbol", "symbol_digits",
+                      "symbol_point", "bundle_path",
                       "login_hmac", "server_hmac", "manifest_hash",
                       "receipt_hash", "snapshot_hash",
                       "has_snapshot", "status_at_capture",
                       "key_id", "terminal_build"):
-            if field in ("key_id", "terminal_build") \
+            if field in ("key_id", "terminal_build",
+                         "symbol_digits", "symbol_point") \
                     and field not in entry:
-                continue  # legacy entry: unknown gen/build
+                continue  # legacy: unknown gen/build/spec
             if field == "status_at_capture" \
                     and entry.get(field) == "blocked" \
                     and expected[field] == "complete" \
@@ -1005,6 +1130,15 @@ def _audit_index(index, records, audit_now):
         if bundle_hash not in seen_bundle_hashes:
             inconsistent.append(
                 f"unindexed_bundle:{record['sequence']}")
+    _spec_bound = sum(
+        1 for e in entries
+        if isinstance(e, dict) and "symbol_digits" in e)
+    summary["symbol_spec_bound_entries"] = _spec_bound
+    if entries and _spec_bound < len(entries):
+        # Legacy/mixed index: spec agreement was skipped
+        # for the spec-less entries, never silently bound.
+        summary["owed"] = ["index_symbol_spec_unbound_legacy",
+                           "archive_index_rebuild_owed"]
     summary["ok"] = not inconsistent
     return inconsistent, blocked, summary
 
@@ -1062,9 +1196,7 @@ def verified_index_entries(index, *, now=None):
     times = []
     for position, entry in enumerate(entries):
         if not isinstance(entry, dict) \
-                or set(entry) not in (_ENTRY_KEYS, _LEGACY_ENTRY_KEYS,
-                                      _LEGACY_ENTRY_KEYS_KEYED,
-                            _LEGACY_ENTRY_KEYS_UNKEYED):
+                or set(entry) not in _ENTRY_KEY_SETS:
             raise ValueError(
                 f"archive_index_entry_{position}_keys_mismatch")
         if not isinstance(entry.get("sequence"), int) \
@@ -1112,6 +1244,19 @@ def verified_index_entries(index, *, now=None):
                 or not isinstance(entry.get("has_snapshot"), bool) \
                 or entry.get("symbol") is not None \
                 and _clean_symbol(entry["symbol"]) is None \
+                or "symbol_digits" in entry and (
+                    _clean_digits(entry["symbol_digits"])
+                    != entry["symbol_digits"]
+                    or type(entry.get("symbol_point"))
+                    is not float
+                    and entry.get("symbol_point")
+                    is not None
+                    or _clean_point(
+                        entry.get("symbol_point"))
+                    != entry.get("symbol_point")
+                    or not _spec_coherent(
+                        entry["symbol_digits"],
+                        entry.get("symbol_point"))) \
                 or entry.get("bundle_path") is not None \
                 and _clean_path(entry["bundle_path"]) is None:
             raise ValueError(
@@ -2748,6 +2893,30 @@ def _adjacency_consumer_check(proof, index, *, now):
                     entry.get("receipt_hash"), str) \
                 or not _HEX64.match(entry["receipt_hash"]):
             return "rebind_adjacency_index_mismatch"
+    # Symbol-spec binding across the transition: the
+    # proof binds the symbol name only, so a quoting-spec
+    # change under the same name (digits 2 -> 3) across a
+    # rotation was invisible to the adjacency consumer.
+    # Legacy entries without the spec pair cannot prove
+    # spec continuity and refuse by name; present spec
+    # must be known, coherent, and equal either side.
+    if "symbol_digits" not in old_entry \
+            or "symbol_digits" not in new_entry:
+        return "rebind_adjacency_symbol_spec_unbound"
+    if not _spec_coherent(old_entry.get("symbol_digits"),
+                          old_entry.get("symbol_point")) \
+            or not _spec_coherent(
+                new_entry.get("symbol_digits"),
+                new_entry.get("symbol_point")) \
+            or old_entry.get("symbol_digits") is None \
+            or new_entry.get("symbol_digits") is None:
+        return "rebind_adjacency_symbol_spec_unbound"
+    if old_entry["symbol_digits"] \
+            != new_entry["symbol_digits"] \
+            or abs(old_entry["symbol_point"]
+                   - new_entry["symbol_point"]) \
+            > 1e-6 * new_entry["symbol_point"]:
+        return "rebind_adjacency_symbol_spec_mismatch"
     old_captured = _parse_time(old_entry.get("captured_at"))
     new_captured = _parse_time(new_entry.get("captured_at"))
     rebound = _parse_time(proof.get("rebound_at"))
@@ -2779,6 +2948,24 @@ def _adjacency_consumer_check(proof, index, *, now):
                 in_window
                 or entry.get("environment") in envs):
             return "rebind_not_adjacent_in_index"
+        if (in_window or entry.get("environment") in envs) \
+                and ("symbol_digits" not in entry
+                     or entry.get("symbol_digits") is None
+                     or entry.get("symbol_point") is None
+                     or not _spec_coherent(
+                         entry.get("symbol_digits"),
+                         entry.get("symbol_point"))):
+            # Relevant intervening capture with unknown
+            # spec could hide a spec flip-flop between
+            # the endpoints.
+            return "rebind_adjacency_symbol_spec_unbound"
+        if (in_window or entry.get("environment") in envs) \
+                and (entry.get("symbol_digits")
+                     != old_entry.get("symbol_digits")
+                     or abs(entry["symbol_point"]
+                            - old_entry["symbol_point"])
+                     > 1e-6 * old_entry["symbol_point"]):
+            return "rebind_adjacency_symbol_spec_mismatch"
         if captured == rebound \
                 or entry.get("key_id") \
                 == proof["old_key_id"] \
@@ -2873,6 +3060,8 @@ def gate_rebind_proofs(rebind_proofs, index, identity_keys,
 def audit_archive(bundles, *, index=None, now=None,
                   identity_key=None, identity_keys=None,
                   rebind_proofs=None, expected_symbol=None,
+                  expected_symbol_digits=None,
+                  expected_symbol_point=None,
                   max_gap_seconds=None, max_retention_seconds=None,
                   require_index=False, require_live_demo=False,
                   require_snapshot_recompute=False,
@@ -2902,6 +3091,24 @@ def audit_archive(bundles, *, index=None, now=None,
     max_demo_age_seconds = _strict_positive_int(
         max_demo_age_seconds, "max_demo_age_seconds") \
         or MAX_DEMO_AGE_SECONDS
+    if expected_symbol_digits is not None and \
+            _clean_digits(expected_symbol_digits) \
+            != expected_symbol_digits:
+        raise ValueError(
+            "expected_symbol_digits_out_of_range")
+    if expected_symbol_point is not None and \
+            _clean_point(expected_symbol_point) \
+            != expected_symbol_point:
+        raise ValueError(
+            "expected_symbol_point_not_positive")
+    if (expected_symbol_digits is None) != \
+            (expected_symbol_point is None):
+        raise ValueError(
+            "expected_symbol_spec_pair_required")
+    if expected_symbol_digits is not None and \
+            not _spec_coherent(expected_symbol_digits,
+                               float(expected_symbol_point)):
+        raise ValueError("expected_symbol_spec_incoherent")
     inconsistent: list[str] = []
     blocked: list[str] = []
     notes: list[str] = []
@@ -3234,6 +3441,14 @@ def audit_archive(bundles, *, index=None, now=None,
                             symbol=_prev.get("symbol")
                             if _prev.get("symbol")
                             == _r.get("symbol") else None,
+                            old_symbol_digits=_prev.get(
+                                "symbol_digits"),
+                            old_symbol_point=_prev.get(
+                                "symbol_point"),
+                            new_symbol_digits=_r.get(
+                                "symbol_digits"),
+                            new_symbol_point=_r.get(
+                                "symbol_point"),
                             old_bundle_hash=_prev["verdict"]
                             .get("bundle_hash"),
                             new_bundle_hash=_r["verdict"]
@@ -3323,6 +3538,56 @@ def audit_archive(bundles, *, index=None, now=None,
                 blocked.append(
                     f"entry_{record['sequence']}"
                     ":symbol_mismatch_expected")
+    # Symbol-spec continuity, judged per base instrument:
+    # a quoting-spec change under one exact name (XAUUSD
+    # digits 2/point 0.01 -> digits 3/point 0.001, a 10x
+    # friction repricing) or laundered through a variant
+    # spelling (XAUUSD -> XAUUSD.m at digits 3, which the
+    # variant-allow policy would otherwise downgrade to a
+    # warning) is not the same instrument spec. Distinct
+    # known specs for one base block; any unknown spec in
+    # a named record blocks by name, whatever its
+    # neighbours (drift could hide in the spec-less
+    # capture; owed-only would be a permanent opt-out).
+    # XAUUSDm is a different base and blocks as a symbol
+    # change above, by design.
+    _specs_by_base = {}
+    _unknown_spec_bases = set()
+    for record in records:
+        if not record.get("symbol"):
+            continue
+        base = _symbol_base(record["symbol"])
+        if record.get("symbol_digits") is None \
+                or record.get("symbol_point") is None:
+            _unknown_spec_bases.add(base)
+        else:
+            _specs_by_base.setdefault(base, set()).add(
+                (record["symbol_digits"],
+                 record["symbol_point"]))
+    symbol_specs = [
+        {"symbol_base": base, "symbol_digits": digits,
+         "symbol_point": point}
+        for base in sorted(_specs_by_base)
+        for digits, point in sorted(_specs_by_base[base])]
+    for base in sorted(_specs_by_base):
+        if len(_specs_by_base[base]) > 1:
+            blocked.append(
+                f"symbol_spec_changed_in_archive:{base}")
+    for base in sorted(_unknown_spec_bases):
+        blocked.append(
+            f"symbol_spec_unknown_in_archive:{base}")
+        owed.append("symbol_spec_owed")
+    if expected_symbol_digits is not None:
+        for record in records:
+            if record.get("symbol_digits") \
+                    != expected_symbol_digits \
+                    or record.get("symbol_point") is None \
+                    or abs(record["symbol_point"]
+                           - float(expected_symbol_point)) \
+                    > 1e-6 * float(expected_symbol_point):
+                blocked.append(
+                    f"entry_{record['sequence']}"
+                    ":symbol_spec_mismatch_expected")
 
     # Gaps and retention (declared bounds; nothing deleted).
     timed = [r for r in records if r["captured"] is not None]
@@ -3347,6 +3612,7 @@ def audit_archive(bundles, *, index=None, now=None,
         _audit_index(index, records, now)
     inconsistent += index_inconsistent
     blocked += index_blocked
+    owed += index_summary.pop("owed", [])
     # External anchor: operator presents either the
     # externally recorded index_hash or the anchor record
     # retrieved from that external place. Externality is
@@ -3420,6 +3686,8 @@ def audit_archive(bundles, *, index=None, now=None,
             "environment": record["environment"],
             "proof_level": record["proof_level"],
             "symbol": record["symbol"],
+            "symbol_digits": record.get("symbol_digits"),
+            "symbol_point": record.get("symbol_point"),
             "status_at_capture": record["verdict"]["status"],
             "proof_scope": record["verdict"].get("proof_scope"),
             "key_id": record.get("key_id"),
@@ -3489,13 +3757,13 @@ def audit_archive(bundles, *, index=None, now=None,
                 "demo_captured_at")
             if first_real is not None else None,
             "binding": (
-                "symbol+demo_rebind_attested"
+                "symbol+symbol_spec+demo_rebind_attested"
                 "+declared_identity_change"
                 if first_real is not None
                 and first_real.get("demo_rebind_attested")
-                else "symbol+server_hmac+login_hmac"
+                else "symbol+symbol_spec+server_hmac+login_hmac"
                 if not allow_demo_identity_change
-                else "symbol+declared_identity_change"),
+                else "symbol+symbol_spec+declared_identity_change"),
         },
         "index_anchor": (
             {
@@ -3563,6 +3831,7 @@ def audit_archive(bundles, *, index=None, now=None,
             }),
         "continuity": continuity,
         "symbols": symbols,
+        "symbol_specs": symbol_specs,
         "index": index_summary,
         "entries": entries,
         "findings": sorted(set(inconsistent + blocked)),

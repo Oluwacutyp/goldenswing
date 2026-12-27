@@ -536,6 +536,8 @@ def test_rebind_proof_replay_second_transition_refused():
         new_login_hmac=bundles[1]["manifest"]["account"]["login_hmac"],
         new_server_hmac=bundles[1]["manifest"]["terminal"]["server_hmac"],
         symbol="XAUUSD",
+        old_symbol_digits=2, old_symbol_point=0.01,
+        new_symbol_digits=2, new_symbol_point=0.01,
         old_bundle_hash=_bundle_hash(bundles[0]),
         new_bundle_hash=_bundle_hash(bundles[1]),
         old_captured=NOW,
@@ -820,7 +822,7 @@ def test_demo_old_real_new_archive_still_owes_recapture():
     assert verdict["demo_first"]["scope"] == \
         "demo_reverified_rebind_attested_by_archive"
     assert verdict["demo_first"]["binding"] == \
-        "symbol+demo_rebind_attested+declared_identity_change"
+        "symbol+symbol_spec+demo_rebind_attested+declared_identity_change"
     assert verdict["status"] != "complete"
     assert "archive_latest_record_not_active_generation:demo" \
         in verdict["blocked_findings"]

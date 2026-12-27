@@ -87,8 +87,9 @@ from datetime import datetime, timedelta, timezone
 from goldenswing.execution.terminal_retention_audit import (
     SCHEMA as AUDIT_SCHEMA, verify_retention_audit)
 from goldenswing.execution.terminal_snapshot_archive import (
-    MAX_ARCHIVE_BUNDLES, _scan_index,
-    _symbol_base, _verify_all, audit_archive,
+    MAX_ARCHIVE_BUNDLES, _clean_digits, _clean_point,
+    _scan_index, _spec_coherent, _symbol_base,
+    _verify_all, audit_archive,
     gate_rebind_proofs, judge_role_anchor, rebind_covers,
     retention_discontinuity_descriptor,
     verified_index_entries)
@@ -110,6 +111,7 @@ _POLICY_KEYS = {
     "stale_after_seconds", "require_index",
     "require_live_demo", "require_retention_chain",
     "allow_symbol_variant_change", "expected_symbol",
+    "expected_symbol_digits", "expected_symbol_point",
     "allow_demo_identity_change"}
 _POLICY_DEFAULTS = {
     "expected_cadence_seconds": 86400,
@@ -120,7 +122,9 @@ _POLICY_DEFAULTS = {
     "require_retention_chain": False,
     "allow_symbol_variant_change": False,
     "allow_demo_identity_change": False,
-    "expected_symbol": None}
+    "expected_symbol": None,
+    "expected_symbol_digits": None,
+    "expected_symbol_point": None}
 _RECEIPT_KEYS = {
     "schema", "status", "ok", "monitored_at", "policy",
     "counts", "timeline", "cadence", "staleness", "identity",
@@ -247,6 +251,18 @@ def normalize_continuity_policy(policy=None) -> dict:
             or len(symbol) > 32
             or any(ch.isspace() or ord(ch) < 32 for ch in symbol)):
         raise ValueError("policy_expected_symbol_invalid")
+    digits = merged["expected_symbol_digits"]
+    point = merged["expected_symbol_point"]
+    if (digits is None) != (point is None):
+        raise ValueError(
+            "policy_expected_symbol_spec_pair_required")
+    if digits is not None and (
+            _clean_digits(digits) != digits
+            or type(point) is not float
+            or _clean_point(point) != point
+            or not _spec_coherent(digits, point)):
+        raise ValueError(
+            "policy_expected_symbol_spec_incoherent")
     return merged
 
 
@@ -333,14 +349,24 @@ def legacy_policy_filled(policy, extra_keys=()):
     if any(not isinstance(k, str) or not k for k in extra) \
             or extra & _POLICY_KEYS:
         return None
-    expected = (_POLICY_KEYS
-                - {"allow_demo_identity_change"}) | extra
-    if set(policy) != expected:
+    _legacy_drops = (
+        {"allow_demo_identity_change"},
+        {"expected_symbol_digits",
+         "expected_symbol_point"},
+        {"allow_demo_identity_change",
+         "expected_symbol_digits",
+         "expected_symbol_point"})
+    if not any(set(policy) == (_POLICY_KEYS - drop) | extra
+               for drop in _legacy_drops):
         return None
     if any(not isinstance(policy[k], bool) for k in extra):
         return None
     filled = dict(policy)
-    filled["allow_demo_identity_change"] = False
+    # Pre-key semantics: no demo waiver, no expected spec.
+    # Filling those defaults is semantically exact.
+    filled.setdefault("allow_demo_identity_change", False)
+    filled.setdefault("expected_symbol_digits", None)
+    filled.setdefault("expected_symbol_point", None)
     # Validate, do not merely fill: an exact key set carrying
     # an invalid value is not the legacy shape.  The filled
     # continuity policy must normalize to itself exactly --
@@ -527,6 +553,10 @@ def monitor_continuity(bundles, *, index=None,
         identity_keys=identity_keys,
         rebind_proofs=rebind_proofs,
         expected_symbol=policy["expected_symbol"],
+        expected_symbol_digits=policy[
+            "expected_symbol_digits"],
+        expected_symbol_point=policy[
+            "expected_symbol_point"],
         require_index=policy["require_index"],
         require_live_demo=policy["require_live_demo"],
         allow_demo_identity_change=policy[
@@ -1299,6 +1329,14 @@ def monitor_continuity(bundles, *, index=None,
                     symbol=_from.get("symbol")
                     if _from.get("symbol")
                     == _to.get("symbol") else None,
+                    old_symbol_digits=_from.get(
+                        "symbol_digits"),
+                    old_symbol_point=_from.get(
+                        "symbol_point"),
+                    new_symbol_digits=_to.get(
+                        "symbol_digits"),
+                    new_symbol_point=_to.get(
+                        "symbol_point"),
                     old_bundle_hash=(_from.get("verdict") or {})
                     .get("bundle_hash"),
                     new_bundle_hash=(_to.get("verdict") or {})

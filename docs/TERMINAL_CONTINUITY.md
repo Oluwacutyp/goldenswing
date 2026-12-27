@@ -60,7 +60,8 @@ verify only, never sign or mint.
 Policy bounds are caller-declared and strictly validated:
 `--expected-cadence-seconds`, `--max-gap-seconds` (must be at
 least the expected cadence), `--stale-after-seconds`,
-`--expected-symbol`, `--require-live-demo`,
+`--expected-symbol`, `--expected-symbol-digits` +
+`--expected-symbol-point` (coherent pair), `--require-live-demo`,
 `--require-retention-chain`, `--allow-symbol-variant-change`,
 and `--no-require-index`. With no policy flags the documented
 daily defaults apply (86400 / 172800 / 172800, index required).
@@ -102,7 +103,7 @@ adjusted.
   demo, first real live bundle, their delta, demo bundles
   before first real, and environment runs are reported, with
   the archive's demo re-verification scope, binding
-  (`symbol+server_hmac+login_hmac`), demo age, and maximum
+  (`symbol+symbol_spec+server_hmac+login_hmac`), demo age, and maximum
   demo age. An expired, unbound, mismatched, or hash-only demo
   proof blocks by name (`archive:entry_<n>:demo_proof_*`); a
   hash alone is never demo proof. A real

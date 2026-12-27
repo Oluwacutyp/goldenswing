@@ -521,6 +521,16 @@ def audit_retention(plan, before_bundles, current_bundles, *,
                 and created_after_plan is not True:
             blocked.append("index_rebuild_predates_plan")
             owed.append("index_rebuild_owed_after_prune")
+        elif current_index_summary.get(
+                "symbol_spec_bound_entries") != \
+                current_index_summary.get("entry_count"):
+            # A rebuilt index that still does not record
+            # quoting spec has not finished the rebuild:
+            # legacy spec-less entries verify agreement but
+            # never rebuild_verified.
+            blocked.append(
+                "index_rebuild_symbol_spec_unbound")
+            owed.append("index_rebuild_owed_after_prune")
         else:
             rebuild_verified = True
     elif current_index is None:

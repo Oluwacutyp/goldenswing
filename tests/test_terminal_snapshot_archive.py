@@ -928,11 +928,16 @@ def test_archive_key_id_labelling_and_rotation_grouping():
     assert verdict["status"] == "complete"
     assert verdict["continuity"]["demo"]["key_ids"] == [label]
     assert [e["key_id"] for e in verdict["entries"]] == [label] * 2
-    # Legacy index (no key_id, chain rehashed) dual-accepted.
+    # Legacy index (pre-key_id era: no key_id, build, or
+    # symbol spec; chain rehashed) dual-accepted, spec
+    # unbound owed by name, never relabelled.
     legacy = copy.deepcopy(index)
     prev = None
     for entry in legacy["entries"]:
         del entry["key_id"]
+        del entry["terminal_build"]
+        del entry["symbol_digits"]
+        del entry["symbol_point"]
         entry["prev_entry_hash"] = prev
         entry["entry_hash"] = _hash(
             {k: v for k, v in entry.items()
@@ -945,6 +950,9 @@ def test_archive_key_id_labelling_and_rotation_grouping():
         bundles, index=legacy, now=NOW + timedelta(hours=3),
         identity_key=KEY)
     assert verdict["status"] == "complete", verdict["findings"]
+    assert "index_symbol_spec_unbound_legacy" in \
+        verdict["owed"]
+    assert verdict["index"]["symbol_spec_bound_entries"] == 0
     # Transplanted label mismatches the bundle by name.
     forged = copy.deepcopy(index)
     forged["entries"][0]["key_id"] = identity_key_id(

@@ -142,8 +142,13 @@ def _side(bundle, side, key):
             or blocked - _MINT_EXCUSED_BLOCKED \
             or verdict.get("proof_level") != "live_terminal":
         raise ValueError(f"{side}_bundle_not_verified_at_capture")
+    if verdict.get("symbol_digits") is None \
+            or verdict.get("symbol_point") is None:
+        raise ValueError(f"{side}_symbol_spec_unbound")
     return {
         "environment": environment, "symbol": symbol,
+        "symbol_digits": verdict["symbol_digits"],
+        "symbol_point": verdict["symbol_point"],
         "login_hmac": login_hmac, "server_hmac": server_hmac,
         "captured": captured, "key_id": key_id,
         "manifest_hash": manifest["manifest_hash"],
@@ -194,6 +199,13 @@ def _check_adjacency(index, old, new, *, demo, rebound,
                 f"adjacency_{side}_bundle_not_in_index")
         if entry.get("environment") != derived["environment"] \
                 or entry.get("symbol") != derived["symbol"] \
+                or "symbol_digits" not in entry \
+                or entry.get("symbol_digits") \
+                != derived["symbol_digits"] \
+                or entry.get("symbol_point") is None \
+                or abs(entry["symbol_point"]
+                       - derived["symbol_point"]) \
+                > 1e-6 * derived["symbol_point"] \
                 or entry.get("key_id") != derived["key_id"] \
                 or entry.get("manifest_hash") \
                 != derived["manifest_hash"] \
@@ -304,6 +316,14 @@ def mint_rebind_proof(old_bundle, new_bundle, *, old_key,
         raise ValueError("rebind_same_generation")
     if old["symbol"] != new["symbol"]:
         raise ValueError("rebind_symbol_mismatch")
+    if old["symbol_digits"] != new["symbol_digits"] \
+            or abs(old["symbol_point"]
+                   - new["symbol_point"]) \
+            > 1e-6 * new["symbol_point"]:
+        # Same name, different quoting spec across the
+        # rotation: the proof binds name only, so minting
+        # would attest continuity over a spec change.
+        raise ValueError("rebind_symbol_spec_mismatch")
     if old["bundle_hash"] == new["bundle_hash"]:
         raise ValueError("rebind_same_bundle")
     if old["login_hmac"] == new["login_hmac"] \
@@ -397,6 +417,10 @@ def mint_rebind_proof(old_bundle, new_bundle, *, old_key,
             new_login_hmac=new["login_hmac"],
             new_server_hmac=new["server_hmac"],
             symbol=old["symbol"],
+            old_symbol_digits=old["symbol_digits"],
+            old_symbol_point=old["symbol_point"],
+            new_symbol_digits=new["symbol_digits"],
+            new_symbol_point=new["symbol_point"],
             old_bundle_hash=old["bundle_hash"],
             new_bundle_hash=new["bundle_hash"],
             old_captured=old["captured"],
