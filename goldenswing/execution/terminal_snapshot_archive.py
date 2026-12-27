@@ -3165,7 +3165,7 @@ def audit_archive(bundles, *, index=None, now=None,
             or r.get("key_id") for r in records):
         blocked.append("archive_identity_key_required")
         owed.append("identity_key_owed")
-    # v1/legacy binding decision (fail-closed at archive):
+    # v1/v2/legacy binding decision (fail-closed at archive):
     # per-bundle verify dual-accepts v1/unbound identity as
     # owed for historical verification, but an archive --
     # and therefore continuity/health/alert above it --
@@ -3187,6 +3187,14 @@ def audit_archive(bundles, *, index=None, now=None,
            in (r.get("verdict", {}).get("owed") or [])
            for r in records):
         blocked.append("identity_binding_v1_not_actionable")
+        owed.append("identity_binding_rebind_owed")
+    if any("identity_binding_v2_"
+           "symbol_spec_unbound"
+           in (r.get("verdict", {}).get("owed") or [])
+           for r in records):
+        # v2 binds capture but not quoting spec: same-name
+        # digits/point transplant shape, never complete.
+        blocked.append("identity_binding_v2_not_actionable")
         owed.append("identity_binding_rebind_owed")
     # All-prev-generation archive never completes: labelled
     # bundles exist but none carries the active generation,

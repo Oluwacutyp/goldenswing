@@ -983,8 +983,17 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         _claimed_binding = manifest.get(
             "identity_binding_hmac")
         _binding_v1_ok = False
+        _binding_v2_ok = False
         if _claimed_binding is None:
             owed.append("identity_binding_unbound_legacy")
+            if manifest.get("key_id") is not None \
+                    or account.get("login_hmac") is not None:
+                # Identity present but unbound is
+                # transplant-shaped: owed dual-accept for
+                # historical reading, never complete.
+                blocked.append(
+                    "identity_binding_unbound_legacy_"
+                    "not_actionable")
         elif identity_key is None:
             owed.append(
                 "identity_binding_hmac_unverified")
@@ -1009,8 +1018,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 # invalid source/capture/receipt bind as
                 # None, so an honestly blocked bundle is
                 # blocked-with-findings, never tamper-class.
-                _expected_binding = identity_binding_hmac(
-                    _bk, **_binding_ctx,
+                _capture_ctx = dict(
                     source=source if source in (
                         "live_terminal", "fake_terminal",
                         "rehearsal") else None,
@@ -1022,13 +1030,51 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                         "producer_receipt_hash"), str)
                     and _HEX64.match(manifest[
                         "producer_receipt_hash"]) else None)
+                _symbol_obj = manifest.get("symbol") \
+                    if isinstance(manifest.get("symbol"),
+                                  dict) else {}
+                _expected_binding = identity_binding_hmac(
+                    _bk, **_binding_ctx, **_capture_ctx,
+                    symbol_digits=_symbol_obj.get("digits"),
+                    symbol_point=_symbol_obj.get("point"))
                 _claimed_ok = isinstance(
                     _claimed_binding, str) and bool(
                     _HEX64.match(_claimed_binding))
                 if _claimed_ok and hmac.compare_digest(
                         _claimed_binding,
                         _expected_binding or ""):
-                    pass  # v2 capture-bound binding
+                    # v3 spec+capture-bound binding. An
+                    # unknown canonical spec binds
+                    # (None, None): named owed so no
+                    # consumer reads v3 alone as
+                    # spec-bound (symbol findings already
+                    # block completeness there).
+                    from goldenswing.execution.\
+                        terminal_evidence import (
+                            canonical_symbol_spec)
+                    if canonical_symbol_spec(
+                            _symbol_obj.get("digits"),
+                            _symbol_obj.get("point")) \
+                            == (None, None):
+                        owed.append(
+                            "identity_binding_v3_"
+                            "symbol_spec_unknown")
+                elif _claimed_ok and hmac.compare_digest(
+                        _claimed_binding,
+                        identity_binding_hmac(
+                            _bk, **_binding_ctx,
+                            **_capture_ctx) or ""):
+                    # v2 binding: identity bound to capture
+                    # but not the quoting spec -- a same-name
+                    # digits/point transplant recomputes
+                    # clean. Dual-accept owed, never
+                    # spec-bound proof.
+                    _binding_v2_ok = True
+                    owed.append(
+                        "identity_binding_v2_"
+                        "symbol_spec_unbound")
+                    blocked.append(
+                        "identity_binding_v2_not_actionable")
                 elif _claimed_ok and hmac.compare_digest(
                         _claimed_binding,
                         identity_binding_hmac(
@@ -1040,6 +1086,8 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     owed.append(
                         "identity_binding_v1_"
                         "source_capture_receipt_unbound")
+                    blocked.append(
+                        "identity_binding_v1_not_actionable")
                 else:
                     inconsistent.append(
                         "identity_binding_mismatch:"
@@ -1300,10 +1348,10 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 differing = [k for k in set(rebuilt) | set(manifest)
                              if rebuilt.get(k) != manifest.get(k)]
                 if manifest.get("identity_binding_hmac") is None \
-                        or _binding_v1_ok:
-                    # Legacy pre-binding / v1 manifest:
+                        or _binding_v1_ok or _binding_v2_ok:
+                    # Legacy pre-binding / v1 / v2 manifest:
                     # rebuilt adds/upgrades the binding;
-                    # absence/v1 is owed legacy above,
+                    # absence/v1/v2 is owed legacy above,
                     # never recompute tamper.
                     differing = [k for k in differing if k not in
                                  ("identity_binding_hmac",
@@ -1749,10 +1797,10 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
             # Demo owed that bears on identity binding
             # propagates; it never vanishes into the real
             # verdict. Rebind acceptance additionally
-            # requires v2 (source/capture/receipt-bound)
-            # identity on both sides: a transplant-shaped
-            # v1/unbound demo cannot be attested across a
-            # rotation into demo-first proof.
+            # requires v3 (spec+source/capture/receipt-
+            # bound) identity on both sides: a transplant-
+            # shaped v1/v2/unbound demo cannot be attested
+            # across a rotation into demo-first proof.
             for _item in demo_verdict.get("owed") or []:
                 if _item.startswith("identity_binding"):
                     owed.append(_item)
@@ -1762,7 +1810,8 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     or manifest.get(
                         "identity_binding_hmac") is None
                     or any(_i.startswith(
-                        "identity_binding_v1")
+                        ("identity_binding_v1",
+                         "identity_binding_v2"))
                         for _i in (demo_verdict.get("owed")
                                    or []) + owed)):
                 _demo_rebind_accepted = False
@@ -1870,7 +1919,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         if type(symbol_obj.get("point")) in (int, float)
         and symbol_obj["point"] == symbol_obj["point"]
         and abs(symbol_obj["point"]) != float("inf")
-        and symbol_obj["point"] > 0 else None,
+        and 0 < symbol_obj["point"] <= 1 else None,
         # MT5 terminal build beside the symbol, from the
         # manifest terminal object (identity_binding_hmac
         # already binds it there). Minting live provenance

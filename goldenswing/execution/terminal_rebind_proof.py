@@ -133,10 +133,18 @@ def _side(bundle, side, key):
     # Dual-signing unverified JSON would launder spliced
     # identity blocks: the bundle must verify complete at
     # its own capture under its own key (pair binding,
-    # receipt HMAC, v2 identity binding, hashes), with
-    # only the demo-first gate excused as circular.
+    # receipt HMAC, v3 spec-bound identity binding,
+    # hashes), with only the demo-first gate excused as
+    # circular. Legacy v1/v2/unbound identity is owed at
+    # verify and blocked not-actionable there; refuse by
+    # name here too, never dual-sign transplant shape.
     verdict = verify_bundle(bundle, now=captured,
                             identity_key=key)
+    if any(isinstance(o, str)
+           and o.startswith("identity_binding")
+           for o in verdict.get("owed") or []):
+        raise ValueError(
+            f"{side}_identity_binding_owed_not_mintable")
     blocked = set(verdict.get("blocked_findings") or [])
     if verdict.get("inconsistent_findings") \
             or blocked - _MINT_EXCUSED_BLOCKED \

@@ -265,7 +265,7 @@ on fresh blocks.
   proof (`make_demo_key_rebind_proof`, distinct schema
   naming demo->real, exact bundle hashes/HMACs either
   side, strict demo < rebound_at < real, runbook gap
-  cap, v2 identity binding both sides) plus the
+  cap, v3 spec-bound identity binding both sides) plus the
   demo/real identity-change declaration; scope is named
   rebind-attested and an active-generation demo capture
   stays owed. That acceptance is core consistency only:

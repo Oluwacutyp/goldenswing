@@ -603,11 +603,45 @@ def _identity_hmac(key_bytes, label, value):
                     hashlib.sha256).hexdigest()
 
 
+_SPEC_UNSET = object()
+
+
+def canonical_symbol_spec(digits, point):
+    """(digits, point) quoting spec, coherent or unknown.
+
+    Exactly the archive index rule: int digits 0..8 and a
+    finite positive point within 1e-6 relative of
+    10**-digits canonicalise to (digits, 10**-digits) --
+    tolerance neighbours and int/float point spellings are
+    one spec, one HMAC. Anything else (bool/float digits,
+    incoherent pair, missing) is unknown (None, None),
+    never incoherent verbatim.
+    """
+    if type(digits) is not int or not 0 <= digits <= 8:
+        return None, None
+    # Bound before float(): a huge-int point (10**5000)
+    # must read unknown, never OverflowError. Digits
+    # 0..8 => coherent point <= 1, so int point > 1 is
+    # incoherent by construction.
+    if type(point) is int and not 0 < point <= 1:
+        return None, None
+    if type(point) not in (int, float) \
+            or not math.isfinite(float(point)) \
+            or float(point) <= 0:
+        return None, None
+    expected = 10.0 ** -digits
+    if abs(float(point) - expected) > 1e-6 * expected:
+        return None, None
+    return digits, expected
+
+
 def identity_binding_hmac(key_bytes, *, environment, symbol,
                           login_hmac, server_hmac, key_id,
                           currency=None, terminal_build=None,
                           source=None, captured_at=None,
-                          producer_receipt_hash=None):
+                          producer_receipt_hash=None,
+                          symbol_digits=_SPEC_UNSET,
+                          symbol_point=_SPEC_UNSET):
     """Bind identity HMACs to this bundle's context.
 
     login/server HMACs alone are context-free: a demo
@@ -624,6 +658,16 @@ def identity_binding_hmac(key_bytes, *, environment, symbol,
     sources, or producer receipts fails by name too.
     v1 bindings dual-accept at verify as owed, never as
     capture-bound proof.
+
+    v3 (symbol_digits/symbol_point supplied, as
+    build_manifest always does) also binds the canonical
+    quoting spec: name alone let an identity block minted
+    at digits 2/point 0.01 transplant into a same-name
+    digits 3/point 0.001 manifest (10x friction
+    repricing) and recompute clean. v2 bindings
+    dual-accept at verify as owed, never as spec-bound
+    proof. Omitting both spec args reproduces the legacy
+    v1/v2 HMACs exactly, for verify-side dual-accept only.
     """
     if key_bytes is None:
         return None
@@ -640,6 +684,23 @@ def identity_binding_hmac(key_bytes, *, environment, symbol,
         "server_hmac": server_hmac, "key_id": key_id,
         "currency": currency,
         "terminal_build": terminal_build}
+    if symbol_digits is not _SPEC_UNSET \
+            or symbol_point is not _SPEC_UNSET:
+        _digits, _point = canonical_symbol_spec(
+            None if symbol_digits is _SPEC_UNSET
+            else symbol_digits,
+            None if symbol_point is _SPEC_UNSET
+            else symbol_point)
+        body.update({
+            "symbol_digits": _digits,
+            "symbol_point": _point,
+            "source": source, "captured_at": captured_at,
+            "producer_receipt_hash": producer_receipt_hash})
+        return hmac.new(
+            key_bytes,
+            b"gs-identity-binding-v3:"
+            + _canonical(body).encode(),
+            hashlib.sha256).hexdigest()
     if source is None and captured_at is None \
             and producer_receipt_hash is None:
         return hmac.new(
@@ -1074,7 +1135,9 @@ def build_manifest(snapshot, *, now=None, identity_key=None,
             captured_at=captured.isoformat()
             if captured else None,
             producer_receipt_hash=producer_receipt_hash
-            if receipt_hash_valid else None),
+            if receipt_hash_valid else None,
+            symbol_digits=symbol.get("digits"),
+            symbol_point=symbol.get("point")),
     }
     body["manifest_hash"] = _hash(body)
     return body

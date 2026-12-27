@@ -168,7 +168,9 @@ def rehash(kept):
                 source=manifest.get("source"),
                 captured_at=manifest.get("captured_at"),
                 producer_receipt_hash=manifest[
-                    "producer_receipt_hash"])
+                    "producer_receipt_hash"],
+                    symbol_digits=(manifest.get("symbol") or {}).get("digits"),
+                    symbol_point=(manifest.get("symbol") or {}).get("point"))
     manifest["manifest_hash"] = _hash(
         {k: v for k, v in manifest.items() if k != "manifest_hash"})
     receipt["manifest_hash"] = manifest["manifest_hash"]

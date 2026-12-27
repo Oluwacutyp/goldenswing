@@ -307,12 +307,14 @@ def test_breaker_demo_build_and_bound_everywhere(monkeypatch):
     from goldenswing.execution.terminal_snapshot_archive \
         import _demo_binding
     demo = {"captured": CAPTURED - pd.Timedelta(hours=1),
-            "symbol": "XAUUSD", "server_hmac": "b" * 64,
+            "symbol": "XAUUSD", "symbol_digits": 2,
+            "symbol_point": 0.01, "server_hmac": "b" * 64,
             "login_hmac": "a" * 64, "terminal_build": 3815,
             "key_id": identity_key_id(KEY),
             "receipt_key_id": identity_key_id(KEY),
             "verdict": {"bundle_hash": "1" * 64}}
     record = {"captured": CAPTURED, "symbol": "XAUUSD",
+              "symbol_digits": 2, "symbol_point": 0.01,
               "server_hmac": "b" * 64,
               "login_hmac": "a" * 64,
               "terminal_build": 4755,

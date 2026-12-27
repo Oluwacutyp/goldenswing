@@ -318,6 +318,15 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
         blocked.append(
             "identity_binding_v1_not_actionable")
         owed.append("identity_binding_rebind_owed")
+    if any("identity_binding_v2_"
+           "symbol_spec_unbound"
+           in (r.get("verdict", {}).get("owed") or [])
+           for r in records):
+        # v2 binding does not bind quoting spec: prune
+        # never actionable (defense in depth).
+        blocked.append(
+            "identity_binding_v2_not_actionable")
+        owed.append("identity_binding_rebind_owed")
     protections = _protections(records, policy, now)
 
     present_hashes = {r["verdict"].get("bundle_hash")
