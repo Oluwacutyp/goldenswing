@@ -2039,7 +2039,31 @@ def verify_index_anchor(index, anchor, *, now=None,
         now=now or datetime.now(timezone.utc))
     result["external_proof"] = proof_verdict
     result["proven_at"] = proof_verdict["proven_at"]
-    if proof_verdict["verified"] and result["declared_match"]:
+    if proof_verdict["verified"] and result["declared_match"] \
+            and result.get("binding_status") \
+            == "declared_bound_unjudged":
+        # Proven keeping of an unjudged bound record
+        # would launder the binding context owed.
+        result["findings"] = sorted(set(
+            result["findings"] + [
+                "external_proof_binding_unjudged_"
+                "not_actionable"]))
+        result["declared_match"] = False
+        result["scope"] = "none"
+    elif proof_verdict["verified"] \
+            and result["declared_match"]:
+        proven_at = _parse_time(proof_verdict["proven_at"])
+        index_created = _parse_time(
+            anchor.get("index_created_at")
+            if isinstance(anchor, dict) else None)
+        if proven_at is not None and index_created is not None \
+                and proven_at < index_created:
+            result["findings"] = sorted(set(
+                result["findings"] + [
+                    "external_proof_before_index_created"]))
+            result["declared_match"] = False
+            result["scope"] = "none"
+            return result
         result["anchored"] = True
         result["externality"] = \
             f"proven_{proof_verdict['kind']}"
@@ -2328,6 +2352,8 @@ def judge_role_anchor(index, *, role="current",
                 anchor_verdict.get("external_proof")
             verdict["proven_at"] = \
                 anchor_verdict.get("proven_at")
+            verdict["anchor_hash"] = \
+                anchor_verdict.get("anchor_hash")
         verdict.update({
             k: anchor_verdict[k] for k in (
                 "declared_match", "externality", "scope",
@@ -3328,6 +3354,8 @@ def audit_archive(bundles, *, index=None, now=None,
                 "actual_index_hash":
                     index_summary.get("index_hash"),
                 **({
+                    "anchor_hash":
+                        anchor_verdict.get("anchor_hash"),
                     "proven_at":
                         anchor_verdict.get("proven_at"),
                     "external_proof":

@@ -1089,9 +1089,8 @@ def _verify_rfc3161(anchor_hash, token_der, trust, now):
         _root, chain_findings = _chain_to_pin(
             leaf, certs, pin, gen_time)
         findings += chain_findings
-    except _DerError as exc:
-        findings.append(
-            f"external_proof_token_invalid:{exc}")
+    except _DerError:
+        findings.append("external_proof_token_invalid")
     except (ValueError, OverflowError, RecursionError,
             MemoryError):
         findings.append("external_proof_token_invalid")
@@ -1306,12 +1305,11 @@ def verify_external_proof(anchor, proof, trust, *,
             "external_proof_anchor_hash_malformed"]
         return result
     result["anchor_hash"] = anchor_hash
-    if anchor.get("schema") not in (
-            "goldenswing-terminal-index-anchor/2",
-            "goldenswing-terminal-index-anchor/3"):
-        # /1 binds no role/context: a proven /1 record
-        # could transplant across roles. Proven external
-        # keeping requires a role-bound record.
+    if anchor.get("schema") != \
+            "goldenswing-terminal-index-anchor/3":
+        # /1 binds no role/context and /2 binds no
+        # retention context: proven external keeping
+        # requires the /3 record (CLI mint always /3).
         findings.append(
             "external_proof_anchor_schema_unbound_legacy")
     kind = proof.get("kind")

@@ -557,3 +557,27 @@ def test_no_proof_legacy_shape_and_proof_without_anchor():
         external_trust=trust, now=NOW + timedelta(hours=7))
     assert "external_proof_without_anchor" in blocked
     assert judged["anchored"] is False
+
+
+def test_proof_findings_classified_and_v2_refused():
+    from goldenswing.execution.\
+        terminal_health_alert_delivery import (
+            rotation_finding_class)
+    for finding in (
+            "external_proof_trust_anchor_unpinned",
+            "audit:external_proof_imprint_mismatch",
+            "external_proof_inclusion_root_mismatch",
+            "external_proof_binding_unjudged_not_actionable"):
+        assert rotation_finding_class(finding) is not None
+    _bundles, index, anchor = _anchor()
+    proof, trust, _key = _transparency(anchor)
+    v2 = build_index_anchor(
+        index, anchored_at=NOW + timedelta(hours=6),
+        schema_v2=True, now=NOW + timedelta(hours=7))
+    proof_v2, trust_v2, _k = _transparency(v2)
+    verdict = verify_external_proof(
+        v2, proof_v2, trust_v2,
+        now=NOW + timedelta(hours=7))
+    assert verdict["verified"] is False
+    assert "external_proof_anchor_schema_unbound_legacy" \
+        in verdict["findings"]
