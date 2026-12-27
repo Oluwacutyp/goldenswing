@@ -104,7 +104,11 @@ def _honest_gate():
                           "auc_dn": 0.68, "horizon": 24},
         "calibration": {"n": 168, "ece": 0.03},
         "friction": {"n_signals": 40, "n_refused": 0,
-                     "refused_ratio": 0.0, "hit_rate": 0.65},
+                     "refused_ratio": 0.0, "hit_rate": 0.65,
+                     "spread_source":
+                         "h1_bar_spread_points_x_bound_"
+                         "symbol_point",
+                     "n_tick_median": 0, "n_bar_spread": 40},
         "stability": {"chunks": [{"n": 56, "auc": 0.68}] * 3,
                       "pooled_auc": 0.69}}
     gates = {name: {"verdict": "PASS", "detail": "ok",
@@ -168,6 +172,8 @@ def _honest_gate():
                     "consistency_only_not_capture_authenticity",
                 "attestation_hmac": None},
             "evidence_level": "verified_provenance",
+            "friction_spread_source":
+                "h1_bar_spread_points_x_bound_symbol_point",
             "blocks_evaluated": 1, "fresh_rows_graded": 168,
             "variants": {
                 "expanding_all": live_entry,

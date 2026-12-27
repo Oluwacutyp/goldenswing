@@ -74,6 +74,7 @@
     "claim_scope": "consistency_only_not_capture_authenticity",
     "attestation_hmac": null
   },
+  "friction_spread_source": "h1_bar_spread_absent_refused_at_friction_gate",
   "frames_used": [
     "M5",
     "M15",

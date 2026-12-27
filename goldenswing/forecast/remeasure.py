@@ -306,6 +306,8 @@ def remeasure(frames: dict, sources: list[dict] | None = None,
                           "gates; never best score, never flipped",
         "sources": sources or [],
         "provenance": result["provenance"],
+        "friction_spread_source":
+            result["friction_spread_source"],
         "frames_used": used,
         "frames_missing_from_full_stack": [
             tf for tf in MTF_TFS if tf not in used],

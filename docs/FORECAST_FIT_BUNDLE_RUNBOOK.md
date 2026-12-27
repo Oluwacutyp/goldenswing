@@ -174,6 +174,13 @@ terminal version that produced the tape (bounded
 positive int, null fixture; never `build_sha`, which
 names our producer code). Legacy 30-key labels refuse
 (`legacy_30key_no_terminal_build`) even when re-signed.
+The payload root also names `friction_spread_source`:
+bound symbol point on verified export/live paths,
+fixture-default point on fixture frames, absent-column
+refusal, or caller-supplied unverified spread. A legacy
+root without it refuses as
+`legacy_no_friction_spread_source`; never relabel an old
+artifact — re-run the producer.
 The label also names the capture window:
 `evaluated_first_bar_open` beside
 `evaluated_last_bar_close` per timeframe, so the graded
@@ -330,7 +337,8 @@ on fresh blocks.
   `demo_gap_seconds`); ingest/verify summaries print
   `account_environment` too. All four summaries print
   `symbol=`/`symbol_digits=`/`symbol_point=`/
-  `terminal_build=` — check the
+  `terminal_build=`; pipeline/remeasure summaries also
+  print `friction_spread_source=` — check the
   point matches the symbol (0.01 XAUUSD, 0.001 XAUUSDm)
   and the build is the terminal version you captured on
   before trusting any friction number. Export runs must read

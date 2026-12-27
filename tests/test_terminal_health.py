@@ -579,8 +579,8 @@ def test_identity_drift_critical_component_score():
     assert receipt["health_grade"] == "critical"
     drift = component(receipt, "identity_drift")
     assert drift["grade"] == "critical"
-    # 3 of 4 named drift checks pass.
-    assert drift["score_bps"] == 7500
+    # 5 of 6 named drift checks pass (build checks pass).
+    assert drift["score_bps"] == 8333
     assert drift["basis"]["checks"][
         "login_stable_all_environments"] is False
     assert drift["basis"]["login_transitions"] == 1
@@ -610,7 +610,7 @@ def test_symbol_variant_allowed_degraded_not_allowed_critical():
     assert allowed["health_grade"] == "degraded"
     drift = component(allowed, "identity_drift")
     assert drift["grade"] == "degraded"
-    assert drift["score_bps"] == 7500
+    assert drift["score_bps"] == 8333
     assert drift["basis"]["symbol_variants"] == \
         ["XAUUSD", "XAUUSD.m"]
 

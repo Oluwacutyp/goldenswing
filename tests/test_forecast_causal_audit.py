@@ -308,6 +308,8 @@ def _consistent_live():
         "attestation_hmac": None}
     _now = __import__("datetime").datetime.now(
         __import__("datetime").timezone.utc)
+    artifact["friction_spread_source"] = (
+        "h1_bar_spread_points_x_bound_symbol_point")
     artifact["feature_span"] = [
         (_now - __import__("datetime").timedelta(
             days=30)).isoformat(), _now.isoformat()]

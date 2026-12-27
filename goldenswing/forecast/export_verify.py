@@ -278,8 +278,14 @@ def _frame_stats(tf, frame, now, blockers):
             "coverage": float(plausible.mean()),
             "zero_fraction": float(
                 (np.isfinite(vals) & (vals == 0)).mean()),
+            # Median is in POINTS (bar spread column),
+            # never dollars: named both ways, legacy
+            # "median" kept for existing readers.
             "median": float(np.median(vals[known]))
             if known.any() else None,
+            "median_points": float(np.median(vals[known]))
+            if known.any() else None,
+            "units": "points",
         }
         if (vals < 0).any() or np.isinf(vals).any():
             blockers.append(f"corrupt_spread:{tf}")

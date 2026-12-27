@@ -64,7 +64,7 @@ from goldenswing.forecast import mtf as mtf_mod
 from goldenswing.forecast.friction import (
     load_bar_spreads,
     measure_friction,
-    merge_spread_coverage,
+    merge_spread_coverage_sourced,
 )
 from goldenswing.forecast.governance import (
     anchored_split,
@@ -655,7 +655,8 @@ def main(argv: list[str] | None = None) -> int:
     if not len(bar_spreads):
         print(f"bar-spread file missing (skipped): "
               f"{args.bar_spread_file}")
-    spreads = merge_spread_coverage(tick_spreads, bar_spreads)
+    spreads, spread_sources = merge_spread_coverage_sourced(
+        tick_spreads, bar_spreads)
     print(f"spread coverage: {len(spreads)} H1 hours "
           f"({spreads.index.min() if len(spreads) else '-'} .. "
           f"{spreads.index.max() if len(spreads) else '-'}; "
@@ -665,7 +666,8 @@ def main(argv: list[str] | None = None) -> int:
     friction = measure_friction(
         X.index[hold_mask], p_up_raw, p_dn_raw, y_up_h, y_dn_h,
         atr_x.to_numpy(dtype=float)[hold_mask], spreads,
-        threshold=SIGNAL_THRESHOLD)
+        threshold=SIGNAL_THRESHOLD,
+        spread_sources=spread_sources)
     print(f"friction: {friction['n_fired']} fired, "
           f"{friction['n_signals']} with spread coverage, "
           f"{friction['n_dropped_no_coverage']} dropped for no "
@@ -678,6 +680,12 @@ def main(argv: list[str] | None = None) -> int:
     verdict["friction_coverage"] = {
         "n_fired": friction["n_fired"],
         "n_dropped_no_coverage": friction["n_dropped_no_coverage"],
+        # Coverage hours beside the fired-set mix that
+        # actually priced signals; bar points convert at
+        # the hardcoded XAUUSDm point, named.
+        "spread_source": friction["spread_source"],
+        "n_tick_median": friction["n_tick_median"],
+        "n_bar_spread": friction["n_bar_spread"],
         "tick_median_hours": len(tick_spreads),
         "bar_spread_hours": len(bar_spreads),
         "merged_hours": len(spreads),

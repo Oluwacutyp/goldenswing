@@ -1701,6 +1701,19 @@ def merge_spread_coverage(tick_spreads: pd.Series,
     """One spread per hour: tick median where measured, else the
     bar spread. Both are real measurements of the same hour; the
     tick median is the finer one and wins overlaps."""
+    return merge_spread_coverage_sourced(
+        tick_spreads, bar_spreads)[0]
+
+
+def merge_spread_coverage_sourced(tick_spreads: pd.Series,
+                                  bar_spreads: pd.Series):
+    """Merged spreads plus the source of every hour.
+
+    The merge used to erase which measurement priced each
+    hour: a verdict priced 100% tick-median and one priced
+    100% bar (points x the hardcoded XAUUSDm point) were
+    byte-identical. Sources ride beside values, same index,
+    closed vocabulary tick_median / bar_spread."""
     def _clean(series):
         if type(series) is pd.Series and (
                 _phrase_dissent12(
@@ -1744,21 +1757,24 @@ def merge_spread_coverage(tick_spreads: pd.Series,
             or _dissent12(getattr(series, "attrs", None)))
     if _series_dissent(tick_spreads) \
             or _series_dissent(bar_spreads):
-        return pd.Series(dtype=float)
+        return (pd.Series(dtype=float),
+                pd.Series(dtype=object))
     merged = _clean(bar_spreads)
     tick = _clean(tick_spreads)
-    if len(tick) == 0:
-        return merged.sort_index()
-    if len(merged) == 0:
-        return tick.sort_index()
-    merged.loc[tick.index] = tick
-    return merged.sort_index()
+    sources = pd.Series("bar_spread", index=merged.index,
+                        dtype=object)
+    if len(tick):
+        merged.loc[tick.index] = tick
+        sources.loc[tick.index] = "tick_median"
+    merged = merged.sort_index()
+    return merged, sources.reindex(merged.index)
 
 
 @_pinned16
 def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
                      spreads: pd.Series, *,
-                     threshold: float) -> dict:
+                     threshold: float,
+                     spread_sources=None) -> dict:
     """Count fired signals through the friction limit.
 
     A signal fires when ``max(p_up, p_dn) >= threshold``; its
@@ -1777,7 +1793,10 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
     if globals().get("POINT") != 0.001:
         return {"n_fired": 0, "n_signals": 0,
                 "n_dropped_no_coverage": 0, "n_refused": 0,
-                "hit_rate": None}
+                "hit_rate": None,
+                "spread_source":
+                    "caller_supplied_price_spread_unverified",
+                "n_tick_median": 0, "n_bar_spread": 0}
     _fin12, _unit12 = fin, _unit
     _prob12, _label12 = prob_array, label_array
     _numeric12, _point12 = _numeric_array, POINT
@@ -1791,7 +1810,10 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
             or _dissent12(getattr(spreads, "attrs", None))):
         return {"n_fired": 0, "n_signals": 0,
                 "n_dropped_no_coverage": 0, "n_refused": 0,
-                "hit_rate": None}
+                "hit_rate": None,
+                "spread_source":
+                    "caller_supplied_price_spread_unverified",
+                "n_tick_median": 0, "n_bar_spread": 0}
     p_up = _prob12(_unmasked(p_up))
     p_dn = _prob12(_unmasked(p_dn))
     y_up = _label12(_unmasked(y_up))
@@ -1851,13 +1873,31 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
                 spread_map[ns] = None  # ambiguous hour
         else:
             spread_map[ns] = spread_f
+    # Source per hour, same instant keying/conflict rule:
+    # a conflicting duplicate source is ambiguous, counted
+    # as neither tick nor bar.
+    source_map: dict = {}
+    if type(spread_sources) is pd.Series:
+        for label, value in zip(spread_sources.index,
+                                spread_sources.tolist()):
+            ns = _instant_ns(label)
+            if ns is None or value not in (
+                    "tick_median", "bar_spread"):
+                continue
+            if ns in source_map and source_map[ns] != value:
+                source_map[ns] = None
+            else:
+                source_map[ns] = value
     n = len(p_up)
     if th is None or times is None or not (
             len(p_dn) == len(y_up) == len(y_dn)
             == len(atr) == len(times) == n):
         return {"n_fired": 0, "n_signals": 0,
                 "n_dropped_no_coverage": 0, "n_refused": 0,
-                "hit_rate": None}
+                "hit_rate": None,
+                "spread_source":
+                    "caller_supplied_price_spread_unverified",
+                "n_tick_median": 0, "n_bar_spread": 0}
     threshold = th
     # A tie states no dominant direction; >= picked UP and
     # graded a direction the probabilities never made.
@@ -1865,6 +1905,7 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
     direction_up = p_up > p_dn
     hit = np.where(direction_up, y_up == 1.0, y_dn == 1.0)
     n_signals = n_refused = n_dropped = hits = 0
+    n_tick = n_bar = 0
     seen_times: set = set()
     for i in np.flatnonzero(fired):
         # One decision instant is one signal: duplicate rows
@@ -1891,15 +1932,37 @@ def measure_friction(times, p_up, p_dn, y_up, y_dn, atr,
             n_dropped += 1
             continue
         n_signals += 1
+        # Fired-set source mix, not coverage hours: tick
+        # hours covering zero fired signals price nothing.
+        if source_map.get(tkey) == "tick_median":
+            n_tick += 1
+        elif source_map.get(tkey) == "bar_spread":
+            n_bar += 1
         if spread_f / atr[i] > max_ratio:
             n_refused += 1
             continue
         hits += int(hit[i])
     surviving = n_signals - n_refused
+    if n_tick and n_bar:
+        _source = ("mixed_tick_median_and_h1_bar_spread_"
+                   "points_x_hardcoded_xauusdm_point")
+    elif n_tick:
+        _source = "tick_median_hourly_price_spread"
+    elif n_bar:
+        _source = ("h1_bar_spread_points_x_hardcoded_"
+                   "xauusdm_point")
+    elif n_signals:
+        _source = "caller_supplied_price_spread_unverified"
+    else:
+        _source = ("h1_bar_spread_absent_refused_at_"
+                   "friction_gate")
     return {
         "n_fired": int(fired.sum()),
         "n_signals": n_signals,
         "n_dropped_no_coverage": n_dropped,
         "n_refused": n_refused,
         "hit_rate": (hits / surviving) if surviving else None,
+        "spread_source": _source,
+        "n_tick_median": n_tick,
+        "n_bar_spread": n_bar,
     }

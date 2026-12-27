@@ -429,7 +429,9 @@ def _friction_refused(fired, spread, atr):
                     == len(atr_arr)):
         raise ValueError(
             "friction inputs are not aligned bool/float arrays")
-    known = np.isfinite(spread_arr) & (spread_arr >= 0) \
+    # Zero/epsilon spread is a corrupt quote, not free
+    # execution: below one XAUUSDm point refuses.
+    known = np.isfinite(spread_arr) & (spread_arr >= 0.001) \
         & np.isfinite(atr_arr) & (atr_arr > 0)
     ratio = np.where(known,
                      spread_arr / np.where(known, atr_arr, 1.0),
@@ -438,7 +440,9 @@ def _friction_refused(fired, spread, atr):
 
 
 def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
-            hold_mask, label):
+            hold_mask, label,
+            spread_source="h1_bar_spread_points_x_"
+            "hardcoded_xauusdm_point"):
     # Closed label vocabulary: an arbitrary string never
     # prints/journals as the measured system (intel7c).
     if label not in ("A_gate_window", "B_fresh", "B_expanding"):
@@ -579,7 +583,9 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
             calibration={"n": int(np.asarray(hold_mask).sum()),
                          "ece": None},
             friction={"n_signals": 0, "n_refused": 0,
-                      "hit_rate": None},
+                      "hit_rate": None,
+                      "spread_source": spread_source,
+                      "n_tick_median": 0, "n_bar_spread": 0},
             stability={"chunks": [{"n": 0, "auc": None}] * 3,
                        "pooled_auc": None})
         print(f"[{label}] n={int(np.asarray(hold_mask).sum())} "
@@ -653,7 +659,15 @@ def measure(X, y_up, y_dn, atr_row, spread_row, train_mask,
                   "n_refused": int(refused.sum()),
                   "hit_rate": float(hit[surviving].mean())
                   if surviving.sum()
-                  and hit_known[surviving].all() else None},
+                  and hit_known[surviving].all() else None,
+                  "spread_source": spread_source,
+                  "n_tick_median": 0,
+                  "n_bar_spread": int(
+                      (fired & ~refused).sum()
+                      + (fired & refused
+                         & np.isfinite(spread_h)
+                         & (spread_h >= 0.001)).sum())
+                  if "hardcoded" in spread_source else 0},
         stability={"chunks": chunks,
                    "pooled_auc": (min(auc(yu, p_up), auc(yd, p_dn))
                                   if auc(yu, p_up) is not None
@@ -720,6 +734,13 @@ _JSON_STR_VOCAB = {
     "label": {"A_gate_window", "B_fresh", "B_expanding"},
     "blockers": {"out_of_sample", "calibration", "friction",
                  "stability"},
+    "spread_source": {
+        "h1_bar_spread_points_x_hardcoded_xauusdm_point",
+        "h1_bar_spread_absent_refused_at_friction_gate",
+        "unbound_legacy"},
+    "friction_spread_source": {
+        "h1_bar_spread_points_x_hardcoded_xauusdm_point",
+        "h1_bar_spread_absent_refused_at_friction_gate"},
 }
 
 
@@ -730,7 +751,8 @@ _JSON_COUNT_KEYS = {
     "n", "n_scored", "abstained", "fit_failures", "fired",
     "fired_up", "fired_dn", "refused", "n_signals", "n_refused",
     "n_holdout", "blocks_evaluated", "block_bars",
-    "fresh_rows_graded", "horizon"}
+    "fresh_rows_graded", "horizon", "n_tick_median",
+    "n_bar_spread"}
 
 
 def _json_safe(obj, _seen=None, _depth=0, _key=None):
@@ -790,7 +812,9 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
             "stability", "n_holdout", "horizon", "n", "ece",
             "n_signals", "n_refused", "refused_ratio", "chunks",
             "pooled_auc", "auc", "label", "fired_up", "fired_dn",
-            "refused", "A_gate_window", "B_fresh", "B_expanding"}
+            "refused", "A_gate_window", "B_fresh", "B_expanding",
+            "spread_source", "friction_spread_source",
+            "n_tick_median", "n_bar_spread"}
         out = {k: _json_safe(v, _seen, _depth + 1, k)
                for k, v in obj.items()
                if type(k) is str and k in _KEYS}
@@ -1035,9 +1059,17 @@ def main(argv: list[str] | None = None) -> int:
         if "spread" in h1_close \
         and not h1_close.columns.duplicated().any() \
         and h1_close["spread"].dtype.kind in "fiu" else None
+    # Hardcoded XAUUSDm point, named in every measurement:
+    # this script has no bound identity, so its pricing
+    # basis is measurement-only and says so.
+    spread_source = (
+        "h1_bar_spread_points_x_hardcoded_xauusdm_point"
+        if spread_col is not None else
+        "h1_bar_spread_absent_refused_at_friction_gate")
     spread_row = (spread_col.to_numpy(dtype=float) * 0.001) \
         if spread_col is not None \
         else np.full(len(X), np.nan)
+    print(f"friction_spread_source={spread_source}")
     times = X.index
     pos = np.arange(len(X))
     train_end_pos = int(times.searchsorted(TRAIN_END))
@@ -1055,7 +1087,8 @@ def main(argv: list[str] | None = None) -> int:
                             ("B_fresh", b_mask)):
         results[hold_name] = measure(
             X, y_up, y_dn, atr_row, spread_row,
-            train_mask, mask, hold_name)
+            train_mask, mask, hold_name,
+            spread_source=spread_source)
     # Expanding retrain (live procedure): train incl. A, test B.
     b_pos = int(times.searchsorted(A_END))
     exp_train = known & (pos + HORIZON < b_pos)

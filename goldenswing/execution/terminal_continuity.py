@@ -1200,12 +1200,33 @@ def monitor_continuity(bundles, *, index=None,
                                      "terminal_build")
         _builds = [r["terminal_build"] for r in scoped
                    if type(r.get("terminal_build")) is int]
+        _seq_build_all = {r["sequence"]: r.get(
+            "terminal_build") for r in scoped}
+        _build_downgrades = sum(
+            1 for change in build_changes
+            if type(_seq_build_all.get(
+                change["from_sequence"])) is int
+            and type(_seq_build_all.get(
+                change["to_sequence"])) is int
+            and _seq_build_all[change["to_sequence"]]
+            < _seq_build_all[change["from_sequence"]])
+        _build_unknown = sum(
+            1 for r in scoped
+            if type(r.get("terminal_build")) is not int)
         identity[environment] = {
             "bundles": len(scoped),
             "terminal_builds": sorted(set(_builds)),
             "latest_terminal_build": _builds[-1]
             if _builds else None,
+            "latest_known_terminal_build": _builds[-1]
+            if _builds else None,
+            "latest_bundle_terminal_build":
+                scoped[-1].get("terminal_build")
+                if scoped and type(scoped[-1].get(
+                    "terminal_build")) is int else None,
             "terminal_build_transitions": build_changes,
+            "terminal_build_downgrades": _build_downgrades,
+            "terminal_build_unknown_bundles": _build_unknown,
             "distinct_login_hmacs": len(
                 {r["login_hmac"] for r in scoped if r["login_hmac"]}),
             "distinct_server_hmacs": len(
@@ -1292,6 +1313,16 @@ def monitor_continuity(bundles, *, index=None,
             alert("warning", _kind,
                   (change["from_sequence"],
                    change["to_sequence"]))
+    # Environment-less records (unverifiable/fixture) are
+    # counted, never invisible to build scoring.
+    _envless = [r for r in records
+                if not isinstance(r["environment"], str)]
+    environmentless = {
+        "bundles": len(_envless),
+        "terminal_build_unknown_bundles": sum(
+            1 for r in _envless
+            if type(r.get("terminal_build")) is not int),
+    }
     symbol_changes = _transitions(records, "symbol")
     symbol_bases = sorted({base for base in
                            (_symbol_base(r["symbol"])
@@ -1451,6 +1482,7 @@ def monitor_continuity(bundles, *, index=None,
         },
         "identity": {
             "environments": identity,
+            "environmentless": environmentless,
             "symbol_bases": symbol_bases,
             "symbol_variants": symbol_variants,
             "symbol_transitions": symbol_changes,

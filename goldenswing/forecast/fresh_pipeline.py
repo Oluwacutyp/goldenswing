@@ -85,6 +85,41 @@ VARIANTS = (
 )
 
 PROVENANCE_VERIFIED_KINDS = ("mt5_live", "mt5_export_verified")
+# Friction spread source, named in every payload root and
+# bound by the attestation on the verified path. The
+# friction gate prices H1 bar spread (points) x symbol
+# point; which point -- the bound identity point or the
+# fixture default -- is a 10x pricing difference, and an
+# absent column refuses every fired signal. A payload that
+# does not name its source (legacy root) or names a source
+# inconsistent with its provenance kind refuses: fixture
+# pricing dressed as bound, or bound tape priced at the
+# fixture default, is not the measurement it claims.
+SPREAD_SOURCE_BOUND = \
+    "h1_bar_spread_points_x_bound_symbol_point"
+SPREAD_SOURCE_FIXTURE = \
+    "h1_bar_spread_points_x_fixture_default_point"
+SPREAD_SOURCE_ABSENT = \
+    "h1_bar_spread_absent_refused_at_friction_gate"
+SPREAD_SOURCE_CALLER = \
+    "caller_supplied_price_spread_unverified"
+FRICTION_SPREAD_SOURCES = frozenset({
+    SPREAD_SOURCE_BOUND, SPREAD_SOURCE_FIXTURE,
+    SPREAD_SOURCE_ABSENT, SPREAD_SOURCE_CALLER})
+
+
+def _spread_source_consistent(source, provenance) -> bool:
+    """Source vs provenance kind, exact closed vocabulary."""
+    if source not in FRICTION_SPREAD_SOURCES \
+            or type(provenance) is not dict:
+        return False
+    if provenance.get("kind") in PROVENANCE_VERIFIED_KINDS \
+            and provenance.get("verified") is True:
+        return source in (SPREAD_SOURCE_BOUND,
+                          SPREAD_SOURCE_ABSENT)
+    return source in (SPREAD_SOURCE_FIXTURE,
+                      SPREAD_SOURCE_ABSENT,
+                      SPREAD_SOURCE_CALLER)
 # Max cap age for a LIVE claim: one complete block plus
 # its label horizon. Older than that, a newer complete
 # block exists ungraded and the signed cap is a
@@ -2728,6 +2763,12 @@ def _payload_clean(state) -> bool:
             "verified_provenance",
             "fixture_or_unverified: measurement only, "
             "live blocked"},
+        "friction_spread_source": set(FRICTION_SPREAD_SOURCES),
+        "spread_source": set(FRICTION_SPREAD_SOURCES) | {
+            "tick_median_hourly_price_spread",
+            "h1_bar_spread_points_x_hardcoded_xauusdm_point",
+            "mixed_tick_median_and_h1_bar_spread_points_"
+            "x_hardcoded_xauusdm_point", "unbound_legacy"},
     }
     # Producer PASS and FAIL sentence shapes (blocked
     # variants in an honest payload carry FAIL details);
@@ -2754,6 +2795,8 @@ def _payload_clean(state) -> bool:
         r"(?:down|up)-direction ECE is not within the calibration ceiling",
         rf"n_signals {_shown} < \d+",
         r"stated refused ratio does not agree with the refused/signal counts",
+        r"friction spread source is not in the closed vocabulary",
+        r"friction spread source counts do not agree with the stated source",
         r"refused count is not a valid subset of signals",
         r"refused ratio \d\.\d{3} > [\d.]+",
         r"no valid hit rate on the surviving set",
@@ -2777,7 +2820,7 @@ def _payload_clean(state) -> bool:
         "trigger_blocks", "n_scored", "abstained",
         "fit_failures", "fired", "fired_up", "fired_dn",
         "n_holdout", "horizon", "n", "n_signals", "n_refused",
-        "refused"}
+        "refused", "n_tick_median", "n_bar_spread"}
     rate_keys = {
         "auc_up", "auc_dn", "ece_up", "ece_dn", "hit_rate",
         "base_up", "base_dn", "ece", "auc", "refused_ratio",
@@ -2794,7 +2837,7 @@ def _payload_clean(state) -> bool:
                  "blocks_evaluated", "fresh_rows_graded",
                  "trigger_blocks", "variants", "live_variant",
                  "live_allowed", "status", "provenance",
-                 "evidence_level"},
+                 "evidence_level", "friction_spread_source"},
         "provenance": {"verified", "kind", "label",
                        "source_count", "sources_sha256",
                        "frame_sources_sha256",
@@ -2830,7 +2873,10 @@ def _payload_clean(state) -> bool:
                                    "horizon"},
         "measured_calibration": {"n", "ece", "ece_dn"},
         "measured_friction": {"n_signals", "n_refused",
-                              "refused_ratio", "hit_rate"},
+                              "refused_ratio", "hit_rate",
+                              "spread_source",
+                              "n_tick_median",
+                              "n_bar_spread"},
         "measured_stability": {"chunks", "pooled_auc",
                                "pooled_auc_up",
                                "pooled_auc_dn"},
@@ -3000,6 +3046,8 @@ def fresh_gate_live(state) -> bool:
     when stated, must be the predeclared ones."""
     state = _deep15(state)
     if type(state) is not dict \
+            or state.get("friction_spread_source") \
+            != SPREAD_SOURCE_BOUND \
             or state.get("live_allowed") is not True \
             or type(state.get("status")) is not str \
             or state.get("status") != "live" \
@@ -3324,6 +3372,8 @@ PROVENANCE_CHECK_FINDINGS = frozenset({
     "attestation_key_generation_mismatch",
     "attestation_mismatch",
     "live_claim_gate_refused",
+    "legacy_no_friction_spread_source",
+    "friction_spread_source_inconsistent",
 })
 
 _PROVENANCE_31_KEYS = frozenset({
@@ -3372,7 +3422,12 @@ _ARTIFACT_ROOT_KEYS = frozenset({
     "fresh_start", "block_bars", "blocks_evaluated",
     "fresh_rows_graded", "variants", "live_variant",
     "live_allowed", "status", "provenance",
-    "evidence_level"})
+    "evidence_level", "friction_spread_source"})
+# Pre-spread-source root: friction pricing basis unnamed,
+# so fixture-default pricing reads exactly like bound-point
+# pricing. Refused by name, never relabelled.
+_LEGACY_ROOT_KEYS = _ARTIFACT_ROOT_KEYS - {
+    "friction_spread_source"}
 
 _CHECK_REMEDIES = {
     "legacy_17key_no_demo_binding":
@@ -3411,6 +3466,12 @@ _CHECK_REMEDIES = {
     "live_claim_gate_refused":
         "live_claim_does_not_pass_fresh_gate_live_"
         "treat_as_blocked_and_re_run",
+    "legacy_no_friction_spread_source":
+        "re_run_pipeline_or_remeasure_to_name_the_"
+        "friction_spread_source_never_relabel_legacy",
+    "friction_spread_source_inconsistent":
+        "re_run_from_the_bundle_spread_source_must_match_"
+        "provenance_kind_never_relabel",
 }
 
 
@@ -3436,6 +3497,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
     Capture authenticity stays unproven in every outcome.
     """
     findings: list[str] = []
+    _spread_source_echo = None
 
     def _result(classification, verified=False, kind=None,
                 key_id=None, demo_scope=None,
@@ -3463,6 +3525,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
             "symbol_digits": symbol_digits,
             "symbol_point": symbol_point,
             "terminal_build": terminal_build,
+            "friction_spread_source": _spread_source_echo,
             "stated_live_claim": claimed_live,
             "attestation_valid": attestation_valid,
             "gate_live": gate_live,
@@ -3495,10 +3558,21 @@ def check_provenance_artifact(payload, key=None) -> dict:
     # from the attestation by design). Anything else -- an
     # artifact_hash stamp included, which _payload_clean
     # refuses -- is a claim nobody judged.
-    if set(payload) not in (_ARTIFACT_ROOT_KEYS,
-                            _ARTIFACT_ROOT_KEYS
-                            | {"trigger_blocks"}):
+    _spread_source_echo = payload.get(
+        "friction_spread_source") if payload.get(
+            "friction_spread_source") \
+        in FRICTION_SPREAD_SOURCES else None
+    if set(payload) in (_LEGACY_ROOT_KEYS,
+                        _LEGACY_ROOT_KEYS
+                        | {"trigger_blocks"}):
+        findings.append("legacy_no_friction_spread_source")
+    elif set(payload) not in (_ARTIFACT_ROOT_KEYS,
+                              _ARTIFACT_ROOT_KEYS
+                              | {"trigger_blocks"}):
         findings.append("root_key_set")
+    elif _spread_source_echo is None:
+        findings.append(
+            "friction_spread_source_inconsistent")
     if "trigger_blocks" in payload:
         _trig = payload.get("trigger_blocks")
         _blocks = payload.get("blocks_evaluated")
@@ -3728,6 +3802,10 @@ def check_provenance_artifact(payload, key=None) -> dict:
             "consistency_only_not_capture_authenticity"
             and prov.get("attestation_hmac") is None
             and evaluated_ok)
+        if not _spread_source_consistent(
+                payload.get("friction_spread_source"), prov):
+            findings.append(
+                "friction_spread_source_inconsistent")
         if not canonical:
             findings.append("fixture_block_not_canonical")
         if payload.get("evidence_level") != (
@@ -3767,6 +3845,10 @@ def check_provenance_artifact(payload, key=None) -> dict:
         findings.append("evidence_level_mismatch")
     if not _provenance_verified_state(prov):
         findings.append("provenance_state_invalid")
+    if not _spread_source_consistent(
+            payload.get("friction_spread_source"), prov):
+        findings.append(
+            "friction_spread_source_inconsistent")
     try:
         clean = _payload_clean(payload)
     except Exception:  # noqa: BLE001 - fail closed, named
@@ -4023,7 +4105,21 @@ def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
                          fresh_start=FRESH_START,
                          block_bars=BLOCK_BARS,
                          provenance=None,
-                         evaluated=None, check_at=None) -> dict:
+                         evaluated=None, check_at=None,
+                         spread_source=None,
+                         spread_floor=0.001) -> dict:
+    if spread_source is None:
+        # Direct core callers with a minted token priced
+        # from the bound frames; without one the spread
+        # array is caller-supplied and says so.
+        from .provenance import ProvenanceToken as _PT
+        spread_source = SPREAD_SOURCE_BOUND \
+            if type(provenance) is _PT \
+            else SPREAD_SOURCE_CALLER
+    if spread_source not in FRICTION_SPREAD_SOURCES:
+        raise ValueError(
+            "evaluate_fresh: friction spread source is not "
+            "in the closed vocabulary")
     if not _vocab_intact():
         raise ValueError(
             "evaluate_fresh: verdict vocabulary is not intact")
@@ -4205,7 +4301,8 @@ def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
         variants[spec["name"]] = _verdict(
             spec["name"], scored, yu, yd, p_up, p_dn, p_cal,
             atr_arr, spread_arr, abstained + unrecorded,
-            fit_failures)
+            fit_failures, spread_source=spread_source,
+            spread_floor=spread_floor)
     # Predeclared means predeclared (intel6c): a caller
     # redefining "fresh" to an old window or a thin block
     # gets a measurement, never a live promotion — the
@@ -4224,6 +4321,7 @@ def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
     # the measurement stands and live stays blocked.
     live_variant = select_live(variants) \
         if predeclared and prov["verified"] \
+        and spread_source == SPREAD_SOURCE_BOUND \
         and _live_tape_fresh(
             prov.get("cap_timestamp"),
             prov.get("evaluated_last_bar_close"),
@@ -4238,6 +4336,7 @@ def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
         "live_allowed": live_variant is not None,
         "status": "live" if live_variant else "blocked",
         "provenance": prov,
+        "friction_spread_source": spread_source,
         "evidence_level": (
             "verified_provenance" if prov["verified"] else
             "fixture_or_unverified: measurement only, "
@@ -4263,7 +4362,9 @@ def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
 
 def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
              atr_row, spread_row, abstained,
-             fit_failures=0) -> dict:
+             fit_failures=0,
+             spread_source=SPREAD_SOURCE_CALLER,
+             spread_floor=0.001) -> dict:
     if not len(scored):
         # Explicit zero measurements: the unmeasured shape
         # lacked n_refused etc., so consumers reading the
@@ -4274,7 +4375,9 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
                  "horizon": HORIZON},
             calibration={"n": 0, "ece": None},
             friction={"n_signals": 0, "n_refused": 0,
-                      "hit_rate": None},
+                      "hit_rate": None,
+                      "spread_source": spread_source,
+                      "n_tick_median": 0, "n_bar_spread": 0},
             stability={"chunks": [], "pooled_auc": None})
         return {"n_scored": 0, "abstained": abstained,
                 "fit_failures": fit_failures,
@@ -4288,8 +4391,12 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
         & (np.abs(up - dn) > 1e-9)
     hit = np.where(up >= dn, y_u, y_d)
     atr_s, spread_s = atr_row[scored], spread_row[scored]
+    # Zero/epsilon spread is a corrupt quote, not free
+    # execution (friction.py's floor): below one symbol
+    # point the fired signal refuses, never survives.
     measurable = (np.isfinite(atr_s) & (atr_s > 0)
-                  & np.isfinite(spread_s) & (spread_s >= 0))
+                  & np.isfinite(spread_s)
+                  & (spread_s >= spread_floor))
     # Unmeasurable friction refuses: NaN spread/ATR used to
     # survive the gate as if friction were zero.
     refused = fired & (~measurable | (
@@ -4323,7 +4430,14 @@ def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
         friction={"n_signals": int(fired.sum()),
                   "n_refused": int(refused.sum()),
                   "hit_rate": float(hit[surviving].mean())
-                  if surviving.sum() else None},
+                  if surviving.sum() else None,
+                  "spread_source": spread_source,
+                  "n_tick_median": 0,
+                  "n_bar_spread": int(
+                      (fired & measurable).sum())
+                  if spread_source in (
+                      SPREAD_SOURCE_BOUND,
+                      SPREAD_SOURCE_FIXTURE) else 0},
         stability={"chunks": chunks,
                    "pooled_auc": min(
                        a for a in (auc_up, auc_dn)
@@ -4440,17 +4554,29 @@ def evaluate_frames(frames: dict, now=None,
             provenance = None
         else:
             _point = provenance.symbol_point
+    _spread_present = spread_col is not None \
+        and spread_col.dtype.kind in "fiu"
     spread_row = (spread_col.to_numpy(dtype=float) * _point) \
-        if spread_col is not None \
-        and spread_col.dtype.kind in "fiu" \
+        if _spread_present \
         else np.full(len(X), np.nan)
+    # Name the pricing basis in the payload root: bound
+    # point only when a provenance token survived every
+    # recheck above; fixture default otherwise; absent
+    # column refuses at the friction gate, named as such.
+    if not _spread_present:
+        _spread_source = SPREAD_SOURCE_ABSENT
+    elif type(provenance) is ProvenanceToken:
+        _spread_source = SPREAD_SOURCE_BOUND
+    else:
+        _spread_source = SPREAD_SOURCE_FIXTURE
     regimes = regime_labels(
         h1_close["close"].reindex(X.index),
         atr.reindex(X.index))
     return _evaluate_fresh_core(
         X, y_up, y_dn, atr_row, spread_row, regimes=regimes,
         provenance=provenance, evaluated=evaluated,
-        check_at=cap)
+        check_at=cap, spread_source=_spread_source,
+        spread_floor=_point)
 
 
 def fresh_block_count(h1_index, now=None) -> int:

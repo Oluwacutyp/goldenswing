@@ -490,7 +490,7 @@ _ROOT_KEYS = {
     "fresh_start", "block_bars", "blocks_evaluated",
     "fresh_rows_graded", "variants", "live_variant",
     "live_allowed", "status", "provenance",
-    "evidence_level"}
+    "evidence_level", "friction_spread_source"}
 _PROVENANCE_KEYS = {
     "verified", "kind", "label", "source_count",
     "sources_sha256", "frame_sources_sha256",
@@ -590,7 +590,9 @@ _MEASURED = {
                        "horizon"}, {"auc"}),
     "calibration": ({"n", "ece"}, {"ece_dn"}),
     "friction": ({"n_signals", "n_refused",
-                  "refused_ratio", "hit_rate"}, set()),
+                  "refused_ratio", "hit_rate",
+                  "spread_source", "n_tick_median",
+                  "n_bar_spread"}, set()),
     "stability": ({"chunks", "pooled_auc"},
                   {"pooled_auc_up", "pooled_auc_dn"}),
 }
@@ -606,7 +608,12 @@ def _producer_consistent(result, evaluated) -> bool:
     A key holder can still fabricate a consistent payload:
     that is signer trust, named, not capture proof."""
     from goldenswing.forecast.fresh_pipeline import (
-        BLOCK_BARS, FRESH_START, HORIZON, _entry_possible)
+        BLOCK_BARS, FRESH_START, HORIZON, _entry_possible,
+        _spread_source_consistent)
+    if not _spread_source_consistent(
+            result.get("friction_spread_source"),
+            result.get("provenance")):
+        return False
     if result.get("fresh_start") != str(FRESH_START) \
             or type(result.get("block_bars")) is not int \
             or result["block_bars"] != BLOCK_BARS:
@@ -854,6 +861,14 @@ def _artifact_payload(result, provenance,
     if type(payload.get("variants")) is not dict:
         payload["variants"] = {}
     payload["provenance"] = _unverified_provenance()
+    # Zeroed provenance cannot keep a bound-point source
+    # claim: pricing basis downgrades with the label.
+    if payload.get("friction_spread_source") not in (
+            "h1_bar_spread_points_x_fixture_default_point",
+            "h1_bar_spread_absent_refused_at_friction_gate",
+            "caller_supplied_price_spread_unverified"):
+        payload["friction_spread_source"] = \
+            "caller_supplied_price_spread_unverified"
     payload["evidence_level"] = (
         "fixture_or_unverified: measurement only, "
         "live blocked")
@@ -1316,6 +1331,8 @@ def main(argv: list[str] | None = None) -> int:
           f"symbol_digits={label.get('symbol_digits')} "
           f"symbol_point={label.get('symbol_point')} "
           f"terminal_build={label.get('terminal_build')} "
+          f"friction_spread_source="
+          f"{artifact.get('friction_spread_source')} "
           f"tape_first_bar_open="
           f"{label.get('evaluated_first_bar_open')} "
           f"tape_last_bar_close="

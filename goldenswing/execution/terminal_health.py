@@ -612,12 +612,63 @@ def score_terminal_health(bundles, *, index=None,
     server_transitions = sum(
         len(env["server_transitions"])
         for env in identity["environments"].values())
+    # Terminal build is scored here, not only warned in
+    # continuity: an upgrade (MT5 auto-update) is honest and
+    # stays healthy with the transition named in the basis;
+    # a downgrade (rollback / patched terminal) degrades; a
+    # bundle with no bound build (legacy entry) degrades --
+    # unknown never scores as known-stable.
+    # Fail closed on shape drift: a missing build field
+    # counts every bundle in that environment unknown,
+    # never zero downgrades by default.
+    build_transitions = 0
+    build_downgrades = 0
+    build_unknown = 0
+    for env in identity["environments"].values():
+        if type(env.get("terminal_build_downgrades")) is int \
+                and type(env.get(
+                    "terminal_build_unknown_bundles")) is int \
+                and type(env.get(
+                    "terminal_build_transitions")) is list:
+            build_transitions += len(
+                env["terminal_build_transitions"])
+            build_downgrades += env[
+                "terminal_build_downgrades"]
+            build_unknown += env[
+                "terminal_build_unknown_bundles"]
+        else:
+            build_unknown += env.get("bundles") or 0
+    _envless = identity.get("environmentless") or {}
+    build_unknown += _envless.get(
+        "terminal_build_unknown_bundles") or 0
+    build_basis = {
+        env_name: {
+            "terminal_builds": env.get("terminal_builds"),
+            "latest_terminal_build":
+                env.get("latest_terminal_build"),
+            "terminal_build_transitions":
+                env.get("terminal_build_transitions"),
+            "terminal_build_downgrades":
+                env.get("terminal_build_downgrades"),
+            "terminal_build_unknown_bundles":
+                env.get("terminal_build_unknown_bundles"),
+            "latest_known_terminal_build":
+                env.get("latest_known_terminal_build"),
+            "latest_bundle_terminal_build":
+                env.get("latest_bundle_terminal_build"),
+        }
+        for env_name, env in sorted(
+            identity["environments"].items())}
     drift_checks = {
         "login_stable_all_environments": login_transitions == 0,
         "server_stable_all_environments": server_transitions == 0,
         "symbol_base_stable": len(identity["symbol_bases"]) <= 1,
         "symbol_variant_unchanged":
             len(identity["symbol_variants"]) <= 1,
+        "terminal_build_no_downgrade_all_environments":
+            build_downgrades == 0,
+        "terminal_build_known_all_bundles":
+            build_unknown == 0,
     }
     if bundle_count == 0:
         drift_component = _component(
@@ -628,6 +679,12 @@ def score_terminal_health(bundles, *, index=None,
                 "server_transitions": server_transitions,
                 "symbol_bases": identity["symbol_bases"],
                 "symbol_variants": identity["symbol_variants"],
+                "terminal_build_transitions":
+                    build_transitions,
+                "terminal_build_downgrades": build_downgrades,
+                "terminal_build_unknown_bundles":
+                    build_unknown,
+                "terminal_build_by_environment": build_basis,
             }, [], [])
     else:
         passed = sum(drift_checks.values())
@@ -637,20 +694,31 @@ def score_terminal_health(bundles, *, index=None,
             "symbol_base_drift", "symbol_variant_drift"))
         if hard_drift:
             grade = "critical"
-        elif not drift_checks["symbol_variant_unchanged"]:
-            grade = "degraded"  # variant change explicitly allowed
+        elif not drift_checks["symbol_variant_unchanged"] \
+                or build_downgrades or build_unknown:
+            # Variant change explicitly allowed; build
+            # downgrade / unknown build degrade by name.
+            # Upgrade-only stays healthy, transition named.
+            grade = "degraded"
         else:
             grade = "healthy"
         drift_component = _component(
             "identity_drift", grade, score,
-            "drift_checks_passed*10000//4_named_checks", {
+            "drift_checks_passed*10000//6_named_checks", {
                 "checks": drift_checks,
                 "login_transitions": login_transitions,
                 "server_transitions": server_transitions,
                 "symbol_bases": identity["symbol_bases"],
                 "symbol_variants": identity["symbol_variants"],
+                "terminal_build_transitions":
+                    build_transitions,
+                "terminal_build_downgrades": build_downgrades,
+                "terminal_build_unknown_bundles":
+                    build_unknown,
+                "terminal_build_by_environment": build_basis,
             }, hard_drift,
-            _prefixed(warnings, ("symbol_variant_",)))
+            _prefixed(warnings, ("symbol_variant_",
+                                 "terminal_build_")))
 
     # --- Component 5: demo-to-real chronology. ---
     chronology = continuity["chronology"]
@@ -822,7 +890,12 @@ def score_terminal_health(bundles, *, index=None,
             if staleness["status"] == "no_timed_capture" \
             else "critical"
     elif any(c["grade"] != "healthy" for c in components) \
-            or warnings or owed:
+            or [w for w in warnings if not w.startswith(
+                "terminal_build_changed:")] or owed:
+        # Upgrade-only build change is named in warnings
+        # and the drift basis but does not degrade the
+        # overall grade forever: MT5 auto-update is honest.
+        # Downgrade/unknown degrade via the component.
         # Complete evidence with a degraded/unknown component
         # -- or a critical component continuity does not block
         # on, e.g. a retention plan supplied without its audit

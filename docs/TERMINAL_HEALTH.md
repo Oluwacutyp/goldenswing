@@ -124,7 +124,7 @@ named.
 | `archive_integrity` | `complete_at_capture*10000//bundles` (0 if archive inconsistent) | named owed outstanding (anchor / private storage / host capture) | archive blocked/inconsistent |
 | `cadence` | `(gaps_ok+gaps_explained_by_retention_prune)*10000//gaps` | late or prune-explained gap | exceeded gap |
 | `staleness` | 10000 fresh; `10000*(stale_after-age)//(stale_after-cadence)` late; 0 stale | late past cadence | stale past `stale_after_seconds` |
-| `identity_drift` | named checks passed `*10000//4` (login stable, server stable, symbol base stable, symbol variant unchanged) | variant change explicitly allowed | login/server/base drift, or variant drift not allowed |
+| `identity_drift` | named checks passed `*10000//6` (login stable, server stable, symbol base stable, symbol variant unchanged, terminal build no downgrade, terminal build known on all bundles) | variant change explicitly allowed; terminal-build downgrade or unknown build (upgrade-only stays healthy, transition named in basis/warnings) | login/server/base drift, or variant drift not allowed |
 | `demo_real_chronology` | named checks passed `*10000//4` (demo-first satisfied or not required, no proof downgrade, live demo present when required/real, demo bound and unexpired) | proof downgrade, or required live demo missing | real without strictly earlier complete live demo |
 | `retention_chain` | named checks passed `*10000//6` (plan present, audit present, plan/audit hash agree, remaining all present, audit recompute verified complete, audit status complete) | — | any check failing, or required chain absent |
 

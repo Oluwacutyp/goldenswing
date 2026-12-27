@@ -335,8 +335,14 @@ def _frame_summary(tf, frame, now):
             "coverage": float(plausible.mean()),
             "zero_fraction": float(
                 (np.isfinite(vals) & (vals == 0)).mean()),
+            # Median is in POINTS (bar spread column),
+            # never dollars: named both ways, legacy
+            # "median" kept for existing readers.
             "median": float(np.median(vals[known]))
             if known.any() else None,
+            "median_points": float(np.median(vals[known]))
+            if known.any() else None,
+            "units": "points",
         }
     close_idx = idx + pd.Timedelta(minutes=minutes)
     fresh = idx >= FRESH_START

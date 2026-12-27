@@ -90,7 +90,7 @@ _REMEASURE_KEYS = {
     "feature_columns", "feature_span", "blocks_evaluated",
     "fresh_rows_graded", "variants", "live_variant",
     "live_allowed", "status", "causal_audit",
-    "evidence_level", "limits"}
+    "evidence_level", "limits", "friction_spread_source"}
 _VERDICT_KEYS = {
     "artifact", "gate_set_version", "status", "live_allowed",
     "ruler", "thresholds", "measured", "reproducibility",
@@ -838,6 +838,18 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
         _live_tape_fresh, _provenance_verified_state,
         _tape_lag_ok)
     prov_verified = _provenance_verified_state(prov)
+    # Friction pricing basis must name itself and match
+    # provenance kind: bound-point source beside fixture
+    # provenance (or fixture-default beside verified) is
+    # a pricing claim the artifact never earned. Live
+    # additionally requires the bound source below.
+    from .fresh_pipeline import (
+        SPREAD_SOURCE_BOUND, _spread_source_consistent)
+    if not _spread_source_consistent(
+            artifact.get("friction_spread_source"), prov):
+        findings.append(
+            "friction_spread_source is missing or "
+            "inconsistent with provenance kind")
     # Unverified label: exact closed shape, but the cap /
     # evaluated record names whatever tape was graded
     # (5 hashes/rows for a full stack, empty for partial).
@@ -1255,6 +1267,11 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
             findings.append(
                 "live claim without verified provenance; "
                 "fixture_or_unverified forces blocked")
+        if live is True and artifact.get(
+                "friction_spread_source") != SPREAD_SOURCE_BOUND:
+            findings.append(
+                "live claim without bound-point friction "
+                "spread source")
         if status in _REMEASURE_STATUSES and \
                 status != expected_status:
             findings.append(

@@ -2051,18 +2051,68 @@ def _friction_gate(friction_in) -> dict:
     measured = {"n_signals": n_c, "n_refused": refused_c,
                 "refused_ratio": ratio, "hit_rate": hit_rate}
     for extra in ("n_fired", "n_dropped_no_coverage",
-                  "n_hits", "hits", "n_surviving", "surviving"):
+                  "n_hits", "hits", "n_surviving", "surviving",
+                  "n_tick_median", "n_bar_spread"):
         if extra in friction:
             measured[extra] = _exact_count(friction.get(extra))
+    # Spread source is preserved and judged, never dropped:
+    # tick-median-priced and bar-priced friction are
+    # different measurements, and the point basis is a 10x
+    # pricing claim. Absent source is named unbound_legacy
+    # in measured (live consumers require the bound source;
+    # counts alone never name their pricing).
+    _spread_sources = {
+        "h1_bar_spread_points_x_bound_symbol_point",
+        "h1_bar_spread_points_x_fixture_default_point",
+        "h1_bar_spread_absent_refused_at_friction_gate",
+        "caller_supplied_price_spread_unverified",
+        "tick_median_hourly_price_spread",
+        "h1_bar_spread_points_x_hardcoded_xauusdm_point",
+        "mixed_tick_median_and_h1_bar_spread_points_"
+        "x_hardcoded_xauusdm_point"}
+    _source = friction.get("spread_source")
+    if type(_source) is not str:
+        _source = None if _source is None else _source
+    measured["spread_source"] = _source \
+        if type(_source) is str and _source in _spread_sources \
+        else "unbound_legacy"
     bad_key = _respelled(
         _map_items15(friction_in), {"n_signals", "n_refused", "hit_rate",
                    "refused_ratio", "n_fired",
                    "n_dropped_no_coverage", "n_hits", "hits",
-                   "n_surviving", "surviving"})
+                   "n_surviving", "surviving", "spread_source",
+                   "n_tick_median", "n_bar_spread"})
     if bad_key is not None:
         return _gate("friction", FAIL,
                      f"respelled metric key {_key_shown(bad_key)} beside "
                      "the stated measurement", measured)
+    if "spread_source" in friction and not (
+            type(_source) is str
+            and _source in _spread_sources):
+        return _gate("friction", FAIL,
+                     "friction spread source is not in the "
+                     "closed vocabulary", measured)
+    _n_tick = measured.get("n_tick_median")
+    _n_bar = measured.get("n_bar_spread")
+    if ("n_tick_median" in friction and _n_tick is None) or (
+            "n_bar_spread" in friction and _n_bar is None) or (
+            _n_tick is not None and _n_bar is not None
+            and n_c is not None
+            and _n_tick + _n_bar > n_c) or (
+            _source == "tick_median_hourly_price_spread"
+            and _n_bar) or (
+            type(_source) is str and _source.startswith(
+                "h1_bar_spread_points") and _n_tick) or (
+            type(_source) is str and _source.startswith(
+                "mixed_tick_median")
+            and not (_n_tick and _n_bar)) or (
+            _source in (
+                "h1_bar_spread_absent_refused_at_friction_gate",
+                "caller_supplied_price_spread_unverified")
+            and (_n_tick or _n_bar)):
+        return _gate("friction", FAIL,
+                     "friction spread source counts do not "
+                     "agree with the stated source", measured)
     if n_c is None or n_c < GATES.friction_min_n:
         return _gate("friction", FAIL,
                      f"n_signals "
