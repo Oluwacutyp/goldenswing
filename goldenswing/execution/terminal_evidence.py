@@ -1,0 +1,723 @@
+"""Terminal evidence manifest: consistency-checked, honestly scoped.
+
+Fake-terminal rehearsal proves request *shape*.  It can never prove a
+real terminal was connected, what broker symbol spec it quoted, or
+what positions/orders it held.  This module classifies a captured
+terminal snapshot and binds it into a manifest:
+
+- ``live_terminal`` only when the snapshot declares a live-terminal
+  source, a connected terminal, a fresh capture, a fresh tick with a
+  sane spread, a named account environment (demo/real/contest, never
+  blurred), a bound account/server identity, reconciled account
+  amounts, a *valid, tradable* symbol spec (digits/point and volume
+  grid consistent), and well-shaped positions/orders with unique
+  tickets -- with zero findings.
+- ``rehearsal`` only for a complete, finding-free fake-terminal
+  capture.  A fake capture that is stale, disconnected, or incomplete
+  is ``blocked``, not rehearsal.
+- ``blocked`` with named findings otherwise.
+
+Honesty bound (Striker Breaker, PR #9): the manifest hash is an
+unkeyed SHA-256 checksum and ``source`` is self-declared -- nothing
+in this repo captures a snapshot from a real terminal yet, so a
+hand-written snapshot can classify ``live_terminal`` by construction.
+``verify_manifest`` therefore proves *internal consistency and
+freshness*, never authenticity of capture: exact key sets, proof vs
+source/findings/connected/environment agreement, spec/account/tick/
+book field validity re-derived with the same helpers build uses,
+``age_seconds`` bound to ``built_at - captured_at``, embedded
+sanitised book rows bound to their counts and hashes, tick bound +
+fresh, and age at verify time.  A ``blocked`` manifest verifies ok
+only when it is honestly blocked: every field problem re-derived at
+verify time must already be named in its declared findings, so
+garbage fields hiding behind unrelated findings fail named.  Live
+proof stays owed until a real snapshot producer runs against a
+demo/real terminal.  Account login and server are HMAC-bound with a
+caller-supplied identity key of at least 16 bytes (never echoed, not
+dictionary-reversible without the key); a missing, empty, short, or
+wrong-typed key leaves identity unbound and blocks.  Findings never
+echo raw snapshot values.  ``promotion_authorized`` and
+``live_allowed`` are always False -- forecast/execution gates own
+that decision.
+
+Schema /2 embeds the sanitised book rows and ``built_at`` so counts,
+hashes, and age are bindable at verify time; /1 manifests fail named
+(schema/keys mismatch) rather than verifying on trust.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import re
+from datetime import datetime, timezone
+
+SCHEMA = "goldenswing-terminal-evidence/2"
+MAX_AGE_SECONDS = 900
+MAX_TICK_AGE_SECONDS = 900
+# A spread wider than 10% of bid is a broken/illiquid quote, not
+# terminal evidence (probe leg: bid 100 / ask 10000).
+MAX_SPREAD_FRACTION = 0.10
+MIN_IDENTITY_KEY_BYTES = 16
+_SOURCES = {"live_terminal", "fake_terminal", "rehearsal"}
+_ENVIRONMENTS = {"demo", "real", "contest"}
+_SYMBOL_FIELDS = ("digits", "point", "volume_min", "volume_max",
+                  "volume_step", "trade_mode", "filling_mode",
+                  "trade_stops_level", "trade_freeze_level")
+_INT_SYMBOL_FIELDS = ("digits", "trade_mode", "filling_mode",
+                      "trade_stops_level", "trade_freeze_level")
+# MT5 SYMBOL_TRADE_MODE: 0 disabled, 1 long-only, 2 short-only,
+# 3 close-only, 4 full.  Only modes that can open a position are
+# tradable evidence; disabled/close-only block named.
+_TRADE_MODES = {0, 1, 2, 3, 4}
+_TRADABLE_MODES = {1, 2, 4}
+_TOP_KEYS = {"schema", "proof_level", "source", "captured_at",
+             "built_at", "age_seconds", "terminal", "account",
+             "symbol", "tick", "positions", "orders",
+             "positions_count", "orders_count", "positions_hash",
+             "orders_hash", "findings", "live_allowed",
+             "promotion_authorized", "manifest_hash"}
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+# Declared build findings that explain an unbound identity at verify
+# time (the manifest carries only HMACs, never the cause).
+_IDENTITY_CAUSES = {"identity_key_missing", "identity_key_too_short",
+                    "identity_key_invalid", "account_login_missing",
+                    "terminal_server_missing"}
+# Book row schema.  ticket/symbol are required; every other known
+# field is validated when present.  Unknown fields block named and
+# are dropped from the embedded sanitised rows (never echoed).
+_ROW_FIELDS = {
+    "ticket", "symbol", "type", "volume", "volume_initial",
+    "volume_current", "price_open", "price_current",
+    "price_stoplimit", "sl", "tp", "profit", "swap", "commission",
+    "magic", "comment", "external_id", "time", "time_setup",
+    "state", "position_id", "identifier", "reason"}
+_POSITION_TYPES = {0, 1}
+_ORDER_TYPES = {0, 1, 2, 3, 4, 5, 6, 7}
+_POSITION_TYPE_NAMES = {"buy", "sell"}
+_ORDER_TYPE_NAMES = {"buy", "sell", "buy_limit", "sell_limit",
+                     "buy_stop", "sell_stop", "buy_stop_limit",
+                     "sell_stop_limit"}
+# Fields dropped from embedded rows even when valid: free text can
+# carry anything and is not evidence.
+_ROW_DROPPED = {"comment", "external_id"}
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, default=str)
+
+
+def _hash(value) -> str:
+    """Checksum that never crashes on hostile nesting/key types.
+
+    Unserialisable values hash to a fixed sentinel; the manifest
+    carrying them is blocked by its field findings regardless.
+    """
+    try:
+        return hashlib.sha256(_canonical(value).encode()).hexdigest()
+    except (RecursionError, TypeError, ValueError):
+        return hashlib.sha256(b"unhashable-value").hexdigest()
+
+
+def _valid_identity_key(key):
+    """(key_bytes, finding): empty/short/wrong-typed keys refused."""
+    if key is None or (isinstance(key, str) and not key.strip()) \
+            or (isinstance(key, (bytes, bytearray)) and not key):
+        return None, "identity_key_missing"
+    if isinstance(key, str):
+        key = key.encode()
+    elif isinstance(key, bytearray):
+        key = bytes(key)
+    elif not isinstance(key, bytes):
+        return None, "identity_key_invalid"
+    if len(key) < MIN_IDENTITY_KEY_BYTES:
+        return None, "identity_key_too_short"
+    return key, None
+
+
+def _identity_hmac(key_bytes, label, value):
+    if key_bytes is None:
+        return None
+    return hmac.new(key_bytes, f"{label}:{value}".encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def _num(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def _int(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _parse_time(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(timezone.utc)
+    return None
+
+
+def _account_amount_findings(balance, equity, margin_free):
+    """Shared build/verify account reconciliation bounds."""
+    findings = []
+    amounts = {"balance": _num(balance), "equity": _num(equity),
+               "margin_free": _num(margin_free)}
+    for field, value in amounts.items():
+        if value is None:
+            findings.append(f"account_{field}_missing")
+    if amounts["balance"] is not None and amounts["balance"] < 0:
+        findings.append("account_balance_negative")
+    if amounts["equity"] is not None and amounts["equity"] < 0:
+        findings.append("account_equity_negative")
+    if amounts["margin_free"] is not None \
+            and amounts["margin_free"] < 0:
+        findings.append("account_margin_free_negative")
+    # margin_free = equity - margin_used, margin_used >= 0.
+    if amounts["margin_free"] is not None \
+            and amounts["equity"] is not None:
+        tolerance = max(0.01, abs(amounts["equity"]) * 1e-9)
+        if amounts["margin_free"] > amounts["equity"] + tolerance:
+            findings.append("account_margin_free_above_equity")
+    return findings
+
+
+def _on_grid(value, step) -> bool:
+    ratio = value / step
+    return abs(ratio - round(ratio)) <= 1e-6 * max(1.0, abs(ratio))
+
+
+def _symbol_findings(symbol) -> list[str]:
+    findings = []
+    if not isinstance(symbol, dict):
+        return ["symbol_not_object"]
+    name = symbol.get("name")
+    if not isinstance(name, str) or not name.strip() \
+            or len(name) > 32 or not name.isprintable():
+        findings.append("symbol_name_missing")
+    for field in _SYMBOL_FIELDS:
+        if _num(symbol.get(field)) is None:
+            findings.append(f"symbol_{field}_missing")
+    for field in _INT_SYMBOL_FIELDS:
+        if symbol.get(field) is not None \
+                and _int(symbol.get(field)) is None:
+            findings.append(f"symbol_{field}_not_int")
+    digits = _int(symbol.get("digits"))
+    if digits is not None and not 0 <= digits <= 8:
+        findings.append("symbol_digits_out_of_range")
+    point = _num(symbol.get("point"))
+    if point is not None and point <= 0:
+        findings.append("symbol_point_not_positive")
+    if digits is not None and 0 <= digits <= 8 \
+            and point is not None and point > 0:
+        expected = 10.0 ** -digits
+        if abs(point - expected) > 1e-6 * expected:
+            findings.append("symbol_digits_point_mismatch")
+    vmin = _num(symbol.get("volume_min"))
+    vmax = _num(symbol.get("volume_max"))
+    vstep = _num(symbol.get("volume_step"))
+    if vmin is not None and vmin <= 0:
+        findings.append("symbol_volume_min_not_positive")
+    if vmax is not None and vmin is not None and vmax < vmin:
+        findings.append("symbol_volume_max_below_min")
+    if vstep is not None and vstep <= 0:
+        findings.append("symbol_volume_step_not_positive")
+    if vstep is not None and vmax is not None and vstep > vmax:
+        findings.append("symbol_volume_step_above_max")
+    # The attainable volumes are step multiples; min/max off that
+    # grid (e.g. step 10 over a 0.01 min) is a nonsense spec.
+    if vstep is not None and vstep > 0:
+        if vmin is not None and vmin > 0 and not _on_grid(vmin, vstep):
+            findings.append("symbol_volume_min_off_step_grid")
+        if vmax is not None and vmax > 0 and not _on_grid(vmax, vstep):
+            findings.append("symbol_volume_max_off_step_grid")
+    trade_mode = _int(symbol.get("trade_mode"))
+    if trade_mode is not None:
+        if trade_mode not in _TRADE_MODES:
+            findings.append("symbol_trade_mode_unknown")
+        elif trade_mode == 0:
+            findings.append("symbol_trade_mode_disabled")
+        elif trade_mode not in _TRADABLE_MODES:
+            findings.append("symbol_trade_mode_close_only")
+    filling = _int(symbol.get("filling_mode"))
+    if filling is not None and not 0 <= filling <= 7:
+        findings.append("symbol_filling_mode_out_of_range")
+    for field in ("trade_stops_level", "trade_freeze_level"):
+        level = _int(symbol.get(field))
+        if level is not None and level < 0:
+            findings.append(f"symbol_{field}_negative")
+    return findings
+
+
+def _tick_findings(bid, ask) -> list[str]:
+    bid, ask = _num(bid), _num(ask)
+    if bid is None or ask is None or bid <= 0 or ask < bid:
+        return ["tick_invalid"]
+    if ask - bid > MAX_SPREAD_FRACTION * bid:
+        return ["tick_spread_too_wide"]
+    return []
+
+
+def _row_field_valid(label, field, value) -> bool:
+    if field == "type":
+        if label == "positions":
+            return _int(value) in _POSITION_TYPES \
+                or (isinstance(value, str)
+                    and value in _POSITION_TYPE_NAMES)
+        return _int(value) in _ORDER_TYPES \
+            or (isinstance(value, str)
+                and value in _ORDER_TYPE_NAMES)
+    if field in ("volume", "volume_initial", "volume_current",
+                 "price_open", "price_current"):
+        number = _num(value)
+        return number is not None and number > 0
+    if field in ("price_stoplimit", "sl", "tp"):
+        number = _num(value)
+        return number is not None and number >= 0
+    if field in ("profit", "swap", "commission"):
+        return _num(value) is not None
+    if field in ("magic", "state", "reason"):
+        number = _int(value)
+        return number is not None and number >= 0
+    if field in ("position_id", "identifier"):
+        number = _int(value)
+        return number is not None and number > 0
+    if field in ("time", "time_setup"):
+        number = _int(value)
+        return (number is not None and number >= 0) \
+            or _parse_time(value) is not None
+    if field in ("comment", "external_id"):
+        return isinstance(value, str)
+    return False
+
+
+def _book_findings(label, rows) -> list[str]:
+    if not isinstance(rows, list):
+        return [f"{label}_not_list"]
+    findings = []
+    seen_tickets = set()
+    duplicate = False
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            findings.append(f"{label}_shape_invalid:{index}")
+            continue
+        ticket = _int(row.get("ticket"))
+        symbol = row.get("symbol")
+        if ticket is None or ticket <= 0 \
+                or not isinstance(symbol, str) \
+                or not symbol.strip() or len(symbol) > 32 \
+                or not symbol.isprintable():
+            findings.append(f"{label}_shape_invalid:{index}")
+        if ticket is not None and ticket > 0:
+            if ticket in seen_tickets:
+                duplicate = True
+            seen_tickets.add(ticket)
+        if set(row) - _ROW_FIELDS:
+            findings.append(f"{label}_row_unknown_fields:{index}")
+        for field in sorted(set(row) & _ROW_FIELDS
+                            - {"ticket", "symbol"}):
+            if not _row_field_valid(label, field, row[field]):
+                findings.append(f"{label}_row_invalid:{index}:{field}")
+    if duplicate:
+        findings.append(f"{label}_duplicate_ticket")
+    return findings
+
+
+def _cross_book_findings(positions, orders) -> list[str]:
+    def tickets(rows):
+        if not isinstance(rows, list):
+            return set()
+        return {row["ticket"] for row in rows
+                if isinstance(row, dict)
+                and _int(row.get("ticket")) is not None
+                and row["ticket"] > 0}
+    if tickets(positions) & tickets(orders):
+        return ["book_duplicate_ticket"]
+    return []
+
+
+def _sanitise_row(label, row) -> dict:
+    """Known scalar fields only; invalid values become None markers
+    so verify re-derives the same named finding without raw echo."""
+    if not isinstance(row, dict):
+        return {}
+    clean = {}
+    for field, value in row.items():
+        if field not in _ROW_FIELDS or field in _ROW_DROPPED:
+            continue
+        if field == "ticket":
+            clean[field] = _int(value)
+        elif field == "symbol":
+            clean[field] = value if isinstance(value, str) \
+                and value.strip() and len(value) <= 32 \
+                and value.isprintable() else None
+        elif _row_field_valid(label, field, value):
+            clean[field] = value
+        else:
+            clean[field] = None
+    return clean
+
+
+def build_manifest(snapshot, *, now=None, identity_key=None) -> dict:
+    """Classify + checksum-bind one captured terminal snapshot."""
+    findings: list[str] = []
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+        findings.append("snapshot_not_object")
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+
+    source = snapshot.get("source")
+    if not isinstance(source, str) or source not in _SOURCES:
+        findings.append("source_unknown")
+        source = None
+    captured = _parse_time(snapshot.get("captured_at"))
+    age = None
+    if captured is None:
+        findings.append("captured_at_missing_or_naive")
+    else:
+        age = (now - captured).total_seconds()
+        if age < -60:
+            findings.append("captured_at_in_future")
+        elif age > MAX_AGE_SECONDS:
+            findings.append(f"snapshot_stale:{int(age)}s")
+
+    terminal = snapshot.get("terminal") or {}
+    if not isinstance(terminal, dict):
+        terminal, findings = {}, findings + ["terminal_not_object"]
+    if terminal.get("connected") is not True:
+        findings.append("terminal_not_connected")
+    build = terminal.get("build")
+    if _int(build) is None or build <= 0:
+        findings.append("terminal_build_missing")
+    server = terminal.get("server")
+    if not isinstance(server, str) or not server.strip():
+        findings.append("terminal_server_missing")
+        server = None
+
+    account = snapshot.get("account") or {}
+    if not isinstance(account, dict):
+        account, findings = {}, findings + ["account_not_object"]
+    environment = account.get("environment")
+    if not isinstance(environment, str) \
+            or environment not in _ENVIRONMENTS:
+        findings.append("account_environment_unknown")
+        environment = None
+    login = account.get("login")
+    if login is None or isinstance(login, bool) \
+            or not isinstance(login, (int, str)) \
+            or (isinstance(login, str) and not login.strip()) \
+            or (_int(login) is not None and login <= 0):
+        findings.append("account_login_missing")
+        login = None
+    findings += _account_amount_findings(
+        account.get("balance"), account.get("equity"),
+        account.get("margin_free"))
+    currency = account.get("currency")
+    if not isinstance(currency, str) \
+            or not re.fullmatch(r"[A-Z]{3}", currency or ""):
+        findings.append("account_currency_missing")
+        currency = None
+    key_bytes, key_finding = _valid_identity_key(identity_key)
+    if key_finding:
+        findings.append(key_finding)
+
+    symbol = snapshot.get("symbol") or {}
+    findings += _symbol_findings(symbol)
+    if not isinstance(symbol, dict):
+        symbol = {}
+    tick = snapshot.get("tick") or {}
+    if not isinstance(tick, dict):
+        tick, findings = {}, findings + ["tick_not_object"]
+    bid, ask = _num(tick.get("bid")), _num(tick.get("ask"))
+    findings += _tick_findings(bid, ask)
+    tick_time = _parse_time(tick.get("time"))
+    tick_age = None
+    if tick_time is None:
+        findings.append("tick_time_missing")
+    elif captured is not None:
+        tick_age = (captured - tick_time).total_seconds()
+        if tick_age < -60:
+            findings.append("tick_time_in_future")
+        elif tick_age > MAX_TICK_AGE_SECONDS:
+            findings.append(f"tick_stale:{int(tick_age)}s")
+
+    positions = snapshot.get("positions")
+    orders = snapshot.get("orders")
+    findings += _book_findings("positions", positions)
+    findings += _book_findings("orders", orders)
+    findings += _cross_book_findings(positions, orders)
+    clean_positions = [_sanitise_row("positions", row)
+                       for row in positions] \
+        if isinstance(positions, list) else []
+    clean_orders = [_sanitise_row("orders", row) for row in orders] \
+        if isinstance(orders, list) else []
+
+    findings = sorted(set(findings))
+    if findings:
+        proof_level = "blocked"
+    elif source in ("fake_terminal", "rehearsal"):
+        proof_level = "rehearsal"
+    else:
+        proof_level = "live_terminal"
+
+    symbol_name = symbol.get("name")
+    body = {
+        "schema": SCHEMA,
+        "proof_level": proof_level,
+        "source": source,
+        "captured_at": captured.isoformat() if captured else None,
+        "built_at": now.isoformat(),
+        "age_seconds": int(age) if age is not None else None,
+        "terminal": {
+            "connected": terminal.get("connected") is True,
+            "build": build if _int(build) is not None else None,
+            "server_hmac": _identity_hmac(key_bytes, "server", server)
+            if server else None},
+        "account": {
+            "environment": environment,
+            "currency": currency,
+            "login_hmac": _identity_hmac(key_bytes, "login", login)
+            if login is not None else None,
+            "balance": _num(account.get("balance")),
+            "equity": _num(account.get("equity")),
+            "margin_free": _num(account.get("margin_free"))},
+        "symbol": dict(
+            {"name": symbol_name if isinstance(symbol_name, str)
+             and symbol_name.strip() and len(symbol_name) <= 32
+             and symbol_name.isprintable() else None},
+            **{field: (_int(symbol.get(field))
+                       if _int(symbol.get(field)) is not None
+                       else _num(symbol.get(field)))
+               for field in _SYMBOL_FIELDS}),
+        "tick": {"bid": bid, "ask": ask,
+                 "spread": round(ask - bid, 10)
+                 if bid is not None and ask is not None else None,
+                 "time": tick_time.isoformat() if tick_time else None,
+                 "age_at_capture_seconds":
+                     int(tick_age) if tick_age is not None else None},
+        "positions": clean_positions,
+        "orders": clean_orders,
+        "positions_count": len(clean_positions),
+        "orders_count": len(clean_orders),
+        "positions_hash": _hash(clean_positions),
+        "orders_hash": _hash(clean_orders),
+        "findings": findings,
+        "live_allowed": False,
+        "promotion_authorized": False,
+    }
+    body["manifest_hash"] = _hash(body)
+    return body
+
+
+def _covered(finding, declared) -> bool:
+    """Blocked-manifest coverage: declared findings (or a build-only
+    cause that explains the re-derived one) already name it."""
+    if finding in declared:
+        return True
+    if finding in ("login_identity_unbound",
+                   "server_identity_unbound"):
+        return bool(declared & _IDENTITY_CAUSES)
+    if finding.startswith("symbol_"):
+        return "symbol_not_object" in declared
+    if finding.startswith("tick_"):
+        return "tick_not_object" in declared
+    return False
+
+
+def verify_manifest(manifest, *, now=None) -> dict:
+    """Re-derive consistency + freshness; checksum alone never passes.
+
+    Proves the manifest is internally consistent and still fresh at
+    verify time.  It cannot prove the snapshot was really captured
+    from a live terminal (self-declared source, unkeyed checksum).
+    A blocked manifest is ok only as an honest block: every field
+    problem re-derived here must already be named in its findings.
+    """
+    if not isinstance(manifest, dict):
+        return {"ok": False, "findings": ["manifest_not_object"],
+                "proof_level": None}
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    findings: list[str] = []       # structural, never coverable
+    field: list[str] = []          # re-derived field problems
+    if set(manifest) != _TOP_KEYS:
+        findings.append("manifest_keys_mismatch")
+    if manifest.get("schema") != SCHEMA:
+        findings.append("schema_mismatch")
+    if manifest.get("promotion_authorized") is not False:
+        findings.append("promotion_claimed")
+    if manifest.get("live_allowed") is not False:
+        findings.append("live_allowed_claimed")
+    body = {k: v for k, v in manifest.items() if k != "manifest_hash"}
+    if not isinstance(manifest.get("manifest_hash"), str) \
+            or not _HEX64.match(manifest["manifest_hash"]) \
+            or manifest["manifest_hash"] != _hash(body):
+        findings.append("manifest_hash_mismatch")
+
+    proof = manifest.get("proof_level")
+    source = manifest.get("source")
+    declared = manifest.get("findings")
+    if not isinstance(proof, str) or proof not in (
+            "live_terminal", "rehearsal", "blocked"):
+        findings.append("proof_level_unknown")
+        proof = None
+    if not isinstance(source, str) or source not in _SOURCES:
+        field.append("source_unknown")
+        source = None
+    if not isinstance(declared, list) \
+            or not all(isinstance(f, str) for f in declared) \
+            or declared != sorted(set(declared)):
+        findings.append("findings_malformed")
+        declared = [f for f in declared if isinstance(f, str)] \
+            if isinstance(declared, list) else []
+    declared_set = set(declared)
+    if proof in ("live_terminal", "rehearsal") and declared:
+        findings.append("proof_with_findings")
+    if proof == "blocked" and not declared:
+        findings.append("blocked_without_findings")
+    if proof == "live_terminal" and source != "live_terminal":
+        findings.append("live_proof_from_non_live_source")
+    if proof == "rehearsal" \
+            and source not in ("fake_terminal", "rehearsal"):
+        findings.append("rehearsal_proof_from_non_fake_source")
+
+    captured = _parse_time(manifest.get("captured_at")) \
+        if isinstance(manifest.get("captured_at"), str) else None
+    built = _parse_time(manifest.get("built_at")) \
+        if isinstance(manifest.get("built_at"), str) else None
+    if captured is None:
+        field.append("captured_at_missing_or_naive")
+    if built is None:
+        field.append("built_at_malformed")
+    elif (built - now).total_seconds() > 60:
+        findings.append("built_at_in_future")
+    age_seconds = manifest.get("age_seconds")
+    if captured is not None and built is not None:
+        build_age = (built - captured).total_seconds()
+        if build_age < -60:
+            field.append("captured_at_in_future")
+        elif build_age > MAX_AGE_SECONDS:
+            field.append(f"snapshot_stale:{int(build_age)}s")
+        if _int(age_seconds) is None \
+                or abs(age_seconds - int(build_age)) > 1:
+            field.append("age_seconds_inconsistent")
+    elif age_seconds is not None:
+        field.append("age_seconds_inconsistent")
+    if proof in ("live_terminal", "rehearsal") \
+            and captured is not None:
+        age_now = (now - captured).total_seconds()
+        if age_now < -60:
+            findings.append("captured_at_in_future")
+        elif age_now > MAX_AGE_SECONDS:
+            findings.append(f"manifest_expired:{int(age_now)}s")
+
+    terminal = manifest.get("terminal")
+    if not isinstance(terminal, dict) \
+            or set(terminal) != {"connected", "build", "server_hmac"}:
+        findings.append("terminal_malformed")
+        terminal = terminal if isinstance(terminal, dict) else {}
+    account = manifest.get("account")
+    if not isinstance(account, dict) or set(account) != {
+            "environment", "currency", "login_hmac", "balance",
+            "equity", "margin_free"}:
+        findings.append("account_malformed")
+        account = account if isinstance(account, dict) else {}
+    symbol = manifest.get("symbol")
+    if not isinstance(symbol, dict) \
+            or set(symbol) != {"name"} | set(_SYMBOL_FIELDS):
+        findings.append("symbol_malformed")
+        symbol = symbol if isinstance(symbol, dict) else {}
+    tick = manifest.get("tick")
+    if not isinstance(tick, dict) or set(tick) != {
+            "bid", "ask", "spread", "time", "age_at_capture_seconds"}:
+        findings.append("tick_malformed")
+        tick = tick if isinstance(tick, dict) else {}
+
+    if terminal.get("connected") is not True:
+        field.append("terminal_not_connected")
+    if _int(terminal.get("build")) is None \
+            or terminal["build"] <= 0:
+        field.append("terminal_build_missing")
+    if not isinstance(terminal.get("server_hmac"), str) \
+            or not _HEX64.match(terminal["server_hmac"]):
+        field.append("server_identity_unbound")
+    environment = account.get("environment")
+    if not isinstance(environment, str) \
+            or environment not in _ENVIRONMENTS:
+        field.append("account_environment_unknown")
+    if not isinstance(account.get("login_hmac"), str) \
+            or not _HEX64.match(account["login_hmac"]):
+        field.append("login_identity_unbound")
+    currency = account.get("currency")
+    if not isinstance(currency, str) \
+            or not re.fullmatch(r"[A-Z]{3}", currency or ""):
+        field.append("account_currency_missing")
+    field += _account_amount_findings(
+        account.get("balance"), account.get("equity"),
+        account.get("margin_free"))
+    field += _symbol_findings(symbol)
+    bid, ask = _num(tick.get("bid")), _num(tick.get("ask"))
+    field += _tick_findings(bid, ask)
+    expected_spread = round(ask - bid, 10) \
+        if bid is not None and ask is not None else None
+    if tick.get("spread") != expected_spread:
+        field.append("tick_spread_inconsistent")
+    tick_time = _parse_time(tick.get("time")) \
+        if isinstance(tick.get("time"), str) else None
+    if tick_time is None:
+        field.append("tick_time_missing")
+    elif captured is not None:
+        tick_age = (captured - tick_time).total_seconds()
+        if tick_age < -60:
+            field.append("tick_time_in_future")
+        elif tick_age > MAX_TICK_AGE_SECONDS:
+            field.append(f"tick_stale:{int(tick_age)}s")
+        if tick.get("age_at_capture_seconds") != int(tick_age):
+            field.append("tick_age_inconsistent")
+    if (tick_time is None or captured is None) \
+            and tick.get("age_at_capture_seconds") is not None:
+        field.append("tick_age_inconsistent")
+
+    for label in ("positions", "orders"):
+        rows = manifest.get(label)
+        field += _book_findings(label, rows)
+        count = manifest.get(f"{label}_count")
+        if _int(count) is None or count < 0:
+            field.append(f"{label}_count_invalid")
+        elif isinstance(rows, list) and count != len(rows):
+            field.append(f"{label}_count_inconsistent")
+        digest = manifest.get(f"{label}_hash")
+        if not isinstance(digest, str) or not _HEX64.match(digest):
+            field.append(f"{label}_hash_invalid")
+        elif isinstance(rows, list) and digest != _hash(rows):
+            field.append(f"{label}_hash_inconsistent")
+    field += _cross_book_findings(manifest.get("positions"),
+                                  manifest.get("orders"))
+
+    if proof == "blocked":
+        findings += [f for f in field
+                     if not _covered(f, declared_set)]
+    else:
+        findings += field
+    findings = sorted(set(findings))
+    return {"ok": not findings, "findings": findings,
+            "proof_level": proof}
