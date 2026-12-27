@@ -369,7 +369,22 @@ splices block -- under strict-no-pruning scope
 (`whole_crl_entries_strict_no_pruning`: expiry pruning
 blocks too, so whole scope is only claimable over
 entry-retaining sequences), with judged bounds per
-issuer in `revocation_archive_bounds`. Gossip heads
+issuer in `revocation_archive_bounds`. A pruning CA
+may instead claim `expired_certs_on_crl_pruning`
+(with `whole_crl`) under operator opt-in
+`rfc3161_crl_expired_pruning_allowed`: every CRL
+must carry expiredCertsOnCRL (2.5.29.60, a
+low-water mark -- entries expired before it may be
+pruned), gates monotonic and not future;
+disappearance is excused only when the gate
+advanced, for the path certificate only when its
+known expiry precedes the gate, and pruned entries
+may never reappear. Scope
+`whole_crl_entries_expired_certs_on_crl_gated` is
+strictly weaker than strict: for non-path serials
+the excuse rests on the CA-signed scope assertion.
+An operator `rfc3161_crl_whole_required` stays
+strict; a presenter claim never downgrades it. Gossip heads
 (`gossip_sths`, log-signed only) are
 cross-checked against the presented head: same size
 with a different root blocks as
@@ -393,6 +408,17 @@ cosigned forks never discharge (fork blocks as split
 view detected); quorum discharge assumes pinned
 witnesses are honest, consistency-checking, and
 non-colluding, and clears only split-view owed.
+Witness cosignatures may carry a prior head +
+consistency path bound into a v2 payload
+(`prior_tree_size`/`prior_root_hash`/
+`prior_sth_timestamp_ms`/`consistency_path`,
+all-or-none); a quorum of such carriers
+(`checked_quorum_consistency`,
+`transparency_witness_consistency_required` makes
+it mandatory) proves append-only from each
+witness's own prior head -- consistency owed stays
+named unpinned unless every carrier prior matches
+`transparency_prior_sth`.
 Trust is shared across kinds/roles; other-kind
 mandate keys are ignored in a verdict, so consumers
 check kind + owed. A pinned prior head now keeps

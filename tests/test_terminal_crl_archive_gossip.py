@@ -18,7 +18,8 @@ from test_terminal_snapshot_archive import NOW
 VERIFY_NOW = NOW + timedelta(hours=8)
 
 
-def _sequence(root_key, *, numbers=(7, 8, 9), entries=None):
+def _sequence(root_key, *, numbers=(7, 8, 9), entries=None,
+              gates=None):
     entries = entries or {}
     crls = []
     for offset, number in enumerate(numbers):
@@ -26,7 +27,8 @@ def _sequence(root_key, *, numbers=(7, 8, 9), entries=None):
             root_key, number=number,
             this_update=NOW + timedelta(
                 hours=6, minutes=30 * offset),
-            entries=entries.get(number, ())))
+            entries=entries.get(number, ()),
+            expired_certs_on_crl=(gates or {}).get(number)))
     return crls
 
 

@@ -43,7 +43,8 @@ def _ski(key):
 
 def _crl(root_key, *, entries=(), this_update=None,
          next_update=None, number=7, aki=True, delta=False,
-         sign_key=None, issuer="Test Root"):
+         sign_key=None, issuer="Test Root",
+         expired_certs_on_crl=None):
     this_update = this_update or NOW + timedelta(hours=6)
     next_update = next_update or NOW + timedelta(days=30)
     entry_nodes = []
@@ -78,6 +79,11 @@ def _crl(root_key, *, entries=(), this_update=None,
         extensions.append(_seq(
             _oid("2.5.29.27"),
             b"\x04" + bytes([len(_int(6))]) + _int(6)))
+    if expired_certs_on_crl is not None:
+        gate = _gentime(expired_certs_on_crl)
+        extensions.append(_seq(
+            _oid("2.5.29.60"),
+            b"\x04" + bytes([len(gate)]) + gate))
     tbs = _seq(
         _int(1), _ECDSA_SHA256, _name(issuer),
         _utctime(this_update), _utctime(next_update),
