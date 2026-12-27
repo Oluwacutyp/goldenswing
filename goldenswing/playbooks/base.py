@@ -14,6 +14,7 @@ import binascii as _binascii
 import copy
 import datetime
 import functools
+import hashlib
 import inspect
 import math
 import re
@@ -368,6 +369,10 @@ def _vocab_changed_restore(snap) -> bool:
         _clear = getattr(_fn, "cache_clear", None)
         if callable(_clear):
             _clear()
+    _JUDGE_CACHE16.clear()
+    _ss_judge = getattr(_ss, "_JUDGE_CACHE16", None)
+    if type(_ss_judge) is dict:
+        _ss_judge.clear()
     _hier = sys.modules.get("goldenswing.playbooks.hierarchy")
     _prep = getattr(_hier, "_PREP_CACHE", None)
     if type(_prep) is dict:
@@ -814,6 +819,127 @@ def _secret_dress15(text, _re=_SECRET_DRESS_RE15) -> bool:
     return type(text) is str and bool(_re.search(text))
 
 
+
+# Perf16 judge latency: fact keys repeat every close and
+# the readings/dissent judges are pure functions of the
+# exact text over immutable captured vocab, yet re-ran
+# the full decode/transform sweep per key per earner
+# (dominant m1close cost).  Sealed bounded LRU memo:
+# plain planted entries recompute, copy-out readings.
+_JUDGE_CACHE16: dict = {}
+
+
+def _judge_get16(key):
+    entry = _JUDGE_CACHE16.get(key)
+    if type(entry) is tuple and len(entry) == 2 \
+            and type(entry[0]) is bytes:
+        val = entry[1]
+        body = repr(sorted(val)).encode() \
+            if type(val) is frozenset else repr(val).encode()
+        if entry[0] == hashlib.blake2b(
+                repr(key).encode() + body,
+                digest_size=16).digest():
+            _JUDGE_CACHE16[key] = _JUDGE_CACHE16.pop(key)
+            return val
+    if key in _JUDGE_CACHE16:
+        _JUDGE_CACHE16.pop(key, None)
+    return None
+
+
+def _judge_put16(key, val):
+    while len(_JUDGE_CACHE16) >= 8192:
+        _JUDGE_CACHE16.pop(next(iter(_JUDGE_CACHE16)))
+    body = repr(sorted(val)).encode() \
+        if type(val) is frozenset else repr(val).encode()
+    _JUDGE_CACHE16[key] = (hashlib.blake2b(
+        repr(key).encode() + body,
+        digest_size=16).digest(), val)
+
+
+def _dechunk16(body):
+    """Seam-position joins (perf16): comma/space chunked
+    dress; a85/uu alphabets carry intrinsic commas/spaces,
+    so removing exactly the seam positions reconstructs
+    the blob where a split-join corrupts it."""
+    if type(body) is not str or not 5 <= len(body) <= 256:
+        return ()
+    out = []
+    for sep in (",", " "):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    return tuple(out)
+
+
+def _inner16(text, _mod=_b64):
+    """Case-preserved canonical decodings (perf16 double
+    dress: readings lower-case, so the inner blob must be
+    recovered before folding or b64 case is lost)."""
+    out = []
+    cands = [text.strip()] + list(_dechunk16(text.strip()))
+    joined = "".join(c for c in text.strip()
+                     if c not in " \t\r\n-_./:;|,")
+    if joined and joined not in cands:
+        cands.append(joined)
+    for cand in cands:
+        if not 4 <= len(cand) <= 256:
+            continue
+        for decoder, encoder in (
+                (_mod.b85decode, _mod.b85encode),
+                (_mod.a85decode, _mod.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112 - not 85
+                continue
+            if encoder(raw).decode() == cand \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        try:
+            raw = _binascii.a2b_uu(cand)
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and len(raw) <= 45 and _binascii.b2a_uu(raw).decode().strip() == cand \
+                and word.isprintable() and word not in out:
+            out.append(word)
+        body = cand.rstrip("=")
+        for decoder, encoder, form, pad in (
+                (_mod.b64decode, _mod.b64encode, body, 4),
+                (_mod.b32decode, _mod.b32encode,
+                 body.upper(), 8),
+                (_mod.b32hexdecode, _mod.b32hexencode,
+                 body.upper(), 8)):
+            if len(form) < 4:
+                continue
+            try:
+                raw = decoder(form + "=" * (-len(form) % pad))
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode().rstrip("=") == form \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        if len(cand) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", cand):
+            try:
+                word = bytes.fromhex(cand).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if word.isprintable() and word not in out:
+                out.append(word)
+    return out
+
+
 def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15,
                 _b64decode=_b64.b64decode,
                 _b64encode=_b64.b64encode,
@@ -827,7 +953,7 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15,
                 _uu=_uu_reading16,
                 _puny=_puny_readings16,
                 _morse_runs=_morse_runs16,
-                _nato_runs=_nato_runs16):
+                _nato_runs=_nato_runs16, _depth=0):
     """Every exact decoding of one label text: braille,
     NATO (separated or joined), chunk-joined canonical
     hex/base64/base32hex, and round16 base85/ascii85
@@ -840,6 +966,10 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15,
     out = set()
     if not text or len(text) > 256:
         return out
+    if _depth == 0 and type(text) is str:
+        _hit = _judge_get16(("r", text))
+        if _hit is not None:
+            return set(_hit)
     if any(c in _braille for c in text):
         letters, ok = [], True
         for c in text:
@@ -958,6 +1088,17 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15,
         if squash_len >= 5:
             out |= {_caesar16(low_text, n)
                     for n in range(1, 26)}
+    # Perf16: comma/space seam dechunk + double dress.
+    if _depth < 2:
+        for cand in _dechunk16(text.strip()):
+            out |= _readings15(cand, _depth=_depth + 1)
+        for inner in _inner16(text):
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_ -]*", inner):
+                out.add(inner.lower())
+            if any(not c.islower() for c in inner):
+                out |= _readings15(inner, _depth=_depth + 1)
+    if _depth == 0 and type(text) is str:
+        _judge_put16(("r", text), frozenset(out))
     return out
 
 
@@ -1013,7 +1154,7 @@ def _key_texts15(key, _depth=0):
     return texts
 
 
-def _key_dissent15(key, _stems=_DRESS_STEMS15,
+def _key_dissent15_uncached(key, _stems=_DRESS_STEMS15,
                    _squash=_DRESS_SQUASH15,
                    _authority=_AUTHORITY15,
                    _secret_key=_SECRET_KEY_RE15,
@@ -1192,6 +1333,19 @@ def _key_dissent15(key, _stems=_DRESS_STEMS15,
                 return True
     return False
 
+
+
+def _key_dissent15(key, _uncached=_key_dissent15_uncached):
+    """Memoised exact-str key judge (perf16 judge latency);
+    container/other keys judge fresh every time."""
+    if type(key) is str and len(key) <= 256:
+        hit = _judge_get16(("k", key))
+        if hit is not None:
+            return hit
+        verdict = _uncached(key)
+        _judge_put16(("k", key), verdict)
+        return verdict
+    return _uncached(key)
 
 def safe_error_text(exc, _delegate=_safe_error_text_ss) -> str:
     """safe_error_text plus pass/pwd/passwd dress

@@ -117,6 +117,7 @@ from __future__ import annotations
 
 import bisect
 import copy
+import hashlib
 import logging
 import math
 import os
@@ -186,9 +187,41 @@ SCHEMA_VERSION = 1
 _TS_ISO_CACHE: dict = {}
 
 
+def _zone_seal(key, val):
+    # Perf16 sealed cache: plain planted entries (or a
+    # real entry copied under another key) carry no valid
+    # key-bound checksum and recompute.
+    return (hashlib.blake2b(
+        repr(key).encode() + repr(val).encode(),
+        digest_size=16).digest(), val)
+
+
+def _zone_hit(cache, key):
+    entry = cache.get(key)
+    if type(entry) is tuple and len(entry) == 2 \
+            and type(entry[0]) is bytes and entry[0] == \
+            hashlib.blake2b(
+                repr(key).encode()
+                + repr(entry[1]).encode(),
+                digest_size=16).digest():
+        cache[key] = cache.pop(key)  # LRU recency
+        return entry[1]
+    if key in cache:
+        cache.pop(key, None)
+    return None
+
+
+def _zone_put(cache, key, val):
+    # Perf16 LRU eviction of the oldest entry instead of
+    # clear-all at capacity (perf15 thrash cliff).
+    while len(cache) >= 8192:
+        cache.pop(next(iter(cache)))
+    cache[key] = _zone_seal(key, val)
+
+
 def _ts_iso(ts) -> str:
     if type(ts) in (pd.Timestamp, str, int, float):
-        hit = _TS_ISO_CACHE.get(ts)
+        hit = _zone_hit(_TS_ISO_CACHE, ts)
         if hit is not None:
             return hit
         try:
@@ -196,9 +229,7 @@ def _ts_iso(ts) -> str:
                 else pd.Timestamp(ts).isoformat()
         except Exception:  # noqa: BLE001 - junk stamp, str() it
             out = str(ts)
-        if len(_TS_ISO_CACHE) >= 8192:
-            _TS_ISO_CACHE.clear()
-        _TS_ISO_CACHE[ts] = out
+        _zone_put(_TS_ISO_CACHE, ts, out)
         return out
     try:
         return pd.Timestamp(ts).isoformat()
@@ -279,12 +310,10 @@ def _age_d1(swing_ts, now_ts) -> float:
     """
     try:
         if type(swing_ts) is str:
-            swing = _AGE_PARSE_CACHE.get(swing_ts)
+            swing = _zone_hit(_AGE_PARSE_CACHE, swing_ts)
             if swing is None:
                 swing = pd.Timestamp(swing_ts)
-                if len(_AGE_PARSE_CACHE) >= 8192:
-                    _AGE_PARSE_CACHE.clear()
-                _AGE_PARSE_CACHE[swing_ts] = swing
+                _zone_put(_AGE_PARSE_CACHE, swing_ts, swing)
         else:
             swing = pd.Timestamp(swing_ts)
         delta = pd.Timestamp(now_ts) - swing

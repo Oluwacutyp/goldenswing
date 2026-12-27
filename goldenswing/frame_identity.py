@@ -152,7 +152,10 @@ _AUTHORITY15 = frozenset((
     # Round16 synonyms (data16c).
     "approved", "validated", "authorised", "authorized",
     "attested", "endorsed", "sanctioned", "legitimate",
-    "legit", "officially"))
+    "legit", "officially",
+    # Perf16 synonyms: accredited/vetted/proven twins
+    # minted frame keys beside honest bars.
+    "accredited", "vetted", "proven"))
 _FORGED_STEMS15 = frozenset((
     "open", "high", "low", "close", "opening", "closing",
     "highest", "lowest", "opens", "closes", "highs",
@@ -164,7 +167,7 @@ _FORGED_STEMS15 = frozenset((
     "secret", "credential", "credentials", "apikey",
     "sessionid", "authorization", "bearer", "cookie",
     "otp", "pin", "jwt", "time", "timestamp", "spread"))
-_CHUNK_SEPS15 = " \t\r\n-_./:;|"
+_CHUNK_SEPS15 = " \t\r\n-_./:;|,"
 
 
 # Round16 dress (data16c): uu/punycode twins, morse runs
@@ -194,7 +197,7 @@ def _uu_readings16(text):
             raw = binascii.a2b_uu(cand)
         except Exception:  # noqa: BLE001,S112 - not uu
             continue
-        if raw and binascii.b2a_uu(raw).decode().strip() \
+        if raw and len(raw) <= 45 and binascii.b2a_uu(raw).decode().strip() \
                 == cand:
             try:
                 out.add(raw.decode("ascii"))
@@ -300,7 +303,54 @@ def _authority_spellings16(_authority=_AUTHORITY15,
 _AUTHORITY_SPELLINGS16 = _authority_spellings16()
 
 
-def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
+def _dechunk16(body):
+    """Seam-position joins (perf16): comma/space chunked
+    dress; a85/uu alphabets carry intrinsic commas/spaces,
+    so removing exactly the seam positions reconstructs
+    the blob where a split-join corrupts it."""
+    if type(body) is not str or not 5 <= len(body) <= 256:
+        return ()
+    out = []
+    for sep in (",", " "):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    return tuple(out)
+
+
+def _decode85uu16(cand):
+    out = set()
+    if not 4 <= len(cand) <= 128:
+        return out
+    for decoder, encoder in (
+            (base64.b85decode, base64.b85encode),
+            (base64.a85decode, base64.a85encode)):
+        try:
+            raw = decoder(cand.encode())
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not 85
+            continue
+        if encoder(raw).decode() == cand and word.isprintable():
+            out.add(word)
+    try:
+        raw = binascii.a2b_uu(cand)
+        word = raw.decode("ascii")
+    except Exception:  # noqa: BLE001 - not uu
+        raw = b""
+    if raw and len(raw) <= 45 and binascii.b2a_uu(raw).decode().strip() == cand \
+            and word.isprintable():
+        out.add(word)
+    return out
+
+
+def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15, _depth=0):
     out = set()
     if any(c in _braille for c in text):
         letters = []
@@ -367,7 +417,31 @@ def _readings15(text, _nato=_NATO15, _braille=_BRAILLE15):
     out |= _puny_readings16(text)
     out |= {reading for reading, _, _
             in _morse_runs16(text)}
-    return out
+    # Perf16: comma/space seam-position dechunk feeding
+    # b85/a85/uu, and double dress (an encoded reading
+    # that itself decodes).  Canonical re-encode only.
+    if "," in text or " " in text:
+        for cand in _dechunk16(text.strip()):
+            out |= _decode85uu16(cand)
+            if _depth < 2:
+                out |= _readings15(cand, _depth=_depth + 1)
+    # 85/uu dress carries punct/digit/upper; plain
+    # lowercase column names skip the decoders (perf16).
+    if joined and any(not c.islower() for c in joined):
+        out |= _decode85uu16(joined)
+    stripped = text.strip()
+    if any(not c.islower() for c in stripped):
+        out |= _decode85uu16(stripped)
+    if _depth < 2:
+        for reading in list(out):
+            if len(reading) >= 4 and reading.isprintable() \
+                    and any(not c.islower() for c in reading):
+                out |= _readings15(
+                    reading, _depth=_depth + 1)
+    # Non-printable decodings are gibberish, never a
+    # claimed identity (perf16: a uu/b64 junk reading
+    # folded to "v" and claimed volume ahead of close).
+    return {r for r in out if r.isprintable()}
 
 
 def _authority_readings15(text, _authority=_AUTHORITY15,

@@ -9,6 +9,8 @@ default, never an extreme.
 from __future__ import annotations
 
 import base64
+import binascii
+import functools
 import math
 import re
 import sys
@@ -55,48 +57,207 @@ _SECRET_KEYS15 = frozenset(_SECRET_STEMS15 + (
 _AUTHORITY15 = frozenset((
     "official", "authoritative", "verified", "certified",
     "canonical", "genuine", "actual", "trusted",
-    "definitive", "authentic"))
+    "definitive", "authentic",
+    # Round16 synonyms (perf16): endorsed/approved/
+    # accredited/attested/sanctioned/vetted/proven/
+    # validated/authorised/legit/officially claim the
+    # same forged authority over a stem/sibling.
+    "endorsed", "approved", "accredited", "attested",
+    "sanctioned", "vetted", "proven", "validated",
+    "authorised", "authorized", "legit", "legitimate",
+    "officially"))
 _FORGED_STEMS15 = frozenset((
     "connected", "healthy", "ok", "filled", "confirmed",
     "demo", "live", "halted", "complete", "tradeable",
     "tradable", "close", "bid", "ask", "balance",
     "equity", "leverage", "login", "stale", "offline"))
-_CHUNK_SEPS15 = " \t\r\n-_./:;|"
+_CHUNK_SEPS15 = " \t\r\n-_./:;|,"
+
+
+# Round16 dress (perf16): comma/space-seamed chunked
+# b85/a85/uu/b64/hex/b32/b32hex (single + double), morse
+# pipe/unicode, caesar/atbash/reversed labels and
+# transformed head/tail authority twins persisted past
+# the round15 core.  Seam-position dechunk for intrinsic
+# comma/space alphabets (a85/uu); canonical re-encode
+# only, stem-gated, so honest comma prose / telemetry /
+# xn--mnchen-3ya stand.  Local compact core (cold import).
+_MORSE16 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s",
+    "-": "t", "..-": "u", "...-": "v", ".--": "w",
+    "-..-": "x", "-.--": "y", "--..": "z"}
+_ATBASH16 = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "zyxwvutsrqponmlkjihgfedcba")
+_TELEMETRY16 = frozenset((
+    "passrate", "pwdindex", "tokencount", "passcount",
+    "pwdcount", "tokenindex"))
+
+
+def _dechunk16(body):
+    if type(body) is not str or not 5 <= len(body) <= 512:
+        return ()
+    out = []
+    for sep in (",", " "):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+        parts = body.split(sep)
+        if len(parts) >= 2 and all(parts) and not (
+                sep == "," and any(
+                    any(c.isspace() for c in part)
+                    for part in parts)):
+            joined = "".join(parts)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    return tuple(out)
+
+
+def _decode16(piece):
+    """Canonical printable decodings of one encoded piece."""
+    out = []
+    if type(piece) is not str or not 3 <= len(piece) <= 512:
+        return out
+    cands = [piece] + list(_dechunk16(piece))
+    stripped = "".join(c for c in piece.strip()
+                       if c not in _CHUNK_SEPS15)
+    if stripped and stripped not in cands:
+        cands.append(stripped)
+    for cand in cands:
+        if not 3 <= len(cand) <= 512:
+            continue
+        for decoder, encoder in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112 - not 85
+                continue
+            if encoder(raw).decode() == cand \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        try:
+            raw = binascii.a2b_uu(cand)
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and len(raw) <= 45 and binascii.b2a_uu(raw).decode().strip() \
+                == cand and word.isprintable() \
+                and word not in out:
+            out.append(word)
+        body = cand.rstrip("=")
+        for decoder, encoder, form, pad in (
+                (base64.b64decode, base64.b64encode, body, 4),
+                (base64.b32decode, base64.b32encode,
+                 body.upper(), 8),
+                (base64.b32hexdecode, base64.b32hexencode,
+                 body.upper(), 8)):
+            if len(form) < 3:
+                continue
+            try:
+                padded = form + "=" * (-len(form) % pad)
+                raw = decoder(padded, validate=True) \
+                    if decoder is base64.b64decode \
+                    else decoder(padded)
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode().rstrip("=") == form \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        if len(cand) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", cand):
+            try:
+                word = bytes.fromhex(cand).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if word.isprintable() and word not in out:
+                out.append(word)
+    return out
+
+
+@functools.lru_cache(maxsize=8192)
+def _transforms16(word):
+    low = word.casefold()
+    out = {low[::-1], low.translate(_ATBASH16)}
+    out |= {"".join(chr((ord(c) - 97 + n) % 26 + 97)
+                    if "a" <= c <= "z" else c for c in low)
+            for n in range(1, 26)}
+    return frozenset(out)
+
+
+def _morse_word16(text):
+    norm = text.translate(str.maketrans("−–—·•", "---.."))
+    match = re.match(
+        r"\s*([.\-]+(?:[\s/|]+[.\-]+)+)\s*(?:[:=]|\bis\b)?",
+        norm)
+    if not match:
+        return ""
+    tokens = [t for t in re.split(r"[\s/|]+", match.group(1))
+              if t]
+    if len(tokens) >= 3 and all(t in _MORSE16 for t in tokens):
+        return "".join(_MORSE16[t] for t in tokens)
+    return ""
+
+
+@functools.lru_cache(maxsize=8192)
+def _label_readings16(segment):
+    """Plain readings of one key segment in round16 dress."""
+    seg = segment.strip()
+    out = {seg.casefold()}
+    wrapped = re.fullmatch(r"(?i)uu\(([^)]+)\)", seg)
+    if wrapped:
+        out.add(wrapped.group(1).casefold())
+    # Encoded dress carries digit/upper/punct; a plain
+    # lowercase label pays transforms only (perf16 gate).
+    if any(not c.islower() for c in seg):
+        for word in _decode16(seg):
+            out.add(re.sub(r"[^a-z]", "", word.casefold()))
+            for inner in _decode16(word):
+                out.add(re.sub(r"[^a-z]", "", inner.casefold()))
+    if seg.isalpha() and len(seg) >= 4:
+        out |= _transforms16(seg)
+    morse = _morse_word16(seg)
+    if morse:
+        out.add(morse)
+    return frozenset(out)
 
 
 def _decoded_secret15(text: str) -> bool:
-    joined = "".join(c for c in text.strip()
-                     if c not in _CHUNK_SEPS15)
-    if not 8 <= len(joined) <= 512:
+    stripped = text.strip()
+    if not 8 <= len(stripped) <= 512:
         return False
-    raws = []
-    if len(joined) % 2 == 0 and re.fullmatch(
-            r"[0-9a-fA-F]+", joined):
-        raws.append(bytes.fromhex(joined))
-    body = joined.rstrip("=")
-    for decoder, encoder, cand, pad in (
-            (base64.b64decode, base64.b64encode, body, 4),
-            (base64.b32decode, base64.b32encode,
-             body.upper(), 8),
-            (base64.b32hexdecode, base64.b32hexencode,
-             body.upper(), 8)):
-        if len(cand) < 8:
-            continue
-        try:
-            raw = decoder(cand + "=" * (-len(cand) % pad),
-                          validate=decoder is base64.b64decode)
-        except Exception:  # noqa: BLE001,S112 - not encoded
-            continue
-        if encoder(raw).decode().rstrip("=") == cand:
-            raws.append(raw)
-    for raw in raws:
-        try:
-            word = raw.decode("ascii")
-        except UnicodeDecodeError:
-            continue
+    # Encoded-shaped only (perf16): honest prose carries
+    # lowercase word tokens and no digit/upper/punct
+    # dress; chunked encodings are digit/upper/punct
+    # chunks.  A lowercase hex blob carries digits.
+    if not any(c.isdigit() or c.isupper() for c in stripped):
+        return False
+    if re.search(r"[a-z]{5,}(?:\s+[a-z]{3,}){2,}", stripped):
+        return False
+    for word in _decode16(stripped):
         if _SECRET_ASSIGN_RE.search(word) \
                 or _PASS15_RE.search(word):
             return True
+        # Double dress: the inner blob is itself encoded.
+        for inner in _decode16(word):
+            if _SECRET_ASSIGN_RE.search(inner) \
+                    or _PASS15_RE.search(inner):
+                return True
     return False
 
 
@@ -127,6 +288,14 @@ def secret_dress15(text) -> bool:
             joined += "word"
         if any(stem in joined for stem in _SECRET_STEMS15):
             return True
+    morse = _morse_word16(text)
+    if morse in _SECRET_STEMS15 or morse in ("pass", "pwd"):
+        return True
+    label = re.match(r"\s*([A-Za-z]{4,})\s*(?:[:=]|\bis\b)",
+                     text)
+    if label and _transforms16(label.group(1)) & (
+            set(_SECRET_STEMS15) | {"pass", "pwd"}):
+        return True
     return _decoded_secret15(text)
 
 
@@ -135,19 +304,75 @@ def _forged_twin15(key: str, siblings) -> bool:
     claim stem: agreeing mints nothing, dissenting is a
     second voice — either way the twin drops, exact field
     stands.  official_volume with no volume sibling is an
-    honest extra."""
+    honest extra.  Round16: the authority head or the
+    stem tail may itself be encoded/transformed dress
+    (uu(official)_connected, official_<chunked demo>,
+    caesar/atbash/reversed head)."""
     parts = [p for p in re.split(r"[_ -]+", key.casefold())
              if p]
-    if len(parts) < 2:
-        return False
-    if parts[0] in _AUTHORITY15:
-        rest = "_".join(parts[1:])
-    elif parts[-1] in _AUTHORITY15:
-        rest = "_".join(parts[:-1])
-    else:
-        return False
-    return rest in siblings or rest in _FORGED_STEMS15 \
-        or rest in _SECRET_KEYS15
+    if len(parts) >= 2:
+        if parts[0] in _AUTHORITY15:
+            rest = "_".join(parts[1:])
+        elif parts[-1] in _AUTHORITY15:
+            rest = "_".join(parts[:-1])
+        else:
+            rest = None
+        if rest is not None and (
+                rest in siblings
+                or rest in _FORGED_STEMS15
+                or rest in _SECRET_KEYS15):
+            return True
+    # Transformed head/tail: split on the last/first seam
+    # only, so an encoded segment keeps its dress intact.
+    if "_" in key:
+        head, _, tail = key.partition("_")
+        if _label_readings16(head) & _AUTHORITY15:
+            rest = tail.casefold()
+            plain = re.sub(r"[^a-z]", "", rest)
+            if rest in siblings or plain in _FORGED_STEMS15 \
+                    or plain in _SECRET_KEYS15 \
+                    or _label_readings16(tail) & (
+                        _FORGED_STEMS15 | _SECRET_KEYS15
+                        | set(siblings)):
+                return True
+        head, _, tail = key.rpartition("_")
+        if _label_readings16(tail) & _AUTHORITY15:
+            rest = head.casefold()
+            if rest in siblings or rest in _FORGED_STEMS15:
+                return True
+        if head.casefold() in _AUTHORITY15 and (
+                _label_readings16(tail) & (
+                    _FORGED_STEMS15 | _SECRET_KEYS15
+                    | set(siblings))):
+            return True
+    return False
+
+
+def _secret_key16(key: str, value) -> bool:
+    """Dressed secret key (perf16): authenticated_pass and
+    transformed/encoded secret labels redact their value;
+    telemetry keys redact only a secret-shaped string
+    value (pass_rate=<secret>), numeric telemetry stands."""
+    norm = re.sub(r"[^a-z]", "", key.casefold())
+    if norm in _TELEMETRY16:
+        return type(value) is str and len(value) >= 6 \
+            and value.isalnum() \
+            and any(c.isdigit() for c in value) \
+            and any(c.isalpha() for c in value)
+    if norm in _SECRET_KEYS15:
+        return True
+    parts = [p for p in re.split(r"[^a-z]+", key.casefold())
+             if p]
+    if parts and parts[-1] in ("pass", "pwd") \
+            and len(parts) >= 2:
+        return True
+    if key.isalpha() and len(key) >= 4 and (
+            _transforms16(key)
+            & (set(_SECRET_STEMS15) | {"pass", "pwd"})):
+        return True
+    return bool(_label_readings16(key)
+                & (set(_SECRET_STEMS15) | {"pass", "pwd"})) \
+        and norm not in _TELEMETRY16
 
 
 def _is_numpy_scalar(x) -> bool:
@@ -307,8 +532,7 @@ def sanitize_finite(obj, _depth: int = 0, _seen: frozenset = frozenset()):
                 key = "[redacted]"
             elif _forged_twin15(key, siblings):
                 continue
-            norm = re.sub(r"[^a-z]", "", key.casefold())
-            out[key] = "[redacted]" if norm in _SECRET_KEYS15 \
+            out[key] = "[redacted]" if _secret_key16(key, v) \
                 else sanitize_finite(v, _depth + 1, seen)
         return out
     if isinstance(obj, (list, tuple, set, frozenset)):

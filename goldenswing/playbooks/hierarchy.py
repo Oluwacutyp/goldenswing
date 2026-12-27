@@ -410,11 +410,33 @@ def _frame_key(tf, df):
     return (tf, key) if key is not None else None
 
 
+def _prep_seal(key, val):
+    # Perf16 sealed cache: a plain planted entry (or a real
+    # entry copied under another key) carries no valid
+    # key-bound checksum and recomputes instead of serving
+    # a planted verdict/setup list.
+    return (hashlib.blake2b(
+        repr(key).encode() + str(id(val)).encode(),
+        digest_size=16).digest(), val)
+
+
+def _prep_hit(key):
+    entry = _PREP_CACHE.get(key)
+    if type(entry) is tuple and len(entry) == 2 \
+            and type(entry[0]) is bytes and entry[0] == \
+            hashlib.blake2b(
+                repr(key).encode()
+                + str(id(entry[1])).encode(),
+                digest_size=16).digest():
+        return entry[1]
+    return None
+
+
 def _cached(key, build):
     if key is None or key[1] is None:
         return build()  # unhashable frame: fresh, never cached
     # key[1] is the (tf, content-hash) pair from _frame_key
-    hit = _PREP_CACHE.get(key)
+    hit = _prep_hit(key)
     if hit is not None:
         # perf15 LRU: refresh recency; the old clear-all at
         # capacity evicted every warm frame/setup at once and
@@ -422,6 +444,8 @@ def _cached(key, build):
         # on the M1 clock, where each close mints new keys).
         _PREP_CACHE[key] = _PREP_CACHE.pop(key)
         return hit
+    if key in _PREP_CACHE:
+        _PREP_CACHE.pop(key, None)  # planted/unsealed entry
     # Evict the oldest entry OF THE SAME KIND only
     # (perf18 budgets above); other kinds' warm entries
     # are not this kind's to spend.
@@ -431,14 +455,14 @@ def _cached(key, build):
     while len(same) >= budget:
         _PREP_CACHE.pop(same.pop(0))
     val = build()
-    _PREP_CACHE[key] = val
+    _PREP_CACHE[key] = _prep_seal(key, val)
     return val
 
 
 def _prep_frame(tf, df):
     fk = _frame_key(tf, df)
     if fk is not None:
-        hit = _PREP_CACHE.get(("F", fk))
+        hit = _prep_hit(("F", fk))
         if hit is not None and _frame_key(tf, hit.df) != fk:
             # Cache poison (round13): a caller mutating the
             # shared prep's df in place left frozen arrays
