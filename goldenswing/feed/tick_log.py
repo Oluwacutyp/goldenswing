@@ -63,6 +63,9 @@ from ._dissent import (
     CONFUSABLE13 as _CONFUSABLE13,
 )
 from ._dissent import (
+    health_authority_key as _health_authority17,
+)
+from ._dissent import (
     key_norm_variants as _key_norm_variants13,
 )
 from ._dissent import (
@@ -139,7 +142,10 @@ _AUTHORITY_SYMBOL16 = (
     "trusted", "definitive", "authentic", "approved",
     "validated", "authorised", "authorized", "attested",
     "endorsed", "sanctioned", "legitimate", "legit",
-    "officially")
+    "officially",
+    # Round17 synonyms (feed17b audit).
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped")
 
 
 def _dressed_symbol16(label: str) -> bool:
@@ -150,11 +156,19 @@ def _dressed_symbol16(label: str) -> bool:
     low = label.casefold()
     if low.startswith("xn--"):
         return True
+    if any(
+            low.startswith(word + sep)
+            or low.endswith(sep + word)
+            for word in _AUTHORITY_SYMBOL16
+            for sep in ("_", "-", " ", ".", "/")):
+        return True
+    # Glued dress (feed17b): sealedXAUUSD / XAUUSDsealed
+    # hid the series from symbol judging the same way.
+    squashed = re.sub(r"[^a-z]", "", low)
     return any(
-        low.startswith(word + sep)
-        or low.endswith(sep + word)
-        for word in _AUTHORITY_SYMBOL16
-        for sep in ("_", "-", " ", ".", "/"))
+        squashed in (word + "xauusd", "xauusd" + word,
+                     word + "gold", "gold" + word)
+        for word in _AUTHORITY_SYMBOL16)
 
 
 def _clean_symbol(value) -> str:
@@ -318,7 +332,15 @@ _KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS) | frozense
         "complete", "tradeable", "tradable", "forming",
         "close", "open", "high", "low", "instrument",
         "granularity", "timeframe", "disconnected",
-        "stale", "halted", "offline"))
+        "stale", "halted", "offline",
+        # Feed17: demo in every dress and bare round17
+        # authority served as tick extras; sealed_volume
+        # / registered_agent stay honest.
+        "demo", "accepted", "ratified", "licensed",
+        "registered", "notarized", "witnessed",
+        "sealed", "stamped", "approved", "attested",
+        "sanctioned", "legitimate", "legit",
+        "officially", "authorised"))
 #: Row bound (data8b) for normalize_tick_frame.
 _MAX_NORMALIZE_ROWS = 20_000_000
 
@@ -373,7 +395,11 @@ _AUTHORITY15_LOCAL = frozenset((
     # and transformed authority ride the shared core.
     "approved", "validated", "authorised", "authorized",
     "attested", "endorsed", "sanctioned", "legitimate",
-    "legit", "officially"))
+    "legit", "officially",
+    # Round17 synonyms (feed17b audit).
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped",
+    "confirmed", "accredited", "vetted", "proven"))
 _STEMS15_LOCAL = frozenset((
     "open", "high", "low", "close", "opening", "closing",
     "highest", "lowest", "bid", "ask", "mid", "price",
@@ -385,7 +411,8 @@ _STEMS15_LOCAL = frozenset((
     "cookie", "otp", "pin", "jwt", "time", "timestamp",
     "spread", "balance", "equity", "leverage", "login",
     "demo", "granularity", "timeframe", "disconnected",
-    "stale", "halted", "offline", "foreign"))
+    "stale", "halted", "offline", "foreign",
+    "connected", "healthy", "ok"))
 _CHUNK_SEPS15_LOCAL = " \t\r\n-_/.:;|"
 
 
@@ -565,7 +592,16 @@ def _key_variants14(name, _variants13=_key_norm_variants13,
     variants.update(_norm(form) for form in forms)
     for reading in _local_readings15(plain):
         variants.add(_norm(reading))
-    return {v for v in variants if v}
+    variants = {v for v in variants if v}
+    # Feed17: transformed authority over health, and an
+    # authority-dressed identity meta/extra name.
+    if _health_authority17(name, variants, _norm):
+        variants.add(_norm("disconnected"))
+    _plain17 = re.sub(r"[^a-z]", "", plain.casefold())
+    if any(_plain17 in (a + "xauusd", "xauusd" + a)
+           for a in _AUTHORITY15_LOCAL):
+        variants.add(_norm("disconnected"))
+    return variants
 
 
 def _capitalized_canonical14(name, known):
@@ -3046,7 +3082,12 @@ def _secret_export_path(path: Path,
         # Whole-stem chunked/NATO/braille dress (feed15b):
         # splitting destroyed the spelling before judging.
         stem = name.rsplit(".", 1)[0] if "." in name else name
-        for cand in (name, stem):
+        # Feed17 morse-bar label: the .csv extension dot
+        # merges into the last morse token; judge the
+        # label with the extension stripped whole.
+        _noext17 = re.sub(
+            r"\.[A-Za-z0-9]{1,5}$", "", name)
+        for cand in (name, stem, _noext17):
             norms.update(_variants(cand))
         if norms & {_norm(k) for k in (
                 "pass", "pwd", "password", "passwd",

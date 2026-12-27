@@ -25,6 +25,7 @@ import math
 import numbers
 import quopri
 import re
+import secrets as _secrets17
 import time
 import unicodedata
 import urllib.parse
@@ -41,6 +42,9 @@ from ._dissent import (
 )
 from ._dissent import (
     fold_key_text as _fold_key_text13,
+)
+from ._dissent import (
+    health_authority_key as _health_authority17,
 )
 from ._dissent import (
     honest_norm as _honest_norm13,
@@ -61,12 +65,18 @@ from ._dissent import (
 _log = logging.getLogger(__name__)
 
 
+_CACHE_SEAL17 = _secrets17.token_bytes(32)
+
+
 def _cache_entry16(key, value):
     """Key-bound checksummed cache entry (data16c): a
     callback poisoning a judge cache with a widened
     verdict fails validation and recomputes."""
+    # Feed17 sealed: per-process secret, a planted
+    # old-formula entry recomputes.
     return (value, hashlib.blake2b(
-        repr(key).encode() + repr(value).encode(),
+        _CACHE_SEAL17 + repr(key).encode()
+        + repr(value).encode(),
         digest_size=16).digest())
 
 
@@ -74,7 +84,7 @@ def _cache_get16(cache, key):
     entry = cache.get(key)
     if type(entry) is tuple and len(entry) == 2 and entry[1] \
             == hashlib.blake2b(
-                repr(key).encode()
+                _CACHE_SEAL17 + repr(key).encode()
                 + repr(entry[0]).encode(),
                 digest_size=16).digest():
         return entry[0]
@@ -188,7 +198,16 @@ _NESTED_WORDS14 = (
     "otp", "cookie", "authorization", "bearer", "jwt",
     "disconnected", "stale", "halted", "offline", "foreign",
     "balance", "equity", "leverage", "login", "granularity",
-    "timeframe")
+    "timeframe",
+    # Feed17: demo in every dress, bare round17 authority
+    # and authority-dressed identity served as extras /
+    # meta names; sealed_volume / registered_agent land
+    # on no bare variant and stay honest.
+    "accepted", "ratified", "licensed",
+    "registered", "notarized", "witnessed",
+    "sealed", "stamped", "approved", "attested",
+    "sanctioned", "legitimate", "legit",
+    "officially", "authorised", "demo")
 _DICT_VIEWS14 = (type({}.keys()), type({}.values()),
                  type({}.items()))
 _NESTED_VOCAB14_CACHE: dict = {}
@@ -203,7 +222,8 @@ def _nested_vocab14(normfn, _words=_NESTED_WORDS14,
             and entry[0] is normfn \
             and type(entry[1]) is frozenset \
             and entry[2] == hashlib.blake2b(
-                repr(sorted(entry[1])).encode()
+                _CACHE_SEAL17
+                + repr(sorted(entry[1])).encode()
                 + repr(_words).encode(),
                 digest_size=16).digest():
         return entry[1]
@@ -211,7 +231,8 @@ def _nested_vocab14(normfn, _words=_NESTED_WORDS14,
     if len(_cache) >= 64:
         _cache.clear()
     _cache[id(normfn)] = (normfn, vocab, hashlib.blake2b(
-        repr(sorted(vocab)).encode()
+        _CACHE_SEAL17
+        + repr(sorted(vocab)).encode()
         + repr(_words).encode(), digest_size=16).digest())
     return vocab
 
@@ -383,7 +404,10 @@ _STEMS15_LOCAL = frozenset((
     "cookie", "otp", "pin", "jwt", "time", "timestamp",
     "spread", "balance", "equity", "leverage", "login",
     "demo", "granularity", "timeframe", "disconnected",
-    "stale", "halted", "offline", "foreign"))
+    "stale", "halted", "offline", "foreign",
+    # Feed17 health stems: sealed_connected claimed the
+    # terminal health flag past the local stem list.
+    "connected", "healthy", "ok"))
 _CHUNK_SEPS15_LOCAL = " \t\r\n-_/.:;|,"
 
 
@@ -527,6 +551,16 @@ def _key_variants14(name, normfn,
             variants.add(normfn(reading))
             variants.add(normfn(_fold(reading)))
     variants = {v for v in variants if v}
+    # Feed17: transformed authority over health decodes
+    # onto the health stem; plain connected stands.  An
+    # authority-dressed identity (sealed_XAUUSD) is the
+    # same second claim as a meta/extra name.
+    if _health_authority17(name, variants, normfn):
+        variants.add(normfn("disconnected"))
+    _plain17 = re.sub(r"[^a-z]", "", plain.casefold())
+    if any(_plain17 in (a + "xauusd", "xauusd" + a)
+           for a in _AUTHORITY15_LOCAL):
+        variants.add(normfn("disconnected"))
     if len(_cache) > 8192:
         _cache.clear()
     _cache[(plain, id(normfn))] = _cache_entry16(
@@ -1925,7 +1959,13 @@ def normalize_bars(raw: pd.DataFrame,
         "bearer", "jwt", "complete", "tradeable",
         "tradable", "forming", "instrument", "granularity",
         "timeframe", "time", "disconnected", "stale",
-        "halted", "offline")}
+        "halted", "offline",
+        # Feed17 demo/bare authority columns.
+        "demo", "accepted", "ratified", "licensed",
+        "registered", "notarized", "witnessed",
+        "sealed", "stamped", "approved", "attested",
+        "sanctioned", "legitimate", "legit",
+        "officially", "authorised")}
     _synonym_norms |= {affix + _n
                        for _n in list(_synonym_norms)
                        for affix in ("usd", "xauusd", "gold")}

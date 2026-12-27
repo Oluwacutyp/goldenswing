@@ -38,6 +38,7 @@ import math
 import numbers
 import quopri
 import re
+import secrets as _secrets17
 import threading
 import time
 import unicodedata
@@ -224,7 +225,15 @@ _NESTED_WORDS14 = (
     "official_connected", "verified_connected",
     "canonical_connected", "trusted_connected",
     "official_healthy", "verified_healthy",
-    "canonical_healthy", "trusted_healthy")
+    "canonical_healthy", "trusted_healthy",
+    # Feed17 bare authority + health combos.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped",
+    "approved", "attested", "sanctioned", "legitimate",
+    "legit", "officially", "authorised",
+    "sealed_connected", "accepted_connected",
+    "sealed_healthy", "accepted_healthy",
+    "sealed_ok", "accepted_ok")
 _DICT_VIEWS14 = (type({}.keys()), type({}.values()),
                  type({}.items()))
 _NESTED_VOCAB14_CACHE: dict = {}
@@ -239,7 +248,8 @@ def _nested_vocab14(normfn):
             and entry[0] is normfn \
             and type(entry[1]) is frozenset \
             and entry[2] == hashlib.blake2b(
-                repr(sorted(entry[1])).encode()
+                _CACHE_SEAL17
+                + repr(sorted(entry[1])).encode()
                 + repr(_NESTED_WORDS14).encode(),
                 digest_size=16).digest():
         return entry[1]
@@ -248,7 +258,8 @@ def _nested_vocab14(normfn):
         _NESTED_VOCAB14_CACHE.clear()
     _NESTED_VOCAB14_CACHE[id(normfn)] = (
         normfn, vocab, hashlib.blake2b(
-            repr(sorted(vocab)).encode()
+            _CACHE_SEAL17
+            + repr(sorted(vocab)).encode()
             + repr(_NESTED_WORDS14).encode(),
             digest_size=16).digest())
     return vocab
@@ -367,6 +378,9 @@ def _decoded14(plain):
 
 
 _VARIANTS14_CACHE: dict = {}
+# Feed17 sealed cache: per-process secret in the
+# checksum; a planted old-formula entry recomputes.
+_CACHE_SEAL17 = _secrets17.token_bytes(32)
 
 
 def _key_variants14(name, normfn,
@@ -376,7 +390,8 @@ def _key_variants14(name, normfn,
         if type(cached) is tuple and len(cached) == 2 \
                 and type(cached[0]) is frozenset \
                 and cached[1] == hashlib.blake2b(
-                    str.__str__(name).encode()
+                    _CACHE_SEAL17
+                    + str.__str__(name).encode()
                     + repr(sorted(cached[0])).encode(),
                     digest_size=16).digest():
             return set(cached[0])
@@ -399,7 +414,7 @@ def _key_variants14(name, normfn,
         _VARIANTS14_CACHE.clear()
     _VARIANTS14_CACHE[plain] = (
         frozenset(variants), hashlib.blake2b(
-            plain.encode()
+            _CACHE_SEAL17 + plain.encode()
             + repr(sorted(variants)).encode(),
             digest_size=16).digest())
     return variants
@@ -424,7 +439,9 @@ def _phrase14(value):
             r"actual|real|true|definitive|authentic|"
             r"approved|validated|authorised|authorized|"
             r"attested|endorsed|sanctioned|legitimate|"
-            r"legit|officially)\s+"
+            r"legit|officially|accepted|ratified|"
+            r"licensed|registered|notarized|witnessed|"
+            r"sealed|stamped)\s+"
             r"(?:close|bid|ask|mid|price|symbol|"
             r"instrument|complete|connected|healthy|demo|"
             r"password|pass|pwd|token)\b", plain):
@@ -1339,44 +1356,61 @@ def _respelled_keys(mapping, names) -> bool:
         "sanctioned_connected", "legitimate_connected",
         "legit_connected", "officially_connected",
         "approved_healthy", "validated_healthy",
-        "approved_ok", "validated_ok", "legit_ok")}
+        "approved_ok", "validated_ok", "legit_ok",
+        # Round17 synonyms + bare authority (feed17a):
+        # sealed_connected / sealed alone minted health;
+        # sealed_volume / registered_agent stay honest.
+        "accepted_connected", "ratified_connected",
+        "licensed_connected", "registered_connected",
+        "notarized_connected", "witnessed_connected",
+        "sealed_connected", "stamped_connected",
+        "accepted_healthy", "sealed_healthy",
+        "accepted_ok", "sealed_ok",
+        "accepted", "ratified", "licensed",
+        "registered", "notarized", "witnessed",
+        "sealed", "stamped", "approved", "attested",
+        "sanctioned", "legitimate", "legit",
+        "officially", "authorised")}
     _normed |= {affix + _n for _n in list(_normed)
                 for affix in ("usd", "xauusd", "gold")}
     _normed |= {_n + affix for _n in list(_normed)
                 for affix in ("usd", "xauusd")}
-    for k, _v in dict.items(mapping):
-        # Nested/container/phrase dissent in an extra value
-        # (feed13a audit): {"meta": {"complete": false}} /
-        # {"notes": {"feed disconnected"}} beside the honest
-        # claim was dropped and the print served.
-        if not (isinstance(k, str)
-                and str.__str__(k) in names) \
-                and (_nested14(_v, _norm_key)
-                     or _phrase14(_v)):
-            return True
-        _was_bytes = isinstance(k, (bytes, bytearray))
-        if _was_bytes:
-            # Bytes-labelled claim (feed9b): b"tradeable" beside
-            # the honest key was ignored whole; even the exact
-            # spelling in bytes is not the exact vocabulary.
-            try:
-                k = bytes(k).decode("utf-8", "strict")
-            except UnicodeDecodeError:
-                continue
-        if isinstance(k, str) and (
-                _was_bytes or str.__str__(k) not in names):
-            _variants = _key_variants14(k, _norm_key)
-            if _health_authority16(k, _variants, _norm_key):
+    # Feed17 rescan: descriptor/container mutation
+    # during the first pass must not mint the verdict.
+    for _pass17 in range(2):
+        for k, _v in dict.items(mapping):
+            # Nested/container/phrase dissent in an extra value
+            # (feed13a audit): {"meta": {"complete": false}} /
+            # {"notes": {"feed disconnected"}} beside the honest
+            # claim was dropped and the print served.
+            if not (isinstance(k, str)
+                    and str.__str__(k) in names) \
+                    and (_nested14(_v, _norm_key)
+                         or _phrase14(_v)):
                 return True
-            # Honest telemetry survives (feed12a/13a):
-            # session_* / pin_bar / token_count /
-            # fencing_token / margin_* / currency_*.
-            if any(_honest_norm13(_v) for _v in _variants) \
-                    and all(_honest_norm13(_v)
-                            for _v in _variants & _normed):
-                continue
-            if _variants & _normed:
-                return True
+            _was_bytes = isinstance(k, (bytes, bytearray))
+            if _was_bytes:
+                # Bytes-labelled claim (feed9b): b"tradeable" beside
+                # the honest key was ignored whole; even the exact
+                # spelling in bytes is not the exact vocabulary.
+                try:
+                    k = bytes(k).decode("utf-8", "strict")
+                except UnicodeDecodeError:
+                    continue
+            if isinstance(k, str) and (
+                    _was_bytes or str.__str__(k) not in names):
+                _variants = _key_variants14(k, _norm_key)
+                if _health_authority16(k, _variants, _norm_key):
+                    return True
+                # Honest telemetry survives (feed12a/13a):
+                # session_* / pin_bar / token_count /
+                # fencing_token / margin_* / currency_*.
+                if any(_honest_norm13(_v) for _v in _variants) \
+                        and all(_honest_norm13(_v)
+                                for _v in _variants & _normed):
+                    continue
+                if _variants & _normed:
+                    return True
     return False
 
 
@@ -2765,6 +2799,7 @@ _JUDGES16 = tuple(
         "_BRAILLE14", "_MORSE14", "_SECRET_NORMS14",
         "_NESTED_WORDS14", "_NESTED_VOCAB14_CACHE",
         "_VARIANTS14_CACHE", "_nested_vocab14",
+        "_CACHE_SEAL17",
         "_fold14", "_atbash14", "_caesar14",
         "_encoded_forms14", "_decoded14",
         "_key_variants14", "_phrase14", "_phrase14_text",

@@ -38,6 +38,7 @@ import logging
 import math
 import os
 import re
+import secrets as _secrets17
 import subprocess
 import sys
 import time
@@ -539,6 +540,10 @@ _LEET = _MappingProxy(
 #: for every tick).  Bounded caches keyed on the exact plain
 #: text / frozenset; a miss computes the original fold whole.
 _KEY_VARIANTS_CACHE: dict = {}
+# Feed17 sealed caches: checksums keyed by a per-process
+# secret, so a planted entry forged with the old public
+# formula recomputes instead of widening the judge.
+_CACHE_SEAL17 = _secrets17.token_bytes(32)
 _RESPELLED_FOLDED_CACHE: dict = {}
 #: perf22c: folded sets by canonical-frozenset identity
 #: (the tick path passes one constant frozenset); the
@@ -578,7 +583,7 @@ def _key_variants(key, _depth13=0,
         if type(cached) is tuple and len(cached) == 2 \
                 and type(cached[0]) is frozenset \
                 and cached[1] == hashlib.blake2b(
-                    _cache_key.encode()
+                    _CACHE_SEAL17 + _cache_key.encode()
                     + repr(sorted(cached[0])).encode(),
                     digest_size=16).digest():
             return set(cached[0])
@@ -680,7 +685,7 @@ def _key_variants(key, _depth13=0,
             _KEY_VARIANTS_CACHE.clear()
         _KEY_VARIANTS_CACHE[_cache_key] = (
             frozenset(out), hashlib.blake2b(
-                _cache_key.encode()
+                _CACHE_SEAL17 + _cache_key.encode()
                 + repr(sorted(out)).encode(),
                 digest_size=16).digest())
     return out
@@ -698,7 +703,8 @@ def _respelled_key(keys, canonical) -> object:
         if type(_hit) is tuple and len(_hit) == 3 \
                 and _hit[0] is canonical \
                 and _hit[2] == hashlib.blake2b(
-                    repr(sorted(_hit[1])).encode()
+                    _CACHE_SEAL17
+                    + repr(sorted(_hit[1])).encode()
                     + repr(sorted(canonical)).encode(),
                     digest_size=16).digest():
             return _respelled_scan(keys, canonical, _hit[1])
@@ -715,7 +721,8 @@ def _respelled_key(keys, canonical) -> object:
             and len(_entry) == 2 \
             and type(_entry[0]) is frozenset \
             and _entry[1] == hashlib.blake2b(
-                repr(sorted(_entry[0])).encode()
+                _CACHE_SEAL17
+                + repr(sorted(_entry[0])).encode()
                 + repr(sorted(_cache_key)).encode(),
                 digest_size=16).digest() else None
         if _folded is not None:
@@ -725,7 +732,8 @@ def _respelled_key(keys, canonical) -> object:
                 _RESPELLED_ID_CACHE[id(_orig_canonical)] = (
                     _orig_canonical, _folded,
                     hashlib.blake2b(
-                        repr(sorted(_folded)).encode()
+                        _CACHE_SEAL17
+                        + repr(sorted(_folded)).encode()
                         + repr(sorted(
                             _orig_canonical)).encode(),
                         digest_size=16).digest())
@@ -955,8 +963,22 @@ def _respelled_key(keys, canonical) -> object:
             "approved", "validated", "authorised",
             "authorized", "attested", "endorsed",
             "sanctioned", "legitimate", "legit",
-            "officially")
+            "officially",
+            # Round17 synonyms (feed17a audit).
+            "accepted", "ratified", "licensed",
+            "registered", "notarized", "witnessed",
+            "sealed", "stamped")
         for _s in ("connected", "healthy", "ok")}
+    # Bare authority claim (feed17a audit): sealed /
+    # accepted alone beside the print minted a verdict;
+    # sealed_volume / registered_agent land on no bare
+    # variant and stay honest.
+    folded |= {
+        "accepted", "ratified", "licensed",
+        "registered", "notarized", "witnessed",
+        "sealed", "stamped", "approved", "attested",
+        "sanctioned", "legitimate", "legit",
+        "officially", "authorised"}
     folded |= {
         "token", "sessionid", "sessiontoken", "password",
         # Bare pass (feed15a audit): pass / official_pass /
@@ -977,7 +999,8 @@ def _respelled_key(keys, canonical) -> object:
             _RESPELLED_FOLDED_CACHE.clear()
         _RESPELLED_FOLDED_CACHE[_cache_key] = (
             frozenset(folded), hashlib.blake2b(
-                repr(sorted(folded)).encode()
+                _CACHE_SEAL17
+                + repr(sorted(folded)).encode()
                 + repr(sorted(_cache_key)).encode(),
                 digest_size=16).digest())
         if type(_orig_canonical) is frozenset:
@@ -986,7 +1009,8 @@ def _respelled_key(keys, canonical) -> object:
             _RESPELLED_ID_CACHE[id(_orig_canonical)] = (
                 _orig_canonical, frozenset(folded),
                 hashlib.blake2b(
-                    repr(sorted(folded)).encode()
+                    _CACHE_SEAL17
+                    + repr(sorted(folded)).encode()
                     + repr(sorted(
                         _orig_canonical)).encode(),
                     digest_size=16).digest())
@@ -1076,7 +1100,9 @@ _AUTHORITY_PHRASE15 = re.compile(
     r"genuine|certified|authoritative|actual|real|true|"
     r"definitive|authentic|approved|validated|authorised|"
     r"authorized|attested|endorsed|sanctioned|legitimate|"
-    r"legit|officially)\s+(?:close|bid|ask|mid|price|"
+    r"legit|officially|accepted|ratified|licensed|"
+    r"registered|notarized|witnessed|sealed|stamped)"
+    r"\s+(?:close|bid|ask|mid|price|"
     r"symbol|instrument|complete|connected|healthy|demo|"
     r"password|pass|pwd|token)\b")
 
@@ -1172,13 +1198,17 @@ def _respelled_attr(obj, canonical, _depth=0):
             if _bad is not None:
                 return _bad
             values.extend(_class_values)
-        for _v in values[:500]:
-            if _phrase_dissent13(_v) \
-                    or _extra_dissent15(_v, _depth) \
-                    or _nested_dissent13(
-                        _v, _single_norm13):
-                _restore_judges16()
-                return "nested-dissent"
+        # Feed17 rescan: a descriptor callback mutating
+        # a container scanned earlier in this pass must
+        # not mint the verdict; judge the values twice.
+        for _pass17 in range(2):
+            for _v in values[:500]:
+                if _phrase_dissent13(_v) \
+                        or _extra_dissent15(_v, _depth) \
+                        or _nested_dissent13(
+                            _v, _single_norm13):
+                    _restore_judges16()
+                    return "nested-dissent"
         _restore_judges16()
         return None
     twin = _respelled_key(_obj_keys(obj), canonical)
@@ -1202,12 +1232,14 @@ def _respelled_attr(obj, canonical, _depth=0):
     if _bad is not None:
         return _bad
     values.extend(_class_values)
-    for _v in values[:500]:
-        if _phrase_dissent13(_v) \
-                or _extra_dissent15(_v, _depth) \
-                or _nested_dissent13(_v, _single_norm13):
-            _restore_judges16()
-            return "nested-dissent"
+    for _pass17 in range(2):
+        for _v in values[:500]:
+            if _phrase_dissent13(_v) \
+                    or _extra_dissent15(_v, _depth) \
+                    or _nested_dissent13(
+                        _v, _single_norm13):
+                _restore_judges16()
+                return "nested-dissent"
     _restore_judges16()
     return None
 
@@ -7199,12 +7231,14 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
         return False
     # Nested/container/phrase dissent in an extra value
     # (feed13a audit) beside the healthy print.
-    for _k, _v in dict.items(tick):
-        if _k not in _TICK_CANONICAL and (
-                _phrase_dissent13(_v)
-                or _extra_dissent15(_v)
-                or _nested_dissent13(_v, _single_norm13)):
-            return False
+    for _pass17 in range(2):
+        for _k, _v in dict.items(tick):
+            if _k not in _TICK_CANONICAL and (
+                    _phrase_dissent13(_v)
+                    or _extra_dissent15(_v)
+                    or _nested_dissent13(
+                        _v, _single_norm13)):
+                return False
     ts = dict.get(tick, "time")
     # pd.NaT is a datetime subclass: check NaT first, or the
     # corrupt print passes and redelivers every spin.  Exact
@@ -7309,6 +7343,7 @@ _JUDGES16 = tuple(
         "_snapshot_tz13", "_strip_invisible13",
         "_untag13", "_HOMOGLYPHS", "_LEET",
         "_KEY_VARIANTS_CACHE", "_RESPELLED_FOLDED_CACHE",
+        "_CACHE_SEAL17",
         "_RESPELLED_ID_CACHE", "_HONEST_TELEMETRY",
         "_AUTHORITY_PHRASE15", "_SECRET_PATTERNS",
         "_CAPITALIZED_COLUMNS", "_TICK_CANONICAL",

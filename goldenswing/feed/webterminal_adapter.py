@@ -552,9 +552,11 @@ _AUTH14_RE = _re13.compile(
     # the same verdict past the certified/validated list.
     r"|\b(?:approved|validated|attested|endorsed|"
     r"sanctioned|legitimate|legit|official|officially|"
-    r"authorised|authorized)\s+(?:measured|signal|"
+    r"authorised|authorized|accepted|ratified|"
+    r"licensed|registered|notarized|witnessed|"
+    r"sealed|stamped)\s+(?:measured|signal|"
     r"trade|entry|source|verified|clearance|close|"
-    r"bid|ask|price)\b)")
+    r"bid|ask|price|connected|healthy|ok|demo)\b)")
 _NEG14_RE = _re13.compile(
     r"(?i)\b(?:not|never|no\s+longer)\s+"
     r"(?:frozen|severed|dropped|closed|shut|delayed|"
@@ -597,7 +599,10 @@ _SYN14_SQUASH = _SYN14_SQUASH + tuple(
     for _a in ("approved", "validated", "attested",
                "endorsed", "sanctioned", "legitimate",
                "legit", "official", "officially",
-               "authorised", "authorized", "certified")
+               "authorised", "authorized", "certified",
+               "accepted", "ratified", "licensed",
+               "registered", "notarized", "witnessed",
+               "sealed", "stamped")
     for _stem in ("measured", "signal", "trade",
                   "entry", "source", "verified",
                   "clearance", "close"))
@@ -605,7 +610,9 @@ _SYN14_SQUASH = _SYN14_SQUASH + tuple(
 _AUTH16_WHOLE = frozenset({
     "approved", "attested", "sanctioned", "legitimate",
     "legit", "officially", "official", "authorised",
-    "authorized"})
+    "authorized", "accepted", "ratified", "licensed",
+    "registered", "notarized", "witnessed", "sealed",
+    "stamped"})
 # Birth-decoded token keywords (feed16c): a transformed/
 # encoded authority or dissent word beside a plain stem
 # (nccebirq measured, uu-official measured) is the same
@@ -614,6 +621,8 @@ _AUTH16_WHOLE = frozenset({
 _BIRTH_KEYWORDS16 = frozenset({
     "approved", "validated", "attested", "endorsed",
     "sanctioned", "legitimate", "legit", "officially",
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped",
     "official", "certified", "accredited", "authorised",
     "authorized", "verified", "clearance", "permission",
     "granted", "measured", "signal", "trade", "entry",
@@ -665,7 +674,9 @@ _AUTH14_KEYS = frozenset({
     # attested/legitimate/legit/officially/authorised
     # (and every birth dress of them) served whole.
     "approved", "attested", "legitimate", "legit",
-    "officially", "authorised"})
+    "officially", "authorised", "accepted", "ratified",
+    "licensed", "registered", "notarized", "witnessed",
+    "sealed", "stamped"})
 _SECRET14_KEYS = frozenset({
     "password", "passwd", "passphrase", "passcode",
     "secret", "token", "apikey", "privatekey", "credential",
@@ -716,11 +727,18 @@ _AUTH16 = (
     "authorised", "authorized", "endorsed", "sanctioned",
     "legitimate", "legit", "officially", "trusted",
     "certified", "authentic", "canonical",
-    "authoritative", "definitive", "confirmed")
+    "authoritative", "definitive", "confirmed",
+    # Round17 synonyms (feed17c audit).
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped")
 _STEM16 = (
     "connected", "healthy", "ok", "filled", "confirmed",
     "demo", "owner", "chat", "recipient", "sender",
-    "destination", "outcome", "mirror")
+    "destination", "outcome", "mirror",
+    # Feed17: authority beside price/verdict stems.
+    "close", "bid", "ask", "price", "measured",
+    "signal", "trade", "entry", "source", "verified",
+    "clearance", "symbol", "complete")
 _SECRET16 = (
     "pass", "pwd", "password", "passwd", "passphrase",
     "passcode", "secret", "token")
@@ -737,7 +755,9 @@ _BARE16 = frozenset({
     "genuine", "actual", "certified", "accredited",
     "attested", "legitimate", "sanctioned", "endorsed",
     "authorised", "authorized", "officially", "authentic",
-    "definitive"})
+    "definitive", "accepted", "ratified", "licensed",
+    "registered", "notarized", "witnessed", "sealed",
+    "stamped"})
 _MORSE16 = {
     ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
     ".": "e", "..-.": "f", "--.": "g", "....": "h",
@@ -746,7 +766,7 @@ _MORSE16 = {
     "--.-": "q", ".-.": "r", "...": "s", "-": "t",
     "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
     "-.--": "y", "--..": "z"}
-_SEAM16 = "_./:;|"
+_SEAM16 = "_./:;|,"
 
 
 def _births16(token, depth=0):
@@ -754,8 +774,7 @@ def _births16(token, depth=0):
     import base64 as _b64_16
     import binascii as _bin16
     out = set()
-    if not isinstance(token, str) or not 4 <= len(token) <= 512 \
-            or any(c.isspace() for c in token):
+    if not isinstance(token, str) or not 4 <= len(token) <= 512:
         return out
     variants = {token}
     dechunked = "".join(c for c in token if c not in _SEAM16)
@@ -772,6 +791,17 @@ def _births16(token, depth=0):
                 variants.add("".join(
                     c for i, c in enumerate(token)
                     if i not in set(bounds)))
+    # Feed17 mixed seams: rotating comma/space/semi/pipe
+    # at a regular width; seam positions only, so an
+    # intrinsic separator in the body survives.
+    for width in range(2, 9):
+        bounds = list(range(width, len(token), width + 1))
+        if len(bounds) >= 2 and all(
+                token[i] in ",;| " for i in bounds) and len(
+                {token[i] for i in bounds}) > 1:
+            variants.add("".join(
+                c for i, c in enumerate(token)
+                if i not in set(bounds)))
     for cand in variants:
         if not 4 <= len(cand) <= 512:
             continue
@@ -972,7 +1002,7 @@ def _auth16_pairs(text):
         code = None
         if match is not None:
             found = _re13.match(
-                r"([.-]{1,5})(?:[_:;|].*)?$",
+                r"([.-]{1,5})(?:[_:;|¦｜].*)?$",
                 match.group(0))
             head = found.group(1) if found else ""
             if head in _MORSE16:
@@ -1837,17 +1867,21 @@ def _extras14(mapping, known) -> bool:
     items = list(dict.items(mapping))
     if len(items) > 500:
         return True
-    for key, item in items:
-        if key in known:
-            continue
-        norm = _norm14_key(key)
-        if _forged16_key(key) or (
-                norm and norm not in _HONEST14_KEYS
-                and (norm in _AUTH14_KEYS
-                     or norm in _SECRET14_KEYS)):
-            return True
-        if _container14(item):
-            return True
+    # Feed17 rescan: a descriptor callback mutating a
+    # container scanned earlier must not mint the
+    # verdict; judge the extras twice, fresh seen set.
+    for _pass17 in range(2):
+        for key, item in items:
+            if key in known:
+                continue
+            norm = _norm14_key(key)
+            if _forged16_key(key) or (
+                    norm and norm not in _HONEST14_KEYS
+                    and (norm in _AUTH14_KEYS
+                         or norm in _SECRET14_KEYS)):
+                return True
+            if _container14(item):
+                return True
     return False
 
 
@@ -2364,8 +2398,17 @@ def _scale_ok(symbol, price) -> bool:
 
 
 def _valid_symbol(value) -> bool:
-    return isinstance(value, str) and bool(
-        _SYMBOL_RE.fullmatch(str.__str__(value)))
+    if not isinstance(value, str) or not _SYMBOL_RE.fullmatch(
+            str.__str__(value)):
+        return False
+    # Feed17 dressed identity: sealed_XAUUSD /
+    # sealedXAUUSD hid the series from symbol judging.
+    squashed = _re13.sub(
+        r"[^a-z]", "", str.__str__(value).casefold())
+    return not any(
+        squashed in (word + "xauusd", "xauusd" + word,
+                     word + "gold", "gold" + word)
+        for word in _AUTH16)
 
 
 _WT_KNOWN_ATTRS = frozenset({
@@ -2464,7 +2507,10 @@ _WT_KNOWN_NORM = frozenset(
         # verdict; approved_volume stays honest (the
         # remainder lands on no dissent stem).
         "approved", "attested", "legitimate", "legit",
-        "officially", "authorised"))
+        "officially", "authorised", "accepted",
+        "ratified", "licensed", "registered",
+        "notarized", "witnessed", "sealed",
+        "stamped"))
 
 
 

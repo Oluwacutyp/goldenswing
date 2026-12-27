@@ -312,10 +312,16 @@ def _uu_reading16(text):
                      text):
         return out
     candidates = [text.strip()]
+    candidates += list(_dechunk17(text.strip()))
     candidates += [seg for seg in re.split(r"[\s_]+", text)
                    if seg]
+    # Feed17: a uu blob may itself start with a chunk-sep
+    # char ("," is the length byte); stripping it corrupts
+    # the blob, so judge the unstripped candidate too.
+    candidates += [c.strip(_CHUNK_SEPS15)
+                   for c in list(candidates)]
     for cand in candidates:
-        cand = cand.strip(_CHUNK_SEPS15)
+        cand = cand.strip()
         if not 4 <= len(cand) <= 128 \
                 or not 34 <= ord(cand[0]) <= 64:
             continue
@@ -339,7 +345,7 @@ def _puny_readings16(text, _conf=_CONF16):
     out = set()
     if "xn--" not in text.casefold():
         return out
-    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+    for label in re.findall(r"(?i)xn--[a-z0-9_-]+", text):
         # Authority/stem glued past the punycode label
         # (feed16a audit): xn--official-e6aclose is
         # officialü + close with no seam; every canonical
@@ -529,8 +535,13 @@ def _inner_reading17(raw):
         text = raw.decode("ascii")
     except UnicodeDecodeError:
         return None
-    if len(text) < 2 or not text.isprintable() \
-            or " " in text:
+    if len(text) < 2 or not text.isprintable():
+        return None
+    # Feed17: a canonical decoding landing on a phrase
+    # ("sealed close") is the authority claim itself;
+    # spaces only between printable words.
+    if " " in text and not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_ -]*", text):
         return None
     return text
 
@@ -540,8 +551,19 @@ def _chunk_decodings15(text):
     decodings of one token (data15c): "Y2xv c2U=",
     "63-6c-6f-73-65" and "CDM6-USR5" are close."""
     out = set()
-    joined = "".join(c for c in text.strip()
-                     if c not in _CHUNK_SEPS15)
+    # Feed17: judge the raw token too -- stripping chunk
+    # seps from a double-encoded blob whose inner alphabet
+    # carries '_' corrupts it before decoding.
+    for _cand17 in {text.strip(),
+                    "".join(c for c in text.strip()
+                            if c not in _CHUNK_SEPS15),
+                    *_dechunk17(text.strip())}:
+        out |= _chunk_decodings15_inner(_cand17)
+    return out
+
+
+def _chunk_decodings15_inner(joined):
+    out = set()
     if not joined or len(joined) > 128:
         return out
     if len(joined) >= 6 and len(joined) % 2 == 0 and \
@@ -588,14 +610,84 @@ def _chunk_decodings15(text):
     return out
 
 
+def _combinations17(items, size):
+    if size == 0:
+        yield ()
+        return
+    for i in range(len(items) - size + 1):
+        for rest in _combinations17(
+                items[i + 1:], size - 1):
+            yield (items[i],) + rest
+
+
+def _dechunk17(body):
+    """Feed17 seam joins (exec17 shape): comma/semi/pipe/
+    space/mixed seams at regular widths and strip-one-sep
+    irregular widths.  Seam positions only, so an
+    intrinsic separator char in an a85/uu body survives;
+    canonical re-encode downstream decides."""
+    if type(body) is not str or not 5 <= len(body) <= 512:
+        return ()
+    out = []
+    for sep in (",", " ", ";", "|"):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    if len(body) >= 7:
+        for sep in ",;|":
+            if sep not in body:
+                continue
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out \
+                    and any(c.isdigit() or not c.isalpha()
+                            for c in joined):
+                out.append(joined)
+            positions = [i for i, c in enumerate(body)
+                         if c == sep]
+            if 2 <= len(positions) <= 6 \
+                    and len(body) <= 64 and any(
+                        c.isdigit() or not c.isalpha()
+                        for c in body):
+                for drop in range(1, len(positions)):
+                    for combo in _combinations17(
+                            positions, drop):
+                        joined = "".join(
+                            c for i, c in enumerate(body)
+                            if i not in combo)
+                        if len(joined) >= 4 \
+                                and joined not in out:
+                            out.append(joined)
+    return tuple(out)
+
+
 def _85uu_readings17(text):
-    """Chunked base85/ascii85/uu (data17): the 85/uu
-    alphabets carry intrinsic comma/semi/pipe/space
-    chars, so strip exactly one separator type and
-    canonical-decode; strip-all-seps corrupts the blob."""
+    """Chunked base85/ascii85/uu (data17/feed17): the
+    85/uu alphabets carry intrinsic comma/semi/pipe/
+    space chars, so seam-position joins (mixed seams,
+    strip-one-sep beside an intrinsic sep) and one-sep-
+    type strips canonical-decode; strip-all corrupts."""
     out = set()
-    stripped = text.strip()
-    cands = {stripped}
+    stripped = text.strip().strip(_CHUNK_SEPS15 + "_")
+    # A uu length byte can be a chunk-sep char itself.
+    cands = {stripped, text.strip()}
+    cands.update(_dechunk17(stripped))
     for sep in ",;| \t":
         if sep in stripped:
             cands.add(stripped.replace(sep, ""))
@@ -713,6 +805,20 @@ def _authority_readings15(text, _authority=_AUTHORITY15,
                 & _authority:
             remainders.append(
                 text[:match.start()] + text[match.end():])
+    # Feed17 chunked authority beside a stem: the seam
+    # chars split the authority segment itself
+    # ("cWHE,PWpi,_7WB_close" is witnessed + close), so
+    # judge head/tail at every separator boundary.
+    for _i17, _ch17 in enumerate(text):
+        if _ch17 not in "_- " or not 3 <= _i17 < len(text) - 2:
+            continue
+        _head17, _tail17 = text[:_i17], text[_i17 + 1:]
+        if _readings15(_head17, _nato, _braille) \
+                & _authority:
+            remainders.append(_tail17)
+        if _readings15(_tail17, _nato, _braille) \
+                & _authority:
+            remainders.append(_head17)
     stripped = text.strip()
     low = stripped.casefold()
     for cut in range(4, min(len(low), 14)):
@@ -783,7 +889,7 @@ def decoded_spellings(plain: str) -> set:
         if len(plain) <= 32:
             out.add(plain.translate(_ATBASH))
             out.add(plain[::-1])
-        if re.fullmatch(r"[A-Za-z]{2,12}", plain):
+        if re.fullmatch(r"[A-Za-z]{2,32}", plain):
             for shift in range(1, 26):
                 out.add(_caesar(plain, shift))
     compact = plain.strip()
@@ -1193,8 +1299,75 @@ def nested_dissent(value, normfn, _depth=0,
                               _judges):
                 return True
         return False
-    return hasattr(value, "__next__") and hasattr(
-        value, "__iter__")
+    if hasattr(value, "__next__") and hasattr(
+            value, "__iter__"):
+        return True
+    # Feed17 nested descriptor object: a meta dict
+    # carrying {"a": [...], "b": Evil()} where Evil.note
+    # mutates the sibling list was dropped whole -- the
+    # descriptor was never read inside a container.
+    # Stdlib value types stand; stored/class names and
+    # descriptor values judge like any nested extra.
+    module = (getattr(type(value), "__module__", "")
+              or "").split(".")[0]
+    if module in ("builtins", "datetime", "decimal",
+                  "fractions", "numpy", "pandas",
+                  "collections", "typing", "enum",
+                  "pathlib", "uuid"):
+        return False
+    vocab = _vocab(normfn)
+    stored = {}
+    try:
+        namespace = vars(value)
+        if isinstance(namespace, dict):
+            stored.update(namespace)
+    except Exception:  # noqa: BLE001,S110 - no stored
+        pass
+    for klass in type(value).__mro__:
+        if klass in (object, dict, list, tuple, set,
+                     frozenset, str, bytes, int, float,
+                     bool):
+            continue
+        try:
+            class_vars = vars(klass)
+        except Exception:  # noqa: BLE001,S112
+            continue
+        slots = class_vars.get("__slots__")
+        if isinstance(slots, str):
+            slots = (slots,)
+        if slots:
+            for slot in slots:
+                if isinstance(slot, str) and hasattr(
+                        value, slot):
+                    stored.setdefault(
+                        slot, getattr(value, slot))
+        for name, member in list(class_vars.items())[:200]:
+            if name.startswith("__"):
+                continue
+            if isinstance(member, property) or (
+                    hasattr(member, "__get__")
+                    and not callable(member)):
+                try:
+                    stored[name] = member.__get__(
+                        value, klass)
+                except Exception:  # noqa: BLE001
+                    return True
+            elif isinstance(member, (str, bytes, dict,
+                                     list, tuple, set,
+                                     frozenset)):
+                stored.setdefault(name, member)
+    for key, item in list(stored.items())[:200]:
+        variants = _variants(key, normfn)
+        if health_authority_key(key, variants, normfn):
+            return True
+        if variants and not any(
+                _honest(v) for v in variants) \
+                and variants & vocab:
+            return True
+        if nested_dissent(item, normfn, _depth + 1,
+                          _judges):
+            return True
+    return False
 
 
 
@@ -1237,7 +1410,8 @@ _HEX_SPACED_RE = re.compile(
     r"(?:[0-9a-fA-F]{2}[ :]){7,}[0-9a-fA-F]{2}")
 
 
-def _decoded_assignments(token: str) -> bool:
+def _decoded_assignments(token: str,
+                         _depth17: int = 0) -> bool:
     """A whole token that is an encoded secret assignment:
     base64/base32/hex/quoted-printable/rot13 of
     "password=<v>" is the credential in another alphabet.
@@ -1284,9 +1458,28 @@ def _decoded_assignments(token: str) -> bool:
         if raw and binascii.b2a_uu(raw).decode().strip() \
                 == token:
             candidates.append(raw.decode("ascii", "ignore"))
-    return any(_SECRET_ASSIGN_RE.search(c)
-               or _SECRET_GLUED_RE.search(c)
-               for c in candidates)
+    if any(_SECRET_ASSIGN_RE.search(c)
+           or _SECRET_GLUED_RE.search(c)
+           for c in candidates):
+        return True
+    # Feed17: chunked/mixed-seam and double-encoded
+    # assignments -- dechunk the token, and judge each
+    # canonical inner reading as an assignment again
+    # (bounded).  Honest labels decode to no assignment.
+    if _depth17 < 2:
+        inner = set()
+        for cand in _dechunk17(token.strip()):
+            if _decoded_assignments(cand, _depth17 + 1):
+                return True
+        for cand in candidates:
+            cand = cand.strip()
+            if 8 <= len(cand) <= 512 and cand != token \
+                    and any(not c.islower() for c in cand):
+                inner.add(cand)
+        for cand in inner:
+            if _decoded_assignments(cand, _depth17 + 1):
+                return True
+    return False
 
 
 def redact_encoded_dress(text: str) -> str:
@@ -1307,7 +1500,8 @@ def redact_encoded_dress(text: str) -> str:
         "pwd", "pass", "token", "secret", "apikey",
         "sessionid", "credential", "credentials"))
     for match in list(re.finditer(
-            r"(?:[.-]{1,4} )+[.-]{1,4}\s*[:=]\s*\S+", text)):
+            r"(?:[.-]{1,4}[ /|¦｜]+)+[.-]{1,4}"
+            r"\s*[:=]\s*\S+", text)):
         label = match.group(0).rsplit("=", 1)[0]
         if decoded_spellings(label.strip()) & _secret_stems16:
             text = text.replace(match.group(0), "[redacted]")
@@ -1330,11 +1524,11 @@ def redact_encoded_dress(text: str) -> str:
     # secret stem redacts; pass_rate / official_volume /
     # "pass rate 95" decode to no secret stem and stand.
     for match in list(re.finditer(
-            r"(?:[.-]{1,4}[ /|])+[.-]{1,4}"
+            r"(?:[.-]{1,4}[ /|¦｜]+)+[.-]{1,4}"
             r"(?:\s*[:=]\s*|\s+)(\S+)", text)):
         label = match.group(0)[:match.start(1)
                                 - match.start()].rstrip(
-                                    " \t:=/")
+                                    " \t:=/¦｜")
         if decoded_spellings(label.strip()) \
                 & _secret_stems16 and re.fullmatch(
                     r"[A-Za-z0-9_\-]{8,}", match.group(1)) \
@@ -1392,6 +1586,11 @@ def redact_encoded_dress(text: str) -> str:
                        if c not in _CHUNK_SEPS15)
     if joined15 != text.strip() and len(joined15) >= 12 \
             and _decoded_assignments(joined15):
+        return "[redacted]"
+    # Feed17: a chunked/mixed/double assignment as the
+    # whole line (seams are not whitespace, so the token
+    # scan below never sees the joined blob).
+    if _decoded_assignments(text.strip()):
         return "[redacted]"
     tokens = set(_TOKEN_RE.findall(text))
     tokens |= {t for t in text.split() if len(t) >= 12}
