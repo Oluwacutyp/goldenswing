@@ -67,7 +67,7 @@ from goldenswing.execution.terminal_evidence import (
     verify_manifest)
 from goldenswing.execution.terminal_snapshot import (
     MAX_BOOK_ROWS, MAX_OFFSET_SECONDS, SCHEMA as RECEIPT_SCHEMA,
-    receipt_binding_version_ok)
+    receipt_binding_version_ok, validate_build_sha)
 
 SCHEMA = "goldenswing-terminal-snapshot-runbook-verdict/1"
 RUNBOOK_SCHEMA = "goldenswing-terminal-snapshot-runbook/1"
@@ -449,14 +449,16 @@ def runbook() -> dict:
             "scripts/terminal_snapshot_runbook.py "
             "--manifest terminal-manifest-demo.json "
             "--receipt terminal-receipt-demo.json "
-            "--expected-environment demo --require-live",
+            "--expected-environment demo --require-live "
+            "--expected-build-sha <exact-head-sha>",
             "verify_real_after_demo": "python "
             "scripts/terminal_snapshot_runbook.py "
             "--manifest terminal-manifest-real.json "
             "--receipt terminal-receipt-real.json "
             "--demo-manifest terminal-manifest-demo.json "
             "--demo-receipt terminal-receipt-demo.json "
-            "--expected-environment real --require-live",
+            "--expected-environment real --require-live "
+            "--expected-build-sha <exact-head-sha>",
         },
         "exit_codes": {"0": "complete (and live, if required)",
                        "3": "blocked or inconsistent",
@@ -620,6 +622,7 @@ def _clean_frame_sources(value):
 
 def verify_bundle(bundle, *, now=None, identity_key=None,
                   expected_environment=None, require_live=False,
+                  expected_build_sha=None,
                   demo_bundle=None, demo_proof_hash=None,
                   allow_demo_identity_change=False,
                   demo_max_gap_seconds=DEMO_MAX_GAP_SECONDS,
@@ -673,6 +676,10 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                          f"{sorted(_ENVIRONMENTS)}")
     if not isinstance(require_live, bool):
         raise ValueError("require_live must be a bool")
+    # Exact-head demand: garbage (incl. secret-shaped) raises
+    # named, never echoed; mismatch/unconfigured block below.
+    _expected_build_sha = validate_build_sha(
+        expected_build_sha, "expected_build_sha")
     if identity_key is not None and not isinstance(
             identity_key, (str, bytes, bytearray)):
         raise ValueError(
@@ -1012,6 +1019,13 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     and re.match(r"^[0-9a-f]{7,40}\Z", _bsha))):
             inconsistent.append(
                 "receipt_build_identity_invalid")
+        if _expected_build_sha is not None:
+            if _bsha is None:
+                blocked.append("build_sha_unconfigured")
+            elif not isinstance(_bsha, str) or not (
+                    _bsha.startswith(_expected_build_sha)
+                    or _expected_build_sha.startswith(_bsha)):
+                blocked.append("build_sha_mismatch")
         body = {k: v for k, v in receipt.items()
                 if k != "receipt_hash" and k not in _BINDING_KEYS}
         if not isinstance(receipt.get("receipt_hash"), str) \
@@ -1584,6 +1598,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 identity_key=_active_key,
                 identity_keys=identity_keys,
                 expected_environment="demo", require_live=True,
+                expected_build_sha=_expected_build_sha,
                 _demo_recursion=True)
             # Demo owed that bears on identity binding
             # propagates; it never vanishes into the real
@@ -1707,6 +1722,30 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         "key_id": manifest.get("key_id")
         if isinstance(manifest.get("key_id"), str)
         and KEY_ID_RE.match(manifest["key_id"]) else None,
+        "build_sha": receipt.get("build_sha")
+        if isinstance(receipt.get("build_sha"), str)
+        and re.match(r"^[0-9a-f]{7,40}\Z",
+                     receipt["build_sha"]) else None,
+        "build_identity_status": (
+            "configured"
+            if isinstance(receipt.get("build_sha"), str)
+            and re.match(r"^[0-9a-f]{7,40}\Z",
+                         receipt["build_sha"])
+            and receipt.get("build_identity_status")
+            == "configured"
+            else "unconfigured"
+            if receipt.get("build_sha") is None
+            and receipt.get("build_identity_status")
+            in (None, "unconfigured")
+            else "invalid"),
+        "expected_build_sha": _expected_build_sha,
+        "build_sha_match": (
+            None if _expected_build_sha is None
+            else isinstance(receipt.get("build_sha"), str)
+            and (receipt["build_sha"].startswith(
+                _expected_build_sha)
+                or _expected_build_sha.startswith(
+                    receipt["build_sha"]))),
         "demo_first": {"required": demo_required,
                        "satisfied": demo_satisfied,
                        "scope": demo_scope,

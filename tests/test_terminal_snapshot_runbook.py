@@ -1104,3 +1104,51 @@ def test_key_rebind_proof_dual_signed_only():
             new_login_hmac="3" * 64, new_server_hmac="4" * 64,
             old_bundle_hash="5" * 64, new_bundle_hash="6" * 64,
             rebound_at="2026-12-27T00:00:00+00:00")
+
+
+def test_expected_build_sha_exact_mismatch_unconfigured():
+    kept = bundle(build_sha="054fe8c7")
+    verdict = verify_bundle(
+        kept, now=NOW, identity_key=KEY,
+        expected_build_sha="054FE8C7DEE3C390D8C388A1FEF5D68A5CF9F2E3")
+    assert verdict["status"] == "complete"
+    assert verdict["build_sha"] == "054fe8c7"
+    assert verdict["build_identity_status"] == "configured"
+    assert verdict["build_sha_match"] is True
+    assert verdict["live_allowed"] is False
+    wrong = verify_bundle(
+        kept, now=NOW, identity_key=KEY,
+        expected_build_sha="deadbeef")
+    assert wrong["status"] == "blocked"
+    assert "build_sha_mismatch" in wrong["blocked_findings"]
+    assert wrong["build_sha_match"] is False
+    unstamped = verify_bundle(
+        bundle(), now=NOW, identity_key=KEY,
+        expected_build_sha="054fe8c7")
+    assert unstamped["status"] == "blocked"
+    assert "build_sha_unconfigured" in \
+        unstamped["blocked_findings"]
+    assert unstamped["build_identity_status"] == "unconfigured"
+
+
+def test_expected_build_sha_garbage_bad_input_never_echoed():
+    secret = "secret-shaped-value!!"
+    with pytest.raises(ValueError) as caught:
+        verify_bundle(bundle(), now=NOW, identity_key=KEY,
+                      expected_build_sha=secret)
+    assert str(caught.value) == "bad_input:expected_build_sha"
+    assert secret not in str(caught.value)
+
+
+def test_cli_expected_build_sha_garbage_usage_no_echo():
+    secret = "secret-shaped-value!!"
+    run = _cli("--bundle", "missing.json",
+               "--expected-build-sha", secret)
+    assert run.returncode == 2
+    assert "bad_input:expected_build_sha" in run.stderr
+    assert secret not in run.stderr + run.stdout
+    book = runbook()
+    assert "--expected-build-sha" in \
+        book["commands"]["verify_demo"]
+    assert "--expected-build-sha" in \
+        book["commands"]["verify_real_after_demo"]

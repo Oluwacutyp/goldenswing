@@ -59,6 +59,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from goldenswing.execution.terminal_evidence import (
     identity_key_map)
+from goldenswing.execution.terminal_snapshot import (
+    validate_build_sha)
 from goldenswing.execution.terminal_snapshot_runbook import (
     SCHEMA as VERDICT_SCHEMA, runbook, verify_bundle)
 
@@ -276,6 +278,11 @@ def main(argv=None) -> int:
     parser.add_argument("--expected-environment", default=None,
                         choices=("demo", "contest", "real"))
     parser.add_argument("--require-live", action="store_true")
+    parser.add_argument(
+        "--expected-build-sha", default=None,
+        help="require receipt build stamp to match this exact "
+             "head (default: GS_BUILD_SHA env); mismatch/"
+             "unconfigured blocks exit 3, garbage usage 2")
     parser.add_argument("--identity-key-env", default=None,
                         help="GS_*_IDENTITY_KEY variable name "
                              "(active generation; a PREV name "
@@ -309,6 +316,7 @@ def main(argv=None) -> int:
             "bundle", "manifest", "receipt", "snapshot",
             "demo_bundle", "demo_manifest", "demo_receipt",
             "demo_proof_hash", "expected_environment",
+            "expected_build_sha",
             "identity_key_env", "prev_identity_key_env",
             "rebind_proof", "allow_demo_identity_change",
             "out") if getattr(args, name)]
@@ -334,6 +342,16 @@ def main(argv=None) -> int:
     if not _PREV_IDENTITY_ENV_RE.match(prev_env) \
             or prev_env == identity_env:
         print("usage: prev_identity_key_env_name_refused",
+              file=sys.stderr)
+        return 2
+    try:
+        expected_build_sha = validate_build_sha(
+            args.expected_build_sha
+            if args.expected_build_sha is not None
+            else os.environ.get("GS_BUILD_SHA") or None,
+            "expected_build_sha")
+    except ValueError:
+        print("usage: bad_input:expected_build_sha",
               file=sys.stderr)
         return 2
     try:
@@ -389,6 +407,7 @@ def main(argv=None) -> int:
             identity_keys=identity_keys,
             expected_environment=args.expected_environment,
             require_live=args.require_live,
+            expected_build_sha=expected_build_sha,
             demo_bundle=demo_bundle,
             demo_proof_hash=args.demo_proof_hash,
             allow_demo_identity_change=
