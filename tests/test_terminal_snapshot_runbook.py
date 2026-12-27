@@ -1147,6 +1147,7 @@ def test_expected_build_sha_exact_mismatch_unconfigured():
     assert verdict["build_identity_status"] == "configured"
     assert verdict["build_sha_match"] is True
     assert verdict["live_allowed"] is False
+    assert verdict["green"] is False
     wrong = verify_bundle(
         kept, now=NOW, identity_key=KEY,
         expected_build_sha="deadbeef" + "0" * 32)
@@ -1164,11 +1165,17 @@ def test_expected_build_sha_exact_mismatch_unconfigured():
 
 def test_expected_build_sha_prefix_never_exact():
     full = "054fe8c7dee3c390d8c388a1fef5d68a5cf9f2e3"
+    legacy = bundle(build_sha=full)
+    legacy["receipt"]["build_sha"] = "054fe8c7"
     short = verify_bundle(
-        bundle(build_sha="054fe8c7"), now=NOW,
+        rehash(legacy), now=NOW,
         identity_key=KEY, expected_build_sha=full)
-    assert short["status"] == "blocked"
+    assert short["status"] != "complete"
+    assert "receipt_build_identity_invalid" in \
+        short["inconsistent_findings"]
     assert "build_sha_mismatch" in short["blocked_findings"]
+    assert short["build_identity_status"] == "invalid"
+    assert short["green"] is False
     assert short["build_sha_match"] is False
     assert short["live_allowed"] is False
     with pytest.raises(ValueError) as caught:

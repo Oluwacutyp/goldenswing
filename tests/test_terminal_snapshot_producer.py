@@ -559,10 +559,15 @@ def test_build_sha_unconfigured_and_mismatch_named():
 
 def test_build_sha_prefix_never_exact():
     full = "164cbedfd3650aed46ef22902d0543bfd6665b8f"
-    short = produce(build_sha="164cbedf")
+    with pytest.raises(ValueError) as caught:
+        produce(build_sha="164cbedf")
+    assert str(caught.value) == "bad_input:build_sha"
+    legacy = produce(build_sha=full)
+    legacy["receipt"]["build_sha"] = "164cbedf"
     pair = verify_pair(
-        short["receipt"], short["manifest"],
+        legacy["receipt"], legacy["manifest"],
         identity_key=KEY, now=NOW, expected_build_sha=full)
+    assert "receipt_build_identity_invalid" in pair["findings"]
     assert "build_sha_mismatch" in pair["findings"]
     exact = produce(build_sha=full)
     pair = verify_pair(
@@ -579,7 +584,7 @@ def test_build_sha_garbage_bad_input_never_echoed():
         produce(build_sha=secret)
     assert str(caught.value) == "bad_input:build_sha"
     assert secret not in str(caught.value)
-    result = produce(build_sha="164cbedf")
+    result = produce(build_sha="164cbedfd3650aed46ef22902d0543bfd6665b8f")
     pair = verify_pair(
         result["receipt"], result["manifest"],
         identity_key=KEY, now=NOW,
@@ -589,7 +594,7 @@ def test_build_sha_garbage_bad_input_never_echoed():
 
 
 def test_build_sha_forged_status_invalid_named():
-    result = produce(build_sha="164cbedf")
+    result = produce(build_sha="164cbedfd3650aed46ef22902d0543bfd6665b8f")
     forged = copy.deepcopy(result["receipt"])
     forged["build_identity_status"] = "unconfigured"
     pair = verify_pair(forged, result["manifest"],

@@ -513,6 +513,7 @@ def runbook() -> dict:
         "a symlink check is applied before open and a narrow "
         "swap race remains -- keep evidence in a private dir",
         "live_allowed": False,
+        "green": False,
         "promotion_authorized": False,
         "sent": False,
         "external_send": False,
@@ -1115,7 +1116,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 (_bsha is None and _bstatus == "unconfigured")
                 or (_bstatus == "configured"
                     and isinstance(_bsha, str)
-                    and re.match(r"^[0-9a-f]{7,40}\Z", _bsha))):
+                    and re.match(r"^[0-9a-f]{40}\Z", _bsha))):
             inconsistent.append(
                 "receipt_build_identity_invalid")
         if _expected_build_sha is not None:
@@ -1968,12 +1969,12 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         and KEY_ID_RE.match(manifest["key_id"]) else None,
         "build_sha": receipt.get("build_sha")
         if isinstance(receipt.get("build_sha"), str)
-        and re.match(r"^[0-9a-f]{7,40}\Z",
+        and re.match(r"^[0-9a-f]{40}\Z",
                      receipt["build_sha"]) else None,
         "build_identity_status": (
             "configured"
             if isinstance(receipt.get("build_sha"), str)
-            and re.match(r"^[0-9a-f]{7,40}\Z",
+            and re.match(r"^[0-9a-f]{40}\Z",
                          receipt["build_sha"])
             and receipt.get("build_identity_status")
             == "configured"
@@ -2009,6 +2010,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         "supported (POSIX); elsewhere (Windows) a pre-open "
         "symlink check applies and a narrow swap race remains",
         "live_allowed": False,
+        "green": False,
         "promotion_authorized": False,
         "sent": False,
         "external_send": False,

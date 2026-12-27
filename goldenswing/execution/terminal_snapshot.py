@@ -85,11 +85,11 @@ _READ_ONLY_CALLS = {"initialize", "shutdown", "terminal_info",
 
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
-_BUILD_SHA_RE = re.compile(r"^[0-9a-f]{7,40}\Z")
+_BUILD_SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 
 
 def validate_build_sha(value, field="build_sha"):
-    """Exact-head build stamp: hex 7-40 or None.
+    """Exact-head build stamp: full-40 hex or None.
 
     Garbage (including secret-shaped values) is
     ``bad_input:<field>`` and the value is never echoed.
