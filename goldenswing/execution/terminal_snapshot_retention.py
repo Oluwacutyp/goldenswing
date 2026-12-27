@@ -231,7 +231,8 @@ def _protections(records, policy, now):
 
 
 def plan_retention(bundles, *, index=None, now=None, policy=None,
-                   identity_key=None, bundle_paths=None,
+                   identity_key=None, identity_keys=None,
+                   rebind_proofs=None, bundle_paths=None,
                    max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
                    allow_demo_identity_change=False) -> dict:
     """Plan retention for a kept archive.  Deletes nothing.
@@ -276,11 +277,13 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
         and len(bundle_paths) == len(bundles) else None
     audit = audit_archive(
         bundles, index=index, now=now,
-        identity_key=identity_key, bundle_paths=bundle_paths,
+        identity_key=identity_key, identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs, bundle_paths=bundle_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)
     records = _verify_all(
-        bundles, identity_key=identity_key, audit_now=now,
+        bundles, identity_key=identity_key,
+        identity_keys=identity_keys, audit_now=now,
         bundle_paths=record_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)
@@ -360,6 +363,8 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
     remaining_bundles = [r["bundle"] for r in remaining_records]
     simulated = audit_archive(
         remaining_bundles, now=now, identity_key=identity_key,
+        identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs,
         bundle_paths=[r.get("bundle_path")
                       for r in remaining_records]
         if record_paths is not None else None,
@@ -509,6 +514,7 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
 
 def verify_retention_plan(plan, bundles, *, index=None, now=None,
                           policy=None, identity_key=None,
+                          identity_keys=None, rebind_proofs=None,
                           bundle_paths=None,
                           max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
                           allow_demo_identity_change=False) -> dict:
@@ -576,6 +582,8 @@ def verify_retention_plan(plan, bundles, *, index=None, now=None,
                 policy=policy if policy is not None
                 else plan.get("policy"),
                 identity_key=identity_key,
+                identity_keys=identity_keys,
+                rebind_proofs=rebind_proofs,
                 bundle_paths=bundle_paths,
                 max_demo_age_seconds=max_demo_age_seconds,
                 allow_demo_identity_change=

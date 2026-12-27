@@ -530,6 +530,8 @@ def monitor_continuity(bundles, *, index=None,
                     before_index=before_index,
                     current_index=effective_audit_index, now=now,
                     identity_key=identity_key,
+                    identity_keys=identity_keys,
+                    rebind_proofs=rebind_proofs,
                     before_bundle_paths=before_bundle_paths,
                     current_bundle_paths=audit_time_paths
                     if bundle_paths is not None else None)
@@ -555,6 +557,8 @@ def monitor_continuity(bundles, *, index=None,
             verdict = verify_retention_plan(
                 plan, before_bundles, index=before_index, now=now,
                 identity_key=identity_key,
+                identity_keys=identity_keys,
+                rebind_proofs=rebind_proofs,
                 bundle_paths=before_bundle_paths)
             recompute_status = f"plan_verified_{verdict['status']}"
             for finding in verdict["inconsistent_findings"]:

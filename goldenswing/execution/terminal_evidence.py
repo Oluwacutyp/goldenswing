@@ -94,11 +94,16 @@ _TOP_KEYS = {"schema", "proof_level", "source", "captured_at",
              "positions_count", "orders_count", "positions_hash",
              "orders_hash", "findings", "live_allowed",
              "promotion_authorized", "producer_receipt_hash",
-             "key_id", "manifest_hash"}
+             "key_id", "identity_binding_hmac",
+             "manifest_hash"}
 # Legacy manifests (pre-key_id) verify as unknown
 # generation: consistency proof loses/gains nothing, and
 # stripping the label only demotes a bundle to legacy.
-_LEGACY_TOP_KEYS = _TOP_KEYS - {"key_id"}
+_LEGACY_TOP_KEYS = _TOP_KEYS - {"key_id",
+                                "identity_binding_hmac"}
+# Intermediate legacy: key_id labelled, pre-binding.
+_LEGACY_BINDING_TOP_KEYS = _TOP_KEYS - {
+    "identity_binding_hmac"}
 KEY_ID_RE = re.compile(r"^gsik1-[0-9a-f]{16}\Z")
 _HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
 # Declared build findings that explain an unbound identity at verify
@@ -348,6 +353,34 @@ def _identity_hmac(key_bytes, label, value):
         return None
     return hmac.new(key_bytes, f"{label}:{value}".encode(),
                     hashlib.sha256).hexdigest()
+
+
+def identity_binding_hmac(key_bytes, *, environment, symbol,
+                          login_hmac, server_hmac, key_id,
+                          currency=None, terminal_build=None):
+    """Bind identity HMACs to this bundle's context.
+
+    login/server HMACs alone are context-free: a demo
+    identity block transplanted into a real manifest (or
+    another symbol/capture) rehashes clean. This HMAC
+    ties them to environment+symbol+currency+build+
+    generation under the identity key, so a
+    transplant without the key fails by name. Legacy
+    manifests without it dual-accept as unbound/owed.
+    """
+    if key_bytes is None:
+        return None
+    body = {
+        "environment": environment, "symbol": symbol,
+        "login_hmac": login_hmac,
+        "server_hmac": server_hmac, "key_id": key_id,
+        "currency": currency,
+        "terminal_build": terminal_build}
+    return hmac.new(
+        key_bytes,
+        b"gs-identity-binding-v1:"
+        + _canonical(body).encode(),
+        hashlib.sha256).hexdigest()
 
 
 def _num(value):
@@ -750,6 +783,19 @@ def build_manifest(snapshot, *, now=None, identity_key=None,
         # whenever the key is valid (even if login/server
         # missing), None iff the key itself was refused.
         "key_id": identity_key_id(key_bytes),
+        "identity_binding_hmac": identity_binding_hmac(
+            key_bytes, environment=environment,
+            symbol=symbol_name if isinstance(symbol_name, str)
+            and symbol_name.strip() and len(symbol_name) <= 32
+            and symbol_name.isprintable() else None,
+            login_hmac=_identity_hmac(key_bytes, "login", login)
+            if login is not None else None,
+            server_hmac=_identity_hmac(
+                key_bytes, "server", server) if server else None,
+            key_id=identity_key_id(key_bytes),
+            currency=currency,
+            terminal_build=build
+            if _int(build) is not None else None),
     }
     body["manifest_hash"] = _hash(body)
     return body
@@ -788,13 +834,19 @@ def verify_manifest(manifest, *, now=None) -> dict:
         raise ValueError("now must be timezone-aware")
     findings: list[str] = []       # structural, never coverable
     field: list[str] = []          # re-derived field problems
-    if set(manifest) not in (_TOP_KEYS, _LEGACY_TOP_KEYS):
+    if set(manifest) not in (_TOP_KEYS, _LEGACY_TOP_KEYS,
+                             _LEGACY_BINDING_TOP_KEYS):
         findings.append("manifest_keys_mismatch")
     key_id = manifest.get("key_id")
     if key_id is not None and not (
             isinstance(key_id, str)
             and KEY_ID_RE.match(key_id)):
         field.append("identity_key_id_malformed")
+    _binding = manifest.get("identity_binding_hmac")
+    if _binding is not None and not (
+            isinstance(_binding, str)
+            and _HEX64.match(_binding)):
+        field.append("identity_binding_hmac_malformed")
     if manifest.get("schema") != SCHEMA:
         findings.append("schema_mismatch")
     if manifest.get("promotion_authorized") is not False:

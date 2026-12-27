@@ -614,7 +614,8 @@ def test_key_id_labels_rotation_and_legacy():
     # Legacy unlabelled manifest verifies as unknown
     # generation (consistency only, nothing gained).
     legacy = {k: v for k, v in manifest.items()
-              if k != "key_id"}
+              if k not in ("key_id",
+                           "identity_binding_hmac")}
     legacy["manifest_hash"] = _hash(
         {k: v for k, v in legacy.items()
          if k != "manifest_hash"})

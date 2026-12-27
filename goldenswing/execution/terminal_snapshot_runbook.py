@@ -62,7 +62,8 @@ from datetime import datetime, timedelta, timezone
 
 from goldenswing.execution.terminal_evidence import (
     KEY_ID_RE, MAX_AGE_SECONDS, build_manifest,
-    identity_key_bytes, identity_key_id, verify_manifest)
+    identity_binding_hmac, identity_key_bytes,
+    identity_key_id, verify_manifest)
 from goldenswing.execution.terminal_snapshot import (
     MAX_BOOK_ROWS, MAX_OFFSET_SECONDS, SCHEMA as RECEIPT_SCHEMA,
     receipt_binding_version_ok)
@@ -801,6 +802,44 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     inconsistent.append(
                         "receipt_binding_mismatch:"
                         "receipt_binding_hmac")
+        # Identity transplant guard: identity HMACs are
+        # bound to environment/symbol/source/capture/
+        # receipt/generation. Legacy unbound manifests
+        # dual-accept owed; a present binding that does
+        # not recompute is inconsistent (transplant).
+        _claimed_binding = manifest.get(
+            "identity_binding_hmac")
+        if _claimed_binding is None:
+            owed.append("identity_binding_unbound_legacy")
+        elif identity_key is None:
+            owed.append(
+                "identity_binding_hmac_unverified")
+        else:
+            _bk, _bf = identity_key_bytes(identity_key)
+            if _bf is None and not (
+                    manifest.get("key_id") is not None
+                    and manifest.get("key_id")
+                    != identity_key_id(_bk)):
+                _terminal = manifest.get("terminal") \
+                    if isinstance(manifest.get("terminal"),
+                                  dict) else {}
+                _expected_binding = identity_binding_hmac(
+                    _bk, environment=environment,
+                    symbol=manifest_symbol,
+                    login_hmac=account.get("login_hmac"),
+                    server_hmac=_terminal.get("server_hmac"),
+                    key_id=manifest.get("key_id"),
+                    currency=account.get("currency"),
+                    terminal_build=_terminal.get("build"))
+                if not isinstance(_claimed_binding, str) \
+                        or not _HEX64.match(
+                            _claimed_binding) \
+                        or not hmac.compare_digest(
+                            _claimed_binding,
+                            _expected_binding or ""):
+                    inconsistent.append(
+                        "identity_binding_mismatch:"
+                        "identity_binding_hmac")
         for flag in sorted(_INVARIANT_KEYS & set(receipt)):
             if receipt[flag] is not False:
                 inconsistent.append(f"receipt_{flag}_claimed")
@@ -1041,6 +1080,13 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
             elif rebuilt != manifest:
                 differing = [k for k in set(rebuilt) | set(manifest)
                              if rebuilt.get(k) != manifest.get(k)]
+                if manifest.get("identity_binding_hmac") is None:
+                    # Legacy pre-binding manifest: rebuilt
+                    # adds the binding; absence is owed
+                    # legacy above, never recompute tamper.
+                    differing = [k for k in differing if k not in
+                                 ("identity_binding_hmac",
+                                  "manifest_hash")]
                 _manifest_label = manifest.get("key_id")
                 _gen_mismatch = _manifest_label is not None \
                     and isinstance(_manifest_label, str) \

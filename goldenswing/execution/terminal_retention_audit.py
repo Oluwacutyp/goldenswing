@@ -144,11 +144,13 @@ def _expanded(counter):
 
 
 def _bundle_hashes(bundles, *, identity_key, audit_now,
+                   identity_keys=None,
                    bundle_paths=None,
                    max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
                    allow_demo_identity_change=False):
     records = _verify_all(
-        bundles, identity_key=identity_key, audit_now=audit_now,
+        bundles, identity_key=identity_key,
+        identity_keys=identity_keys, audit_now=audit_now,
         bundle_paths=bundle_paths if isinstance(
             bundle_paths, (list, tuple))
         and len(bundle_paths) == len(bundles) else None,
@@ -198,7 +200,8 @@ def _plan_claim_findings(plan):
 def audit_retention(plan, before_bundles, current_bundles, *,
                     before_index=None, current_index=None,
                     now=None, policy=None,
-                    identity_key=None, before_bundle_paths=None,
+                    identity_key=None, identity_keys=None,
+                    rebind_proofs=None, before_bundle_paths=None,
                     current_bundle_paths=None,
                     max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
                     allow_demo_identity_change=False) -> dict:
@@ -276,6 +279,8 @@ def audit_retention(plan, before_bundles, current_bundles, *,
         plan_verify = verify_retention_plan(
             plan, before_bundles, index=before_index, now=now,
             policy=policy, identity_key=identity_key,
+            identity_keys=identity_keys,
+            rebind_proofs=rebind_proofs,
             bundle_paths=before_bundle_paths,
             max_demo_age_seconds=max_demo_age_seconds,
             allow_demo_identity_change=
@@ -291,6 +296,8 @@ def audit_retention(plan, before_bundles, current_bundles, *,
                 policy=policy if policy is not None
                 else plan.get("policy"),
                 identity_key=identity_key,
+                identity_keys=identity_keys,
+                rebind_proofs=rebind_proofs,
                 bundle_paths=before_bundle_paths,
                 max_demo_age_seconds=max_demo_age_seconds,
                 allow_demo_identity_change=
@@ -350,12 +357,14 @@ def audit_retention(plan, before_bundles, current_bundles, *,
 
     # Observed sets: multiset difference by bundle hash.
     _, before_hashes = _bundle_hashes(
-        before_bundles, identity_key=identity_key, audit_now=now,
+        before_bundles, identity_key=identity_key,
+        identity_keys=identity_keys, audit_now=now,
         bundle_paths=before_bundle_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)
     current_records, current_hashes = _bundle_hashes(
-        current_bundles, identity_key=identity_key, audit_now=now,
+        current_bundles, identity_key=identity_key,
+        identity_keys=identity_keys, audit_now=now,
         bundle_paths=current_bundle_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)
@@ -450,7 +459,8 @@ def audit_retention(plan, before_bundles, current_bundles, *,
     # Remaining set re-audited; index rebuild verified.
     current_audit = audit_archive(
         current_bundles, index=current_index, now=now,
-        identity_key=identity_key,
+        identity_key=identity_key, identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs,
         bundle_paths=current_bundle_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)
@@ -647,7 +657,8 @@ def verify_retention_audit(receipt, plan, before_bundles,
                            current_bundles, *,
                            before_index=None, current_index=None,
                            now=None, policy=None,
-                           identity_key=None,
+                           identity_key=None, identity_keys=None,
+                           rebind_proofs=None,
                            before_bundle_paths=None,
                            current_bundle_paths=None,
                            max_demo_age_seconds=
@@ -720,6 +731,8 @@ def verify_retention_audit(receipt, plan, before_bundles,
                 before_index=before_index,
                 current_index=current_index, now=audited_at,
                 policy=policy, identity_key=identity_key,
+                identity_keys=identity_keys,
+                rebind_proofs=rebind_proofs,
                 before_bundle_paths=before_bundle_paths,
                 current_bundle_paths=current_bundle_paths,
                 max_demo_age_seconds=max_demo_age_seconds,

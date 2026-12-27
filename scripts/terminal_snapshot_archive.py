@@ -63,6 +63,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from goldenswing.execution.terminal_evidence import (
+    identity_key_map)
 from goldenswing.execution.terminal_snapshot_archive import (
     MAX_ARCHIVE_BUNDLES, MAX_DEMO_AGE_SECONDS, MAX_POLICY_SECONDS,
     audit_archive, build_archive_index)
@@ -433,6 +435,12 @@ def main(argv=None) -> int:
                         "expiry binding still enforced")
     parser.add_argument("--identity-key-env",
                         default="GS_TERMINAL_IDENTITY_KEY")
+    parser.add_argument("--rebind-proof", action="append",
+                        default=[], metavar="PATH",
+                        help="dual-signed key rebind proof JSON "
+                             "(repeatable)")
+    parser.add_argument("--prev-identity-key-env",
+                        default="GS_TERMINAL_PREV_IDENTITY_KEY")
     parser.add_argument("--out", default=None,
                         help="output JSON path; must not exist "
                         "or resolve to an input (default stdout)")
@@ -441,6 +449,20 @@ def main(argv=None) -> int:
         print("usage: --build-index cannot combine with --index",
               file=sys.stderr)
         return 2
+    rebind_proofs = []
+    for _proof_path in getattr(args, "rebind_proof", []) or []:
+        try:
+            _proof = _read_json(_proof_path)
+        except Exception as exc:
+            print(f"usage: rebind_proof_unreadable:{exc}",
+                  file=sys.stderr)
+            return 2
+        if not isinstance(_proof, dict):
+            print("usage: rebind_proof_not_object",
+                  file=sys.stderr)
+            return 2
+        rebind_proofs.append(_proof)
+    rebind_proofs = rebind_proofs or None
     if args.build_index:
         audit_only = [
             name for name, present in (
@@ -495,10 +517,21 @@ def main(argv=None) -> int:
           f"external={external}", file=sys.stderr)
 
     identity_key = os.environ.get(args.identity_key_env) or None
+    _prev_key = os.environ.get(
+        getattr(args, "prev_identity_key_env", "") or "") or None
+    identity_keys = None
+    if identity_key and _prev_key:
+        try:
+            identity_keys = identity_key_map(
+                identity_key, _prev_key)
+        except ValueError as exc:
+            print(f"usage: {exc}", file=sys.stderr)
+            return 2
     if args.build_index:
         try:
             built = build_archive_index(
                 bundles, identity_key=identity_key,
+                identity_keys=identity_keys,
                 bundle_paths=labels,
                 max_demo_age_seconds=args.max_demo_age_seconds,
                 allow_demo_identity_change=
@@ -523,6 +556,13 @@ def main(argv=None) -> int:
               f"live_demo={has_live_demo} "
               f"head={built['head_entry_hash']}",
               file=sys.stderr)
+        if not identity_key and not identity_keys and any(
+                e.get("login_hmac") or e.get("server_hmac")
+                or e.get("key_id") for e in built["entries"]):
+            print("blocked: archive_identity_key_required "
+                  "(keyless index build never blesses "
+                  "identity-bearing bundles)", file=sys.stderr)
+            return 3
         if not has_live_demo and not args.allow_rehearsal_only:
             print("blocked: live_demo_required_missing "
                   "(rehearsal-only index; pass "
@@ -534,6 +574,8 @@ def main(argv=None) -> int:
 
     verdict = audit_archive(
         bundles, index=index, identity_key=identity_key,
+        identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs,
         expected_symbol=args.expected_symbol,
         max_gap_seconds=args.max_gap_seconds,
         max_retention_seconds=args.max_retention_seconds,

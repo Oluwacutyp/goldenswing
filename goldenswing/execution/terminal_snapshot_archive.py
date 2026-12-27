@@ -802,6 +802,15 @@ def audit_archive(bundles, *, index=None, now=None,
         if isinstance(path, str) and path.startswith("external:"):
             notes.append(
                 f"explicit_bundle_outside_archive:{path}")
+    # Keyless archive audit is never complete when bundles
+    # carry identity HMACs: receipt/identity/binding HMACs
+    # are unverified, so a rehashed forgery would read
+    # complete. Blocked by name, owed the key.
+    if identity_key is None and not identity_keys and any(
+            r.get("login_hmac") or r.get("server_hmac")
+            or r.get("key_id") for r in records):
+        blocked.append("archive_identity_key_required")
+        owed.append("identity_key_owed")
     input_times = [r["captured"] for r in
                    sorted(records, key=lambda r: r["position"])
                    if r["captured"] is not None]

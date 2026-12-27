@@ -270,7 +270,8 @@ def score_terminal_health(bundles, *, index=None,
                           continuity_receipt=None,
                           archive_verdict=None,
                           now=None, policy=None,
-                          identity_key=None, bundle_paths=None,
+                          identity_key=None, identity_keys=None,
+                          rebind_proofs=None, bundle_paths=None,
                           before_bundle_paths=None) -> dict:
     """Grade terminal evidence health at one instant.
 
@@ -302,11 +303,15 @@ def score_terminal_health(bundles, *, index=None,
         before_bundles=before_bundles, before_index=before_index,
         audit_index=audit_index, now=now,
         policy=continuity_policy, identity_key=identity_key,
+        identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs,
         bundle_paths=bundle_paths,
         before_bundle_paths=before_bundle_paths)
     archive = audit_archive(
         bundles if isinstance(bundles, (list, tuple)) else [],
         index=index, now=now, identity_key=identity_key,
+        identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs,
         expected_symbol=policy["expected_symbol"],
         require_index=policy["require_index"],
         require_live_demo=policy["require_live_demo"],
@@ -832,7 +837,8 @@ def verify_terminal_health(receipt, bundles, *, index=None,
                            continuity_receipt=None,
                            archive_verdict=None,
                            now=None, policy=None,
-                           identity_key=None, bundle_paths=None,
+                           identity_key=None, identity_keys=None,
+                          rebind_proofs=None, bundle_paths=None,
                            before_bundle_paths=None) -> dict:
     """Recompute a health receipt; compare exact, never upgrade.
 
@@ -932,6 +938,8 @@ def verify_terminal_health(receipt, bundles, *, index=None,
                 policy=policy if policy is not None
                 else receipt.get("policy"),
                 identity_key=identity_key,
+                identity_keys=identity_keys,
+                rebind_proofs=rebind_proofs,
                 bundle_paths=bundle_paths,
                 before_bundle_paths=before_bundle_paths)
         except (ValueError, OverflowError, RecursionError,

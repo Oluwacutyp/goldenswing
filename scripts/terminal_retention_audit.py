@@ -43,6 +43,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from goldenswing.execution.terminal_evidence import (
+    identity_key_map)
 from goldenswing.execution.terminal_retention_audit import (
     SCHEMA, VERIFY_SCHEMA, audit_retention,
     verify_retention_audit)
@@ -398,6 +400,14 @@ def _add_common(parser):
                         default="GS_TERMINAL_IDENTITY_KEY",
                         help="env var holding the identity key "
                              "(>= 32 bytes)")
+    parser.add_argument("--rebind-proof", action="append",
+                        default=[], metavar="PATH",
+                        help="dual-signed key rebind proof JSON "
+                             "(repeatable)")
+    parser.add_argument("--prev-identity-key-env",
+                        default="GS_TERMINAL_PREV_IDENTITY_KEY",
+                        help="env var holding retired identity "
+                             "key (verify-old only)")
     parser.add_argument("--out", default=None,
                         help="output JSON path (default stdout)")
 
@@ -457,6 +467,30 @@ def main(argv=None) -> int:
         return 2
 
     identity_key = os.environ.get(args.identity_key_env) or None
+    _prev_key = os.environ.get(
+        getattr(args, "prev_identity_key_env", "") or "") or None
+    identity_keys = None
+    if identity_key and _prev_key:
+        try:
+            identity_keys = identity_key_map(
+                identity_key, _prev_key)
+        except ValueError as exc:
+            print(f"usage: {exc}", file=sys.stderr)
+            return 2
+    rebind_proofs = []
+    for _proof_path in getattr(args, "rebind_proof", []) or []:
+        try:
+            _proof = _read_json(_proof_path)
+        except Exception as exc:
+            print(f"usage: rebind_proof_unreadable:{exc}",
+                  file=sys.stderr)
+            return 2
+        if not isinstance(_proof, dict):
+            print("usage: rebind_proof_not_object",
+                  file=sys.stderr)
+            return 2
+        rebind_proofs.append(_proof)
+    rebind_proofs = rebind_proofs or None
     try:
         if args.mode == "audit":
             result = audit_retention(
@@ -464,6 +498,8 @@ def main(argv=None) -> int:
                 current_index=current_index,
                 policy=_policy_from_args(args),
                 identity_key=identity_key,
+                identity_keys=identity_keys,
+                rebind_proofs=rebind_proofs,
                 before_bundle_paths=before_labels,
                 current_bundle_paths=current_labels,
                 max_demo_age_seconds=(
@@ -479,6 +515,8 @@ def main(argv=None) -> int:
                 current_index=current_index,
                 policy=_policy_from_args(args),
                 identity_key=identity_key,
+                identity_keys=identity_keys,
+                rebind_proofs=rebind_proofs,
                 before_bundle_paths=before_labels,
                 current_bundle_paths=current_labels,
                 max_demo_age_seconds=(
