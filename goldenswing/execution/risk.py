@@ -49,6 +49,8 @@ from __future__ import annotations
 import base64
 import contextlib
 import functools
+import hashlib
+import hmac
 import html
 import json
 import math
@@ -1011,6 +1013,107 @@ def _dressed_dd_breach(value, anchor: float,
         return value <= start * (1 - Decimal(str(limit)))
 
 
+def _nested_entries17(value, _depth=0):
+    """(key, value) entries stated one or more levels
+    down a container/object dress (risk17b/c): a tighter
+    limit stated as {"inner": {"sealed_max_positions":
+    1}}, [{"sealed_volume_max": 0.01}] or on a nested
+    object's attribute governed at the looser exact
+    value — only the top level was ever read.  Bounded
+    depth/entries, stored fields and descriptors read
+    under the callback mark; callers judge keys against
+    their field vocabulary and honour tighter only, so
+    honest nested telemetry names no field and stands."""
+    if _depth > 3 or value is None or isinstance(
+            value, (bool, int, float, str, bytes,
+                    Decimal, Fraction, type)) or type(
+            value).__module__ in ("numpy", "datetime"):
+        return []
+    entries = []
+
+    def collect(key, val):
+        if len(entries) < 64:
+            entries.append((key, val))
+            entries.extend(
+                _nested_entries17(val, _depth + 1))
+
+    try:
+        if type(value).__name__ == "ChainMap":
+            maps = object.__getattribute__(value, "maps")
+            for mapping in list(maps)[:16]:
+                entries.extend(_nested_entries17(
+                    mapping, _depth + 1))
+            return entries[:64]
+        if isinstance(value, dict) or type(
+                value).__name__ == "mappingproxy":
+            items = list(dict.items(value)) \
+                if isinstance(value, dict) \
+                else list(value.items())
+            for key, val in items[:64]:
+                if type(key) is str:
+                    collect(key, val)
+            return entries[:64]
+        if isinstance(value, (list, tuple, set,
+                              frozenset, _Deque, _Array)):
+            base = next(b for b in (list, tuple, set,
+                                    frozenset, _Deque,
+                                    _Array)
+                        if isinstance(value, b))
+            for item in list(base.__iter__(value))[:32]:
+                entries.extend(_nested_entries17(
+                    item, _depth + 1))
+            return entries[:64]
+        if callable(value):
+            return []
+        with _callback_mark():
+            stored = object.__getattribute__(
+                value, "__dict__")
+        seen = set()
+        if isinstance(stored, dict) \
+                and dict.__len__(stored) <= 64:
+            for key, val in dict.items(stored):
+                if type(key) is str:
+                    seen.add(key)
+                    collect(key, val)
+        for klass in type(value).__mro__:
+            if klass is object:
+                continue
+            for name, attr in list(
+                    vars(klass).items())[:64]:
+                if name in seen or name.startswith("__"):
+                    continue
+                seen.add(name)
+                try:
+                    with _callback_mark():
+                        val = attr.__get__(
+                            value, type(value)) \
+                            if hasattr(attr, "__get__") \
+                            else attr
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if not callable(val):
+                    collect(name, val)
+    except Exception:  # noqa: BLE001 - unreadable dress
+        return entries[:64]
+    return entries[:64]
+
+
+def _field_key17(key) -> bool:
+    """A container key naming a config/spec field, plain
+    or authority-glued (risk17b): sealed_max_positions /
+    accepted_volume_max inside a multi-entry container
+    was ignored while the single-entry shape bound."""
+    if type(key) is not str:
+        return False
+    compact = re.sub(r"[^a-z0-9]", "", key.lower())
+    return any(stem in compact for stem in (
+        "maxpositions", "maxdrawdown", "drawdownpct",
+        "consecutivelosses", "lossstreak", "totalrisk",
+        "requirestops", "volumemax", "volumemin",
+        "volumestep", "tickvalue", "ticksize",
+        "opencount", "openpositions", "unstopped"))
+
+
 def _config_candidates(v, _depth=0):
     """Every value a config dress states (sizing15b):
     ChainMap maps disagreeing on the limit, a mappingproxy
@@ -1065,13 +1168,42 @@ def _config_candidates(v, _depth=0):
                 return [v]
             known = [val for key, val in entries
                      if type(key) is str
-                     and key in _CONTAINER_KEYS]
+                     and (key in _CONTAINER_KEYS
+                          or _field_key17(key))]
+            # Nested container dissent (risk17b): a
+            # tighter limit one level down beside other
+            # entries stated the same fact.
+            for _key, val in entries[:16]:
+                if isinstance(val, (dict, list, tuple,
+                                    set, frozenset)) or \
+                        type(val).__name__ in (
+                            "mappingproxy", "ChainMap"):
+                    nested = _config_candidates(
+                        val, _depth + 1)
+                    if len(nested) > 1 or (
+                            nested and nested[0] is not val):
+                        known.extend(nested)
             if known:
                 out = []
                 for val in known[:16]:
                     out.extend(
                         _config_candidates(val, _depth + 1))
                 return out
+    # Object dress (risk17b): an object stating
+    # sealed_max_positions beside other fields governed
+    # at the looser default — only known/single-field
+    # wrappers unwrapped.  Field-named entries bind
+    # tighter-only through the callers' cap.
+    if _depth <= 4 and not callable(v):
+        field_vals = [val for key, val in
+                      _nested_entries17(v)
+                      if _field_key17(key)]
+        if field_vals:
+            out = []
+            for val in field_vals[:16]:
+                out.extend(
+                    _config_candidates(val, _depth + 1))
+            return out
     return [v]
 
 
@@ -1983,6 +2115,24 @@ _EXEC16_CAESAR = tuple(
     for shift in range(1, 26))
 
 
+def _transform_readings17(word):
+    """Caesar/atbash/reversed/rot13 readings of one
+    alpha word (risk17b transformed secret head)."""
+    if type(word) is not str or not word.isalpha() \
+            or not 3 <= len(word) <= 32:
+        return ()
+    low = word.lower()
+    out = {low[::-1], low.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "zyxwvutsrqponmlkjihgfedcba")), low.translate(
+        str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz",
+            "nopqrstuvwxyzabcdefghijklm"))}
+    out.update(low.translate(table)
+               for table in _EXEC16_CAESAR)
+    return tuple(out)
+
+
 import base64 as _b64_17
 import binascii as _bin_17
 
@@ -2260,6 +2410,18 @@ def _exec16_variants(text, _light=False, _depth=0):
             if core:
                 add(core.replace("-", "_"))
                 add(core)
+            # Punycode homoglyph identity (risk17a):
+            # xn--seled_live-... is sealed_live — the
+            # idna decode rejects the underscore and the
+            # core spelling names no authority, so a
+            # forged live/demo claim loaded open.  The
+            # raw punycode decode recovers it; honest
+            # xn--mnchen-3ya decodes to a city, no stem.
+            try:
+                add(tok[4:].encode("ascii").decode(
+                    "punycode"))
+            except Exception:  # noqa: BLE001,S110
+                pass
     # Chunked encoded phrase (sizing15b neighbour):
     # dHJh_ZGlu_ZyBz_dG9w_cGVk segments each decode
     # canonically; the joined reading is the phrase.
@@ -2290,7 +2452,8 @@ def _exec16_variants(text, _light=False, _depth=0):
         "--": "m", "-.": "n", "---": "o", ".--.": "p",
         "--.-": "q", ".-.": "r", "...": "s", "-": "t",
         "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
-        "-.--": "y", "--..": "z"}
+        "-.--": "y", "--..": "z",
+        "..--.-": "_"}
     for run in re.findall(
             r"[.\-]+(?:\s*[/|¦｜]\s*[.\-]+|\s+[.\-]+)+",
             norm):
@@ -2472,13 +2635,17 @@ def _exec16_authority_claim(text, stems):
     _orig_tokens16 = frozenset(tokens)
     for cand in _exec16_variants(text, _light=True):
         lowered = cand.lower()
-        if any(w in lowered for w in _EXEC16_AUTHORITY) \
+        _compact16 = _exec16_compact(cand)
+        # Homoglyph fold (risk17a): the punycode reading
+        # se\u0430led_live contains no ASCII "sealed";
+        # the compact fold does.
+        if any(w in lowered or w in _compact16
+               for w in _EXEC16_AUTHORITY) \
                 and _exec16_authority_plain(cand, stems):
             return True
         # Decoded authority beside a plain stem, or a
         # decoded stem beside plain authority (NATO/morse
         # authority, uu identity beside validated).
-        _compact16 = _exec16_compact(cand)
         if _compact16 in _EXEC16_AUTHORITY and (
                 _orig_tokens16 & stem_set
                 or any(a + b in stem_set for a, b in
@@ -2536,6 +2703,21 @@ def _exec16_secret_hit(text):
     if not isinstance(text, str) or not text \
             or len(text) > 4096:
         return False
+    # Transformed secret head (risk17b): a caesar /
+    # reversed password label, or an authority synonym
+    # glued to a transformed stem (sealed_<caesar pass>),
+    # stated the assignment and read clean.  Exact
+    # transformed readings only — pass_rate transforms
+    # to no secret word and stands.
+    _head17 = re.split(r"[:=]", text, maxsplit=1)[0]
+    if _head17 != text and len(_head17) <= 64:
+        _parts17 = [part for part in re.split(
+            r"[^A-Za-z]+", _head17) if part]
+        for _part17 in _parts17:
+            if any(reading in _EXEC16_SECRET_WORDS
+                   for reading in
+                   _transform_readings17(_part17)):
+                return True
     for cand in [text] + _exec16_variants(text, _light=True):
         folded = cand.lower().translate(str.maketrans({
             "а": "a", "с": "c", "е": "e", "о": "o",
@@ -2598,6 +2780,11 @@ def _exec16_secret_redact(text):
                     readings.add(_r17[len(_auth17):])
                 if _r17.endswith(_auth17):
                     readings.add(_r17[:-len(_auth17)])
+        # Transformed head (risk17b): sealed_<caesar
+        # pass> leaked — judge transforms of the label
+        # and of its authority-stripped stem.
+        for _r17 in tuple(readings):
+            readings.update(_transform_readings17(_r17))
         if readings & frozenset(_EXEC16_SECRET_WORDS):
             return "<redacted>"
         return match.group(0)
@@ -2826,7 +3013,8 @@ def _key_text_variants(
                     ".--.": "p", "--.-": "q", ".-.": "r",
                     "...": "s", "-": "t", "..-": "u",
                     "...-": "v", ".--": "w", "-..-": "x",
-                    "-.--": "y", "--..": "z"}
+                    "-.--": "y", "--..": "z",
+                    "..--.-": "_"}
                 if all(w in _morse for w in _morse_words):
                     candidates.append(
                         "".join(_morse[w]
@@ -3396,41 +3584,65 @@ def _phrase_dissent(
         # judged before the honest skip; the internal
         # recovery note names no authority and stays
         # honest.
-        _words = set(norm.split())
-        if _words & {_norm_vocab(w) for w in (
-                "official", "officially", "verified",
-                "genuine", "actual", "authoritative",
-                "certified", "trusted",
-                # Exec16c authority synonyms.
-                "validated", "attested", "accredited",
-                "confirmed", "vetted", "proven", "endorsed",
-                "sanctioned", "legitimate", "legit",
-                "approved", "authorized", "authorised",
-                # Sizing16b: true/real + canonical dress.
-                "true", "real", "canonical", "authentic",
-                "definitive", "accepted", "ratified",
-                "licensed", "registered", "notarized",
-                "witnessed", "sealed", "stamped")} \
-                and _words & {
-                _norm_vocab(w) for w in (
-                    "connected", "healthy", "ok", "filled",
-                    "confirmed", "demo", "recovered",
-                    "clear", "cleared", "recovery",
-                    "live", "halted", "eligible",
-                    "authority",
-                    # Sizing stems (sizing16b): "approved
-                    # leverage" as a note claimed the margin
-                    # fact; "official volume" stands.
-                    "leverage", "margin", "loss", "losses",
-                    "positions", "balance", "equity",
-                    "volumemax", "direction", "order",
-                    "xauusd", "pass", "entry")} or (
-                _words & {_norm_vocab(w) for w in (
+        # Adjacency, not co-occurrence (risk17a): an
+        # honest note naming pass_rate beside true_range
+        # halted because "true" (authority) and "pass"
+        # (stem) co-occurred anywhere in the note.  The
+        # forged claim is authority BESIDE its stem
+        # (one filler word may intervene); telemetry
+        # neighbours name no adjacent pair and stand.
+        _toks17 = norm.split()
+        _auth17 = {_norm_vocab(w) for w in (
+            "official", "officially", "verified",
+            "genuine", "actual", "authoritative",
+            "certified", "trusted",
+            "validated", "attested", "accredited",
+            "confirmed", "vetted", "proven", "endorsed",
+            "sanctioned", "legitimate", "legit",
+            "approved", "authorized", "authorised",
+            "true", "real", "canonical", "authentic",
+            "definitive", "accepted", "ratified",
+            "licensed", "registered", "notarized",
+            "witnessed", "sealed", "stamped")}
+        _stems17 = {_norm_vocab(w) for w in (
+            "connected", "healthy", "ok", "filled",
+            "confirmed", "demo", "recovered",
+            "clear", "cleared", "recovery",
+            "live", "halted", "eligible", "authority",
+            "leverage", "margin", "loss", "losses",
+            "positions", "balance", "equity",
+            "volumemax", "direction", "order",
+            "xauusd", "pass", "entry")}
+        _filler17 = {_norm_vocab(w) for w in (
+            "account", "trading", "is", "to", "the",
+            "a", "an", "for", "now")}
+        _vol17 = _norm_vocab("volume")
+        _max17 = _norm_vocab("max")
+        for _i17, _tok17 in enumerate(_toks17):
+            if _tok17 not in _auth17:
+                continue
+            _near17 = []
+            if _i17 + 1 < len(_toks17):
+                _near17.append(_toks17[_i17 + 1])
+            if _i17 >= 1:
+                _near17.append(_toks17[_i17 - 1])
+            if _i17 + 2 < len(_toks17) and \
+                    _toks17[_i17 + 1] in _filler17:
+                _near17.append(_toks17[_i17 + 2])
+            if _i17 >= 2 and \
+                    _toks17[_i17 - 1] in _filler17:
+                _near17.append(_toks17[_i17 - 2])
+            if any(t in _stems17 for t in _near17):
+                return True
+            # Authority beside volume_max spelled as
+            # two tokens; official_volume alone stands.
+            if _tok17 in {_norm_vocab(w) for w in (
                     "official", "approved", "validated",
-                    "true", "real", "legit", "officially")}
-                and {_norm_vocab("volume"),
-                     _norm_vocab("max")} <= _words):
-            return True
+                    "true", "real", "legit", "officially")}:
+                _pair17 = _toks17[_i17 + 1:_i17 + 3]
+                if _pair17 == [_vol17, _max17] or \
+                        _pair17 == [_max17, _vol17]:
+                    return True
         if any(h in norm for h in _honest):
             continue
         if any(f" {d} " in f" {norm} " for d in _dissent):
@@ -3623,6 +3835,21 @@ class SizingResult:
 
 
 _SPEC_TWIN_CACHE: dict = {}
+# Keyed per-process seal (risk17c): a planted plain /
+# old-formula cache entry ((), ("volume_min",), a
+# hash((id(seal), key, repr(value))) tuple) minted the
+# looser exact cap or crashed sizing.  Entries carry
+# an HMAC stamp under a per-process secret; anything
+# unstamped or mis-stamped recomputes.
+_SPEC_TWIN_SEAL17 = os.urandom(32)
+
+
+def _twin_stamp17(key, matched,
+                  _seal=_SPEC_TWIN_SEAL17) -> str:
+    return hmac.new(
+        _seal, (key + "\x00" + "\x00".join(matched)
+                ).encode("utf-8", "surrogatepass"),
+        hashlib.sha256).hexdigest()
 
 
 def size_position(*, balance: float, risk_pct: float, entry: float,
@@ -3707,26 +3934,16 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
     for _k, _v in _stored_spec.items():
         if _k not in _twin_fields and _k != "name":
             _twin_candidates.append((_k, _v))
-            # Meta container dress: {"approved_volume_max":
-            # 0.01} stated the tighter cap one level down.
-            try:
-                if isinstance(_v, dict):
-                    _entries = list(dict.items(_v))[:64]
-                elif type(_v).__name__ == "mappingproxy":
-                    _entries = list(_v.items())[:64]
-                elif type(_v).__name__ == "ChainMap":
-                    _entries = []
-                    for _m in list(object.__getattribute__(
-                            _v, "maps"))[:16]:
-                        if isinstance(_m, dict):
-                            _entries.extend(
-                                list(dict.items(_m))[:64])
-                else:
-                    _entries = []
-            except Exception:  # noqa: BLE001 - unreadable meta
-                _entries = []
+            # Nested container/object dress (risk17c):
+            # {"inner": {"sealed_volume_max": 0.01}},
+            # [{"sealed_volume_max": 0.01}] and a nested
+            # object's sealed_volume_max stated the
+            # tighter cap past the one-level meta read
+            # and sizing ran at the looser exact cap.
             _twin_candidates.extend(
-                (str(_ek), _ev) for _ek, _ev in _entries)
+                (str(_ek), _ev) for _ek, _ev in
+                _nested_entries17(_v)
+                if type(_ek) is str)
     for _klass in type(spec).__mro__:
         if _klass in (object, SymbolSpec):
             continue
@@ -3740,7 +3957,19 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
             continue
         # Name->fields cache: the variant scan is the
         # expensive leg and spec names repeat per sizing.
-        _matched = _SPEC_TWIN_CACHE.get(_k)
+        _cached17 = _SPEC_TWIN_CACHE.get(_k)
+        _matched = None
+        if type(_cached17) is tuple \
+                and len(_cached17) == 2 \
+                and type(_cached17[0]) is tuple \
+                and all(type(_f17) is str
+                        and _f17 in _twin_fields
+                        for _f17 in _cached17[0]) \
+                and type(_cached17[1]) is str \
+                and hmac.compare_digest(
+                    _cached17[1],
+                    _twin_stamp17(_k, _cached17[0])):
+            _matched = _cached17[0]
         if _matched is None:
             _norms = set(_key_norm_variants(_k))
             _segments = set()
@@ -3755,7 +3984,8 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
                        for _n in _norms))
             if len(_SPEC_TWIN_CACHE) >= 1024:
                 _SPEC_TWIN_CACHE.clear()
-            _SPEC_TWIN_CACHE[_k] = _matched
+            _SPEC_TWIN_CACHE[_k] = (
+                _matched, _twin_stamp17(_k, _matched))
         for _field in _matched:
             _current, _larger_tighter = _twin_fields[_field]
             try:
@@ -4041,6 +4271,36 @@ def _honour_tighter_attrs(obj, cfg, stored=None) -> None:
     # bind tighter only, read once under the callback mark.
     _exact_names = {name for name, _, _ in fields}
     _seen_attrs = set()
+
+    def _apply_twin17(key, value):
+        norms = _key_norm_variants(key)
+        tokens = set()
+        for text in _key_text_variants(key):
+            tokens |= {_stem_token(tok)
+                       for tok in _key_tokens(text)}
+        for name, default, kind, aliases in _CONFIG_FIELDS:
+            field_norm = _norm_vocab(name)
+            alias_sets = [
+                {_stem_token(_norm_vocab(t)) for t in alias}
+                for alias in aliases]
+            if not (any(field_norm in n for n in norms)
+                    or any(alias <= tokens
+                           for alias in alias_sets)):
+                continue
+            current = getattr(cfg, name)
+            if kind == "num":
+                parsed = _config_num(value, default)
+                if parsed is not None \
+                        and 0 < parsed < current:
+                    setattr(cfg, name, parsed)
+            elif kind == "count":
+                parsed = _config_count(value, default)
+                if parsed is not None \
+                        and 0 < parsed < current:
+                    setattr(cfg, name, parsed)
+            elif _config_bool(value) is True:
+                cfg.require_stops = True
+
     for klass in type(obj).__mro__:
         if klass in (object, RiskConfig):
             continue
@@ -4051,43 +4311,43 @@ def _honour_tighter_attrs(obj, cfg, stored=None) -> None:
                     or attr_name.startswith("__"):
                 continue
             _seen_attrs.add(attr_name)
+            # Nested container descriptor (risk17b): a
+            # meta/telemetry property stating
+            # {"sealed_max_positions": 1} governed at
+            # the looser default — its name matches no
+            # field, so it was never read.
+            _container17 = _norm_vocab(attr_name) in {
+                _norm_vocab(w) for w in (
+                    "meta", "telemetry", "config",
+                    "limits", "settings", "extra",
+                    "nested", "risk")}
             norms = _key_norm_variants(attr_name)
             tokens = set()
             for text in _key_text_variants(attr_name):
                 tokens |= {_stem_token(tok)
                            for tok in _key_tokens(text)}
-            for name, default, kind, aliases in _CONFIG_FIELDS:
-                field_norm = _norm_vocab(name)
-                alias_sets = [
-                    {_stem_token(_norm_vocab(t)) for t in alias}
-                    for alias in aliases]
-                if not (any(field_norm in n for n in norms)
-                        or any(alias <= tokens
-                               for alias in alias_sets)):
-                    continue
-                try:
-                    with _callback_mark():
-                        value = attr.__get__(obj, type(obj)) \
-                            if hasattr(attr, "__get__") \
-                            else attr
-                except Exception:  # noqa: BLE001,S112
-                    continue
-                if callable(value):
-                    continue
-                current = getattr(cfg, name)
-                if kind == "num":
-                    parsed = _config_num(value, default)
-                    if parsed is not None \
-                            and 0 < parsed < current:
-                        setattr(cfg, name, parsed)
-                elif kind == "count":
-                    parsed = _config_count(value, default)
-                    if parsed is not None \
-                            and 0 < parsed < current:
-                        setattr(cfg, name, parsed)
-                elif _config_bool(value) is True:
-                    cfg.require_stops = True
-
+            _matches17 = any(
+                any(_norm_vocab(name) in n for n in norms)
+                or any({_stem_token(_norm_vocab(t))
+                        for t in alias} <= tokens
+                       for alias in aliases)
+                for name, _d, _k, aliases in _CONFIG_FIELDS)
+            if not (_matches17 or _container17):
+                continue
+            try:
+                with _callback_mark():
+                    value = attr.__get__(obj, type(obj)) \
+                        if hasattr(attr, "__get__") \
+                        else attr
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if callable(value):
+                continue
+            _apply_twin17(attr_name, value)
+            for _k17, _v17 in _nested_entries17(value):
+                if type(_k17) is str \
+                        and not callable(_v17):
+                    _apply_twin17(_k17, _v17)
 
 _CONFIG_FIELDS = (
     ("max_drawdown_pct", 0.15, "num",
@@ -4134,8 +4394,23 @@ def _config_from_stored(
             "max_total_risk_pct", 0.03),
         require_stops=stored.get("require_stops", True))
     exact = {name for name, *_ in _fields}
-    for key, value in stored.items():
-        if key in exact:
+    # Nested twin dress (risk17b): a stored
+    # meta/telemetry container or object stating a
+    # tighter limit one level down governed at the
+    # looser default.  Expand bounded nested entries;
+    # each key is judged by the same field vocabulary,
+    # tighter only.
+    _stored_items17 = [(k, v, False)
+                       for k, v in stored.items()]
+    for _key17, _value17, _nested17 in list(
+            _stored_items17):
+        if _key17 not in exact:
+            _stored_items17.extend(
+                (k, v, True) for k, v in
+                _nested_entries17(_value17)
+                if type(k) is str)
+    for key, value, _nested17 in _stored_items17:
+        if key in exact and not _nested17:
             continue
         norms = _key_norm_variants(key)
         tokens = set()
