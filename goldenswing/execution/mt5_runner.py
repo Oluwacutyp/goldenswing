@@ -13613,18 +13613,59 @@ class MT5Runner:
                             _key_map = identity_key_map(
                                 identity_key, _prev_key) \
                                 if _prev_key else None
+                            _allow_demo_change = os.environ.get(
+                                "GS_FORECAST_ALLOW_DEMO_"
+                                "IDENTITY_CHANGE")
+                            if _allow_demo_change not in (
+                                    None, "", "0", "1"):
+                                raise ValueError(
+                                    "allow_demo_identity_change_"
+                                    "env_must_be_0_or_1")
                             verdict = verify_bundle(
                                 bundle, now=now,
                                 identity_key=identity_key,
                                 identity_keys=_key_map,
+                                expected_environment="real",
                                 demo_bundle=_demo_bundle,
+                                allow_demo_identity_change=(
+                                    _allow_demo_change == "1"),
                                 frame_sources=frame_sources(
                                     frames_copy),
                                 require_live=True)
                             provenance = mint_live_provenance(
                                 verdict, frames_copy,
                                 symbol=_symbol)
-                        except Exception:  # noqa: BLE001
+                            if provenance is not None:
+                                _log.warning(
+                                    "forecast live provenance "
+                                    "minted: demo_scope=%s "
+                                    "demo_bundle_hash=%s",
+                                    provenance.demo_first.get(
+                                        "demo_scope"),
+                                    provenance.demo_first.get(
+                                        "demo_bundle_hash"))
+                            if provenance is None:
+                                # Operator walk: a silent
+                                # fixture downgrade hid why
+                                # the demo did not mint.
+                                # Findings/owed/demo scope
+                                # carry no identity values.
+                                _log.warning(
+                                    "forecast live provenance "
+                                    "refused: status=%s "
+                                    "demo_scope=%s findings=%s "
+                                    "owed=%s",
+                                    verdict.get("status"),
+                                    (verdict.get("demo_first")
+                                     or {}).get("scope"),
+                                    verdict.get("findings"),
+                                    verdict.get("owed"))
+                        except Exception as _mint_exc:  # noqa: BLE001
+                            _log.warning(
+                                "forecast live provenance "
+                                "refused: %s: %s",
+                                type(_mint_exc).__name__,
+                                str(_mint_exc)[:200])
                             provenance = None
                     payload = evaluate_frames(
                         frames_copy, now=now,

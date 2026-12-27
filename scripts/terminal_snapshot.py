@@ -46,8 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.execution.terminal_evidence import (
     SCHEMA as _MANIFEST_SCHEMA)
 from goldenswing.execution.terminal_snapshot import (
-    MAX_OFFSET_SECONDS, produce_manifest, validate_build_sha,
-    verify_pair)
+    MAX_OFFSET_SECONDS, produce_manifest, verify_pair)
 _RECEIPT_SCHEMA = "goldenswing-terminal-snapshot-producer/1"
 _MAX_EXISTING_BYTES = 16 * 1024 * 1024
 
@@ -189,7 +188,8 @@ def _write_all_atomic(outputs) -> None:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     allow_abbrev=False)
     parser.add_argument("--symbol", required=True)
     parser.add_argument("--initialize", action="store_true",
                         help="attach to the logged-in terminal")
@@ -213,13 +213,18 @@ def main(argv=None) -> int:
     parser.add_argument("--require-live", action="store_true")
     parser.add_argument(
         "--build-sha", default=None,
-        help="exact GS head that ran this capture "
-             "(default: GS_BUILD_SHA env); hex 7-40")
+        help="exact head stamped into the receipt "
+             "(default: GS_BUILD_SHA env)")
     parser.add_argument(
         "--expected-build-sha", default=None,
-        help="require the receipt build stamp to match "
-             "this exact head; mismatch/unconfigured exits 3")
+        help="require the stamped build sha to match "
+             "(default: GS_BUILD_SHA env)")
     args = parser.parse_args(argv)
+    _flags = [a.split("=", 1)[0] for a in (argv or sys.argv[1:])
+              if a.startswith("--")]
+    if len(_flags) != len(set(_flags)):
+        print("usage: duplicate flag refused", file=sys.stderr)
+        return 2
 
     # Usage + output guards first: a refused path or bad argument
     # must never launch/execute the pinned terminal binary.
@@ -230,13 +235,7 @@ def main(argv=None) -> int:
         planned.append(("receipt", Path(args.receipt_out), 0o644))
     if args.snapshot_out:
         planned.append(("snapshot", Path(args.snapshot_out), 0o600))
-    build_sha = args.build_sha \
-        if args.build_sha is not None \
-        else os.environ.get("GS_BUILD_SHA") or None
     try:
-        build_sha = validate_build_sha(build_sha)
-        expected_build_sha = validate_build_sha(
-            args.expected_build_sha, "expected_build_sha")
         if not args.symbol.strip():
             raise ValueError("symbol must be a non-empty string")
         if abs(args.server_utc_offset_seconds) > MAX_OFFSET_SECONDS:
@@ -264,7 +263,8 @@ def main(argv=None) -> int:
             terminal_path=args.terminal_path,
             select_symbol=args.select_symbol,
             server_utc_offset_seconds=args.server_utc_offset_seconds,
-            build_sha=build_sha)
+            build_sha=args.build_sha
+            or os.environ.get("GS_BUILD_SHA") or None)
     except ValueError as exc:
         print(f"usage: {exc}", file=sys.stderr)
         return 2
@@ -283,15 +283,14 @@ def main(argv=None) -> int:
     except (OSError, ValueError) as exc:
         print(f"cannot write output: {exc}", file=sys.stderr)
         return 2
-    pair = verify_pair(receipt, manifest,
-                       identity_key=identity_key,
-                       expected_build_sha=expected_build_sha)
+    pair = verify_pair(
+        receipt, manifest, identity_key=identity_key,
+        expected_build_sha=args.expected_build_sha
+        or os.environ.get("GS_BUILD_SHA") or None)
     print(f"proof_level={manifest['proof_level']} "
           f"verify_ok={result['verification']['ok']} "
           f"pair_ok={pair['ok']} "
           f"pair_authenticated={pair['authenticated']} "
-          f"build_identity={receipt.get('build_identity_status')} "
-          f"build_sha={receipt.get('build_sha')} "
           f"producer_findings={receipt['producer_findings']} "
           f"manifest_findings={manifest['findings']}",
           file=sys.stderr)

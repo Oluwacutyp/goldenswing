@@ -1158,7 +1158,17 @@ def main(argv: list[str] | None = None) -> int:
           f"live_allowed={artifact['live_allowed']} "
           f"live_variant={artifact['live_variant']} "
           f"provenance={label['kind']} "
-          f"verified={label['verified']}")
+          f"verified={label['verified']} "
+          f"demo_scope={label.get('demo_scope')} "
+          f"demo_gap_seconds={label.get('demo_gap_seconds')} "
+          f"demo_identity_change_declared="
+          f"{label.get('demo_identity_change_declared')} "
+          f"demo_bundle_hash={label.get('demo_bundle_hash')} "
+          f"demo_captured_at={label.get('demo_captured_at')} "
+          f"demo_key_id={label.get('demo_key_id')} "
+          f"demo_max_gap_seconds="
+          f"{label.get('demo_max_gap_seconds')} "
+          f"captured_at={label.get('captured_at')}")
     if args.out:
         if os.path.lexists(args.out) or _out_refused(
                 args.out, args.export,

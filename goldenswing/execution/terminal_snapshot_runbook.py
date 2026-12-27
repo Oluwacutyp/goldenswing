@@ -432,6 +432,25 @@ def runbook() -> dict:
          "evidence": "age_seconds_at_verify within bounds; "
          "live_allowed=false, promotion_authorized=false",
          "blocks_if": "manifest_expired or any promotion claim"},
+        {"id": "demo_field_check", "order": 8,
+         "title": "Check the bound demo fields before minting",
+         "instruction": "Hand combined bundle files to the "
+         "runner via GS_FORECAST_TERMINAL_BUNDLE (real) and "
+         "GS_FORECAST_TERMINAL_DEMO_BUNDLE (demo), each "
+         "{manifest, receipt}; a declared demo/real identity "
+         "change also needs "
+         "GS_FORECAST_ALLOW_DEMO_IDENTITY_CHANGE=1 exactly. "
+         "Compare the verdict demo_first fields (scope, "
+         "demo_bundle_hash, demo_captured_at, demo_key_id, "
+         "gap/max-gap) with the journaled 25-key provenance "
+         "demo_* fields; a declared scope must name its "
+         "declared fields. Legacy 17-key labels refuse: "
+         "re-verify and re-mint, never relabel.",
+         "evidence": "demo_first scope/gap/hash/key in the "
+         "verdict and CLI summary; demo_* fields in the "
+         "persisted provenance label",
+         "blocks_if": "demo fields absent, mismatched, or a "
+         "declared-change waiver with no declared fields"},
     ]
     return {
         "schema": RUNBOOK_SCHEMA,
@@ -1724,6 +1743,9 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 blocked.append(
                     "demo_rebind_proof_not_applicable")
     checks["demo_first"] = "pass" if demo_satisfied else "blocked"
+    checks["demo_field_check"] = (
+        "pass" if demo_satisfied or not demo_required
+        else "blocked")
 
     inconsistent = _cap(inconsistent)
     blocked = _cap(blocked)

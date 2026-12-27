@@ -261,7 +261,8 @@ def _write_atomic(path, payload):
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     allow_abbrev=False)
     parser.add_argument("--runbook", action="store_true",
                         help="print the ordered host runbook")
     parser.add_argument("--bundle", default=None,
@@ -310,6 +311,14 @@ def main(argv=None) -> int:
     parser.add_argument("--out", default=None,
                         help="verdict JSON path (default stdout)")
     args = parser.parse_args(argv)
+    _flags = [a.split("=", 1)[0]
+              for a in (argv or sys.argv[1:])
+              if a.startswith("--")
+              and a.split("=", 1)[0] != "--rebind-proof"]
+    if len(_flags) != len(set(_flags)):
+        print("usage: duplicate flag refused",
+              file=sys.stderr)
+        return 2
 
     if args.runbook:
         combined = [name for name in (
@@ -425,9 +434,21 @@ def main(argv=None) -> int:
     except InputRefused as exc:
         print(f"usage: {exc}", file=sys.stderr)
         return 2
+    _demo = verdict.get("demo_first") or {}
     print(f"status={verdict['status']} ok={verdict['ok']} "
           f"proof_level={verdict['proof_level']} "
           f"environment={verdict['environment']} "
+          f"demo_required={_demo.get('required')} "
+          f"demo_satisfied={_demo.get('satisfied')} "
+          f"demo_scope={_demo.get('scope')} "
+          f"demo_gap_seconds={_demo.get('gap_seconds')} "
+          f"demo_max_gap_seconds={_demo.get('max_gap_seconds')} "
+          f"demo_bundle_hash={_demo.get('demo_bundle_hash')} "
+          f"demo_captured_at={_demo.get('demo_captured_at')} "
+          f"demo_key_id={_demo.get('demo_key_id')} "
+          f"captured_at={verdict.get('captured_at')} "
+          f"demo_identity_change_declared="
+          f"{[o.split(':', 1)[1] for o in verdict['owed'] if o.startswith('demo_identity_change_declared:')]} "
           f"findings={verdict['findings']} owed={verdict['owed']}",
           file=sys.stderr)
     return 0 if verdict["ok"] else 3

@@ -202,10 +202,23 @@ def main(argv=None) -> int:
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"cannot remeasure: {exc}", file=sys.stderr)
         return 2
+    _prov = artifact.get("provenance") or {}
     print(f"status={artifact['status']} "
           f"blocks={artifact['blocks_evaluated']} "
           f"live_allowed={artifact['live_allowed']} "
-          f"causal_audit={artifact['causal_audit']['status']}")
+          f"causal_audit={artifact['causal_audit']['status']} "
+          f"provenance={_prov.get('kind')} "
+          f"verified={_prov.get('verified')} "
+          f"demo_scope={_prov.get('demo_scope')} "
+          f"demo_identity_change_declared="
+          f"{_prov.get('demo_identity_change_declared')} "
+          f"demo_bundle_hash={_prov.get('demo_bundle_hash')} "
+          f"demo_captured_at={_prov.get('demo_captured_at')} "
+          f"demo_key_id={_prov.get('demo_key_id')} "
+          f"demo_gap_seconds={_prov.get('demo_gap_seconds')} "
+          f"demo_max_gap_seconds="
+          f"{_prov.get('demo_max_gap_seconds')} "
+          f"captured_at={_prov.get('captured_at')}")
     if args.out is None:
         print(text)
     return 0

@@ -273,3 +273,19 @@ still written.
   downgrades provenance to `fixture_or_unverified`.
 - Demo-first: bind a demo account identity and prove the whole
   chain before any real-account bundle is measured.
+- Operator demo-field check: this export lane mints
+  export provenance only, so `demo_scope=None` here is
+  correct and final — a live demo label appears only in
+  the runner journal (TERMINAL_SNAPSHOT_RUNBOOK.md
+  step 8), never in a pipeline/remeasure artifact. The
+  pipeline and remeasure
+  summary lines print `provenance`, `verified`,
+  `demo_scope` and `demo_identity_change_declared`
+  (pipeline also `demo_gap_seconds`). Export/fixture runs
+  must read `demo_scope=None` with an empty declared
+  list; a live label must name its demo scope and any
+  declared identity-change fields on that line, matching
+  the artifact's 25-key provenance block and the
+  terminal verdict's `demo_first`. If the summary and
+  artifact disagree, or the block is a legacy 17-key
+  label, treat the run as unverified and re-mint.

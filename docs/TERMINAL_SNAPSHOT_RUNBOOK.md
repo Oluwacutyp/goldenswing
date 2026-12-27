@@ -135,12 +135,77 @@ trading decision. Where this runbook disagrees with
        --receipt terminal-receipt-real.json `
        --demo-manifest terminal-manifest-demo.json `
        --demo-receipt terminal-receipt-demo.json `
-       --expected-environment real --require-live
+       --expected-environment real --require-live `
+       --out verdict-real.json
    ```
+
+   Declared-change variant (demo/real login or server
+   legitimately differ): add
+   `--allow-demo-identity-change` to that command **and**
+   set `GS_FORECAST_ALLOW_DEMO_IDENTITY_CHANGE=1` in the
+   runner environment at step 8 — both declarations are
+   required, either alone fails at the other stage.
+   Rotation variant: add `--rebind-proof <proof.json>`
+   (minted by `scripts/terminal_rebind_proof.py`, see its
+   `--help`) plus `--allow-demo-identity-change`; scope
+   `demo_bundle_reverified_rebind_attested` is archive
+   evidence only and **never mints** — recapture the demo
+   under the active generation, then a fresh real bundle,
+   before step 8. Passing scopes:
+   `demo_bundle_reverified_bound` (mint-eligible),
+   `demo_bundle_reverified_identity_change_declared`
+   (mint-eligible, declared fields named in `owed` and
+   the summary), `demo_bundle_reverified_rebind_attested`
+   (never mints). The summary line is on stderr.
 
 7. **Expiry.** A bundle is fresh for 900 seconds. Re-capture
    instead of reusing a stale bundle; the verifier blocks
    expired bundles named (`manifest_expired`).
+8. **Hand the pair to the runner, then check the demo
+   fields.** Set the step-8 environment in the **runner
+   service** environment and restart the runner *before*
+   capturing: the gate re-evaluates on fresh-block
+   triggers, minting requires the real capture to be
+   <=900s old at evaluation, and env set in an operator
+   shell after runner start is never seen. Time capture
+   inside the evaluation window; a bundle that expires
+   unattempted mints nothing. Assemble each combined
+   bundle from the kept pair (PowerShell):
+   `@{manifest=Get-Content -Raw terminal-manifest-real.json|ConvertFrom-Json;receipt=Get-Content -Raw terminal-receipt-real.json|ConvertFrom-Json}|ConvertTo-Json -Depth 32|Set-Content terminal-bundle-real.json`
+   (same for demo; no `snapshot` member — raw login/
+   server stays in the private snapshot file only). The forecast fresh gate mints `mt5_live`
+   provenance only from combined bundle files named by
+   environment: `GS_FORECAST_TERMINAL_BUNDLE` (real) and
+   `GS_FORECAST_TERMINAL_DEMO_BUNDLE` (demo), each a JSON
+   object `{"manifest": ..., "receipt": ...}` (add
+   `"snapshot"` only in the private copy), plus
+   `GS_TERMINAL_IDENTITY_KEY`. A declared demo/real
+   login/server change additionally requires
+   `GS_FORECAST_ALLOW_DEMO_IDENTITY_CHANGE=1` exactly
+   (`0`/unset = bound identity required; any other value
+   refuses minting by name) — the waiver is never
+   inferred. The runner pins `expected_environment=real`
+   and logs a named `forecast live provenance refused:`
+   warning with verdict status, `demo_scope`, findings
+   and owed when minting fails; silence plus a fixture
+   label is not a pass. After a gate evaluation, check
+   the journaled `forecast_fresh_gate` payload's
+   25-key `provenance`: `demo_scope`,
+   `demo_bundle_hash`, `demo_captured_at`, `demo_key_id`,
+   `demo_gap_seconds`, `demo_max_gap_seconds` and
+   `demo_identity_change_declared` must match the step-6
+   verdict by crosswalk — `demo_scope`=`demo_first.scope`,
+   `demo_gap_seconds`=`demo_first.gap_seconds`,
+   `demo_max_gap_seconds`=`demo_first.max_gap_seconds`,
+   hash/captured/key same names under `demo_first`,
+   declared list = the `demo_identity_change_declared:`
+   owed entries, real `captured_at` = verdict root
+   `captured_at`; compare capture *instants*, not
+   strings (canonical UTC respelling is expected). The
+   CLI summary line (stderr) prints them; a declared-change scope with an empty declared
+   list, or any legacy 17-key label, is refused state —
+   re-verify and re-mint, never relabel. Forecast stays
+   BLOCKED / `live_allowed=false` until the gate passes.
 
 ## Verdicts
 
