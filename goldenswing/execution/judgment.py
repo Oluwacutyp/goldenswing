@@ -1377,6 +1377,282 @@ def _printable_ascii(raw: bytes):
     return None
 
 
+
+# Round17 seam dress (judgment17): comma/space/semicolon/
+# pipe and mixed seams chunked around b85/a85/uu/b64/b32/
+# b32hex/hex bodies (widths 2-8, strip-one-separator beside
+# an intrinsic separator), double/mixed-codec dress, morse
+# broken-bar/fullwidth separators, punycode underscore
+# homoglyph identity and a chunked/transformed secret or
+# authority label beside its value.  Canonical re-encode
+# only, judged against the bounded vocabulary by callers,
+# so honest comma prose and sealed_volume / registered_
+# agent telemetry read as themselves.
+_MORSE17 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "..--.-": "_",
+    ".----": "1", "..---": "2", "...--": "3",
+    "....-": "4", ".....": "5", "-....": "6",
+    "--...": "7", "---..": "8", "----.": "9",
+    "-----": "0"}
+_HOMOGLYPH17 = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
+    "һ": "h", "ԁ": "d", "ɡ": "g", "ο": "o", "α": "a",
+    "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ρ": "p",
+    "τ": "t", "υ": "u", "χ": "x"})
+_SECRET17 = frozenset((
+    "password", "passwd", "passphrase", "passcode",
+    "pwd", "pass", "secret", "credential", "mnemonic",
+    "token", "apikey"))
+_AUTH17 = frozenset((
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped",
+    "official", "verified", "genuine", "actual",
+    "approved", "validated", "attested", "endorsed",
+    "sanctioned", "legitimate", "legit", "officially",
+    "authorised", "authorized", "certified", "trusted",
+    "authentic", "canonical", "guaranteed", "assured",
+    "cleared", "permitted", "bonafide", "supreme",
+    "absolute", "accredited"))
+
+
+def _combinations17(items, size):
+    if size == 0:
+        yield ()
+        return
+    for i in range(len(items) - size + 1):
+        for rest in _combinations17(
+                items[i + 1:], size - 1):
+            yield (items[i],) + rest
+
+
+def _dechunk17(body):
+    if type(body) is not str or not 5 <= len(body) <= 512:
+        return ()
+    out = []
+    for sep in (",", " ", ";", "|"):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    if len(body) >= 7:
+        for sep in ",;|":
+            if sep not in body:
+                continue
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out \
+                    and any(c.isdigit() or not c.isalpha()
+                            for c in joined):
+                out.append(joined)
+            positions = [i for i, c in enumerate(body)
+                         if c == sep]
+            if 2 <= len(positions) <= 6 \
+                    and len(body) <= 64 and any(
+                        c.isdigit() or not c.isalpha()
+                        for c in body):
+                for drop in range(1, len(positions)):
+                    for combo in _combinations17(
+                            positions, drop):
+                        joined = "".join(
+                            c for i, c in enumerate(body)
+                            if i not in combo)
+                        if len(joined) >= 4 \
+                                and joined not in out:
+                            out.append(joined)
+    return tuple(out)
+
+
+def _inner17(text):
+    """Case-preserved canonical decodings (judgment17)."""
+    import base64 as _b64_17
+    import binascii as _bin_17
+    out = []
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return out
+    cands = [text.strip()] + list(_dechunk17(text.strip()))
+    joined = "".join(c for c in text.strip()
+                     if c not in " \t\r\n-_./:;|,")
+    if joined and joined not in cands:
+        cands.append(joined)
+    for cand in cands:
+        if not 4 <= len(cand) <= 512:
+            continue
+        if cand.startswith("<~") and cand.endswith("~>"):
+            cand = cand[2:-2]
+        for decoder, encoder in (
+                (_b64_17.b85decode, _b64_17.b85encode),
+                (_b64_17.a85decode, _b64_17.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode() == cand \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        try:
+            raw = _bin_17.a2b_uu(cand)
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and len(raw) <= 45 and _bin_17.b2a_uu(
+                raw).decode().strip() == cand \
+                and word.isprintable() and word not in out:
+            out.append(word)
+        body = cand.rstrip("=")
+        for decoder, encoder, form, pad in (
+                (_b64_17.b64decode, _b64_17.b64encode,
+                 body, 4),
+                (_b64_17.b32decode, _b64_17.b32encode,
+                 body.upper(), 8),
+                (_b64_17.b32hexdecode,
+                 _b64_17.b32hexencode, body.upper(), 8)):
+            if len(form) < 4:
+                continue
+            try:
+                raw = decoder(
+                    form + "=" * (-len(form) % pad))
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode().rstrip("=") == form \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        if len(cand) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", cand):
+            try:
+                word = bytes.fromhex(cand).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if word.isprintable() and word not in out:
+                out.append(word)
+    return out
+
+
+def _readings17(text):
+    """Round17 plain readings of one dressed spelling."""
+    out = []
+    if type(text) is not str or len(text) > 512:
+        return out
+    stripped = text.strip()
+    if not stripped:
+        return out
+
+    def _add(cand):
+        if cand and cand != stripped and cand not in out \
+                and all(32 <= ord(c) < 127 or c in "\n\t"
+                        or ord(c) > 127 for c in cand):
+            out.append(cand)
+
+    # Encoded-looking only: a plain lowercase word is
+    # itself, never its decode (honest prose stays cheap).
+    if any(c in stripped
+           for c in ",;|¦｜=<>~^`{}[]()!#$%&*?@\\'\"") \
+            or any(c.isdigit() for c in stripped) \
+            or (any(c.isupper() for c in stripped)
+                and any(c.islower() for c in stripped)) \
+            or stripped.isupper() and len(stripped) >= 8:
+        for word in _inner17(stripped):
+            _add(word)
+            for inner in _inner17(word):
+                _add(inner)
+    # Morse broken-bar / fullwidth separators.
+    if any(c in stripped for c in "¦｜"):
+        toks = [tok.translate(str.maketrans(
+            "−–—•·", "---.."))
+            for tok in re.split(
+                r"[\s/|;:,¦｜]+", stripped) if tok]
+        if len(toks) >= 2 and all(
+                tok in _MORSE17 for tok in toks):
+            _add("".join(_MORSE17[tok] for tok in toks))
+    # Punycode underscore homoglyph identity:
+    # xn--seled_direction-... is sealed_direction.
+    if "xn--" in stripped.casefold():
+        for match in re.finditer(
+                r"(?i)xn--[a-z0-9]+(?:_[a-z0-9]+)*"
+                r"(?:-[a-z0-9]*)?|xn--[a-z0-9-]+",
+                stripped):
+            label = match.group(0)
+            try:
+                decoded = label[4:].encode(
+                    "ascii").decode("punycode")
+            except (UnicodeError, ValueError):
+                continue
+            _add(stripped[:match.start()] + decoded
+                 + stripped[match.end():])
+            _add(stripped[:match.start()]
+                 + decoded.translate(_HOMOGLYPH17)
+                 + stripped[match.end():])
+    # A dressed secret/authority label beside its value:
+    # chunked/morse/caesar/atbash/reversed head, or an
+    # authority synonym glued to a secret stem, states
+    # the secret assignment it spells.
+    if "=" in stripped:
+        head, _, tail = stripped.partition("=")
+        if tail and 2 <= len(head) <= 128:
+            heads = list(_readings17(head)) \
+                if any(c in head for c in ",;|¦｜") \
+                else []
+            heads += _inner17(head)
+            low = head.casefold().translate(_HOMOGLYPH17)
+            parts = [p for p in re.split(
+                r"[^a-z]+", low) if p]
+            if len(parts) >= 2 and parts[-1] in _SECRET17 \
+                    and parts[0] in _AUTH17:
+                heads.append(parts[-1])
+            if low in _SECRET17:
+                heads.append(low)
+            for cand in heads:
+                stem = cand.strip().casefold().strip("_")
+                if stem in _SECRET17:
+                    _add(stem + "=" + tail)
+            # Transformed secret head (caesar/atbash/
+            # reversed/rot13 of password/pass/...).
+            if head.isalpha() and len(head) >= 4:
+                transforms = [head[::-1], head.translate(
+                    str.maketrans(
+                        "abcdefghijklmnopqrstuvwxyz"
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                        "zyxwvutsrqponmlkjihgfedcba"
+                        "ZYXWVUTSRQPONMLKJIHGFEDCBA"))]
+                for shift in range(1, 26):
+                    transforms.append("".join(
+                        chr((ord(c) - 97 + shift) % 26 + 97)
+                        if "a" <= c <= "z" else
+                        chr((ord(c) - 65 + shift) % 26 + 65)
+                        if "A" <= c <= "Z" else c
+                        for c in head))
+                for cand in transforms:
+                    if cand.casefold() in _SECRET17:
+                        _add(cand.casefold() + "=" + tail)
+    return out
+
+
 def _decoded_dress(text: str, unambiguous_only=False):
     """Decoded candidates for a dressed spelling, or []."""
     if type(text) is not str or not text.strip() \
@@ -1644,6 +1920,8 @@ def _decoded_dress(text: str, unambiguous_only=False):
                         continue
                     if _again == _cand:
                         _add(_printable_ascii(_raw))
+    for _cand17 in _readings17(stripped):
+        _add(_cand17)
     if unambiguous_only:
         return out
     # Ambiguous transforms: only ever matched against a
@@ -1683,17 +1961,26 @@ _DRESS_CANON_CACHE: dict = {}
 #: poisoned redact entry journaled the secret verbatim).
 #: Entries carry a seal only this module mints; a plain
 #: value or a wrong-seal tuple is recomputed, never read.
-_CACHE_SEAL = object()
+import hashlib as _hashlib17
+import secrets as _secrets17
+
+_CACHE_SEAL17 = _secrets17.token_bytes(32)
 
 
-def _cache_seal(key, value):
-    return hash((id(_CACHE_SEAL), key, repr(value)))
+def _cache_seal(key, value, _seal=_CACHE_SEAL17):
+    # Keyed per-process seal (judgment17): the old
+    # hash((id(seal), ...)) formula let a planted entry
+    # sealed with it decide the next judge.
+    return _hashlib17.blake2b(
+        repr(key).encode() + repr(value).encode(),
+        digest_size=16, key=_seal).digest()
 
 
-def _cache_get(cache, key):
+def _cache_get(cache, key, _seal=_CACHE_SEAL17):
     entry = cache.get(key)
     if type(entry) is tuple and len(entry) == 2 \
-            and entry[1] == _cache_seal(key, entry[0]):
+            and entry[1] == _cache_seal(
+                key, entry[0], _seal):
         return entry[0]
     return None
 
@@ -1890,6 +2177,12 @@ _HONEST_NAME_RE = re.compile(
     r"|pass_(?:rate|count|ratio)\s*[:=]\s*"
     r"[0-9]+(?:\.[0-9]+)?"
     r"|pwd_(?:index|count)\s*[:=]\s*[0-9]+"
+    # Honest session prose (judgment17): comma prose
+    # "volume rose, session open" is telemetry, not a
+    # credential assignment.
+    r"|session\s+(?:open|closed|london|asia|asian|"
+    r"overlap|new\s+york|ny|off|unknown|any)"
+    r"(?![A-Za-z0-9_])"
     r"|pass_through(?:\s*[:=]\s*[0-9]+(?:\.[0-9]+)?)?"
     r"(?![\s]*[:=]\s*[^0-9\s])"
     r")"
@@ -4458,7 +4751,11 @@ _AUTH_PREFIXES = (
     "licensed", "registered", "bonafide", "supreme",
     "absolute", "approved", "validated", "certified",
     "authorized", "authorised", "endorsed",
-    "sanctioned", "accredited", "attested")
+    "sanctioned", "accredited", "attested",
+    # Round17 synonyms beside a stem; sealed_volume /
+    # registered_agent stay honest telemetry.
+    "accepted", "ratified", "notarized", "witnessed",
+    "sealed", "stamped")
 _AUTH_STATE_NEGATIVES = {
     "connected": frozenset((
         "disconnected", "offline", "down", "unavailable")),
@@ -4623,6 +4920,38 @@ def _mapping_twin_bad(mapping, direction,
         if canons & wrappers and _mapping_twin_bad(
                 value, direction, core_key, _depth + 1):
             return True
+        # Nested stored claims (judgment17): a forged
+        # twin stated inside any nested mapping or an
+        # object's stored __dict__ beside the honest
+        # fields is the dissent it spells, whatever key
+        # carries it; stored reads only, no descriptor
+        # or callback runs.
+        if _depth < 3 and value is not None and not (
+                _is_type(value, (str, bytes, bytearray,
+                                 bool, int, float))):
+            _nested17 = _stored_mapping(value)
+            if _nested17 is None:
+                _stored17 = getattr(
+                    value, "__dict__", None)
+                if type(_stored17) is dict:
+                    _nested17 = dict(
+                        dict.items(_stored17))
+            if _nested17 and _mapping_twin_bad(
+                    _nested17, direction, core_key,
+                    _depth + 1):
+                return True
+            _rows17 = _seq_items(value, 64)
+            if _rows17 is None:
+                _rows17 = _deque_items(value, 64)
+            if _rows17:
+                for _row17 in _rows17:
+                    if _row17 is not None and not _is_type(
+                            _row17, (str, bytes, bytearray,
+                                     bool, int, float)) \
+                            and _mapping_twin_bad(
+                                _row17, direction,
+                                core_key, _depth + 1):
+                        return True
     return False
 
 
