@@ -283,7 +283,8 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
         allow_demo_identity_change=allow_demo_identity_change)
     records = _verify_all(
         bundles, identity_key=identity_key,
-        identity_keys=identity_keys, audit_now=now,
+        identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs, audit_now=now,
         bundle_paths=record_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)

@@ -214,6 +214,16 @@ ROTATION_FINDING_CLASSES = (
      "identity_key_generation_mismatch"),
     ("demo_binding_key_generation_mismatch",
      "demo_proof_key_generation_mismatch"),
+    ("demo_rebind_proof_not_covering",
+     "demo_proof_key_generation_mismatch"),
+    ("demo_rebind_proof_ambiguous",
+     "demo_proof_key_generation_mismatch"),
+    ("demo_rebind_identity_change_undeclared",
+     "demo_proof_key_generation_mismatch"),
+    ("demo_rebind_gap_or_active_generation_refused",
+     "demo_proof_key_generation_mismatch"),
+    ("demo_rebind_identity_binding_unbound",
+     "identity_binding_unbound_legacy_not_actionable"),
 )
 # Closed suffix grammar after a rotation prefix: env /
 # entry location / field names only. Arbitrary suffix

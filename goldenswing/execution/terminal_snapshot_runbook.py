@@ -63,7 +63,8 @@ from datetime import datetime, timedelta, timezone
 from goldenswing.execution.terminal_evidence import (
     KEY_ID_RE, MAX_AGE_SECONDS, build_manifest,
     identity_binding_hmac, identity_key_bytes,
-    identity_key_id, verify_manifest)
+    identity_key_id, verify_demo_key_rebind_proof,
+    verify_manifest)
 from goldenswing.execution.terminal_snapshot import (
     MAX_BOOK_ROWS, MAX_OFFSET_SECONDS, SCHEMA as RECEIPT_SCHEMA,
     receipt_binding_version_ok)
@@ -258,6 +259,84 @@ def _strict_int(value):
         and not isinstance(value, bool) else None
 
 
+def _bundle_hash_of(manifest, receipt):
+    """The verdict ``bundle_hash`` definition, shared so a
+    demo rebind proof binds exactly what verdicts name."""
+    manifest = manifest if isinstance(manifest, dict) else {}
+    receipt = receipt if isinstance(receipt, dict) else {}
+    return _hash({
+        "manifest_hash": manifest.get("manifest_hash")
+        if isinstance(manifest.get("manifest_hash"), str)
+        else None,
+        "receipt_hash": receipt.get("receipt_hash")
+        if isinstance(receipt.get("receipt_hash"), str)
+        else None,
+        "snapshot_hash": receipt.get("snapshot_hash")
+        if isinstance(receipt.get("snapshot_hash"), str)
+        and _HEX64.match(receipt["snapshot_hash"]) else None})
+
+
+def _demo_rebind_match(proofs, identity_keys, *,
+                       demo_key_id, real_key_id, symbol,
+                       demo_login_hmac, demo_server_hmac,
+                       real_login_hmac, real_server_hmac,
+                       demo_bundle_hash, real_bundle_hash,
+                       demo_captured, real_captured):
+    """(``accepted`` / ``ambiguous`` / ``uncovered``, proof).
+
+    A demo(old generation) -> real(active generation)
+    transition is covered only by a dual-signed demo
+    rebind proof naming these exact generations, symbol,
+    identity HMACs either side, and bundle hashes either
+    side, with ``rebound_at`` between the two captures.
+    Missing binding inputs fail closed; byte-identical
+    copies are one proof, two distinct covering proofs
+    are ambiguous and refuse. Operator attestation only.
+    """
+    if not isinstance(proofs, (list, tuple)) or not proofs \
+            or not isinstance(identity_keys, dict) \
+            or not isinstance(symbol, str) or not symbol \
+            or demo_captured is None or real_captured is None \
+            or real_captured < demo_captured \
+            or not isinstance(demo_bundle_hash, str) \
+            or not _HEX64.match(demo_bundle_hash) \
+            or not isinstance(real_bundle_hash, str) \
+            or not _HEX64.match(real_bundle_hash) \
+            or demo_bundle_hash == real_bundle_hash:
+        return "uncovered", None
+    covering = {}
+    for proof in proofs:
+        if not isinstance(proof, dict):
+            continue
+        rebound = _parse_time(proof.get("rebound_at"))
+        if proof.get("old_key_id") == demo_key_id \
+                and proof.get("new_key_id") == real_key_id \
+                and proof.get("symbol") == symbol \
+                and proof.get("old_login_hmac") \
+                == demo_login_hmac \
+                and proof.get("old_server_hmac") \
+                == demo_server_hmac \
+                and proof.get("new_login_hmac") \
+                == real_login_hmac \
+                and proof.get("new_server_hmac") \
+                == real_server_hmac \
+                and proof.get("old_bundle_hash") \
+                == demo_bundle_hash \
+                and proof.get("new_bundle_hash") \
+                == real_bundle_hash \
+                and rebound is not None \
+                and demo_captured < rebound < real_captured \
+                and verify_demo_key_rebind_proof(
+                    proof, identity_keys):
+            covering[(proof.get("hmac_old"),
+                      proof.get("hmac_new"))] = proof
+    if len(covering) == 1:
+        return "accepted", next(iter(covering.values()))
+    if len(covering) > 1:
+        return "ambiguous", None
+    return "uncovered", None
+
+
 def runbook() -> dict:
     """The ordered host sequence; evidence named per step."""
     steps = [
@@ -279,7 +358,13 @@ def runbook() -> dict:
          "bundle is supplied and re-verified: a demo hash alone "
          "blocks, the demo must precede the real capture by at "
          f"most {DEMO_MAX_GAP_SECONDS}s, and symbol (exact), "
-         "server_hmac and login_hmac must match the real bundle.",
+         "server_hmac and login_hmac must match the real bundle. "
+         "Rotation day only: a demo captured under the retired "
+         "identity-key generation may prove a real bundle under "
+         "the active generation with a dual-signed demo rebind "
+         "proof binding both exact bundles (--rebind-proof); "
+         "the scope is named rebind-attested and re-capturing "
+         "the demo under the active generation stays owed.",
          "evidence": "demo bundle verdict status=complete, "
          "proof_level=live_terminal, environment=demo",
          "blocks_if": "demo bundle missing, blocked, stale, or "
@@ -530,6 +615,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                   allow_demo_identity_change=False,
                   demo_max_gap_seconds=DEMO_MAX_GAP_SECONDS,
                   frame_sources=None, identity_keys=None,
+                  demo_rebind_proofs=None,
                   _demo_recursion=False) -> dict:
     """Verify one kept bundle against the runbook.
 
@@ -547,6 +633,22 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
     declared demo-to-real window (runbook default
     ``DEMO_MAX_GAP_SECONDS``; the archive layer declares its
     own demo-age/continuity window), echoed in the verdict.
+    Rotation-day exception, named never silent: a demo
+    captured under the retired generation proving a real
+    bundle under the active generation is accepted only
+    with a dual-signed ``demo_rebind_proofs`` entry binding
+    the exact demo/real bundle hashes and identity HMACs
+    (``make_demo_key_rebind_proof``), the demo re-verified
+    complete-live under the retired key via
+    ``identity_keys``, chronology/gap still enforced, and
+    the real generation equal to the active key generation.
+    The scope then reads
+    ``demo_bundle_reverified_rebind_attested`` and an
+    active-generation demo capture stays owed -- archive
+    current-evidence still requires the re-capture. Without
+    a covering proof the generation mismatch blocks by
+    name exactly as before; ``allow_demo_identity_change``
+    alone never covers rotation.
     Garbage-typed arguments raise a named ``ValueError``;
     garbage bundle content blocks or is inconsistent by name,
     never crashes or echoes.
@@ -598,6 +700,14 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
             identity_key = identity_keys[_kid_peek]
             if isinstance(identity_key, bytearray):
                 identity_key = bytes(identity_key)
+    if demo_rebind_proofs is not None and (
+            not isinstance(demo_rebind_proofs, (list, tuple))
+            or len(demo_rebind_proofs) > 16
+            or any(not isinstance(p, dict)
+                   for p in demo_rebind_proofs)):
+        raise ValueError(
+            "demo_rebind_proofs must be a list of at most "
+            "16 proof objects or None")
     if not isinstance(allow_demo_identity_change, bool):
         raise ValueError(
             "allow_demo_identity_change must be a bool")
@@ -1242,6 +1352,10 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
     demo_satisfied = not demo_required
     demo_scope = "not_required"
     demo_gap_seconds = None
+    _demo_rebind_info = {"demo_bundle_hash": None,
+                         "demo_key_id": None,
+                         "demo_rebind_proof_hash": None,
+                         "demo_rebound_at": None}
     if demo_required:
         demo_scope = "missing"
         if demo_bundle is not None:
@@ -1291,13 +1405,92 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
             _demo_gen_mismatch = _demo_key_id is not None \
                 and _real_key_id is not None \
                 and _demo_key_id != _real_key_id
+            _demo_rebind_accepted = False
             if _demo_gen_mismatch:
                 # Key change is not account change:
                 # allow_demo_identity_change never covers
-                # it; re-capture demo under the new key.
-                blocked.append(
-                    "demo_binding_key_generation_mismatch")
-                binding_ok = False
+                # it. The one covering shape is a dual-signed
+                # demo rebind proof binding these exact demo
+                # and real bundles/HMACs, with the real
+                # bundle on the active generation (a retired
+                # key presented as active cannot launder a
+                # rotation pair into current evidence).
+                _active_raw, _ = identity_key_bytes(
+                    _active_key) \
+                    if _active_key is not None else (None, None)
+                _active_kid = identity_key_id(_active_raw) \
+                    if _active_raw is not None else None
+                _demo_receipt = demo_bundle.get("receipt") \
+                    if isinstance(demo_bundle, dict) else None
+                _match, _proof = _demo_rebind_match(
+                    demo_rebind_proofs, identity_keys,
+                    demo_key_id=_demo_key_id,
+                    real_key_id=_real_key_id,
+                    symbol=manifest_symbol
+                    if demo_symbol.get("name")
+                    == manifest_symbol else None,
+                    demo_login_hmac=demo_account.get(
+                        "login_hmac"),
+                    demo_server_hmac=demo_terminal.get(
+                        "server_hmac"),
+                    real_login_hmac=account.get("login_hmac"),
+                    real_server_hmac=terminal.get(
+                        "server_hmac"),
+                    demo_bundle_hash=_bundle_hash_of(
+                        demo_manifest, _demo_receipt),
+                    real_bundle_hash=_bundle_hash_of(
+                        manifest, receipt),
+                    demo_captured=demo_captured,
+                    real_captured=captured)
+                # Both waivers named separately: the proof
+                # covers rotation, never the demo/real
+                # account change -- that declaration stays
+                # the caller's explicit flag. Strict
+                # chronology and the runbook gap cap apply
+                # on this path regardless of any wider
+                # declared demo window.
+                if _match == "accepted" \
+                        and _real_key_id == _active_kid \
+                        and allow_demo_identity_change \
+                        and demo_captured is not None \
+                        and captured is not None \
+                        and demo_captured < captured \
+                        and (captured - demo_captured) \
+                        .total_seconds() \
+                        <= DEMO_MAX_GAP_SECONDS:
+                    _demo_rebind_accepted = True
+                    _demo_rebind_info = {
+                        "demo_bundle_hash": _proof[
+                            "old_bundle_hash"],
+                        "demo_key_id": _demo_key_id,
+                        "demo_rebind_proof_hash": _hash(_proof),
+                        "demo_rebound_at": _proof[
+                            "rebound_at"]}
+                    owed.append(
+                        "demo_rebind_operator_attested")
+                    owed.append(
+                        "active_generation_demo_capture_owed")
+                else:
+                    blocked.append(
+                        "demo_binding_key_generation_mismatch")
+                    if _match == "ambiguous":
+                        blocked.append(
+                            "demo_rebind_proof_ambiguous")
+                    elif _match == "accepted" and not \
+                            allow_demo_identity_change:
+                        blocked.append(
+                            "demo_rebind_identity_change_"
+                            "undeclared")
+                    elif _match == "accepted":
+                        blocked.append(
+                            "demo_rebind_gap_or_active_"
+                            "generation_refused")
+                    elif demo_rebind_proofs:
+                        blocked.append(
+                            "demo_rebind_proof_not_covering")
+                    owed.append(
+                        "active_generation_demo_capture_owed")
+                    binding_ok = False
             for field, demo_value, real_value in (
                     ("symbol", demo_symbol.get("name"),
                      manifest_symbol),
@@ -1314,7 +1507,16 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                         f"demo_binding_field_absent:{field}")
                     binding_ok = False
                 elif demo_value != real_value:
-                    if _demo_gen_mismatch and field in (
+                    if _demo_rebind_accepted and field in (
+                            "server_hmac", "login_hmac"):
+                        # Pairing attested by the dual-signed
+                        # proof, named in owed/scope; rotation
+                        # rewrites every identity HMAC, so
+                        # equality cannot be the test here.
+                        owed.append(
+                            "demo_identity_change_declared:"
+                            f"{field}")
+                    elif _demo_gen_mismatch and field in (
                             "server_hmac", "login_hmac"):
                         pass  # named above, not identity
                     elif allow_demo_identity_change and field in (
@@ -1339,13 +1541,43 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 identity_keys=identity_keys,
                 expected_environment="demo", require_live=True,
                 _demo_recursion=True)
+            # Demo owed that bears on identity binding
+            # propagates; it never vanishes into the real
+            # verdict. Rebind acceptance additionally
+            # requires v2 (source/capture/receipt-bound)
+            # identity on both sides: a transplant-shaped
+            # v1/unbound demo cannot be attested across a
+            # rotation into demo-first proof.
+            for _item in demo_verdict.get("owed") or []:
+                if _item.startswith("identity_binding"):
+                    owed.append(_item)
+            if _demo_rebind_accepted and (
+                    demo_manifest.get(
+                        "identity_binding_hmac") is None
+                    or manifest.get(
+                        "identity_binding_hmac") is None
+                    or any(_i.startswith(
+                        "identity_binding_v1")
+                        for _i in (demo_verdict.get("owed")
+                                   or []) + owed)):
+                _demo_rebind_accepted = False
+                binding_ok = False
+                blocked.append(
+                    "demo_rebind_identity_binding_unbound")
+                _demo_rebind_info = {
+                    "demo_bundle_hash": None,
+                    "demo_key_id": None,
+                    "demo_rebind_proof_hash": None,
+                    "demo_rebound_at": None}
             if demo_verdict["status"] == "complete" \
                     and demo_verdict["proof_level"] == "live_terminal" \
                     and demo_verdict["environment"] == "demo" \
                     and chronology_ok and binding_ok:
                 demo_satisfied = True
                 demo_scope = (
-                    "demo_bundle_reverified_"
+                    "demo_bundle_reverified_rebind_attested"
+                    if _demo_rebind_accepted
+                    else "demo_bundle_reverified_"
                     "identity_change_declared"
                     if allow_demo_identity_change and any(
                         f.startswith(
@@ -1390,14 +1622,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
             blocked = _cap(blocked)
     else:
         status = "complete"
-    bundle_hash = _hash({
-        "manifest_hash": manifest.get("manifest_hash")
-        if isinstance(manifest.get("manifest_hash"), str) else None,
-        "receipt_hash": receipt.get("receipt_hash")
-        if isinstance(receipt.get("receipt_hash"), str) else None,
-        "snapshot_hash": receipt.get("snapshot_hash")
-        if isinstance(receipt.get("snapshot_hash"), str)
-        and _HEX64.match(receipt["snapshot_hash"]) else None})
+    bundle_hash = _bundle_hash_of(manifest, receipt)
     verdict = {
         "schema": SCHEMA,
         "status": status,
@@ -1439,7 +1664,8 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                        "satisfied": demo_satisfied,
                        "scope": demo_scope,
                        "gap_seconds": demo_gap_seconds,
-                       "max_gap_seconds": demo_max_gap_seconds},
+                       "max_gap_seconds": demo_max_gap_seconds,
+                       **_demo_rebind_info},
         "checks": [{"id": step["id"],
                     "status": checks.get(step["id"], "blocked")}
                    for step in runbook()["steps"]],

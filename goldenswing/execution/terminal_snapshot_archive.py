@@ -73,7 +73,7 @@ from goldenswing.execution.terminal_evidence import (
     KEY_ID_RE, MAX_AGE_SECONDS, identity_key_bytes,
     identity_key_id, verify_key_rebind_proof)
 from goldenswing.execution.terminal_snapshot_runbook import (
-    verify_bundle)
+    _bundle_hash_of, _demo_rebind_match, verify_bundle)
 
 SCHEMA = "goldenswing-terminal-snapshot-archive-audit/1"
 INDEX_SCHEMA = "goldenswing-terminal-snapshot-archive-index/1"
@@ -208,7 +208,9 @@ def _symbol_base(symbol):
 
 
 def _demo_binding(demo, record, max_demo_age_seconds,
-                    allow_demo_identity_change):
+                    allow_demo_identity_change,
+                    demo_rebind_proofs=None, identity_keys=None,
+                    active_key_id=None):
     """Reasons ``demo`` cannot prove ``record``; [] means bound.
 
     Symbol must match.  Server/login HMAC must match too unless
@@ -216,11 +218,18 @@ def _demo_binding(demo, record, max_demo_age_seconds,
     account change, in which case the mismatch is named as a
     note by the caller, never silently accepted.  An absent
     binding field on either side is a named reason, not a pass.
+    Rotation day: a demo under the retired generation bound
+    to a real bundle under the active generation by an exact
+    dual-signed demo rebind proof is bound for demo-first
+    chronology (the core verifier names the scope/owed);
+    archive current-evidence still blocks on the latest
+    demo record until it is re-captured active-generation.
     """
     reasons = []
     # Generation mismatch is rotation, not identity change:
     # allow_demo_identity_change never covers it, and an
     # unlabelled side cannot prove its generation.
+    rebind_accepted = False
     if (demo.get("key_id") is None
             or record.get("key_id") is None) and (
             demo.get("login_hmac") != record.get("login_hmac")
@@ -231,9 +240,45 @@ def _demo_binding(demo, record, max_demo_age_seconds,
         # distinguish account change from rotation.
         reasons.append("demo_proof_unbound:key_generation_absent")
     elif demo["key_id"] != record["key_id"]:
-        reasons.append("demo_proof_key_generation_mismatch")
+        match, _proof = _demo_rebind_match(
+            demo_rebind_proofs, identity_keys,
+            demo_key_id=demo["key_id"],
+            real_key_id=record["key_id"],
+            symbol=record.get("symbol")
+            if demo.get("symbol") == record.get("symbol")
+            else None,
+            demo_login_hmac=demo.get("login_hmac"),
+            demo_server_hmac=demo.get("server_hmac"),
+            real_login_hmac=record.get("login_hmac"),
+            real_server_hmac=record.get("server_hmac"),
+            demo_bundle_hash=(demo.get("verdict") or {}).get(
+                "bundle_hash"),
+            real_bundle_hash=record.get("bundle_hash"),
+            demo_captured=demo.get("captured"),
+            real_captured=record.get("captured"))
+        if match == "accepted" \
+                and record["key_id"] == active_key_id \
+                and allow_demo_identity_change:
+            rebind_accepted = True
+        else:
+            reasons.append(
+                "demo_proof_key_generation_mismatch")
+            if match == "ambiguous":
+                reasons.append("demo_rebind_proof_ambiguous")
+            elif match == "accepted" and not \
+                    allow_demo_identity_change:
+                reasons.append(
+                    "demo_rebind_identity_change_undeclared")
+            elif demo_rebind_proofs:
+                reasons.append(
+                    "demo_rebind_proof_not_covering")
     age = int((record["captured"] - demo["captured"])
               .total_seconds())
+    if rebind_accepted and not 0 < age <= 86400:
+        # Rebind path keeps the runbook demo window even
+        # when the archive declares a wider demo age.
+        reasons.append(
+            f"demo_proof_expired:rebind_{age}s>86400s")
     if age > max_demo_age_seconds:
         reasons.append(
             f"demo_proof_expired:{age}s>{max_demo_age_seconds}s")
@@ -247,7 +292,10 @@ def _demo_binding(demo, record, max_demo_age_seconds,
         if not demo_value or not real_value:
             reasons.append(f"demo_proof_unbound:{label}_absent")
         elif demo_value != real_value:
-            if field == "symbol" \
+            if rebind_accepted and field in (
+                    "server_hmac", "login_hmac"):
+                pass  # pairing attested, named by core scope
+            elif field == "symbol" \
                     or not allow_demo_identity_change:
                 reasons.append(f"demo_proof_{label}_mismatch")
     return reasons
@@ -269,8 +317,10 @@ def rebind_covers(rebind_proofs, identity_keys, *,
     pass a shared ``used`` set and a replayed proof (or a
     byte-identical copy) refuses the second transition.
     Missing binding inputs fail closed. Operator
-    attestation only; never capture authenticity, never
-    demo-first."""
+    attestation only; never capture authenticity. This
+    same-environment proof never covers demo-first --
+    that is the distinct demo rebind schema, judged in
+    ``_demo_binding`` / the core verifier."""
     if not isinstance(rebind_proofs, (list, tuple)) \
             or not isinstance(identity_keys, dict) \
             or not isinstance(symbol, str) or not symbol \
@@ -317,7 +367,7 @@ def rebind_covers(rebind_proofs, identity_keys, *,
 
 
 def _verify_all(bundles, *, identity_key, audit_now,
-                identity_keys=None,
+                identity_keys=None, rebind_proofs=None,
                 bundle_paths=None,
                 max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
                 allow_demo_identity_change=False):
@@ -362,6 +412,10 @@ def _verify_all(bundles, *, identity_key, audit_now,
             "key_id": manifest.get("key_id")
             if isinstance(manifest.get("key_id"), str)
             and KEY_ID_RE.match(manifest["key_id"]) else None,
+            "bundle_hash": _bundle_hash_of(
+                manifest,
+                bundle.get("receipt")
+                if isinstance(bundle, dict) else None),
         })
     staged.sort(key=lambda r: (
         r["captured"] is None,
@@ -371,6 +425,18 @@ def _verify_all(bundles, *, identity_key, audit_now,
     records = []
     demos = []  # complete live demo records so far, in order
     seen_real_live = False
+    # Demo rebind proofs ride the same operator-supplied
+    # list as same-environment transition proofs; the
+    # schemas are distinct and neither covers the other's
+    # transition. Filter for the core verifier's cap.
+    _demo_proofs = [
+        p for p in (rebind_proofs or [])
+        if isinstance(p, dict) and p.get("schema") ==
+        "goldenswing-demo-identity-key-rebind/1"] or None
+    _active_raw, _ = identity_key_bytes(identity_key) \
+        if identity_key is not None else (None, None)
+    _active_kid = identity_key_id(_active_raw) \
+        if _active_raw is not None else None
     for sequence, record in enumerate(staged):
         manifest = record["manifest"]
         account = manifest.get("account") \
@@ -391,7 +457,10 @@ def _verify_all(bundles, *, identity_key, audit_now,
             for candidate in reversed(candidates):
                 reasons = _demo_binding(
                     candidate, record, max_demo_age_seconds,
-                    allow_demo_identity_change)
+                    allow_demo_identity_change,
+                    demo_rebind_proofs=_demo_proofs,
+                    identity_keys=identity_keys,
+                    active_key_id=_active_kid)
                 if seen_real_live:
                     # Expiry gates demo -> first real; later
                     # reals are bound by identity/symbol
@@ -422,6 +491,7 @@ def _verify_all(bundles, *, identity_key, audit_now,
                 if demo_used is not None else None,
                 allow_demo_identity_change=
                 allow_demo_identity_change,
+                demo_rebind_proofs=_demo_proofs,
                 demo_max_gap_seconds=_demo_gap)
         except (TypeError, ValueError, KeyError, AttributeError,
                 RecursionError, MemoryError) as exc:
@@ -467,6 +537,9 @@ def _verify_all(bundles, *, identity_key, audit_now,
             and record["captured"] is not None else None,
             "demo_binding_reasons": binding_reasons
             if demo_used is None else [],
+            "demo_rebind_attested": verdict.get(
+                "demo_first", {}).get("scope") ==
+            "demo_bundle_reverified_rebind_attested",
             "demo_identity_change_declared": bool(
                 demo_used is not None
                 and allow_demo_identity_change
@@ -514,7 +587,7 @@ def _entry(record, prev_entry_hash):
 
 def build_archive_index(bundles, *, created_at=None,
                         identity_key=None, identity_keys=None,
-                        bundle_paths=None,
+                        rebind_proofs=None, bundle_paths=None,
                         max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
                         allow_demo_identity_change=False) -> dict:
     """Hash-chained index of kept bundles, hashes only.
@@ -543,6 +616,7 @@ def build_archive_index(bundles, *, created_at=None,
     records = _verify_all(
         list(bundles), identity_key=identity_key,
         identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs,
         audit_now=created_at, bundle_paths=bundle_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)
@@ -837,7 +911,8 @@ def audit_archive(bundles, *, index=None, now=None,
 
     records = _verify_all(
         bundles, identity_key=identity_key,
-        identity_keys=identity_keys, audit_now=now,
+        identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs, audit_now=now,
         bundle_paths=bundle_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)
@@ -1299,16 +1374,25 @@ def audit_archive(bundles, *, index=None, now=None,
             "preceding_demo_sequence":
                 first_real["demo_used_sequence"]
                 if first_real is not None else None,
-            "scope": "demo_reverified_at_capture_by_archive"
-            if first_real is not None and demo_satisfied
-            else ("not_required" if first_real is None
-                  else "missing"),
+            "scope": (
+                "demo_reverified_rebind_attested_by_archive"
+                if first_real is not None and demo_satisfied
+                and first_real.get("demo_rebind_attested")
+                else "demo_reverified_at_capture_by_archive"
+                if first_real is not None and demo_satisfied
+                else ("not_required" if first_real is None
+                      else "missing")),
             "max_demo_age_seconds": max_demo_age_seconds,
             "demo_age_seconds": first_real["demo_age_seconds"]
             if first_real is not None else None,
-            "binding": "symbol+server_hmac+login_hmac"
-            if not allow_demo_identity_change
-            else "symbol+declared_identity_change",
+            "binding": (
+                "symbol+demo_rebind_attested"
+                "+declared_identity_change"
+                if first_real is not None
+                and first_real.get("demo_rebind_attested")
+                else "symbol+server_hmac+login_hmac"
+                if not allow_demo_identity_change
+                else "symbol+declared_identity_change"),
         },
         "index_anchor": {
             "anchored": False,

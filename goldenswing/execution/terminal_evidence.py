@@ -370,6 +370,149 @@ def verify_key_rebind_proof(proof, key_map) -> bool:
         return False
 
 
+# Demo-first rotation proof: a demo bundle captured under
+# the retired generation and the first real bundle captured
+# under the active generation. This is deliberately NOT
+# the same-environment rebind schema above -- that proof
+# carries one environment, so reusing it demo->real would
+# mislabel one side's login/server HMACs. This schema
+# names both environments, binds the exact demo and real
+# bundle hashes, and is dual-signed under both keys. It
+# attests the operator held both keys and pairs the demo
+# identity HMACs to the real identity HMACs across the
+# rotation; it never proves capture authenticity, never
+# proves same-login (demo/real logins normally differ),
+# and never substitutes for re-capturing the demo under
+# the active generation for archive current-evidence.
+DEMO_REBIND_SCHEMA = "goldenswing-demo-identity-key-rebind/1"
+_DEMO_REBIND_FIELDS = {
+    "schema", "old_key_id", "new_key_id",
+    "old_environment", "new_environment", "symbol",
+    "old_login_hmac", "old_server_hmac",
+    "new_login_hmac", "new_server_hmac", "old_bundle_hash",
+    "new_bundle_hash", "rebound_at", "claim_scope",
+    "capture_authenticity_proven", "live_allowed",
+    "promotion_authorized", "hmac_old", "hmac_new"}
+_DEMO_REBIND_CLAIM_SCOPE = (
+    "operator_attested_demo_first_rotation_"
+    "consistency_only_not_capture_authenticity")
+
+
+def _demo_rebind_hmac(raw, side, body):
+    return hmac.new(
+        raw, f"gs-demo-identity-key-rebind-v1:{side}:".encode()
+        + _canonical(body).encode(),
+        hashlib.sha256).hexdigest()
+
+
+def make_demo_key_rebind_proof(
+        *, old_key, new_key, symbol, old_login_hmac,
+        old_server_hmac, new_login_hmac, new_server_hmac,
+        old_bundle_hash, new_bundle_hash, rebound_at):
+    """Dual-signed demo(old gen) -> real(new gen) attestation.
+
+    ``old_bundle_hash`` is the demo bundle hash and
+    ``new_bundle_hash`` the real bundle hash (the runbook
+    verdict ``bundle_hash`` definition); both are authority,
+    not decoration -- a proof minted for any other pair of
+    bundles covers nothing. Raises ValueError on junk.
+    """
+    old_raw, f1 = identity_key_bytes(old_key)
+    new_raw, f2 = identity_key_bytes(new_key)
+    if old_raw is None or new_raw is None:
+        raise ValueError(f"demo_rebind_key:{f1 or f2}")
+    if old_raw == new_raw:
+        raise ValueError("demo_rebind_same_key")
+    hexes = (old_login_hmac, old_server_hmac, new_login_hmac,
+             new_server_hmac, old_bundle_hash, new_bundle_hash)
+    if not isinstance(symbol, str) or not symbol \
+            or len(symbol) > 32 \
+            or not isinstance(rebound_at, str) \
+            or _parse_time(rebound_at) is None \
+            or old_bundle_hash == new_bundle_hash \
+            or any(not isinstance(h, str)
+                   or not re.fullmatch(r"[0-9a-f]{64}", h)
+                   for h in hexes):
+        raise ValueError("demo_rebind_fields_invalid")
+    body = {
+        "schema": DEMO_REBIND_SCHEMA,
+        "old_key_id": identity_key_id(old_raw),
+        "new_key_id": identity_key_id(new_raw),
+        "old_environment": "demo",
+        "new_environment": "real",
+        "symbol": symbol,
+        "old_login_hmac": old_login_hmac,
+        "old_server_hmac": old_server_hmac,
+        "new_login_hmac": new_login_hmac,
+        "new_server_hmac": new_server_hmac,
+        "old_bundle_hash": old_bundle_hash,
+        "new_bundle_hash": new_bundle_hash,
+        "rebound_at": rebound_at,
+        "claim_scope": _DEMO_REBIND_CLAIM_SCOPE,
+        "capture_authenticity_proven": False,
+        "live_allowed": False, "promotion_authorized": False}
+    _hmac_old = _demo_rebind_hmac(old_raw, "old", body)
+    _hmac_new = _demo_rebind_hmac(new_raw, "new", body)
+    body["hmac_old"] = _hmac_old
+    body["hmac_new"] = _hmac_new
+    return body
+
+
+def verify_demo_key_rebind_proof(proof, key_map) -> bool:
+    """True only if both generations in the operator map
+    dual-signed this exact demo->real body. Same fail-closed
+    shape discipline as the same-environment proof: exact
+    field set, environments pinned demo->real, malformed
+    signed fields refuse, labels select keys and the HMACs
+    are the authority."""
+    if not isinstance(proof, dict) \
+            or set(proof) != _DEMO_REBIND_FIELDS \
+            or proof.get("schema") != DEMO_REBIND_SCHEMA \
+            or proof.get("old_environment") != "demo" \
+            or proof.get("new_environment") != "real" \
+            or proof.get("capture_authenticity_proven") is not False \
+            or proof.get("live_allowed") is not False \
+            or proof.get("promotion_authorized") is not False \
+            or proof.get("claim_scope") != _DEMO_REBIND_CLAIM_SCOPE \
+            or not isinstance(key_map, dict):
+        return False
+    _hex64 = re.compile(r"[0-9a-f]{64}\Z")
+    if not isinstance(proof.get("symbol"), str) \
+            or not proof["symbol"] \
+            or len(proof["symbol"]) > 32 \
+            or not isinstance(proof.get("old_key_id"), str) \
+            or not KEY_ID_RE.match(proof["old_key_id"]) \
+            or not isinstance(proof.get("new_key_id"), str) \
+            or not KEY_ID_RE.match(proof["new_key_id"]) \
+            or proof["old_key_id"] == proof["new_key_id"] \
+            or proof.get("old_bundle_hash") \
+            == proof.get("new_bundle_hash") \
+            or _parse_time(proof.get("rebound_at")) is None \
+            or any(not isinstance(proof.get(f), str)
+                   or not _hex64.match(proof[f])
+                   for f in ("old_login_hmac", "old_server_hmac",
+                             "new_login_hmac", "new_server_hmac",
+                             "old_bundle_hash", "new_bundle_hash",
+                             "hmac_old", "hmac_new")):
+        return False
+    old_raw = key_map.get(proof.get("old_key_id"))
+    new_raw = key_map.get(proof.get("new_key_id"))
+    if old_raw is None or new_raw is None \
+            or identity_key_id(old_raw) != proof["old_key_id"] \
+            or identity_key_id(new_raw) != proof["new_key_id"]:
+        return False
+    body = {k: v for k, v in proof.items()
+            if k not in ("hmac_old", "hmac_new")}
+    try:
+        return hmac.compare_digest(
+            _demo_rebind_hmac(old_raw, "old", body),
+            proof["hmac_old"]) and hmac.compare_digest(
+            _demo_rebind_hmac(new_raw, "new", body),
+            proof["hmac_new"])
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
 def _identity_hmac(key_bytes, label, value):
     if key_bytes is None:
         return None

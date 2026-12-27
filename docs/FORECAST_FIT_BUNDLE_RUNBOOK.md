@@ -161,12 +161,20 @@ same `--manifest` + `--identity` pair applies to
   active, prev==active, and proof-without-map; the
   runbook CLI threads `--prev-identity-key-env`
   (verify-old) and refuses a PREV name as the active
-  key, and `--rebind-proof` there is refused by name
-  (`rebind_proof_refused_runbook_map_only`): the runbook
-  verifier is map-only, proofs belong to transition
-  audits. Demo-old + real-new still blocks demo-first
-  even with a proof: re-capture the demo under the new
-  generation on rotation day.
+  key. Demo-old + real-new demo-first is accepted in
+  the core verifier only with a dual-signed demo rebind
+  proof (`make_demo_key_rebind_proof`, distinct schema
+  naming demo->real, exact bundle hashes/HMACs either
+  side, strict demo < rebound_at < real, runbook gap
+  cap, v2 identity binding both sides) plus the
+  demo/real identity-change declaration; scope is named
+  rebind-attested and an active-generation demo capture
+  stays owed. That acceptance is core consistency only:
+  archive latest-record current-evidence still blocks
+  until the demo is re-captured under the new
+  generation, and `mint_live_provenance` scope-allowlists
+  against the rebind scope, so no live token mints from
+  it. Same-environment proofs never cover demo-first.
 - Every persisted verdict/artifact names the evaluated
   tape: `cap_timestamp` (decision clock), per-timeframe
   `evaluated_frame_sources_sha256`, `evaluated_rows` and

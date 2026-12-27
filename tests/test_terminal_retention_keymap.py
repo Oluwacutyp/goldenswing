@@ -7,7 +7,8 @@ from datetime import datetime, timedelta, timezone
 
 from goldenswing.execution.terminal_evidence import (
     identity_binding_hmac, identity_key_bytes,
-    identity_key_map, make_key_rebind_proof)
+    identity_key_map, make_demo_key_rebind_proof,
+    make_key_rebind_proof)
 from goldenswing.execution.terminal_snapshot import produce_manifest
 from goldenswing.execution.terminal_snapshot_archive import (
     audit_archive, build_archive_index)
@@ -167,6 +168,21 @@ def rotated_archive():
     # within demo (rebind-covered); real binds to the
     # fresh new-generation demo.
     return [demo, demo_new, real], proof
+
+
+def demo_rebind_proof(demo, real, rebound_at=None):
+    return make_demo_key_rebind_proof(
+        old_key=OLD, new_key=NEW, symbol="XAUUSD",
+        old_login_hmac=demo["manifest"]["account"]["login_hmac"],
+        old_server_hmac=demo["manifest"]["terminal"][
+            "server_hmac"],
+        new_login_hmac=real["manifest"]["account"]["login_hmac"],
+        new_server_hmac=real["manifest"]["terminal"][
+            "server_hmac"],
+        old_bundle_hash=_bundle_hash(demo),
+        new_bundle_hash=_bundle_hash(real),
+        rebound_at=(rebound_at or
+                    NOW + timedelta(minutes=30)).isoformat())
 
 
 def test_keyless_archive_blocked_never_complete():
@@ -704,34 +720,141 @@ def test_watch_rotation_vocab_and_baseline_declaration():
     assert verified["live_allowed"] is False
 
 
-def test_runbook_cli_rebind_proof_named_refusal(tmp_path):
+def test_demo_old_real_new_core_rebind_acceptance():
+    bundles, same_env_proof = rotated_archive()
+    demo_old, _, real_new = bundles
+    proof = demo_rebind_proof(demo_old, real_new)
+    key_map = identity_key_map(NEW, OLD)
+    verdict = verify_bundle(
+        real_new, now=NOW + timedelta(hours=2),
+        identity_key=NEW, identity_keys=key_map,
+        demo_bundle=demo_old, require_live=True,
+        allow_demo_identity_change=True,
+        demo_rebind_proofs=[proof])
+    assert verdict["status"] == "complete", verdict["findings"]
+    assert verdict["demo_first"]["satisfied"] is True
+    assert verdict["demo_first"]["scope"] == \
+        "demo_bundle_reverified_rebind_attested"
+    assert verdict["demo_first"]["demo_bundle_hash"] == \
+        _bundle_hash(demo_old)
+    assert verdict["demo_first"]["demo_rebind_proof_hash"]
+    assert "active_generation_demo_capture_owed" in \
+        verdict["owed"]
+    assert "demo_rebind_operator_attested" in verdict["owed"]
+    assert verdict["live_allowed"] is False
+    # Identity-change waiver is separate: proof alone blocks.
+    undeclared = verify_bundle(
+        real_new, now=NOW + timedelta(hours=2),
+        identity_key=NEW, identity_keys=key_map,
+        demo_bundle=demo_old, require_live=True,
+        demo_rebind_proofs=[proof])
+    assert undeclared["status"] != "complete"
+    assert "demo_rebind_identity_change_undeclared" in \
+        undeclared["blocked_findings"]
+    # No proof, same-environment proof, boundary rebound,
+    # and tampered pairing all block by name.
+    for proofs in (None, [same_env_proof],
+                   [demo_rebind_proof(demo_old, real_new,
+                                      rebound_at=NOW)]):
+        blocked = verify_bundle(
+            real_new, now=NOW + timedelta(hours=2),
+            identity_key=NEW, identity_keys=key_map,
+            demo_bundle=demo_old, require_live=True,
+            allow_demo_identity_change=True,
+            demo_rebind_proofs=proofs)
+        assert blocked["status"] != "complete"
+        assert "demo_binding_key_generation_mismatch" in \
+            blocked["blocked_findings"]
+    tampered = dict(proof, new_login_hmac="0" * 64)
+    blocked = verify_bundle(
+        real_new, now=NOW + timedelta(hours=2),
+        identity_key=NEW, identity_keys=key_map,
+        demo_bundle=demo_old, require_live=True,
+        allow_demo_identity_change=True,
+        demo_rebind_proofs=[tampered])
+    assert "demo_rebind_proof_not_covering" in \
+        blocked["blocked_findings"]
+
+
+def test_demo_old_real_new_archive_still_owes_recapture():
+    bundles, _ = rotated_archive()
+    demo_old, _, real_new = bundles
+    proof = demo_rebind_proof(demo_old, real_new)
+    verdict = audit_archive(
+        [demo_old, real_new], now=NOW + timedelta(hours=3),
+        identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[proof],
+        allow_demo_identity_change=True)
+    # Demo-first chronology is attested, but archive
+    # current-evidence still blocks until the demo is
+    # re-captured under the active generation.
+    assert verdict["demo_first"]["satisfied"] is True
+    assert verdict["demo_first"]["scope"] == \
+        "demo_reverified_rebind_attested_by_archive"
+    assert verdict["demo_first"]["binding"] == \
+        "symbol+demo_rebind_attested+declared_identity_change"
+    assert verdict["status"] != "complete"
+    assert "archive_latest_record_not_active_generation:demo" \
+        in verdict["blocked_findings"]
+    assert "active_generation_capture_owed" in verdict["owed"]
+    assert verdict["live_allowed"] is False
+
+
+def test_runbook_cli_demo_rebind_proof(tmp_path):
     import os
     import subprocess
     import sys
     from pathlib import Path
-    bundles, proof = rotated_archive()
-    bundle_path = tmp_path / "bundle.json"
-    bundle_path.write_text(json.dumps(bundles[1]))
+    bundles, _ = rotated_archive()
+    demo_old, _, real_new = bundles
+    proof = demo_rebind_proof(demo_old, real_new)
+    real_path = tmp_path / "real.json"
+    real_path.write_text(json.dumps(real_new))
+    demo_path = tmp_path / "demo.json"
+    demo_path.write_text(json.dumps(demo_old))
     proof_path = tmp_path / "rebind.json"
     proof_path.write_text(json.dumps(proof))
     script = Path(__file__).resolve().parents[1] / "scripts" / \
         "terminal_snapshot_runbook.py"
     env = dict(os.environ, GS_TERMINAL_IDENTITY_KEY=NEW,
                GS_TERMINAL_PREV_IDENTITY_KEY=OLD)
+    base = [sys.executable, str(script), "--bundle",
+            str(real_path), "--demo-bundle", str(demo_path),
+            "--expected-environment", "real", "--require-live",
+            "--rebind-proof", str(proof_path)]
+    # Freshness is wall-clock in the CLI; the fixture is
+    # dated, so assert the named demo-first outcome in the
+    # verdict rather than exit 0: scope attested, no
+    # generation-mismatch block.
     run = subprocess.run(
-        [sys.executable, str(script), "--bundle",
-         str(bundle_path), "--rebind-proof",
-         str(proof_path)],
+        base + ["--allow-demo-identity-change"],
         capture_output=True, text=True, env=env)
-    assert run.returncode == 2, run.stdout + run.stderr
-    assert "rebind_proof_refused_runbook_map_only" \
-        in run.stderr
-    # Also refused combined with --runbook printing.
-    run2 = subprocess.run(
+    verdict = json.loads(run.stdout)
+    assert verdict["demo_first"]["scope"] == \
+        "demo_bundle_reverified_rebind_attested", run.stderr
+    assert "demo_binding_key_generation_mismatch" not in \
+        verdict["blocked_findings"]
+    assert verdict["live_allowed"] is False
+    # Without the identity-change declaration: blocked named.
+    run2 = subprocess.run(base, capture_output=True,
+                          text=True, env=env)
+    verdict2 = json.loads(run2.stdout)
+    assert "demo_rebind_identity_change_undeclared" in \
+        verdict2["blocked_findings"]
+    # Proof without demo bundle: usage refusal.
+    run3 = subprocess.run(
+        [sys.executable, str(script), "--bundle",
+         str(real_path), "--rebind-proof", str(proof_path)],
+        capture_output=True, text=True, env=env)
+    assert run3.returncode == 2
+    assert "rebind_proof_without_demo_bundle" in run3.stderr
+    # Still refused combined with --runbook printing.
+    run4 = subprocess.run(
         [sys.executable, str(script), "--runbook",
          "--rebind-proof", str(proof_path)],
         capture_output=True, text=True, env=env)
-    assert run2.returncode == 2, run2.stdout + run2.stderr
+    assert run4.returncode == 2
 
 
 def test_watch_rotation_real_chain_wrappers_and_warnings():

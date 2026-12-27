@@ -558,6 +558,7 @@ def main(argv=None) -> int:
             built = build_archive_index(
                 bundles, identity_key=identity_key,
                 identity_keys=identity_keys,
+                rebind_proofs=rebind_proofs,
                 bundle_paths=labels,
                 max_demo_age_seconds=args.max_demo_age_seconds,
                 allow_demo_identity_change=

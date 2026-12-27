@@ -144,13 +144,14 @@ def _expanded(counter):
 
 
 def _bundle_hashes(bundles, *, identity_key, audit_now,
-                   identity_keys=None,
+                   identity_keys=None, rebind_proofs=None,
                    bundle_paths=None,
                    max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
                    allow_demo_identity_change=False):
     records = _verify_all(
         bundles, identity_key=identity_key,
-        identity_keys=identity_keys, audit_now=audit_now,
+        identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs, audit_now=audit_now,
         bundle_paths=bundle_paths if isinstance(
             bundle_paths, (list, tuple))
         and len(bundle_paths) == len(bundles) else None,
@@ -358,13 +359,15 @@ def audit_retention(plan, before_bundles, current_bundles, *,
     # Observed sets: multiset difference by bundle hash.
     _, before_hashes = _bundle_hashes(
         before_bundles, identity_key=identity_key,
-        identity_keys=identity_keys, audit_now=now,
+        identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs, audit_now=now,
         bundle_paths=before_bundle_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)
     current_records, current_hashes = _bundle_hashes(
         current_bundles, identity_key=identity_key,
-        identity_keys=identity_keys, audit_now=now,
+        identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs, audit_now=now,
         bundle_paths=current_bundle_paths,
         max_demo_age_seconds=max_demo_age_seconds,
         allow_demo_identity_change=allow_demo_identity_change)

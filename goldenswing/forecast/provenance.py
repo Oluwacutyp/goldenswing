@@ -649,6 +649,20 @@ def mint_live_provenance(verdict, frames, *, symbol):
             or _demo.get("required") is not True \
             or _demo.get("satisfied") is not True:
         return None
+    # Scope allowlist: a demo-first verdict satisfied only
+    # by a dual-signed demo rebind proof (demo captured
+    # under the retired generation, never re-captured
+    # under the active one) is core consistency evidence,
+    # never live provenance. Minting requires the demo
+    # re-captured under the active generation, exactly as
+    # the archive latest-record gate demands.
+    if _demo.get("scope") not in (
+            "demo_bundle_reverified_bound",
+            "demo_bundle_reverified_"
+            "identity_change_declared") \
+            or "active_generation_demo_capture_owed" in (
+                verdict.get("owed") or []):
+        return None
     try:
         _captured = pd.Timestamp(verdict.get("captured_at"))
     except Exception:  # noqa: BLE001

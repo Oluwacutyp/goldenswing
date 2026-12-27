@@ -19,11 +19,18 @@ bundle re-verified (--demo-manifest/--demo-receipt, or a combined
 bound to the same exact symbol and server/login hashes; a demo
 hash alone blocks exit 3, never proof.  ``complete`` is
 consistency only -- it does not prove a snapshot was captured.
---rebind-proof is refused by name
-(rebind_proof_refused_runbook_map_only): this verifier is
-map-only (--prev-identity-key-env verify-old); dual-signed
-rebind proofs are judged by archive/continuity/health
-audits over a transition, never by a single bundle.
+Rotation day: --rebind-proof <path> (repeatable, at most
+16) supplies a dual-signed demo rebind proof binding a
+demo bundle captured under the retired generation
+(--prev-identity-key-env verify-old) to this real bundle
+under the active generation; it also requires
+--allow-demo-identity-change (the account-change waiver
+is declared separately, never subsumed by the proof).
+The verdict scope is named rebind-attested and an
+active-generation demo capture stays owed -- archive
+current-evidence and live-provenance minting still
+require that re-capture. A proof that does not cover
+this exact demo/real pair blocks by name.
 The identity key is read only from a GS_*_IDENTITY_KEY
 environment variable, never argv.  Exit 0 = complete (and live,
 if required); exit 3 = blocked/inconsistent; exit 2 = usage /
@@ -176,10 +183,12 @@ def _bundle_from_args(args, prefix=""):
 
 
 def _input_paths(args):
-    return [getattr(args, name) for name in (
+    paths = [getattr(args, name) for name in (
         "bundle", "manifest", "receipt", "snapshot",
         "demo_bundle", "demo_manifest", "demo_receipt")
         if getattr(args, name)]
+    paths += list(getattr(args, "rebind_proof", None) or [])
+    return paths
 
 
 def _check_out(args):
@@ -271,14 +280,21 @@ def main(argv=None) -> int:
                         help="GS_*_IDENTITY_KEY variable name "
                              "(active generation; a PREV name "
                              "is refused)")
+    parser.add_argument("--allow-demo-identity-change",
+                        action="store_true",
+                        help="declare demo/real server and "
+                             "login legitimately differ; "
+                             "required with --rebind-proof, "
+                             "symbol/chronology still enforced")
     parser.add_argument("--rebind-proof", action="append",
-                        default=None,
-                        help="refused by name: the runbook "
-                             "verifier is map-only "
-                             "(--prev-identity-key-env "
-                             "verify-old); rebind proofs "
-                             "belong to archive/continuity/"
-                             "health audits")
+                        default=None, metavar="PATH",
+                        help="dual-signed demo rebind proof "
+                             "JSON binding the retired-"
+                             "generation demo bundle to this "
+                             "real bundle (repeatable, max 16; "
+                             "requires --prev-identity-key-env "
+                             "key and --allow-demo-identity-"
+                             "change)")
     parser.add_argument("--prev-identity-key-env", default=None,
                         help="GS_*_PREV_IDENTITY_KEY variable "
                              "name (retired generation, "
@@ -294,7 +310,7 @@ def main(argv=None) -> int:
             "demo_bundle", "demo_manifest", "demo_receipt",
             "demo_proof_hash", "expected_environment",
             "identity_key_env", "prev_identity_key_env",
-            "rebind_proof",
+            "rebind_proof", "allow_demo_identity_change",
             "out") if getattr(args, name)]
         if args.require_live:
             combined.append("require_live")
@@ -304,14 +320,6 @@ def main(argv=None) -> int:
             return 2
         print(json.dumps(runbook(), indent=2, sort_keys=True))
         return 0
-    if getattr(args, "rebind_proof", None):
-        # Named refusal, never silent ignore and never an
-        # argparse unknown-flag accident: a proof supplied
-        # here would otherwise look accepted while the
-        # single-bundle verifier cannot judge a transition.
-        print("usage: rebind_proof_refused_runbook_map_only",
-              file=sys.stderr)
-        return 2
     identity_env = args.identity_key_env \
         or "GS_TERMINAL_IDENTITY_KEY"
     prev_env = args.prev_identity_key_env \
@@ -336,6 +344,15 @@ def main(argv=None) -> int:
                 "no bundle input: --bundle or "
                 "--manifest + --receipt required")
         demo_bundle = _bundle_from_args(args, prefix="demo_")
+        rebind_proofs = []
+        for _proof_path in args.rebind_proof or []:
+            _proof = _read_json(_proof_path)
+            if not isinstance(_proof, dict):
+                raise InputRefused(
+                    f"rebind_proof_not_object:{_proof_path}")
+            rebind_proofs.append(_proof)
+        if len(rebind_proofs) > 16:
+            raise InputRefused("rebind_proof_too_many:>16")
     except InputRefused as exc:
         print(f"usage: {exc}", file=sys.stderr)
         return 2
@@ -358,6 +375,14 @@ def main(argv=None) -> int:
         except ValueError as exc:
             print(f"usage: {exc}", file=sys.stderr)
             return 2
+    if rebind_proofs and identity_keys is None:
+        print("usage: rebind_proof_without_prev_identity_key",
+              file=sys.stderr)
+        return 2
+    if rebind_proofs and demo_bundle is None:
+        print("usage: rebind_proof_without_demo_bundle",
+              file=sys.stderr)
+        return 2
     try:
         verdict = verify_bundle(
             bundle, identity_key=identity_key,
@@ -365,7 +390,10 @@ def main(argv=None) -> int:
             expected_environment=args.expected_environment,
             require_live=args.require_live,
             demo_bundle=demo_bundle,
-            demo_proof_hash=args.demo_proof_hash)
+            demo_proof_hash=args.demo_proof_hash,
+            allow_demo_identity_change=
+            args.allow_demo_identity_change,
+            demo_rebind_proofs=rebind_proofs or None)
     except ValueError as exc:
         print(f"usage: verify_refused:{type(exc).__name__}",
               file=sys.stderr)

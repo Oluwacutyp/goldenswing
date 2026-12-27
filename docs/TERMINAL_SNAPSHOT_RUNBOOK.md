@@ -34,10 +34,20 @@ trading decision. Where this runbook disagrees with
    blocks named (`identity_key_missing`). After a key
    rotation, `--prev-identity-key-env` (default
    `GS_TERMINAL_PREV_IDENTITY_KEY`) verifies old-generation
-   bundles verify-old only; `--rebind-proof` is refused by
-   name (`rebind_proof_refused_runbook_map_only`) — this
-   verifier is map-only, dual-signed proofs belong to
-   archive/continuity/health transition audits.
+   bundles verify-old only. Rotation day: a demo captured
+   under the retired generation may prove a real bundle
+   under the active generation only with a dual-signed
+   demo rebind proof (`--rebind-proof <path>`, repeatable,
+   max 16; `make_demo_key_rebind_proof` binds the exact
+   demo/real bundle hashes and identity HMACs, both
+   environments named) plus `--allow-demo-identity-change`
+   declared separately. The verdict scope is
+   `demo_bundle_reverified_rebind_attested`, an
+   active-generation demo capture stays owed, and archive
+   current-evidence / live-provenance minting still
+   require that re-capture. A non-covering proof blocks
+   by name; same-environment transition proofs never
+   cover demo-first.
 3. **Declare the broker-server UTC offset.** MT5 tick times
    are server wall time. Pass the server's offset from UTC via
    `--server-utc-offset-seconds`; a wrong offset blocks as

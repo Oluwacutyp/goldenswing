@@ -187,6 +187,27 @@ def test_live_token_bound_to_frames_and_honesty():
     del partial["D1"]
     assert mint_live_provenance(
         _verdict(), partial, symbol="XAUUSD") is None
+    # Demo-first satisfied only by a demo rebind proof
+    # (demo never re-captured under the active generation)
+    # is core evidence, never live provenance: scope
+    # allowlist refuses it even fully signed.
+    rebind_demo = {
+        "required": True, "satisfied": True,
+        "scope": "demo_bundle_reverified_rebind_attested",
+        "gap_seconds": 3600, "max_gap_seconds": 86400,
+        "demo_bundle_hash": "1" * 64,
+        "demo_key_id": "gsik1-" + "2" * 16,
+        "demo_rebind_proof_hash": "3" * 64,
+        "demo_rebound_at": "2026-12-26T05:30:00+00:00"}
+    assert mint_live_provenance(
+        _verdict(demo_first=rebind_demo,
+                 owed=["capture_authenticity_owed",
+                       "active_generation_demo_capture_owed"]),
+        frames, symbol="XAUUSD") is None
+    assert mint_live_provenance(
+        _verdict(owed=["capture_authenticity_owed",
+                       "active_generation_demo_capture_owed"]),
+        frames, symbol="XAUUSD") is None
 
 
 def test_attestation_requires_key_and_binds_payload(monkeypatch):

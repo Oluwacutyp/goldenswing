@@ -372,7 +372,8 @@ def monitor_continuity(bundles, *, index=None,
 
     records = _verify_all(
         bundles, identity_key=identity_key,
-        identity_keys=identity_keys, audit_now=now,
+        identity_keys=identity_keys,
+        rebind_proofs=rebind_proofs, audit_now=now,
         bundle_paths=_parallel_paths(bundle_paths, bundles))
     current_hashes = [r["verdict"].get("bundle_hash")
                       for r in records]
@@ -581,6 +582,7 @@ def monitor_continuity(bundles, *, index=None,
         before_records = _verify_all(
             before_bundles, identity_key=identity_key,
             identity_keys=identity_keys,
+            rebind_proofs=rebind_proofs,
             audit_now=now,
             bundle_paths=_parallel_paths(
                 before_bundle_paths, before_bundles))
