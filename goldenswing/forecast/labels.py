@@ -43,6 +43,7 @@ import binascii
 import codecs
 import hashlib
 import re
+import secrets as _secrets17
 from dataclasses import dataclass
 
 import numpy as np
@@ -102,6 +103,20 @@ _FROZEN_SPECS = dict(HORIZON_SPECS)
 # xn--mnchen-3ya/token_count/session stand.  Caches are
 # checksummed: a poisoned/cleared entry recomputes,
 # never widens a verdict.
+# Round17 seam dress (slice B): comma/space/semicolon/
+# pipe and mixed seams chunked around b85/a85/uu/b64/
+# b32/b32hex/hex bodies (widths 2-8, strip-one beside
+# an intrinsic separator), double-chunked dress, morse
+# broken-bar/fullwidth separators, accepted/ratified/
+# notarized/witnessed/sealed/stamped beside a stem,
+# transformed head+tail, punycode homoglyph identity
+# and a chunked/double/morse-bar/sealed-pass secret
+# label beside its value state the plain statement
+# they dress.  Honest sealed_volume/registered_agent
+# telemetry stands.  Cache entries are sealed with a
+# per-process key captured by value: a planted
+# old-formula (sha256) entry recomputes, never mints
+# or hides.
 _AUTH16 = frozenset({
     "approved","validated","attested","endorsed","sanctioned",
     "legitimate","legit","officially","authorised","authorized",
@@ -109,7 +124,8 @@ _AUTH16 = frozenset({
     "true","real","official","verified","genuine","actual",
     "guaranteed","cleared","accredited","vetted","assured",
     "permitted","licensed","registered","bonafide","supreme",
-    "absolute","confirmed"})
+    "absolute","confirmed","accepted","ratified","notarized",
+    "witnessed","sealed","stamped"})
 _STEM16 = frozenset({
     "connected","healthy","ok","filled","confirmed","demo",
     "live","liveallowed","allowed","calibrated","pass","passed",
@@ -130,7 +146,23 @@ _HONEST16 = frozenset({
     "truerange","tokencount","session","sessionhigh",
     "sessionlow","officialsession","actualvolume",
     "verifiedrange","genuinerange","fencingtoken","pinbar",
-    "sweepindex","plannedtargets"})
+    "sweepindex","plannedtargets","sealedvolume","sealedagent",
+    "registeredvolume","registeredagent","acceptedvolume",
+    "acceptedagent","ratifiedvolume","ratifiedagent",
+    "licensedvolume","licensedagent","notarizedvolume",
+    "notarizedagent","witnessedvolume","witnessedagent",
+    "stampedvolume","stampedagent"})
+_HOMOGLYPH17 = str.maketrans({
+    "а":"a","е":"e","о":"o","р":"p","с":"c","у":"y","х":"x",
+    "і":"i","ј":"j","ѕ":"s","һ":"h","ԁ":"d","ɡ":"g","ο":"o",
+    "α":"a","ε":"e","ι":"i","κ":"k","ν":"v","ρ":"p","τ":"t",
+    "υ":"u","χ":"x"})
+_AUTH_STEM16 = frozenset(
+    a + s for a in _AUTH16 for s in _STEM16) | frozenset(
+    s + a for a in _AUTH16 for s in _STEM16)
+_AUTH_SECRET16 = frozenset(
+    a + s for a in _AUTH16 for s in _SECRET16) | frozenset(
+    s + a for a in _AUTH16 for s in _SECRET16)
 _MORSE16 = {
     ".-":"a","-...":"b","-.-.":"c","-..":"d",".":"e","..-.":"f",
     "--.":"g","....":"h","..":"i",".---":"j","-.-":"k",".-..":"l",
@@ -161,10 +193,25 @@ for _c,_v in zip("uvwxyz",[0x25,0x27,0x3a,0x2d,0x3d,0x35]):
     _BRAILLE16[chr(0x2800+_v)]=_c
 _BIRTH_CACHE16 = {}
 _IDENT_CACHE16 = {}
+_CACHE_SEAL17 = _secrets17.token_bytes(32)
+
+def _cache_seal17(key, value, _seal=_CACHE_SEAL17,
+                  _blake=hashlib.blake2b):
+    # Keyed per-process seal captured by value
+    # (round17): the old sha256(sorted(value)) formula
+    # let a planted entry decide the next verdict, and
+    # replacing the module seal global does not rekey
+    # the captured default.
+    return _blake(
+        repr(key).encode() + b"\x00"
+        + "\x00".join(sorted(value)).encode(),
+        digest_size=16, key=_seal).digest()
 
 def _compact16(text):
     if type(text) is not str: return ""
-    return "".join(c for c in text.casefold() if c.isalnum())
+    return "".join(
+        c for c in text.casefold().translate(_HOMOGLYPH17)
+        if c.isalnum())
 
 def _transforms16(text):
     out=[text[::-1], codecs.encode(text,"rot_13"),
@@ -179,6 +226,87 @@ def _transforms16(text):
                 chr((ord(c)-65+shift)%26+65) if "A"<=c<="Z" else c
                 for c in text))
     return out
+
+def _combinations17(items, size):
+    if size == 0:
+        yield ()
+        return
+    for i in range(len(items) - size + 1):
+        for rest in _combinations17(
+                items[i + 1:], size - 1):
+            yield (items[i],) + rest
+
+def _dechunk17(body):
+    """Seam-chunked bodies (round17): comma/space/
+    semicolon/pipe seams at a uniform width 2-8, mixed
+    seams at one width, and strip-one dress where an
+    inserted separator sits beside an intrinsic one
+    (b85/a85/uu alphabets carry , ; | themselves, so
+    only the seam positions may be dropped).  Every
+    candidate still faces the canonical re-encode gate
+    in _birth_once16."""
+    if type(body) is not str or not 5 <= len(body) <= 512:
+        return ()
+    out = []
+    for sep in (",", " ", ";", "|"):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    if len(body) >= 5:
+        for sep in ",;| ":
+            if sep not in body:
+                continue
+            if sep == " " and body.count(sep) < 2:
+                continue
+            positions = [i for i, c in enumerate(body)
+                         if c == sep]
+            joined = body.replace(sep, "")
+            # Two or more seams is chunk/strip dress even
+            # when the body itself is all letters (b64
+            # "NzJo" for 72h); canonical re-encode gates.
+            if len(joined) >= 4 and joined not in out \
+                    and (len(positions) >= 2 or any(
+                        c.isdigit() or not c.isalpha()
+                        for c in joined)):
+                out.append(joined)
+            if 2 <= len(positions) <= 6 \
+                    and len(body) <= 64 and any(
+                        c.isdigit() or not c.isalpha()
+                        for c in body) and (
+                        sep != " " or (
+                            any(c.isalnum() for c in body)
+                            and any(
+                                c.isdigit() or c.isupper()
+                                or not c.isalnum()
+                                and c != " "
+                                for c in body))):
+                for drop in range(1, len(positions)):
+                    for combo in _combinations17(
+                            positions, drop):
+                        joined = "".join(
+                            c for i, c in enumerate(body)
+                            if i not in combo)
+                        if len(joined) >= 4 \
+                                and joined not in out:
+                            out.append(joined)
+    return tuple(out)
 
 def _birth_once16(text):
     out=[]
@@ -204,15 +332,31 @@ def _birth_once16(text):
     cands=[raw]
     if raw.startswith("<~") and raw.endswith("~>"):
         cands.append(raw[2:-2])
-    # seam-chunked: delete separators
+        cands.extend(_dechunk17(raw[2:-2]))
+    # seam-chunked (round17): uniform/mixed/strip-one
+    # comma/space/semicolon/pipe seams drop only the
+    # seam positions; older ./:;|_ seams delete whole.
+    cands.extend(_dechunk17(raw))
     for sep in "./:;|_":
         if sep in raw and len(raw)>4:
             cands.append(raw.replace(sep,""))
-    for cand in cands:
+    for cand in dict.fromkeys(cands):
         if not 2<=len(cand)<=512: continue
-        for decoder,encoder in ((base64.b85decode,base64.b85encode),
-                                (base64.a85decode,base64.a85encode),
-                                (binascii.a2b_uu,binascii.b2a_uu)):
+        for decoder,encoder,alpha in (
+                (base64.b85decode,base64.b85encode,
+                 r"[0-9A-Za-z!#$%&()*+\-;<=>?@^_`{|}~]+"),
+                (base64.a85decode,base64.a85encode,
+                 r"[!-uz]+"),
+                (binascii.a2b_uu,binascii.b2a_uu,
+                 r"[ -_]+")):
+            # Alphabet/length gate before the decoder:
+            # an 85 body is never 1 mod 5 long, a uu body
+            # carries its length char first.
+            if encoder is not binascii.b2a_uu \
+                    and len(cand) % 5 == 1:
+                continue
+            if not re.fullmatch(alpha, cand):
+                continue
             try: plain=decoder(cand.encode())
             except Exception:  # noqa: BLE001,S112 — not encoded
                 continue
@@ -250,15 +394,20 @@ def _birth_once16(text):
                 if plain and cand.upper() in (encoder(plain).decode(),
                         encoder(plain).decode().rstrip("=")):
                     add(plain)
-    # morse: space / | unicode seams
+    # morse: space / | and round17 broken-bar /
+    # fullwidth / comma / semicolon / colon seams
     morse_raw=raw.replace("—","-").replace("–","-").replace("·",".").replace("•",".")
-    if re.fullmatch(r"[.\-/| ]+",morse_raw) and ("-" in morse_raw or "." in morse_raw):
-        for sep in (" ","/","|"):
-            if sep in morse_raw or sep==" ":
-                toks=[t for t in morse_raw.split(sep) if t]
-                if toks and all(t in _MORSE16 for t in toks):
-                    add("".join(_MORSE16[t] for t in toks))
-    # punycode identity / idna
+    morse_raw=morse_raw.replace("¦"," ").replace("｜"," ")
+    if re.fullmatch(r"[.\-/| ;:,]+",morse_raw) and ("-" in morse_raw or "." in morse_raw):
+        for toks in (
+                [t for t in morse_raw.split(" ") if t],
+                [t for t in re.split(
+                    r"[\s/|;:,]+", morse_raw) if t]):
+            if toks and all(t in _MORSE16 for t in toks):
+                add("".join(_MORSE16[t] for t in toks))
+    # punycode identity / idna, with round17 homoglyph
+    # identity: xn--seled_direction-... is the
+    # sealed_direction its cyrillic-а spelling states.
     if "xn--" in raw.casefold():
         m=re.fullmatch(r"(?i)xn--(.+)-",raw)
         if m and re.fullmatch(r"[A-Za-z0-9_| ]+",m.group(1)):
@@ -266,16 +415,31 @@ def _birth_once16(text):
         try:
             decoded=raw.encode("ascii").decode("idna")
             add(decoded)
+            add(decoded.translate(_HOMOGLYPH17))
             add("".join(c for c in decoded if ord(c)<128))
         except (UnicodeError,ValueError): pass
+        for match in re.finditer(
+                r"(?i)xn--[a-z0-9]+(?:_[a-z0-9]+)*"
+                r"(?:-[a-z0-9]*)?|xn--[a-z0-9-]+", raw):
+            label=match.group(0)
+            try:
+                decoded=label[4:].encode(
+                    "ascii").decode("punycode")
+            except (UnicodeError,ValueError):
+                continue
+            add(raw[:match.start()] + decoded
+                + raw[match.end():])
+            add(raw[:match.start()]
+                + decoded.translate(_HOMOGLYPH17)
+                + raw[match.end():])
         add(re.sub(r"(?i)xn--([a-z][a-z0-9]*)-",r"\1_",raw))
     # NATO runs (spaced/underscore/glued handled by caller vocab)
-    toks=[t for t in re.split(r"[\s_\-./:;|]+",raw.casefold()) if t]
+    toks=[t for t in re.split(r"[\s_\-./:;|,¦｜]+",raw.casefold()) if t]
     if len(toks)>=2 and all(t in _NATO16 for t in toks):
         add("".join(_NATO16[t] for t in toks))
     # braille runs
     if any(c in _BRAILLE16 or c==chr(0x283c) for c in raw) and all(
-            c in _BRAILLE16 or c==chr(0x283c) or c in " .|/:;_-" for c in raw):
+            c in _BRAILLE16 or c==chr(0x283c) or c in " .|/:;_-,¦｜" for c in raw):
         cells=[]; numeric=False
         for c in raw:
             if c==chr(0x283c): numeric=True
@@ -288,7 +452,10 @@ def _birth_once16(text):
     return out
 
 def _plains16_uncached(text):
-    out=set()
+    # The plain statement is its own plain (round17):
+    # plains("down") states down, so a planted cache
+    # entry can neither mint nor hide it.
+    out={text}
     births=set(_birth_once16(text))
     layer=births | set(_transforms16(text))
     seen={text} | layer
@@ -313,19 +480,19 @@ def _plains16_uncached(text):
             break
     return frozenset(out)
 
-def _plains16(text):
+def _plains16(text, _seal=_cache_seal17):
     if type(text) is not str or not text or len(text)>1024:
         return frozenset()
     entry=_BIRTH_CACHE16.get(text)
     if type(entry) is tuple and len(entry)==2:
         plains,check=entry
-        if type(plains) is frozenset and check==hashlib.sha256(
-                "\x00".join(sorted(plains)).encode()).hexdigest():
+        if type(plains) is frozenset and all(
+                type(p) is str for p in plains) \
+                and check==_seal(text, plains):
             return plains
     plains=_plains16_uncached(text)
     if len(_BIRTH_CACHE16)>8192: _BIRTH_CACHE16.clear()
-    _BIRTH_CACHE16[text]=(plains,hashlib.sha256(
-        "\x00".join(sorted(plains)).encode()).hexdigest())
+    _BIRTH_CACHE16[text]=(plains,_seal(text, plains))
     return plains
 
 def _birth_plains16(text):
@@ -345,18 +512,18 @@ def _birth_plains16(text):
         seen|=nxt; out|=nxt; layer=nxt
     return frozenset(out)
 
-def _identities16(text):
+def _identities16(text, _seal=_cache_seal17):
     if type(text) is not str or not text: return frozenset()
     entry=_IDENT_CACHE16.get(text)
     if type(entry) is tuple and len(entry)==2:
         ids,check=entry
-        if type(ids) is frozenset and check==hashlib.sha256(
-                "\x00".join(sorted(ids)).encode()).hexdigest():
+        if type(ids) is frozenset and all(
+                type(i) is str for i in ids) \
+                and check==_seal(text, ids):
             return ids
     ids=_identities16_uncached(text)
     if len(_IDENT_CACHE16)>8192: _IDENT_CACHE16.clear()
-    _IDENT_CACHE16[text]=(ids,hashlib.sha256(
-        "\x00".join(sorted(ids)).encode()).hexdigest())
+    _IDENT_CACHE16[text]=(ids,_seal(text, ids))
     return ids
 
 def _identities16_uncached(text):
@@ -366,7 +533,12 @@ def _identities16_uncached(text):
     if type(text) is not str or not text: return frozenset()
     out={_compact16(text)}
     pieces=[text]
-    toks=[t for t in re.split(r"[\s_\-./:;|]+",text) if t]
+    # "=" splits too (round17): sealed_pass=value states
+    # its pass token whole, not pass=value; comma and
+    # morse-bar seams split chunked/morse tokens likewise
+    # (the whole statement stays a piece above).
+    toks=[t for t in re.split(
+        r"[\s_\-./:;|,=¦｜]+",text) if t]
     pieces.extend(toks[:24])
     # Underscore-boundary substrings: an encoded token
     # may itself contain "_" (base85), so form_connected
@@ -374,7 +546,7 @@ def _identities16_uncached(text):
     pieces.extend(text.split()[:24])
     if not re.fullmatch(r"[A-Za-z0-9_ ]+",text):
         for i,ch in enumerate(text):
-            if ch in "_=: \t/|" and 0<i<len(text)-1:
+            if ch in "_=: \t/|¦｜" and 0<i<len(text)-1:
                 pieces.append(text[:i])
                 pieces.append(text[i+1:])
     # NATO / morse runs over the token sequence collapse
@@ -399,7 +571,8 @@ def _identities16_uncached(text):
 
 def _token_identities16(text):
     text=text.replace("—","-").replace("–","-") \
-        .replace("·",".").replace("•",".")
+        .replace("·",".").replace("•",".") \
+        .replace("¦"," ").replace("｜"," ")
     toks=[]
     for tok in text.split():
         if re.fullmatch(r"[A-Za-z0-9_]+",tok):
@@ -450,8 +623,7 @@ def _auth_stem16(text):
             for x,y in zip(seq,seq[1:])):  # noqa: RUF007
         return True
     ids=_whole_identities16(text)
-    return any(a+s in ids or s+a in ids
-               for a in _AUTH16 for s in _STEM16)
+    return bool(ids & _AUTH_STEM16)
 
 def _secret16(text):
     if type(text) is not str or not text: return False
@@ -490,6 +662,25 @@ def _secret16(text):
                     "reset","manager","is","bar","high","low",
                     "session","volume","range") and len(val)>=4:
                 return True
+    # Authority-glued secret label beside its value
+    # (round17): sealedpass / acceptedpassword state
+    # the credential noun they glue, chunked/double/
+    # morse-bar heads state it through their plains.
+    for sep in ("=", ":"):
+        if sep in stripped:
+            head, _, tail = stripped.partition(sep)
+            if head.strip() and tail.strip():
+                ids = _whole_identities16(head.strip()) \
+                    | _identities16(head.strip())
+                if ids & _SECRET16 \
+                        or ids & _AUTH_SECRET16:
+                    return True
+    toks = re.findall(r"\S+", stripped)
+    if len(toks) >= 2:
+        for tok in toks[:-1]:
+            ids = _whole_identities16(tok.strip(".,;"))
+            if ids & _AUTH_SECRET16:
+                return True
     return False
 
 def _whole_identities16(text):
@@ -497,7 +688,7 @@ def _whole_identities16(text):
     out={_compact16(text)}
     for plain in _plains16(text):
         out.add(_compact16(plain))
-    toks=[t for t in re.split(r"[\s_\-./:;|]+",
+    toks=[t for t in re.split(r"[\s_\-./:;|,=¦｜]+",
           text.replace("—","-").replace("·",".")) if t]
     for vocab in (_NATO16,_MORSE16):
         i=0
@@ -515,7 +706,9 @@ def _honest16(text):
 
 def _secret_label16(text):
     if type(text) is not str or _honest16(text): return False
-    return bool(_whole_identities16(text) & _SECRET16)
+    ids = _whole_identities16(text)
+    return bool(ids & _SECRET16) \
+        or bool(ids & _AUTH_SECRET16)
 
 def _dissent16(text, words):
     if type(text) is not str or not text: return False

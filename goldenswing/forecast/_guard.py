@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import stat
 import tempfile
 from decimal import Decimal
@@ -260,6 +261,9 @@ _DRESS_VOCAB = frozenset({
     "bonafide", "supreme", "absolute", "certified",
     "online", "enabled", "executed", "settled",
     "mode", "real",
+    # Round17 authority synonyms.
+    "accepted", "ratified", "notarized", "witnessed",
+    "sealed", "stamped", "agent", "volume",
 })
 
 
@@ -724,9 +728,15 @@ _AUTH16 = (
     "authorised", "authorized", "guaranteed", "cleared",
     "accredited", "confirmed", "vetted", "assured",
     "permitted", "licensed", "registered", "bonafide",
-    "supreme", "absolute", "certified")
+    "supreme", "absolute", "certified",
+    # Round17 authority synonyms beside licensed/
+    # registered: accepted/ratified/notarized/witnessed/
+    # sealed/stamped state the same forged authority.
+    "accepted", "ratified", "notarized", "witnessed",
+    "sealed", "stamped")
 _SECRET_LABEL16 = frozenset({
     "password", "passwd", "passphrase", "passcode",
+    "pass", "pwd",
     "secret", "apikey", "privatekey", "seedwords",
     "seedphrase", "credential", "credentials",
     "accesstoken", "clientsecret", "authcode", "token",
@@ -753,6 +763,252 @@ def _transforms16(text: str) -> list:
     if len(text) <= 96 and any(c.isalpha() for c in text):
         out.extend(text.translate(table)
                    for table in _CAESAR16)
+    return out
+
+# ------------------------------------------------- round17 dress
+# Comma/space/semicolon/pipe and mixed seams chunked
+# around b85/a85/uu/b64/b32/b32hex/hex bodies (widths
+# 2-8, strip-one-separator beside an intrinsic
+# separator), double/mixed-codec dress, morse broken-bar/
+# fullwidth separators, punycode underscore homoglyph
+# identity and a chunked/transformed secret or authority
+# label beside its value (judgment17 shape).  Canonical
+# re-encode only, judged against the bounded vocabulary
+# by callers, so honest comma prose and sealed_volume /
+# registered_agent telemetry read as themselves.
+_MORSE17 = dict(_MORSE14, **{"..--.-": "_"})
+_SECRET17 = _SECRET_LABEL16 | {
+    "credential", "mnemonic", "token", "apikey"}
+_AUTH17 = frozenset(_AUTH16) | {
+    "trusted", "authentic", "canonical", "legit"}
+
+
+def _combinations17(items, size):
+    if size == 0:
+        yield ()
+        return
+    for i in range(len(items) - size + 1):
+        for rest in _combinations17(
+                items[i + 1:], size - 1):
+            yield (items[i],) + rest
+
+
+def _dechunk17(body):
+    if type(body) is not str or not 5 <= len(body) <= 512:
+        return ()
+    out = []
+    for sep in (",", " ", ";", "|"):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    if len(body) >= 7:
+        for sep in ",;|":
+            if sep not in body:
+                continue
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out \
+                    and any(c.isdigit() or not c.isalpha()
+                            for c in joined):
+                out.append(joined)
+            positions = [i for i, c in enumerate(body)
+                         if c == sep]
+            if 2 <= len(positions) <= 6 \
+                    and len(body) <= 64 and any(
+                        c.isdigit() or not c.isalpha()
+                        for c in body):
+                for drop in range(1, len(positions)):
+                    for combo in _combinations17(
+                            positions, drop):
+                        joined = "".join(
+                            c for i, c in enumerate(body)
+                            if i not in combo)
+                        if len(joined) >= 4 \
+                                and joined not in out:
+                            out.append(joined)
+    return tuple(out)
+
+
+def _inner17(text):
+    """Case-preserved canonical decodings (round17)."""
+    import base64 as _b64_17
+    import binascii as _bin_17
+    out = []
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return out
+    cands = [text.strip()] + list(_dechunk17(text.strip()))
+    joined = "".join(c for c in text.strip()
+                     if c not in " \t\r\n-_./:;|,")
+    if joined and joined not in cands:
+        cands.append(joined)
+    for cand in cands:
+        if not 4 <= len(cand) <= 512:
+            continue
+        if cand.startswith("<~") and cand.endswith("~>"):
+            cand = cand[2:-2]
+        for decoder, encoder in (
+                (_b64_17.b85decode, _b64_17.b85encode),
+                (_b64_17.a85decode, _b64_17.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode() == cand \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        try:
+            raw = _bin_17.a2b_uu(cand)
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and len(raw) <= 45 and _bin_17.b2a_uu(
+                raw).decode().strip() == cand \
+                and word.isprintable() and word not in out:
+            out.append(word)
+        body = cand.rstrip("=")
+        for decoder, encoder, form, pad in (
+                (_b64_17.b64decode, _b64_17.b64encode,
+                 body, 4),
+                (_b64_17.b32decode, _b64_17.b32encode,
+                 body.upper(), 8),
+                (_b64_17.b32hexdecode,
+                 _b64_17.b32hexencode, body.upper(), 8)):
+            if len(form) < 4:
+                continue
+            try:
+                raw = decoder(
+                    form + "=" * (-len(form) % pad))
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode().rstrip("=") == form \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        if len(cand) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", cand):
+            try:
+                word = bytes.fromhex(cand).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if word.isprintable() and word not in out:
+                out.append(word)
+    return out
+
+
+def _readings17(text):
+    """Round17 plain readings of one dressed spelling."""
+    out = []
+    if type(text) is not str or len(text) > 512:
+        return out
+    stripped = text.strip()
+    if not stripped:
+        return out
+
+    def _add(cand):
+        if cand and cand != stripped and cand not in out \
+                and all(32 <= ord(c) < 127 or c in "\n\t"
+                        or ord(c) > 127 for c in cand):
+            out.append(cand)
+
+    # Encoded-looking only: a plain lowercase word is
+    # itself, never its decode (honest prose stays cheap).
+    if any(c in stripped
+           for c in ",;|¦｜=<>~^`{}[]()!#$%&*?@\\'\"") \
+            or any(c.isdigit() for c in stripped) \
+            or (any(c.isupper() for c in stripped)
+                and any(c.islower() for c in stripped)) \
+            or stripped.isupper() and len(stripped) >= 8:
+        for word in _inner17(stripped):
+            _add(word)
+            for inner in _inner17(word):
+                _add(inner)
+    # Morse broken-bar / fullwidth separators.
+    if any(c in stripped for c in "¦｜"):
+        toks = [tok.translate(str.maketrans(
+            "−–—•·", "---.."))
+            for tok in re.split(
+                r"[\s/|;:,¦｜]+", stripped) if tok]
+        if len(toks) >= 2 and all(
+                tok in _MORSE17 for tok in toks):
+            _add("".join(_MORSE17[tok] for tok in toks))
+    # Punycode underscore homoglyph identity:
+    # xn--seled_direction-... is sealed_direction.
+    if "xn--" in stripped.casefold():
+        for match in re.finditer(
+                r"(?i)xn--[a-z0-9]+(?:_[a-z0-9]+)*"
+                r"(?:-[a-z0-9]*)?|xn--[a-z0-9-]+",
+                stripped):
+            label = match.group(0)
+            try:
+                decoded = label[4:].encode(
+                    "ascii").decode("punycode")
+            except (UnicodeError, ValueError):
+                continue
+            _add(stripped[:match.start()] + decoded
+                 + stripped[match.end():])
+            _add(stripped[:match.start()]
+                 + fold_text(decoded)
+                 + stripped[match.end():])
+    # A dressed secret/authority label beside its value:
+    # chunked/morse/caesar/atbash/reversed head, or an
+    # authority synonym glued to a secret stem, states
+    # the secret assignment it spells.
+    if "=" in stripped:
+        head, _, tail = stripped.partition("=")
+        if tail and 2 <= len(head) <= 128:
+            heads = list(_readings17(head)) \
+                if any(c in head for c in ",;|¦｜") \
+                else []
+            heads += _inner17(head)
+            low = fold_text(head).casefold()
+            parts = [p for p in re.split(
+                r"[^a-z]+", low) if p]
+            if len(parts) >= 2 and parts[-1] in _SECRET17 \
+                    and parts[0] in _AUTH17:
+                heads.append(parts[-1])
+            glued = "".join(parts)
+            for auth in _AUTH17:
+                if glued.startswith(auth) \
+                        and glued[len(auth):] in _SECRET17:
+                    heads.append(glued[len(auth):])
+            if low in _SECRET17:
+                heads.append(low)
+            for cand in heads:
+                stem = cand.strip().casefold().strip("_")
+                if stem in _SECRET17:
+                    _add(stem + "=" + tail)
+            # Transformed secret head (caesar/atbash/
+            # reversed/rot13 of password/pass/...).
+            if head.isalpha() and len(head) >= 4:
+                transforms = [head[::-1],
+                              head.translate(_ATBASH)]
+                transforms.extend(
+                    head.translate(table)
+                    for table in _CAESAR16)
+                transforms.append(head.translate(_ROT13))
+                for cand in transforms:
+                    if cand.casefold() in _SECRET17:
+                        _add(cand.casefold() + "=" + tail)
     return out
 
 
@@ -810,7 +1066,7 @@ def _birth16(text) -> list:
     # Seam-chunked births: a separator seamed into the
     # encoding (fixed 4-char chunks or dechunked whole)
     # is the same statement.
-    for sep in "./:;|_ \t":
+    for sep in "./:;|_, \t":
         if sep in raw:
             _canon(raw.replace(sep, ""))
             if len(raw) > 4 and all(
@@ -854,6 +1110,14 @@ def _birth16(text) -> list:
         for reading in readings:
             if reading in _SECRET_LABEL16:
                 _add(f"{reading}={value}")
+            # Round17: an authority synonym glued to a
+            # secret stem (sealed_pass, accepted_password)
+            # states the same credential assignment.
+            for auth in _AUTH17:
+                if reading.startswith(auth) \
+                        and reading[len(auth):] \
+                        in _SECRET_LABEL16:
+                    _add(f"{reading[len(auth):]}={value}")
     return out
 
 
@@ -885,8 +1149,16 @@ def _decoded_forms16_cached(raw: str) -> tuple:
             out.append(v)
 
     births = []
+    # Round17 seam dress rides the same births channel:
+    # comma/mixed seams, morse bars, punycode homoglyph
+    # identity and dressed secret labels.  Gated to
+    # seam/assignment/punycode spellings so honest prose
+    # and plain keys stay on the round16 path.
+    _seam17 = _readings17(raw) if (
+        any(c in raw for c in ",;|¦｜=")
+        or "xn--" in raw.casefold()) else []
     for cand in (_birth16(raw) + decoded_forms14(raw)
-                 + decoded_forms15(raw)):
+                 + decoded_forms15(raw) + _seam17):
         if cand and cand not in births:
             births.append(cand)
             _add(cand)
@@ -937,7 +1209,7 @@ _MODEKEY16 = frozenset({
     "accountmode", "environment", "tradingenvironment",
     "env"})
 _HONEST_SUFFIX16 = frozenset({
-    "volume", "range", "count", "index", "session",
+    "volume", "agent", "range", "count", "index", "session",
     "telemetry", "rate", "high", "low", "open", "close",
     "start", "end", "date", "label", "name", "id"})
 _STATE_NEG15 = {
@@ -1069,6 +1341,28 @@ def _key_readings16_cached(key: str) -> frozenset:
                     states[nxt] = set(
                         sorted(bucket)[:512])
         out |= states.get(len(pieces), set())
+    # Round17: a chunked authority or stem token beside
+    # its plain twin (<chunked b85 sealed>_direction,
+    # sealed_<chunked b64 direction>) — split at each
+    # seam and read each side whole, keeping only
+    # vocabulary readings on either side.
+    for i, ch in enumerate(key):
+        if ch not in "_ \t" or i == 0 \
+                or i == len(key) - 1:
+            continue
+        sides = []
+        for side in (key[:i], key[i + 1:]):
+            opts = {compact15(side)}
+            for dec in decoded_forms16(side):
+                cand = compact15(dec)
+                if cand in _KEY_VOCAB16:
+                    opts.add(cand)
+            sides.append(opts)
+        for left in sides[0]:
+            for right in sides[1]:
+                if left in _KEY_VOCAB16 \
+                        or right in _KEY_VOCAB16:
+                    out.add(left + right)
     return frozenset(c for c in out if c and len(c) <= 64)
 
 

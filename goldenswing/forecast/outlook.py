@@ -573,10 +573,13 @@ def _value_dissent(value: Any, depth: int = 0) -> bool:
                    for v in list(value)[:64])
     if value is not None and not isinstance(
             value, (list, tuple, set, frozenset, dict, str,
-                    int, float, bool)) and depth == 0:
+                    int, float, bool)):
         # Stored fields / descriptor statements (round16):
         # a holder or property stating note=down beside the
-        # exact facts is that statement.  Vocab is pinned
+        # exact facts is that statement.  Round17: the scan
+        # rides at any depth (meta=[obj] / meta={inner: obj}
+        # stating sealed_direction=-1), bounded above.
+        # Vocab is pinned
         # across the descriptor read and restored before
         # judging, so a callback cannot clear it mid-read.
         _pin16 = _pin_vocab16()
@@ -615,6 +618,61 @@ def _value_dissent(value: Any, depth: int = 0) -> bool:
             return False
         return any(_value_dissent(v, depth + 1) for v in items)
     return False
+
+
+_AUTH17_HEADS = (
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped",
+    "official", "verified", "certified", "authorised",
+    "authorized", "confirmed", "approved", "real")
+_HONEST17_TAILS = (
+    "volume", "agent", "range", "count", "index",
+    "session", "telemetry", "rate", "high", "low",
+    "open", "close", "start", "end", "date", "label",
+    "name", "id")
+
+
+def _honest_nested17(value: Any, depth: int = 0) -> bool:
+    """A wrapper whose whole nested content is honest
+    telemetry (round17): meta={sealed_volume: 3,
+    registered_agent: x} stands beside the exact facts;
+    any unknown/dissenting nested field keeps the
+    wrapper blanket.  Authority head + honest tail only,
+    scalar leaves, no forged/dissenting statement."""
+    if depth > 3:
+        return False
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)[:64]
+        return bool(items) and all(
+            _honest_nested17(v, depth + 1) for v in items)
+    layers = _layers15(value)
+    if layers is None:
+        stored = getattr(value, "__dict__", None)
+        if type(stored) is not dict or not stored:
+            return False
+        layers = [stored]
+    seen = False
+    for layer in layers:
+        for key, val in list(layer.items())[:64]:
+            if type(key) is not str:
+                return False
+            seen = True
+            compact = _compact_key(key)
+            if compact in _WRAPPER_COMPACT:
+                if not _honest_nested17(val, depth + 1):
+                    return False
+                continue
+            honest_key = compact in _HONEST_COMPACT or any(
+                compact == head + tail
+                for head in _AUTH17_HEADS
+                for tail in _HONEST17_TAILS)
+            if not honest_key or _forged15(key, val) \
+                    or _value_dissent(val, depth + 1) \
+                    or not isinstance(
+                        val, (str, int, float, bool,
+                              type(None))):
+                return False
+    return seen
 
 
 def _dissent_key(key: Any, value: Any = None,
@@ -669,7 +727,10 @@ def _dissent_key(key: Any, value: Any = None,
                 or type(value).__name__ in (
                     "ChainMap", "mappingproxy", "deque",
                     "ndarray", "SimpleNamespace")):
-            return True
+            # Round17: honest-only nested telemetry stands;
+            # dissenting or unknown nested content keeps
+            # the wrapper blanket.
+            return not _honest_nested17(value)
         if cand in _PHRASE_DISSENT:
             return True
         if _DISSENT_KEY_RE.fullmatch(cand):
@@ -1052,6 +1113,27 @@ def _clean_text(value, limit=80) -> str:
     # Homoglyph dress (round13): "p\u0430ssword is X" /
     # "t\u0430ke long now" leaked past every keyword pattern.
     first = _fold_text(first)
+    # Round17: an honest numeric counter (token_count=42,
+    # pass_rate=0.87, pwd_index=3) is telemetry, not a
+    # credential statement — protect it whole before the
+    # secret stages, restore it at the end.  A non-numeric
+    # value earns no protection.
+    _honest: list[str] = []
+
+    def _protect(m):
+        _honest.append(m.group(0))
+        return f"\x00{len(_honest) - 1}\x00"
+
+    first = _re.sub(
+        r"(?i)\b(token[\s\-_]count|pass[\s\-_]rate"
+        r"|pwd[\s\-_]index|sweep[\s\-_]index)"
+        r"\s*=\s*(?!\d+(?:\.\d+)?(?:\s|$|[.,;:)\]]))\S+",
+        "[redacted]", first)
+    first = _re.sub(
+        r"(?i)\b(token[\s\-_]count|pass[\s\-_]rate"
+        r"|pwd[\s\-_]index|sweep[\s\-_]index)"
+        r"\s*=\s*\d+(?:\.\d+)?\b",
+        _protect, first)
     # Round15: bare pass./pwd|/pass_rate=<secret> redacted,
     # honest pass_rate=0.87/pwd_index=3 preserved; chunked/
     # NATO/braille secret or dissent spans never render.
@@ -1072,7 +1154,16 @@ def _clean_text(value, limit=80) -> str:
         for _j15 in range(
                 min(len(_toks15), _i15 + 16), _i15, -1):
             _span15 = " ".join(_toks15[_i15:_j15])
-            if "=" in _span15 and _secret16(_span15):
+            # Round17: NFKC folds the fullwidth morse bar
+            # to "|"; judge that span in its bar spelling
+            # too, or the secret tail renders.
+            if "=" in _span15 and (
+                    _secret16(_span15) or (
+                        "|" in _span15 and (
+                            _secret16(_span15.replace(
+                                "|", "｜"))
+                            or _secret16(_span15.replace(
+                                "|", "¦"))))):
                 _toks15[_i15:_j15] = ["[redacted]"]
                 _hit15 = True
                 break
@@ -1159,12 +1250,6 @@ def _clean_text(value, limit=80) -> str:
     # Honest market phrases survive whole (round12): the
     # secret patterns below read "session high" / "token
     # count" / "fencing token 7" as credential statements.
-    _honest: list[str] = []
-
-    def _protect(m):
-        _honest.append(m.group(0))
-        return f"\x00{len(_honest) - 1}\x00"
-
     first = _re.sub(
         r"(?i)\b(pin[\s\-_]bar|session[\s\-_]"
         r"(?:high|low|open|close|range|telemetry|opening\w*)"

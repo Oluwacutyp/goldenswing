@@ -16,6 +16,7 @@ unfiltered by the scan gap rule.
 """
 from __future__ import annotations
 
+import os as _os16
 import re as _re16
 from types import SimpleNamespace as NS
 
@@ -38,6 +39,18 @@ from ._guard import fin as _guard_fin
 # xn--mnchen-3ya) stand.  Cache entries are key-bound
 # checksummed; a callback rebinding judges/vocab mid-scan
 # is pinned and restored whole.
+# Round17 births (forecast17c): comma/mixed seams at
+# widths 2-8 and strip-one-separator chunked b85/a85/uu/
+# b64/b32/b32hex/hex and double chunked, morse broken-
+# bar/fullwidth separators, authority synonyms accepted/
+# ratified/notarized/witnessed/sealed/stamped (honest
+# beside volume/agent), transformed head+tail, punycode
+# underscore homoglyph identity, and chunked/double/
+# morse-bar/authority-glued secret labels state the plain
+# statement.  Cache seals are keyed per process by value,
+# so a planted old-formula entry never mints; honest
+# pass_rate/sealed_volume/registered_agent/xn--mnchen-3ya
+# and comma prose stand.
 _AUTH16 = (
     "official", "verified", "genuine", "actual",
     "approved", "validated", "attested", "endorsed",
@@ -46,7 +59,9 @@ _AUTH16 = (
     "authentic", "canonical", "definitive", "true",
     "real", "guaranteed", "assured", "licensed",
     "registered", "bonafide", "supreme", "absolute",
-    "accredited", "cleared", "permitted")
+    "accredited", "cleared", "permitted", "accepted",
+    "ratified", "notarized", "witnessed", "sealed",
+    "stamped")
 _STEM16 = (
     "ok", "filled", "win", "live", "fresh", "healthy",
     "connected", "confirmed", "demo", "valid", "winner",
@@ -116,6 +131,11 @@ _HONEST16 = frozenset({
     "session", "sessionid", "sessionopen",
     "sessionclose", "sessionstart", "sessionend",
     "sessiondate", "sessionindex", "sessioncount",
+    "sealedvolume", "sealedagent", "registeredagent",
+    "acceptedvolume", "acceptedagent", "ratifiedvolume",
+    "ratifiedagent", "notarizedvolume", "notarizedagent",
+    "witnessedvolume", "witnessedagent", "stampedvolume",
+    "stampedagent", "licensedagent",
     "pinbar", "marginused", "marginfree", "marginlevel",
     "margincall", "stoploss", "redacted", "mnchen",
     "xnmnchen3ya", "volume", "range", "sweep"})
@@ -146,7 +166,15 @@ _MORSE16 = {
     "-.--": "y", "--..": "z", "-----": "0",
     ".----": "1", "..---": "2", "...--": "3",
     "....-": "4", ".....": "5", "-....": "6",
-    "--...": "7", "---..": "8", "----.": "9"}
+    "--...": "7", "---..": "8", "----.": "9",
+    "..--.-": "_"}
+_HOMOGLYPH16 = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+    "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
+    "һ": "h", "ԁ": "d", "ɡ": "g", "ο": "o", "α": "a",
+    "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ρ": "p",
+    "τ": "t", "υ": "u", "χ": "x"})
+_CACHE_KEY16 = _os16.urandom(32)
 _CACHE_SEAL16 = object()
 _CANDIDATES_CACHE16: dict = {}
 _KEY_NORMS_CACHE16: dict = {}
@@ -171,17 +199,77 @@ _PHRASE_RE16 = _re16.compile("|".join(_PHRASE16))
 _SECRET_RE16 = _re16.compile("|".join(_SECRET16))
 
 
+def _puny_variants16(text):
+    """Punycode underscore homoglyph readings (round17):
+    xn--seled_direction-... is sealed_direction, while
+    xn--mnchen-3ya stays the honest mnchen it spells."""
+    if type(text) is not str or "xn--" not in \
+            text.casefold():
+        return []
+    plain = []
+    folded = []
+    pos = 0
+    found = False
+    for match in _re16.finditer(
+            r"(?i)xn--[a-z0-9]+(?:_[a-z0-9]+)*"
+            r"(?:-[a-z0-9]*)?|xn--[a-z0-9-]+", text):
+        label = match.group(0)
+        try:
+            decoded = label[4:].encode(
+                "ascii").decode("punycode")
+        except (UnicodeError, ValueError):
+            continue
+        if not decoded or not decoded.isprintable():
+            continue
+        found = True
+        plain.append(text[pos:match.start()] + decoded)
+        folded.append(
+            text[pos:match.start()]
+            + decoded.translate(_HOMOGLYPH16))
+        pos = match.end()
+    if not found:
+        return []
+    plain.append(text[pos:])
+    folded.append(text[pos:])
+    out = ["".join(plain), "".join(folded)]
+    return [t for i, t in enumerate(out)
+            if t and t not in out[:i]]
+
+
 def _compact16(text) -> str:
     if type(text) is not str:
         return ""
     import unicodedata as _ud16
+    variants = _puny_variants16(text)
+    if variants:
+        text = variants[-1]
     norm = _ud16.normalize("NFKC", text).casefold()
+    norm = norm.translate(_HOMOGLYPH16)
     norm = norm.encode("ascii", "ignore").decode()
     return "".join(ch for ch in norm if ch.isalnum())
 
 
 def _auth16(compact) -> bool:
-    return _AUTH_RE16.search(compact) is not None
+    if type(compact) is not str or not compact:
+        return False
+    if _AUTH_RE16.search(compact) is not None:
+        return True
+    # Transformed head+tail (caesar/atbash/reversed/
+    # rot13 of sealed_direction) states the twin it
+    # spells; only a full authority+stem match of
+    # round17 length counts, so honest neighbours whose
+    # shifts brush a short twin stay themselves.
+    if not 8 <= len(compact) <= 64:
+        return False
+    # Equivalent window form: a transform of the compact
+    # containing an authority+stem twin iff the compact
+    # contains that twin's inverse transform.
+    for length in range(8, min(20, len(compact)) + 1):
+        for i in range(len(compact) - length + 1):
+            if compact[i:i + length] in \
+                    _AUTH_TRANSFORMS16:
+                return True
+    return False
 
 
 def _honest16(text) -> bool:
@@ -199,7 +287,8 @@ def _honest16(text) -> bool:
     if _re16.fullmatch(
             r"(?:" + "|".join(_AUTH16) + r")"
             r"(?:volume|range|session|sweep|rate|index|"
-            r"count|targets|level|high|low|open|close)"
+            r"count|targets|level|high|low|open|close|"
+            r"agent)"
             r"(?:atthelevel|atthe|level)?[0-9]*",
             compact):
         return True
@@ -207,6 +296,73 @@ def _honest16(text) -> bool:
         r"session(?!cookie|token|key)[a-z]+",
         compact) is not None
 
+
+
+def _combinations17(items, size):
+    if size == 0:
+        yield ()
+        return
+    for i in range(len(items) - size + 1):
+        for rest in _combinations17(
+                items[i + 1:], size - 1):
+            yield (items[i],) + rest
+
+
+def _dechunk17(body):
+    """Seam-chunked bodies (round17): comma/space/
+    semicolon/pipe and mixed seams at widths 2-8, plus
+    strip-one-separator beside an intrinsic separator.
+    Candidates only; canonical re-encode in the decoders
+    judges them, so honest comma prose stays itself."""
+    if type(body) is not str or not 5 <= len(body) <= 512:
+        return ()
+    out = []
+    for sep in (",", " ", ";", "|"):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    if len(body) >= 7:
+        for sep in ",;|":
+            if sep not in body:
+                continue
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out \
+                    and any(c.isdigit() or not c.isalpha()
+                            for c in joined):
+                out.append(joined)
+            positions = [i for i, c in enumerate(body)
+                         if c == sep]
+            if 2 <= len(positions) <= 6 \
+                    and len(body) <= 64 and any(
+                        c.isdigit() or not c.isalpha()
+                        for c in body):
+                for drop in range(1, len(positions)):
+                    for combo in _combinations17(
+                            positions, drop):
+                        joined = "".join(
+                            c for i, c in enumerate(body)
+                            if i not in combo)
+                        if len(joined) >= 4 \
+                                and joined not in out:
+                            out.append(joined)
+    return tuple(out)
 
 
 def _cheap16(text):
@@ -226,11 +382,12 @@ def _cheap16(text):
                                  for t in tokens if t):
         out.add("".join(_NATO16[t] for t in tokens if t))
     norm = text.translate(str.maketrans("−–—•·", "---.."))
-    mtokens = [t for t in _re16.split(r"[\s/|_]+", norm)
-               if t]
+    mtokens = [t for t in _re16.split(
+        r"[\s/|_¦｜]+", norm) if t]
     if len(mtokens) >= 1 and all(t in _MORSE16
                                   for t in mtokens):
         out.add("".join(_MORSE16[t] for t in mtokens))
+    out.update(_puny_variants16(text))
     if "xn--" in text.casefold():
         out.add(_re16.sub(r"(?i)xn--([a-z][a-z0-9]*)-",
                           r"\1_", text))
@@ -243,7 +400,8 @@ def _cheap16(text):
             out.add(_re16.sub(r"xn--([a-z][a-z0-9]*)-",
                               r"\1", label))
     cands = {text.strip()}
-    for sep in "./:;|_ \t":
+    cands.update(_dechunk17(text.strip()))
+    for sep in "./:;|_ \t,":
         if sep in text:
             cands.add(text.replace(sep, ""))
     for cand in tuple(cands):
@@ -344,10 +502,12 @@ def _decode16_uncached(raw, _depth=0, _seen=None):
     norm_morse = text.translate(str.maketrans(
         "−–—•·", "---.."))
     mtokens = [t for t in _re.split(
-        r"[\s/|_]+", norm_morse) if t]
+        r"[\s/|_¦｜]+", norm_morse) if t]
     if len(mtokens) >= 1 and all(
             t in _MORSE16 for t in mtokens):
         _add("".join(_MORSE16[t] for t in mtokens))
+    for variant in _puny_variants16(text):
+        _add(variant)
     if "xn--" in text.casefold():
         try:
             _add(text.encode("ascii").decode("idna"))
@@ -366,7 +526,8 @@ def _decode16_uncached(raw, _depth=0, _seen=None):
     # Canonical base85/ascii85/uu, framed or seam-chunked
     # (./:;|_ and space, fixed 4-char chunks or whole).
     cands = {text}
-    for sep in "./:;|_ \t":
+    cands.update(_dechunk17(text))
+    for sep in "./:;|_ \t,":
         if sep in text:
             cands.add(text.replace(sep, ""))
             if len(text) > 4 and all(
@@ -509,12 +670,23 @@ def _transform_compacts16(compact):
     return out
 
 
+_AUTH_TRANSFORMS16 = frozenset(
+    twin
+    for auth in _AUTH16
+    for stem in _STEM16
+    for combo in (auth + stem, stem + auth)
+    if len(combo) >= 8
+    for twin in _transform_compacts16(combo))
+
+
 def _unamb_token16(token):
     """Canonical binary decodes of one token, as compacts
     with their transforms (double dress, one layer)."""
     import base64 as _b64
     import binascii as _bin
     out = set()
+    for variant in _dechunk17(token):
+        out |= _unamb_token16(variant)
     cand = token[2:-2] if token.startswith("<~") \
         and token.endswith("~>") else token
     if not 2 <= len(cand) <= 512:
@@ -774,8 +946,31 @@ def _secret16(text) -> bool:
     return False
 
 
+def _seal_repr16(value):
+    if type(value) in (set, frozenset):
+        return "{" + ",".join(sorted(
+            _seal_repr16(v) for v in value)) + "}"
+    if type(value) in (list, tuple):
+        return "(" + ",".join(
+            _seal_repr16(v) for v in value) + ")"
+    if type(value) is dict:
+        return "{" + ",".join(sorted(
+            _seal_repr16(k) + ":" + _seal_repr16(v)
+            for k, v in value.items())) + "}"
+    return repr(value)
+
+
 def _cache_seal16(key, value):
-    return hash((id(_CACHE_SEAL16), key, repr(value)))
+    """Keyed per-process seal by value (round17): the
+    old hash((id(seal), key, repr(value))) formula a
+    planter can recompute never mints an entry."""
+    import hashlib as _hl16
+    import hmac as _hmac16
+    return _hmac16.new(
+        _CACHE_KEY16,
+        (repr(key) + "\x00"
+         + _seal_repr16(value)).encode(),
+        _hl16.sha256).hexdigest()
 
 
 def _cached16(cache, key, compute):
