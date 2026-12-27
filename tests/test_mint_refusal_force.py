@@ -49,7 +49,8 @@ def _verdict(**over):
         "capture_authenticity_proven": False,
         "claim_scope":
             "consistency_only_not_capture_authenticity",
-        "symbol": "XAUUSD", "environment": "real",
+        "symbol": "XAUUSD", "symbol_digits": 2,
+        "symbol_point": 0.01, "environment": "real",
         "source": "live_terminal",
         "captured_at": CAPTURED.isoformat(),
         "demo_first": {

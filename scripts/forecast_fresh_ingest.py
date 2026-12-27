@@ -183,9 +183,14 @@ def main(argv=None) -> int:
         return 2
     _env = (manifest.get("export_identity") or {}).get(
         "account", {}).get("environment")
+    _sym = (manifest.get("export_identity") or {}).get(
+        "symbol", {})
     print(f"ready={manifest['ready_for_remeasure']} "
           f"account_environment="
           f"{_env if _env in ('demo', 'real', 'contest') else None} "
+          f"symbol={_sym.get('name') if _sym.get('name') in ('XAUUSD', 'XAUUSDm') else None} "
+          f"symbol_digits={_sym.get('digits')} "
+          f"symbol_point={_sym.get('point')} "
           f"fresh_h1={manifest['fresh_h1_rows']} "
           f"potential_blocks={manifest['potential_complete_blocks']} "
           f"blockers={','.join(manifest['blockers']) or 'none'}")

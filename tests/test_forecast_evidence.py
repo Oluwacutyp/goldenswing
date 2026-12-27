@@ -106,6 +106,8 @@ def _honest_gate():
                 "demo_max_gap_seconds": None,
                 "demo_identity_change_declared": [],
                 "account_environment": "demo",
+                "symbol_name": "XAUUSDm",
+                "symbol_digits": 3, "symbol_point": 0.001,
                 "capture_authenticity_proven": False,
                 "claim_scope":
                     "consistency_only_not_capture_authenticity",

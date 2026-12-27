@@ -66,7 +66,8 @@ def _token(scope="demo_bundle_reverified_bound", owed=None):
         "capture_authenticity_proven": False,
         "claim_scope":
             "consistency_only_not_capture_authenticity",
-        "symbol": "XAUUSD", "environment": "real",
+        "symbol": "XAUUSD", "symbol_digits": 2,
+        "symbol_point": 0.01, "environment": "real",
         "source": "live_terminal",
         "captured_at": CAPTURED.isoformat(),
         "demo_first": demo,
@@ -112,7 +113,7 @@ def _state(token=None):
 def test_live_token_state_binds_exact_demo():
     token = _token()
     state = _state(token)
-    assert len(state) == 26
+    assert len(state) == 29
     assert state["captured_at"] == CAPTURED.isoformat()
     assert state["demo_scope"] == \
         "demo_bundle_reverified_bound"
@@ -203,7 +204,8 @@ def test_demo_mutants_and_legacy_refuse_verified_state():
         "demo_captured_at", "demo_key_id",
         "demo_gap_seconds", "demo_max_gap_seconds",
         "demo_identity_change_declared",
-        "account_environment")}
+        "account_environment", "symbol_name",
+        "symbol_digits", "symbol_point")}
     assert len(legacy) == 17
     assert _provenance_verified_state(legacy) is False
     # Payload-clean: invented scope/declared/hash strings
@@ -219,7 +221,7 @@ def test_demo_mutants_and_legacy_refuse_verified_state():
 
 def test_export_and_fixture_carry_no_demo():
     zeroed = _provenance_state(None)
-    assert len(zeroed) == 26
+    assert len(zeroed) == 29
     assert zeroed["demo_scope"] is None
     assert zeroed["demo_bundle_hash"] is None
     assert zeroed["demo_identity_change_declared"] == []
@@ -246,7 +248,7 @@ def test_script_token_binds_demo_fields():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     token = _token()
-    assert len(module._unverified_provenance()) == 26
+    assert len(module._unverified_provenance()) == 29
     assert module._token_binds(token, token.state()) is True
     # Transplanted demo beside the same token refuses.
     transplanted = {**token.state(),

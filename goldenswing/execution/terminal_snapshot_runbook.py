@@ -442,8 +442,12 @@ def runbook() -> dict:
          "GS_FORECAST_ALLOW_DEMO_IDENTITY_CHANGE=1 exactly. "
          "Compare the verdict demo_first fields (scope, "
          "demo_bundle_hash, demo_captured_at, demo_key_id, "
-         "gap/max-gap) with the journaled 26-key provenance "
-         "demo_* fields; a declared scope must name its "
+         "gap/max-gap) with the journaled 29-key provenance "
+         "demo_* fields, and symbol_name/symbol_digits/"
+         "symbol_point with the verdict symbol fields "
+         "(exact XAUUSD/2/0.01 or XAUUSDm/3/0.001 pairing; "
+         "symbol-only verdicts refuse symbol_point_unbound); "
+         "a declared scope must name its "
          "declared fields. Legacy 17-key labels refuse: "
          "re-verify and re-mint, never relabel. Mint refusal "
          "logs reason=<MINT_REFUSAL_REASONS enum>. To "
@@ -1642,6 +1646,42 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                         blocked.append(
                             f"demo_binding_mismatch:{field}")
                         binding_ok = False
+            # Demo spec binding: name equality alone let a
+            # demo on a different quoting spec (same name,
+            # digits 3 vs real digits 2) satisfy demo-first
+            # silently. Digits must match exactly and the
+            # measured point within tolerance; absent spec
+            # blocks by name, never waived by identity
+            # change (that covers login/server only).
+            _demo_digits = demo_symbol.get("digits")
+            _real_digits = symbol_obj.get("digits")
+            _demo_point = demo_symbol.get("point")
+            _real_point = symbol_obj.get("point")
+            if type(_demo_digits) is not int \
+                    or type(_real_digits) is not int:
+                blocked.append(
+                    "demo_binding_field_absent:symbol_digits")
+                binding_ok = False
+            elif _demo_digits != _real_digits:
+                blocked.append(
+                    "demo_binding_mismatch:symbol_digits")
+                binding_ok = False
+            if type(_demo_point) not in (int, float) \
+                    or type(_real_point) not in (int, float) \
+                    or _demo_point != _demo_point \
+                    or _real_point != _real_point \
+                    or abs(_demo_point) == float("inf") \
+                    or abs(_real_point) == float("inf") \
+                    or _demo_point <= 0 or _real_point <= 0:
+                blocked.append(
+                    "demo_binding_field_absent:symbol_point")
+                binding_ok = False
+            elif abs(float(_demo_point)
+                     - float(_real_point)) \
+                    > 1e-6 * float(_real_point):
+                blocked.append(
+                    "demo_binding_mismatch:symbol_point")
+                binding_ok = False
             if demo_captured is not None:
                 demo_now = demo_captured + timedelta(seconds=min(
                     MAX_AGE_SECONDS,
@@ -1786,6 +1826,20 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         "symbol": manifest_symbol
         if isinstance(manifest_symbol, str)
         and _SYMBOL_RE.match(manifest_symbol) else None,
+        # Digits/point beside the name, from the manifest
+        # symbol object (validated there: agreement
+        # point == 10**-digits). Minting live provenance
+        # requires the exact allowlisted pairing; a
+        # verdict naming only the symbol cannot price
+        # friction and refuses (symbol_point_unbound).
+        "symbol_digits": symbol_obj.get("digits")
+        if type(symbol_obj.get("digits")) is int
+        and 0 <= symbol_obj["digits"] <= 8 else None,
+        "symbol_point": float(symbol_obj["point"])
+        if type(symbol_obj.get("point")) in (int, float)
+        and symbol_obj["point"] == symbol_obj["point"]
+        and abs(symbol_obj["point"]) != float("inf")
+        and symbol_obj["point"] > 0 else None,
         "captured_at": manifest.get("captured_at")
         if captured is not None else None,
         "age_seconds_at_verify": age_at_verify,

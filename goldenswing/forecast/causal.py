@@ -857,6 +857,8 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
                 "demo_max_gap_seconds",
                 "demo_identity_change_declared",
                 "account_environment",
+                "symbol_name", "symbol_digits",
+                "symbol_point",
                 "capture_authenticity_proven", "claim_scope",
                 "attestation_hmac"}:
             return False
@@ -898,6 +900,9 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
             and value["demo_max_gap_seconds"] is None \
             and value["demo_identity_change_declared"] == [] \
             and value["account_environment"] is None \
+            and value["symbol_name"] is None \
+            and value["symbol_digits"] is None \
+            and value["symbol_point"] is None \
             and value["capture_authenticity_proven"] is False \
             and value["claim_scope"] == \
             "consistency_only_not_capture_authenticity" \

@@ -4,7 +4,7 @@ The bound export identity names demo/real/contest, but
 the persisted 25-key label dropped it: a demo-account fit
 export and a real-account one were indistinguishable
 downstream except via one-way hashes. The label is now
-26 keys with account_environment inside the attestation
+29 keys with account_environment inside the attestation
 (export: bound value; live: real, explicit slot; fixture:
 null). Legacy 25-key refuses even re-signed, never
 relabelled. Surfacing is record-keeping, not a gate
@@ -98,7 +98,7 @@ def test_export_environment_bound_and_checked(
         monkeypatch, environment):
     payload = _payload(monkeypatch, environment)
     prov = payload["provenance"]
-    assert len(prov) == 26
+    assert len(prov) == 29
     assert prov["account_environment"] == environment
     assert _provenance_verified_state(prov) is True
     assert _payload_clean(payload) is True
@@ -126,7 +126,9 @@ def test_export_environment_bound_and_checked(
 def test_legacy_25key_refused_even_resigned(monkeypatch):
     payload = _payload(monkeypatch, "demo")
     legacy = copy.deepcopy(payload)
-    del legacy["provenance"]["account_environment"]
+    for _k in ("account_environment", "symbol_name",
+               "symbol_digits", "symbol_point"):
+        del legacy["provenance"][_k]
     assert len(legacy["provenance"]) == 25
     legacy["provenance"]["attestation_hmac"] = \
         sign_payload(legacy)
@@ -137,14 +139,14 @@ def test_legacy_25key_refused_even_resigned(monkeypatch):
     assert verdict["verified"] is False
     assert verdict["findings"] == [
         "legacy_25key_no_account_environment"]
-    assert "26key" in verdict["remedy"]
+    assert "29key" in verdict["remedy"]
     assert "never_relabel" in verdict["remedy"]
 
 
 def test_live_real_fixture_null_dressed_refuses():
     # Fixture constructors state null.
     zeroed = _provenance_state(None)
-    assert len(zeroed) == 26
+    assert len(zeroed) == 29
     assert zeroed["account_environment"] is None
     spec = importlib.util.spec_from_file_location(
         "forecast_fresh_pipeline_acctenv",
@@ -190,7 +192,7 @@ def test_summaries_and_docs_name_environment():
     docs = (ROOT / "docs"
             / "FORECAST_FIT_BUNDLE_RUNBOOK.md").read_text()
     assert "account_environment" in docs
-    assert "26-key" in docs
+    assert "29-key" in docs
     terminal = (ROOT / "docs"
                 / "TERMINAL_SNAPSHOT_RUNBOOK.md").read_text()
     assert "account_environment" in terminal

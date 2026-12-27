@@ -13672,11 +13672,15 @@ class MT5Runner:
                                 _log.warning(
                                     "forecast live provenance "
                                     "minted: demo_scope=%s "
-                                    "demo_bundle_hash=%s",
+                                    "demo_bundle_hash=%s "
+                                    "symbol=%s symbol_point=%s",
                                     provenance.demo_first.get(
                                         "demo_scope"),
                                     provenance.demo_first.get(
-                                        "demo_bundle_hash"))
+                                        "demo_bundle_hash"),
+                                    (provenance.symbol or {})
+                                    .get("name"),
+                                    provenance.symbol_point)
                             if provenance is None:
                                 # Operator walk: a silent
                                 # fixture downgrade hid why

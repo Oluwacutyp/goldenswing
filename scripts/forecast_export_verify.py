@@ -214,9 +214,14 @@ def main(argv=None) -> int:
         return 2
     _env = (report.get("export_identity") or {}).get(
         "account", {}).get("environment")
+    _sym = (report.get("export_identity") or {}).get(
+        "symbol", {})
     print(f"fit={report['fit_for_remeasure']} "
           f"account_environment="
           f"{_env if _env in ('demo', 'real', 'contest') else None} "
+          f"symbol={_sym.get('name') if _sym.get('name') in ('XAUUSD', 'XAUUSDm') else None} "
+          f"symbol_digits={_sym.get('digits')} "
+          f"symbol_point={_sym.get('point')} "
           f"fresh_h1={report['recomputed']['fresh_h1_rows']} "
           f"potential_blocks="
           f"{report['recomputed']['potential_complete_blocks']} "

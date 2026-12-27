@@ -495,7 +495,7 @@ def audit_frames(frames: dict, sources: list[dict] | None = None,
                 if name.startswith(f"mt5-{tf}-") \
                 and name.endswith(".csv") else ""
             if _re.fullmatch(r"[A-Z]{6}m?", segment) and \
-                    segment != identity_block["symbol"]["symbol"]:
+                    segment != identity_block["symbol"]["name"]:
                 blockers.append(
                     f"filename_symbol_mismatch:{tf}:{segment}")
     if now > pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=1):

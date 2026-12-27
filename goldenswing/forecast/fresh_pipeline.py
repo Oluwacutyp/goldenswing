@@ -304,6 +304,8 @@ def _provenance_state(provenance, evaluated=None) -> dict:
                   "demo_max_gap_seconds": None,
                   "demo_identity_change_declared": [],
                   "account_environment": None,
+                  "symbol_name": None, "symbol_digits": None,
+                  "symbol_point": None,
                   "capture_authenticity_proven": False,
                   "claim_scope":
                       "consistency_only_not_capture_authenticity",
@@ -329,6 +331,7 @@ def _provenance_verified_state(state) -> bool:
             "demo_gap_seconds", "demo_max_gap_seconds",
             "demo_identity_change_declared",
             "account_environment",
+            "symbol_name", "symbol_digits", "symbol_point",
             "capture_authenticity_proven", "claim_scope",
             "attestation_hmac"}:
         return False
@@ -421,7 +424,28 @@ def _provenance_verified_state(state) -> bool:
                 and _gap - 1 < _recomputed <= _gap
     else:
         demo_ok = False
-    return demo_ok \
+    # Symbol/point recomputes, both kinds: only the
+    # allowlisted pairing (XAUUSD/2, XAUUSDm/3) with the
+    # measured point within 1e-6 relative of
+    # 10**-digits (the tolerance both mint lanes admit;
+    # exact equality would refuse honest labels). A
+    # respelled symbol, swapped digits, or a point
+    # dressed 10x either way refuses -- the label names
+    # the friction pricing basis, not decoration.
+    _sym_digits = {"XAUUSD": 2, "XAUUSDm": 3}
+    _sym_name = state.get("symbol_name")
+    _sym_point = state.get("symbol_point")
+    symbol_ok = (
+        _sym_name in _sym_digits
+        and type(state.get("symbol_digits")) is int
+        and state["symbol_digits"] == _sym_digits[_sym_name]
+        and type(_sym_point) is float
+        and _sym_point == _sym_point
+        and abs(_sym_point) != float("inf")
+        and abs(_sym_point
+                - 10.0 ** -state["symbol_digits"])
+        <= 1e-6 * 10.0 ** -state["symbol_digits"])
+    return demo_ok and symbol_ok \
         and state.get("verified") is True \
         and kind in PROVENANCE_VERIFIED_KINDS \
         and state.get("label") == "verified" \
@@ -2626,6 +2650,7 @@ def _payload_clean(state) -> bool:
             "demo_bundle_reverified_"
             "identity_change_declared"},
         "account_environment": {"demo", "real", "contest"},
+        "symbol_name": {"XAUUSD", "XAUUSDm"},
         "label": {"verified", "fixture_or_unverified"},
         "claim_scope": {
             "consistency_only_not_capture_authenticity"},
@@ -2677,7 +2702,7 @@ def _payload_clean(state) -> bool:
 
     count_keys = {
         "source_count", "demo_gap_seconds",
-        "demo_max_gap_seconds",
+        "demo_max_gap_seconds", "symbol_digits",
         "block_bars", "blocks_evaluated", "fresh_rows_graded",
         "trigger_blocks", "n_scored", "abstained",
         "fit_failures", "fired", "fired_up", "fired_dn",
@@ -2715,6 +2740,8 @@ def _payload_clean(state) -> bool:
                        "demo_max_gap_seconds",
                        "demo_identity_change_declared",
                        "account_environment",
+                       "symbol_name", "symbol_digits",
+                       "symbol_point",
                        "capture_authenticity_proven",
                        "claim_scope", "attestation_hmac"},
         "variants": {spec["name"] for spec in VARIANTS},
@@ -2830,6 +2857,10 @@ def _payload_clean(state) -> bool:
                     and type(value) is not float
             if key in rate_keys:
                 return 0.0 <= v <= 1.0
+            if key == "symbol_point":
+                return type(value) is float and any(
+                    abs(v - base) <= 1e-6 * base
+                    for base in (0.01, 0.001))
             return True
         if type(value) is not str:
             return False
@@ -3197,6 +3228,7 @@ PROVENANCE_CHECK_FINDINGS = frozenset({
     "provenance_key_set",
     "legacy_17key_no_demo_binding",
     "legacy_25key_no_account_environment",
+    "legacy_26key_no_symbol_point",
     "legacy_partial_provenance_label",
     "provenance_not_verified_fixture",
     "fixture_block_not_canonical",
@@ -3213,7 +3245,7 @@ PROVENANCE_CHECK_FINDINGS = frozenset({
     "live_claim_gate_refused",
 })
 
-_PROVENANCE_26_KEYS = frozenset({
+_PROVENANCE_29_KEYS = frozenset({
     "verified", "kind", "label", "source_count",
     "sources_sha256", "frame_sources_sha256",
     "cap_timestamp", "evaluated_frame_sources_sha256",
@@ -3223,27 +3255,30 @@ _PROVENANCE_26_KEYS = frozenset({
     "demo_captured_at", "demo_key_id", "demo_gap_seconds",
     "demo_max_gap_seconds", "demo_identity_change_declared",
     "account_environment",
+    "symbol_name", "symbol_digits", "symbol_point",
     "capture_authenticity_proven", "claim_scope",
     "attestation_hmac"})
-# Pre-export-environment label: the 26-key block minus
-# account_environment. It names the authorising demo but
-# not the account environment, so a demo-account
-# fit export reads exactly like a real-account one; it
-# refuses here exactly as every consumer refuses it.
-_LEGACY_25_KEYS = _PROVENANCE_26_KEYS - {
+# Pre-symbol/point label: the 29-key block minus the
+# symbol fields. It names the account environment but
+# not the symbol or the friction point, so XAUUSD and
+# XAUUSDm tapes read exactly alike; it refuses here
+# exactly as every consumer refuses it.
+_LEGACY_26_KEYS = _PROVENANCE_29_KEYS - {
+    "symbol_name", "symbol_digits", "symbol_point"}
+# Pre-export-environment label: minus account_environment
+# and the symbol fields too.
+_LEGACY_25_KEYS = _LEGACY_26_KEYS - {
     "account_environment"}
-# Pre-demo-binding label: the 26-key block minus the eight
-# captured/demo fields. It names no authorising demo, so a
-# declared identity-change waiver is invisible in it; it
-# refuses here exactly as every consumer refuses it. An
-# attestation that still recomputes over a legacy payload
-# proves only key-holder production of that old shape --
-# it never upgrades the label, and no dual-accept exists.
-_LEGACY_17_KEYS = _PROVENANCE_26_KEYS - {
+# Pre-demo-binding label: minus the eight captured/demo
+# fields, account_environment, and the symbol fields.
+# An attestation that still recomputes over a legacy
+# payload proves only key-holder production of that old
+# shape -- it never upgrades the label, and no
+# dual-accept exists.
+_LEGACY_17_KEYS = _LEGACY_25_KEYS - {
     "captured_at", "demo_scope", "demo_bundle_hash",
     "demo_captured_at", "demo_key_id", "demo_gap_seconds",
-    "demo_max_gap_seconds", "demo_identity_change_declared",
-    "account_environment"}
+    "demo_max_gap_seconds", "demo_identity_change_declared"}
 _ARTIFACT_ROOT_KEYS = frozenset({
     "fresh_start", "block_bars", "blocks_evaluated",
     "fresh_rows_graded", "variants", "live_variant",
@@ -3253,13 +3288,16 @@ _ARTIFACT_ROOT_KEYS = frozenset({
 _CHECK_REMEDIES = {
     "legacy_17key_no_demo_binding":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "26key_provenance_never_relabel_legacy",
+        "29key_provenance_never_relabel_legacy",
     "legacy_25key_no_account_environment":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "26key_provenance_never_relabel_legacy",
+        "29key_provenance_never_relabel_legacy",
+    "legacy_26key_no_symbol_point":
+        "re_run_pipeline_or_remeasure_to_mint_current_"
+        "29key_provenance_never_relabel_legacy",
     "legacy_partial_provenance_label":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "26key_provenance_never_relabel_legacy",
+        "29key_provenance_never_relabel_legacy",
     "provenance_not_verified_fixture":
         "mint_fit_export_or_live_terminal_provenance_"
         "then_re_run_measurement_only_until_then",
@@ -3286,13 +3324,14 @@ def check_provenance_artifact(payload, key=None) -> dict:
 
     The standalone door the runbook lacked: given only the
     artifact JSON (no export, no re-evaluation, no minting),
-    name exactly what its provenance is -- current 26-key
+    name exactly what its provenance is -- current 29-key
     verified (state + payload-clean + attestation under the
     signing key generation), honest fixture/unverified,
-    legacy 17/25-key/partial label refused, or inconsistent --
+    legacy 17/25/26-key/partial label refused, or inconsistent --
     with closed findings and a remedy. Findings and echoed
     fields carry no artifact strings beyond closed
-    vocabularies (kind/demo_scope/account_environment) and the non-secret
+    vocabularies (kind/demo_scope/account_environment/
+    symbol_name/digits/point) and the non-secret
     key_id fingerprint: a secret-shaped extra key or value
     is a finding, never an echo. ``verified`` is True only
     for the current shape attested under the presented key;
@@ -3304,7 +3343,8 @@ def check_provenance_artifact(payload, key=None) -> dict:
 
     def _result(classification, verified=False, kind=None,
                 key_id=None, demo_scope=None,
-                account_environment=None,
+                account_environment=None, symbol_name=None,
+                symbol_digits=None, symbol_point=None,
                 claimed_live=None, gate_live=False,
                 attestation_valid=False):
         remedy = "re_run_from_the_bundle"
@@ -3322,6 +3362,9 @@ def check_provenance_artifact(payload, key=None) -> dict:
             "key_id": key_id,
             "demo_scope": demo_scope,
             "account_environment": account_environment,
+            "symbol_name": symbol_name,
+            "symbol_digits": symbol_digits,
+            "symbol_point": symbol_point,
             "stated_live_claim": claimed_live,
             "attestation_valid": attestation_valid,
             "gate_live": gate_live,
@@ -3389,6 +3432,20 @@ def check_provenance_artifact(payload, key=None) -> dict:
         "account_environment") if prov.get(
             "account_environment") in (
                 "demo", "real", "contest") else None
+    _sym_digits = {"XAUUSD": 2, "XAUUSDm": 3}
+    symbol_name = prov.get("symbol_name") if prov.get(
+        "symbol_name") in _sym_digits else None
+    symbol_digits = prov.get("symbol_digits") if (
+        symbol_name is not None
+        and type(prov.get("symbol_digits")) is int
+        and prov["symbol_digits"]
+        == _sym_digits[symbol_name]) else None
+    symbol_point = prov.get("symbol_point") if (
+        symbol_digits is not None
+        and type(prov.get("symbol_point")) is float
+        and abs(prov["symbol_point"]
+                - 10.0 ** -symbol_digits)
+        <= 1e-6 * 10.0 ** -symbol_digits) else None
     nested_live = False
     variants = payload.get("variants")
     if type(variants) is dict:
@@ -3410,6 +3467,9 @@ def check_provenance_artifact(payload, key=None) -> dict:
         return _result("legacy_17key_refused", kind=kind,
                        key_id=key_id, demo_scope=demo_scope,
                        account_environment=account_environment,
+                       symbol_name=symbol_name,
+                       symbol_digits=symbol_digits,
+                       symbol_point=symbol_point,
                        claimed_live=claimed_live)
     if prov_keys == _LEGACY_25_KEYS:
         findings.append(
@@ -3419,9 +3479,23 @@ def check_provenance_artifact(payload, key=None) -> dict:
         return _result("legacy_25key_refused", kind=kind,
                        key_id=key_id, demo_scope=demo_scope,
                        account_environment=account_environment,
+                       symbol_name=symbol_name,
+                       symbol_digits=symbol_digits,
+                       symbol_point=symbol_point,
                        claimed_live=claimed_live)
-    if prov_keys != _PROVENANCE_26_KEYS:
-        if prov_keys < _PROVENANCE_26_KEYS \
+    if prov_keys == _LEGACY_26_KEYS:
+        findings.append("legacy_26key_no_symbol_point")
+        if live_claim:
+            findings.append("live_claim_gate_refused")
+        return _result("legacy_26key_refused", kind=kind,
+                       key_id=key_id, demo_scope=demo_scope,
+                       account_environment=account_environment,
+                       symbol_name=symbol_name,
+                       symbol_digits=symbol_digits,
+                       symbol_point=symbol_point,
+                       claimed_live=claimed_live)
+    if prov_keys != _PROVENANCE_29_KEYS:
+        if prov_keys < _PROVENANCE_29_KEYS \
                 and prov.get("verified") is True:
             findings.append(
                 "legacy_partial_provenance_label")
@@ -3431,6 +3505,9 @@ def check_provenance_artifact(payload, key=None) -> dict:
                            kind=kind, key_id=key_id,
                            demo_scope=demo_scope,
                        account_environment=account_environment,
+                       symbol_name=symbol_name,
+                       symbol_digits=symbol_digits,
+                       symbol_point=symbol_point,
                            claimed_live=claimed_live)
         findings.append("provenance_key_set")
         if live_claim:
@@ -3439,6 +3516,9 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        kind=kind, key_id=key_id,
                        demo_scope=demo_scope,
                        account_environment=account_environment,
+                       symbol_name=symbol_name,
+                       symbol_digits=symbol_digits,
+                       symbol_point=symbol_point,
                        claimed_live=claimed_live)
     if kind == "fixture_or_unverified":
         eval_hashes = prov.get(
@@ -3490,6 +3570,9 @@ def check_provenance_artifact(payload, key=None) -> dict:
             and prov.get("demo_identity_change_declared")
             == []
             and prov.get("account_environment") is None
+            and prov.get("symbol_name") is None
+            and prov.get("symbol_digits") is None
+            and prov.get("symbol_point") is None
             and prov.get("capture_authenticity_proven")
             is False
             and prov.get("claim_scope") ==
@@ -3515,11 +3598,17 @@ def check_provenance_artifact(payload, key=None) -> dict:
                            kind=kind, key_id=key_id,
                            demo_scope=demo_scope,
                        account_environment=account_environment,
+                       symbol_name=symbol_name,
+                       symbol_digits=symbol_digits,
+                       symbol_point=symbol_point,
                            claimed_live=claimed_live)
         return _result("unverified_or_inconsistent",
                        kind=kind, key_id=key_id,
                        demo_scope=demo_scope,
                        account_environment=account_environment,
+                       symbol_name=symbol_name,
+                       symbol_digits=symbol_digits,
+                       symbol_point=symbol_point,
                        claimed_live=claimed_live)
     # Verified kinds (or a kind outside the vocabulary,
     # which the state check refuses by name below).
@@ -3577,6 +3666,9 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        kind=kind, key_id=key_id,
                        demo_scope=demo_scope,
                        account_environment=account_environment,
+                       symbol_name=symbol_name,
+                       symbol_digits=symbol_digits,
+                       symbol_point=symbol_point,
                        claimed_live=claimed_live,
                        gate_live=gate_live,
                        attestation_valid=attestation_valid)
@@ -3584,6 +3676,9 @@ def check_provenance_artifact(payload, key=None) -> dict:
                    kind=kind, key_id=key_id,
                    demo_scope=demo_scope,
                        account_environment=account_environment,
+                       symbol_name=symbol_name,
+                       symbol_digits=symbol_digits,
+                       symbol_point=symbol_point,
                    claimed_live=claimed_live,
                    gate_live=gate_live,
                    attestation_valid=attestation_valid)
@@ -4177,14 +4272,21 @@ def evaluate_frames(frames: dict, now=None,
         if "spread" in h1_close \
         and not h1_close.columns.duplicated().any() else None
     # Bar spread is in points; price spread = points x point.
-    # A bound export token carries the symbol point (XAUUSD
-    # 0.01 vs XAUUSDm 0.001 -- 10x friction difference);
-    # fixture/unverified measurement keeps the XAUUSDm point
-    # and stays live-blocked by provenance, never by pricing.
+    # A bound token (export or live) carries the symbol
+    # point in its explicit slot (XAUUSD 0.01 vs XAUUSDm
+    # 0.001 -- 10x friction difference); reading it only
+    # from the export identity priced a live XAUUSD tape
+    # at the XAUUSDm point. Fixture/unverified measurement
+    # keeps the XAUUSDm point and stays live-blocked by
+    # provenance, never by pricing. A verified token with
+    # no bound point cannot price friction honestly:
+    # provenance fails closed.
     _point = 0.001
-    if type(provenance) is ProvenanceToken \
-            and provenance.export_identity is not None:
-        _point = provenance.export_identity["symbol"]["point"]
+    if type(provenance) is ProvenanceToken:
+        if provenance.symbol_point is None:
+            provenance = None
+        else:
+            _point = provenance.symbol_point
     spread_row = (spread_col.to_numpy(dtype=float) * _point) \
         if spread_col is not None \
         and spread_col.dtype.kind in "fiu" \

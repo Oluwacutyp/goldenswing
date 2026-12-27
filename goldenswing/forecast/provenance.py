@@ -367,7 +367,9 @@ class ProvenanceToken:
                  "_demo_key_id", "_demo_gap_seconds",
                  "_demo_max_gap_seconds",
                  "_demo_identity_change_declared",
-                 "_account_environment", "_frozen")
+                 "_account_environment", "_symbol_name",
+                 "_symbol_digits", "_symbol_point",
+                 "_frozen")
 
     def __init__(self, sentinel, kind, sources, manifest_hash,
                  verification_hash, bundle_hash,
@@ -379,7 +381,8 @@ class ProvenanceToken:
                  demo_gap_seconds=None,
                  demo_max_gap_seconds=None,
                  demo_identity_change_declared=(),
-                 account_environment=None):
+                 account_environment=None, symbol_name=None,
+                 symbol_digits=None, symbol_point=None):
         if sentinel is not _SENTINEL:
             raise TypeError("provenance tokens are minted, "
                             "not constructed")
@@ -433,6 +436,37 @@ class ProvenanceToken:
         # auditable without echoing login/server.
         self._account_environment = account_environment \
             if account_environment in _ENVIRONMENTS else None
+        # Symbol/point, explicit slots from each minter
+        # (export: bound identity symbol block; live:
+        # verdict symbol fields; never kind-derived).
+        # The persisted label dropped them, so XAUUSD
+        # (digits 2, point 0.01) and XAUUSDm (digits 3,
+        # point 0.001) were indistinguishable downstream
+        # -- and friction pricing read the point only
+        # from the export identity, so a live XAUUSD tape
+        # priced bar spread at the XAUUSDm point, 10x
+        # too low. Only the exact allowlisted pairing
+        # binds; the measured point is stored as
+        # reported (within 1e-6 relative of 10**-digits,
+        # the tolerance both lanes admit) -- it is the
+        # audit evidence, tolerance-checked everywhere,
+        # never silently derived.
+        if symbol_name in SYMBOL_DIGITS \
+                and type(symbol_digits) is int \
+                and SYMBOL_DIGITS[symbol_name] \
+                == symbol_digits \
+                and type(symbol_point) in (int, float) \
+                and math.isfinite(float(symbol_point)) \
+                and abs(float(symbol_point)
+                        - 10.0 ** -symbol_digits) \
+                <= 1e-6 * 10.0 ** -symbol_digits:
+            self._symbol_name = symbol_name
+            self._symbol_digits = symbol_digits
+            self._symbol_point = float(symbol_point)
+        else:
+            self._symbol_name = None
+            self._symbol_digits = None
+            self._symbol_point = None
         object.__setattr__(self, "_frozen", True)
 
     def __setattr__(self, name, value):
@@ -479,6 +513,23 @@ class ProvenanceToken:
         demo/real/contest for export tokens, real for live
         tokens (explicit slot, not kind-derived)."""
         return self._account_environment
+
+    @property
+    def symbol(self):
+        """Bound symbol {name, digits, point} or None.
+
+        A copy; only the exact allowlisted pairing
+        (XAUUSD/2/0.01, XAUUSDm/3/0.001) ever binds."""
+        if self._symbol_name is None:
+            return None
+        return {"name": self._symbol_name,
+                "digits": self._symbol_digits,
+                "point": self._symbol_point}
+
+    @property
+    def symbol_point(self):
+        """Canonical point for friction pricing, or None."""
+        return self._symbol_point
 
     @property
     def demo_first(self):
@@ -560,6 +611,9 @@ class ProvenanceToken:
             "demo_identity_change_declared": list(
                 self._demo_identity_change_declared),
             "account_environment": self._account_environment,
+            "symbol_name": self._symbol_name,
+            "symbol_digits": self._symbol_digits,
+            "symbol_point": self._symbol_point,
             "capture_authenticity_proven": False,
             "claim_scope":
                 "consistency_only_not_capture_authenticity",
@@ -700,6 +754,9 @@ def mint_export_provenance(report, frames=None) \
         export_identity=identity_block,
         account_environment=identity_block["account"]
         ["environment"],
+        symbol_name=identity_block["symbol"]["name"],
+        symbol_digits=identity_block["symbol"]["digits"],
+        symbol_point=identity_block["symbol"]["point"],
         frame_sources=bound_frames,
         key_id=identity_block["key_id"],
         frame_rows=[len(frames[tf]) for tf in MTF_TFS],
@@ -735,6 +792,7 @@ MINT_REFUSAL_REASONS = frozenset({
     "tape_head_gap",
     "tape_check_exception",
     "manifest_or_bundle_hash",
+    "symbol_point_unbound",
 })
 
 
@@ -973,6 +1031,23 @@ def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
             return None, "tape_head_gap"
     except Exception:  # noqa: BLE001
         return None, "tape_check_exception"
+    # Symbol/point binding: the verdict must name the
+    # exact digits/point beside the symbol (verify_bundle
+    # surfaces them from the manifest symbol object).
+    # Legacy verdicts naming only the symbol refuse --
+    # friction cannot price a live tape from a name
+    # alone, and guessing the XAUUSDm point underpriced
+    # XAUUSD spread 10x. Re-verify, never relabel.
+    _digits = verdict.get("symbol_digits")
+    _point = verdict.get("symbol_point")
+    if verdict.get("symbol") not in SYMBOL_DIGITS \
+            or type(_digits) is not int \
+            or SYMBOL_DIGITS[verdict["symbol"]] != _digits \
+            or type(_point) not in (int, float) \
+            or not math.isfinite(float(_point)) \
+            or abs(float(_point) - 10.0 ** -_digits) \
+            > 1e-6 * 10.0 ** -_digits:
+        return None, "symbol_point_unbound"
     manifest_hash = _hex(verdict.get("manifest_hash"))
     bundle_hash = _hex(verdict.get("bundle_hash"))
     if sources is None or manifest_hash is None \
@@ -998,7 +1073,10 @@ def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
         demo_max_gap_seconds=_max_gap,
         demo_identity_change_declared=sorted(
             o.split(":", 1)[1] for o in _declared),
-        account_environment=verdict["environment"]), None)
+        account_environment=verdict["environment"],
+        symbol_name=verdict["symbol"],
+        symbol_digits=_digits,
+        symbol_point=_point), None)
 
 def mint_live_provenance(verdict, frames, *, symbol):
     token, _reason = mint_live_provenance_diagnosed(
