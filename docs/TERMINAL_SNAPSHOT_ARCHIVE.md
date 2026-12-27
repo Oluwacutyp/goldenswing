@@ -316,8 +316,23 @@ receipt binds a closed per-role anchor summary and the watch
 cascade extracts it (forged `anchored: true` inconsistent;
 exact→prefix or lost declared match events as anchor
 regression, never deduped silence). `anchored: true`
-requires verifiable external proof (timestamp/transparency
-log), not yet built; health stays degraded until then.
+requires verifiable external proof, now built
+(`terminal_external_proof.py`, pure-stdlib offline):
+an RFC 3161 TimeStampToken whose messageImprint is
+SHA-256 over the domain-separated anchor_hash
+(`terminal_index_anchor.py imprint`), signed by a
+sole-critical-EKU timeStamping leaf chaining to an
+operator-pinned root fingerprint, or an RFC 6962
+inclusion proof + signed tree head under an
+operator-pinned log key (pin = SHA-256 of SPKI).
+Pins are operator configuration, never proof data;
+unpinned or invalid proof blocks by name and never
+falls back to declared match. `proven_at`
+(genTime+accuracy, or STH time) is the only trusted
+time; `anchored_at` stays self-declared. Revocation
+(RFC 3161) and tree-head consistency (transparency)
+remain owed by name. Alert/watch summaries stay
+conservative (`anchored: false`) until threaded.
 Receipts minted before per-role anchors that carry a
 before/audit index or a current anchor recompute with the
 new per-role owed/shape and verify inconsistent against

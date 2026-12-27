@@ -74,6 +74,8 @@ from goldenswing.execution.terminal_evidence import (
     MAX_AGE_SECONDS, REBIND_SCHEMA, REBIND_SCHEMA_V2,
     identity_key_bytes, identity_key_id, proof_adjacency,
     verify_demo_key_rebind_proof, verify_key_rebind_proof)
+from goldenswing.execution.terminal_external_proof import (
+    verify_external_proof)
 from goldenswing.execution.terminal_snapshot_runbook import (
     _bundle_hash_of, _demo_rebind_match, verify_bundle)
 
@@ -1702,7 +1704,7 @@ def build_index_anchor(index, *, anchored_at=None,
     return anchor
 
 
-def verify_index_anchor(index, anchor, *, now=None,
+def _verify_index_anchor_declared(index, anchor, *, now=None,
                         role="current", prev_anchor=None,
                         expected_prev_anchor_hash=None,
                         expected_retention_plan_hash=None,
@@ -1985,6 +1987,70 @@ def verify_index_anchor(index, anchor, *, now=None,
     return result
 
 
+def verify_index_anchor(index, anchor, *, now=None,
+                        role="current", prev_anchor=None,
+                        expected_prev_anchor_hash=None,
+                        expected_retention_plan_hash=None,
+                        expected_retention_audit_hash=None,
+                        expected_discontinuity=None,
+                        discontinuity_recompute_owed=False,
+                        external_proof=None,
+                        external_trust=None) -> dict:
+    """Declared anchor judgement plus optional proof.
+
+    Without ``external_proof`` the verdict is exactly
+    the declared-match verdict (anchored False,
+    externality declared_not_proven, legacy shape).
+    With proof supplied, the verdict gains
+    ``external_proof`` and ``proven_at`` keys; only a
+    proof verified against operator-pinned trust
+    (``external_trust``, never proof data) flips
+    ``anchored`` True and ``externality`` to
+    ``proven_rfc3161`` / ``proven_transparency``.
+    Invalid or unpinned proof blocks by name -- it
+    never falls back to declared-match acceptance.
+    ``proven_at`` (genTime+accuracy or STH time) is
+    the only time deadline consumers may trust;
+    ``anchored_at`` stays self-declared.
+    """
+    result = _verify_index_anchor_declared(
+        index, anchor, now=now, role=role,
+        prev_anchor=prev_anchor,
+        expected_prev_anchor_hash=expected_prev_anchor_hash,
+        expected_retention_plan_hash=
+        expected_retention_plan_hash,
+        expected_retention_audit_hash=
+        expected_retention_audit_hash,
+        expected_discontinuity=expected_discontinuity,
+        discontinuity_recompute_owed=
+        discontinuity_recompute_owed)
+    if external_proof is None:
+        if external_trust is not None:
+            result["external_proof"] = None
+            result["proven_at"] = None
+            result["findings"] = sorted(set(
+                result["findings"] + [
+                    "external_proof_trust_without_proof"]))
+            result["declared_match"] = False
+            result["scope"] = "none"
+        return result
+    proof_verdict = verify_external_proof(
+        anchor, external_proof, external_trust,
+        now=now or datetime.now(timezone.utc))
+    result["external_proof"] = proof_verdict
+    result["proven_at"] = proof_verdict["proven_at"]
+    if proof_verdict["verified"] and result["declared_match"]:
+        result["anchored"] = True
+        result["externality"] = \
+            f"proven_{proof_verdict['kind']}"
+    elif not proof_verdict["verified"]:
+        result["findings"] = sorted(set(
+            result["findings"] + proof_verdict["findings"]))
+        result["declared_match"] = False
+        result["scope"] = "none"
+    return result
+
+
 def verify_anchor_chain(anchors, *, role="current",
                         now=None) -> dict:
     """Judge an ordered same-role anchor sequence.
@@ -2148,12 +2214,15 @@ def judge_role_anchor(index, *, role="current",
                       expected_retention_audit_hash=None,
                       expected_discontinuity=None,
                       discontinuity_recompute_owed=False,
+                      external_proof=None,
+                      external_trust=None,
                       now=None):
     """Judge one role's anchor inputs against its index.
 
     Returns (verdict, blocked_findings, owed). ``verdict``
-    is the receipt-ready summary (anchored always False:
-    declared match is not proven external keeping).
+    is the receipt-ready summary (anchored False unless
+    an external proof verifies against operator-pinned
+    trust; declared match alone is not proven keeping).
     Supplying an anchor/expected-hash for a role whose
     index is absent blocks by name -- an anchor input is
     never silently dropped. A declared match owes
@@ -2198,7 +2267,9 @@ def judge_role_anchor(index, *, role="current",
     owed: list[str] = []
     supplied = expected_index_hash is not None \
         or index_anchor is not None \
-        or prev_index_anchor is not None
+        or prev_index_anchor is not None \
+        or external_proof is not None \
+        or external_trust is not None
     if not supplied:
         if index is not None:
             owed.append(
@@ -2228,6 +2299,15 @@ def judge_role_anchor(index, *, role="current",
         expected_retention_audit_hash,
         expected_discontinuity)) \
         or discontinuity_recompute_owed
+    if external_proof is not None and index_anchor is None:
+        blocked.append(
+            "external_proof_without_anchor"
+            if role == "current" else
+            f"{role}_external_proof_without_anchor")
+        verdict["findings"] = list(blocked)
+        verdict["external_proof"] = None
+        verdict["proven_at"] = None
+        return verdict, blocked, owed
     if index_anchor is not None:
         anchor_verdict = verify_index_anchor(
             index, index_anchor, now=now, role=role,
@@ -2238,7 +2318,16 @@ def judge_role_anchor(index, *, role="current",
             expected_retention_audit_hash,
             expected_discontinuity=expected_discontinuity,
             discontinuity_recompute_owed=
-            discontinuity_recompute_owed)
+            discontinuity_recompute_owed,
+            external_proof=external_proof,
+            external_trust=external_trust)
+        if external_proof is not None \
+                or external_trust is not None:
+            verdict["anchored"] = anchor_verdict["anchored"]
+            verdict["external_proof"] = \
+                anchor_verdict.get("external_proof")
+            verdict["proven_at"] = \
+                anchor_verdict.get("proven_at")
         verdict.update({
             k: anchor_verdict[k] for k in (
                 "declared_match", "externality", "scope",
@@ -2335,7 +2424,15 @@ def judge_role_anchor(index, *, role="current",
                 and verdict["anchored_entry_count"] is not None:
             verdict["tail_unanchored_count"] = \
                 entry_count - verdict["anchored_entry_count"]
-        owed.append("external_anchor_provenance_owed")
+        if verdict.get("anchored"):
+            # Proven keeping discharges provenance; the
+            # proof's own residual (revocation /
+            # consistency) stays owed by name.
+            proof_verdict = verdict.get("external_proof") \
+                or {}
+            owed += proof_verdict.get("owed") or []
+        else:
+            owed.append("external_anchor_provenance_owed")
         if index_anchor is None and role != "current":
             # Hash-only per-role input carries no role/
             # prev/source/time binding: named weaker.
@@ -2581,7 +2678,9 @@ def audit_archive(bundles, *, index=None, now=None,
                   allow_demo_identity_change=False,
                   expected_index_hash=None,
                   index_anchor=None,
-                  prev_index_anchor=None) -> dict:
+                  prev_index_anchor=None,
+                  external_proof=None,
+                  external_trust=None) -> dict:
     """Audit a kept archive of terminal snapshot bundles.
 
     Read-only.  ``max_gap_seconds`` / ``max_retention_seconds``
@@ -3059,7 +3158,9 @@ def audit_archive(bundles, *, index=None, now=None,
             index, role="current",
             expected_index_hash=expected_index_hash,
             index_anchor=index_anchor,
-            prev_index_anchor=prev_index_anchor, now=now)
+            prev_index_anchor=prev_index_anchor,
+            external_proof=external_proof,
+            external_trust=external_trust, now=now)
     blocked += _anchor_blocked
     if anchor_verdict["declared_match"] \
             and index_inconsistent:
@@ -3068,7 +3169,7 @@ def audit_archive(bundles, *, index=None, now=None,
         blocked.append("index_anchor_index_inconsistent")
         anchor_verdict = dict(anchor_verdict,
                               declared_match=False,
-                              scope="none")
+                              scope="none", anchored=False)
     if index is None:
         if require_index:
             blocked.append("archive_index_required_missing")
@@ -3081,6 +3182,10 @@ def audit_archive(bundles, *, index=None, now=None,
         # stays degraded, anchored stays False until a
         # verifiable external proof exists.
         notes.append(
+            "index_anchor_externality_proven:"
+            + anchor_verdict["externality"] + ":"
+            + anchor_verdict["scope"]
+            if anchor_verdict.get("anchored") else
             "index_anchor_declared_match_externality_"
             "not_proven:" + anchor_verdict["scope"])
         owed += _anchor_owed
@@ -3192,8 +3297,10 @@ def audit_archive(bundles, *, index=None, now=None,
                          "any time at/after the last capture",
             } if expected_index_hash is None
             and index_anchor is None
-            and prev_index_anchor is None else {
-                "anchored": False,
+            and prev_index_anchor is None
+            and external_proof is None else {
+                "anchored": bool(
+                    anchor_verdict.get("anchored")),
                 "declared_match":
                     anchor_verdict["declared_match"],
                 "externality": anchor_verdict["externality"],
@@ -3220,13 +3327,26 @@ def audit_archive(bundles, *, index=None, now=None,
                 "expected_index_hash": expected_index_hash,
                 "actual_index_hash":
                     index_summary.get("index_hash"),
-                "bound": "declared match proves the "
-                         "presented index equals a hash/"
-                         "record the caller supplied; it "
-                         "does not prove external keeping. "
-                         "created_at remains self-declared; "
-                         "anchored stays false until "
-                         "verifiable external proof",
+                **({
+                    "proven_at":
+                        anchor_verdict.get("proven_at"),
+                    "external_proof":
+                        anchor_verdict.get(
+                            "external_proof")}
+                   if external_proof is not None else {}),
+                "bound": (
+                    "external proof verified against "
+                    "operator-pinned trust: anchor_hash "
+                    "existed by proven_at; capture "
+                    "authenticity still unproven"
+                    if anchor_verdict.get("anchored") else
+                    "declared match proves the "
+                    "presented index equals a hash/"
+                    "record the caller supplied; it "
+                    "does not prove external keeping. "
+                    "created_at remains self-declared; "
+                    "anchored stays false until "
+                    "verifiable external proof"),
             }),
         "continuity": continuity,
         "symbols": symbols,

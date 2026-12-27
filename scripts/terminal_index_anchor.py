@@ -32,9 +32,12 @@ them the binding is declared-but-unjudged and named
 owed. A bound prev link without the predecessor
 record presented blocks by name. Exit 0 = minted /
 declared match, 3 = no declared match, 2 = usage.
-Declared match is never proven external keeping:
-anchored stays false, live_allowed stays false,
-capture authenticity unproven.
+Declared match alone is never proven external
+keeping: anchored stays false without a verifiable
+external proof (verify --external-proof with
+operator-pinned --external-trust; imprint mode prints
+the digest to timestamp/log). live_allowed stays
+false, capture authenticity unproven.
 """
 from __future__ import annotations
 
@@ -50,6 +53,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from goldenswing.execution.terminal_external_proof import (  # noqa: E402
+    anchor_imprint)
 from goldenswing.execution.terminal_snapshot_archive import (  # noqa: E402
     ANCHOR_ROLES, ANCHOR_SOURCES, build_index_anchor,
     retention_discontinuity_descriptor,
@@ -244,6 +249,22 @@ def main(argv=None) -> int:
         "--before-index", default=None, metavar="PATH",
         help="pre-prune index JSON to recompute the "
              "discontinuity descriptor from")
+    verify.add_argument(
+        "--external-proof", default=None, metavar="PATH",
+        help="external proof JSON (RFC 3161 token or "
+             "transparency inclusion+STH); invalid proof "
+             "blocks, never falls back to declared")
+    verify.add_argument(
+        "--external-trust", default=None, metavar="PATH",
+        help="OPERATOR-pinned trust JSON (TSA root "
+             "fingerprint and/or log key pin+SPKI); "
+             "never presenter-supplied proof data")
+    imprint = sub.add_parser("imprint", allow_abbrev=False)
+    imprint.add_argument("--anchor", required=True,
+                         metavar="PATH",
+                         help="anchor record JSON; prints "
+                              "the SHA-256 imprint to "
+                              "submit to a TSA / log")
     chain = sub.add_parser("chain", allow_abbrev=False)
     chain.add_argument("--role", required=True,
                        choices=sorted(ANCHOR_ROLES))
@@ -273,6 +294,14 @@ def main(argv=None) -> int:
                   "external_chain_head_owed",
                   file=sys.stderr)
             return 0 if verdict["declared_match"] else 3
+        if args.mode == "imprint":
+            anchor = _read_json(args.anchor)
+            if not isinstance(anchor, dict):
+                raise InputRefused("anchor_not_object")
+            print(anchor_imprint(anchor.get("anchor_hash")))
+            print("submit_imprint_to_tsa_or_log_owed",
+                  file=sys.stderr)
+            return 0
         index = _read_json(args.index)
         if not isinstance(index, dict):
             raise InputRefused("index_not_object")
@@ -400,8 +429,24 @@ def main(argv=None) -> int:
                             audit_document)
                 except ValueError:
                     discontinuity_owed = True
+        external_proof = None
+        external_trust = None
+        if args.external_proof:
+            external_proof = _read_json(args.external_proof)
+            if not isinstance(external_proof, dict):
+                raise InputRefused(
+                    "external_proof_not_object:"
+                    f"{args.external_proof}")
+        if args.external_trust:
+            external_trust = _read_json(args.external_trust)
+            if not isinstance(external_trust, dict):
+                raise InputRefused(
+                    "external_trust_not_object:"
+                    f"{args.external_trust}")
         verdict = verify_index_anchor(
             index, anchor, role=args.role,
+            external_proof=external_proof,
+            external_trust=external_trust,
             prev_anchor=prev_anchor,
             expected_retention_plan_hash=
             expected_plan_hash,
