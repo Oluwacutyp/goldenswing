@@ -74,7 +74,7 @@ def test_runner_declared_change_door_and_named_refusal():
     assert "env_must_be_0_or_1" in runner
     assert 'expected_environment="real"' in runner
     assert "forecast live provenance " in runner
-    assert "refused: status=%s " in runner
+    assert "refused: reason=%s " in runner
     docs = _read("docs/TERMINAL_SNAPSHOT_RUNBOOK.md")
     assert "GS_FORECAST_TERMINAL_DEMO_BUNDLE" in docs
     assert "demo_identity_change_declared" in docs

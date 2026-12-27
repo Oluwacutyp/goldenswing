@@ -167,6 +167,8 @@ from ..live.smt import detect_smt as _detect_smt
 from ..live.opposing import risk_tier as _zone_risk_tier
 from ..live.sizing import RiskPool, kelly_fraction, size_for_risk
 from ..forecast.fresh_pipeline import (due_blocks,
+                                       force_reeval_due,
+                                       valid_force_nonce,
                                        evaluate_frames,
                                        fresh_block_count)
 from ..forecast.mt5 import MT5Forecaster
@@ -13066,14 +13068,16 @@ class MT5Runner:
         self._forecast_calibration_state = st
         return st
 
-    def _forecast_cal_save(self) -> None:
+    def _forecast_cal_save(self) -> bool:
         from ..forecast.calibration import save_state
         try:
             save_state(self._forecast_cal_state_path(),
                        self._forecast_cal_state())
+            return True
         except Exception as exc:  # noqa: BLE001 - bookkeeping only
             _log.error(
                 "forecast calibration state save failed: %s", exc)
+            return False
 
     def _forecast_cal_register(self, record, cadence) -> None:
         """Register a just-journaled forecast for resolution.
@@ -13278,6 +13282,16 @@ class MT5Runner:
             st = self._forecast_cal_state()
             bar = str(h1.index[-1])
             if bar == st.get("last_cycle_bar"):
+                # Force re-evaluation / finished result must
+                # not wait for the next H1 bar: the 900s
+                # bundle window would expire first.
+                _nonce = os.environ.get(
+                    "GS_FORECAST_FORCE_FRESH_GATE")
+                if getattr(self, "_fresh_gate_result",
+                           None) is not None or \
+                        force_reeval_due(st, _nonce):
+                    self._forecast_fresh_gate_cycle(
+                        stack.frames, h1, st)
                 return
             st["last_cycle_bar"] = bar
             # F2: retrain evaluation + finished-train journaling
@@ -13559,10 +13573,28 @@ class MT5Runner:
                 return
             now = datetime.now(timezone.utc)
             trigger = fresh_block_count(h1.index, now=now)
-            if not due_blocks(st.get("fresh_gate"), trigger):
+            # Force re-evaluation: fixing env / recapturing
+            # inside the 900s window must not wait for a new
+            # complete block. Operator sets a fresh nonce;
+            # consumed once (persisted below), never refires.
+            _force_nonce = os.environ.get(
+                "GS_FORECAST_FORCE_FRESH_GATE")
+            if _force_nonce and not valid_force_nonce(
+                    _force_nonce):
+                _log.warning(
+                    "forecast force re-evaluation refused: "
+                    "GS_FORECAST_FORCE_FRESH_GATE must be "
+                    "1-64 printable non-space chars")
+                _force_nonce = None
+            _forced = force_reeval_due(st, _force_nonce)
+            if not _forced and not due_blocks(
+                    st.get("fresh_gate"), trigger):
                 return
-            if st.get("fresh_gate_failed_trigger") == trigger:
+            if not _forced and st.get(
+                    "fresh_gate_failed_trigger") == trigger:
                 return
+            if _forced:
+                st.pop("fresh_gate_failed_trigger", None)
             self._fresh_gate_running = True
             _fresh_armed_here = True
             # Deep copy: shallow dict shared DataFrames with
@@ -13595,7 +13627,7 @@ class MT5Runner:
                                 import verify_bundle
                             from ..forecast.provenance import (
                                 frame_sources,
-                                mint_live_provenance)
+                                mint_live_provenance_diagnosed)
                             from .terminal_evidence import \
                                 identity_key_map
                             _demo_bundle = None
@@ -13632,9 +13664,10 @@ class MT5Runner:
                                 frame_sources=frame_sources(
                                     frames_copy),
                                 require_live=True)
-                            provenance = mint_live_provenance(
-                                verdict, frames_copy,
-                                symbol=_symbol)
+                            provenance, _mint_reason = \
+                                mint_live_provenance_diagnosed(
+                                    verdict, frames_copy,
+                                    symbol=_symbol)
                             if provenance is not None:
                                 _log.warning(
                                     "forecast live provenance "
@@ -13652,9 +13685,11 @@ class MT5Runner:
                                 # carry no identity values.
                                 _log.warning(
                                     "forecast live provenance "
-                                    "refused: status=%s "
+                                    "refused: reason=%s "
+                                    "status=%s "
                                     "demo_scope=%s findings=%s "
                                     "owed=%s",
+                                    _mint_reason,
                                     verdict.get("status"),
                                     (verdict.get("demo_first")
                                      or {}).get("scope"),
@@ -13682,6 +13717,23 @@ class MT5Runner:
                 target=_run, name="forecast-fresh-gate",
                 daemon=True).start()
             _fresh_thread_started = True
+            if _forced:
+                # Consume only once evaluation exists; a
+                # copy/thread failure leaves nonce live.
+                st["fresh_gate_force_nonce"] = _force_nonce
+                _seen = st.get("fresh_gate_force_nonces")
+                _seen = _seen if type(_seen) is list else []
+                st["fresh_gate_force_nonces"] = (
+                    _seen + [_force_nonce])[-8:]
+                if self._forecast_cal_save():
+                    _log.warning(
+                        "forecast fresh gate force "
+                        "re-evaluation: nonce consumed")
+                else:
+                    _log.error(
+                        "forecast force nonce consumed in "
+                        "memory only; save failed, may "
+                        "refire after restart")
         except Exception as exc:  # noqa: BLE001
             # win6b: clear only a flag THIS call armed without a
             # thread owning it.  The blanket clear also fired

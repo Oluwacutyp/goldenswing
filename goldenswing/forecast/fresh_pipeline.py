@@ -2500,6 +2500,35 @@ def due_blocks(state: dict | None, n_blocks: int) -> bool:
     return nb != done
 
 
+def valid_force_nonce(value) -> bool:
+    """Operator force re-evaluation nonce: short printable
+    token, never a secret. Empty/absent = no force."""
+    if type(value) is not str or not 1 <= len(value) <= 64 \
+            or value.lower() in ("0", "false", "no", "off") \
+            or not all(33 <= ord(c) <= 126 for c in value):
+        return False
+    # Secret-shaped nonces get redacted by calibration
+    # persistence and would refire after restart.
+    return not (len(value) >= 32 and all(
+        c in "0123456789abcdefABCDEF" for c in value))
+
+
+def force_reeval_due(state, nonce) -> bool:
+    """True once per distinct valid nonce. The 900s bundle
+    window / env fix must not wait for a new complete block:
+    operator bumps GS_FORECAST_FORCE_FRESH_GATE and the gate
+    re-evaluates on the next cycle; the consumed nonce is
+    persisted so it cannot refire every cycle."""
+    if not valid_force_nonce(nonce):
+        return False
+    if type(state) is not dict:
+        state = {}
+    seen = state.get("fresh_gate_force_nonces")
+    if type(seen) is list and nonce in seen:
+        return False
+    return state.get("fresh_gate_force_nonce") != nonce
+
+
 def _exact_count(value) -> int | None:
     """Exact int count. A float count (168.0 rows) was typed,
     not counted — the honest payload's counts are ints, and

@@ -445,7 +445,13 @@ def runbook() -> dict:
          "gap/max-gap) with the journaled 25-key provenance "
          "demo_* fields; a declared scope must name its "
          "declared fields. Legacy 17-key labels refuse: "
-         "re-verify and re-mint, never relabel.",
+         "re-verify and re-mint, never relabel. Mint refusal "
+         "logs reason=<MINT_REFUSAL_REASONS enum>. To "
+         "re-evaluate without waiting for a new block "
+         "(env fix / recapture inside 900s), set "
+         "GS_FORECAST_FORCE_FRESH_GATE to a fresh nonce "
+         "before runner start; consumed once, bump to "
+         "retry.",
          "evidence": "demo_first scope/gap/hash/key in the "
          "verdict and CLI summary; demo_* fields in the "
          "persisted provenance label",

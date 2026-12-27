@@ -186,7 +186,9 @@ trading decision. Where this runbook disagrees with
    refuses minting by name) — the waiver is never
    inferred. The runner pins `expected_environment=real`
    and logs a named `forecast live provenance refused:`
-   warning with verdict status, `demo_scope`, findings
+   warning with `reason=` (closed `MINT_REFUSAL_REASONS`
+   enum, e.g. `bundle_age_outside_900s`),
+   verdict status, `demo_scope`, findings
    and owed when minting fails; silence plus a fixture
    label is not a pass. After a gate evaluation, check
    the journaled `forecast_fresh_gate` payload's
@@ -206,6 +208,14 @@ trading decision. Where this runbook disagrees with
    list, or any legacy 17-key label, is refused state —
    re-verify and re-mint, never relabel. Forecast stays
    BLOCKED / `live_allowed=false` until the gate passes.
+   Force re-evaluation: the gate otherwise re-runs only on
+   a new complete block, which can outlive the 900s bundle
+   window. Set `GS_FORECAST_FORCE_FRESH_GATE=<fresh-nonce>`
+   (1-64 printable non-space chars, not a secret) in the
+   runner environment before start; the next cycle
+   re-evaluates once and persists the consumed nonce, so
+   bump the nonce for each retry. Invalid values refuse by
+   name and force nothing.
 
 ## Verdicts
 

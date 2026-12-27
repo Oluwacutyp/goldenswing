@@ -681,10 +681,42 @@ def mint_export_provenance(report, frames=None) \
         frame_last_closes=frame_last_closes(frames))
 
 
-def mint_live_provenance(verdict, frames, *, symbol):
-    """Token only from a complete live-terminal verdict bound
-    to the exact frames. Capture authenticity stays unproven
-    and owed; a verdict claiming otherwise is refused."""
+MINT_REFUSAL_REASONS = frozenset({
+    "verdict_shape",
+    "environment_or_demo_unsatisfied",
+    "demo_scope_not_mint_eligible",
+    "demo_shape",
+    "demo_gap_or_binding",
+    "owed_shape",
+    "identity_binding_owed",
+    "declared_on_bound_scope",
+    "declared_scope_mismatch",
+    "capture_unparseable",
+    "capture_naive",
+    "gap_recompute",
+    "bundle_age_outside_900s",
+    "key_generation",
+    "verdict_hmac_key",
+    "verdict_canonicalisation",
+    "verdict_hmac_mismatch",
+    "verdict_owed_unverified",
+    "verdict_hash_canonicalisation",
+    "verdict_hash",
+    "frame_binding_shape",
+    "frame_entry",
+    "frame_mismatch",
+    "frame_closes",
+    "tape_recency",
+    "tape_head_gap",
+    "tape_check_exception",
+    "manifest_or_bundle_hash",
+})
+
+
+def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
+    """(token, None) or (None, reason), reason in the closed
+    MINT_REFUSAL_REASONS enum (no identity values): the exact
+    refusal, not a silent fixture downgrade."""
     if type(verdict) is not dict \
             or verdict.get("status") != "complete" \
             or verdict.get("ok") is not True \
@@ -695,6 +727,7 @@ def mint_live_provenance(verdict, frames, *, symbol):
             or verdict.get("claim_scope") != \
             "consistency_only_not_capture_authenticity" \
             or verdict.get("symbol") != symbol \
+            or type(verdict.get("owed")) is not list \
             or "capture_authenticity_owed" not in (
                 verdict.get("owed") or []) \
             or "receipt_binding_hmac_unverified" in (
@@ -710,7 +743,7 @@ def mint_live_provenance(verdict, frames, *, symbol):
             or verdict.get("inconsistent_findings") \
             not in ([], None) \
             or verdict.get("blocked_findings") not in ([], None):
-        return None
+        return None, "verdict_shape"
     # Environment/source/demo/age: a signed demo or
     # expired verdict is not live provenance, however
     # genuine its HMAC. Age is wall-clock, never caller.
@@ -720,7 +753,7 @@ def mint_live_provenance(verdict, frames, *, symbol):
             or type(_demo) is not dict \
             or _demo.get("required") is not True \
             or _demo.get("satisfied") is not True:
-        return None
+        return None, "environment_or_demo_unsatisfied"
     # Scope allowlist: a demo-first verdict satisfied only
     # by a dual-signed demo rebind proof (demo captured
     # under the retired generation, never re-captured
@@ -734,7 +767,7 @@ def mint_live_provenance(verdict, frames, *, symbol):
             "identity_change_declared") \
             or "active_generation_demo_capture_owed" in (
                 verdict.get("owed") or []):
-        return None
+        return None, "demo_scope_not_mint_eligible"
     # Demo-first precondition binding: the scope label alone
     # is operator attestation. Minting requires the exact
     # demo_first shape verify_bundle now emits, the runbook
@@ -754,7 +787,7 @@ def mint_live_provenance(verdict, frames, *, symbol):
             "max_gap_seconds", "demo_bundle_hash",
             "demo_captured_at", "demo_key_id",
             "demo_rebind_proof_hash", "demo_rebound_at"}:
-        return None
+        return None, "demo_shape"
     _gap = _demo.get("gap_seconds")
     _max_gap = _demo.get("max_gap_seconds")
     if type(_gap) is not int or type(_max_gap) is not int \
@@ -767,21 +800,21 @@ def mint_live_provenance(verdict, frames, *, symbol):
             verdict.get("key_id") \
             or _demo.get("demo_rebind_proof_hash") is not None \
             or _demo.get("demo_rebound_at") is not None:
-        return None
+        return None, "demo_gap_or_binding"
     _owed = verdict.get("owed")
     if type(_owed) is not list or any(
             type(_item) is not str for _item in _owed):
-        return None
+        return None, "owed_shape"
     if any(o.startswith("identity_binding")
            for o in _owed):
         # Legacy/v1/unbound identity binding (demo or real)
         # is not live provenance; rebind parity.
-        return None
+        return None, "identity_binding_owed"
     _declared = [o for o in _owed if o.startswith(
         "demo_identity_change_declared:")]
     if _demo.get("scope") == "demo_bundle_reverified_bound" \
             and _declared:
-        return None
+        return None, "declared_on_bound_scope"
     if _demo.get("scope") == (
             "demo_bundle_reverified_"
             "identity_change_declared") and (
@@ -791,41 +824,41 @@ def mint_live_provenance(verdict, frames, *, symbol):
                     "demo_identity_change_declared:server_hmac")
                 for o in _declared)
             or len(set(_declared)) != len(_declared)):
-        return None
+        return None, "declared_scope_mismatch"
     try:
         _demo_captured = pd.Timestamp(
             _demo.get("demo_captured_at"))
         _real_captured = pd.Timestamp(
             verdict.get("captured_at"))
     except Exception:  # noqa: BLE001
-        return None
+        return None, "capture_unparseable"
     if pd.isna(_demo_captured) or pd.isna(_real_captured) \
             or _demo_captured.tzinfo is None \
             or _real_captured.tzinfo is None:
-        return None
+        return None, "capture_naive"
     _recomputed_gap = (_real_captured.tz_convert("UTC")
                        - _demo_captured.tz_convert("UTC")
                        ).total_seconds()
     # verify_bundle ceils the gap to whole seconds.
     if not _gap - 1 < _recomputed_gap <= _gap:
-        return None
+        return None, "gap_recompute"
     try:
         _captured = pd.Timestamp(verdict.get("captured_at"))
     except Exception:  # noqa: BLE001
-        return None
+        return None, "capture_unparseable"
     if pd.isna(_captured) or _captured.tzinfo is None:
-        return None
+        return None, "capture_naive"
     _age = (pd.Timestamp.now(tz="UTC")
             - _captured.tz_convert("UTC")).total_seconds()
     if not -60 <= _age <= 900:
-        return None
+        return None, "bundle_age_outside_900s"
     # Generation: a verdict captured under a rotated-out
     # key must refuse, never mint relabelled with the
     # current env key. Unlabelled verdicts cannot prove
     # their generation and refuse too.
     if verdict.get("key_id") is None \
             or verdict.get("key_id") != identity_key_id():
-        return None
+        return None, "key_generation"
     # Verdict HMAC: shape + public key_id label are
     # copyable; only the key holder who ran verify_bundle
     # can sign the verdict body (own domain, canonical
@@ -833,7 +866,7 @@ def mint_live_provenance(verdict, frames, *, symbol):
     _raw = identity_key_bytes()
     _claimed = _hex(verdict.get("verdict_hmac"))
     if _raw is None or _claimed is None:
-        return None
+        return None, "verdict_hmac_key"
     _body = {k: v for k, v in verdict.items()
              if k not in ("verdict_hash", "verdict_hmac")}
     try:
@@ -842,17 +875,17 @@ def mint_live_provenance(verdict, frames, *, symbol):
             ensure_ascii=True, default=str).encode()
     except (TypeError, ValueError, RecursionError,
             MemoryError, OverflowError):
-        return None
+        return None, "verdict_canonicalisation"
     _expected = hmac.new(
         _raw, b"terminal-runbook-verdict-v1:" + _canonical,
         hashlib.sha256).hexdigest()
     if not hmac.compare_digest(_expected, _claimed):
-        return None
+        return None, "verdict_hmac_mismatch"
     if "verdict_hmac_unverified" in (verdict.get("owed")
                                      or []) \
             or "verdict_frames_unbound" in (
                 verdict.get("owed") or []):
-        return None
+        return None, "verdict_owed_unverified"
     # verdict_hash is excluded from the HMAC; recompute it
     # so per-replay mutation cannot defeat dedupe.
     _vh = _hex(verdict.get("verdict_hash"))
@@ -866,10 +899,10 @@ def mint_live_provenance(verdict, frames, *, symbol):
             ensure_ascii=True, default=str).encode()
     except (TypeError, ValueError, RecursionError,
             MemoryError, OverflowError):
-        return None
+        return None, "verdict_hash_canonicalisation"
     if _vh is None or hashlib.sha256(
             _vcanon).hexdigest() != _vh:
-        return None
+        return None, "verdict_hash"
     sources = frame_sources(frames)
     # Frame binding: the signed verdict must name exactly
     # these frames per timeframe (export-lane parity). A
@@ -877,7 +910,7 @@ def mint_live_provenance(verdict, frames, *, symbol):
     _stated = verdict.get("frame_sources")
     if sources is None or type(_stated) is not list \
             or len(_stated) != len(MTF_TFS):
-        return None
+        return None, "frame_binding_shape"
     _stated_by_tf = {}
     for _entry in _stated:
         if type(_entry) is not dict \
@@ -885,18 +918,18 @@ def mint_live_provenance(verdict, frames, *, symbol):
                 or _entry.get("timeframe") not in MTF_TFS \
                 or _entry["timeframe"] in _stated_by_tf \
                 or _hex(_entry.get("sha256")) is None:
-            return None
+            return None, "frame_entry"
         _stated_by_tf[_entry["timeframe"]] = _entry["sha256"]
     if _stated_by_tf != {s["timeframe"]: s["sha256"]
                          for s in sources}:
-        return None
+        return None, "frame_mismatch"
     closes = frame_last_closes(frames)
     if closes is None:
-        return None
+        return None, "frame_closes"
     try:
         captured = pd.Timestamp(verdict.get("captured_at"))
         if captured.tzinfo is None:
-            return None
+            return None, "capture_naive"
         captured = captured.tz_convert("UTC")
         # Tape recency vs capture: a fresh verdict must not
         # bless a stale/Franken tape (all TFs, head gap).
@@ -905,22 +938,22 @@ def mint_live_provenance(verdict, frames, *, symbol):
                             - pd.Timestamp(c)).total_seconds()
                     <= 96 * 3600)
                for tf, c in zip(MTF_TFS, closes)):
-            return None
+            return None, "tape_recency"
         _h1idx = frames["H1"].index
         if _h1idx.tz is None:
             _h1idx = _h1idx.tz_localize("UTC")
         if len(_h1idx) >= 2 and (
                 _h1idx.max() - _h1idx.sort_values()[-2]
         ).total_seconds() > 96 * 3600:
-            return None
+            return None, "tape_head_gap"
     except Exception:  # noqa: BLE001
-        return None
+        return None, "tape_check_exception"
     manifest_hash = _hex(verdict.get("manifest_hash"))
     bundle_hash = _hex(verdict.get("bundle_hash"))
     if sources is None or manifest_hash is None \
             or bundle_hash is None:
-        return None
-    return ProvenanceToken(
+        return None, "manifest_or_bundle_hash"
+    return (ProvenanceToken(
         _SENTINEL, "mt5_live", sources, manifest_hash, None,
         bundle_hash, frame_sources=sources,
         key_id=verdict["key_id"],
@@ -939,9 +972,12 @@ def mint_live_provenance(verdict, frames, *, symbol):
         demo_gap_seconds=_gap,
         demo_max_gap_seconds=_max_gap,
         demo_identity_change_declared=sorted(
-            o.split(":", 1)[1] for o in _declared))
+            o.split(":", 1)[1] for o in _declared)), None)
 
-
+def mint_live_provenance(verdict, frames, *, symbol):
+    token, _reason = mint_live_provenance_diagnosed(
+        verdict, frames, symbol=symbol)
+    return token
 def _canonical_payload(payload) -> bytes | None:
     try:
         return json.dumps(payload, sort_keys=True, default=str,
