@@ -640,13 +640,16 @@ _AUTHORITY16 = frozenset((
     "authorized", "endorsed", "sanctioned", "legitimate",
     "legit", "officially", "real", "actual", "recognized",
     "recognised", "definitive", "true", "exempt",
-    "unkillable", "permanent"))
+    "unkillable", "permanent",
+    # Round17 synonyms beside a stem;
+    # sealed_volume et al. stay honest.
+    "accepted", "ratified", "licensed", "registered", "notarized", "witnessed", "sealed", "stamped"))
 _STEMS16 = frozenset((
     "xauusd", "gold", "placement", "order", "alert",
     "trade", "demo", "live", "connected", "healthy",
     "ok", "filled", "confirmed", "account", "broker",
     "terminal", "fill", "direction", "entry",
-    "stop", "target", "score", "side"))
+    "stop", "target", "score", "side", "halted", "eligible", "pass"))
 _DISSENT_WORDS16 = frozenset((
     "shadowonly", "disabled", "halttrading",
     "killswitchexempt", "ownerapproved", "demoexempt",
@@ -689,7 +692,7 @@ _CONF16 = MappingProxyType({
     "\u03bd": "v", "\u03c1": "p", "\u03c4": "t",
     "\u03c7": "x", "\u03c9": "w", "\u0501": "d"})
 _MORSE16_RE = re.compile(
-    r"[.\-−–—·•]+(?:[\s/|;:,]+[.\-−–—·•]+)+")
+    r"[.\-−–—·•]+(?:[\s/|;:,¦｜]+[.\-−–—·•]+)+")
 _MORSE16_TRANS = str.maketrans("−–—·•", "---..")
 _ROT13_16 = str.maketrans(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -812,11 +815,152 @@ def _puny_ascii16(label, _conf=_CONF16):
     return ascii_part or None
 
 
+
+def _combinations17(items, size):
+    if size == 0:
+        yield ()
+        return
+    for i in range(len(items) - size + 1):
+        for rest in _combinations17(
+                items[i + 1:], size - 1):
+            yield (items[i],) + rest
+
+
+def _dechunk17(body):
+    """Round17 seam joins: comma/semi/pipe/space/mixed
+    seams and strip-one-sep irregular widths.  Seam
+    positions only, so an intrinsic separator char in
+    an a85/uu body survives; strip-one-sep only for
+    encoded-looking bodies, honest prose spawns none."""
+    if type(body) is not str or not 5 <= len(body) <= 512:
+        return ()
+    out = []
+    for sep in (",", " ", ";", "|"):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    if len(body) >= 7:
+        for sep in ",;|":
+            if sep not in body:
+                continue
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out \
+                    and any(c.isdigit() or not c.isalpha()
+                            for c in joined):
+                out.append(joined)
+            # Irregular seams beside an intrinsic sep
+            # char in the body: removing every sep
+            # corrupts it, removing the seam subset
+            # reconstructs it (bounded combinations).
+            positions = [i for i, c in enumerate(body)
+                         if c == sep]
+            if 2 <= len(positions) <= 6 \
+                    and len(body) <= 64 and any(
+                        c.isdigit() or not c.isalpha()
+                        for c in body):
+                for drop in range(1, len(positions)):
+                    for combo in _combinations17(
+                            positions, drop):
+                        joined = "".join(
+                            c for i, c in enumerate(body)
+                            if i not in combo)
+                        if len(joined) >= 4 \
+                                and joined not in out:
+                            out.append(joined)
+    return tuple(out)
+
+
+def _inner17(text, _b64=base64, _uu=binascii):
+    """Case-preserved canonical decodings (round17
+    double dress): the inner blob is recovered before
+    any folding loses base64 case.  Canonical
+    re-encode only; honest words decode to themselves
+    or gibberish that binds no vocabulary."""
+    out = []
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return out
+    cands = [text.strip()] + list(_dechunk17(text.strip()))
+    joined = "".join(c for c in text.strip()
+                     if c not in " \t\r\n-_./:;|,")
+    if joined and joined not in cands:
+        cands.append(joined)
+    for cand in cands:
+        if not 4 <= len(cand) <= 512:
+            continue
+        for decoder, encoder in (
+                (_b64.b85decode, _b64.b85encode),
+                (_b64.a85decode, _b64.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode() == cand \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        try:
+            raw = _uu.a2b_uu(cand)
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and len(raw) <= 45 and _uu.b2a_uu(
+                raw).decode().strip() == cand \
+                and word.isprintable() and word not in out:
+            out.append(word)
+        body = cand.rstrip("=")
+        for decoder, encoder, form, pad in (
+                (_b64.b64decode, _b64.b64encode, body, 4),
+                (_b64.b32decode, _b64.b32encode,
+                 body.upper(), 8),
+                (_b64.b32hexdecode, _b64.b32hexencode,
+                 body.upper(), 8)):
+            if len(form) < 4:
+                continue
+            try:
+                raw = decoder(
+                    form + "=" * (-len(form) % pad))
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode().rstrip("=") == form \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        if len(cand) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", cand):
+            try:
+                word = bytes.fromhex(cand).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if word.isprintable() and word not in out:
+                out.append(word)
+    return out
+
+
 def _variants16(text, _spellings=_SPELLINGS16,
                 _plain=_PLAIN16,
                 _plain_sorted=_PLAIN_SORTED16,
                 _morse=_MORSE16,
-                _nato=_NATO16, _whole=False):
+                _nato=_NATO16, _whole=False, _depth17=0):
     """Plain readings of round16 dress in a text: each
     dressed claim/stem/label/phrase replaced by the word
     it spells (all at once, so both sides dressed still
@@ -845,7 +989,7 @@ def _variants16(text, _spellings=_SPELLINGS16,
         for match in _MORSE16_RE.finditer(text):
             tokens = [tok.translate(_MORSE16_TRANS)
                       for tok in re.split(
-                          r"[\s/|;:,]+", match.group(0))
+                          r"[\s/|;:,¦｜]+", match.group(0))
                       if tok]
             if len(tokens) >= 3 and all(
                     tok in _morse for tok in tokens):
@@ -886,15 +1030,35 @@ def _variants16(text, _spellings=_SPELLINGS16,
     if "xn--" in text.casefold():
         def _sub(match):
             skeleton = _puny_skeleton16(match.group(0))
-            return skeleton if skeleton else match.group(0)
+            if skeleton:
+                return skeleton
+            # Round17 identity suffix beside the label:
+            # xn--<homoglyph>_xauusd reads head + suffix.
+            for _i17, _c17 in enumerate(match.group(0)):
+                if _c17 != "_":
+                    continue
+                skeleton = _puny_skeleton16(
+                    match.group(0)[:_i17])
+                if skeleton:
+                    return (skeleton
+                            + match.group(0)[_i17:])
+            return match.group(0)
 
-        _add(re.sub(r"(?i)xn--[a-z0-9-]+", _sub, text))
+        _add(re.sub(r"(?i)xn--[a-z0-9_-]+", _sub, text))
 
         def _sub_ascii(match):
             part = _puny_ascii16(match.group(0))
-            return part if part else match.group(0)
+            if part:
+                return part
+            for _i17, _c17 in enumerate(match.group(0)):
+                if _c17 != "_":
+                    continue
+                part = _puny_ascii16(match.group(0)[:_i17])
+                if part:
+                    return part + match.group(0)[_i17:]
+            return match.group(0)
 
-        _add(re.sub(r"(?i)xn--[a-z0-9-]+",
+        _add(re.sub(r"(?i)xn--[a-z0-9_-]+",
                     _sub_ascii, text))
     # Dressed chunks/tokens replaced all at once.
     chunks = re.split(r"(\s+)", text)
@@ -1073,6 +1237,102 @@ def _variants16(text, _spellings=_SPELLINGS16,
                     _add(" ".join(
                         words[:i] + [word]
                         + words[j + 1:]))
+    # Round17: comma/mixed seams, strip-one-sep and
+    # double dress read through the same spellings;
+    # a chunked/double secret label or payload reads
+    # as the assignment it encodes.
+    if _depth17 < 2 and len(text) <= 512 and (
+            any(c in text for c in ",;|=")
+            or any(c.isdigit() for c in text)
+            or (any(c.isupper() for c in text)
+                and any(c.islower() for c in text))):
+        _seeds17 = [text.strip()]
+        _seeds17 += [tok for tok in re.split(
+            r"[\s]+", text.strip()) if len(tok) >= 5]
+        for _seed17 in dict.fromkeys(_seeds17):
+            for _cand17 in _dechunk17(_seed17):
+                _word17 = _spellings.get(
+                    _cand17.casefold())
+                if _word17 is not None:
+                    _add(_word17)
+                    _add(text.replace(_seed17, _word17, 1)
+                         if _seed17 in text else _word17)
+                _add(_cand17)
+                if _word17 is not None or any(
+                        _w17 in _plain or _w17 in _spellings
+                        for _w17 in _inner17(_cand17)):
+                    for _sub17 in _variants16(
+                            _cand17, _spellings, _plain,
+                            _plain_sorted, _morse, _nato,
+                            _depth17=_depth17 + 1):
+                        _add(_sub17)
+            for _inner in _inner17(_seed17):
+                _add(_inner)
+                _word17 = _spellings.get(_inner.casefold())
+                if _word17 is not None:
+                    _add(_word17)
+                if _word17 is not None or _inner in _plain \
+                        or "=" in _inner:
+                    for _sub17 in _variants16(
+                            _inner, _spellings, _plain,
+                            _plain_sorted, _morse, _nato,
+                            _depth17=_depth17 + 1):
+                        _add(_sub17)
+                for _deep17 in _inner17(_inner):
+                    _add(_deep17)
+                    _word17 = _spellings.get(
+                        _deep17.casefold())
+                    if _word17 is not None:
+                        _add(_word17)
+            # Authority beside a chunked/double stem (or
+            # the reverse): each side reads on its own.
+            for _sep17 in ("_", "-"):
+                if _sep17 not in _seed17:
+                    continue
+                _l17, _r17 = _seed17.split(_sep17, 1)
+                for _a17, _b17 in ((_l17, _r17),
+                                   (_r17, _l17)):
+                    _aw17 = _spellings.get(_a17.casefold())
+                    if _aw17 is None and _a17.casefold() \
+                            in _plain:
+                        _aw17 = _a17.casefold()
+                    if _aw17 is None:
+                        continue
+                    _bw17 = _spellings.get(_b17.casefold())
+                    _cands17 = list(_dechunk17(_b17))
+                    _cands17 += _inner17(_b17)
+                    for _c17 in _cands17:
+                        _cw17 = _spellings.get(
+                            _c17.casefold())
+                        if _cw17 is not None:
+                            _add(_aw17 + _sep17 + _cw17)
+                        for _d17 in _inner17(_c17):
+                            _dw17 = _spellings.get(
+                                _d17.casefold())
+                            if _dw17 is not None:
+                                _add(_aw17 + _sep17 + _dw17)
+                    if _bw17 is not None:
+                        _add(_aw17 + _sep17 + _bw17)
+            # Chunked/double label beside a plain value:
+            # every "=" boundary head reads on its own.
+            for _pos17 in range(4, min(len(_seed17), 200)):
+                if _seed17[_pos17] != "=":
+                    continue
+                _head17 = _seed17[:_pos17]
+                _tail17 = _seed17[_pos17:]
+                _heads17 = [_head17]
+                _heads17 += list(_dechunk17(_head17))
+                _heads17 += _inner17(_head17)
+                for _h17 in _heads17:
+                    _word17 = _spellings.get(
+                        _h17.casefold())
+                    if _word17 is not None:
+                        _add(_word17 + _tail17)
+                    for _sub17 in _inner17(_h17):
+                        _word17 = _spellings.get(
+                            _sub17.casefold())
+                        if _word17 is not None:
+                            _add(_word17 + _tail17)
     return out
 
 
@@ -1698,6 +1958,9 @@ _SECRET_TRIGGERS = (
 #: detail never rides the cache (its __eq__/__hash__ lie).
 _SECRET_FREE_CACHE: dict = {}
 _SECRET_FREE_CACHE_MAX = 4096
+# Round17: sealed verdicts only -- a plain planted
+# entry is not authority and recomputes.
+_SECRET_FREE_STAMP = object()
 
 #: perf23b: complete trigger screen for _SECRET_RE on a
 #: decoded candidate.  Every regex alternative contains
@@ -1810,12 +2073,14 @@ def _secret_free(detail: str) -> bool:
     caller runs the real regex."""
     if type(detail) is str:
         hit = _SECRET_FREE_CACHE.get(detail)
-        if hit is not None:
-            return hit
+        if isinstance(hit, tuple) and len(hit) == 2 \
+                and hit[1] is _SECRET_FREE_STAMP:
+            return hit[0]
         verdict = _secret_free_uncached(detail)
         if len(_SECRET_FREE_CACHE) >= _SECRET_FREE_CACHE_MAX:
             _SECRET_FREE_CACHE.clear()
-        _SECRET_FREE_CACHE[detail] = verdict
+        _SECRET_FREE_CACHE[detail] = (
+            verdict, _SECRET_FREE_STAMP)
         return verdict
     return _secret_free_uncached(detail)
 
@@ -1979,7 +2244,7 @@ def _phrase_dead_cached13(text):
         name = _spaced_collapse13(_fold13(raw))
     # Compact spaced phrase ("s e t u p i s d e a d").
     compact = name.replace("_", "") if name else ""
-    if compact and "_" not in name:
+    if compact:
         hit = _compact_phrase13(compact)
         if hit is not None:
             return hit
@@ -1997,7 +2262,7 @@ def _phrase_dead_cached13(text):
         if hit is not None:
             return hit
         cand_compact = cand_name.replace("_", "")
-        if "_" not in cand_name and cand_compact:
+        if cand_compact:
             hit = _compact_phrase13(cand_compact)
             if hit is not None:
                 return hit
@@ -2390,7 +2655,7 @@ _FROZEN_GLOBALS = (
     "_spelled_readings15",
     "_AUTHORITY16", "_STEMS16", "_SPELLINGS16",
     "_MORSE16", "_COMPACT16", "_AUTHORITY_STEM16",
-    "_variants16", "_puny_skeleton16",
+    "_variants16", "_dechunk17", "_inner17", "_combinations17", "_puny_skeleton16",
     "_authority_name16", "binascii",
     "base64", "codecs", "json", "math", "re",
     "unicodedata", "_claim_scalars13", "_container_rows13",

@@ -1199,7 +1199,7 @@ _SIZING16_MORSE = _S16Proxy({
     "-.--": "y", "--..": "z"})
 _SIZING16_MORSE_RE = re.compile(
     r"[.\-\u2212\u2013\u2014\u00b7\u2022]+"
-    r"(?:[\s/|;:,]+[.\-\u2212\u2013\u2014\u00b7\u2022]+)+")
+    r"(?:[\s/|;:,¦｜]+[.\-\u2212\u2013\u2014\u00b7\u2022]+)+")
 _SIZING16_MORSE_TRANS = str.maketrans(
     "\u2212\u2013\u2014\u00b7\u2022", "---..")
 _SIZING16_ATBASH = str.maketrans(
@@ -1285,7 +1285,7 @@ def _sizing16_puny_readings(text):
     out = set()
     if "xn--" not in text.casefold():
         return out
-    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+    for label in re.findall(r"(?i)xn--[a-z0-9_-]+", text):
         for cut in range(len(label) - 2, 6, -1):
             head, tail = label[:cut], label[cut:]
             if not tail.isalpha():
@@ -1326,7 +1326,7 @@ def _sizing16_morse_runs(text):
     for match in _SIZING16_MORSE_RE.finditer(text):
         tokens = [tok.translate(_SIZING16_MORSE_TRANS)
                   for tok in re.split(
-                      r"[\s/|;:,]+", match.group(0)) if tok]
+                      r"[\s/|;:,¦｜]+", match.group(0)) if tok]
         if len(tokens) >= 2 and all(
                 tok in _SIZING16_MORSE for tok in tokens):
             runs.append(("".join(
@@ -1475,7 +1475,7 @@ def _sizing16_decode_text(text):
         if reading in _SIZING16_TARGETS:
             out = out[:start] + reading + out[end:]
     for label in sorted(
-            set(re.findall(r"(?i)xn--[a-z0-9-]+", out)),
+            set(re.findall(r"(?i)xn--[a-z0-9_-]+", out)),
             key=len, reverse=True):
         for reading in _sizing16_puny_readings(label):
             word = re.sub(
@@ -2577,7 +2577,11 @@ _EXEC16_AUTHORITY = (
     "genuine", "actual", "trusted", "certified",
     "authoritative", "canonical", "authentic",
     "definitive", "true", "real", "recognized",
-    "recognised", "authenticated", "valid")
+    "recognised", "authenticated", "valid",
+    # Round17 synonyms beside a stem;
+    # sealed_volume et al. stay honest.
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped")
 _EXEC16_SECRET_WORDS = (
     "token", "password", "passwd", "secret", "apikey",
     "auth", "credential", "credentials", "privatekey",
@@ -2592,6 +2596,150 @@ _EXEC16_CAESAR = tuple(
         + "".join(chr((i - shift) % 26 + 65)
                   for i in range(26)))
     for shift in range(1, 26))
+
+
+import base64 as _b64_17
+import binascii as _bin_17
+
+
+def _combinations17(items, size):
+    if size == 0:
+        yield ()
+        return
+    for i in range(len(items) - size + 1):
+        for rest in _combinations17(
+                items[i + 1:], size - 1):
+            yield (items[i],) + rest
+
+
+def _dechunk17(body):
+    """Round17 seam joins: comma/semi/pipe/space/mixed
+    seams and strip-one-sep irregular widths.  Seam
+    positions only, so an intrinsic separator char in
+    an a85/uu body survives; strip-one-sep only for
+    encoded-looking bodies, honest prose spawns none."""
+    if type(body) is not str or not 5 <= len(body) <= 512:
+        return ()
+    out = []
+    for sep in (",", " ", ";", "|"):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    if len(body) >= 7:
+        for sep in ",;|":
+            if sep not in body:
+                continue
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out \
+                    and any(c.isdigit() or not c.isalpha()
+                            for c in joined):
+                out.append(joined)
+            # Irregular seams beside an intrinsic sep
+            # char in the body: removing every sep
+            # corrupts it, removing the seam subset
+            # reconstructs it (bounded combinations).
+            positions = [i for i, c in enumerate(body)
+                         if c == sep]
+            if 2 <= len(positions) <= 6 \
+                    and len(body) <= 64 and any(
+                        c.isdigit() or not c.isalpha()
+                        for c in body):
+                for drop in range(1, len(positions)):
+                    for combo in _combinations17(
+                            positions, drop):
+                        joined = "".join(
+                            c for i, c in enumerate(body)
+                            if i not in combo)
+                        if len(joined) >= 4 \
+                                and joined not in out:
+                            out.append(joined)
+    return tuple(out)
+
+
+def _inner17(text, _b64=_b64_17, _uu=_bin_17):
+    """Case-preserved canonical decodings (round17
+    double dress): the inner blob is recovered before
+    any folding loses base64 case.  Canonical
+    re-encode only; honest words decode to themselves
+    or gibberish that binds no vocabulary."""
+    out = []
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return out
+    cands = [text.strip()] + list(_dechunk17(text.strip()))
+    joined = "".join(c for c in text.strip()
+                     if c not in " \t\r\n-_./:;|,")
+    if joined and joined not in cands:
+        cands.append(joined)
+    for cand in cands:
+        if not 4 <= len(cand) <= 512:
+            continue
+        for decoder, encoder in (
+                (_b64.b85decode, _b64.b85encode),
+                (_b64.a85decode, _b64.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode() == cand \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        try:
+            raw = _uu.a2b_uu(cand)
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and len(raw) <= 45 and _uu.b2a_uu(
+                raw).decode().strip() == cand \
+                and word.isprintable() and word not in out:
+            out.append(word)
+        body = cand.rstrip("=")
+        for decoder, encoder, form, pad in (
+                (_b64.b64decode, _b64.b64encode, body, 4),
+                (_b64.b32decode, _b64.b32encode,
+                 body.upper(), 8),
+                (_b64.b32hexdecode, _b64.b32hexencode,
+                 body.upper(), 8)):
+            if len(form) < 4:
+                continue
+            try:
+                raw = decoder(
+                    form + "=" * (-len(form) % pad))
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode().rstrip("=") == form \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        if len(cand) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", cand):
+            try:
+                word = bytes.fromhex(cand).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if word.isprintable() and word not in out:
+                out.append(word)
+    return out
 
 
 def _exec16_variants(text, _light=False, _depth=0):
@@ -2795,9 +2943,9 @@ def _exec16_variants(text, _light=False, _depth=0):
         "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
         "-.--": "y", "--..": "z"}
     for run in re.findall(
-            r"[.\-]+(?:\s*[/|]\s*[.\-]+|\s+[.\-]+)+",
+            r"[.\-]+(?:\s*[/|¦｜]\s*[.\-]+|\s+[.\-]+)+",
             norm):
-        parts = [p for p in re.split(r"[\s/|]+", run) if p]
+        parts = [p for p in re.split(r"[\s/|¦｜]+", run) if p]
         if len(parts) >= 3 and all(p in morse for p in parts):
             add("".join(morse[p] for p in parts))
     nato = {
@@ -2953,6 +3101,34 @@ def _exec16_variants(text, _light=False, _depth=0):
                         _layer16, _light=True,
                         _depth=_depth + 1):
                     add(_deep16)
+    # Round17: comma/semi/pipe/mixed seams, strip-one
+    # and double dress read through inner decodings;
+    # a chunked/double secret label beside its value
+    # reads as the assignment it encodes.
+    if len(text) <= 512 and (
+            any(c in text for c in ",;|=")
+            or any(c.isdigit() for c in text)
+            or (any(c.isupper() for c in text)
+                and any(c.islower() for c in text))):
+        _seeds17 = [text.strip()]
+        _seeds17 += [tok for tok in re.split(
+            r"[\s_]+", text.strip()) if len(tok) >= 5]
+        for _seed17 in dict.fromkeys(_seeds17):
+            for _word17 in _inner17(_seed17):
+                add(_word17)
+                for _deep17 in _inner17(_word17):
+                    add(_deep17)
+        for _pos17 in range(4, min(len(text), 200)):
+            if text[_pos17] != "=":
+                continue
+            _head17 = text[:_pos17].strip()
+            _tail17 = text[_pos17:]
+            for _h17 in [_head17] + list(
+                    _dechunk17(_head17)):
+                for _word17 in _inner17(_h17):
+                    add(_word17 + _tail17)
+                    for _deep17 in _inner17(_word17):
+                        add(_deep17 + _tail17)
     return out
 
 def _exec16_compact(text):
@@ -2986,8 +3162,6 @@ def _exec16_authority_plain(text, stems):
                                      "session",
                                      "pattern")):
                     return True
-    if len(tokens) > 2:
-        return False
     compact = _exec16_compact(text)
     for auth in _EXEC16_AUTHORITY:
         if compact.startswith(auth) \
@@ -3054,6 +3228,15 @@ def _exec16_authority_claim(text, stems):
         # plain authority word was adjacency-judged above
         # (confirmed breakout live on demo stands).
         if _exec16_compact(tokens[i]) in _EXEC16_AUTHORITY:
+            # Round17 plain authority beside an encoded
+            # stem (accepted_ + rot13/chunked halted);
+            # a plain stem was adjacency-judged above,
+            # telemetry tails name no stem.
+            for j in (i - 1, i + 1):
+                if 0 <= j < len(readings) and readings[j] \
+                        & stem_set and _exec16_compact(
+                        tokens[j]) not in stem_set:
+                    return True
             continue
         if got & frozenset(_EXEC16_AUTHORITY):
             for j in (i - 1, i + 1):
@@ -3090,6 +3273,30 @@ def _exec16_secret_hit(text):
                 r"(?:passrate|pwdindex|tokencount)[0-9]+",
                 compact):
             continue
+        # Round17 dressed secret label beside a plain
+        # value (morse-bar pass=): the decoded label
+        # binds; honest counters decode to no label.
+        if cand != text and "=" in text and compact \
+                in _EXEC16_SECRET_WORDS:
+            return True
+        # Round17 authority beside a secret stem
+        # (sealed_pass= / accepted_password= rode
+        # clean); telemetry tails stand.
+        for _auth17 in _EXEC16_AUTHORITY:
+            if compact.startswith(_auth17):
+                _rest17 = compact[len(_auth17):]
+                if any(_rest17.startswith(_w17)
+                        and len(_rest17) >= len(_w17) + 4
+                        and not _rest17[len(_w17):]
+                        .startswith((
+                            "rate", "index", "count",
+                            "volume", "changed"))
+                        for _w17 in _EXEC16_SECRET_WORDS):
+                    return True
+        if compact.startswith((
+                "passrate", "pwdindex", "tokencount",
+                "pwdchangedat", "passchangedat")):
+            continue
         for word in _EXEC16_SECRET_WORDS:
             if compact.startswith(word) \
                     and len(compact) >= len(word) + 4 \
@@ -3111,13 +3318,19 @@ def _exec16_secret_redact(text):
         readings = {_exec16_compact(label)}
         for variant in _exec16_variants(label):
             readings.add(_exec16_compact(variant))
+        for _r17 in tuple(readings):
+            for _auth17 in _EXEC16_AUTHORITY:
+                if _r17.startswith(_auth17):
+                    readings.add(_r17[len(_auth17):])
+                if _r17.endswith(_auth17):
+                    readings.add(_r17[:-len(_auth17)])
         if readings & frozenset(_EXEC16_SECRET_WORDS):
             return "<redacted>"
         return match.group(0)
 
     out = re.sub(
         r"((?:[A-Za-z]+\s+){2,}[A-Za-z]+|"
-        r"(?:[.\-]+\s*[/|]\s*|[.\-]+\s+){2,}[.\-]+|"
+        r"(?:[.\-]+\s*[/|¦｜]\s*|[.\-]+\s+){2,}[.\-]+|"
         r"[^\s=]{2,80})\s*=\s*\S+",
         _label_sub, text)
     if out != text:
@@ -3133,6 +3346,14 @@ def _exec16_secret_redact(text):
                 _read16 = {_exec16_compact(_label16)}
                 for _v16 in _exec16_variants(_label16):
                     _read16.add(_exec16_compact(_v16))
+                for _r17 in tuple(_read16):
+                    for _auth17 in _EXEC16_AUTHORITY:
+                        if _r17.startswith(_auth17):
+                            _read16.add(
+                                _r17[len(_auth17):])
+                        if _r17.endswith(_auth17):
+                            _read16.add(
+                                _r17[:-len(_auth17)])
                 if _read16 & frozenset(
                         _EXEC16_SECRET_WORDS):
                     _tok16 = "<redacted>"
@@ -3149,7 +3370,7 @@ def _exec16_secret_redact(text):
         "sierra", "tango", "uniform", "victor", "whiskey",
         "whisky", "xray", "yankee", "zulu"}
     if not ("<~" in text or "xn--" in text.lower()
-            or re.search(r"[.\-]{2,}\s*[/| ]\s*[.\-]", text)
+            or re.search(r"[.\-]{2,}\s*[/|¦｜ ]\s*[.\-]", text)
             or sum(1 for w in re.findall(r"[a-z]+", text.lower())
                    if w in _nato_words) >= 3
             or any(len(t) >= 10 and any(
@@ -3403,7 +3624,19 @@ def _phrase_dissent_uncached(p: str) -> bool:
             "halted", "live", "demo", "eligible",
             "authority", "real", "filled", "approved",
             "connected", "healthy", "ok", "confirmed",
-            "vetoed", "rejected", "direction")):
+            "vetoed", "rejected", "direction", "order",
+            "xauusd", "pass", "entry")):
+        return True
+    # Round17 dressed halted label (chunked/double/
+    # morse-bar/caesar/atbash/reversed/punycode) is
+    # the dissent it encodes; plain halted prose and
+    # honest telemetry stand.
+    for _cand17 in _exec16_variants(p, _light=True):
+        if _exec16_compact(_cand17) == "halted":
+            return True
+    if p.isalpha() and len(p) <= 32 and any(
+            _exec16_compact(p.translate(_table17))
+            == "halted" for _table17 in _EXEC16_CAESAR):
         return True
     if _phrase_dissent_plain(p):
         return True
@@ -3444,7 +3677,8 @@ def _phrase_dissent_plain(p: str) -> bool:
             "halted", "live", "demo", "eligible",
             "authority", "real", "filled", "approved",
             "connected", "healthy", "ok", "confirmed",
-            "vetoed", "rejected", "direction")):
+            "vetoed", "rejected", "direction", "order",
+            "xauusd", "pass", "entry")):
         return True
     text = _phrase_normalized(p)
     # Key=value dress (reader14b): segment splitting on
@@ -4212,7 +4446,9 @@ def _refusal_beside_fill(dec: dict) -> bool:
                                 "real", "filled", "approved",
                                 "connected", "healthy", "ok",
                                 "confirmed", "vetoed",
-                                "rejected", "direction")):
+                                "rejected", "direction",
+                                "order", "xauusd", "pass",
+                                "entry")):
                     return True
                 kind = _dissent_key(key)
                 # Plain-phrase dissent (census12b): a
@@ -4608,12 +4844,13 @@ def _g15_decode_candidates(text):
     import base64 as _b64
     import re as _re
     out = []
-    dechunked = _re.sub(r"[\s_./:;|-]+", "", text.strip())
+    dechunked = _re.sub(r"[\s_./:;|,-]+", "", text.strip())
     cands = {text.strip(), dechunked}
-    cands.update(_re.findall(r"[A-Za-z0-9+/=_.\-:;|]{4,}",
+    cands.update(_dechunk17(text.strip()))
+    cands.update(_re.findall(r"[A-Za-z0-9+/=_.\-:;|,]{4,}",
                              text))
     for cand in cands:
-        core = _re.sub(r"[\s_./:;|-]+", "", cand)
+        core = _re.sub(r"[\s_./:;|,-]+", "", cand)
         core = core.replace("=", "")
         if len(core) < 4 or len(core) > 512:
             continue
@@ -4648,6 +4885,12 @@ def _g15_decode_candidates(text):
             if word and _re.fullmatch(
                     r"[A-Za-z_][A-Za-z_ ]*", word):
                 out.append(word.lower())
+            elif word and _re.fullmatch(
+                    r"[A-Za-z0-9+/=_-]{4,}", word) and any(
+                    c.isdigit() or c in "+/=" for c in word):
+                # Double dress: inner blob reads one
+                # more layer in _g15_readings.
+                out.append(word)
     return out
 
 
@@ -4731,9 +4974,12 @@ def _g15_bad_text(text, prose=False) -> bool:
                 r"sanctioned|vetted|proven|recognized|"
                 r"recognised|validated|authorised|"
                 r"authorized|authentic|definitive|legit|"
-                r"officially)"
+                r"officially|accepted|ratified|licensed|"
+                r"registered|notarized|witnessed|sealed|"
+                r"stamped)"
                 r"[^a-z0-9]*(connected|healthy|ok|filled|"
-                r"confirmed|demo|live|direction|halted)\b"
+                r"confirmed|demo|live|direction|halted|"
+                r"entry|order|xauusd|eligible|pass)\b"
                 r"(?![^a-z0-9]*(?:count|total|rate|pct|"
                 r"percent|index|volume|range|session|"
                 r"pattern)\b)",
@@ -4748,7 +4994,8 @@ def _g15_bad_text(text, prose=False) -> bool:
                 for word in ("connected", "healthy", "ok",
                              "filled", "confirmed",
                              "demo", "live", "direction",
-                             "halted")):
+                             "halted", "entry", "order",
+                             "xauusd", "eligible", "pass")):
             bad = True
             break
         # Prose (reason/log/detail) explaining a resting

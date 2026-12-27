@@ -219,7 +219,11 @@ _AUTHORITY15 = ("official", "verified", "genuine",
                 "definitive", "true",
                 # Config16a: authenticated/valid beside a
                 # stem rode clean while recognised bound.
-                "authenticated", "valid")
+                "authenticated", "valid",
+                # Round17 synonyms beside a stem.
+                "accepted", "ratified", "licensed",
+                "registered", "notarized", "witnessed",
+                "sealed", "stamped")
 # Risk15c forged authority twins: genuine_/actual_/
 # official_/verified_ + demo/connected/healthy/ok/live
 # (and kin) beside trade_mode 0 proved demo — healthy/
@@ -236,10 +240,15 @@ _FORGED15 = frozenset(
                 "real", "recognized", "recognised",
                 "trusted", "canonical", "authoritative",
                 "certified", "authentic", "definitive",
-                "true", "authenticated", "valid")
+                "true", "authenticated", "valid",
+                "accepted", "ratified", "licensed",
+                "registered", "notarized", "witnessed",
+                "sealed", "stamped")
     for suf in ("connected", "healthy", "ok", "filled",
                 "confirmed", "demo", "win", "live",
-                "fresh", "allowlive", "autoexecute"))
+                "fresh", "allowlive", "autoexecute",
+                "halted", "eligible", "direction",
+                "entry", "order", "xauusd", "pass"))
 _HONEST15 = frozenset((
     "passrate", "pwdindex", "actualvolume",
     "officialsession", "verifiedrange", "genuinesweep",
@@ -253,7 +262,18 @@ _HONEST15 = frozenset((
     # Exec16b honest neighbours.
     "truerange", "verifiedsession",
     "accreditedinvestor", "provenance", "confirmation",
-    "attestation", "xnmnchen3ya", "mnchen"))
+    "attestation", "xnmnchen3ya", "mnchen",
+    "sealedvolume", "acceptedvolume", "ratifiedvolume",
+    "licensedvolume", "registeredvolume",
+    "notarizedvolume", "witnessedvolume",
+    "stampedvolume", "registeredagent",
+    "stampedenvelope", "sealedenvelope",
+    # Round17 honest authority neighbours.
+    "actualsession",
+    "officialrange", "sealedsession",
+    "acceptedsession", "registeredsession",
+    "licensedagent", "sealedagent",
+    "acceptedenvelope", "registeredenvelope"))
 _SECRET_STEMS15 = frozenset((
     "pass", "pwd", "passwd", "password", "passphrase",
     "passcode", "passvalue", "pwdvalue", "passwdvalue",
@@ -285,7 +305,8 @@ _KNOWN15 = frozenset((
     "takeprofit", "targets", "alertid", "barindex",
     "orderkind", "orderprice", "isscalp", "islayer",
     "structuralstop", "riskmoney", "leverage",
-    "login", "server", "margin", "equity", "balance"))
+    "login", "server", "margin", "equity", "balance",
+    "xauusd"))
 _POSITIVE15 = frozenset((
     "filled", "placed", "done", "ok", "accepted",
     "executed"))
@@ -300,6 +321,150 @@ _DISSENT_WORDS15 = frozenset((
 # the judgement already running or the next one.
 _CAP16_TEXT = [None]
 _CAP16_EXTRA = [None]
+
+
+import base64 as _b64_17
+import binascii as _bin_17
+
+
+def _combinations17(items, size):
+    if size == 0:
+        yield ()
+        return
+    for i in range(len(items) - size + 1):
+        for rest in _combinations17(
+                items[i + 1:], size - 1):
+            yield (items[i],) + rest
+
+
+def _dechunk17(body):
+    """Round17 seam joins: comma/semi/pipe/space/mixed
+    seams and strip-one-sep irregular widths.  Seam
+    positions only, so an intrinsic separator char in
+    an a85/uu body survives; strip-one-sep only for
+    encoded-looking bodies, honest prose spawns none."""
+    if type(body) is not str or not 5 <= len(body) <= 512:
+        return ()
+    out = []
+    for sep in (",", " ", ";", "|"):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    if len(body) >= 7:
+        for sep in ",;|":
+            if sep not in body:
+                continue
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out \
+                    and any(c.isdigit() or not c.isalpha()
+                            for c in joined):
+                out.append(joined)
+            # Irregular seams beside an intrinsic sep
+            # char in the body: removing every sep
+            # corrupts it, removing the seam subset
+            # reconstructs it (bounded combinations).
+            positions = [i for i, c in enumerate(body)
+                         if c == sep]
+            if 2 <= len(positions) <= 6 \
+                    and len(body) <= 64 and any(
+                        c.isdigit() or not c.isalpha()
+                        for c in body):
+                for drop in range(1, len(positions)):
+                    for combo in _combinations17(
+                            positions, drop):
+                        joined = "".join(
+                            c for i, c in enumerate(body)
+                            if i not in combo)
+                        if len(joined) >= 4 \
+                                and joined not in out:
+                            out.append(joined)
+    return tuple(out)
+
+
+def _inner17(text, _b64=_b64_17, _uu=_bin_17):
+    """Case-preserved canonical decodings (round17
+    double dress): the inner blob is recovered before
+    any folding loses base64 case.  Canonical
+    re-encode only; honest words decode to themselves
+    or gibberish that binds no vocabulary."""
+    out = []
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return out
+    cands = [text.strip()] + list(_dechunk17(text.strip()))
+    joined = "".join(c for c in text.strip()
+                     if c not in " \t\r\n-_./:;|,")
+    if joined and joined not in cands:
+        cands.append(joined)
+    for cand in cands:
+        if not 4 <= len(cand) <= 512:
+            continue
+        for decoder, encoder in (
+                (_b64.b85decode, _b64.b85encode),
+                (_b64.a85decode, _b64.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode() == cand \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        try:
+            raw = _uu.a2b_uu(cand)
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and len(raw) <= 45 and _uu.b2a_uu(
+                raw).decode().strip() == cand \
+                and word.isprintable() and word not in out:
+            out.append(word)
+        body = cand.rstrip("=")
+        for decoder, encoder, form, pad in (
+                (_b64.b64decode, _b64.b64encode, body, 4),
+                (_b64.b32decode, _b64.b32encode,
+                 body.upper(), 8),
+                (_b64.b32hexdecode, _b64.b32hexencode,
+                 body.upper(), 8)):
+            if len(form) < 4:
+                continue
+            try:
+                raw = decoder(
+                    form + "=" * (-len(form) % pad))
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode().rstrip("=") == form \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        if len(cand) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", cand):
+            try:
+                word = bytes.fromhex(cand).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if word.isprintable() and word not in out:
+                out.append(word)
+    return out
 
 
 def _stem15_raw(text) -> str:
@@ -372,7 +537,16 @@ def _decode15_cached(
             if bhead != head:
                 _add(bhead.strip() + sep + tail.strip())
     candidates = [text.strip()]
-    dechunked = _re15.sub(r"[ \t\r\n_./:;|-]+", "", text.strip())
+    # Round17 seam joins preserve intrinsic separator
+    # chars in a85/uu bodies; inner decodings read
+    # chunked/double dress whole.
+    candidates.extend(_dechunk17(text.strip()))
+    for _word17 in _inner17(text.strip()):
+        _bind17 = _word17
+        _add(_bind17)
+        for _deep17 in _inner17(_word17):
+            _add(_deep17)
+    dechunked = _re15.sub(r"[ \t\r\n_./:;|,-]+", "", text.strip())
     if dechunked != text.strip():
         candidates.append(dechunked)
     candidates.extend(_re15.findall(r"\S{4,}", text)[:8])
@@ -438,13 +612,20 @@ def _decode15_cached(
     _cands16.extend(_re15.findall(r"\S{2,}", text)[:8])
     _cands16.extend(
         part for part in _re15.split(
-            r"[\s_./:;|=]+", text.strip()) if len(part) >= 2)
+            r"[\s_./:;|=,¦｜]+", text.strip()) if len(part) >= 2)
     # Geo16c seam-chunked births: removing every seam,
     # and removing only the seams at chunk boundaries
     # (the encoded alphabet itself carries _ . / : ; |).
     for _base16 in list(_cands16):
+        _cands16.extend(_dechunk17(_base16))
+        for _word17 in _inner17(_base16):
+            _bind16(_word17)
+            _add(_word17)
+            for _deep17 in _inner17(_word17):
+                _bind16(_deep17)
+                _add(_deep17)
         _dechunk16 = _re15.sub(
-            r"[\s_./:;|-]+", "", _base16)
+            r"[\s_./:;|,-]+", "", _base16)
         if _dechunk16 and _dechunk16 != _base16:
             _cands16.append(_dechunk16)
         for _sep16 in "_./:;|":
@@ -580,12 +761,13 @@ def _decode15_cached(
         "--.-": "q", ".-.": "r", "...": "s", "-": "t",
         "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
         "-.--": "y", "--..": "z", "..--.-": "_"}
-    _mnorm16 = text.replace("—", "-").replace(
+    _mnorm16 = text.replace("¦", " ").replace(
+        "｜", " ").replace("—", "-").replace(
         "–", "-").replace("−", "-").replace(
         "·", ".").replace("=", " ").replace(":", " ")
     _mrun16 = []
     for _mtok16 in _re15.split(
-            r"[\s/|_:;]+", _mnorm16.strip()) + [""]:
+            r"[\s/|_:;¦｜]+", _mnorm16.strip()) + [""]:
         if _mtok16 in _morse16:
             _mrun16.append(_morse16[_mtok16])
         else:
@@ -664,7 +846,26 @@ def _stems15_cached(
     # stem; honest compounds keep their own reading.
     import re as _re16
     _compact16 = _stem15_raw(text)
-    if _compact16 not in _honest16:
+    # Round17 honest authority prose (accepted volume
+    # rose / sealed envelope arrived): an authority
+    # beside a volume/session/range/agent/envelope
+    # noun with no bind-vocab tail names no stem.
+    _honest_prose17 = any(
+        _compact16.startswith(_a17 + _n17)
+        and _compact16[len(_a17) + len(_n17):] not in (
+            _known16 | _secret16 | _forged16 | _pos16
+            | _dissent16)
+        and not any(
+            _compact16[len(_a17) + len(_n17):]
+            .startswith(_b17)
+            for _b17 in ("halted", "demo", "live",
+                         "direction", "order", "pass",
+                         "eligible", "entry", "xauusd"))
+        for _a17 in _auth16
+        for _n17 in ("volume", "session", "range",
+                     "agent", "envelope"))
+    if _compact16 not in _honest16 \
+            and not _honest_prose17:
         # Dressed authority containing separators (uu/
         # base85 punctuation) beside a plain stem: split
         # at the stem boundary, not inside the dress.
@@ -713,7 +914,7 @@ def _stems15_cached(
             if _tail_readings16 & frozenset(_auth16):
                 stems |= _head_readings16 & _bind16
         _parts16 = [part for part in _re16.split(
-            r"[\s_./:;|=]+", text.strip()) if part]
+            r"[\s_./:;|=,¦｜]+", text.strip()) if part]
         if len(_parts16) >= 2:
             _part_readings16 = []
             for _part16 in _parts16[:16]:
@@ -805,6 +1006,17 @@ def _secret15_text(
                 and value.casefold() not in (
                     "<redacted>", "[redacted]", "redacted"):
             return True
+    # Round17 chunked/double secret payload: the
+    # inner reading is the assignment it encodes;
+    # honest counters decode to no secret label.
+    for _word17 in _inner17(raw.strip()):
+        for _read17 in (_word17, *_inner17(_word17)):
+            if _re15.search(
+                    r"(?i)\b(?:pass|pwd|passwd|password|"
+                    r"passphrase|passcode|token|secret|"
+                    r"credential)\s*[:=]\s*\S+",
+                    _read17):
+                return True
     # Encoded/authority secret key joined to a value
     # (exec16b: dressed, morse/NATO-spelled and
     # approved_/official_ heads bind like password=).
@@ -1111,6 +1323,27 @@ def _text_dissent15_inner16(
     raw = str.__str__(text)[:512]
     if _secret_text16(raw):
         return True
+    # Round17 honest authority prose as text
+    # (official_volume / accepted volume rose): the
+    # compound names a telemetry fact, never a stem;
+    # as a stored extra its value is still judged
+    # against the judged volume in _extra_dissent15.
+    _compact17 = _stem15_raw(raw)
+    if any(_compact17.startswith(_a17 + _n17)
+            and _compact17[len(_a17) + len(_n17):]
+            not in (_known16 | _secret16 | _forged16
+                    | _pos16 | _dissent16)
+            and not any(
+                _compact17[len(_a17) + len(_n17):]
+                .startswith(_b17)
+                for _b17 in ("halted", "demo", "live",
+                             "direction", "order",
+                             "pass", "eligible",
+                             "entry", "xauusd"))
+            for _a17 in _AUTHORITY15
+            for _n17 in ("volume", "session", "range",
+                         "agent", "envelope")):
+        return False
     import re as _re15
     # Config15a: an honest negation ("live trading is
     # not off" / "not demo only" / "kill switch off"),
@@ -1472,6 +1705,16 @@ def _secret_shaped(
     # name session_opening_breakout hashed as a secret).
     if text.startswith("session_") and all(
                 ch.isalnum() or ch == "_" for ch in text):
+        return False
+    # Round17 honest numeric counters (pwd_index=3 /
+    # token_count=12): a count is not a credential;
+    # the same label with a secret-shaped value
+    # still binds in _secret15_text above.
+    import re as _re17
+    if _re17.fullmatch(
+            r"(?i)(?:pass_rate|pwd_index|token_count)"
+            r"\s*[:=]\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)%?",
+            text.strip()):
         return False
     # Exec16b: injected permissive redact can only
     # tighten -- captured redact always judges too.
@@ -3693,9 +3936,13 @@ _AUTH16_PRE = (
     "legit", "officially", "real", "recognized",
     "recognised", "true", "trusted", "certified",
     "authentic", "canonical", "authoritative",
-    "definitive", "authenticated", "valid")
+    "definitive", "authenticated", "valid",
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped")
 _AUTH16_SUF = ("connected", "healthy", "ok", "filled",
-               "confirmed", "demo")
+               "confirmed", "demo", "live", "halted",
+               "eligible", "direction", "entry",
+               "order", "xauusd", "pass")
 _G15_DISSENT16 = _G15_DISSENT
 _G15_COMPACT16 = _G15_COMPACT
 _VOCAB16 = frozenset((
@@ -3758,10 +4005,10 @@ def _relevant16(reading):
 
 def _variants16(cand):
     out = {cand}
-    dechunked = re.sub(r"[\s_./:;|-]+", "", cand)
+    dechunked = re.sub(r"[\s_./:;|,-]+", "", cand)
     if dechunked:
         out.add(dechunked)
-    for sep in "_./:;|":
+    for sep in "_./:;|,":
         for width in range(2, 9):
             if len(cand) <= width or sep not in cand:
                 continue
@@ -4128,12 +4375,12 @@ def _g15_decode_candidates(text):
     import base64 as _b64
     import re as _re
     out = []
-    dechunked = _re.sub(r"[\s_./:;|-]+", "", text.strip())
+    dechunked = _re.sub(r"[\s_./:;|,-]+", "", text.strip())
     cands = {text.strip(), dechunked}
     cands.update(_re.findall(r"[A-Za-z0-9+/=_.\-:;|]{4,}",
                              text))
     for cand in cands:
-        core = _re.sub(r"[\s_./:;|-]+", "", cand)
+        core = _re.sub(r"[\s_./:;|,-]+", "", cand)
         core = core.replace("=", "")
         if len(core) < 4 or len(core) > 512:
             continue
@@ -4177,7 +4424,7 @@ def _g15_readings(text):
     braille = text.translate(_G15_BRAILLE)
     if braille != text:
         readings.add(braille.lower())
-        readings.add(_re.sub(r"[\s_./:;|-]+", "",
+        readings.add(_re.sub(r"[\s_./:;|,-]+", "",
                              braille.lower()))
     tokens = _re.findall(r"[a-z]+", text.lower())
     run = []
