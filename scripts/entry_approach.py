@@ -9,8 +9,10 @@ composition (HTF bias -> setup -> M1 BOS trigger):
   M1 touch fill within 4h, stop close cancels, unfilled
   never graded (fill rate reported from the funnel stats).
 
-Real MT5 export, full history (scan tail widened), $0.24
-spread, stop-first, halves by trade order, wire rule
+Real MT5 export, full history (scan tail widened), flat
+hardcoded $0.24 price spread per trade (named in every
+row, unbound -- see remeasure_m1bos), stop-first, halves
+by trade order, wire rule
 unchanged: expectancy > 0, both halves > 0, n >= 30.
 Open-at-end candidates counted, never graded.
 
@@ -27,7 +29,8 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from remeasure_m1bos import _graded, load_frames, summarize
+from remeasure_m1bos import (
+    _graded, load_frames, spread_fields, summarize)
 
 from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
 from goldenswing.playbooks.base import EngineContext
@@ -69,6 +72,7 @@ def measure(spec, frames, approach):
     out = summarize([c.outcome.r_net for c in graded])
     stats = getattr(pb, "_entry_stats", {})
     out.update({
+        **spread_fields(pb),
         "name": spec.name,
         "approach": approach,
         "open": open_n,

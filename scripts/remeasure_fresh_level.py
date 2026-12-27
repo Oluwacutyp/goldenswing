@@ -9,7 +9,9 @@ level fresh.  The registered +0.155R PF 1.29 n=32 halves
 
 Measured here through the live FreshLevelH4Playbook class
 itself on the real MT5 export: full history (scan tail
-widened), $0.24 spread, stop-first simulate, target 1.5R,
+widened), flat hardcoded $0.24 price spread per trade
+(named in every row, unbound -- see remeasure_m1bos),
+stop-first simulate, target 1.5R,
 timeout 288 M5, non-overlap per variant, halves by trade
 order.  Wire rule unchanged: expectancy > 0, both halves > 0,
 n >= 30.  Open-at-end candidates are counted, never graded.
@@ -45,7 +47,8 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from remeasure_m1bos import _graded, load_frames, summarize
+from remeasure_m1bos import (
+    _graded, load_frames, spread_fields, summarize)
 
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.paul_setups import FreshLevelH4Playbook
@@ -85,6 +88,7 @@ def measure(frames, label, overrides):
     graded, open_n, invalid = _graded(cands, len(m5))
     out = summarize([c.outcome.r_net for c in graded])
     out.update({
+        **spread_fields(pb),
         "variant": label,
         "open": open_n,
         "invalid_candidates": invalid,

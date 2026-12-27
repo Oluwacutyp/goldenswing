@@ -5,7 +5,11 @@ BEFORE an intra-bar BOS — a stale fill).  All registered
 hierarchy numbers were measured with the stale mapping in the
 *_variants.py scripts, so they are re-measured here through the
 live playbook classes themselves on the real MT5 export:
-full history (scan tail widened), $0.24 spread, stop-first
+full history (scan tail widened), flat hardcoded $0.24
+price spread per trade (named in every row as
+spread_source=hardcoded_flat_assumed_unbound_not_per_
+bar_measured: an assumed median, not per-bar measured
+and not bound to the export symbol point), stop-first
 simulate, target/stop from the candidate, non-overlap per
 playbook (active_until in candidates), halves by trade order.
 Wire rule unchanged: expectancy > 0, both halves > 0, n >= 30.
@@ -30,6 +34,42 @@ from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
 from goldenswing.playbooks.base import EngineContext
 
 TFS = ("M1", "M5", "M15", "H1", "H4", "D1")
+
+# Friction basis, named in every printed row. The playbook
+# simulate charges a flat hardcoded 0.24 price per trade
+# (assumed median live spread); it is NOT measured per bar
+# from this export and NOT bound to the export's symbol
+# point/digits, so a digits-2 tape priced here is still
+# charged the digits-3 median. Legacy rows without these
+# fields are unnamed: re-run, never relabel.
+FLAT_SPREAD_PRICE = 0.24
+FLAT_SPREAD_SOURCE = \
+    "hardcoded_flat_assumed_unbound_not_per_bar_measured"
+
+
+def spread_fields(pb=None):
+    """Row fields naming the flat spread actually charged.
+
+    When the playbook instance is given, its spread must be
+    exactly the named flat value; a playbook defaulting to
+    anything else refuses by name instead of printing rows
+    dressed in a basis they were not charged."""
+    if pb is not None:
+        spread = getattr(pb, "spread", None)
+        if type(spread) not in (int, float) \
+                or float(spread) != FLAT_SPREAD_PRICE:
+            raise ValueError(
+                "playbook spread "
+                f"{spread!r} is not the named flat "
+                f"{FLAT_SPREAD_PRICE}: refusing to label "
+                "the row hardcoded_flat_assumed_unbound")
+    # spread_price is XAUUSD price units charged once per
+    # graded trade as spread_price/risk_sim inside r_net
+    # (retest risk_sim is fill risk, not level risk).
+    return {
+        "spread_price": FLAT_SPREAD_PRICE,
+        "spread_source": FLAT_SPREAD_SOURCE,
+    }
 
 
 def summarize(rs):
@@ -209,6 +249,8 @@ def measure(spec, frames, trigger=None):
     graded, open_n, invalid = _graded(cands, len(m5))
     out = summarize([c.outcome.r_net for c in graded])
     out.update({
+        **spread_fields(pb),
+        "trigger_kind": getattr(pb, "trigger_kind", None),
         "name": spec.name,
         "open": open_n,
         "invalid_candidates": invalid,
