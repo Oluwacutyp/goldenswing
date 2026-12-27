@@ -28,7 +28,10 @@ This module closes that gap without inventing numbers:
 from __future__ import annotations
 
 import hashlib
+import io
 import math
+import os
+import stat
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +51,8 @@ from .mtf import MTF_TFS, build_mtf_frame, close_stamped_frames
 
 ARTIFACT_SCHEMA = "forecast-fresh-remeasure-v1"
 
+MAX_REPO_SOURCE_BYTES = 512 * 1024 * 1024
+
 REPO_SOURCES = {
     "H1": "data/OANDA_XAU_USD_H1_20241001_20261012.csv",
     "M15": "data/OANDA_XAU_USD_M15_20241001_20261012.csv",
@@ -65,6 +70,63 @@ def _finite(value):
     return value
 
 
+def _open_no_follow(path: Path) -> int:
+    """Descriptor-relative open refusing every symlink
+    component, mirroring the export loader / ingest reader."""
+    absolute = Path(path).absolute()
+    parts = absolute.parts
+    fd = os.open(parts[0], os.O_RDONLY
+                 | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in parts[1:-1]:
+            nxt = os.open(
+                part,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        leaf = os.open(
+            parts[-1],
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=fd)
+        os.close(fd)
+        return leaf
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_repo_source(path: Path) -> bytes:
+    """No-follow regular-file read, streamed under a cap.
+
+    ``path.read_bytes()`` followed symlinks and read without
+    bound; a swapped/huge repo CSV could redirect or exhaust
+    the measurement. Same discipline as the export path.
+    """
+    fd = _open_no_follow(path)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise ValueError(f"{path.name}: not a regular file")
+        raw = bytearray()
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                if len(raw) > MAX_REPO_SOURCE_BYTES:
+                    raise ValueError(
+                        f"{path.name}: source exceeds "
+                        f"{MAX_REPO_SOURCE_BYTES} bytes")
+        return bytes(raw)
+    finally:
+        os.close(fd)
+
+
 def load_repo_frames(root) -> tuple[dict, list[dict]]:
     """Repo OANDA frames + provenance. Partial stack, named:
     H4/D1 and spread are absent from the repo data, so a verdict
@@ -74,14 +136,17 @@ def load_repo_frames(root) -> tuple[dict, list[dict]]:
     frames, sources = {}, []
     for tf, rel in REPO_SOURCES.items():
         path = root / rel
-        raw = path.read_bytes()
-        frame = pd.read_csv(path, parse_dates=["ts"])
+        # Hash exactly the bytes parsed, read once,
+        # no-follow/regular/capped like the export path.
+        raw = _read_repo_source(path)
+        frame = pd.read_csv(io.BytesIO(raw), parse_dates=["ts"])
         frame = frame.set_index("ts").sort_index()
         frames[tf] = frame
         sources.append({
             "timeframe": tf,
             "path": rel,
             "sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": len(raw),
             "rows": int(len(frame)),
             "start": str(frame.index.min()),
             "end": str(frame.index.max()),

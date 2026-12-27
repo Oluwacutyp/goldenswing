@@ -7,8 +7,11 @@ measurement, fails here. The causal audit must pass on real repo
 frames and fail closed if it ever does not.
 """
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
+
+import pytest
 
 import numpy as np
 import pandas as pd
@@ -110,3 +113,56 @@ def test_future_mutation_cannot_move_past_features():
         X.loc[common].to_numpy(dtype=float),
         X2.loc[common].to_numpy(dtype=float),
         equal_nan=True)
+
+
+def _repo_tree(tmp_path):
+    root = tmp_path / "repo"
+    for rel in rm.REPO_SOURCES.values():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "ts,open,high,low,close,volume\n"
+            "2026-01-01T00:00:00+00:00,1,1,1,1,1\n"
+            "2026-01-01T01:00:00+00:00,1,1,1,1,1\n",
+            encoding="utf-8")
+    return root
+
+
+def test_repo_loader_refuses_symlink_and_oversize(
+        tmp_path, monkeypatch):
+    root = _repo_tree(tmp_path)
+    frames, sources = rm.load_repo_frames(root)
+    assert set(frames) == set(rm.REPO_SOURCES)
+    assert all(len(s["sha256"]) == 64 for s in sources)
+    target = root / rm.REPO_SOURCES["H1"]
+    real = tmp_path / "elsewhere.csv"
+    real.write_bytes(target.read_bytes())
+    target.unlink()
+    target.symlink_to(real)
+    with pytest.raises(OSError):
+        rm.load_repo_frames(root)
+    target.unlink()
+    target.write_bytes(real.read_bytes())
+    monkeypatch.setattr(rm, "MAX_REPO_SOURCE_BYTES", 10)
+    with pytest.raises(ValueError, match="exceeds"):
+        rm.load_repo_frames(root)
+
+
+def test_remeasure_out_allowlist_new_json_only(tmp_path):
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location(
+        "forecast_fresh_remeasure",
+        root / "scripts" / "forecast_fresh_remeasure.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for name in ("ci.yml", "README.md", "pyproject.toml"):
+        with pytest.raises(ValueError):
+            module._write_out(tmp_path / name, "{}", [])
+        assert not (tmp_path / name).exists()
+    existing = tmp_path / "forecast-fresh-remeasure.json"
+    existing.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        module._write_out(existing, "{}", [])
+    ok = tmp_path / "new-artifact.json"
+    module._write_out(ok, "{}\n", [])
+    assert ok.read_text(encoding="utf-8") == "{}\n"

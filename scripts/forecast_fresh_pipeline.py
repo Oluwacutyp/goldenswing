@@ -15,6 +15,8 @@ Usage: python scripts/forecast_fresh_pipeline.py \
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import math
 import os
@@ -118,7 +120,12 @@ def _check_cadence(df, tf, name):
     the gate design states.  Median, so weekend/holiday
     gaps on an honest tape do not trip it."""
     if len(df) > 2 and tf in _TF_MINUTES:
-        gaps = np.diff(df.index.asi8) / 60e9
+        # Resolution-independent minutes: index.asi8 units
+        # follow the index resolution (ns vs us in newer
+        # pandas), so asi8/60e9 read M5 cadence as 0.005min.
+        gaps = np.asarray(
+            (df.index[1:] - df.index[:-1])
+            / pd.Timedelta(minutes=1), dtype=float)
         median = float(np.median(gaps))
         expected = _TF_MINUTES[tf]
         # Dense-copy dressing (round9): a 31-minute H1 tape
@@ -164,7 +171,23 @@ def _open_no_follow(path):
         os.close(fd)
         raise
 
+MAX_EXPORT_BYTES = 512 * 1024 * 1024
+
+
 def load_frames(export: Path) -> dict:
+    frames, _sources = load_frames_with_sources(export)
+    return frames
+
+
+def load_frames_with_sources(export: Path):
+    """Frames plus provenance hashed from the parsed bytes.
+
+    Each export file is read once, streamed from the no-follow
+    descriptor under a byte cap; the SHA-256 in the returned
+    manifest is over exactly the bytes ``pd.read_csv`` parsed,
+    so a file swapped or still being written by MT5 after the
+    load cannot pair measured frames with another file's hash.
+    """
     if type(export) is str:
         export = Path(export)
     if not (isinstance(export, Path)
@@ -175,6 +198,7 @@ def load_frames(export: Path) -> dict:
             or not export.is_dir():
         raise ValueError("export is not a directory")
     frames = {}
+    sources = []
     for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1"):
         matches = sorted(export.glob(f"mt5-{tf}-*.csv"))
         if not matches:
@@ -202,8 +226,20 @@ def load_frames(export: Path) -> dict:
                     or _fst.st_nlink > 1:
                 raise ValueError(
                     f"{matches[0].name}: not a regular file")
+            _digest = hashlib.sha256()
+            _raw = bytearray()
             with os.fdopen(os.dup(_fd), "rb") as _fh:
-                df = pd.read_csv(_fh)
+                while True:
+                    _chunk = _fh.read(1024 * 1024)
+                    if not _chunk:
+                        break
+                    _raw.extend(_chunk)
+                    if len(_raw) > MAX_EXPORT_BYTES:
+                        raise ValueError(
+                            f"{matches[0].name}: export exceeds "
+                            f"{MAX_EXPORT_BYTES} bytes")
+                    _digest.update(_chunk)
+            df = pd.read_csv(io.BytesIO(bytes(_raw)))
         finally:
             os.close(_fd)
         _norm = ["".join(c for c in col if c.isalnum()).casefold()
@@ -236,7 +272,13 @@ def load_frames(export: Path) -> dict:
             df.index = df.index.tz_localize("UTC")
         frames[tf] = _check_cadence(
             _check_frame(df, matches[0].name), tf, matches[0].name)
-    return frames
+        sources.append({
+            "timeframe": tf,
+            "path": f"export:{tf}",
+            "sha256": _digest.hexdigest(),
+            "bytes": len(_raw),
+        })
+    return frames, sources
 
 
 _JSON_STR_VOCAB = {
