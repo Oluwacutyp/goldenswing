@@ -273,9 +273,12 @@ def remeasure(frames: dict, sources: list[dict] | None = None,
             "blockers": list(verdict["blockers"]),
         }
     _prov = result["provenance"]
+    # Freshness judged at the stated decision clock so
+    # historical recompute reproduces; wall-clock live
+    # trust is fresh_gate_live/causal aged findings.
     _fresh = _live_tape_fresh(
         _prov.get("cap_timestamp"),
-        _prov.get("evaluated_last_bar_close"))
+        _prov.get("evaluated_last_bar_close"), at=_cap)
     live = bool(result["live_allowed"]) and blocks > 0 \
         and audit["status"] == "pass" and _fresh
     if not _fresh:

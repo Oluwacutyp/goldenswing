@@ -84,7 +84,7 @@ _READ_ONLY_CALLS = {"initialize", "shutdown", "terminal_info",
                     "orders_get", "last_error"}
 
 
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
 # Receipt fields filled in after the manifest exists; the receipt
 # hash binds the core receipt without them (no circular hash).
 _RECEIPT_BINDING_KEYS = ("manifest_hash", "manifest_binding_hash",
@@ -627,7 +627,10 @@ def verify_pair(receipt, manifest, *, identity_key=None,
         findings.append("identity_key_id_label_mismatch")
     if not receipt_binding_version_ok(
             receipt.get("receipt_binding_version"),
-            receipt.get("key_id")):
+            receipt.get("key_id")) or (
+            "receipt_binding_version" in receipt
+            and receipt.get("receipt_binding_version") is None):
+        # Explicit null is not legacy-absent.
         findings.append("receipt_binding_version_mismatch")
     authenticated = False
     if identity_key is not None:
@@ -648,7 +651,10 @@ def verify_pair(receipt, manifest, *, identity_key=None,
                 expected = receipt_binding_hmac(
                     key_bytes, receipt_hash, manifest_hash,
                     receipt.get("key_id"),
-                    receipt.get("receipt_binding_version"))
+                    receipt.get("receipt_binding_version")
+                    if "receipt_binding_version" in receipt
+                    else (1 if receipt.get("key_id") is None
+                          else -1))
             except ValueError:
                 expected = None
             claimed = receipt.get("receipt_binding_hmac")

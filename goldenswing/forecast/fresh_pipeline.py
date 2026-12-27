@@ -133,8 +133,10 @@ def _tape_lag_ok(cap, last_closes) -> bool:
                <= MAX_TAPE_LAG_SECONDS for c in closes)
 
 
-def _cap_age_ok(cap) -> bool:
-    """Cap within [now-MAX_CAP_AGE, now+60s skew]."""
+def _cap_age_ok(cap, at=None) -> bool:
+    """Cap within [at-MAX_CAP_AGE, at+60s skew];
+    at defaults to wall clock (live trust), recompute
+    passes the stated cap for historical reproduction."""
     if cap is None:
         return False
     try:
@@ -143,29 +145,37 @@ def _cap_age_ok(cap) -> bool:
         return False
     if pd.isna(cap) or cap.tzinfo is None:
         return False
-    age = (pd.Timestamp.now(tz="UTC")
+    _at = pd.Timestamp.now(tz="UTC") if at is None \
+        else pd.Timestamp(at)
+    if pd.isna(_at) or _at.tzinfo is None:
+        return False
+    age = (_at.tz_convert("UTC")
            - cap.tz_convert("UTC")).total_seconds()
     return -60 <= age <= MAX_CAP_AGE_SECONDS
 
 
-def _live_tape_fresh(cap, last_closes) -> bool:
+def _live_tape_fresh(cap, last_closes, at=None) -> bool:
     """All live freshness bounds composed: cap age, tape
     lag behind cap, and last-bar age at check time
     (cap+lag cannot compose past MAX_LIVE_TAPE_AGE)."""
-    if not _cap_age_ok(cap) or not _tape_lag_ok(
+    if not _cap_age_ok(cap, at=at) or not _tape_lag_ok(
             cap, last_closes):
         return False
     try:
         closes = [pd.Timestamp(c) for c in last_closes]
     except Exception:  # noqa: BLE001
         return False
-    now = pd.Timestamp.now(tz="UTC")
+    now = pd.Timestamp.now(tz="UTC") if at is None \
+        else pd.Timestamp(at)
+    if pd.isna(now) or now.tzinfo is None:
+        return False
+    now = now.tz_convert("UTC")
     return all(-60 <= (now - c.tz_convert("UTC"))
                .total_seconds()
                <= MAX_LIVE_TAPE_AGE_SECONDS for c in closes)
 
 
-_HEX64 = _re16.compile(r"^[0-9a-f]{64}$")
+_HEX64 = _re16.compile(r"^[0-9a-f]{64}\Z")
 
 
 def _cap_timestamp_valid(value) -> bool:
@@ -3228,7 +3238,7 @@ def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
                          fresh_start=FRESH_START,
                          block_bars=BLOCK_BARS,
                          provenance=None,
-                         evaluated=None) -> dict:
+                         evaluated=None, check_at=None) -> dict:
     if not _vocab_intact():
         raise ValueError(
             "evaluate_fresh: verdict vocabulary is not intact")
@@ -3431,7 +3441,8 @@ def _evaluate_fresh_core(X, y_up, y_dn, atr_row, spread_row, *,
         if predeclared and prov["verified"] \
         and _live_tape_fresh(
             prov.get("cap_timestamp"),
-            prov.get("evaluated_last_bar_close")) else None
+            prov.get("evaluated_last_bar_close"),
+            at=check_at) else None
     payload = {
         "fresh_start": str(fresh_start),
         "block_bars": block_bars,
@@ -3646,7 +3657,8 @@ def evaluate_frames(frames: dict, now=None,
         atr.reindex(X.index))
     return _evaluate_fresh_core(
         X, y_up, y_dn, atr_row, spread_row, regimes=regimes,
-        provenance=provenance, evaluated=evaluated)
+        provenance=provenance, evaluated=evaluated,
+        check_at=cap)
 
 
 def fresh_block_count(h1_index, now=None) -> int:

@@ -70,7 +70,7 @@ from goldenswing.execution.terminal_snapshot import (
 SCHEMA = "goldenswing-terminal-snapshot-runbook-verdict/1"
 RUNBOOK_SCHEMA = "goldenswing-terminal-snapshot-runbook/1"
 _ENVIRONMENTS = {"demo", "contest", "real"}
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
 _READ_ONLY_CALLS = {"initialize", "shutdown", "terminal_info",
                     "account_info", "symbol_info", "symbol_select",
                     "symbol_info_tick", "positions_get",
@@ -699,7 +699,10 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 "identity_key_id_label_mismatch")
         if not receipt_binding_version_ok(
                 receipt.get("receipt_binding_version"),
-                receipt.get("key_id")):
+                receipt.get("key_id")) or (
+                "receipt_binding_version" in receipt
+                and receipt.get(
+                    "receipt_binding_version") is None):
             inconsistent.append(
                 "receipt_binding_version_mismatch")
         if identity_key is None:
@@ -725,7 +728,10 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                         _key_bytes, receipt.get("receipt_hash"),
                         manifest.get("manifest_hash"),
                         receipt.get("key_id"),
-                        receipt.get("receipt_binding_version"))
+                        receipt.get("receipt_binding_version")
+                        if "receipt_binding_version" in receipt
+                        else (1 if receipt.get("key_id")
+                              is None else -1))
                 except ValueError:
                     _expected_hmac = None
                 _claimed_hmac = receipt.get(

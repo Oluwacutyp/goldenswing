@@ -100,7 +100,7 @@ _TOP_KEYS = {"schema", "proof_level", "source", "captured_at",
 # stripping the label only demotes a bundle to legacy.
 _LEGACY_TOP_KEYS = _TOP_KEYS - {"key_id"}
 KEY_ID_RE = re.compile(r"^gsik1-[0-9a-f]{16}\Z")
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
 # Declared build findings that explain an unbound identity at verify
 # time (the manifest carries only HMACs, never the cause).
 _IDENTITY_CAUSES = {"identity_key_missing", "account_login_missing",

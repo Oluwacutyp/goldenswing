@@ -479,3 +479,14 @@ def test_cap_plus_lag_composition_bounded():
     fresh_closes = [(fresh_cap
                      - pd.Timedelta(hours=90)).isoformat()] * 5
     assert _live_tape_fresh(fresh_cap, fresh_closes)
+
+
+def test_live_tape_fresh_check_time_recompute():
+    from goldenswing.forecast.fresh_pipeline import (
+        _live_tape_fresh)
+    cap = pd.Timestamp("2026-01-10T00:00:00+00:00")
+    closes = [(cap - pd.Timedelta(hours=90)).isoformat()] * 5
+    # Historical recompute at the stated cap reproduces;
+    # wall-clock live trust refuses the aged tape.
+    assert _live_tape_fresh(cap, closes, at=cap)
+    assert not _live_tape_fresh(cap, closes)
