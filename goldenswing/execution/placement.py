@@ -263,7 +263,11 @@ _STEMS16 = frozenset((
     "trade", "demo", "live", "connected", "healthy",
     "ok", "filled", "confirmed", "account", "broker",
     "terminal", "fill", "direction", "entry",
-    "stop", "target", "score", "side", "halted", "eligible", "pass"))
+    "stop", "target", "score", "side", "halted", "eligible", "pass",
+    # Round17 order stems beside a forged authority;
+    # volume alone stays honest telemetry.
+    "lots", "lot", "sl", "tp", "price", "comment",
+    "magic", "ticket", "position"))
 _DISSENT_WORDS16 = frozenset((
     "shadowonly", "disabled", "halttrading",
     "killswitchexempt", "ownerapproved", "demoexempt",
@@ -588,6 +592,9 @@ def _variants16(text, _spellings=_SPELLINGS16,
     if _whole and len(text) <= 256:
         _add(text.translate(_ROT13_16))
         _add(text.translate(_ATBASH16))
+        # Reversed composite (order17): omedlaiciffo is
+        # officialdemo spelled backwards whole.
+        _add(text[::-1])
         for shift in range(1, 26):
             if shift != 13:
                 _add(text.lower().translate(

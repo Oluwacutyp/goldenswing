@@ -132,7 +132,11 @@ _AUTHORITY15 = (
     "officially", "canonical", "certified", "validated",
     "attested", "endorsed", "approved", "official",
     "verified", "authentic", "genuine", "trusted",
-    "actual", "legit")
+    "actual", "legit",
+    # Round17 synonyms beside a stem; sealed_volume /
+    # registered_agent stay honest telemetry.
+    "registered", "notarized", "witnessed", "accepted",
+    "ratified", "licensed", "stamped", "sealed")
 
 
 def _decode15(text: str) -> str:
@@ -432,14 +436,17 @@ _PLAIN16 = frozenset(_AUTHORITY15) | _STEM15 | _SECRET15 \
         "modifysl", "layerstop", "scalpcap", "stophit",
         "close", "earned", "touch", "layer", "hotscalp",
         "manual", "qmm5", "funding", "structure",
-        "acceptance", "bemode"))
+        "acceptance", "bemode", "lots", "ticket",
+        "magic", "price", "comment", "position", "sl",
+        "tp"))
 _EXTRA16 = ("tp1_r", "tp1_pct", "tp2_r", "tp2_pct",
             "tp3_r", "tp3_pct")
 _HONEST16 = frozenset((
     "volume", "session", "range", "form", "rate", "index",
     "count", "through", "word", "words", "mnchen",
     "passrate", "officialvolume", "realvolume",
-    "truerange"))
+    "truerange", "sealedvolume", "acceptedvolume",
+    "licensedvolume", "registeredagent"))
 _MORSE16 = MappingProxyType({
     ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
     ".": "e", "..-.": "f", "--.": "g", "....": "h",
@@ -528,9 +535,13 @@ def _spelling16(chunk):
 
 _COMPOSITES16 = frozenset(
     [auth + stem for auth in _AUTHORITY15
-     for stem in _STEM15 | _SECRET15]
+     for stem in _STEM15 | _SECRET15 | frozenset((
+         "lots", "ticket", "magic", "price",
+         "comment", "position", "sl", "tp"))]
     + [stem + auth for auth in _AUTHORITY15
-       for stem in _STEM15 | _SECRET15])
+       for stem in _STEM15 | _SECRET15 | frozenset((
+           "lots", "ticket", "magic", "price",
+           "comment", "position", "sl", "tp"))])
 
 
 def _composite16(word):
@@ -538,6 +549,180 @@ def _composite16(word):
     if word in _PLAIN16 or word in _COMPOSITES16:
         return word
     return None
+
+
+# Round17 seam dress (order17c): comma/space/semicolon/pipe
+# and mixed seams chunked around b85/a85/uu/b64/b32/b32hex/
+# hex bodies (strip-one-separator beside an intrinsic
+# separator, widths 2-8), double/mixed-codec dress and
+# chunked authority/secret labels.  Canonical re-encode
+# only, judged against the bounded vocabulary, so honest
+# comma prose and sealed_volume telemetry read as themselves.
+def _combinations17(items, size):
+    if size == 0:
+        yield ()
+        return
+    for i in range(len(items) - size + 1):
+        for rest in _combinations17(
+                items[i + 1:], size - 1):
+            yield (items[i],) + rest
+
+
+def _dechunk17(body):
+    if type(body) is not str or not 5 <= len(body) <= 512:
+        return ()
+    out = []
+    for sep in (",", " ", ";", "|"):
+        if sep not in body:
+            continue
+        for width in range(2, 9):
+            seams = list(range(width, len(body), width + 1))
+            if seams and all(body[i] == sep for i in seams):
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in seams)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if len(seams) >= 2 and all(
+                body[i] in ",;| " for i in seams) and len(
+                {body[i] for i in seams}) > 1:
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    if len(body) >= 7:
+        for sep in ",;|":
+            if sep not in body:
+                continue
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out \
+                    and any(c.isdigit() or not c.isalpha()
+                            for c in joined):
+                out.append(joined)
+            positions = [i for i, c in enumerate(body)
+                         if c == sep]
+            if 2 <= len(positions) <= 6 \
+                    and len(body) <= 64 and any(
+                        c.isdigit() or not c.isalpha()
+                        for c in body):
+                for drop in range(1, len(positions)):
+                    for combo in _combinations17(
+                            positions, drop):
+                        joined = "".join(
+                            c for i, c in enumerate(body)
+                            if i not in combo)
+                        if len(joined) >= 4 \
+                                and joined not in out:
+                            out.append(joined)
+    return tuple(out)
+
+
+def _inner17(text):
+    """Case-preserved canonical decodings (order17c)."""
+    out = []
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return out
+    cands = [text.strip()] + list(_dechunk17(text.strip()))
+    joined = "".join(c for c in text.strip()
+                     if c not in " \t\r\n-_./:;|,")
+    if joined and joined not in cands:
+        cands.append(joined)
+    for cand in cands:
+        if not 4 <= len(cand) <= 512:
+            continue
+        for decoder, encoder in (
+                (base64.b85decode, base64.b85encode),
+                (base64.a85decode, base64.a85encode)):
+            try:
+                raw = decoder(cand.encode())
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode() == cand \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        try:
+            raw = binascii.a2b_uu(cand)
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001 - not uu
+            raw = b""
+        if raw and len(raw) <= 45 and binascii.b2a_uu(
+                raw).decode().strip() == cand \
+                and word.isprintable() and word not in out:
+            out.append(word)
+        body = cand.rstrip("=")
+        for decoder, encoder, form, pad in (
+                (base64.b64decode, base64.b64encode, body, 4),
+                (base64.b32decode, base64.b32encode,
+                 body.upper(), 8),
+                (base64.b32hexdecode, base64.b32hexencode,
+                 body.upper(), 8)):
+            if len(form) < 4:
+                continue
+            try:
+                raw = decoder(
+                    form + "=" * (-len(form) % pad))
+                word = raw.decode("ascii")
+            except Exception:  # noqa: BLE001,S112
+                continue
+            if encoder(raw).decode().rstrip("=") == form \
+                    and word.isprintable() \
+                    and word not in out:
+                out.append(word)
+        if len(cand) % 2 == 0 and re.fullmatch(
+                r"[0-9a-fA-F]+", cand):
+            try:
+                word = bytes.fromhex(cand).decode("ascii")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if word.isprintable() and word not in out:
+                out.append(word)
+    return out
+
+
+# Order stems beside a forged authority (order17c); volume
+# alone stays honest telemetry (sealed_volume).
+_ORDER_STEMS17 = frozenset((
+    "lots", "lot", "sl", "tp", "price", "comment",
+    "magic", "ticket", "position", "qty", "quantity",
+    "riskpct", "stoploss", "takeprofit"))
+
+
+def _auth_order_stem17(key):
+    """Order stem beside an authority word in any dress
+    (order17c), or None; the tick scan carries no exact
+    leg, so the forged claim itself dissents."""
+    if not isinstance(key, (str, bytes, bytearray)):
+        return None
+    text = key.decode("utf-8", "ignore") \
+        if isinstance(key, (bytes, bytearray)) \
+        else str.__str__(key)
+    if len(text) > 512:
+        return None
+    decoded = _decode16(text)
+    parts = [p for p in re.split(
+        r"[^a-z0-9]+", decoded.casefold()) if p]
+    if set(parts) & set(_AUTHORITY15):
+        rest = [p for p in parts
+                if p not in _AUTHORITY15]
+        joined = "".join(rest)
+        if joined in _ORDER_STEMS17:
+            return joined
+    word = re.sub(r"[^a-z0-9]", "", decoded.casefold())
+    for auth in _AUTHORITY15:
+        if word.startswith(auth) and \
+                word[len(auth):] in _ORDER_STEMS17:
+            return word[len(auth):]
+        if word.endswith(auth) and \
+                word[:-len(auth)] in _ORDER_STEMS17:
+            return word[:-len(auth)]
+    return None
+
 
 
 def _transformed16(chunk):
@@ -595,6 +780,11 @@ def _puny16(label):
         if ord(c) < 128 or c in _CONFUSABLES).casefold()
     if _composite16(ascii_part) is not None:
         return ascii_part
+    # Punycode homoglyph identity carrying an underscore
+    # (order17c): xn--seled_filled-... is sealed_filled.
+    if _composite16(ascii_part.replace("_", "")) \
+            is not None:
+        return ascii_part
     folded = unicodedata.normalize("NFKD", decoded)
     skeleton = "".join(
         _CONFUSABLES.get(c, c) for c in folded
@@ -602,18 +792,22 @@ def _puny16(label):
         and (ord(c) < 128 or c in _CONFUSABLES)).casefold()
     if _composite16(skeleton) is not None:
         return skeleton
+    if _composite16(skeleton.replace("_", "")) \
+            is not None:
+        return skeleton
     return label
 
 
 _MORSE_RUN16 = re.compile(
-    r"[.\-—·•]+(?:[\s/|;:,]+[.\-—·•]+)+")
+    r"[.\-—·•]+(?:[\s/|;:,¦｜]+[.\-—·•]+)+")
 
 
 def _morse_text16(text):
     def _sub(match):
         tokens = [tok.translate(
             str.maketrans("—·•", "-.."))
-            for tok in re.split(r"[\s/|;:,]+", match.group(0))
+            for tok in re.split(
+                r"[\s/|;:,¦｜]+", match.group(0))
             if tok]
         if len(tokens) >= 2 and all(
                 tok in _MORSE16 for tok in tokens):
@@ -637,6 +831,63 @@ def _chunk16(chunk):
     low = chunk.casefold()
     if _composite16(low) is not None:
         return chunk
+    # Round17 chunked/double dress: seam-joined and inner
+    # canonical readings judged against the vocabulary;
+    # a chunked authority beside a stem (or the reverse)
+    # reads segment by segment.
+    if len(chunk) <= 512 and (
+            any(c in chunk for c in ",;|=")
+            or any(c.isdigit() for c in chunk)
+            or (any(c.isupper() for c in chunk)
+                and any(c.islower() for c in chunk))):
+        for _cand17 in [chunk] + list(_dechunk17(chunk)):
+            for _word17 in _inner17(_cand17):
+                for _read17 in [_word17] + _inner17(_word17):
+                    _low17 = _read17.casefold()
+                    if _composite16(_low17) is not None or \
+                            _low17 in _PLAIN16 or \
+                            _low17 in _EXTRA16 or (
+                            "=" in _read17 and (
+                                _spelling16(
+                                    _read17.split("=", 1)[0])
+                                is not None
+                                or _read17.split(
+                                    "=", 1)[0].casefold()
+                                in _SECRET15
+                                or _composite16(
+                                    _read17.split(
+                                        "=", 1)[0].casefold())
+                                is not None)):
+                        return _read17
+        for _pos17 in range(3, min(len(chunk), 256)):
+            if chunk[_pos17] not in "=_":
+                continue
+            if chunk[_pos17] == "=" and not re.search(
+                    r"[A-Za-z0-9]", chunk[_pos17 + 1:]):
+                continue
+            _head17 = chunk[:_pos17]
+            _tail17 = chunk[_pos17 + 1:]
+            for _side17, _other17, _is_head17 in (
+                    (_head17, _tail17, True),
+                    (_tail17, _head17, False)):
+                _decoded17 = _chunk16(_side17)
+                if _decoded17 != _side17 and (
+                        _decoded17.casefold() in _PLAIN16
+                        or _composite16(
+                            _decoded17.casefold())
+                        is not None
+                        or _other17.casefold() in _PLAIN16
+                        or _composite16(
+                            _other17.casefold())
+                        is not None):
+                    if _is_head17:
+                        _sep17 = "" if chunk[_pos17] == "=" \
+                            and _tail17.isdigit() \
+                            else chunk[_pos17]
+                        return (_decoded17 + _sep17
+                                + _tail17)
+                    return (_head17 + chunk[_pos17]
+                            + _decoded17)
     # Plain identifier fast path (config/request keys
     # every tick): only a dressed part or a long alpha
     # composite can decode; everything else is itself.
@@ -727,6 +978,13 @@ def _merge16(joined, first_len):
     word = _encoded16(joined)
     if word is not None:
         return word
+    # Round17: space-seamed chunked/double dress rejoined.
+    for _word17 in _inner17(joined):
+        for _read17 in [_word17] + _inner17(_word17):
+            if _composite16(_read17.casefold()) \
+                    is not None or _read17.casefold() \
+                    in _PLAIN16 or "=" in _read17:
+                return _read17
     for pos in range(1, len(joined)):
         head = joined[:pos].rstrip("_-")
         tail = joined[pos:].lstrip("_-")
@@ -764,6 +1022,39 @@ def _decode16(text):
     word = _spelling16(plain.strip())
     if word is not None:
         return word
+    # Round17: a space/mixed-seamed chunked authority or
+    # stem segment beside a plain segment reads segment
+    # by segment (the seam lives inside the segment).
+    if "_" in plain or "=" in plain:
+        for _pos17, _ch17 in enumerate(plain):
+            if _ch17 not in "_=" or not 3 <= _pos17 < \
+                    len(plain) - 1:
+                continue
+            if _ch17 == "=" and not re.search(
+                    r"[A-Za-z0-9]", plain[_pos17 + 1:]):
+                continue
+            _left17 = plain[:_pos17]
+            _right17 = plain[_pos17 + 1:]
+            for _side17, _other17, _is_left17 in (
+                    (_left17, _right17, True),
+                    (_right17, _left17, False)):
+                if not any(c in _side17 for c in ",;| "):
+                    continue
+                _decoded17 = _chunk16(_side17.strip())
+                if _decoded17 != _side17.strip() and (
+                        _decoded17.casefold() in _PLAIN16
+                        or _composite16(
+                            _decoded17.casefold())
+                        is not None):
+                    if _is_left17:
+                        # Padding seam glued to a digit
+                        # (layer1) is identity glue, not
+                        # an assignment.
+                        _sep17 = "" if _ch17 == "=" and \
+                            _right17.isdigit() else _ch17
+                        return (_decoded17 + _sep17
+                                + _right17)
+                    return (_left17 + _ch17 + _decoded17)
     if plain.replace("_", "").isalnum() \
             and not (plain.isalpha() and len(plain) >= 9):
         return _chunk16(plain)
@@ -784,7 +1075,9 @@ def _decode16(text):
     if any(c in out for c in ".-—·•"):
         out = _morse_text16(out)
     if "xn--" in out.casefold():
-        out = re.sub(r"(?i)xn--[a-z0-9-]+",
+        out = re.sub(
+            r"(?i)xn--[a-z0-9]+(?:_[a-z0-9]+)*-[a-z0-9]*"
+            r"|xn--[a-z0-9-]+",
                      lambda m: _puny16(m.group(0)), out)
     tokens = re.split(r"(\s+)", out)
     chunks = [t for t in tokens if t and not t.isspace()]
@@ -814,12 +1107,19 @@ def _decode16(text):
         if out.strip() != out else _chunk16(out)
 
 
-def _cache_entry16(key, value):
-    """Key-bound checksummed canon-cache entry (order16c):
-    a poisoned verdict fails validation and recomputes."""
+import secrets as _secrets17
+
+_CACHE_SEAL17 = _secrets17.token_bytes(32)
+
+
+def _cache_entry16(key, value, _seal=_CACHE_SEAL17):
+    """Sealed canon-cache entry (order17c): the old
+    unkeyed blake2b formula let a planted entry sealed
+    with it decide the next judge; a keyed digest
+    captured by value recomputes instead."""
     return (value, hashlib.blake2b(
         repr(key).encode() + repr(value).encode(),
-        digest_size=16).digest())
+        digest_size=16, key=_seal).digest())
 
 
 def _cache_get16(cache, key):
@@ -832,7 +1132,8 @@ def _cache_get16(cache, key):
             and entry[1] == hashlib.blake2b(
                 repr(key).encode()
                 + repr(entry[0]).encode(),
-                digest_size=16).digest():
+                digest_size=16,
+                key=_CACHE_SEAL17).digest():
         return entry[0]
     return None
 
@@ -853,6 +1154,9 @@ _PIN_NAMES16 = (
     "_decode_text15", "_text_bad15", "_redact15",
     "_redact_deep15", "_dissent15", "_forged_via15",
     "_clean_tiers", "_cache_entry16", "_cache_get16",
+    "_combinations17", "_dechunk17", "_inner17",
+    "_auth_order_stem17", "_ORDER_STEMS17",
+    "_CACHE_SEAL17",
     "_pin16", "_restore16", "_restore_current16",
     "_fin", "_pos_fin", "_integral", "_direction",
     "_symbol_ok", "_cfg_num", "_clean_targets", "_price",
@@ -1077,6 +1381,11 @@ def _dissent_scan15(value, _depth=0, _budget=None,
                 if stem in _SECRET15 and item not in (
                         None, "", "<redacted>"):
                     return True
+                if _auth_order_stem17(key) is not None:
+                    return True
+                if stem in _AUTHORITY15 and _value_bad15(
+                        stem, item):
+                    return True
                 if stem in _STEM15 and _value_bad15(stem, item):
                     return True
                 if _dissent_scan15(item, _depth + 1,
@@ -1114,15 +1423,37 @@ def _dissent_scan15(value, _depth=0, _budget=None,
             for name, member in list(vars(klass).items()):
                 if not isinstance(member, property):
                     continue
-                stem = _reading15(name)
-                if stem not in _STEM15 \
-                        and stem not in _SECRET15:
+                if name in (
+                        "symbol", "direction", "volume",
+                        "stop_loss", "entry_ref", "targets",
+                        "atr", "playbook", "comment", "magic",
+                        "order_kind", "order_price",
+                        "is_scalp", "is_layer", "alert_id",
+                        "bar_index", "risk_money",
+                        "structural_stop", "kind", "reason",
+                        "level", "wicked_inv"):
+                    # Exact producer fields judge by their
+                    # stored claim elsewhere (order16c:
+                    # a playbook descriptor carrying secret
+                    # dress redacts, never refuses the book).
                     continue
+                stem = _reading15(name)
+                if _auth_order_stem17(name) is not None:
+                    return True
+                # Order17c: every property is read, not
+                # only stem-named ones -- an innocent-name
+                # getter appending dissent to an already-
+                # scanned sibling container minted the
+                # verdict; the rescan fingerprint catches
+                # the mutation and re-judges final state.
                 _budget[1] = True
                 try:
                     claimed = member.__get__(value, klass)
                 except Exception:  # noqa: BLE001 - lying desc
-                    return True
+                    if stem in _STEM15 or \
+                            stem in _SECRET15:
+                        return True
+                    continue
                 finally:
                     # Order16c: the descriptor callback may
                     # have rebound judges/vocab or poisoned
@@ -1138,7 +1469,12 @@ def _dissent_scan15(value, _depth=0, _budget=None,
                 if stem in _SECRET15 and claimed not in (
                         None, "", "<redacted>"):
                     return True
-                if _value_bad15(stem, claimed):
+                if stem in _STEM15 and _value_bad15(
+                        stem, claimed):
+                    return True
+                if _dissent_scan15(
+                        claimed, _depth + 1,
+                        _budget, _seen):
                     return True
         stored = getattr(value, "__dict__", None)
         if isinstance(stored, dict):
