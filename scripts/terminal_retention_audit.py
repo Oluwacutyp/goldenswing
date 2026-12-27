@@ -466,9 +466,31 @@ def main(argv=None) -> int:
         print(f"usage: {exc}", file=sys.stderr)
         return 2
 
+    # Env names pinned: swapping active/prev roles via
+    # flags must refuse, never verify all-prev as current.
+    if getattr(args, "identity_key_env",
+               "GS_TERMINAL_IDENTITY_KEY") \
+            != "GS_TERMINAL_IDENTITY_KEY":
+        print("usage: identity_key_env_not_allowed",
+              file=sys.stderr)
+        return 2
+    if getattr(args, "prev_identity_key_env",
+               "GS_TERMINAL_PREV_IDENTITY_KEY") \
+            != "GS_TERMINAL_PREV_IDENTITY_KEY":
+        print("usage: prev_identity_key_env_not_allowed",
+              file=sys.stderr)
+        return 2
     identity_key = os.environ.get(args.identity_key_env) or None
     _prev_key = os.environ.get(
         getattr(args, "prev_identity_key_env", "") or "") or None
+    if _prev_key and not identity_key:
+        print("usage: prev_identity_key_without_active_key",
+              file=sys.stderr)
+        return 2
+    if _prev_key and _prev_key == identity_key:
+        print("usage: prev_identity_key_equals_active_key",
+              file=sys.stderr)
+        return 2
     identity_keys = None
     if identity_key and _prev_key:
         try:
@@ -491,6 +513,11 @@ def main(argv=None) -> int:
             return 2
         rebind_proofs.append(_proof)
     rebind_proofs = rebind_proofs or None
+    if rebind_proofs and identity_keys is None:
+        print("usage: "
+              "rebind_proof_without_prev_identity_key",
+              file=sys.stderr)
+        return 2
     try:
         if args.mode == "audit":
             result = audit_retention(

@@ -329,6 +329,28 @@ def verify_key_rebind_proof(proof, key_map) -> bool:
                 "not_capture_authenticity") \
             or not isinstance(key_map, dict):
         return False
+    # Signed-but-malformed fails closed: every field must
+    # carry the shape make_key_rebind_proof emits, so a
+    # garbage rebound_at/symbol/hash can never verify and
+    # then silently disable expiry or transition binding.
+    _hex64 = re.compile(r"[0-9a-f]{64}\Z")
+    if proof.get("environment") not in (
+            "demo", "real", "contest") \
+            or not isinstance(proof.get("symbol"), str) \
+            or not proof["symbol"] \
+            or len(proof["symbol"]) > 32 \
+            or not isinstance(proof.get("old_key_id"), str) \
+            or not KEY_ID_RE.match(proof["old_key_id"]) \
+            or not isinstance(proof.get("new_key_id"), str) \
+            or not KEY_ID_RE.match(proof["new_key_id"]) \
+            or _parse_time(proof.get("rebound_at")) is None \
+            or any(not isinstance(proof.get(f), str)
+                   or not _hex64.match(proof[f])
+                   for f in ("old_login_hmac", "old_server_hmac",
+                             "new_login_hmac", "new_server_hmac",
+                             "old_bundle_hash", "new_bundle_hash",
+                             "hmac_old", "hmac_new")):
+        return False
     old_raw = key_map.get(proof.get("old_key_id"))
     new_raw = key_map.get(proof.get("new_key_id"))
     if old_raw is None or new_raw is None \

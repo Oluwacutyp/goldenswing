@@ -966,6 +966,17 @@ def verify_health_alert_delivery_watch(
     if recomputed is not None:
         for key in sorted(_RECEIPT_KEYS - {"watch_hash"}):
             if receipt.get(key) != recomputed[key]:
+                if key == "identity_key_present" \
+                        and receipt.get(key) is True \
+                        and recomputed[key] is False:
+                    # Presence-only binding: a missing/short
+                    # env key at verify is owed by name,
+                    # never paged as receipt tampering. The
+                    # key value/generation is not bound in
+                    # this receipt schema (cascade-wide
+                    # key_id binding owed, root-only here).
+                    blocked.append("receipt_identity_key_owed")
+                    continue
                 inconsistent.append(f"receipt_{key}_mismatch")
         for event in ("recovered", "no_change", "baseline",
                       "finding_resolved"):

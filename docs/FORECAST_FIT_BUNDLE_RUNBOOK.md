@@ -135,7 +135,24 @@ same `--manifest` + `--identity` pair applies to
   dual-signed rebind proof (`make_key_rebind_proof`,
   both keys, exact identity HMACs either side) —
   operator attestation, never capture authenticity and
-  never a substitute for demo-first re-capture.
+  never a substitute for demo-first re-capture. The
+  proof's bundle hashes are authority, not decoration:
+  they must equal the exact transition bundles, the
+  symbol must match, `rebound_at` must fall between the
+  two captures, and one proof covers at most one
+  transition per audit (replay, including a copy,
+  refuses). An archive with labelled bundles but no
+  active-generation bundle blocks
+  `archive_no_active_generation_bundle` — retired-key
+  history never completes as current evidence, proof
+  supplied or withheld. Archive/retention/runbook CLIs
+  pin active/prev env names and refuse prev-without-
+  active, prev==active, and proof-without-map; the
+  runbook CLI threads `--prev-identity-key-env`
+  (verify-old) and refuses a PREV name as the active
+  key. Demo-old + real-new still blocks demo-first
+  even with a proof: re-capture the demo under the new
+  generation on rotation day.
 - Every persisted verdict/artifact names the evaluated
   tape: `cap_timestamp` (decision clock), per-timeframe
   `evaluated_frame_sources_sha256`, `evaluated_rows` and

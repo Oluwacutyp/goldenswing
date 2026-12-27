@@ -70,7 +70,8 @@ import re
 from datetime import datetime, timezone
 
 from goldenswing.execution.terminal_evidence import (
-    KEY_ID_RE, MAX_AGE_SECONDS, verify_key_rebind_proof)
+    KEY_ID_RE, MAX_AGE_SECONDS, identity_key_bytes,
+    identity_key_id, verify_key_rebind_proof)
 from goldenswing.execution.terminal_snapshot_runbook import (
     verify_bundle)
 
@@ -255,24 +256,62 @@ def _demo_binding(demo, record, max_demo_age_seconds,
 def rebind_covers(rebind_proofs, identity_keys, *,
                   environment, old_key_id, new_key_id,
                   old_login_hmac, old_server_hmac,
-                  new_login_hmac, new_server_hmac):
+                  new_login_hmac, new_server_hmac,
+                  symbol=None, old_bundle_hash=None,
+                  new_bundle_hash=None, old_captured=None,
+                  new_captured=None, used=None):
     """Valid dual-signed proof covering this exact rotation
-    transition (generation pair, environment, identity
-    HMACs either side), else False. Operator attestation
-    only; never capture authenticity, never demo-first."""
+    transition, else False. The proof's bundle hashes are
+    authority, not decoration: they must equal the exact
+    transition bundles either side, the symbol must match,
+    and ``rebound_at`` must fall between the two captures.
+    A proof covers at most one transition per audit --
+    pass a shared ``used`` set and a replayed proof (or a
+    byte-identical copy) refuses the second transition.
+    Missing binding inputs fail closed. Operator
+    attestation only; never capture authenticity, never
+    demo-first."""
     if not isinstance(rebind_proofs, (list, tuple)) \
-            or not isinstance(identity_keys, dict):
+            or not isinstance(identity_keys, dict) \
+            or not isinstance(symbol, str) or not symbol \
+            or not isinstance(old_bundle_hash, str) \
+            or not _HEX64.match(old_bundle_hash) \
+            or not isinstance(new_bundle_hash, str) \
+            or not _HEX64.match(new_bundle_hash) \
+            or old_bundle_hash == new_bundle_hash \
+            or not isinstance(old_captured, datetime) \
+            or not isinstance(new_captured, datetime) \
+            or old_captured.tzinfo is None \
+            or new_captured.tzinfo is None \
+            or new_captured < old_captured:
         return False
     for proof in rebind_proofs:
-        if isinstance(proof, dict) \
-                and proof.get("environment") == environment \
+        if not isinstance(proof, dict):
+            continue
+        # Single-use identity is the signed body itself:
+        # copies of one proof share both HMACs.
+        proof_id = (proof.get("hmac_old"),
+                    proof.get("hmac_new"))
+        if used is not None and proof_id in used:
+            continue
+        rebound = _parse_time(proof.get("rebound_at"))
+        if proof.get("environment") == environment \
+                and proof.get("symbol") == symbol \
                 and proof.get("old_key_id") == old_key_id \
                 and proof.get("new_key_id") == new_key_id \
                 and proof.get("old_login_hmac") == old_login_hmac \
                 and proof.get("old_server_hmac") == old_server_hmac \
                 and proof.get("new_login_hmac") == new_login_hmac \
                 and proof.get("new_server_hmac") == new_server_hmac \
+                and proof.get("old_bundle_hash") \
+                == old_bundle_hash \
+                and proof.get("new_bundle_hash") \
+                == new_bundle_hash \
+                and rebound is not None \
+                and old_captured <= rebound <= new_captured \
                 and verify_key_rebind_proof(proof, identity_keys):
+            if used is not None:
+                used.add(proof_id)
             return True
     return False
 
@@ -821,6 +860,22 @@ def audit_archive(bundles, *, index=None, now=None,
             or r.get("key_id") for r in records):
         blocked.append("archive_identity_key_required")
         owed.append("identity_key_owed")
+    # All-prev-generation archive never completes: labelled
+    # bundles exist but none carries the active generation,
+    # so the archive proves only retired-key history (even
+    # captured before rebound_at). A current-generation
+    # capture is owed; historical verification stays
+    # available per bundle, never as a complete archive.
+    _active_raw, _ = identity_key_bytes(identity_key) \
+        if identity_key is not None else (None, None)
+    _active_kid = identity_key_id(_active_raw) \
+        if _active_raw is not None else None
+    _labelled_kids = {r["key_id"] for r in records
+                      if r.get("key_id")}
+    if _active_kid is not None and _labelled_kids \
+            and _active_kid not in _labelled_kids:
+        blocked.append("archive_no_active_generation_bundle")
+        owed.append("active_generation_capture_owed")
     input_times = [r["captured"] for r in
                    sorted(records, key=lambda r: r["position"])
                    if r["captured"] is not None]
@@ -925,6 +980,9 @@ def audit_archive(bundles, *, index=None, now=None,
                 seen[value] = record
 
     # Continuity: identity within an environment, symbol overall.
+    # One rebind proof covers at most one transition in the
+    # whole audit, across environments: replay refuses.
+    _used_rebind_proofs = set()
     continuity = {}
     for environment in sorted({r["environment"] for r in records
                                if isinstance(r["environment"], str)}):
@@ -969,7 +1027,17 @@ def audit_archive(bundles, *, index=None, now=None,
                             old_login_hmac=_prev["login_hmac"],
                             old_server_hmac=_prev["server_hmac"],
                             new_login_hmac=_r["login_hmac"],
-                            new_server_hmac=_r["server_hmac"]):
+                            new_server_hmac=_r["server_hmac"],
+                            symbol=_prev.get("symbol")
+                            if _prev.get("symbol")
+                            == _r.get("symbol") else None,
+                            old_bundle_hash=_prev["verdict"]
+                            .get("bundle_hash"),
+                            new_bundle_hash=_r["verdict"]
+                            .get("bundle_hash"),
+                            old_captured=_prev.get("captured"),
+                            new_captured=_r.get("captured"),
+                            used=_used_rebind_proofs):
                     _covered = False
                 _prev = _r
             if _covered:

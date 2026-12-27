@@ -45,11 +45,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from goldenswing.execution.terminal_evidence import (
+    identity_key_map)
 from goldenswing.execution.terminal_snapshot_runbook import (
     SCHEMA as VERDICT_SCHEMA, runbook, verify_bundle)
 
 MAX_INPUT_BYTES = 5_000_000
 _IDENTITY_ENV_RE = re.compile(r"^GS_[A-Z0-9_]*IDENTITY_KEY$")
+_PREV_IDENTITY_ENV_RE = re.compile(
+    r"^GS_[A-Z0-9_]*PREV_IDENTITY_KEY$")
 
 
 class InputRefused(Exception):
@@ -259,7 +263,14 @@ def main(argv=None) -> int:
                         choices=("demo", "contest", "real"))
     parser.add_argument("--require-live", action="store_true")
     parser.add_argument("--identity-key-env", default=None,
-                        help="GS_*_IDENTITY_KEY variable name")
+                        help="GS_*_IDENTITY_KEY variable name "
+                             "(active generation; a PREV name "
+                             "is refused)")
+    parser.add_argument("--prev-identity-key-env", default=None,
+                        help="GS_*_PREV_IDENTITY_KEY variable "
+                             "name (retired generation, "
+                             "verify-old only; default "
+                             "GS_TERMINAL_PREV_IDENTITY_KEY)")
     parser.add_argument("--out", default=None,
                         help="verdict JSON path (default stdout)")
     args = parser.parse_args(argv)
@@ -269,7 +280,8 @@ def main(argv=None) -> int:
             "bundle", "manifest", "receipt", "snapshot",
             "demo_bundle", "demo_manifest", "demo_receipt",
             "demo_proof_hash", "expected_environment",
-            "identity_key_env", "out") if getattr(args, name)]
+            "identity_key_env", "prev_identity_key_env",
+            "out") if getattr(args, name)]
         if args.require_live:
             combined.append("require_live")
         if combined:
@@ -280,8 +292,18 @@ def main(argv=None) -> int:
         return 0
     identity_env = args.identity_key_env \
         or "GS_TERMINAL_IDENTITY_KEY"
-    if not _IDENTITY_ENV_RE.match(identity_env):
+    prev_env = args.prev_identity_key_env \
+        or "GS_TERMINAL_PREV_IDENTITY_KEY"
+    if not _IDENTITY_ENV_RE.match(identity_env) \
+            or "PREV" in identity_env:
+        # A retired-key env name as the active key would
+        # verify an all-prev pair as current evidence.
         print("usage: identity_key_env_name_refused",
+              file=sys.stderr)
+        return 2
+    if not _PREV_IDENTITY_ENV_RE.match(prev_env) \
+            or prev_env == identity_env:
+        print("usage: prev_identity_key_env_name_refused",
               file=sys.stderr)
         return 2
     try:
@@ -297,9 +319,27 @@ def main(argv=None) -> int:
         return 2
 
     identity_key = os.environ.get(identity_env) or None
+    prev_key = os.environ.get(prev_env) or None
+    if prev_key and not identity_key:
+        print("usage: prev_identity_key_without_active_key",
+              file=sys.stderr)
+        return 2
+    if prev_key and prev_key == identity_key:
+        print("usage: prev_identity_key_equals_active_key",
+              file=sys.stderr)
+        return 2
+    identity_keys = None
+    if identity_key and prev_key:
+        try:
+            identity_keys = identity_key_map(
+                identity_key, prev_key)
+        except ValueError as exc:
+            print(f"usage: {exc}", file=sys.stderr)
+            return 2
     try:
         verdict = verify_bundle(
             bundle, identity_key=identity_key,
+            identity_keys=identity_keys,
             expected_environment=args.expected_environment,
             require_live=args.require_live,
             demo_bundle=demo_bundle,

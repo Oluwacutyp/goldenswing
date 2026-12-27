@@ -685,6 +685,7 @@ def monitor_continuity(bundles, *, index=None,
 
     # --- Identity drift, located by sequence. ---
     identity = {}
+    _used_rebind_proofs = set()
     for environment in sorted({r["environment"] for r in records
                                if isinstance(r["environment"], str)}):
         scoped = [r for r in records
@@ -731,7 +732,17 @@ def monitor_continuity(bundles, *, index=None,
                     old_login_hmac=_from.get("login_hmac"),
                     old_server_hmac=_from.get("server_hmac"),
                     new_login_hmac=_to.get("login_hmac"),
-                    new_server_hmac=_to.get("server_hmac")):
+                    new_server_hmac=_to.get("server_hmac"),
+                    symbol=_from.get("symbol")
+                    if _from.get("symbol")
+                    == _to.get("symbol") else None,
+                    old_bundle_hash=(_from.get("verdict") or {})
+                    .get("bundle_hash"),
+                    new_bundle_hash=(_to.get("verdict") or {})
+                    .get("bundle_hash"),
+                    old_captured=_from.get("captured"),
+                    new_captured=_to.get("captured"),
+                    used=_used_rebind_proofs):
                 warnings.append(
                     "identity_key_rotation_rebind_attested:"
                     f"{environment}:entry_"

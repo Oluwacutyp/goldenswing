@@ -140,6 +140,13 @@ def _fix_receipt_hmac(kept, key):
     return kept
 
 
+def _bundle_hash(bundle):
+    return _hash({
+        "manifest_hash": bundle["manifest"]["manifest_hash"],
+        "receipt_hash": bundle["receipt"]["receipt_hash"],
+        "snapshot_hash": bundle["receipt"]["snapshot_hash"]})
+
+
 def rotated_archive():
     demo = _fix_receipt_hmac(forged(NOW, 0, OLD), OLD)
     demo_new = _fix_receipt_hmac(
@@ -153,7 +160,8 @@ def rotated_archive():
         old_server_hmac=demo["manifest"]["terminal"]["server_hmac"],
         new_login_hmac=demo_new["manifest"]["account"]["login_hmac"],
         new_server_hmac=demo_new["manifest"]["terminal"]["server_hmac"],
-        old_bundle_hash="a" * 64, new_bundle_hash="b" * 64,
+        old_bundle_hash=_bundle_hash(demo),
+        new_bundle_hash=_bundle_hash(demo_new),
         rebound_at=NOW.isoformat())
     # Old demo -> new demo is a generation transition
     # within demo (rebind-covered); real binds to the
@@ -429,3 +437,142 @@ def test_prev_generation_captured_after_rebind_blocked():
         f.startswith("prev_generation_captured_after_rebind")
         for f in verdict["blocked_findings"])
     assert verdict["live_allowed"] is False
+
+
+def _proof_for(demo, demo_new, **over):
+    kw = dict(
+        old_key=OLD, new_key=NEW, environment="demo",
+        symbol="XAUUSD",
+        old_login_hmac=demo["manifest"]["account"]["login_hmac"],
+        old_server_hmac=demo["manifest"]["terminal"]["server_hmac"],
+        new_login_hmac=demo_new["manifest"]["account"]["login_hmac"],
+        new_server_hmac=demo_new["manifest"]["terminal"]["server_hmac"],
+        old_bundle_hash=_bundle_hash(demo),
+        new_bundle_hash=_bundle_hash(demo_new),
+        rebound_at=NOW.isoformat())
+    kw.update(over)
+    return make_key_rebind_proof(**kw)
+
+
+def test_rebind_proof_decorative_bundle_hashes_blocked():
+    bundles, _ = rotated_archive()
+    proof = _proof_for(bundles[0], bundles[1],
+                       old_bundle_hash="a" * 64,
+                       new_bundle_hash="b" * 64)
+    verdict = audit_archive(
+        bundles, now=NOW + timedelta(hours=3),
+        identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[proof])
+    assert verdict["status"] != "complete"
+    assert "identity_key_generation_changed_in_archive:demo" \
+        in verdict["blocked_findings"]
+
+
+def test_rebind_proof_rebound_at_outside_window_blocked():
+    bundles, _ = rotated_archive()
+    proof = _proof_for(
+        bundles[0], bundles[1],
+        rebound_at=(NOW - timedelta(hours=1)).isoformat())
+    verdict = audit_archive(
+        bundles, now=NOW + timedelta(hours=3),
+        identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[proof])
+    assert verdict["status"] != "complete"
+    assert "identity_key_generation_changed_in_archive:demo" \
+        in verdict["blocked_findings"]
+
+
+def test_rebind_proof_replay_second_transition_refused():
+    from goldenswing.execution.terminal_snapshot_archive import (
+        rebind_covers)
+    bundles, proof = rotated_archive()
+    kw = dict(
+        environment="demo",
+        old_key_id=bundles[0]["manifest"]["key_id"],
+        new_key_id=bundles[1]["manifest"]["key_id"],
+        old_login_hmac=bundles[0]["manifest"]["account"]["login_hmac"],
+        old_server_hmac=bundles[0]["manifest"]["terminal"]["server_hmac"],
+        new_login_hmac=bundles[1]["manifest"]["account"]["login_hmac"],
+        new_server_hmac=bundles[1]["manifest"]["terminal"]["server_hmac"],
+        symbol="XAUUSD",
+        old_bundle_hash=_bundle_hash(bundles[0]),
+        new_bundle_hash=_bundle_hash(bundles[1]),
+        old_captured=NOW,
+        new_captured=NOW + timedelta(hours=1))
+    used = set()
+    key_map = identity_key_map(NEW, OLD)
+    assert rebind_covers([proof], key_map, used=used, **kw)
+    # Same proof, and a byte-identical copy, refuse replay.
+    assert not rebind_covers([proof], key_map, used=used, **kw)
+    assert not rebind_covers(
+        [copy.deepcopy(proof)], key_map, used=used, **kw)
+    # Missing bundle binding fails closed, never decorative.
+    kw2 = dict(kw, old_bundle_hash=None)
+    assert not rebind_covers([proof], key_map, **kw2)
+
+
+def test_all_prev_generation_archive_blocked():
+    bundles, proof = rotated_archive()
+    verdict = audit_archive(
+        [bundles[0]], now=NOW + timedelta(hours=3),
+        identity_key=NEW,
+        identity_keys=identity_key_map(NEW, OLD),
+        rebind_proofs=[proof])
+    assert verdict["status"] == "blocked"
+    assert "archive_no_active_generation_bundle" \
+        in verdict["blocked_findings"]
+    assert "active_generation_capture_owed" in verdict["owed"]
+    assert verdict["live_allowed"] is False
+
+
+def test_runbook_cli_prev_env_as_active_refused(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    bundles, _ = rotated_archive()
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundles[0]))
+    script = Path(__file__).resolve().parents[1] / "scripts" / \
+        "terminal_snapshot_runbook.py"
+    env = dict(os.environ, GS_TERMINAL_IDENTITY_KEY=NEW,
+               GS_TERMINAL_PREV_IDENTITY_KEY=OLD)
+    # Retired env name as active key: usage refusal.
+    bad = subprocess.run(
+        [sys.executable, str(script), "--bundle",
+         str(bundle_path), "--identity-key-env",
+         "GS_TERMINAL_PREV_IDENTITY_KEY"],
+        capture_output=True, text=True, env=env)
+    assert bad.returncode == 2, bad.stdout + bad.stderr
+    # Active + prev map verifies the old-generation demo
+    # bundle post-rotation (historical, freshness blocks
+    # are fine; generation mismatch must not appear).
+    run = subprocess.run(
+        [sys.executable, str(script), "--bundle",
+         str(bundle_path), "--expected-environment", "demo"],
+        capture_output=True, text=True, env=env)
+    assert run.returncode in (0, 3), run.stderr
+    verdict = json.loads(run.stdout)
+    assert not any("generation_mismatch" in f
+                   for f in verdict["findings"]), verdict
+    assert verdict["live_allowed"] is False
+
+
+def test_archive_cli_swapped_key_envs_refused(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    script = Path(__file__).resolve().parents[1] / "scripts" / \
+        "terminal_snapshot_archive.py"
+    env = dict(os.environ, GS_TERMINAL_IDENTITY_KEY=NEW,
+               GS_TERMINAL_PREV_IDENTITY_KEY=OLD)
+    run = subprocess.run(
+        [sys.executable, str(script),
+         "--identity-key-env", "GS_TERMINAL_PREV_IDENTITY_KEY",
+         "--prev-identity-key-env", "GS_TERMINAL_IDENTITY_KEY",
+         "--archive-dir", str(tmp_path)],
+        capture_output=True, text=True, env=env)
+    assert run.returncode == 2, run.stdout + run.stderr
