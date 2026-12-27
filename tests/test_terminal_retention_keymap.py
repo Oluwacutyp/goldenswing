@@ -869,3 +869,171 @@ def test_rotation_suffix_grammar_and_primary_event():
         "entry_2:identity_key_generation_changed_"
         "in_archive:demo") == \
         "identity_key_rotation_unattested"
+
+
+def _single_gen_archive():
+    demo = _fix_receipt_hmac(forged(NOW, 0, NEW), NEW)
+    demo2 = _fix_receipt_hmac(
+        forged(NOW + timedelta(hours=1), 0, NEW), NEW)
+    real = _fix_receipt_hmac(
+        forged(NOW + timedelta(hours=2), 2, NEW), NEW)
+    return [demo, demo2, real]
+
+
+def _downgrade_v1(bundles):
+    for kept in bundles:
+        manifest = kept["manifest"]
+        _kb, _ = identity_key_bytes(NEW)
+        manifest["identity_binding_hmac"] = \
+            identity_binding_hmac(
+                _kb,
+                environment=manifest["account"]["environment"],
+                symbol=manifest["symbol"]["name"],
+                login_hmac=manifest["account"]["login_hmac"],
+                server_hmac=manifest["terminal"]["server_hmac"],
+                key_id=manifest["key_id"],
+                currency=manifest["account"]["currency"],
+                terminal_build=manifest["terminal"]["build"])
+        manifest["manifest_hash"] = _hash({
+            k: v for k, v in manifest.items()
+            if k != "manifest_hash"})
+        kept["receipt"]["manifest_hash"] = \
+            manifest["manifest_hash"]
+        kept["receipt"]["manifest_binding_hash"] = _hash({
+            "receipt_hash": kept["receipt"]["receipt_hash"],
+            "manifest_hash": manifest["manifest_hash"]})
+        _fix_receipt_hmac(kept, NEW)
+    return bundles
+
+
+def test_v1_archive_and_health_blocked_not_complete():
+    # Decision: per-bundle dual-accept owed, archive/health
+    # never complete on v1 (transplant-shaped) identity.
+    from goldenswing.execution.terminal_health import (
+        score_terminal_health)
+    bundles = _downgrade_v1(_single_gen_archive())
+    at = NOW + timedelta(hours=3)
+    verdict = audit_archive(
+        bundles, now=at, identity_key=NEW)
+    assert verdict["status"] == "blocked", verdict
+    assert "identity_binding_v1_not_actionable" in \
+        verdict["blocked_findings"]
+    assert "identity_binding_v1_source_capture_" \
+        "receipt_unbound" in verdict["owed"]
+    assert "identity_binding_rebind_owed" in verdict["owed"]
+    index = build_archive_index(
+        bundles, created_at=at, identity_key=NEW)
+    health = score_terminal_health(
+        bundles, index=index, now=at, identity_key=NEW)
+    assert health["status"] == "blocked", health
+    assert health["ok"] is False
+    assert health["live_allowed"] is False
+    # Control: v2 single-generation archive completes.
+    control = audit_archive(
+        _single_gen_archive(), now=at, identity_key=NEW)
+    assert control["status"] == "complete", control
+
+
+def test_legacy_unbound_archive_blocked_not_complete():
+    bundles = _single_gen_archive()
+    for kept in bundles:
+        manifest = kept["manifest"]
+        manifest.pop("identity_binding_hmac", None)
+        manifest["manifest_hash"] = _hash({
+            k: v for k, v in manifest.items()
+            if k != "manifest_hash"})
+        kept["receipt"]["manifest_hash"] = \
+            manifest["manifest_hash"]
+        kept["receipt"]["manifest_binding_hash"] = _hash({
+            "receipt_hash": kept["receipt"]["receipt_hash"],
+            "manifest_hash": manifest["manifest_hash"]})
+        _fix_receipt_hmac(kept, NEW)
+    verdict = audit_archive(
+        bundles, now=NOW + timedelta(hours=3),
+        identity_key=NEW)
+    assert verdict["status"] == "blocked", verdict
+    assert "identity_binding_unbound_legacy_" \
+        "not_actionable" in verdict["blocked_findings"]
+    assert verdict["live_allowed"] is False
+
+
+def test_cascade_watch_key_id_binding():
+    # Every cascade receipt binds its key generation;
+    # verify with no key owes by name, verify with the
+    # retired generation blocks by name, neither reads
+    # as tamper or complete.
+    from goldenswing.execution.terminal_evidence import (
+        identity_key_id)
+    from goldenswing.execution.terminal_health import (
+        score_terminal_health)
+    from goldenswing.execution.terminal_health_alert import (
+        evaluate_health_alert)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery import (
+            audit_health_alert_delivery)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch import (
+            verify_health_alert_delivery_watch,
+            watch_health_alert_delivery)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch_delivery import (
+            audit_health_alert_delivery_watch_delivery,
+            verify_health_alert_delivery_watch_delivery)
+    from goldenswing.execution.\
+        terminal_health_alert_delivery_watch_delivery_watch \
+        import (
+            verify_health_alert_delivery_watch_delivery_watch,
+            watch_health_alert_delivery_watch_delivery)
+    bundles = _single_gen_archive()
+    at = NOW + timedelta(hours=3)
+    index = build_archive_index(
+        bundles, created_at=at, identity_key=NEW)
+    health = score_terminal_health(
+        bundles, index=index, now=at, identity_key=NEW)
+    alert = evaluate_health_alert(
+        [health], bundles, index=index, now=at,
+        identity_key=NEW)
+    delivery = audit_health_alert_delivery(
+        alert, [health], bundles, index=index, now=at,
+        identity_key=NEW)
+    _kb, _ = identity_key_bytes(NEW)
+    expected_id = identity_key_id(_kb)
+    watch = watch_health_alert_delivery(
+        delivery, None, now=at, identity_key=NEW)
+    assert watch["identity_key_present"] is True
+    assert watch["identity_key_id"] == expected_id
+    ok = verify_health_alert_delivery_watch(
+        watch, delivery, None, now=at, identity_key=NEW)
+    assert ok["status"] == watch["status"], ok
+    owed = verify_health_alert_delivery_watch(
+        watch, delivery, None, now=at)
+    assert owed["status"] == "blocked", owed
+    assert "receipt_identity_key_owed" in \
+        owed["blocked_findings"]
+    assert not owed["inconsistent_findings"], owed
+    rotated = verify_health_alert_delivery_watch(
+        watch, delivery, None, now=at, identity_key=OLD)
+    assert rotated["status"] == "blocked", rotated
+    assert "receipt_identity_key_generation_mismatch" in \
+        rotated["blocked_findings"]
+    # Deeper cascade layers bind and verify the same way.
+    wd = audit_health_alert_delivery_watch_delivery(
+        watch, [], [], [], authorize=False, now=at,
+        identity_key=NEW)
+    assert wd["identity_key_id"] == expected_id, wd
+    wd_rot = verify_health_alert_delivery_watch_delivery(
+        wd, watch, [], [], [], authorize=False, now=at,
+        identity_key=OLD)
+    assert wd_rot["status"] == "blocked", wd_rot
+    assert "receipt_identity_key_generation_mismatch" in \
+        wd_rot["blocked_findings"]
+    wdw = watch_health_alert_delivery_watch_delivery(
+        wd, None, now=at, identity_key=NEW)
+    assert wdw["identity_key_id"] == expected_id, wdw
+    wdw_owed = \
+        verify_health_alert_delivery_watch_delivery_watch(
+            wdw, wd, None, now=at)
+    assert wdw_owed["status"] == "blocked", wdw_owed
+    assert "receipt_identity_key_owed" in \
+        wdw_owed["blocked_findings"]
+    assert watch["live_allowed"] is False

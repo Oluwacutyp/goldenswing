@@ -174,6 +174,12 @@ ROTATION_FINDING_CLASSES = (
      "archive_identity_key_required"),
     ("receipt_identity_key_owed",
      "receipt_identity_key_owed"),
+    ("receipt_identity_key_generation_mismatch",
+     "receipt_identity_key_generation_mismatch"),
+    ("receipt_identity_key_binding_incoherent",
+     "receipt_identity_key_binding_incoherent"),
+    ("watch_receipt_identity_key_binding_incoherent",
+     "receipt_identity_key_binding_incoherent"),
     ("demo_proof_key_generation_mismatch",
      "demo_proof_key_generation_mismatch"),
     ("demo_proof_unbound",
@@ -194,6 +200,7 @@ _ROTATION_SUFFIX = re.compile(
     r"entry_\d{1,6}(?:->entry_\d{1,6})?))*$")
 _ROTATION_WRAPPERS = (
     "alert_verify:", "current_verify:", "archive:",
+    "current:", "previous:",
     "health:", "continuity:", "receipt_authentic_but_blocked:",
     "receipt_authentic_but_inconsistent:")
 _ENTRY_WRAPPER = re.compile(r"^entry_\d{1,6}:")

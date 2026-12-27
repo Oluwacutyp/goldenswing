@@ -150,6 +150,8 @@ from goldenswing.execution.terminal_health_alert_delivery_watch_delivery_watch_d
 from goldenswing.execution.terminal_health_alert_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery import (
     SCHEMA as WATCH_DELIVERY_WATCH_DELIVERY_WATCH_DELIVERY_WATCH_DELIVERY_WATCH_DELIVERY_WATCH_DELIVERY_WATCH_DELIVERY_WATCH_DELIVERY_WATCH_DELIVERY_WATCH_DELIVERY_WATCH_DELIVERY_WATCH_DELIVERY_WATCH_DELIVERY_SCHEMA,
     normalize_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_watch_delivery_policy)
+from goldenswing.execution.terminal_health_alert_delivery import (
+    rotation_finding_class)
 from goldenswing.execution.terminal_snapshot_archive import (
     _scan_index)
 
@@ -198,7 +200,7 @@ _POLICY_RANGES = {
 }
 _RECEIPT_KEYS = {
     "schema", "status", "ok", "audited_at", "policy",
-    "identity_key_present", "watch", "dedupe_key",
+    "identity_key_present", "identity_key_id", "watch", "dedupe_key",
     "delivery", "acknowledgement", "reasons", "findings",
     "inconsistent_findings", "blocked_findings", "warnings",
     "owed", "deleted", "sent", "external_send", "execution",
@@ -226,7 +228,7 @@ _ACK_KEYS = {
     "condition_fixed", "ack_is_not_fixed"}
 _WATCH_RECEIPT_KEYS = {
     "schema", "status", "ok", "watched_at", "policy",
-    "identity_key_present", "current", "previous",
+    "identity_key_present", "identity_key_id", "current", "previous",
     "comparable", "events", "primary_event", "metrics",
     "escalation", "reasons", "findings",
     "inconsistent_findings", "blocked_findings", "warnings",
@@ -292,6 +294,29 @@ def _iso(moment):
 
 def _is_digest(value) -> bool:
     return isinstance(value, str) and bool(_HEX64.match(value))
+
+_KEY_ID = re.compile(r"^gsik1-[0-9a-f]{16}$")
+
+
+def _identity_key_id(identity_key):
+    """Generation label for a >=32-byte key, else None.
+
+    Same gsik1 scheme as terminal evidence; the key value
+    itself is never bound, only its generation.
+    """
+    if not isinstance(identity_key, str):
+        return None
+    raw = identity_key.encode("utf-8")
+    if len(raw) < 32:
+        return None
+    digest = hashlib.sha256(
+        b"gs-identity-key-id-v1:" + raw).hexdigest()
+    return f"gsik1-{digest[:16]}"
+
+
+def _key_id_shape_ok(value):
+    return value is None or (isinstance(value, str)
+                             and bool(_KEY_ID.match(value)))
 
 
 def _is_count(value) -> bool:
@@ -452,6 +477,9 @@ def _sanitize_finding(item):
         return None
     if item in _KNOWN_FINDINGS:
         return item
+    _rotation = rotation_finding_class(item)
+    if _rotation is not None:
+        return _rotation
     if item.startswith(("nonfinite_value:", "secret_shaped_key:",
                         "raw_identity_in_", "non_string_key:")):
         return "scan_finding"
@@ -566,6 +594,12 @@ def _receipt_summary(label, receipt, now):
                       bool):
         inconsistent.append(
             f"{label}_receipt_identity_key_present_not_bool")
+    if not _key_id_shape_ok(receipt.get("identity_key_id")) \
+            or (receipt.get("identity_key_present") is True) \
+            != (receipt.get("identity_key_id") is not None):
+        inconsistent.append(
+            f"{label}:receipt_identity_key_"
+            "binding_incoherent")
     dedupe = receipt.get("dedupe_key")
     if dedupe is not None and not _is_digest(dedupe):
         inconsistent.append(
@@ -1284,6 +1318,7 @@ def watch_health_alert_delivery_watch_delivery_watch_delivery_watch_delivery_wat
         "watched_at": _iso(now),
         "policy": policy,
         "identity_key_present": isinstance(identity_key, str) and len(identity_key.encode()) >= 32,
+        "identity_key_id": _identity_key_id(identity_key),
         "current": current,
         "previous": previous,
         "comparable": comparable,
@@ -1358,6 +1393,11 @@ def verify_health_alert_delivery_watch_delivery_watch_delivery_watch_delivery_wa
     inconsistent += _collapse_scan(scan, "receipt")
     if set(receipt) != _WATCH_RECEIPT_KEYS:
         inconsistent.append("receipt_keys_mismatch")
+    if not _key_id_shape_ok(receipt.get("identity_key_id")) \
+            or (receipt.get("identity_key_present") is True) \
+            != (receipt.get("identity_key_id") is not None):
+        inconsistent.append(
+            "receipt_identity_key_binding_incoherent")
     if receipt.get("schema") != SCHEMA:
         inconsistent.append("receipt_schema_mismatch")
     if receipt.get("status") not in STATUSES:
@@ -1438,6 +1478,28 @@ def verify_health_alert_delivery_watch_delivery_watch_delivery_watch_delivery_wa
     if recomputed is not None:
         for key in sorted(_WATCH_RECEIPT_KEYS - {"watch_hash"}):
             if receipt.get(key) != recomputed[key]:
+                if key == "identity_key_present" \
+                        and receipt.get(key) is True \
+                        and recomputed[key] is False:
+                    # Missing/short env key at verify is
+                    # owed by name, never receipt tampering.
+                    blocked.append("receipt_identity_key_owed")
+                    continue
+                if key == "identity_key_id" \
+                        and receipt.get(key) is not None \
+                        and recomputed[key] is None:
+                    blocked.append("receipt_identity_key_owed")
+                    continue
+                if key == "identity_key_id" \
+                        and receipt.get(key) is not None \
+                        and recomputed[key] is not None:
+                    # Bound generation differs from the
+                    # verify key: rotation, named blocked,
+                    # never silently complete/tamper.
+                    blocked.append(
+                        "receipt_identity_key_"
+                        "generation_mismatch")
+                    continue
                 inconsistent.append(f"receipt_{key}_mismatch")
         for event in ("recovered", "no_change", "baseline"):
             if event in events \

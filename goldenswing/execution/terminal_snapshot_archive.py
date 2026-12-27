@@ -860,6 +860,29 @@ def audit_archive(bundles, *, index=None, now=None,
             or r.get("key_id") for r in records):
         blocked.append("archive_identity_key_required")
         owed.append("identity_key_owed")
+    # v1/legacy binding decision (fail-closed at archive):
+    # per-bundle verify dual-accepts v1/unbound identity as
+    # owed for historical verification, but an archive --
+    # and therefore continuity/health/alert above it --
+    # never completes on transplant-shaped identity that
+    # does not bind source/capture/receipt. Retention
+    # already blocked prune on these shapes; archive now
+    # names the same consequence so status/ok consumers
+    # cannot launder owed-only identity into complete.
+    if any(isinstance(r.get("manifest"), dict)
+           and r["manifest"].get("identity_binding_hmac")
+           is None
+           and (r.get("login_hmac") or r.get("key_id"))
+           for r in records):
+        blocked.append(
+            "identity_binding_unbound_legacy_not_actionable")
+        owed.append("identity_binding_rebind_owed")
+    if any("identity_binding_v1_"
+           "source_capture_receipt_unbound"
+           in (r.get("verdict", {}).get("owed") or [])
+           for r in records):
+        blocked.append("identity_binding_v1_not_actionable")
+        owed.append("identity_binding_rebind_owed")
     # All-prev-generation archive never completes: labelled
     # bundles exist but none carries the active generation,
     # so the archive proves only retired-key history (even

@@ -293,7 +293,8 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
            and (r.get("login_hmac") or r.get("key_id"))
            for r in records):
         # Legacy unbound identity is transplant-shaped:
-        # archive may audit owed, prune never actionable.
+        # archive blocks by the same name; prune never
+        # actionable (defense in depth).
         blocked.append(
             "identity_binding_unbound_legacy_not_actionable")
         owed.append("identity_binding_rebind_owed")
@@ -302,7 +303,8 @@ def plan_retention(bundles, *, index=None, now=None, policy=None,
            in (r.get("verdict", {}).get("owed") or [])
            for r in records):
         # v1 binding does not bind source/capture/receipt:
-        # dual-accept for audit, prune never actionable.
+        # archive blocks by the same name; prune never
+        # actionable (defense in depth).
         blocked.append(
             "identity_binding_v1_not_actionable")
         owed.append("identity_binding_rebind_owed")
