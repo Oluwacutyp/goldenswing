@@ -273,7 +273,9 @@ def score_terminal_health(bundles, *, index=None,
                           now=None, policy=None,
                           identity_key=None, identity_keys=None,
                           rebind_proofs=None, bundle_paths=None,
-                          before_bundle_paths=None) -> dict:
+                          before_bundle_paths=None,
+                       expected_index_hash=None,
+                       index_anchor=None) -> dict:
     """Grade terminal evidence health at one instant.
 
     Read-only, send-free.  Continuity and archive verdicts are
@@ -307,7 +309,9 @@ def score_terminal_health(bundles, *, index=None,
         identity_keys=identity_keys,
         rebind_proofs=rebind_proofs,
         bundle_paths=bundle_paths,
-        before_bundle_paths=before_bundle_paths)
+        before_bundle_paths=before_bundle_paths,
+        expected_index_hash=expected_index_hash,
+        index_anchor=index_anchor)
     archive = audit_archive(
         bundles if isinstance(bundles, (list, tuple)) else [],
         index=index, now=now, identity_key=identity_key,
@@ -318,7 +322,9 @@ def score_terminal_health(bundles, *, index=None,
         require_live_demo=policy["require_live_demo"],
         allow_demo_identity_change=policy[
             "allow_demo_identity_change"],
-        bundle_paths=bundle_paths)
+        bundle_paths=bundle_paths,
+        expected_index_hash=expected_index_hash,
+        index_anchor=index_anchor)
     inconsistent += continuity["inconsistent_findings"]
     blocked += continuity["blocked_findings"]
     warnings = list(continuity["warnings"])
@@ -863,7 +869,9 @@ def verify_terminal_health(receipt, bundles, *, index=None,
                            now=None, policy=None,
                            identity_key=None, identity_keys=None,
                           rebind_proofs=None, bundle_paths=None,
-                           before_bundle_paths=None) -> dict:
+                           before_bundle_paths=None,
+                       expected_index_hash=None,
+                       index_anchor=None) -> dict:
     """Recompute a health receipt; compare exact, never upgrade.
 
     Recomputation happens at the receipt's own ``scored_at``
@@ -965,7 +973,9 @@ def verify_terminal_health(receipt, bundles, *, index=None,
                 identity_keys=identity_keys,
                 rebind_proofs=rebind_proofs,
                 bundle_paths=bundle_paths,
-                before_bundle_paths=before_bundle_paths)
+                before_bundle_paths=before_bundle_paths,
+        expected_index_hash=expected_index_hash,
+        index_anchor=index_anchor)
         except (ValueError, OverflowError, RecursionError,
                 MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid:{exc}")

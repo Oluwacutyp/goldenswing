@@ -599,7 +599,9 @@ def audit_health_alert_delivery(
         now=None, policy=None, alert_policy=None,
         health_policy=None, identity_key=None, identity_keys=None,
                           rebind_proofs=None, bundle_paths=None,
-                          before_bundle_paths=None) -> dict:
+                          before_bundle_paths=None,
+                       expected_index_hash=None,
+                       index_anchor=None) -> dict:
     """Audit declared delivery/ack against the recomputed decision.
 
     ``alert_acknowledgements`` are the acks the *decision* was
@@ -641,7 +643,9 @@ def audit_health_alert_delivery(
         identity_key=identity_key,
         identity_keys=identity_keys,
         rebind_proofs=rebind_proofs, bundle_paths=bundle_paths,
-        before_bundle_paths=before_bundle_paths)
+        before_bundle_paths=before_bundle_paths,
+        expected_index_hash=expected_index_hash,
+        index_anchor=index_anchor)
     if not isinstance(alert_receipt, dict):
         inconsistent.append("alert_receipt_not_object")
         alert_receipt = {}
@@ -1021,7 +1025,9 @@ def verify_health_alert_delivery(
         now=None, policy=None, alert_policy=None,
         health_policy=None, identity_key=None, identity_keys=None,
                           rebind_proofs=None, bundle_paths=None,
-                          before_bundle_paths=None) -> dict:
+                          before_bundle_paths=None,
+                       expected_index_hash=None,
+                       index_anchor=None) -> dict:
     """Recompute a delivery audit; compare exact, never soften.
 
     Recomputation happens at the receipt's own ``audited_at``
@@ -1134,7 +1140,9 @@ def verify_health_alert_delivery(
                 identity_keys=identity_keys,
                 rebind_proofs=rebind_proofs,
                 bundle_paths=bundle_paths,
-                before_bundle_paths=before_bundle_paths)
+                before_bundle_paths=before_bundle_paths,
+        expected_index_hash=expected_index_hash,
+        index_anchor=index_anchor)
         except (ValueError, OverflowError, RecursionError, MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid")
     blocked: list[str] = []

@@ -79,6 +79,24 @@ from goldenswing.execution.terminal_snapshot_runbook import (
 
 SCHEMA = "goldenswing-terminal-snapshot-archive-audit/1"
 INDEX_SCHEMA = "goldenswing-terminal-snapshot-archive-index/1"
+ANCHOR_SCHEMA = "goldenswing-terminal-index-anchor/1"
+ANCHOR_SOURCES = {"operator_record", "git",
+                  "timestamp_service", "email", "chat",
+                  "other_external"}
+_ANCHOR_KEYS = {
+    "schema", "index_hash", "head_entry_hash",
+    "entry_count", "index_created_at", "anchored_at",
+    "anchor_source", "honesty_bound", "anchor_hash",
+    "live_allowed", "promotion_authorized", "sent",
+    "external_send", "deleted"}
+_ANCHOR_HONESTY = (
+    "Anchor record binds index_hash/head/entry_count/"
+    "index_created_at for recording somewhere the "
+    "archive writer cannot rewrite. The record itself "
+    "is unkeyed and proves nothing about where it was "
+    "kept; externality is operator-asserted when the "
+    "record or its index_hash is presented from that "
+    "external place. Capture authenticity unproven.")
 MAX_ARCHIVE_BUNDLES = 1000
 MAX_DEMO_AGE_SECONDS = 7 * 86400
 MAX_POLICY_SECONDS = 158112000  # 5 leap years; bounds never overflow
@@ -1048,6 +1066,163 @@ def verified_index_entries(index, *, now=None):
     return entries
 
 
+def build_index_anchor(index, *, anchored_at=None,
+                       anchor_source="operator_record",
+                       now=None) -> dict:
+    """Anchor record for recording an index externally.
+
+    The record binds index_hash/head/entry_count/
+    index_created_at so the operator can publish or file
+    it somewhere the archive writer cannot rewrite (git,
+    timestamp service, email, chat, operator record).
+    Minting refuses an unverifiable index, an unknown
+    source, and an anchored_at before the index existed
+    or in the future. The record is unkeyed: kept beside
+    the archive it proves nothing; presented from the
+    external place it makes omission/backdating of the
+    anchored prefix detectable.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    anchored_at = anchored_at or now
+    if anchored_at.tzinfo is None:
+        raise ValueError("anchored_at must be timezone-aware")
+    if anchor_source not in ANCHOR_SOURCES:
+        raise ValueError("anchor_source_outside_closed_vocab")
+    entries = verified_index_entries(index, now=now)
+    created = _parse_time(index.get("created_at"))
+    if created is None or anchored_at < created:
+        raise ValueError("anchor_before_index_created")
+    if (anchored_at - now).total_seconds() > 60:
+        raise ValueError("anchor_in_future")
+    if not entries:
+        raise ValueError("anchor_empty_index_refused")
+    anchor = {
+        "schema": ANCHOR_SCHEMA,
+        "index_hash": index["index_hash"],
+        "head_entry_hash": index["head_entry_hash"],
+        "entry_count": index["entry_count"],
+        "index_created_at": index["created_at"],
+        "anchored_at": _iso(anchored_at),
+        "anchor_source": anchor_source,
+        "honesty_bound": _ANCHOR_HONESTY,
+        "live_allowed": False,
+        "promotion_authorized": False,
+        "sent": False,
+        "external_send": False,
+        "deleted": False,
+    }
+    anchor["anchor_hash"] = _hash(anchor)
+    return anchor
+
+
+def verify_index_anchor(index, anchor, *, now=None) -> dict:
+    """Judge an anchor record against a presented index.
+
+    ``scope`` is ``exact`` (presented index is the
+    anchored index), ``prefix`` (presented index grew
+    append-only past the anchored head; omission inside
+    the anchored prefix is detectable, entries after it
+    are unanchored), or ``none`` with named findings.
+    Externality of storage is operator-asserted by
+    presentation, never proven here.
+    """
+    now = now or datetime.now(timezone.utc)
+    result = {"anchored": False, "declared_match": False,
+              "externality": "declared_not_proven",
+              "scope": "none",
+              "anchored_entry_count": None,
+              "anchored_through_sequence": None,
+              "anchor_source": None, "anchored_at": None,
+              "findings": []}
+    findings = result["findings"]
+    if not isinstance(anchor, dict):
+        findings.append("index_anchor_not_object")
+        return result
+    scan: list[str] = []
+    _scan_index(anchor, "anchor", 0, [0], scan)
+    findings += [f.replace("index", "anchor", 1)
+                 for f in scan]
+    if set(anchor) != _ANCHOR_KEYS:
+        findings.append("index_anchor_keys_mismatch")
+    if anchor.get("schema") != ANCHOR_SCHEMA:
+        findings.append("index_anchor_schema_mismatch")
+    if anchor.get("honesty_bound") != _ANCHOR_HONESTY:
+        findings.append("index_anchor_honesty_bound_mismatch")
+    for flag in _FALSE_FLAGS:
+        if anchor.get(flag) is not False:
+            findings.append(f"index_anchor_{flag}_claimed")
+    body = {k: v for k, v in anchor.items()
+            if k != "anchor_hash"}
+    if not isinstance(anchor.get("anchor_hash"), str) \
+            or not _HEX64.match(anchor["anchor_hash"]) \
+            or anchor["anchor_hash"] != _safe_hash(body):
+        findings.append("index_anchor_hash_mismatch")
+    for field in ("index_hash", "head_entry_hash"):
+        if not isinstance(anchor.get(field), str) \
+                or not _HEX64.match(anchor[field]):
+            findings.append(f"index_anchor_{field}_malformed")
+    count = anchor.get("entry_count")
+    if isinstance(count, bool) or not isinstance(count, int) \
+            or not 1 <= count <= MAX_ARCHIVE_BUNDLES:
+        findings.append("index_anchor_entry_count_malformed")
+        count = None
+    if anchor.get("anchor_source") not in ANCHOR_SOURCES:
+        findings.append(
+            "index_anchor_source_outside_closed_vocab")
+    anchored_at = _parse_time(anchor.get("anchored_at"))
+    index_created = _parse_time(anchor.get("index_created_at"))
+    if anchored_at is None:
+        findings.append("index_anchor_anchored_at_invalid")
+    elif (anchored_at - now).total_seconds() > 60:
+        findings.append("index_anchor_in_future")
+    if index_created is None:
+        findings.append("index_anchor_index_created_at_invalid")
+    elif anchored_at is not None \
+            and anchored_at < index_created:
+        findings.append("index_anchor_before_index_created")
+    if findings:
+        result["findings"] = sorted(set(findings))
+        return result
+    try:
+        entries = verified_index_entries(index, now=now)
+    except (ValueError, TypeError):
+        findings.append("index_anchor_index_unverifiable")
+        result["findings"] = sorted(set(findings))
+        return result
+    exact = index.get("index_hash") == anchor["index_hash"] \
+        and index.get("head_entry_hash") \
+        == anchor["head_entry_hash"] \
+        and index.get("entry_count") == count \
+        and index.get("created_at") \
+        == anchor["index_created_at"]
+    prefix = len(entries) >= count \
+        and entries[count - 1]["entry_hash"] \
+        == anchor["head_entry_hash"]
+    if not exact and not prefix:
+        findings.append("index_anchor_mismatch")
+        result["findings"] = sorted(set(findings))
+        return result
+    last_anchored = _parse_time(
+        entries[count - 1].get("captured_at"))
+    if last_anchored is not None \
+            and anchored_at < last_anchored:
+        findings.append("index_anchor_before_last_capture")
+        result["findings"] = sorted(set(findings))
+        return result
+    result.update({
+        "declared_match": True,
+        "scope": "exact" if exact else "prefix",
+        "anchored_entry_count": count,
+        "anchored_through_sequence": count - 1,
+        "anchor_source": anchor["anchor_source"],
+        "anchored_at": anchor["anchored_at"],
+        "findings": [],
+    })
+    return result
+
+
 def _adjacency_consumer_check(proof, index, *, now):
     """None if the /2 proof's signed adjacency holds in
     ``index``; else the named refusal. The consumer
@@ -1245,7 +1420,9 @@ def audit_archive(bundles, *, index=None, now=None,
                   require_snapshot_recompute=False,
                   bundle_paths=None,
                   max_demo_age_seconds=MAX_DEMO_AGE_SECONDS,
-                  allow_demo_identity_change=False) -> dict:
+                  allow_demo_identity_change=False,
+                  expected_index_hash=None,
+                  index_anchor=None) -> dict:
     """Audit a kept archive of terminal snapshot bundles.
 
     Read-only.  ``max_gap_seconds`` / ``max_retention_seconds``
@@ -1709,17 +1886,94 @@ def audit_archive(bundles, *, index=None, now=None,
         _audit_index(index, records, now)
     inconsistent += index_inconsistent
     blocked += index_blocked
+    # External anchor: operator presents either the
+    # externally recorded index_hash or the anchor record
+    # retrieved from that external place. Externality is
+    # operator-asserted (a hash computed from the presented
+    # index and handed back is indistinguishable -- same
+    # bound as every expected-hash check); what the audit
+    # proves is exact/prefix agreement, and only then is
+    # the anchor owed discharged. A mismatch blocks by
+    # name; it never silently degrades to unanchored.
+    anchor_verdict = {"anchored": False,
+                      "declared_match": False,
+                      "externality": "none", "scope": "none",
+                      "anchored_entry_count": None,
+                      "anchored_through_sequence": None,
+                      "anchor_source": None,
+                      "anchored_at": None, "findings": []}
+    if expected_index_hash is not None \
+            or index_anchor is not None:
+        if index is None:
+            blocked.append("index_anchor_without_index")
+        elif expected_index_hash is not None and (
+                not isinstance(expected_index_hash, str)
+                or not _HEX64.match(expected_index_hash)):
+            blocked.append("index_anchor_malformed")
+        elif index_anchor is not None:
+            anchor_verdict = verify_index_anchor(
+                index, index_anchor, now=now)
+            if expected_index_hash is not None and (
+                    not isinstance(index_anchor, dict)
+                    or index_anchor.get("index_hash")
+                    != expected_index_hash):
+                blocked.append("index_anchor_disagreement")
+                anchor_verdict = dict(
+                    anchor_verdict, declared_match=False,
+                    scope="none")
+            elif not anchor_verdict["declared_match"]:
+                blocked += anchor_verdict["findings"] or [
+                    "index_anchor_mismatch"]
+        elif index_summary.get("index_hash") \
+                != expected_index_hash:
+            blocked.append("index_anchor_mismatch")
+        elif index_inconsistent:
+            blocked.append("index_anchor_index_inconsistent")
+        else:
+            anchor_verdict = {
+                "anchored": False, "declared_match": True,
+                "externality": "declared_not_proven",
+                "scope": "exact",
+                "anchored_entry_count":
+                    index_summary.get("entry_count"),
+                "anchored_through_sequence": (
+                    index_summary["entry_count"] - 1
+                    if index_summary.get("entry_count")
+                    else None),
+                "anchor_source": "operator_record",
+                "anchored_at": None, "findings": []}
+        if anchor_verdict["declared_match"] \
+                and index_inconsistent:
+            # Anchor agreement with an index that disagrees
+            # with the bundles anchors nothing usable.
+            blocked.append("index_anchor_index_inconsistent")
+            anchor_verdict = dict(anchor_verdict,
+                                  declared_match=False,
+                                  scope="none")
     if index is None:
         if require_index:
             blocked.append("archive_index_required_missing")
         else:
             owed.append("archive_index_owed")
+    elif anchor_verdict["declared_match"]:
+        # Declared match is progress, not proof: the
+        # presenter could have computed the hash from a
+        # forged index. Owed becomes provenance, health
+        # stays degraded, anchored stays False until a
+        # verifiable external proof exists.
+        notes.append(
+            "index_anchor_declared_match_externality_"
+            "not_proven:" + anchor_verdict["scope"])
+        owed.append("external_anchor_provenance_owed")
+        if anchor_verdict["scope"] == "prefix":
+            owed.append(
+                "external_index_anchor_refresh_owed")
     else:
-        # No-anchor bound: created_at is self-declared (see
-        # honesty_bound); anchoring the head hash externally
-        # is owed before the index date itself is evidence.
         owed.append("external_index_anchor_owed")
         notes.append("index_created_at_self_declared_no_anchor")
+    if anchor_verdict["declared_match"]:
+        owed = [item for item in owed
+                if item != "external_index_anchor_owed"]
 
     inconsistent = sorted(set(inconsistent))
     blocked = sorted(set(blocked))
@@ -1813,13 +2067,45 @@ def audit_archive(bundles, *, index=None, now=None,
                 if not allow_demo_identity_change
                 else "symbol+declared_identity_change"),
         },
-        "index_anchor": {
-            "anchored": False,
-            "bound": "index created_at is self-declared; "
-                     "without an external anchor a re-hashed "
-                     "index can backdate it to any time "
-                     "at/after the last capture",
-        },
+        "index_anchor": (
+            {
+                "anchored": False,
+                "bound": "index created_at is self-declared; "
+                         "without an external anchor a "
+                         "re-hashed index can backdate it to "
+                         "any time at/after the last capture",
+            } if expected_index_hash is None
+            and index_anchor is None else {
+                "anchored": False,
+                "declared_match":
+                    anchor_verdict["declared_match"],
+                "externality": anchor_verdict["externality"],
+                "scope": anchor_verdict["scope"],
+                "anchored_entry_count":
+                    anchor_verdict["anchored_entry_count"],
+                "anchored_through_sequence":
+                    anchor_verdict[
+                        "anchored_through_sequence"],
+                "tail_unanchored_count": (
+                    index_summary["entry_count"]
+                    - anchor_verdict["anchored_entry_count"]
+                    if anchor_verdict["declared_match"]
+                    and index_summary.get("entry_count")
+                    is not None else None),
+                "anchor_source":
+                    anchor_verdict["anchor_source"],
+                "anchored_at": anchor_verdict["anchored_at"],
+                "expected_index_hash": expected_index_hash,
+                "actual_index_hash":
+                    index_summary.get("index_hash"),
+                "bound": "declared match proves the "
+                         "presented index equals a hash/"
+                         "record the caller supplied; it "
+                         "does not prove external keeping. "
+                         "created_at remains self-declared; "
+                         "anchored stays false until "
+                         "verifiable external proof",
+            }),
         "continuity": continuity,
         "symbols": symbols,
         "index": index_summary,

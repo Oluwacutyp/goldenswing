@@ -420,6 +420,14 @@ def _add_common(parser):
                         default=[], metavar="PATH",
                         help="dual-signed key rebind proof JSON "
                              "(repeatable)")
+    parser.add_argument("--expected-index-hash", default=None,
+                        help="externally recorded current "
+                             "index_hash (declared match, "
+                             "externality not proven)")
+    parser.add_argument("--index-anchor", default=None,
+                        metavar="PATH",
+                        help="anchor record JSON retrieved "
+                             "from external keeping")
     parser.add_argument("--out", default=None,
                         help="output JSON path (default stdout)")
 
@@ -497,14 +505,16 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
     excluded = {Path(p).resolve() for p in (
-        args.index, args.plan, args.audit_receipt,
+        args.index, args.index_anchor, args.plan,
+        args.audit_receipt,
         args.before_index, args.audit_index, args.out,
         getattr(args, "receipt", None),
         *args.rebind_proof) if p}
     try:
         _refuse_out_over_input(
             args,
-            [args.index, args.plan, args.audit_receipt,
+            [args.index, args.index_anchor, args.plan,
+        args.audit_receipt,
              args.before_index, args.audit_index,
              getattr(args, "receipt", None)]
             + list(args.rebind_proof or [])
@@ -551,7 +561,10 @@ def main(argv=None) -> int:
         identity_keys=identity_keys,
         rebind_proofs=rebind_proofs,
         bundle_paths=current_labels,
-        before_bundle_paths=before_labels)
+        before_bundle_paths=before_labels,
+        expected_index_hash=args.expected_index_hash,
+        index_anchor=_read_optional(
+            args.index_anchor, "index_anchor"))
     try:
         if args.mode == "monitor":
             result = monitor_continuity(current, **common)

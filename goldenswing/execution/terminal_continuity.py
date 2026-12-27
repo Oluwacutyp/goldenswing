@@ -351,7 +351,9 @@ def monitor_continuity(bundles, *, index=None,
                        audit_index=None, now=None, policy=None,
                        identity_key=None, identity_keys=None,
                        rebind_proofs=None, bundle_paths=None,
-                       before_bundle_paths=None) -> dict:
+                       before_bundle_paths=None,
+                       expected_index_hash=None,
+                       index_anchor=None) -> dict:
     """Monitor capture continuity over archive + retention chain.
 
     Read-only, send-free.  ``index`` is the current archive
@@ -438,7 +440,9 @@ def monitor_continuity(bundles, *, index=None,
         require_live_demo=policy["require_live_demo"],
         allow_demo_identity_change=policy[
             "allow_demo_identity_change"],
-        bundle_paths=bundle_paths)
+        bundle_paths=bundle_paths,
+        expected_index_hash=expected_index_hash,
+        index_anchor=index_anchor)
     for finding in archive["inconsistent_findings"]:
         inconsistent.append(f"archive:{finding}")
     for finding in archive["blocked_findings"]:
@@ -449,6 +453,13 @@ def monitor_continuity(bundles, *, index=None,
         if item != "archive_index_owed" \
                 or not policy["require_index"]:
             owed.append(item)
+    if (archive.get("index_anchor") or {}).get(
+            "declared_match"):
+        # Adjacency gate owed the anchor; the archive
+        # audit just judged it exact/prefix -- discharged,
+        # not re-owed by the gate that ran before it.
+        owed = [item for item in owed
+                if item != "external_index_anchor_owed"]
     if index is None and policy["require_index"]:
         owed.append("archive_index_owed")
         alert("critical", "archive_index_missing")
@@ -1116,7 +1127,9 @@ def verify_continuity(receipt, bundles, *, index=None,
                       audit_index=None, now=None, policy=None,
                       identity_key=None, identity_keys=None,
                       rebind_proofs=None, bundle_paths=None,
-                      before_bundle_paths=None) -> dict:
+                      before_bundle_paths=None,
+                       expected_index_hash=None,
+                       index_anchor=None) -> dict:
     """Recompute a continuity receipt; compare exact, never upgrade.
 
     Recomputation happens at the receipt's own ``monitored_at``
@@ -1201,7 +1214,9 @@ def verify_continuity(receipt, bundles, *, index=None,
                 identity_keys=identity_keys,
                 rebind_proofs=rebind_proofs,
                 bundle_paths=bundle_paths,
-                before_bundle_paths=before_bundle_paths)
+                before_bundle_paths=before_bundle_paths,
+        expected_index_hash=expected_index_hash,
+        index_anchor=index_anchor)
         except (ValueError, OverflowError, RecursionError,
                 MemoryError) as exc:
             inconsistent.append(f"receipt_policy_invalid:{exc}")

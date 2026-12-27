@@ -235,3 +235,22 @@ bundles. The verdict states this (`index_anchor.anchored:
 false`), names `index_created_at_self_declared_no_anchor`, and
 owes `external_index_anchor_owed` whenever an index is
 audited; the date itself is not evidence until anchored.
+Anchor tooling: `scripts/terminal_index_anchor.py mint
+--index <index> --anchor-source git|timestamp_service|email|
+chat|operator_record|other_external --out <anchor.json>`
+mints a closed-schema record binding `index_hash`/head/
+entry_count/`index_created_at` (unverifiable index, unknown
+source, anchored-at before creation or future refuse) for
+recording externally; `verify` judges it against a presented
+index. Audit/continuity/health/alert accept
+`--expected-index-hash` and/or `--index-anchor` for the
+current index: exact agreement, or prefix agreement for a
+grown append-only index (tail counted unanchored, refresh
+owed), is a **declared match** only — `anchored` stays
+`false`, `externality: declared_not_proven`, owed becomes
+`external_anchor_provenance_owed`, because a presenter can
+compute the hash from a forged index. Mismatch, malformed,
+disagreement, or anchor-without-index block inside the
+verdict by name, never stderr-after-emit. `anchored: true`
+requires verifiable external proof (timestamp/transparency
+log), not yet built; health stays degraded until then.

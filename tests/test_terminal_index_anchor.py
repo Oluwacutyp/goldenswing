@@ -1,0 +1,186 @@
+"""External index anchor: declared match, never proven."""
+import copy
+import json
+import os
+import subprocess
+import sys
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from goldenswing.execution.terminal_snapshot_archive import (
+    audit_archive, build_archive_index, build_index_anchor,
+    verify_index_anchor)
+from test_terminal_snapshot_archive import (
+    KEY, NOW, demo_real_archive, forged_live)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _archive(extra=0):
+    bundles = demo_real_archive()
+    for i in range(extra):
+        bundles.append(forged_live(
+            NOW + timedelta(hours=3 + i), 2))
+    index = build_archive_index(
+        bundles, created_at=NOW + timedelta(hours=6),
+        identity_key=KEY)
+    return bundles, index
+
+
+def _audit(bundles, index, **kw):
+    return audit_archive(
+        bundles, index=index, now=NOW + timedelta(hours=7),
+        identity_key=KEY, require_index=True,
+        require_live_demo=True, **kw)
+
+
+def test_anchor_record_exact_declared_not_proven():
+    bundles, index = _archive()
+    anchor = build_index_anchor(
+        index, anchored_at=NOW + timedelta(hours=6),
+        anchor_source="git", now=NOW + timedelta(hours=7))
+    verdict = verify_index_anchor(
+        index, anchor, now=NOW + timedelta(hours=7))
+    assert verdict["declared_match"] is True
+    assert verdict["anchored"] is False
+    assert verdict["externality"] == "declared_not_proven"
+    assert verdict["scope"] == "exact"
+    audit = _audit(bundles, index, index_anchor=anchor)
+    assert audit["status"] == "complete"
+    assert audit["index_anchor"]["anchored"] is False
+    assert audit["index_anchor"]["declared_match"] is True
+    assert "external_index_anchor_owed" not in audit["owed"]
+    assert "external_anchor_provenance_owed" in audit["owed"]
+    assert audit["live_allowed"] is False
+
+
+def test_expected_hash_declared_and_mismatch_blocks_in_verdict():
+    bundles, index = _archive()
+    ok = _audit(bundles, index,
+                expected_index_hash=index["index_hash"])
+    assert ok["index_anchor"]["declared_match"] is True
+    assert ok["index_anchor"]["anchored"] is False
+    bad = _audit(bundles, index,
+                 expected_index_hash="0" * 64)
+    assert bad["status"] == "blocked"
+    assert "index_anchor_mismatch" in bad["findings"]
+    assert bad["index_anchor"]["declared_match"] is False
+    malformed = _audit(bundles, index,
+                       expected_index_hash="nope")
+    assert "index_anchor_malformed" in malformed["findings"]
+    no_index = audit_archive(
+        bundles, now=NOW + timedelta(hours=7),
+        identity_key=KEY,
+        expected_index_hash=index["index_hash"])
+    assert "index_anchor_without_index" in no_index["findings"]
+
+
+def test_self_anchor_forged_index_stays_unproven():
+    # Presenter omits nothing here but supplies a hash
+    # computed from the presented index itself: declared
+    # match, provenance still owed, never anchored.
+    bundles, index = _archive()
+    audit = _audit(bundles, index,
+                   expected_index_hash=index["index_hash"])
+    assert audit["index_anchor"]["anchored"] is False
+    assert "external_anchor_provenance_owed" in audit["owed"]
+
+
+def test_prefix_scope_tail_owed_and_rebuild_mismatch():
+    bundles, index = _archive()
+    anchor = build_index_anchor(
+        index, anchored_at=NOW + timedelta(hours=6),
+        now=NOW + timedelta(hours=7))
+    grown_bundles, grown = _archive(extra=1)
+    verdict = verify_index_anchor(
+        grown, anchor, now=NOW + timedelta(hours=7))
+    assert verdict["scope"] == "prefix"
+    assert verdict["declared_match"] is True
+    audit = _audit(grown_bundles, grown, index_anchor=anchor)
+    assert audit["index_anchor"]["scope"] == "prefix"
+    assert audit["index_anchor"]["tail_unanchored_count"] == 1
+    assert "external_index_anchor_refresh_owed" in audit["owed"]
+    # Pruned/rebuilt index is not a prefix: mismatch blocks.
+    pruned_bundles = bundles[:1]
+    pruned = build_archive_index(
+        pruned_bundles, created_at=NOW + timedelta(hours=6),
+        identity_key=KEY)
+    verdict = verify_index_anchor(
+        pruned, anchor, now=NOW + timedelta(hours=7))
+    assert verdict["declared_match"] is False
+    assert "index_anchor_mismatch" in verdict["findings"]
+
+
+def test_anchor_tamper_and_disagreement_refused():
+    bundles, index = _archive()
+    anchor = build_index_anchor(
+        index, anchored_at=NOW + timedelta(hours=6),
+        now=NOW + timedelta(hours=7))
+    tampered = copy.deepcopy(anchor)
+    tampered["entry_count"] = 99
+    verdict = verify_index_anchor(
+        index, tampered, now=NOW + timedelta(hours=7))
+    assert verdict["declared_match"] is False
+    assert "index_anchor_hash_mismatch" in verdict["findings"]
+    audit = _audit(bundles, index, index_anchor=anchor,
+                   expected_index_hash="0" * 64)
+    assert "index_anchor_disagreement" in audit["findings"]
+    with pytest.raises(ValueError):
+        build_index_anchor(
+            index, anchored_at=NOW,
+            now=NOW + timedelta(hours=7))
+    with pytest.raises(ValueError):
+        build_index_anchor(
+            index, anchor_source="my_diary",
+            now=NOW + timedelta(hours=7))
+
+
+def test_no_anchor_input_legacy_shape():
+    bundles, index = _archive()
+    audit = _audit(bundles, index)
+    assert set(audit["index_anchor"]) == {"anchored", "bound"}
+    assert audit["index_anchor"]["anchored"] is False
+    assert "external_index_anchor_owed" in audit["owed"]
+
+
+def test_anchor_cli_mint_verify_and_archive_cli(tmp_path):
+    bundles, index = _archive()
+    index_path = tmp_path / "index.json"
+    index_path.write_text(json.dumps(index))
+    anchor_path = tmp_path / "anchor.json"
+    env = dict(os.environ, GS_TERMINAL_IDENTITY_KEY=KEY)
+    mint = subprocess.run(
+        [sys.executable, "scripts/terminal_index_anchor.py",
+         "mint", "--index", str(index_path),
+         "--anchor-source", "git",
+         "--anchored-at",
+         (NOW + timedelta(hours=6)).isoformat(),
+         "--out", str(anchor_path)],
+        cwd=ROOT, capture_output=True, text=True, env=env)
+    assert mint.returncode == 0, mint.stderr
+    assert "record_externally_owed" in mint.stderr
+    verify = subprocess.run(
+        [sys.executable, "scripts/terminal_index_anchor.py",
+         "verify", "--index", str(index_path),
+         "--anchor", str(anchor_path)],
+        cwd=ROOT, capture_output=True, text=True, env=env)
+    assert verify.returncode == 0, verify.stderr
+    assert json.loads(verify.stdout)["declared_match"] is True
+    # Archive CLI: mismatch blocks inside emitted verdict.
+    bundle_paths = []
+    for i, kept in enumerate(bundles):
+        path = tmp_path / f"bundle{i}.json"
+        path.write_text(json.dumps(kept))
+        bundle_paths += ["--bundle", str(path)]
+    bad = subprocess.run(
+        [sys.executable, "scripts/terminal_snapshot_archive.py",
+         *bundle_paths, "--index", str(index_path),
+         "--expected-index-hash", "0" * 64,
+         "--allow-rehearsal-only"],
+        cwd=ROOT, capture_output=True, text=True, env=env)
+    assert bad.returncode == 3
+    verdict = json.loads(bad.stdout)
+    assert "index_anchor_mismatch" in verdict["findings"]
+    assert verdict["ok"] is False

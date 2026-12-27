@@ -185,6 +185,8 @@ def _collect_inputs(args):
     accounted = 0
     index_resolved = Path(args.index).resolve() if args.index \
         else None
+    anchor_resolved = Path(args.index_anchor).resolve() \
+        if getattr(args, "index_anchor", None) else None
     out_resolved = Path(args.out).resolve() if args.out else None
     archive_root = None
     if args.archive_dir:
@@ -219,6 +221,14 @@ def _collect_inputs(args):
                 resolved = child.resolve()
                 if index_resolved is not None \
                         and resolved == index_resolved:
+                    if _is_link(child):
+                        raise InputRefused(
+                            f"unaccounted_archive_entry:{rel}"
+                            ":symlink")
+                    accounted += 1
+                    continue
+                if anchor_resolved is not None \
+                        and resolved == anchor_resolved:
                     if _is_link(child):
                         raise InputRefused(
                             f"unaccounted_archive_entry:{rel}"
@@ -262,6 +272,10 @@ def _collect_inputs(args):
         if index_resolved is not None \
                 and resolved == index_resolved:
             raise InputRefused(f"index_resolves_to_bundle:{path}")
+        if anchor_resolved is not None \
+                and resolved == anchor_resolved:
+            raise InputRefused(
+                f"index_anchor_resolves_to_bundle:{path}")
         if archive_root is not None:
             try:
                 label = resolved.relative_to(
@@ -294,6 +308,8 @@ def _validate_out(args, inputs):
     input_resolved = {Path(p).resolve() for p, _ in inputs}
     if args.index:
         input_resolved.add(Path(args.index).resolve())
+    if getattr(args, "index_anchor", None):
+        input_resolved.add(Path(args.index_anchor).resolve())
     if args.archive_dir:
         input_resolved.add(Path(args.archive_dir).resolve())
     if out.resolve() in input_resolved:
@@ -323,6 +339,8 @@ def _check_total_size(args, inputs):
     paths = [p for p, _ in inputs]
     if args.index:
         paths.append(Path(args.index))
+    if getattr(args, "index_anchor", None):
+        paths.append(Path(args.index_anchor))
     for path in paths:
         try:
             info = os.lstat(path)
@@ -483,9 +501,16 @@ def main(argv=None) -> int:
                         "bundle_path (bundle swapped since)")
     parser.add_argument("--require-index", action="store_true")
     parser.add_argument("--expected-index-hash", default=None,
-                        help="audit only: recorded external "
-                        "anchor; mismatch blocks named "
-                        "index_anchor_mismatch")
+                        help="audit only: externally recorded "
+                        "index_hash; declared match only "
+                        "(externality not proven), mismatch "
+                        "blocks in the verdict")
+    parser.add_argument("--index-anchor", default=None,
+                        metavar="PATH",
+                        help="audit only: anchor record JSON "
+                        "retrieved from external keeping "
+                        "(scripts/terminal_index_anchor.py); "
+                        "exact/prefix declared match")
     parser.add_argument("--require-live-demo", action="store_true",
                         help="require a complete live demo "
                         "(default unless --allow-rehearsal-only)")
@@ -563,6 +588,8 @@ def main(argv=None) -> int:
                 ("--require-index", args.require_index),
                 ("--expected-index-hash",
                  args.expected_index_hash is not None),
+                ("--index-anchor",
+                 args.index_anchor is not None),
                 ("--require-live-demo", args.require_live_demo),
                 ("--require-snapshot-recompute",
                  args.require_snapshot_recompute),
@@ -579,6 +606,12 @@ def main(argv=None) -> int:
                   + ",".join(audit_only),
                   file=sys.stderr)
             return 2
+    if (args.expected_index_hash is not None
+            or args.index_anchor) and not args.index \
+            and not (args.build_index or args.rebuild_index):
+        print("usage: index_anchor_requires_index",
+              file=sys.stderr)
+        return 2
     if args.require_live_demo and args.allow_rehearsal_only:
         print("usage: --require-live-demo cannot combine with "
               "--allow-rehearsal-only", file=sys.stderr)
@@ -604,6 +637,12 @@ def main(argv=None) -> int:
         index = _read_json(args.index) if args.index else None
         if index is not None and not isinstance(index, dict):
             raise InputRefused(f"index_not_object:{args.index}")
+        index_anchor = _read_json(args.index_anchor) \
+            if args.index_anchor else None
+        if index_anchor is not None \
+                and not isinstance(index_anchor, dict):
+            raise InputRefused(
+                f"index_anchor_not_object:{args.index_anchor}")
     except InputRefused as exc:
         print(f"usage: {exc}", file=sys.stderr)
         return 2
@@ -720,21 +759,22 @@ def main(argv=None) -> int:
         bundle_paths=labels,
         max_demo_age_seconds=args.max_demo_age_seconds,
         allow_demo_identity_change=
-        args.allow_demo_identity_change)
+        args.allow_demo_identity_change,
+        expected_index_hash=args.expected_index_hash,
+        index_anchor=index_anchor)
     try:
         _emit(args, verdict)
     except InputRefused as exc:
         print(f"usage: {exc}", file=sys.stderr)
         return 2
-    if args.expected_index_hash is not None:
-        actual = index.get("index_hash") \
-            if isinstance(index, dict) else None
-        if actual != args.expected_index_hash:
-            print("blocked: index_anchor_mismatch "
-                  f"expected={args.expected_index_hash} "
-                  f"actual={actual}", file=sys.stderr)
-            return 3
-        print("index_anchor_verified", file=sys.stderr)
+    _anchor = verdict.get("index_anchor") or {}
+    if args.expected_index_hash is not None \
+            or args.index_anchor:
+        print(f"index_anchor_declared_match="
+              f"{_anchor.get('declared_match')} "
+              f"scope={_anchor.get('scope')} "
+              "externality=declared_not_proven",
+              file=sys.stderr)
     print(f"status={verdict['status']} ok={verdict['ok']} "
           f"bundles={verdict['bundle_count']} "
           f"complete_at_capture={verdict['complete_at_capture']} "
