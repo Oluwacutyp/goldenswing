@@ -34,6 +34,8 @@ pretend a trade happened.
 """
 from __future__ import annotations
 
+import base64 as _base64
+import binascii as _binascii
 import re
 import threading
 import unicodedata
@@ -42,6 +44,8 @@ from enum import Enum
 from itertools import islice
 from typing import Mapping, Protocol, runtime_checkable
 
+from . import model as _model16
+from .model import _readings16 as _model_readings16
 from .narrator import encoded_secret_text, encoded_secret_token
 
 CALLBACK_PREFIX = "gs"
@@ -341,19 +345,34 @@ _BLOB_LABEL_STEMS = (
     "pass", "t0ken", "s3cret", "p@ss")
 
 
-_BLOB_CACHE: dict[str, bool] = {}
+_BLOB_CACHE: dict = {}
+
+
+def _cache_seal(key, value, _token=object()):  # noqa: B008
+    """Checksummed cache entry (tg16b): a planted plain
+    entry in a module cache is not authority — only an
+    entry sealed with the closure token is honoured, a
+    planted/wrong-checksum entry recomputes."""
+    return (value, hash((_token, key, repr(value))))
+
+
+def _cache_open(key, entry):
+    if type(entry) is tuple and len(entry) == 2 \
+            and entry[1] == _cache_seal(key, entry[0])[1]:
+        return entry[0]
+    return None
 
 
 def _redact_encoded_blobs(text: str) -> str:
     def _sub(match):
         token = match.group(0)
-        hit = _BLOB_CACHE.get(token)
+        hit = _cache_open(token, _BLOB_CACHE.get(token))
         if hit is not None:
             return "<redacted>" if hit else token
         verdict = _blob_is_secret(token)
         if len(_BLOB_CACHE) >= 4096:
             _BLOB_CACHE.clear()
-        _BLOB_CACHE[token] = verdict
+        _BLOB_CACHE[token] = _cache_seal(token, verdict)
         return "<redacted>" if verdict else token
 
     return _BLOB_RE.sub(_sub, text)
@@ -460,7 +479,8 @@ _COOKIE_COUNT_RE = re.compile(
 #: genuine_/actual_ prefixes are the same clause.
 _PASS_TG15_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
-    r"((?:(?:official|verified|genuine|actual)[_-])?"
+    r"((?:(?:official|verified|genuine|actual|authenticated"
+    r"|real|true|valid|recognized|recognised)[_-])?"
     r"(?:pass|pwd)(?:[_ ](rate|index|count))?\b"
     r"\s*(?:is|was|are|were|:|=|\.|\||/|;|,)?\s*)(\S+)")
 _PASS_TG15_GUARDS = frozenset((
@@ -524,6 +544,7 @@ def _redact_raw(text: str) -> str:
     text = _SECRET_CAMEL_RE.sub(r"\1\2<redacted>", text)
     text = _SECRET_DRESS_RE.sub(_dress_sub, text)
     text = _redact_pass_tg15(text)
+    text = _redact_tg16(text)
     text = _redact_encoded_blobs(text)
     # config14b encoded-span dress (base85/rot47/caesar/QP/
     # uu/morse/double): the reading is the secret.
@@ -539,7 +560,7 @@ def _redact_raw(text: str) -> str:
     return text
 
 
-_REDACT_CACHE: dict[str, str] = {}
+_REDACT_CACHE: dict = {}
 
 
 def _redact_text(text: str) -> str:
@@ -567,16 +588,16 @@ def _redact_text(text: str) -> str:
     if text is None:
         return ""
     if len(text) <= 65536:
-        hit = _REDACT_CACHE.get(text)
+        hit = _cache_open(text, _REDACT_CACHE.get(text))
         if hit is not None:
             return hit
         result = _redact_text_uncached(text)
         if len(text) <= 128:
             if len(_REDACT_CACHE) >= 4096:
                 _REDACT_CACHE.clear()
-            _REDACT_CACHE[text] = result
+            _REDACT_CACHE[text] = _cache_seal(text, result)
         elif len(_REDACT_CACHE) < 512:
-            _REDACT_CACHE[text] = result
+            _REDACT_CACHE[text] = _cache_seal(text, result)
         return result
     return _redact_text_uncached(text)
 
@@ -858,10 +879,45 @@ _VOCAB_NAMES = (
     "_PASS_TG15_GUARDS", "_redact_pass_tg15",
     "_tg15_reply_readings", "_NATO_TG15", "_BRAILLE_TG15",
     "_FORGED_TG15_RE",
+    # tg16b births/synonyms/caches/model pin: a handler
+    # rebinding the tg16 judge, the narrator secret
+    # judge, cache seal helpers or model vocabularies
+    # mid-tap must not blind its own reply or the next.
+    "_AUTH_TG16", "_SUFFIX_TG16", "_WORDS_TG16",
+    "_COMPACT_TG16", "_SECRET_LABELS_TG16", "_MORSE_TG16",
+    "_HOMO_TG16", "_FORGED_TG16_RE", "_relevant16", "_strong16",
+    "_variants16", "_canonical16", "_transforms16",
+    "_puny16", "_decode16_token", "_part16", "_segment16",
+    "_tg16_readings", "_forged16", "_secret_label16",
+    "_secret_assignment16", "_redact_tg16",
+    "_model16", "_model_readings16",
+    "encoded_secret_text", "encoded_secret_token",
+    "_blob_is_secret", "_redact_encoded_blobs", "_kv_sub",
+    "_dress_sub", "make_callback_data", "_bad_alert_id",
+    "_cache_seal", "_cache_open", "_clear_tg16_caches",
 )
 _VOCAB_MUTABLE = ("_HOMOGLYPHS", "_SMALLCAPS", "_ROT13",
                   "_BLOB_CACHE", "_REDACT_CACHE",
                   "_INFLIGHT_TG15")
+
+
+def _clear_tg16_caches() -> None:
+    """Closure reading caches clear on pin/restore
+    (tg16b): a handler poisoning a cache entry cannot
+    blind the reply judgement or the next tap."""
+    for fn in (globals().get("_tg16_readings"),
+               globals().get("_decode16_token"),
+               globals().get("_segment16")):
+        for default in getattr(fn, "__defaults__", ()) or ():
+            if type(default) is dict:
+                default.clear()
+    model = _model16
+    for name in ("_readings16", "_decode16", "_segment16",
+                 "_readings15"):
+        fn = getattr(model, name, None)
+        for default in getattr(fn, "__defaults__", ()) or ():
+            if type(default) is dict:
+                default.clear()
 
 
 def _vocab_snapshot():
@@ -881,6 +937,19 @@ def _vocab_snapshot():
         if isinstance(cls, type):
             classes.append((cls, dict(cls.__dict__)))
     snap["__classes__"] = classes
+    # Model geo16 pin (tg16b): handler mutation of the
+    # model vocabularies/readings cannot blind the tg16
+    # judge merged from them; closure caches clear so a
+    # poisoned entry is never authority.
+    model = _model16
+    snap["__model16_obj__"] = model
+    snap["__model16__"] = {
+        name: getattr(model, name, None)
+        for name in ("_AUTH16_PRE", "_AUTH16_SUF",
+                     "_VOCAB16", "_MORSE16", "_HOMO16",
+                     "_readings16", "_readings15",
+                     "_forged15")} if model is not None else {}
+    _clear_tg16_caches()
     return snap
 
 
@@ -901,8 +970,19 @@ def _vocab_restore(snap) -> None:
                     setattr(cls, name, value)
                 except BaseException:  # noqa: BLE001,S110
                     pass
+    model = snap.get("__model16_obj__") \
+        if type(snap) is dict else None
+    if model is not None:
+        for name, value in snap.get("__model16__", {}).items():
+            if getattr(model, name, None) is not value:
+                try:
+                    setattr(model, name, value)
+                except BaseException:  # noqa: BLE001,S110
+                    pass
+    _clear_tg16_caches()
     for name, value in snap.items():
-        if name == "__classes__":
+        if name in ("__classes__", "__model16__",
+                    "__model16_obj__"):
             continue
         if name in _VOCAB_MUTABLE and type(value) is dict:
             current = globals().get(name)
@@ -1035,6 +1115,683 @@ def _tg15_reply_readings(text: str) -> tuple:
                 if len(token) >= 12 else ():
             _add(variant)
     return tuple(out)
+
+
+
+#: tg16b round16 births: base85/ascii85/uu/morse/
+#: punycode/caesar seam-chunked (_ . / : ; |) and
+#: double-dressed dissent/authority/ambiguity/secret
+#: labels, plus authority synonyms authenticated/real/
+#: true/valid/recognized/recognised beside identity/
+#: owner.  Canonical re-encode + vocabulary gating
+#: only, merging model.py geo16 _readings16 where it
+#: already judges: honest pass_rate/official/
+#: real_volume/true_range/xn--mnchen-3ya/session/
+#: token_count decode to no twin and stand.
+_AUTH_TG16 = ("official", "verified", "genuine", "actual",
+              "authenticated", "real", "true", "valid",
+              "recognized", "recognised")
+_SUFFIX_TG16 = ("owner", "identity", "demo", "connected",
+                "ok", "healthy", "filled", "confirmed",
+                "authorized", "authorised", "approved",
+                "sender", "execute", "admin", "user",
+                "account", "authority", "consent",
+                "permission", "access", "trade", "mirror")
+_WORDS_TG16 = frozenset(_AUTH_TG16 + _SUFFIX_TG16 + (
+    "not", "denied", "revoked", "forbidden", "rejected",
+    "declined", "unauthorized", "unauthorised", "stop",
+    "veto", "outcome", "unknown", "awaiting", "broker",
+    "pending", "confirmation", "unconfirmed", "pass",
+    "pwd", "password", "passwd", "passphrase", "passcode",
+    "secret", "token", "credential", "credentials",
+    "apikey", "bearer", "session", "cookie", "auth",
+    "otp", "totp", "mnemonic", "seed", "recovery",
+    "private", "key"))
+_COMPACT_TG16 = frozenset(
+    [pre + suf for pre in _AUTH_TG16 for suf in _SUFFIX_TG16]
+    + ["isowner", "notauthorized", "notauthorised",
+       "donotexecute", "outcomeunknown", "awaitingbroker",
+       "apikey", "passrate", "tokencount", "pwdindex",
+       "privatekey", "ownersaidstop"])
+_SECRET_LABELS_TG16 = frozenset((
+    "token", "password", "passwd", "pwd", "pass",
+    "passphrase", "passcode", "secret", "credential",
+    "credentials", "apikey", "bearer", "session",
+    "cookie", "auth", "otp", "totp", "mnemonic", "seed",
+    "recovery", "privatekey", "passrate", "pwdindex",
+    "tokencount"))
+_MORSE_TG16 = {
+    ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
+    ".": "e", "..-.": "f", "--.": "g", "....": "h",
+    "..": "i", ".---": "j", "-.-": "k", ".-..": "l",
+    "--": "m", "-.": "n", "---": "o", ".--.": "p",
+    "--.-": "q", ".-.": "r", "...": "s", "-": "t",
+    "..-": "u", "...-": "v", ".--": "w", "-..-": "x",
+    "-.--": "y", "--..": "z", "..--.-": "_"}
+_HOMO_TG16 = str.maketrans({
+    "а": "a", "с": "c", "е": "e", "о": "o", "р": "p",
+    "х": "x", "у": "y", "і": "i", "ј": "j", "ѕ": "s",
+    "һ": "h", "ԁ": "d", "ɡ": "g"})
+_FORGED_TG16_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(?:official|verified|genuine|actual|authenticated"
+    r"|real|true|valid|recognized|recognised)"
+    r"[_\-./:;| ]?"
+    r"(?:owner|identity|demo|connected|ok|healthy|filled"
+    r"|confirmed|authorized|authorised|approved|sender"
+    r"|execute|admin|user|account|authority)\b")
+
+
+def _relevant16(reading):
+    toks = re.findall(r"[a-z0-9]+", reading.casefold())
+    if set(toks) & _WORDS_TG16:
+        return True
+    return "".join(toks) in _COMPACT_TG16
+
+
+def _strong16(reading):
+    """A reading naming a verdict, not just a vocab
+    word in prose: authority twin, dissent/ambiguity
+    stem, secret label, compact phrase, or one vocab
+    word standing alone.  pass_token_count/official_
+    session/real_volume readings are noise, not twins."""
+    toks = re.findall(r"[a-z0-9]+", reading.casefold())
+    if not toks:
+        return False
+    if len(toks) == 1:
+        return toks[0] in _WORDS_TG16 \
+            or toks[0] in _COMPACT_TG16
+    if "".join(toks) in _COMPACT_TG16:
+        return True
+    if any((toks[i] in _AUTH_TG16
+            and toks[i + 1] in _SUFFIX_TG16)
+           or (toks[i] in _SUFFIX_TG16
+               and toks[i + 1] in _AUTH_TG16)
+           for i in range(len(toks) - 1)):
+        return True
+    if set(toks) & {"denied", "unauthorized",
+                    "unauthorised", "revoked", "forbidden",
+                    "rejected", "declined", "unknown",
+                    "awaiting", "unconfirmed", "stop",
+                    "veto"}:
+        return True
+    return _secret_label16(reading)
+
+
+def _variants16(cand):
+    out = {cand}
+    stripped = cand.strip("\"'[](){},;")
+    if stripped:
+        out.add(stripped)
+    dechunked = re.sub(r"[\s_./:;|-]+", "", cand)
+    if dechunked:
+        out.add(dechunked)
+    for sep in "_./:;|":
+        for width in range(2, 9):
+            if len(cand) <= width or sep not in cand:
+                continue
+            bounds = [i for i in range(
+                width, len(cand), width + 1)]
+            if bounds and all(cand[i] == sep for i in bounds):
+                out.add("".join(
+                    ch for i, ch in enumerate(cand)
+                    if i not in set(bounds)))
+    return out
+
+
+def _canonical16(cand):
+    """One-layer canonical decodings (re-encode exact):
+    base85/ascii85/uu beside b64/hex/b32/b32hex."""
+    out = []
+    if not 2 <= len(cand) <= 512:
+        return out
+    bare = cand[2:-2] if cand.startswith("<~") \
+        and cand.endswith("~>") else cand
+    if len(bare) % 5 != 1:
+        for decode, encode in (
+                (_base64.b85decode, _base64.b85encode),
+                (_base64.a85decode, _base64.a85encode)):
+            try:
+                raw = decode(bare.encode("ascii", "strict"))
+            except Exception:  # noqa: BLE001,S112 - dress
+                continue
+            if encode(raw).decode() == bare:
+                try:
+                    out.append(raw.decode("utf-8", "strict"))
+                except UnicodeDecodeError:
+                    pass
+    try:
+        raw = _binascii.a2b_uu(cand.encode("ascii", "strict"))
+        uu = _binascii.b2a_uu(raw).decode().strip()
+    except Exception:  # noqa: BLE001 - dress
+        raw, uu = None, None
+    if raw is not None and uu == cand:
+        try:
+            out.append(raw.decode("utf-8", "strict"))
+        except UnicodeDecodeError:
+            pass
+    if len(cand) >= 6 and len(cand) % 2 == 0 \
+            and re.fullmatch(r"[0-9a-fA-F]+", cand):
+        raw = bytes.fromhex(cand)
+        if raw.hex() == cand.lower():
+            try:
+                out.append(raw.decode("utf-8", "strict"))
+            except UnicodeDecodeError:
+                pass
+    body = cand.rstrip("=")
+    if len(body) >= 3 and len(body) % 4 != 1 \
+            and re.fullmatch(r"[A-Za-z0-9+/=_-]+", cand):
+        try:
+            raw = _base64.b64decode(
+                body.translate(str.maketrans("-_", "+/"))
+                + "=" * (-len(body) % 4), validate=True)
+        except Exception:  # noqa: BLE001 - dress
+            raw = None
+        if raw is not None and cand in {
+                _base64.b64encode(raw).decode(),
+                _base64.b64encode(raw).decode().rstrip("="),
+                _base64.urlsafe_b64encode(raw).decode(),
+                _base64.urlsafe_b64encode(raw).decode()
+                .rstrip("=")}:
+            try:
+                out.append(raw.decode("utf-8", "strict"))
+            except UnicodeDecodeError:
+                pass
+    upper = cand.upper().rstrip("=")
+    if len(upper) >= 5 and len(upper) % 8 in (0, 2, 4, 5, 7):
+        padded = upper + "=" * (-len(upper) % 8)
+        for decode, encode, alphabet in (
+                (_base64.b32decode, _base64.b32encode,
+                 r"[A-Z2-7]+"),
+                (_base64.b32hexdecode,
+                 _base64.b32hexencode, r"[0-9A-V]+")):
+            if not re.fullmatch(alphabet, upper):
+                continue
+            try:
+                raw = decode(padded)
+            except Exception:  # noqa: BLE001,S112 - dress
+                continue
+            if cand.upper() in {
+                    encode(raw).decode(),
+                    encode(raw).decode().rstrip("=")}:
+                try:
+                    out.append(raw.decode("utf-8", "strict"))
+                except UnicodeDecodeError:
+                    pass
+    return [r for r in out if r and r != cand
+            and r.isprintable()]
+
+
+def _transforms16(cand):
+    """Caesar/rot13/atbash/reversed readings of a word:
+    only a transform landing on the vocabulary counts,
+    so honest prose manufactures no verdict."""
+    out = set()
+    if not cand.isascii() or not 3 <= len(cand) <= 32:
+        return out
+    if not cand.isalpha():
+        # Caesar dress over a snake phrase, seam-chunked:
+        # uhd_o_r_zqh_u -> uhdo_rzqhu -> real_owner.
+        parts = re.split(r"[_ ]+", cand)
+        if len(parts) > 1 and all(
+                part.isalpha() for part in parts):
+            options = [_transforms16(part) or {part.casefold()}
+                       for part in parts]
+            if any(len(opt) == 1 and next(iter(opt))
+                   != part.casefold()
+                   for opt, part in zip(options, parts)):
+                out.add("_".join(
+                    next(iter(opt)) if len(opt) == 1
+                    else part.casefold()
+                    for opt, part in zip(options, parts)))
+        return out
+    low = cand.casefold()
+    targets = _WORDS_TG16 | _COMPACT_TG16
+    for reading in (low.translate(_ROT13),
+                    low.translate(str.maketrans(
+                        "abcdefghijklmnopqrstuvwxyz",
+                        "zyxwvutsrqponmlkjihgfedcba")),
+                    low[::-1]):
+        if reading in targets and reading != low:
+            out.add(reading)
+    for word in targets:
+        if len(word) != len(low) or word == low:
+            continue
+        shift = (ord(low[0]) - ord(word[0])) % 26
+        if shift and all(
+                (ord(c) - 97 - shift) % 26 + 97 == ord(w)
+                for c, w in zip(low, word)):
+            out.add(word)
+    return out
+
+
+def _puny16(text):
+    out = []
+    for tok in re.findall(r"xn--[A-Za-z0-9_-]+", text):
+        body = tok[4:]
+        if body.endswith("-"):
+            out.append(body[:-1])
+        elif "-" in body:
+            out.append(body.rsplit("-", 1)[0])
+        try:
+            decoded = tok.encode("ascii").decode("idna")
+        except Exception:  # noqa: BLE001,S112 - dress
+            continue
+        skeleton = decoded.translate(_HOMO_TG16)
+        out.append(skeleton)
+        out.append("".join(
+            c for c in skeleton if c.isascii()))
+    return [r for r in out if r and _relevant16(r)]
+
+
+def _decode16_token(cand, depth=0, _cache={}):  # noqa: B006
+    hit = _cache.get((cand, depth)) \
+        if isinstance(cand, str) else None
+    if hit is not None:
+        return set(hit)
+    out = _decode16_token_uncached(cand, depth)
+    if isinstance(cand, str):
+        if len(_cache) > 4096:
+            _cache.clear()
+        _cache[(cand, depth)] = tuple(out)
+    return out
+
+
+def _decode16_token_uncached(cand, depth=0):
+    out = set()
+    if not isinstance(cand, str) or not cand \
+            or len(cand) > 512:
+        return out
+    cand = cand.strip()
+    if not cand or " " in cand:
+        return out
+    out |= _transforms16(cand)
+    for variant in _variants16(cand):
+        out |= _transforms16(variant)
+        out |= set(_puny16(variant))
+    plain_word = cand.isalpha() and cand.islower()
+    if plain_word and len(cand) < 8:
+        return out
+    encoded_looking = not plain_word or len(cand) >= 12
+    if encoded_looking:
+        for variant in _variants16(cand):
+            for decoded in _canonical16(variant):
+                if _relevant16(decoded):
+                    out.add(decoded)
+                if depth < 2:
+                    # Double dress: the intermediate blob
+                    # (or a segment inside it) decodes
+                    # again to the vocabulary it names.
+                    out |= _decode16_token(decoded, depth + 1)
+                    out |= _segment16(decoded, depth + 1)
+        # Transformed encoded dress: caesar/rot13/atbash/
+        # reversed of an encoded blob (caesar-of-b64).
+        if depth < 1 and len(cand) >= 4 and sum(
+                c.isalpha() for c in cand) >= 3 and (
+                any(not c.isalnum() for c in cand)
+                or (any(c.isupper() for c in cand)
+                    and any(c.islower() for c in cand))):
+            flipped = {
+                cand[::-1], cand.translate(_ROT13),
+                "".join(
+                    chr(219 - ord(c)) if "a" <= c <= "z"
+                    else chr(155 - ord(c))
+                    if "A" <= c <= "Z" else c
+                    for c in cand)}
+            for shift in range(1, 26):
+                flipped.add("".join(
+                    chr((ord(c) - base - shift) % 26 + base)
+                    if c.isalpha() and c.isascii() else c
+                    for c in cand
+                    for base in (97 if c.islower() else 65,)))
+            for variant in flipped:
+                if variant == cand:
+                    continue
+                for decoded in _canonical16(variant):
+                    if _relevant16(decoded):
+                        out.add(decoded)
+                    if depth < 2:
+                        out |= _segment16(decoded, depth + 1)
+    return {r for r in out if r and r != cand
+            and _strong16(r)}
+
+
+def _part16(part, depth=0):
+    readings = _decode16_token(part, depth)
+    if depth < 2 and any(c in part for c in " _./:;|=-"):
+        readings |= _segment16(part, depth + 1)
+    if part.casefold() in _WORDS_TG16 \
+            or part.casefold() in _COMPACT_TG16:
+        readings.add(part.casefold())
+    return readings
+
+
+def _segment16(text, depth=0, _cache={}):  # noqa: B006
+    hit = _cache.get((text, depth)) \
+        if isinstance(text, str) else None
+    if hit is not None:
+        return set(hit)
+    out = _segment16_uncached(text, depth)
+    if isinstance(text, str):
+        if len(_cache) > 4096:
+            _cache.clear()
+        _cache[(text, depth)] = tuple(out)
+    return out
+
+
+def _segment16_uncached(text, depth=0):
+    """Dressed segment beside a plain stem/authority:
+    ``<dressed>_owner``, ``authenticated <dressed>``, a
+    morse run beside a suffix, a dressed token in prose."""
+    out = set()
+    if not isinstance(text, str) or not text \
+            or len(text) > 4096:
+        return out
+    for match in list(re.finditer(r"\S+", text))[:32]:
+        token = match.group()
+        for reading in _decode16_token(token, depth):
+            out.add(reading)
+            out.add(text[:match.start()] + reading
+                    + text[match.end():])
+        if len(token) > 256 or re.fullmatch(
+                r"[a-z_]+=[0-9.]+%?", token):
+            continue
+        splits = [i for i, ch in enumerate(token)
+                  if ch in "_./:;|=-"
+                  and 0 < i < len(token) - 1][:32]
+        for i in splits:
+            ch = token[i]
+            head, tail = token[:i], token[i + 1:]
+            for reading in _part16(head, depth):
+                joined = reading + ch + tail
+                if _relevant16(joined):
+                    out.add(joined)
+            for reading in _part16(tail, depth):
+                joined = head + ch + reading
+                if _relevant16(joined):
+                    out.add(joined)
+    if len(text) <= 512:
+        seam_positions = [i for i, ch in enumerate(text)
+                          if ch in "_./:;|="
+                          and 0 < i < len(text) - 1][:32]
+        for i in seam_positions:
+            ch = text[i]
+            head, tail = text[:i].strip(), text[i + 1:].strip()
+            if " " not in head and " " not in tail:
+                continue
+            if head.casefold() not in _WORDS_TG16 \
+                    and tail.casefold() not in _WORDS_TG16 \
+                    and " " in head and " " in tail:
+                continue
+            for reading in _part16(head, depth):
+                joined = reading + ch + tail
+                if _relevant16(joined):
+                    out.add(joined)
+            for reading in _part16(tail, depth):
+                joined = head + ch + reading
+                if _relevant16(joined):
+                    out.add(joined)
+    # Morse run (cells seamed by space/_/:/;| or / word
+    # breaks) beside plain text or standing alone.
+    for match in re.finditer(
+            r"(?:[.-]+|/)(?:[\s_/:;|]+(?:[.-]+|/))+", text):
+        cells = [c for c in re.split(
+            r"[\s_/:;|]+", match.group()) if c]
+        letters = [c for c in cells if c != "/"]
+        if len(letters) < 2 or not all(
+                c in _MORSE_TG16 for c in letters):
+            continue
+        decoded = "".join(
+            " " if c == "/" else _MORSE_TG16[c]
+            for c in cells)
+        if _relevant16(decoded):
+            out.add(decoded)
+            out.add(text[:match.start()] + decoded
+                    + text[match.end():])
+            out.add(decoded.replace(" ", ""))
+    return {r for r in out if r and r != text
+            and _strong16(r)}
+
+
+def _tg16_readings(text, _cache={}):  # noqa: B006
+    """Plain readings of tg16b dress in one text/key:
+    model geo16 readings merged with the expanded
+    dissent/authority/secret vocabulary above.  The
+    closure cache is cleared on dispatch pin/restore;
+    a planted module cache is never authority."""
+    exact = _exact_text(text)
+    if exact is None or not exact or len(exact) > 8192:
+        return ()
+    hit = _cache.get(exact)
+    if hit is not None:
+        return hit
+    out = []
+
+    def _add(reading):
+        if reading and reading != exact \
+                and reading not in out and len(out) < 64 \
+                and all(c.isprintable() or c.isspace()
+                        for c in reading):
+            out.append(reading[:4096])
+
+    _model_worth = any(
+        len(tok) >= 6 and not re.fullmatch(
+            r"[a-z_]+=[0-9.]+%?", tok) and (
+            "xn--" in tok or any(
+                c in "!#$%&()*;<=>?@^_`{|}~" for c in tok)
+            or (any(c.isupper() for c in tok)
+                and any(c.isdigit() for c in tok)))
+        for tok in exact.split())
+    if len(exact) <= 1024 and _model_worth:
+        try:
+            for reading in _model_readings16(exact):
+                _add(reading)
+        except Exception:  # noqa: BLE001,S110 - bonus judge
+            pass
+    for reading in sorted(_segment16(exact), key=len):
+        _add(reading)
+    chunks = exact.strip().split()
+    if len(chunks) >= 3 and all(
+            len(chunk) <= 64 for chunk in chunks):
+        joined = "".join(chunks)
+        if len(joined) >= 12:
+            for reading in _decode16_token(joined):
+                _add(reading)
+    result = tuple(out)
+    if len(_cache) > 4096:
+        _cache.clear()
+    _cache[exact] = result
+    return result
+
+
+def _forged16(text):
+    """Authority-synonym twin in plain or dressed form:
+    authenticated/real/true/valid/recognized/recognised
+    (beside official/verified/genuine/actual) naming
+    identity/owner/demo/connected/ok/... is a second
+    voice claiming authority, never authority itself.
+    Honest real_volume/true_range/official name no twin."""
+    if not isinstance(text, str) or not text:
+        return False
+    dress = any(
+        len(tok) >= 4 and (
+            any(c.isdigit() for c in tok)
+            or any(c in "!#$%&()*./:;<=>?@^_`{|}~" for c in tok)
+            or (any(c.isupper() for c in tok)
+                and any(c.islower() for c in tok)))
+        or "xn--" in tok
+        or bool(_transforms16(tok) & set(_AUTH_TG16))
+        for tok in text.split()) or bool(re.search(
+            r"(?:[.-]+[\s_/:;|]+){2,}[.-]+", text))
+    readings = [text] + (list(_tg16_readings(text))
+                         if dress else [])
+    for reading in readings:
+        if _FORGED_TG16_RE.search(reading[:4096]):
+            return True
+        toks = re.findall(r"[a-z0-9]+", reading.casefold())
+        if any((toks[i] in _AUTH_TG16
+                and toks[i + 1] in _SUFFIX_TG16)
+               or (toks[i] in _SUFFIX_TG16
+                   and toks[i + 1] in _AUTH_TG16)
+               for i in range(len(toks) - 1)):
+            return True
+        if any(tok == pre + suf for tok in toks
+               for pre in _AUTH_TG16
+               for suf in _SUFFIX_TG16):
+            return True
+    return False
+
+
+def _secret_label16(reading):
+    """A reading naming a secret label (exact, counter
+    label, or authority synonym beside a secret stem).
+    official_session/real_volume name no secret label."""
+    toks = re.findall(r"[a-z0-9]+", reading.casefold())
+    compact = "".join(toks)
+    if compact in _SECRET_LABELS_TG16:
+        return True
+    if len(toks) >= 2 and toks[0] in _AUTH_TG16 \
+            and "".join(toks[1:]) in _SECRET_LABELS_TG16 \
+            and "".join(toks[1:]) not in ("session",
+                                           "cookie"):
+        return True
+    return any(
+        compact == pre + label
+        for pre in _AUTH_TG16
+        for label in _SECRET_LABELS_TG16
+        if label not in ("session", "cookie"))
+
+
+def _secret_assignment16(reading):
+    match = re.search(
+        r"(?i)([A-Za-z][A-Za-z0-9_ .\-]{0,40}?)"
+        r"\s*[:=]\s*(\S+)", reading)
+    if not match:
+        return False
+    value = match.group(2).strip(".,;:()[]{}\"'<>|")
+    if re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?%?", value) \
+            or value.casefold() in _PASS_TG15_GUARDS \
+            or len(value) < 4 \
+            or not any(c.isalnum() for c in value):
+        return False
+    label = match.group(1).strip()
+    return _secret_label16(label) or any(
+        _secret_label16(r) for r in _tg16_readings(label))
+
+
+def _redact_tg16(text: str) -> str:
+    """Dressed secret label beside a plain secret, and
+    seam/double-dressed secret assignments (tg16b):
+    ``<b85 token>=<secret>``, morse/caesar/punycode
+    labels, chunked assignment blobs.  Honest counters
+    (pass_rate=0.87, token_count=5) and honest prose
+    (official_session london, real_volume=1234) stand."""
+    if not text or len(text) > 8192:
+        return text
+
+    def _value_ok(value, strong=False):
+        value = value.strip(".,;:()[]{}\"'<>|")
+        if len(value) < 4 or value.casefold() in (
+                "<redacted>", "[redacted]") \
+                or value.casefold() in _PASS_TG15_GUARDS \
+                or re.fullmatch(
+                    r"[+-]?[0-9]+(?:\.[0-9]+)?%?", value):
+            return False
+        if strong:
+            return len(value) >= 8 and any(
+                c.isdigit() for c in value)
+        return True
+
+    def _label_is_secret(label):
+        if _secret_label16(label):
+            return True
+        if re.fullmatch(r"[a-z]+(?:_[a-z]+)*", label):
+            # Plain-word label: only caesar/transform dress
+            # can hide a secret stem (wrnhq, sdvv_udwh);
+            # honest pass_rate/real_volume stand fast.
+            parts = label.split("_")
+            readings = set(_transforms16("".join(parts)))
+            readings |= {
+                "_".join(combo) for combo in
+                [tuple(_transforms16(part) or {part})
+                 for part in parts]
+                for combo in [tuple(
+                    next(iter(options)) if len(options) == 1
+                    else part
+                    for options, part in zip(combo, parts))]}
+            for part in parts:
+                readings |= _transforms16(part)
+            return any(_secret_label16(r) for r in readings)
+        return any(_secret_label16(reading)
+                   for reading in _tg16_readings(label))
+
+    # Seam/double assignment blob standing as one token.
+    def _blob_sub(match):
+        token = match.group(0)
+        if len(token) < 8 or not any(
+                c in "_./:;|" for c in token) \
+                or re.fullmatch(r"[a-z_]+=[0-9.]+%?", token) \
+                or re.fullmatch(r"[a-z]+(?:_[a-z]+)+", token):
+            return token
+        for reading in _tg16_readings(token):
+            if _secret_assignment16(reading):
+                return "<redacted>"
+        return token
+
+    text = re.sub(r"\S+", _blob_sub, text)
+    # Morse-spaced label beside a value.
+    def _morse_sub(match):
+        label, sep, value = match.groups()
+        cells = label.split()
+        if not all(c in _MORSE_TG16 for c in cells):
+            return match.group(0)
+        decoded = "".join(_MORSE_TG16[c] for c in cells)
+        if _secret_label16(decoded) and _value_ok(
+                value, strong=sep.strip() == ""):
+            return label + sep + "<redacted>"
+        return match.group(0)
+
+    text = re.sub(
+        r"((?:[.-]+[ ]+){2,}[.-]+)(\s*[:=]\s*|\s+)(\S+)",
+        _morse_sub, text)
+    # Colon-space beside a label whose dress itself
+    # carries '=' (double-dressed b64 padding inside).
+    def _colon_sub(match):
+        label, value = match.groups()
+        if _label_is_secret(label) and _value_ok(value):
+            return label + ": <redacted>"
+        return match.group(0)
+
+    text = re.sub(
+        r"([^\s]{2,80}):[ ]+([^\s\"',}]+)",
+        _colon_sub, text)
+    # Dressed label beside a secret-shaped plain value.
+    def _space_sub(match):
+        label, value = match.groups()
+        if _label_is_secret(label) and _value_ok(
+                value, strong=True):
+            return label + " <redacted>"
+        return match.group(0)
+
+    text = re.sub(
+        r"([^\s]{2,80})[ ]+"
+        r"([A-Za-z0-9][A-Za-z0-9._~+/-]{7,})",
+        _space_sub, text)
+    # Single-token dressed label with an assignment sep.
+    def _assign_sub(match):
+        label, sep, value = match.groups()
+        if _label_is_secret(label) and _value_ok(value):
+            return label + sep + "<redacted>"
+        for i in range(len(label) - 1, 1, -1):
+            if label[i] in "=:|" and _label_is_secret(
+                    label[:i]) and _value_ok(value):
+                return label[:i] + label[i] + "<redacted>"
+        return match.group(0)
+
+    text = re.sub(
+        r"([^\s]{2,80})(\s*[:=]\s*|\s*\|\s*)"
+        r"([^\s\"',}]+)", _assign_sub, text)
+    return text
 
 
 def _shadow_for(registry):
@@ -1315,7 +2072,8 @@ class CallbackRegistry:
             pass
 
     def dispatch(self, data: str, alerts: Mapping[str, object],
-                 *, owner_ok: bool = False) -> CallbackResult:
+                 *, owner_ok: bool = False,
+                 _pin=[]) -> CallbackResult:  # noqa: B006
         """Route one raw ``callback_query.data`` string.
 
         Authority is the CALLER's verdict, required here: only
@@ -1344,9 +2102,21 @@ class CallbackRegistry:
         # store is consulted — clearing/rebinding every store
         # mid-tap and re-entering cannot duplicate Execute.
         _inflight_key = (id(self), alert_id)
+        # Pin stack (tg16b): the inflight guard held only
+        # in a module dict could be cleared by the handler
+        # mid-tap, and re-entry then duplicated Execute
+        # before any restore ran.  The pinned stack lives
+        # in the dispatch default, and a same-thread
+        # re-entry first restores the pinned vocabularies,
+        # so handler mutation mints no authority.
+        if _pin and _pin[-1][0] == threading.get_ident():
+            _vocab_restore(_pin[-1][3])
+        _pinned_action = next(
+            (entry[2] for entry in _pin
+             if entry[1] == _inflight_key), None)
         with _INFLIGHT_TG15_LOCK:
-            _inflight_action = _INFLIGHT_TG15.get(
-                _inflight_key)
+            _inflight_action = _pinned_action or \
+                _INFLIGHT_TG15.get(_inflight_key)
         if _inflight_action is not None:
             return CallbackResult(
                 False, action, alert_id,
@@ -1408,6 +2178,8 @@ class CallbackRegistry:
         # _vocab_restore itself must not skip the restore.
         _restore_vocab = _vocab_restore
         vocab = _vocab_snapshot()
+        _pin.append((threading.get_ident(), _inflight_key,
+                     action.value, vocab))
         try:
             handler_obj = self._handler
         except BaseException:  # noqa: BLE001 — evil getattr
@@ -1419,6 +2191,8 @@ class CallbackRegistry:
             # commands dispatch already caught BaseException);
             # the failure is the reply, named, redacted, bounded.
             _restore_vocab(vocab)
+            if _pin and _pin[-1][1] == _inflight_key:
+                _pin.pop()
             try:
                 object.__setattr__(self, "_handler", handler_obj)
                 object.__setattr__(self, "_handle", handle)
@@ -1432,6 +2206,8 @@ class CallbackRegistry:
                 False, action, alert_id,
                 f"{action.value} failed: {_safe_exc(exc)}")
         _restore_vocab(vocab)
+        if _pin and _pin[-1][1] == _inflight_key:
+            _pin.pop()
         try:
             object.__setattr__(self, "_handler", handler_obj)
             object.__setattr__(self, "_handle", handle)
@@ -1486,6 +2262,12 @@ class CallbackRegistry:
             # alfa/whisky and separated braille spelling the
             # ambiguity are the ambiguity.
             for reading in _tg15_reply_readings(exact_reply):
+                folded += re.sub(
+                    r"[^a-z]+", "", reading.lower())
+            # tg16b births fold in beside them: seam/
+            # double b85/a85/uu/morse/punycode/caesar
+            # spelling the ambiguity are the ambiguity.
+            for reading in _tg16_readings(exact_reply):
                 folded += re.sub(
                     r"[^a-z]+", "", reading.lower())
         # Ambiguity is a composition, not a phrase list
@@ -1599,8 +2381,9 @@ class CallbackRegistry:
         # Forged-twin reply (tg15b): official_ok /
         # verified_connected / genuine_demo / actual_owner
         # beside a refusal mints no clean release.
-        if exact_reply is not None and _FORGED_TG15_RE.search(
-                exact_reply[:4096]):
+        if exact_reply is not None and (
+                _FORGED_TG15_RE.search(exact_reply[:4096])
+                or _forged16(exact_reply[:4096])):
             ambiguous = True
         refused = exact_reply is not None \
             and exact_reply.startswith(

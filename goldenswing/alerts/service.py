@@ -44,6 +44,11 @@ from .model import (
     snapshot_bytes,
 )
 from .outbox import _redact_secret_shapes
+from .telegram import (
+    _seam_variants,
+    _tg16_text_dissent,
+    _tg16_twin_name,
+)
 
 
 def _safe_attr(obj, name, default=None):
@@ -108,6 +113,7 @@ def _clean_detail(detail, _redact=redact_alert_secrets,
             if decoded is None:
                 # tg10b: base32/base85/ascii85 blobs decode
                 # to the token the same way base64 does.
+                import binascii as _bin16
                 for _decoder in (
                         lambda v: _b64.b64decode(
                             v + "=" * (-len(v) % 4),
@@ -115,7 +121,10 @@ def _clean_detail(detail, _redact=redact_alert_secrets,
                         lambda v: _b64.b32decode(
                             v.upper()
                             + "=" * (-len(v) % 8)),
-                        _b64.b85decode, _b64.a85decode):
+                        _b64.b85decode, _b64.a85decode,
+                        # tg16a uu birth decodes the same.
+                        lambda v: _bin16.a2b_uu(
+                            v.encode("ascii"))):
                     try:
                         _raw = _decoder(layer)
                     except Exception:  # noqa: BLE001,S112 — junk blob
@@ -132,7 +141,7 @@ def _clean_detail(detail, _redact=redact_alert_secrets,
             if re.search(r"\d{5,}:[A-Za-z0-9_\-]{8,}", decoded):
                 return "<redacted>"
             if decoded == layer or not re.fullmatch(
-                    r"[A-Za-z0-9+/=_-]+", decoded.strip()):
+                    r"[\x21-\x7e]+", decoded.strip()):
                 return blob
             layer = decoded.strip()
         return blob
@@ -143,39 +152,71 @@ def _clean_detail(detail, _redact=redact_alert_secrets,
     # stripping the separators restores the blob a
     # journal reader decodes.
     def _chunked_token(match):
-        stripped = re.sub(r"[_./:;|]", "", match.group())
-        core = stripped.rstrip("=")
-        for _decoder in (
-                lambda v: _b64.b64decode(
-                    v + "=" * (-len(v) % 4), validate=False),
-                lambda v: _b64.b32decode(
-                    v.upper() + "=" * (-len(v) % 8)),
-                lambda v: _b64.b32hexdecode(
-                    v.upper() + "=" * (-len(v) % 8))):
-            try:
-                _text = _decoder(core).decode(
-                    "utf-8", "replace")
-            except Exception:  # noqa: BLE001,S112
-                continue
-            if re.search(r"\d{5,}:[A-Za-z0-9_\-]{8,}",
-                         _text):
-                return "<redacted>"
-        if len(core) % 2 == 0 and re.fullmatch(
-                r"[0-9a-fA-F]+", core):
-            try:
-                _text = bytes.fromhex(core).decode(
-                    "utf-8", "replace")
-            except ValueError:
-                _text = ""
-            if re.search(r"\d{5,}:[A-Za-z0-9_\-]{8,}",
-                         _text):
-                return "<redacted>"
+        # tg16a seam-chunked base85/ascii85/uu and double
+        # dress: stripping the separators restores the
+        # blob, and a second layer decodes the same way.
+        import binascii as _bin16
+        token = match.group().strip("\"'()[]{}<>,")
+        if len(token) < 16:
+            return match.group()
+        layers = [v.rstrip("=")
+                  for v in _seam_variants(token)]
+        for _depth in range(2):
+            nxt = []
+            for core in layers:
+                for _decoder in (
+                        lambda v: _b64.b64decode(
+                            v + "=" * (-len(v) % 4),
+                            validate=False),
+                        lambda v: _b64.b32decode(
+                            v.upper()
+                            + "=" * (-len(v) % 8)),
+                        lambda v: _b64.b32hexdecode(
+                            v.upper()
+                            + "=" * (-len(v) % 8)),
+                        _b64.b85decode, _b64.a85decode,
+                        lambda v: _bin16.a2b_uu(
+                            v.encode("ascii"))):
+                    try:
+                        _text = _decoder(core).decode(
+                            "utf-8", "replace")
+                    except Exception:  # noqa: BLE001,S112
+                        continue
+                    if re.search(
+                            r"\d{5,}:[A-Za-z0-9_\-]{8,}",
+                            _text):
+                        return "<redacted>"
+                    if _text.strip() and all(
+                            " " <= c <= "~" for c in _text):
+                        nxt.append(_text.strip())
+                if len(core) % 2 == 0 and re.fullmatch(
+                        r"[0-9a-fA-F]+", core):
+                    try:
+                        _text = bytes.fromhex(core).decode(
+                            "utf-8", "replace")
+                    except ValueError:
+                        _text = ""
+                    if re.search(
+                            r"\d{5,}:[A-Za-z0-9_\-]{8,}",
+                            _text):
+                        return "<redacted>"
+            layers = list(dict.fromkeys(nxt))[:16]
+            if not layers:
+                break
         return match.group()
 
+    # Whole-token candidates: seam punctuation rides
+    # inside ascii85/uu chunks themselves (tg16a).
+    out = re.sub(r"\S+", _chunked_token, out)
+    # tg16a parenthetical encoding label dress.
     out = re.sub(
-        r"[A-Za-z0-9+/=]{4,}(?:[_./:;|]"
-        r"[A-Za-z0-9+/=]{2,})+|[A-Za-z0-9+/=]{20,}",
-        _chunked_token, out)
+        r"(?i)\b(?:pass|pwd|password|passwd|passphrase|"
+        r"passcode|secret|token|credential|credentials|"
+        r"apikey|api[ _\-]?key)\s*"
+        r"\((?:uu|morse|punycode|base85|ascii85|base64|"
+        r"rot13|nato|braille|caesar|atbash)\)\s*[:=]?\s*"
+        r"[^\s,;]{4,}",
+        "<redacted>", out)
     # tg10b: reversed / rot13 / percent / entity /
     # separator-threaded token shapes are the token to a
     # journal reader; redact the chunk carrying one (and
@@ -335,7 +376,13 @@ _TWIN_FALSE_VALUES = frozenset({
 _TWIN_AUTHORITY = (
     "official", "verified", "genuine", "actual",
     "authoritative", "certified", "canonical",
-    "trusted", "definitive", "authentic")
+    "trusted", "definitive", "authentic",
+    # tg16a authority synonyms beside the exact fields.
+    "authenticated", "real", "true", "valid",
+    "recognized", "recognised", "accredited",
+    "vetted", "proven", "approved", "validated",
+    "attested", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially", "authorised", "authorized")
 
 
 def _twin_stem(name):
@@ -354,9 +401,14 @@ def _twin_stem(name):
 def _twin_dissent(name, value) -> bool:
     """Forged-authority twin denying the claim (tg15a):
     official_filled=False / verified_connected=False /
-    genuine_demo='live' beside exact signal fields."""
+    genuine_demo='live' beside exact signal fields.
+    tg16a: authority synonyms and transformed authority
+    beside a stem are a second voice agreeing or denying;
+    real_volume/true_range telemetry names no stem."""
     if not isinstance(name, str):
         return False
+    if value is not None and _tg16_twin_name(name):
+        return True
     stem = _twin_stem(name)
     if stem not in _TWIN_FALSE_STEMS:
         return False
@@ -385,14 +437,20 @@ _BRAILLE15_SVC = {
 
 def _round15_text_dissent(text, _phrase) -> bool:
     """Chunked-encoded / separated-braille / twin-field
-    dissent in one signal string (tg15a)."""
+    dissent in one signal string (tg15a); tg16a round16
+    births and authority synonyms judge the same way."""
+    if _tg16_text_dissent(text):
+        return True
     for match in re.finditer(
-            r"(?i)\b(?:official|verified|genuine|actual|"
+            r"(?i)\b(official|verified|genuine|actual|"
             r"authoritative|certified|canonical|trusted|"
-            r"definitive|authentic)?[._/|:;\- ]?"
+            r"definitive|authentic|authenticated|real|"
+            r"true|valid|recognized|recognised|"
+            r"accredited|vetted|proven)?[._/|:;\- ]?"
             r"(filled|connected|healthy|ok|confirmed|"
             r"demo)\s*[:=]\s*([a-z0-9]+)", text[:8192]):
-        if _twin_dissent(match.group(1), match.group(2)):
+        _name = (match.group(1) or "") + match.group(2)
+        if _twin_dissent(_name, match.group(3)):
             return True
     if any("\u2800" <= ch <= "\u28ff"
            for ch in text[:8192]):

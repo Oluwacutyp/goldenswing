@@ -215,6 +215,16 @@ def _redact_password(text: str, password: str) -> str:
         variants.add(encoded.lower())
         variants.add(encoded.lower().rstrip("="))
         variants.add(encoded[::-1])
+    # tg16a uu birth and double dress over the round16
+    # spellings ride an auth exception the same way.
+    import binascii as _bin16
+    for single in (base64.b85encode(raw),
+                   base64.a85encode(raw),
+                   _bin16.b2a_uu(raw).strip()):
+        variants.add(single.decode("ascii"))
+        variants.add(base64.b64encode(single).decode("ascii"))
+        variants.add(base64.b85encode(single).decode("ascii"))
+        variants.add(base64.a85encode(single).decode("ascii"))
     if len(password) <= 256:
         # config9b: double-encoded / escaped / shifted / split
         # respellings leaked past the single-layer list —
@@ -267,15 +277,31 @@ def _redact_password(text: str, password: str) -> str:
     _upper = {v.upper() for v in _cores}
 
     def _chunked(match):
-        core = re.sub(r"[_./:;|]", "",
-                      match.group()).rstrip("=")
-        if core in _cores or core.upper() in _upper:
-            return "<redacted>"
+        # Width-aware seam removal beside strip-all:
+        # ascii85 carries ``_`` inside its own spelling.
+        text16 = match.group().strip("\"'()[]{}<>,")
+        if len(text16) < 16:
+            return match.group()
+        cores = {re.sub(r"[_./:;|]", "", text16)}
+        for sep in "_./:;|":
+            for width in range(2, 9):
+                positions = list(range(
+                    width, len(text16), width + 1))
+                if positions and all(
+                        text16[i] == sep for i in positions):
+                    cores.add("".join(
+                        ch for i, ch in enumerate(text16)
+                        if i not in set(positions)))
+        for core in cores:
+            core = core.rstrip("=")
+            if core in _cores or core.upper() in _upper:
+                return "<redacted>"
         return match.group()
 
-    out = re.sub(
-        r"[A-Za-z0-9+/=]{4,}(?:[_./:;|]"
-        r"[A-Za-z0-9+/=]{2,})+", _chunked, out)
+    # tg16a seam-chunked base85/ascii85/uu carries
+    # separator punctuation inside its own chunks, so
+    # the candidate is the whole token; exact core decides.
+    out = re.sub(r"\S+", _chunked, out)
     if len(password) >= 8:
         # Split-secret completion (tg12c): a >=8-char
         # contiguous fragment of the password in one message
@@ -489,6 +515,16 @@ class EmailSender:
             r"(?i)\b(?:pass|pwd)\s*[.|/;:]\s*"
             r"(?!(?:rate|index|count|through|word|words)\b)"
             r"[A-Za-z0-9][A-Za-z0-9_\-]{5,}",
+            "<redacted>", out)
+        # tg16a parenthetical encoding label dress.
+        out = re.sub(
+            r"(?i)\b(?:pass|pwd|password|passwd|"
+            r"passphrase|passcode|secret|token|"
+            r"credential|credentials|apikey|"
+            r"api[ _\-]?key)\s*"
+            r"\((?:uu|morse|punycode|base85|ascii85|"
+            r"base64|rot13|nato|braille|caesar|atbash)\)"
+            r"\s*[:=]?\s*[^\s,;]{4,}",
             "<redacted>", out)
         _honest = []
 

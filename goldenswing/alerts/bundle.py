@@ -50,6 +50,7 @@ from .model import (
     redact_alert_secrets,
     snapshot_bytes,
 )
+from .narrator import encoded_secret_text
 
 #: Contract constants — mirrored from Devon's BUNDLE_FORMAT /
 #: BUNDLE_FORMAT_VERSION / BUNDLE_MANIFEST_NAME (archives.py).
@@ -144,7 +145,9 @@ def _validate_member_name(name, is_dir: bool = False,
     _honest_spaced = _honest_name.replace(
         "-", " ").replace("_", " ")
     if _redact(_honest_spaced) != _honest_spaced or \
-            _redact(_honest_name) != _honest_name:
+            _redact(_honest_name) != _honest_name or \
+            encoded_secret_text(_honest_name) or \
+            encoded_secret_text(_honest_spaced):
         raise ValueError(
             f"bundle member name {name!r} carries a credential")
     # tg15c dissent/forged/encoded member names are a
@@ -152,7 +155,10 @@ def _validate_member_name(name, is_dir: bool = False,
     if _phrase(name) or _phrase(_spaced):
         raise ValueError(
             f"bundle member name {name!r} carries dissent")
-    for _segment in name.rstrip("/").split("/"):
+    # tg16c: honest counters (token_count=42.txt) are
+    # facts, not secret stores; judge segments on the
+    # counter-masked name.
+    for _segment in _honest_name.rstrip("/").split("/"):
         if _segment.casefold() in _SECRET_SEGMENTS or \
                 _SECRET_NAME_RE.match(_segment):
             raise ValueError(
@@ -232,7 +238,8 @@ def _validate_text(value, field: str,
     # or filesystem path in created_by/kind is disclosure
     # packed into every bundle, never a family label.
     if _regex.search(value) or _phrase(value) or \
-            _redact(value) != value:
+            _redact(value) != value or \
+            encoded_secret_text(value):
         # tg10c dress: provider prefixes, encoded/space
         # separators, session/chat/cookie/authorization and
         # small-caps labels all rode created_by verbatim.

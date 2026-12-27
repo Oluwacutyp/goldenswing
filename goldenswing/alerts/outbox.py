@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import itertools
 import json
 import math
@@ -52,6 +53,7 @@ from .model import (
 )
 from .narrator import (
     _MENTION_FOLD,
+    _redact16_text,
     decoded_readings,
     duplicate_key_dissent,
     encoded_secret_text,
@@ -360,6 +362,32 @@ _MIRROR_ID = "8858363750"
 _FOLD_ENV_KEY_CACHE: dict = {}
 
 
+def _seal16(key, value):
+    # Checksummed cache seal (tg16c): a planted entry
+    # whose checksum does not bind it to its key is
+    # recomputed, never read as authority.
+    return hashlib.sha256(
+        (repr(key) + "\0" + repr(value)).encode()
+    ).hexdigest()
+
+
+def _cache16_get(cache, key):
+    entry = cache.get(key)
+    if entry is None:
+        return None, False
+    try:
+        value, seal = entry
+    except Exception:  # noqa: BLE001 - poisoned entry
+        return None, False
+    return value, seal == _seal16(key, value)
+
+
+def _cache16_put(cache, key, value, cap):
+    if len(cache) >= cap:
+        cache.clear()
+    cache[key] = (value, _seal16(key, value))
+
+
 def _fold_env_key(key) -> str:
     """Env key canon (config13b): confusable/invisible/
     leet/concatenated/spaced dress of an authority var
@@ -369,15 +397,13 @@ def _fold_env_key(key) -> str:
     text = exact_str(key) if isinstance(key, str) else None
     if text is None or len(text) > 128:
         return ""
-    hit = _FOLD_ENV_KEY_CACHE.get(text)
-    if hit is not None:
+    hit, sealed = _cache16_get(_FOLD_ENV_KEY_CACHE, text)
+    if sealed:
         return hit
     if text.isascii():
         folded = text.casefold().translate(_MENTION_FOLD)
         result = re.sub(r"[^a-z0-9]", "", folded).upper()
-        if len(_FOLD_ENV_KEY_CACHE) >= 4096:
-            _FOLD_ENV_KEY_CACHE.clear()
-        _FOLD_ENV_KEY_CACHE[text] = result
+        _cache16_put(_FOLD_ENV_KEY_CACHE, text, result, 4096)
         return result
     folded = unicodedata.normalize("NFKD", text)
     folded = "".join(
@@ -386,9 +412,7 @@ def _fold_env_key(key) -> str:
         and unicodedata.category(ch) != "Cf")
     folded = folded.casefold().translate(_MENTION_FOLD)
     result = re.sub(r"[^a-z0-9]", "", folded).upper()
-    if len(_FOLD_ENV_KEY_CACHE) >= 4096:
-        _FOLD_ENV_KEY_CACHE.clear()
-    _FOLD_ENV_KEY_CACHE[text] = result
+    _cache16_put(_FOLD_ENV_KEY_CACHE, text, result, 4096)
     return result
 
 
@@ -409,18 +433,20 @@ def _env_key_plausible(key: str) -> bool:
         "CZAR", "SUPREME",
         # config15b forged twins.
         "OFFICIAL", "VERIFIED", "GENUINE", "ACTUAL",
-        "CONNECTED", "HEALTHY"))
+        "CONNECTED", "HEALTHY",
+        # tg16c authority synonyms.
+        "AUTHENTICATED", "VALID", "REAL", "TRUE",
+        "RECOGNIZED", "RECOGNISED", "APPROVED",
+        "VALIDATED", "TRUSTED", "CERTIFIED"))
 
 
 def _canon_names(names) -> frozenset:
     key = tuple(names)
-    hit = _ENV_CANON_CACHE.get(key)
-    if hit is None:
+    hit, sealed = _cache16_get(_ENV_CANON_CACHE, key)
+    if not sealed:
         hit = frozenset(
             _fold_env_key(name) for name in key)
-        if len(_ENV_CANON_CACHE) >= 256:
-            _ENV_CANON_CACHE.clear()
-        _ENV_CANON_CACHE[key] = hit
+        _cache16_put(_ENV_CANON_CACHE, key, hit, 256)
     return hit
 
 
@@ -539,14 +565,12 @@ _SYNONYMS_CACHE: dict = {}
 def _synonyms_for(name: str):
     # perf21b: synonym frozenset + max length are pure
     # per canonical name; rebuilt per authority read.
-    hit = _SYNONYMS_CACHE.get(name)
-    if hit is None:
+    hit, sealed = _cache16_get(_SYNONYMS_CACHE, name)
+    if not sealed:
         synonyms = frozenset(_ENV_SYNONYMS.get(name, ()))
         hit = (synonyms, max(
             (len(n) for n in synonyms), default=0))
-        if len(_SYNONYMS_CACHE) >= 256:
-            _SYNONYMS_CACHE.clear()
-        _SYNONYMS_CACHE[name] = hit
+        _cache16_put(_SYNONYMS_CACHE, name, hit, 256)
     return hit
 
 
@@ -663,7 +687,15 @@ def _env_named_values(snapshot, names):
 #: mirror (or dissenting) beside honest config stayed LIVE.
 #: The key is judged on its reading, never for arming:
 #: agreeing restatements stay live, dissent tightens.
-_FORGED15_PRES = ("OFFICIAL", "VERIFIED", "GENUINE", "ACTUAL")
+_FORGED15_PRES = (
+    "OFFICIAL", "VERIFIED", "GENUINE", "ACTUAL",
+    "APPROVED", "VALIDATED", "ATTESTED", "ACCREDITED",
+    "CONFIRMED", "VETTED", "PROVEN", "AUTHORISED",
+    "AUTHORIZED", "ENDORSED", "SANCTIONED", "LEGITIMATE",
+    "LEGIT", "OFFICIALLY", "REAL", "RECOGNIZED",
+    "RECOGNISED", "TRUE", "TRUSTED", "CERTIFIED",
+    "AUTHENTIC", "CANONICAL", "AUTHORITATIVE",
+    "DEFINITIVE", "AUTHENTICATED", "VALID")
 _NATO15_WORDS = frozenset((
     "alfa", "bravo", "charlie", "delta", "echo", "foxtrot",
     "golf", "hotel", "india", "juliett", "kilo", "lima",
@@ -717,8 +749,9 @@ def _env_key_kind15(key):
     or braille reading.  Cached per key spelling."""
     if type(key) is not str or not key or len(key) > 512:
         return None
-    if key in _ENV_KIND15_CACHE:
-        return _ENV_KIND15_CACHE[key]
+    hit, sealed = _cache16_get(_ENV_KIND15_CACHE, key)
+    if sealed:
+        return hit
     kind = _classify_env_key15(key)
     if kind is None:
         tokens = [t for t in re.split(
@@ -733,15 +766,22 @@ def _env_key_kind15(key):
                 and all(len(s) <= 8 for s in segments)
                 and re.fullmatch(r"[A-Za-z0-9+/=._/:;|-]+", key)
                 and not key.upper().startswith(
-                    ("GS_", "GOLDENSWING_", "TELEGRAM_"))))
+                    ("GS_", "GOLDENSWING_", "TELEGRAM_")))
+            # tg16c round16 dress of an authority twin:
+            # seam/double/morse/punycode/caesar segment
+            # beside OWNER/MIRROR, judged on its reading.
+            or (not key.upper().startswith(
+                    ("GS_", "GOLDENSWING_", "TELEGRAM_"))
+                and (_env_key_plausible(key)
+                     or any(not (c.isupper() or c.isdigit()
+                                 or c == "_")
+                            for c in key))))
         if dressed:
             for reading in decoded_readings(key):
                 kind = _classify_env_key15(reading)
                 if kind is not None:
                     break
-    if len(_ENV_KIND15_CACHE) >= 4096:
-        _ENV_KIND15_CACHE.clear()
-    _ENV_KIND15_CACHE[key] = kind
+    _cache16_put(_ENV_KIND15_CACHE, key, kind, 4096)
     return kind
 
 
@@ -1736,6 +1776,8 @@ def _redact_secret_shapes_inner(text: str,
     # the model redactor owns that reading.
     if re.search(r"(?:\b[A-Za-z]\s+){3,}[A-Za-z]\b", text):
         text = redact_alert_secrets(text)
+    # tg16c dressed secret label beside its value.
+    text = _redact16_text(text)
     # config14b encoded-span dress: a whole text (or token
     # span) whose decoded reading is a labelled secret —
     # base85/rot47/caesar/QP/uu/morse/double dress — redacts

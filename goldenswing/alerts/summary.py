@@ -9,6 +9,7 @@ numbers are the audited ones, not a side counter's.
 from __future__ import annotations
 
 import functools
+import hashlib
 import html as _html
 import math
 import re
@@ -41,7 +42,7 @@ from .model import (
     redact_alert_secrets,
     single_line_text,
 )
-from .narrator import decoded_readings
+from .narrator import _redact16_text, decoded_readings
 
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -81,7 +82,7 @@ def _restore_canonical(_env14=_restore14_env) -> None:
         globals()[name] = dict(_value) \
             if type(_value) is dict else _value
     for _fn in (_leet_squash_cached, _vocab_cached,
-                _pair_squash):
+                _pair_squash_cached):
         _fn.cache_clear()
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a",
                        "5": "s", "7": "t", "@": "a", "$": "s"})
@@ -101,13 +102,29 @@ def _leet_canon(text: str) -> str:
         .replace("l", "1").replace("i", "1")
 
 
+def _seal16(key, value):
+    # Checksummed cache seal (tg16c): binds a cached
+    # verdict to its key and the vocabularies it was
+    # computed under; a mismatch recomputes.
+    return hashlib.sha256(
+        (repr(key) + "\0" + repr(value) + "\0"
+         + str(id(_SECRET_WORDS)) + ":"
+         + str(len(_SECRET_WORDS))).encode()).hexdigest()
+
+
 def _leet_squash(text: str) -> str:
-    return _leet_squash_cached(str.__str__(text))
+    stored = str.__str__(text)
+    value, seal = _leet_squash_cached(stored)
+    if seal != _seal16(stored, value):
+        _leet_squash_cached.cache_clear()
+        value, seal = _leet_squash_cached(stored)
+    return value
 
 
 @functools.lru_cache(maxsize=8192)
-def _leet_squash_cached(text: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", _leet_canon(text))
+def _leet_squash_cached(text: str):
+    value = re.sub(r"[^a-z0-9]", "", _leet_canon(text))
+    return value, _seal16(text, value)
 
 
 # perf20a: constant vocabularies canonicalised once, not
@@ -161,13 +178,19 @@ def _vocab(value) -> frozenset:
         # perf21b: cached frozenset itself — every caller
         # only intersects/tests membership; the set() copy
         # per key/value per record was pure overhead.
-        return _vocab_cached(stored)
+        # tg16c: checksummed seal verified per read.
+        result, seal = _vocab_cached(stored)
+        if seal != _seal16(stored, result):
+            _vocab_cached.cache_clear()
+            result, seal = _vocab_cached(stored)
+        return result
     return frozenset(_vocab_uncached(stored))
 
 
 @functools.lru_cache(maxsize=8192)
-def _vocab_cached(stored: str) -> frozenset:
-    return frozenset(_vocab_uncached(stored))
+def _vocab_cached(stored: str):
+    result = frozenset(_vocab_uncached(stored))
+    return result, _seal16(stored, result)
 
 
 def _vocab_uncached(stored: str) -> set:
@@ -225,9 +248,18 @@ _PCT_EQ_RE = re.compile(r"%(?:3d|3a)", re.IGNORECASE)
 
 
 @functools.lru_cache(maxsize=8192)
+def _pair_squash_cached(word: str):
+    value = re.sub(r"[^a-z0-9]", "",
+                   _canon(word).translate(_LEET))
+    return value, _seal16(word, value)
+
+
 def _pair_squash(word: str) -> str:
-    return re.sub(r"[^a-z0-9]", "",
-                  _canon(word).translate(_LEET))
+    value, seal = _pair_squash_cached(word)
+    if seal != _seal16(word, value):
+        _pair_squash_cached.cache_clear()
+        value, seal = _pair_squash_cached(word)
+    return value
 
 
 _HONEST_COMPOUND_RE = re.compile(
@@ -272,6 +304,8 @@ def _redact_secrets(text: str, _preflight=_redact,
     # passphrase/mnemonic/wallet-seed tails, login/
     # verification/pin codes, auth-token/x-api-key/
     # private-key/ssh-key values.
+    # tg16c dressed secret label beside its value.
+    text = _redact16_text(text)
     # Encoded secret dress (journal14b) first.
     text = _redact14_encoded(text)
     text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
@@ -817,7 +851,15 @@ def _claim_false_value(value) -> bool:
 _FORGED15_SQ = frozenset(
     pre + suf
     for pre in ("official", "verified", "genuine",
-                "actual")
+                "actual", "approved", "validated",
+                "attested", "accredited", "confirmed",
+                "vetted", "proven", "authorised",
+                "authorized", "endorsed", "sanctioned",
+                "legitimate", "legit", "officially",
+                "real", "recognized", "recognised",
+                "true", "trusted", "certified",
+                "authentic", "canonical", "authoritative",
+                "definitive", "authenticated", "valid")
     for suf in ("connected", "healthy", "ok", "filled",
                 "confirmed", "demo"))
 

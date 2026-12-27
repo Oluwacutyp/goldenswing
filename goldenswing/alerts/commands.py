@@ -64,7 +64,13 @@ from ..state_io import replace_with_retry, secret_bearing
 from . import callbacks as _callbacks
 from .bundle import (BUNDLE_MANIFEST_NAME, _validate_member_name,
                      bundle_manifest_bytes, bytes_member)
-from .callbacks import _redact_text, _safe_exc
+from .callbacks import (
+    _forged16,
+    _redact_text,
+    _safe_exc,
+    _secret_assignment16,
+    _tg16_readings,
+)
 from .markup import _clean_text
 from .narrator import (
     _MENTION_FOLD,
@@ -220,7 +226,8 @@ def _shape_ok(container, known) -> bool:
         if _twin_canon(key) in canons:
             return False
         if any(_twin_canon(reading) in canons
-               for reading in _tg15_readings(key)):
+               for reading in _tg15_readings(key)
+               + _tg16_readings(key)):
             return False
     return True
 
@@ -346,6 +353,28 @@ _FORGED_TG15B = tuple(
     "confirmed", "mirror", "is_mirror", "mirror_owner",
     "mirror_user")
 
+#: tg16b authority-synonym twins: authenticated/real/
+#: true/valid/recognized/recognised beside identity/
+#: owner (and demo/connected/ok/...) minted the verdict
+#: they name beside the exact from/chat fields.  Honest
+#: real_volume/true_range/official name no twin and
+#: keep dispatching.
+_AUTH_TG16B = ("authenticated", "real", "true", "valid",
+               "recognized", "recognised")
+_FORGED_TG16B = tuple(
+    f"{pre}_{word}"
+    for pre in _AUTH_TG16B
+    for word in (
+        "owner", "owner_id", "is_owner", "identity",
+        "demo", "connected", "ok", "healthy", "filled",
+        "confirmed", "authorized", "authorised",
+        "approved", "sender", "sender_id", "from", "chat",
+        "execute", "admin", "user", "user_id", "account",
+        "authority", "consent", "permission", "access",
+        "can_trade", "can_execute", "trade", "mirror",
+        "mirror_id", "is_mirror", "mirror_owner",
+        "mirror_user", "mirror_chat_id"))
+
 _FORGED_AUTHORITY = (
     "sender", "author", "user", "from_user", "sender_id",
     "user_id", "chat_id", "owner_id", "owner", "is_owner",
@@ -427,7 +456,8 @@ _FORGED_AUTHORITY = (
     "broadcast_to", "share_with", "visibility",
     "audience_id", "commanding_user", "issuing_user",
     "requesting_user", "operator_user", "approver_id",
-    "grantor_id") + _FORGED_TG14B + _FORGED_TG15B
+    "grantor_id") + _FORGED_TG14B + _FORGED_TG15B \
+    + _FORGED_TG16B
 
 #: Forged fields inside a from/chat subdict (tg10a): a User/Chat
 #: carries id/is_bot/type plus profile fields, never a second
@@ -475,7 +505,8 @@ _FORGED_SUB = (
     "execute_permission", "trading_authority",
     "full_control", "unrestricted", "send_to",
     "visibility", "share_with", "main_user",
-    "primary_user", "senior_admin", "system_admin") + _FORGED_TG14B + _FORGED_TG15B
+    "primary_user", "senior_admin", "system_admin") \
+    + _FORGED_TG14B + _FORGED_TG15B + _FORGED_TG16B
 
 #: Forged update-payload vocabulary (tg10a): plural/reversed
 #: payload twins beside the real payload are a second read of
@@ -562,11 +593,14 @@ _PHRASE_AUTHORITY = (
     # "verified demo" / "genuine connected" / "actual ok"
     # in an extra field minted the verdict they name.
     (pre, word)
-    for pre in ("official", "verified", "genuine", "actual")
-    for word in ("owner", "demo", "connected", "ok",
-                 "healthy", "filled", "confirmed",
+    for pre in ("official", "verified", "genuine", "actual",
+                "authenticated", "real", "true", "valid",
+                "recognized", "recognised")
+    for word in ("owner", "identity", "demo", "connected",
+                 "ok", "healthy", "filled", "confirmed",
                  "authorized", "authorised", "approved",
-                 "sender", "execute", "admin", "user"))
+                 "sender", "execute", "admin", "user",
+                 "account", "authority"))
 _PHRASE_DISSENT = (
     ("not", "authorized"), ("not", "authorised"),
     ("unauthorized",), ("unauthorised",),
@@ -938,6 +972,10 @@ def _encoded_readings(exact: str) -> tuple:
             re.sub(r"=\r?\n", "", bounded)))
     for reading in _tg15_readings(bounded):
         _add(reading)
+    # tg16b births ride beside them: seam/double
+    # b85/a85/uu/morse/punycode/caesar readings.
+    for reading in _tg16_readings(bounded):
+        _add(reading)
     for match in re.finditer(
             r"(?<![0-9A-Fa-f])"
             r"(?:[0-9A-Fa-f]{2}[ :.\-;|/_]){5,}"
@@ -963,6 +1001,35 @@ def _encoded_readings(exact: str) -> tuple:
     return tuple(out)
 
 
+def _phrase_index(_cache={}):  # noqa: B006
+    """Phrase vocabularies indexed by width/concat
+    (tg16b): the linear phrase scan paid ~50ms per
+    honest note; the index is keyed by the vocabulary
+    objects themselves, so a rebound vocabulary
+    rebuilds and the restored one reuses its index."""
+    key = (id(_PHRASE_AUTHORITY), id(_PHRASE_DISSENT))
+    hit = _cache.get(key)
+    if hit is not None and hit[0] is _PHRASE_AUTHORITY \
+            and hit[1] is _PHRASE_DISSENT:
+        return hit[2]
+    by_width = {}
+    single = set()
+    concat = set()
+    for phrase in _PHRASE_AUTHORITY + _PHRASE_DISSENT:
+        if len(phrase) == 1:
+            single.add(phrase)
+            continue
+        by_width.setdefault(len(phrase), set()).add(phrase)
+        joined = "".join(phrase)
+        if len(joined) >= 7:
+            concat.add(joined)
+    index = (by_width, single, concat)
+    if len(_cache) > 8:
+        _cache.clear()
+    _cache[key] = (_PHRASE_AUTHORITY, _PHRASE_DISSENT, index)
+    return index
+
+
 def _phrase_junk_text(text, _depth: int = 0,
                       _budget=None, _seen=None) -> bool:
     exact = _exact_text(text)
@@ -976,6 +1043,8 @@ def _phrase_junk_text(text, _depth: int = 0,
         return False
     _seen.add(exact)
     if duplicate_key_dissent(exact):
+        return True
+    if _forged16(exact):
         return True
     words = _phrase_words(exact)
     if not words:
@@ -1005,28 +1074,24 @@ def _phrase_junk_text(text, _depth: int = 0,
             collapsed.append(word)
     readings = [words] if collapsed == words \
         else [words, collapsed]
+    by_width, single, concat = _phrase_index()
     for reading in readings:
         joined = tuple(reading)
-        for phrase in _PHRASE_AUTHORITY + _PHRASE_DISSENT:
-            width = len(phrase)
-            if width == 1:
-                # Single-word verdicts count only as the whole
-                # value ("denied"), never inside honest prose.
-                if joined == phrase:
-                    return True
-                continue
+        # Single-word verdicts count only as the whole
+        # value ("denied"), never inside honest prose.
+        if joined in single:
+            return True
+        for width, phrases in by_width.items():
             for i in range(len(reading) - width + 1):
-                if tuple(reading[i:i + width]) == phrase:
+                if tuple(reading[i:i + width]) in phrases:
                     return True
-            # Concatenated dress (tg13a): "notauthorized" /
-            # "donotexecute" is the phrase with its spaces
-            # dropped, glued at a word edge.
-            concat = "".join(phrase)
-            if len(concat) >= 7 and any(
-                    word == concat
-                    or word.startswith(concat)
-                    or word.endswith(concat)
-                    for word in reading):
+        # Concatenated dress (tg13a): "notauthorized" /
+        # "donotexecute" is the phrase with its spaces
+        # dropped, glued at a word edge.
+        for word in reading:
+            if word in concat or any(
+                    word[:n] in concat or word[-n:] in concat
+                    for n in range(7, len(word))):
                 return True
     if _depth < 3:
         # Recursive encoded dress (tg14b): double base64/
@@ -1129,7 +1194,8 @@ def _extra_value_junk(value, depth: int = 0,
                                   + _FORGED_SUB
                                   + _INDIRECT_AUTHORSHIP))
                         for reading in _tg15_readings(
-                            exact_key))):
+                            exact_key)
+                        + _tg16_readings(exact_key))):
                 return True
             if _extra_value_junk(item, depth + 1, budget):
                 return True
@@ -1185,7 +1251,8 @@ def _phrase_junk(container, genuine) -> bool:
                         tuple(_FORGED_AUTHORITY
                               + _FORGED_SUB
                               + _INDIRECT_AUTHORSHIP))
-                    for reading in _tg15_readings(key)) \
+                    for reading in _tg15_readings(key)
+                    + _tg16_readings(key)) \
                 or _extra_value_junk(value):
             return True
     return False
@@ -1979,10 +2046,13 @@ def _valid_tg_id(value) -> str | None:
 _MIRROR_ID = "8858363750"
 
 
-def _owner_id(value) -> str | None:
-    """Canonical owner-slot id, or None: the mirror is never it."""
+def _owner_id(value, _mirror="8858363750") -> str | None:
+    """Canonical owner-slot id, or None: the mirror is
+    never it.  The mirror id is pinned in the default
+    (tg16b): a handler rebinding _MIRROR_ID mid-dispatch
+    cannot make the mirror the owner on re-entry."""
     valid = _valid_tg_id(value)
-    return None if valid == _MIRROR_ID else valid
+    return None if valid == _mirror else valid
 
 
 def _parse_recipient_ids(raw) -> list[str]:
@@ -2525,7 +2595,7 @@ _DISPATCH_VOCAB = (
     "CommandResult", "CommandContext", "_respelled_keys",
     "secret_bearing", "is_owner_callback", "is_owner_message",
     "_DISPATCH_VOCAB", "_dispatch_snapshot",
-    "_dispatch_restore", "_phrase_junk", "_twin_canon",
+    "_dispatch_restore", "_phrase_junk", "_phrase_index", "_twin_canon",
     "_shape_ok", "_authority_snapshot", "_msg_and_edited",
     "_HOMOGLYPHS", "_LEET", "_fold_text", "_phrase_fold",
     "_phrase_words", "_phrase_junk_text", "_extra_value_junk",
@@ -2542,6 +2612,17 @@ _DISPATCH_VOCAB = (
     # tg15b: forged twins + dress readings snapshot too.
     "_FORGED_TG15B", "_tg15_readings", "_NATO_TG15",
     "_BRAILLE_TG15",
+    # tg16b: synonym twins + birth readings + frozen
+    # export helpers snapshot beside them.
+    "_AUTH_TG16B", "_FORGED_TG16B", "_tg16_readings",
+    "_forged16", "_secret_assignment16",
+    "_redact_text_frozen", "_export_redact_frozen",
+    "_secret_bearing_frozen", "_replace_with_retry_frozen",
+    "_strict_key_canons", "_decode_alias", "_canon_key",
+    "_encoded_secret_token", "_dress15_key_readings",
+    "_redact_pass15", "_PASS15_GUARDS",
+    "_clean_reply_markup", "_bounded_clean",
+    "_export_redact",
     "_normalize_command_name", "_valid_tg_id", "_owner_id",
     "_parse_recipient_ids", "_alert_recipient_ids",
     "_msg_of", "_norm_bot_username", "_sub_snapshot",
@@ -2616,12 +2697,33 @@ def _dispatch_snapshot(router):
             attrs[attr] = getattr(router, attr)
         except BaseException:  # noqa: BLE001 — evil getattr
             attrs[attr] = None
+    # Env pin (tg16b): a handler rewriting GS_TELEGRAM_*
+    # config mid-dispatch (alert recipients, bot
+    # username) minted a welcome/authority the gate
+    # never granted; restore puts the config back.
+    try:
+        env = {key: value for key, value in os.environ.items()
+               if key.startswith("GS_TELEGRAM_")}
+    except BaseException:  # noqa: BLE001 - junk environ
+        env = {}
     return (vocab, stores, attrs,
-            _callbacks._vocab_snapshot(), classes)
+            _callbacks._vocab_snapshot(), classes, env)
 
 
 def _dispatch_restore(router, snapshot) -> None:
-    vocab, stores, attrs, cb_vocab, classes = snapshot
+    vocab, stores, attrs, cb_vocab, classes = snapshot[:5]
+    env = snapshot[5] if len(snapshot) > 5 else None
+    if type(env) is dict:
+        try:
+            for key in [k for k in os.environ
+                        if k.startswith("GS_TELEGRAM_")
+                        and k not in env]:
+                del os.environ[key]
+            for key, value in env.items():
+                if os.environ.get(key) != value:
+                    os.environ[key] = value
+        except BaseException:  # noqa: BLE001,S110
+            pass
     _callbacks._vocab_restore(cb_vocab)
     for cls, saved in classes:
         for name in list(cls.__dict__):
@@ -2750,13 +2852,22 @@ class CommandRouter:
                     f"conflicting command alias: {alias_key!r}")
             self.aliases[alias_key] = target
 
-    def dispatch(self, update: dict, ctx: CommandContext
-                 ) -> tuple[CommandResult | None, str | None]:
+    def dispatch(self, update: dict, ctx: CommandContext,
+                 _pin=[]) -> tuple[  # noqa: B006
+                     CommandResult | None, str | None]:
         """Return (result, reply_chat_id).  ``(None, None)`` = ignore
         silently (not a command, not the owner, nothing to say).
         Total on junk shapes: a malformed update (non-dict message,
         non-text text, junk chat/from) is ignored, never raised
         into the poll loop."""
+        # Pin stack (tg16b): a handler mutating router
+        # owner slots, _MIRROR_ID, vocabularies or env
+        # mid-dispatch and re-entering dispatch minted
+        # mirror authority before any restore ran.  A
+        # same-thread re-entry first restores the pinned
+        # snapshot, so mutation mints nothing.
+        if _pin and _pin[-1][0] == threading.get_ident():
+            _dispatch_restore(_pin[-1][1], _pin[-1][2])
         # Snapshot authority config once (tg6b): a flipping
         # owner_user_id property once passed the gate as the
         # owner, then routed the sensitive reply to the mirror.
@@ -2933,6 +3044,7 @@ class CommandRouter:
         # that un-poisons the next dispatch.
         _restore = _dispatch_restore
         _snapshot = _dispatch_snapshot(self)
+        _pin.append((threading.get_ident(), self, _snapshot))
         try:
             result = handler(ctx, args)
         except BaseException as exc:  # noqa: BLE001
@@ -2940,9 +3052,13 @@ class CommandRouter:
             # propagated and killed the poll/worker loop; a
             # command never breaks the loop, whatever it raises.
             _restore(self, _snapshot)
+            if _pin and _pin[-1][1] is self:
+                _pin.pop()
             return CommandResult(
                 text=f"{name} failed: {_safe_exc(exc)}"), reply_chat
         _restore(self, _snapshot)
+        if _pin and _pin[-1][1] is self:
+            _pin.pop()
         if not isinstance(result, CommandResult):
             # A handler returning junk once crashed the reply path
             # (result.text on a str) — name it, never silence.
@@ -4064,6 +4180,9 @@ def _dress15_key_readings(key) -> tuple:
     if type(key) is not str or not key or len(key) > 512:
         return ()
     out: list = []
+    for reading in _tg16_readings(key):
+        if reading not in out:
+            out.append(reading)
 
     def add(candidate):
         if candidate and candidate != key \
@@ -4141,7 +4260,8 @@ def _redact_pass15(text: str) -> str:
 
     return re.sub(
         r"(?i)(?<![A-Za-z0-9])"
-        r"((?:(?:official|verified|genuine|actual)[_-])?"
+        r"((?:(?:official|verified|genuine|actual|authenticated"
+        r"|real|true|valid|recognized|recognised)[_-])?"
         r"(?:pass|pwd)"
         r"(?:[_ ](rate|index|count))?\b"
         r"\s*(?:is|was|are|were|:|=|\.|\||/|;|,)?\s*)(\S+)"
@@ -4213,7 +4333,12 @@ def _decode_alias(text: str) -> str | None:
                        "password", "passwd", "secret",
                        "token", "pwd", "passphrase",
                        "passcode", "credential",
-                       "credentials"):
+                       "credentials", "owner", "identity",
+                       "authenticatedowner", "realowner",
+                       "trueowner", "validowner",
+                       "recognizedowner", "recognisedowner",
+                       "authenticatedidentity",
+                       "valididentity"):
             return cand
     return usable[0] if usable else None
 
@@ -4235,6 +4360,9 @@ def _encoded_secret_token(token: str, depth: int = 0) -> bool:
     secret shape is that secret (data11c)."""
     if depth > 3:
         return False
+    if any(_secret_assignment16(reading)
+           for reading in _tg16_readings(token)):
+        return True
     candidates = []
     if re.fullmatch(r"[0-9A-Fa-f]+", token) \
             and len(token) % 2 == 0 and len(token) >= 24:

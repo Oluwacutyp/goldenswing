@@ -54,7 +54,7 @@ from types import MappingProxyType
 from . import outbox
 from .callbacks import AlertAction, _redact_text, make_callback_data
 from .markup import _clean_text, _exact_text, caption_parts, render_messages
-from .model import Alert, SendResult, direction_value
+from .model import Alert, SendResult, _readings16, direction_value
 from .narrator import decoded_readings, duplicate_key_dissent, phrase_dissent
 
 _API_PHOTO = "https://api.telegram.org/bot{token}/sendPhoto"
@@ -195,6 +195,26 @@ _REDACT_SEP_RE = re.compile(
     r"\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff]+")
 
 
+def _seam_variants(text: str):
+    """Seam-stripped readings of chunked dress (tg16a):
+    stripping every separator loses separators that were
+    part of the encoding itself (ascii85 carries ``_``),
+    so width-aware seam removal judges beside it."""
+    out = {re.sub(r"[_./:;|]", "", text)}
+    for sep in "_./:;|":
+        if sep not in text:
+            continue
+        for width in range(2, 9):
+            positions = list(range(width, len(text),
+                                   width + 1))
+            if positions and all(
+                    text[i] == sep for i in positions):
+                out.add("".join(
+                    ch for i, ch in enumerate(text)
+                    if i not in set(positions)))
+    return out
+
+
 def _redact(text, token=None) -> str:
     """Bot token never rides in a detail/journal line, whether it
     arrived via an exception URL or an API description echo.
@@ -255,17 +275,21 @@ def _redact(text, token=None) -> str:
         _blob_upper = {b.upper() for b in _blob_cores}
 
         def _chunked_blob(match):
-            stripped = re.sub(r"[_./:;|]", "", match.group())
-            core = stripped.rstrip("=")
-            if core in _blob_cores \
-                    or core.upper() in _blob_upper:
-                return "<redacted>"
+            token = match.group().strip("\"'()[]{}<>,")
+            if len(token) < 16:
+                return match.group()
+            for stripped in _seam_variants(token):
+                core = stripped.rstrip("=")
+                if core in _blob_cores \
+                        or core.upper() in _blob_upper:
+                    return "<redacted>"
             return match.group()
 
-        out = re.sub(
-            r"[A-Za-z0-9+/=]{4,}(?:[_./:;|]"
-            r"[A-Za-z0-9+/=]{2,})+",
-            _chunked_blob, out)
+        # tg16a: seam-chunked base85/ascii85/uu carries
+        # separator punctuation inside its own chunks, so
+        # the candidate is the whole whitespace token and
+        # the exact seam-stripped core match decides.
+        out = re.sub(r"\S+", _chunked_blob, out)
     # config10b: generic secret dress (smtp_password=,
     # refresh_token=, session=/cookie/Basic blobs, leet
     # labels) rode error detail verbatim — this redactor
@@ -281,6 +305,18 @@ def _redact(text, token=None) -> str:
         r"(?i)\b(?:pass|pwd)\s*[.|/;:]\s*"
         r"(?!(?:rate|index|count|through|word|words)\b)"
         r"[A-Za-z0-9][A-Za-z0-9_\-]{5,}",
+        "<redacted>", out)
+    # tg16a parenthetical encoding dress: ``pass (base85)
+    # <secret>`` names its own decoding; the value is the
+    # credential however it is spelled.  Honest compounds
+    # carry no parenthetical and stand below.
+    out = re.sub(
+        r"(?i)\b(?:pass|pwd|password|passwd|passphrase|"
+        r"passcode|secret|token|credential|credentials|"
+        r"apikey|api[ _\-]?key)\s*"
+        r"\((?:uu|morse|punycode|base85|ascii85|base64|"
+        r"rot13|nato|braille|caesar|atbash)\)\s*[:=]?\s*"
+        r"[^\s,;]{4,}",
         "<redacted>", out)
     protected, restore = _protect_honest_vocab(out)
     # Plain-phrase tail first: the shape redactor alone
@@ -367,6 +403,18 @@ def _redact_forms(exact_token: str):
         blobs.append(_text.rstrip("="))
         blobs.append(_text.lower())
         blobs.append(_text.lower().rstrip("="))
+    # tg16a uu birth and double dress: uu of the token,
+    # and a second base64/base85 layer over the
+    # base85/ascii85/uu spelling, ride detail the same way.
+    import binascii as _bin16
+    _singles = (base64.b85encode(_raw),
+                base64.a85encode(_raw),
+                _bin16.b2a_uu(_raw).strip())
+    blobs.extend(_b.decode("ascii") for _b in _singles)
+    for _single in _singles:
+        blobs.append(base64.b64encode(_single).decode("ascii"))
+        blobs.append(base64.b85encode(_single).decode("ascii"))
+        blobs.append(base64.a85encode(_single).decode("ascii"))
     blobs.append("".join(f"&#{ord(ch)};" for ch in exact_token))
     blobs.append("".join(
         f"&#x{ord(ch):x};" for ch in exact_token))
@@ -422,6 +470,17 @@ def _secret_variants_exact(secret: str) -> tuple:
         text = blob.decode("ascii")
         variants.add(text)
         variants.add(text.rstrip("="))
+    # tg16a uu birth + double dress over the round16
+    # spellings: a uu token, or base64/base85 of its
+    # base85/ascii85/uu form, is the bearer secret.
+    import binascii as _bin16
+    for single in (base64.b85encode(raw),
+                   base64.a85encode(raw),
+                   _bin16.b2a_uu(raw).strip()):
+        variants.add(single.decode("ascii"))
+        variants.add(base64.b64encode(single).decode("ascii"))
+        variants.add(base64.b85encode(single).decode("ascii"))
+        variants.add(base64.a85encode(single).decode("ascii"))
     variants.add(secret.translate(str.maketrans(
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
         "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")))
@@ -651,6 +710,27 @@ def _decoded_blob_texts(text: str, _dedupe: bool = False):
                     blob.upper() + "=" * (-len(blob) % 8)))
             except Exception:  # noqa: BLE001,S110 — junk blob
                 pass
+        # tg16a round16 births: canonical base85/ascii85/
+        # uu layers decode like base64 does; re-encode
+        # exactness keeps junk blobs junk.
+        if len(blob) % 5 == 0:
+            for decoder, encoder in (
+                    (base64.b85decode, base64.b85encode),
+                    (base64.a85decode, base64.a85encode)):
+                try:
+                    raw85 = decoder(blob.encode("ascii"))
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if encoder(raw85).decode("ascii") == blob:
+                    candidates.append(raw85)
+        try:
+            import binascii as _bin16
+            raw_uu = _bin16.a2b_uu(blob.encode("ascii"))
+            if raw_uu and _bin16.b2a_uu(
+                    raw_uu).decode("ascii").strip() == blob:
+                candidates.append(raw_uu)
+        except Exception:  # noqa: BLE001,S110 -- junk blob
+            pass
         for raw in candidates:
             if raw and len(raw) <= 8192:
                 # latin-1 keeps NUL-threaded UTF-16 readable
@@ -1348,17 +1428,21 @@ _SNAKE_TOKEN_RE = re.compile(
 _REGISTRY_NAMES_CACHE: frozenset | None = None
 
 
-def _registry_names() -> frozenset:
-    global _REGISTRY_NAMES_CACHE
-    if _REGISTRY_NAMES_CACHE is None:
+def _registry_names(_cache=[None]) -> frozenset:  # noqa: B006
+    # Closure cache (tg16a, model geo16c shape): a planted
+    # module-level registry cache naming a dissent field
+    # honest is not authority; only the real registry
+    # protects names.  The module global stays as a decoy
+    # other surfaces may read, never as the verdict.
+    if _cache[0] is None:
         try:
             from ..execution.playbook_registry import PLAYBOOK_NAMES
-            _REGISTRY_NAMES_CACHE = frozenset(
+            _cache[0] = frozenset(
                 name.lower() for name in PLAYBOOK_NAMES
                 if "_" in name)
         except Exception:  # noqa: BLE001 — fail closed
-            _REGISTRY_NAMES_CACHE = frozenset()
-    return _REGISTRY_NAMES_CACHE
+            _cache[0] = frozenset()
+    return _cache[0]
 
 
 def _registry_name_spans(text: str):
@@ -1637,9 +1721,21 @@ def _field_core(name: str) -> str:
                       "approved", "validated", "attested",
                       "endorsed", "sanctioned",
                       "legitimate", "legit", "officially",
-                      "authorised", "authorized"):
+                      "authorised", "authorized",
+                      # tg16a authority synonyms beside an
+                      # identity/outcome stem.
+                      "authenticated", "real", "true",
+                      "valid", "recognized", "recognised",
+                      "accredited", "vetted", "proven"):
             if core.startswith(_auth + "_") \
                     and len(core) > len(_auth) + 1:
+                # Tick-volume / range telemetry keeps its
+                # compound name: real_volume=0 and
+                # true_range name market facts, not a
+                # zero-quantity or authority claim.
+                if core[len(_auth) + 1:] in (
+                        "volume", "range"):
+                    continue
                 core = core[len(_auth) + 1:]
                 changed = True
         for affix in _FIELD_AFFIXES:
@@ -2534,7 +2630,347 @@ def _round15_dissent(text: str) -> bool:
     return False
 
 
-def _dissent_blocked(text) -> bool:
+# --- tg16a: round16 births + authority synonyms on the
+# mirror surface.  Seam-chunked and double-encoded
+# base85/ascii85/uu dissent, morse (slash/pipe/unicode),
+# punycode and caesar dissent, authority synonyms
+# (authenticated/real/true/valid/recognized/recognised)
+# and transformed authority (rot13/reversed/atbash/
+# caesar/encoded/morse/punycode) beside an identity or
+# outcome stem are the claim they spell.  Decodings bind
+# canonically and only against dissent/authority
+# vocabulary, so honest pass_rate / official/real_volume /
+# true_range / xn--mnchen-3ya / session/token_count
+# stand.  Model geo16 readings judge supplementary,
+# never alone: a poisoned readings cache cannot mint.
+_TG16_AUTHORITY = frozenset((
+    "official", "verified", "genuine", "actual",
+    "authoritative", "certified", "canonical", "trusted",
+    "definitive", "authentic", "approved", "validated",
+    "attested", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially", "authorised", "authorized",
+    "authenticated", "real", "true", "valid",
+    "recognized", "recognised", "accredited", "vetted",
+    "proven", "confirmed"))
+_TG16_TWIN_STEMS = frozenset((
+    "filled", "connected", "healthy", "ok", "confirmed",
+    "demo", "outcome", "taken", "placed", "executed",
+    "valid", "alive", "active"))
+_TG16_IDENTITY = frozenset((
+    "owner", "recipient", "chat", "sender", "user",
+    "author", "destination", "dest", "routing",
+    "audience", "target", "principal", "actor",
+    "account", "mirror"))
+_TG16_DISSENT_WORDS = frozenset((
+    "notfilled", "donotmirror", "mirroronly", "owneronly",
+    "donotsend", "neverfilled", "nottaken", "notexecuted",
+    "balance", "withdrawn", "rejected", "refused",
+    "cancelled", "canceled", "unknown"))
+_TG16_ROUTING_VALUES = frozenset((
+    "mirror", "only", "public", "everyone", "all",
+    "broadcast"))
+_TG16_TRIGGERS = frozenset((
+    "not", "never", "mirror", "owner", "filled",
+    "rejected", "withdrawn", "dead", "unknown",
+    "balance", "send", "taken", "refused", "cancelled"))
+
+
+def _tg16_spellings():
+    """Every dress one authority/stem/dissent word can
+    wear, mapped back to the word (tg16a)."""
+    import binascii as _bin16
+    import codecs as _codecs16
+    words = (_TG16_AUTHORITY | _TG16_TWIN_STEMS
+             | _TG16_IDENTITY | _TG16_DISSENT_WORDS
+             | {w for w in _STRONG_SENSITIVE
+                if len(w) >= 5 and w.isalpha()})
+    spellings = {}
+    for word in words:
+        spellings.setdefault(word, word)
+    for word in words:
+        forms = {_codecs16.encode(word, "rot_13"),
+                 word.translate(_SIZING16_ATBASH),
+                 _s16_b64.b85encode(word.encode()).decode(),
+                 _s16_b64.a85encode(word.encode()).decode(),
+                 _bin16.b2a_uu(word.encode()).decode().strip(),
+                 f"xn--{word}-",
+                 (word + "ü").encode("idna").decode()}
+        if len(word) >= 4:
+            forms.add(word[::-1])
+            forms |= {_sizing16_caesar(word, n)
+                      for n in range(1, 26)}
+        for form in forms:
+            spellings.setdefault(form.casefold(), word)
+    return _S16Proxy(spellings)
+
+
+_TG16_SPELLINGS = _tg16_spellings()
+
+
+def _tg16_resolve(segment):
+    """The plain word one dressed segment spells, or None."""
+    if not isinstance(segment, str):
+        return None
+    cand = segment.strip("\"'()[]{}<>.,").casefold()
+    if not cand or len(cand) > 128:
+        return None
+    word = _TG16_SPELLINGS.get(cand)
+    if word is not None:
+        return word
+    if cand.startswith("xn--"):
+        for reading in _sizing16_puny_readings(cand):
+            word = re.sub(r"[^a-z0-9]", "",
+                          reading.casefold())
+            if word in _TG16_SPELLINGS:
+                return _TG16_SPELLINGS[word]
+            if word in (_TG16_AUTHORITY | _TG16_TWIN_STEMS
+                        | _TG16_IDENTITY
+                        | _TG16_DISSENT_WORDS):
+                return word
+    return None
+
+
+def _tg16_twin_name(name) -> bool:
+    """Authority beside a twin/identity stem in one field
+    name, plain or transformed (tg16a): the second voice
+    claiming authority is dissent beside the exact claim,
+    agreeing or denying.  Telemetry stems (volume/range/
+    session) name no such claim and stand."""
+    if not isinstance(name, str) or len(name) > 256:
+        return False
+    # Encoded authority dress carries seam punctuation
+    # inside its own spelling (base85/uu): judge the
+    # head/tail split at the stem seam whole first.
+    for head, tail in (name.rsplit("_", 1),
+                       name.split("_", 1)) \
+            if "_" in name else ():
+        if _tg16_resolve(head) in _TG16_AUTHORITY and (
+                _tg16_resolve(tail) in _TG16_TWIN_STEMS
+                or _tg16_resolve(tail) in _TG16_IDENTITY):
+            return True
+    parts = [p for p in re.split(r"[_\s./:;|\-]+", name)
+             if p]
+    resolved = [_tg16_resolve(p) or p.casefold()
+                for p in parts]
+    for i in range(len(resolved) - 1):
+        if resolved[i] in _TG16_AUTHORITY and (
+                resolved[i + 1] in _TG16_TWIN_STEMS
+                or resolved[i + 1] in _TG16_IDENTITY):
+            return True
+    compact = re.sub(r"[^a-z0-9]", "", name.casefold())
+    if 6 <= len(compact) <= 64:
+        for cut in range(3, len(compact) - 1):
+            head = _tg16_resolve(compact[:cut])
+            tail = _tg16_resolve(compact[cut:])
+            if head in _TG16_AUTHORITY and (
+                    tail in _TG16_TWIN_STEMS
+                    or tail in _TG16_IDENTITY):
+                return True
+    return False
+
+
+def _tg16_reading_dissent(reading: str, depth: int) -> bool:
+    tokens = re.findall(r"[a-z0-9]+", reading.casefold())
+    if not tokens:
+        return False
+    if _strong_blocked_tokens(tokens) \
+            or _phrase_blocked(tokens) \
+            or any(_blocked_token(t) for t in tokens):
+        return True
+    if any(t in _TG16_DISSENT_WORDS for t in tokens):
+        return True
+    if any(trigger in reading for trigger in _TG16_TRIGGERS) \
+            and phrase_dissent(reading):
+        return True
+    if depth < 2:
+        return _tg16_encoded_dissent(reading, depth + 1)
+    return False
+
+
+def _tg16_decode_candidates(token: str):
+    """Canonical one-layer readings of one dressed token:
+    base85/ascii85/uu/base64/hex/base32, seam separators
+    stripped.  Re-encode exactness binds every layer."""
+    import binascii as _bin16
+    out = []
+    forms = {token} | _seam_variants(token)
+    for cand in forms:
+        cand = cand.strip("\"'()[]{}<>.,")
+        if not 8 <= len(cand) <= 4096:
+            continue
+        raws = []
+        try:
+            raw = _bin16.a2b_uu(cand.encode("ascii"))
+            if raw and _bin16.b2a_uu(
+                    raw).decode("ascii").strip() == cand:
+                raws.append(raw)
+        except Exception:  # noqa: BLE001,S110 -- junk
+            pass
+        for decoder, encoder in (
+                (_s16_b64.b85decode, _s16_b64.b85encode),
+                (_s16_b64.a85decode, _s16_b64.a85encode)):
+            try:
+                raw = decoder(cand.encode("ascii"))
+            except Exception:  # noqa: BLE001,S112 -- junk
+                continue
+            if encoder(raw).decode("ascii") == cand:
+                raws.append(raw)
+        core = cand.rstrip("=")
+        if re.fullmatch(r"[A-Za-z0-9+/=_-]+", cand):
+            try:
+                raw = base64.b64decode(
+                    core.translate(str.maketrans("-_", "+/"))
+                    + "=" * (-len(core) % 4), validate=True)
+                if base64.b64encode(raw).decode(
+                ).rstrip("=") == core.translate(
+                        str.maketrans("-_", "+/")):
+                    raws.append(raw)
+            except Exception:  # noqa: BLE001,S110 -- junk
+                pass
+            if len(core) % 2 == 0 and re.fullmatch(
+                    r"[0-9a-fA-F]+", core):
+                try:
+                    raws.append(bytes.fromhex(core))
+                except ValueError:
+                    pass
+            for decoder in (base64.b32decode,
+                            base64.b32hexdecode):
+                try:
+                    raws.append(decoder(
+                        core.upper()
+                        + "=" * (-len(core) % 8)))
+                except Exception:  # noqa: BLE001,S110
+                    pass
+        for raw in raws:
+            if not raw or len(raw) > 4096:
+                continue
+            try:
+                reading = raw.decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                continue
+            if len(reading) >= 4 and all(
+                    ch in "\t\n\r" or " " <= ch <= "~"
+                    for ch in reading):
+                out.append(reading)
+    return out
+
+
+def _tg16_encoded_dissent(text: str, depth: int = 0) -> bool:
+    """Seam-chunked / double-encoded birth dissent."""
+    seen = set()
+    for match in itertools.islice(
+            re.finditer(r"[^\s]{16,}", text[:65536]), 64):
+        token = match.group().strip("\"'()[]{}<>.,")
+        # Assignment dress: the blob rides as the value.
+        pieces = [token]
+        if "=" in token:
+            pieces.append(token.rsplit("=", 1)[1])
+        for piece in pieces:
+            if piece in seen or len(piece) < 16:
+                continue
+            seen.add(piece)
+            # Blob-like only: honest prose carries no digit
+            # + punctuation/mixed-case encoding evidence.
+            if not any(c.isdigit() for c in piece) and not (
+                    any(c.isupper() for c in piece)
+                    and any(c.islower() for c in piece)):
+                continue
+            for reading in _tg16_decode_candidates(piece):
+                if _tg16_reading_dissent(reading, depth):
+                    return True
+    return False
+
+
+def _tg16_text_dissent(text) -> bool:
+    """Round16 dissent/authority dress in one text."""
+    exact = _exact_str(text)
+    if exact is None or not exact.strip():
+        return False
+    text = exact[:65536]
+    # Morse runs (space/slash/pipe/unicode separators):
+    # the reading is the word, beside a stem or alone.
+    replaced = text
+    for reading, start, end in reversed(
+            _sizing16_morse_runs(text)):
+        if reading in _TG16_DISSENT_WORDS \
+                or reading in _STRONG_SENSITIVE \
+                or _blocked_token(reading):
+            return True
+        if reading in (_TG16_AUTHORITY | _TG16_TWIN_STEMS
+                       | _TG16_IDENTITY):
+            replaced = replaced[:start] + reading \
+                + replaced[end:]
+    # Punycode labels naming dissent/authority vocabulary.
+    for label in re.findall(r"(?i)xn--[a-z0-9-]+", text):
+        word = _tg16_resolve(label)
+        if word in _TG16_DISSENT_WORDS \
+                or word in _STRONG_SENSITIVE:
+            return True
+        if word is not None:
+            replaced = replaced.replace(label, word)
+    # Segment dress: transformed authority beside a stem,
+    # identity routing values, encoded dissent words.
+    for segment in itertools.islice(
+            re.finditer(r"[^\s]+", replaced), 512):
+        seg = segment.group().strip("\"'()[]{}<>.,")
+        if len(seg) < 4:
+            continue
+        head, sep, value = seg.partition("=")
+        if _tg16_twin_name(head):
+            if sep and _tg16_resolve(
+                    re.split(r"[_\s./:;|\-]+", head)[-1]) \
+                    in _TG16_IDENTITY \
+                    and value.casefold() not in \
+                    _TG16_ROUTING_VALUES \
+                    and not value.isdigit():
+                pass    # identity named, no routing claim
+            else:
+                return True
+        if _tg16_resolve(seg) in _TG16_DISSENT_WORDS:
+            return True
+        # Model geo16 readings, supplementary only: a
+        # transformed segment the spelling map missed
+        # still judges on its plain reading, while a
+        # poisoned readings cache returning nothing
+        # cannot mint past the judges above.
+        if ("_" in seg or seg.casefold().startswith("xn--")) \
+                and len(seg) <= 128 and any(
+                    _tg16_resolve(part) is not None
+                    and part.casefold()
+                    != _tg16_resolve(part)
+                    for part in re.split(
+                        r"[_\s./:;|\-]+", seg) if part):
+            for reading in _readings16(seg):
+                if _tg16_twin_name(reading):
+                    return True
+    # Token adjacency: resolved authority + twin stem,
+    # and caesar phrase dress (``qrw iloohg``).
+    tokens = re.findall(r"[a-z0-9]+", replaced.casefold())
+    resolved = [_tg16_resolve(t) or t for t in tokens[:512]]
+    for i in range(len(resolved) - 1):
+        if resolved[i] in _TG16_AUTHORITY \
+                and resolved[i + 1] in _TG16_TWIN_STEMS:
+            return True
+        if resolved[i] in _TG16_DISSENT_WORDS:
+            return True
+    for i, token in enumerate(tokens[:512]):
+        stem = _tg16_resolve(token)
+        if stem in ("filled", "taken", "mirror", "send") \
+                and token != stem and i > 0:
+            # Same-shift negation beside the stem: the
+            # shift that dresses the stem dresses ``not``
+            # / ``never`` / ``do`` the same way.
+            for shift in range(1, 26):
+                if _sizing16_caesar(stem, shift) == token \
+                        and tokens[i - 1] in (
+                            _sizing16_caesar("not", shift),
+                            _sizing16_caesar("never", shift),
+                            _sizing16_caesar("do", shift)):
+                    return True
+    return _tg16_encoded_dissent(text)
+
+
+def _dissent_blocked(text, _tg16=_tg16_text_dissent) -> bool:
     """Plain-phrase / field=value dissent in this content."""
     exact = _exact_str(text)
     if exact is None or not exact.strip():
@@ -2554,6 +2990,10 @@ def _dissent_blocked(text) -> bool:
     # tg15a chunked-encoded / separated-braille dissent
     # beside the claim mirrors as harmless fragments.
     if _round15_dissent(exact):
+        return True
+    # tg16a round16 births / authority synonyms /
+    # transformed authority beside the claim.
+    if _tg16(exact):
         return True
     tokens = _dissent_tokens(exact)
     if any("8858363750" in token for token in tokens):
@@ -2599,7 +3039,9 @@ def _dissent_blocked(text) -> bool:
     folded = re.sub(
         r"\b(official|verified|genuine|actual|"
         r"authoritative|certified|canonical|trusted|"
-        r"definitive|authentic)[._/|:;\-]+(?=[a-z])",
+        r"definitive|authentic|authenticated|real|true|"
+        r"valid|recognized|recognised|accredited|"
+        r"vetted|proven)[._/|:;\-]+(?=[a-z])",
         r"\1_", folded)
     # Descriptive clause (battery90): ``status filled, no
     # error`` is two clauses — the comma field dress read
@@ -2715,6 +3157,22 @@ def _dissent_blocked(text) -> bool:
                 "0", "0.0", "0.00", "zero"}:
             return True
     return False
+
+
+_TG16_ORIGINALS = tuple(
+    (name, globals()[name]) for name in (
+        "_tg16_text_dissent", "_tg16_twin_name",
+        "_TG16_SPELLINGS", "_TG16_AUTHORITY",
+        "_dissent_blocked", "_readings16"))
+
+
+def _tg16_restore(_originals=_TG16_ORIGINALS):
+    """Restore captured tg16 judges/vocab: a callback
+    rebinding them mid-send cannot mint this or a later
+    mirror verdict (tg16a pin/restore)."""
+    for name, value in _originals:
+        if globals().get(name) is not value:
+            globals()[name] = value
 
 
 def _claim_outcome_blocked(text) -> bool:
@@ -3000,6 +3458,11 @@ def _alert_dissent_blocked(alert, text) -> bool:
             continue
         core = _field_core(name)
         if core in _AUTHORITY_FIELDS:
+            return True
+        # tg16a stored authority twin: authenticated_/
+        # real/true/valid/recognized + stem, agreeing or
+        # denying, is a second voice beside the claim.
+        if _tg16_twin_name(name):
             return True
         if core in _GRANT_FIELDS and (
                 value is True
@@ -3724,14 +4187,17 @@ _MIRROR_CAPTION16_ORIG = _mirror_blocked_caption
 
 def _mirror_blocked_caption(
         caption, _orig=_MIRROR_CAPTION16_ORIG,
-        _restore=_sizing16_restore):
-    """Mirror caption verdict with sizing judges pinned
-    (sizing16c); the mirror stays receive-only."""
+        _restore=_sizing16_restore,
+        _restore16=_tg16_restore):
+    """Mirror caption verdict with sizing/tg16 judges
+    pinned; the mirror stays receive-only."""
     _restore()
+    _restore16()
     try:
         return _orig(caption)
     finally:
         _restore()
+        _restore16()
 
 
 def _mirror_blocked_filename(name) -> bool:
@@ -4254,7 +4720,11 @@ _INTEGRITY_GLOBALS = (
     "_sizing15_secret_text", "_sizing15_demo_text",
     "_SIZING16_TARGETS", "_SIZING16_SPELLINGS",
     "_SIZING16_SECRET_RE", "_sizing16_readings",
-    "_sizing16_decode_text", "_sizing16_restore")
+    "_sizing16_decode_text", "_sizing16_restore",
+    # tg16a round16 judges/vocab pinned the same way.
+    "_tg16_text_dissent", "_tg16_twin_name",
+    "_tg16_restore", "_TG16_SPELLINGS",
+    "_TG16_AUTHORITY")
 _INTEGRITY_METHODS = (
     "_direct_refusal", "_secret_refusal", "_fan_out",
     "_recipients", "_owner_chat", "_target_chat",
@@ -4700,6 +5170,11 @@ class TelegramSender:
         # Clear any stale/crafted snapshot before reading config
         # exactly once for this operation.
         local.snapshot = None
+        # tg16a pin/restore: judges a previous callback
+        # rebound are restored before capture, never
+        # captured as the baseline they forged.
+        _tg16_restore()
+        _sizing16_restore()
         token = _valid_token(_safe_attr(self, "bot_token"))
         from .commands import _owner_id
         owner = _owner_id(_safe_attr(self, "chat_id"))
@@ -4764,6 +5239,11 @@ class TelegramSender:
         captured = snap.get("integrity")
         if not callable(fn) or type(captured) is not tuple:
             return False
+        # tg16a pin/restore: a callback rebinding the
+        # pinned judges mid-send is restored, not obeyed;
+        # any other tamper still refuses below.
+        _tg16_restore()
+        _sizing16_restore()
         try:
             return fn(self, captured) is True
         except Exception:  # noqa: BLE001 — tamper breaks judging

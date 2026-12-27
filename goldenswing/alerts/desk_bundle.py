@@ -22,6 +22,7 @@ day can only ever produce one draft.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -51,6 +52,7 @@ from .model import (
     single_line_text,
     snapshot_bytes,
 )
+from .narrator import encoded_secret_text
 
 #: The bundle kind recorded in the contract manifest — one
 #: string, both repos (Devon: agents/desk_drafts.py
@@ -414,7 +416,15 @@ _PHRASES15 = (
     ("entry", "missed"), ("entry", "gone"),
     ("target", "already", "reached"),
     ("disconnected",), ("withheld",), ("unfilled",))
-_FORGED15_PRE = ("official", "verified", "genuine", "actual")
+_FORGED15_PRE = (
+    "official", "verified", "genuine", "actual",
+    "approved", "validated", "attested", "accredited",
+    "confirmed", "vetted", "proven", "authorised",
+    "authorized", "endorsed", "sanctioned", "legitimate",
+    "legit", "officially", "real", "recognized",
+    "recognised", "true", "trusted", "certified",
+    "authentic", "canonical", "authoritative",
+    "definitive", "authenticated", "valid")
 _FORGED15_SUF = ("connected", "healthy", "ok", "filled",
                  "confirmed", "demo")
 
@@ -488,6 +498,10 @@ def _text15_inner(text) -> bool:
     if not isinstance(text, str) or not text:
         return False
     text = str.__str__(text)[:2048]
+    # tg16c: the narrator judge (round16 births +
+    # authority synonyms) merged with the local readings.
+    if phrase_dissent(text):
+        return True
     for reading in _readings15(text):
         tokens = _re15.findall(r"[a-z0-9]+", reading)
         compact = "".join(tokens)
@@ -530,13 +544,24 @@ def _text15(text) -> bool:
     if not isinstance(text, str):
         return False
     key = str.__str__(text)[:2048]
-    cached = _CACHE15.get(key)
-    if cached is not None:
-        return cached
+    # Checksummed cache (tg16c): a planted entry whose
+    # checksum does not bind it to its key recomputes.
+    entry = _CACHE15.get(key)
+    if entry is not None:
+        try:
+            cached, checksum = entry
+            if type(cached) is bool and checksum == \
+                    hashlib.sha256(
+                        (key + "\0" + repr(cached))
+                        .encode()).hexdigest():
+                return cached
+        except Exception:  # noqa: BLE001,S110
+            pass
     result = _text15_inner(key)
     if len(_CACHE15) > 4096:
         _CACHE15.clear()
-    _CACHE15[key] = result
+    _CACHE15[key] = (result, hashlib.sha256(
+        (key + "\0" + repr(result)).encode()).hexdigest())
     return result
 
 
@@ -683,6 +708,14 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     if len(caption) > MAX_CAPTION_CHARS:
         raise ValueError(
             f"desk bundle caption exceeds {MAX_CAPTION_CHARS} chars")
+    # tg16c: dressed secret/dissent judged on the caption
+    # as handed over, before cleaning respells its
+    # alphabet (``<`` -> ``‹`` broke base85 dress).
+    _caption16_bad = phrase_dissent(caption) or \
+        _text15(caption)
+    if encoded_secret_text(caption):
+        raise ValueError(
+            "desk bundle caption carries a path/credential")
     # Surrogates/controls dropped so caption.txt, the family
     # manifest and the returned dict all carry the same clean text.
     # Caption is DATA crossing to Devon's draft queue: span
@@ -707,7 +740,8 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     # The caption crosses to a public draft queue: a filesystem
     # path or credential-shaped fragment in it is disclosure,
     # never desk copy (web5b).
-    if _redact(caption) != caption or re.search(
+    if _redact(caption) != caption or \
+            encoded_secret_text(caption) or re.search(
             r"(?:^|\s)(?:/home/|/Users/|/root/|/tmp/|"
                  r"[A-Za-z]:[\\/]|~/|\\\\[^\\\s]+\\)",
                  caption) or re.search(
@@ -871,7 +905,8 @@ def build_desk_bundle(*, out_dir: Path, day: str, png: bytes,
     # refuses.
     # tg15c forged/hair caption beside claimed numbers
     # is a second voice: numbers null, never public.
-    _twin_bad = _phrase(caption) or _forged15(caption) \
+    _twin_bad = _caption16_bad or _phrase(caption) \
+        or _forged15(caption) \
         or _hair15(caption) or _text15(caption) \
         or _scan15(_raw_stats, _restore=_restore15)
     for _key, _value in _raw_stats.items():

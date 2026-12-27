@@ -25,6 +25,7 @@ from .model import (
     send_failure_detail,
     single_line_text,
 )
+from .narrator import _redact16_text
 from .telegram import TelegramSender
 
 
@@ -136,8 +137,10 @@ def _redact_label(text: str, _regex=_SECRET_LABEL_RE,
     (tg8c: a close reason carried its token verbatim)."""
     # tg10c dress: pwd/session labels, encoded separators,
     # fullwidth/small-caps label spellings.
+    text = _redact16_text(text)
     text = _phrase.sub(r"\1\2<redacted>", text)
-    return _redact(_regex.sub("<redacted>", text))
+    return _redact16_text(
+        _redact(_regex.sub("<redacted>", text)))
 
 
 def _label_dissent(*values, _phrase=phrase_dissent) -> bool:
@@ -215,6 +218,11 @@ def _label(value, limit: int = 64,
     # label opening as a verdict ("✅ TAKE filled" as the
     # instrument, any dress) is demoted to a note, never a
     # fill claim riding beside the real direction (tg8c).
+    # tg16c: redact dressed labels before single-line
+    # cleaning respells their alphabet (backtick -> ').
+    _raw = exact_str(value)
+    if _raw is not None:
+        value = _redact16_text(_raw)
     text = _redact_fn(
         single_line_text(value, "unknown", 4096))
     text = _neutralise(text)

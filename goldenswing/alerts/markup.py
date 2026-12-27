@@ -38,6 +38,7 @@ contain every source line exactly once.
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import numbers
 import re
@@ -54,6 +55,8 @@ from .model import (
     phrase_dissent,
     redact_alert_secrets,
 )
+from .narrator import _readings16 as _narrator16
+from .narrator import _redact16_text
 
 MESSAGE_LIMIT = 4096           # Telegram text-message hard limit
 _CAPTION_LIMIT = 1024          # Telegram photo/document caption limit
@@ -318,10 +321,18 @@ def _is_claim_line(text: str, _phrase=phrase_dissent,
     _claim_words = {
         "pass", "passed", "take", "approved",
         "cleared", "filled", "confirmed"}
-    if not set(re.findall(r"[a-z0-9]+", text.casefold())) \
+    _readings16 = list(_readings(text)) + \
+        _narrator16(text)
+    if (not set(re.findall(r"[a-z0-9]+", text.casefold()))
             & _claim_words and any(
             set(re.findall(r"[a-z0-9]+", r.casefold()))
-            & _claim_words for r in _readings(text)):
+            & _claim_words for r in _readings16)) or any(
+            # tg16c: punycode/encoded dress whose plain
+            # spelling already carries the claim segment
+            # (xn--pass-) reads as the bare claim itself.
+            set(re.findall(r"[a-z0-9]+", r.casefold()))
+            and set(re.findall(r"[a-z0-9]+", r.casefold()))
+            <= _claim_words for r in _readings16):
         # Encoded claim dress only: a plain honest
         # count ("12h: pass 40/44") is detail, and a
         # decoding beside it must not mint a claim
@@ -414,7 +425,7 @@ def _exact_text(text) -> str | None:
     return None
 
 
-_CLEAN_CACHE: dict[str, str] = {}
+_CLEAN_CACHE: dict = {}
 
 
 def _clean_text(text) -> str:
@@ -430,16 +441,29 @@ def _clean_text(text) -> str:
     never grows it), non-str goes straight through.  Pure
     function — the cached value is the computed value."""
     if type(text) is str and len(text) <= 65536:
-        hit = _CLEAN_CACHE.get(text)
-        if hit is not None:
-            return hit
+        # Checksummed cache (tg16c): a planted entry whose
+        # checksum does not bind it to its key recomputes,
+        # never rides as clean text.
+        entry = _CLEAN_CACHE.get(text)
+        if entry is not None:
+            try:
+                hit, checksum = entry
+                if type(hit) is str and checksum == \
+                        hashlib.sha256(
+                            (text + "\0" + hit)
+                            .encode()).hexdigest():
+                    return hit
+            except Exception:  # noqa: BLE001,S110
+                pass
         result = _clean_text_uncached(text)
+        sealed = (result, hashlib.sha256(
+            (text + "\0" + result).encode()).hexdigest())
         if len(text) <= 256:
             if len(_CLEAN_CACHE) >= 8192:
                 _CLEAN_CACHE.clear()
-            _CLEAN_CACHE[text] = result
+            _CLEAN_CACHE[text] = sealed
         elif len(_CLEAN_CACHE) < 512:
-            _CLEAN_CACHE[text] = result
+            _CLEAN_CACHE[text] = sealed
         return result
     return _clean_text_uncached(text)
 
@@ -564,6 +588,9 @@ def _clean_text_uncached(text, _boundary=_SECRET_BOUNDARY_RE,
     # auth/pwd/session/credential, rk_live_/whsec_/private
     # key headers.
     text = _redact(text)
+    # tg16c dressed secret label (seam/double/caesar dress
+    # the model reading misses) beside its value.
+    text = _redact16_text(text)
     return _restore_registry_names(text, _registry_restore)
 
 
