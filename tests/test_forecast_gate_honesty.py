@@ -124,13 +124,20 @@ def _honest_gate():
                     "status": "blocked",
                     "blockers": ["out_of_sample"],
                     "gates": {}}}
-    return {"live_allowed": True, "status": "live",
+    payload = {"live_allowed": True, "status": "live",
             "live_variant": "expanding_all",
             "provenance": {
                 "verified": True,
                 "kind": "mt5_export_verified",
-                "label": "verified", "source_count": 1,
-                "sources_sha256": ["a" * 64]},
+                "label": "verified", "source_count": 5,
+                "sources_sha256": [c * 64 for c in "abcde"],
+                "manifest_hash": "f" * 64,
+                "verification_hash": "0" * 64,
+                "bundle_hash": None,
+                "capture_authenticity_proven": False,
+                "claim_scope":
+                    "consistency_only_not_capture_authenticity",
+                "attestation_hmac": None},
             "evidence_level": "verified_provenance",
             "blocks_evaluated": 1, "fresh_rows_graded": 168,
             "variants": {
@@ -138,6 +145,13 @@ def _honest_gate():
                 "trend_matched": blocked_entry,
                 "vol_matched": blocked_entry,
                 "trend_vol_matched": blocked_entry}}
+    import os
+    os.environ.setdefault(
+        "GS_TERMINAL_IDENTITY_KEY", "t" * 40)
+    from goldenswing.forecast.provenance import sign_payload
+    payload["provenance"]["attestation_hmac"] = \
+        sign_payload(payload)
+    return payload
 
 def test_honest_fresh_gate_weighs():
     block = _block(_honest_gate())

@@ -229,7 +229,8 @@ def remeasure(frames: dict, sources: list[dict] | None = None,
     """
     prov = _provenance_state(provenance)
     stated = [s.get("sha256") for s in sources or []
-              if isinstance(s, dict)]
+              if isinstance(s, dict)
+              and s.get("timeframe") in MTF_TFS]
     if prov["verified"] and (
             not stated
             or sorted(stated) != sorted(prov["sources_sha256"])):

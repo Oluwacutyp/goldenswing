@@ -91,56 +91,65 @@ _HEX64 = _re16.compile(r"^[0-9a-f]{64}$")
 def _provenance_state(provenance) -> dict:
     """Closed provenance label for a verdict.
 
-    Only an explicit verified attestation -- kind
-    mt5_live/mt5_export_verified, verified=True, non-empty
-    sources each carrying a SHA-256 -- counts as verified.
-    Anything else (absent, empty, fixture, hashless) is
-    fixture_or_unverified and can never go live: a synthetic
-    passing tape is a measurement, not a promotion.
+    Only an opaque ProvenanceToken minted by export_verify
+    (fit bundle) or live-terminal attestation counts. A
+    caller-supplied dict claiming verified is fixture/
+    unverified: measurement only, live blocked.
     """
+    from .provenance import ProvenanceToken
     unverified = {"verified": False,
                   "kind": "fixture_or_unverified",
                   "label": "fixture_or_unverified",
-                  "source_count": 0, "sources_sha256": []}
-    if type(provenance) is not dict \
-            or set(provenance) != {"verified", "kind", "sources"} \
-            or provenance.get("verified") is not True \
-            or provenance.get("kind") \
-            not in PROVENANCE_VERIFIED_KINDS:
+                  "source_count": 0, "sources_sha256": [],
+                  "manifest_hash": None,
+                  "verification_hash": None,
+                  "bundle_hash": None,
+                  "capture_authenticity_proven": False,
+                  "claim_scope":
+                      "consistency_only_not_capture_authenticity",
+                  "attestation_hmac": None}
+    if type(provenance) is not ProvenanceToken:
         return unverified
-    sources = provenance.get("sources")
-    if type(sources) is not list or not sources:
-        return unverified
-    hashes = []
-    for entry in sources:
-        if type(entry) is not dict \
-                or type(entry.get("sha256")) is not str \
-                or not _HEX64.match(entry["sha256"]):
-            return unverified
-        hashes.append(entry["sha256"])
-    return {"verified": True, "kind": provenance["kind"],
-            "label": "verified",
-            "source_count": len(hashes),
-            "sources_sha256": hashes}
+    return provenance.state()
 
 
 def _provenance_verified_state(state) -> bool:
-    """Persisted provenance label is a verified one, exact."""
+    """Persisted provenance label is a verified one, exact,
+    with manifest/attestation binding fields present."""
     if type(state) is not dict or set(state) != {
             "verified", "kind", "label", "source_count",
-            "sources_sha256"}:
+            "sources_sha256", "manifest_hash",
+            "verification_hash", "bundle_hash",
+            "capture_authenticity_proven", "claim_scope",
+            "attestation_hmac"}:
         return False
     hashes = state.get("sources_sha256")
+    kind = state.get("kind")
+    binding = state.get("verification_hash") \
+        if kind == "mt5_export_verified" \
+        else state.get("bundle_hash")
+    other = state.get("bundle_hash") \
+        if kind == "mt5_export_verified" \
+        else state.get("verification_hash")
     return state.get("verified") is True \
-        and state.get("kind") in PROVENANCE_VERIFIED_KINDS \
+        and kind in PROVENANCE_VERIFIED_KINDS \
         and state.get("label") == "verified" \
-        and type(hashes) is list and bool(hashes) \
+        and type(hashes) is list and len(hashes) == 5 \
+        and type(state.get("source_count")) is int \
         and state.get("source_count") == len(hashes) \
+        and len(set(hashes)) == len(hashes) \
         and all(type(h) is str and _HEX64.match(h)
-                for h in hashes)
-
-
-
+                for h in hashes) \
+        and type(state.get("manifest_hash")) is str \
+        and bool(_HEX64.match(state["manifest_hash"])) \
+        and type(binding) is str \
+        and bool(_HEX64.match(binding)) \
+        and other is None \
+        and state.get("capture_authenticity_proven") is False \
+        and state.get("claim_scope") == \
+        "consistency_only_not_capture_authenticity" \
+        and type(state.get("attestation_hmac")) is str \
+        and bool(_HEX64.match(state["attestation_hmac"]))
 
 
 # Round16 births (forecast16c): base85/ascii85 framed and
@@ -2267,6 +2276,8 @@ def _payload_clean(state) -> bool:
         "kind": {"mt5_live", "mt5_export_verified",
                  "fixture_or_unverified"},
         "label": {"verified", "fixture_or_unverified"},
+        "claim_scope": {
+            "consistency_only_not_capture_authenticity"},
         "evidence_level": {
             "verified_provenance",
             "fixture_or_unverified: measurement only, "
@@ -2338,7 +2349,11 @@ def _payload_clean(state) -> bool:
                  "live_allowed", "status", "provenance",
                  "evidence_level"},
         "provenance": {"verified", "kind", "label",
-                       "source_count", "sources_sha256"},
+                       "source_count", "sources_sha256",
+                       "manifest_hash", "verification_hash",
+                       "bundle_hash",
+                       "capture_authenticity_proven",
+                       "claim_scope", "attestation_hmac"},
         "variants": {spec["name"] for spec in VARIANTS},
         "entry": {"n_scored", "abstained", "fit_failures",
                   "auc_up", "auc_dn", "ece_up", "ece_dn",
@@ -2421,7 +2436,8 @@ def _payload_clean(state) -> bool:
                     for v in value)
             return False
         if type(value) is bool:
-            return key in ("live_allowed", "verified")
+            return key in ("live_allowed", "verified",
+                           "capture_authenticity_proven")
         if value is None:
             return True
         if type(value) in (int, float) or (
@@ -2456,6 +2472,9 @@ def _payload_clean(state) -> bool:
                 "forecast-A_gate_window",
                 "forecast-B_fresh",
                 "forecast-B_expanding"}
+        if key in ("manifest_hash", "verification_hash",
+                   "bundle_hash", "attestation_hmac"):
+            return bool(_re.fullmatch(r"[0-9a-f]{64}", value))
         if key == "gate_set_version":
             return value == GATE_SET_VERSION
         return False
@@ -2491,6 +2510,9 @@ def fresh_gate_live(state) -> bool:
             or not _provenance_verified_state(
                 state.get("provenance")) \
             or not _payload_clean(state):
+        return False
+    from .provenance import verify_payload_attestation
+    if not verify_payload_attestation(state):
         return False
     variant = state.get("live_variant")
     if type(variant) is not str:
@@ -3122,10 +3144,13 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
         predeclared = False
     prov = _provenance_state(provenance)
     # Provenance gate: gate arithmetic on fixture/unverified
-    # tape is a measurement, never a live promotion.
+    # tape is a measurement, never a live promotion. A live
+    # verdict must also carry an identity-key HMAC
+    # attestation over the whole payload; without the key
+    # the measurement stands and live stays blocked.
     live_variant = select_live(variants) \
         if predeclared and prov["verified"] else None
-    return {
+    payload = {
         "fresh_start": str(fresh_start),
         "block_bars": block_bars,
         "blocks_evaluated": len(blocks),
@@ -3140,6 +3165,17 @@ def evaluate_fresh(X, y_up, y_dn, atr_row, spread_row, *,
             "fixture_or_unverified: measurement only, "
             "live blocked"),
     }
+    if live_variant is not None:
+        from .provenance import sign_payload
+        attestation = sign_payload(payload)
+        if attestation is None:
+            payload["live_variant"] = None
+            payload["live_allowed"] = False
+            payload["status"] = "blocked"
+        else:
+            payload["provenance"] = {
+                **prov, "attestation_hmac": attestation}
+    return payload
 
 
 def _verdict(name, scored, yu, yd, p_up, p_dn, p_cal,
@@ -3255,6 +3291,13 @@ def evaluate_frames(frames: dict, now=None,
             for tf, frame in frames.items()):
         raise ValueError(
             "evaluate_frames: frames is not a TF mapping")
+    from .provenance import ProvenanceToken, frame_sources
+    if type(provenance) is ProvenanceToken \
+            and provenance.kind == "mt5_live":
+        bound = frame_sources(frames)
+        if bound is None or [b["sha256"] for b in bound] \
+                != provenance.source_hashes:
+            provenance = None
     from .mtf import TF_MINUTES as _TF_MINUTES
     _tf_norms = set()
     for _tf in _TF_MINUTES:

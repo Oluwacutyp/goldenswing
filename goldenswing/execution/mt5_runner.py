@@ -13565,12 +13565,48 @@ class MT5Runner:
                 return
             self._fresh_gate_running = True
             _fresh_armed_here = True
-            frames_copy = dict(frames)
+            # Deep copy: shallow dict shared DataFrames with
+            # the tick loop (append/mutation TOCTOU).
+            frames_copy = {
+                tf: (frame.copy(deep=True)
+                     if frame is not None else None)
+                for tf, frame in frames.items()}
+            _symbol = self.cfg.symbol
 
             def _run() -> None:
                 try:
+                    # mt5_live provenance only from a complete
+                    # live-terminal bundle verified with the
+                    # identity key, bound to these exact
+                    # frames. Absent/unfit bundle: measurement
+                    # only, live blocked. Capture authenticity
+                    # stays owed, never relabelled proven.
+                    provenance = None
+                    bundle_path = os.environ.get(
+                        "GS_FORECAST_TERMINAL_BUNDLE")
+                    identity_key = os.environ.get(
+                        "GS_TERMINAL_IDENTITY_KEY")
+                    if bundle_path and identity_key:
+                        try:
+                            with open(bundle_path,
+                                      encoding="utf-8") as fh:
+                                bundle = json.load(fh)
+                            from .terminal_snapshot_runbook \
+                                import verify_bundle
+                            from ..forecast.provenance import \
+                                mint_live_provenance
+                            verdict = verify_bundle(
+                                bundle, now=now,
+                                identity_key=identity_key,
+                                require_live=True)
+                            provenance = mint_live_provenance(
+                                verdict, frames_copy,
+                                symbol=_symbol)
+                        except Exception:  # noqa: BLE001
+                            provenance = None
                     payload = evaluate_frames(
-                        frames_copy, now=now)
+                        frames_copy, now=now,
+                        provenance=provenance)
                     payload["trigger_blocks"] = trigger
                     self._fresh_gate_result = (True, payload)
                 except Exception as exc:  # noqa: BLE001

@@ -262,10 +262,27 @@ def _consistent_live():
     artifact["evidence_level"] = (
         "prequential fresh-window gate measurement on the "
         "frames named above")
+    hashes = [c * 64 for c in "abcde"]
+    artifact["sources"] = [
+        {"timeframe": tf, "path": f"export:{tf}",
+         "sha256": h, "bytes": 1, "rows": 100000,
+         "start": "2026-12-12", "end": "2026-12-13"}
+        for tf, h in zip(
+            ("M5", "M15", "H1", "H4", "D1"), hashes)]
     artifact["provenance"] = {
         "verified": True, "kind": "mt5_export_verified",
-        "label": "verified", "source_count": 1,
-        "sources_sha256": ["a" * 64]}
+        "label": "verified", "source_count": 5,
+        "sources_sha256": hashes,
+        "manifest_hash": "f" * 64,
+        "verification_hash": "0" * 64, "bundle_hash": None,
+        "capture_authenticity_proven": False,
+        "claim_scope":
+            "consistency_only_not_capture_authenticity",
+        "attestation_hmac": "1" * 64}
+    artifact["frames_used"] = ["M5", "M15", "H1", "H4", "D1"]
+    artifact["frames_missing_from_full_stack"] = []
+    artifact["feature_columns"] = ca._expected_columns(
+        artifact["frames_used"])
     artifact["status"] = "live"
     artifact["live_allowed"] = True
     artifact["live_variant"] = "expanding_all"
@@ -350,7 +367,7 @@ def test_forged_sources_and_features_never_pass_live():
             (lambda a: a.update(sources=[]), "sources"),
             (lambda a: a.update(
                 sources=a["sources"][:2]), "sources"),
-            (lambda a: a["sources"][2].update(
+            (lambda a: a["sources"][3].update(
                 timeframe="H1"), "sources"),
             (lambda a: a["sources"][0].update(
                 timeframe="M1"), "source entry"),

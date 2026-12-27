@@ -46,7 +46,13 @@
     "kind": "fixture_or_unverified",
     "label": "fixture_or_unverified",
     "source_count": 0,
-    "sources_sha256": []
+    "sources_sha256": [],
+    "manifest_hash": null,
+    "verification_hash": null,
+    "bundle_hash": null,
+    "capture_authenticity_proven": false,
+    "claim_scope": "consistency_only_not_capture_authenticity",
+    "attestation_hmac": null
   },
   "frames_used": [
     "M5",

@@ -60,9 +60,31 @@ def test_prequential_train_never_sees_block_or_its_labels():
         assert train_max + 24 < block_min  # horizon purge
 
 
-VERIFIED_PROVENANCE = {
-    "verified": True, "kind": "mt5_export_verified",
-    "sources": [{"sha256": "a" * 64}]}
+def _verified_token():
+    import hashlib, json, os
+    os.environ.setdefault(
+        "GS_TERMINAL_IDENTITY_KEY", "t" * 40)
+    from goldenswing.forecast.provenance import (
+        mint_export_provenance)
+    report = {
+        "fit_for_remeasure": True, "live_allowed": False,
+        "promotion_authorized": False, "blockers": [],
+        "export_files": [
+            {"timeframe": tf, "sha256": c * 64}
+            for tf, c in zip(
+                ("M5", "M15", "H1", "H4", "D1"), "abcde")],
+        "manifest_claims": {
+            "manifest_hash": "f" * 64,
+            "manifest_hash_valid": True}}
+    report["verification_hash"] = hashlib.sha256(
+        json.dumps(report, sort_keys=True, default=str,
+                   allow_nan=False).encode()).hexdigest()
+    token = mint_export_provenance(report)
+    assert token is not None
+    return token
+
+
+VERIFIED_PROVENANCE = _verified_token()
 
 
 def test_honest_pass_selects_first_predeclared_variant():
@@ -177,6 +199,9 @@ def test_synthetic_passing_tape_without_provenance_stays_blocked():
                                   "kind": "mt5_live",
                                   "sources": []},
                        {"verified": False,
+                        "kind": "mt5_export_verified",
+                        "sources": [{"sha256": "a" * 64}]},
+                       {"verified": True,
                         "kind": "mt5_export_verified",
                         "sources": [{"sha256": "a" * 64}]}):
         out = evaluate_fresh(X, y_up, y_dn, atr, spread,

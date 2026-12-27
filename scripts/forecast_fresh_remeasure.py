@@ -66,6 +66,10 @@ def main(argv=None) -> int:
     parser.add_argument("--export", type=Path, default=None,
                         help="MT5 export dir (full stack); "
                              "default is committed repo data")
+    parser.add_argument("--manifest", type=Path, default=None,
+                        help="ingest manifest for --export; "
+                             "only a fit export_verify bundle "
+                             "mints verified provenance")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
@@ -89,11 +93,30 @@ def main(argv=None) -> int:
                 "end": str(f.index.max()),
             } for tf, f in sorted(frames.items()) if len(f)]
             inputs = sorted(args.export.glob("mt5-*.csv"))
+            provenance = None
+            if args.manifest is not None:
+                from goldenswing.forecast.export_verify import (
+                    load_manifest, verify_export_bundle)
+                from goldenswing.forecast.provenance import (
+                    mint_export_provenance)
+                report = verify_export_bundle(
+                    args.export, load_manifest(args.manifest))
+                provenance = mint_export_provenance(report)
+                if provenance is None:
+                    print("export not fit_for_remeasure: "
+                          + ",".join(report["blockers"]),
+                          file=sys.stderr)
+                inputs.append(args.manifest)
         else:
+            if args.manifest is not None:
+                raise ValueError(
+                    "--manifest requires --export")
+            provenance = None
             frames, sources = load_repo_frames(root)
             inputs = [root / rel for rel in REPO_SOURCES.values()]
         artifact = remeasure(
-            frames, sources, now=pd.Timestamp.now(tz="UTC"))
+            frames, sources, now=pd.Timestamp.now(tz="UTC"),
+            provenance=provenance)
         text = json.dumps(artifact, indent=2, allow_nan=False) + "\n"
         if args.out is not None:
             _write_out(args.out, text, inputs)

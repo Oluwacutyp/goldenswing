@@ -829,25 +829,30 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
         findings.append(
             "limits are not the producer limits")
     prov = artifact.get("provenance")
-    prov_verified = isinstance(prov, dict) \
-        and prov.get("verified") is True \
-        and prov.get("kind") in ("mt5_live",
-                                 "mt5_export_verified") \
-        and prov.get("label") == "verified" \
-        and isinstance(prov.get("sources_sha256"), list) \
-        and bool(prov["sources_sha256"]) \
-        and prov.get("source_count") \
-        == len(prov["sources_sha256"])
-    if not isinstance(prov, dict) or set(prov) != {
-            "verified", "kind", "label", "source_count",
-            "sources_sha256"} or (
-            not prov_verified and prov != {
-                "verified": False,
-                "kind": "fixture_or_unverified",
-                "label": "fixture_or_unverified",
-                "source_count": 0, "sources_sha256": []}):
+    from .fresh_pipeline import _provenance_verified_state
+    prov_verified = _provenance_verified_state(prov)
+    unverified = {
+        "verified": False, "kind": "fixture_or_unverified",
+        "label": "fixture_or_unverified", "source_count": 0,
+        "sources_sha256": [], "manifest_hash": None,
+        "verification_hash": None, "bundle_hash": None,
+        "capture_authenticity_proven": False,
+        "claim_scope":
+            "consistency_only_not_capture_authenticity",
+        "attestation_hmac": None}
+    if not prov_verified and prov != unverified:
         findings.append(
             "provenance is not the producer provenance label")
+    if prov_verified:
+        stated = sorted(
+            src.get("sha256") for src in artifact.get("sources")
+            or [] if isinstance(src, dict)
+            and src.get("timeframe") in
+            ("M5", "M15", "H1", "H4", "D1"))
+        if stated != sorted(prov["sources_sha256"]):
+            findings.append(
+                "provenance sources hashes do not match the "
+                "stated MTF sources")
     if blocks is not None:
         want_evidence = (
             "" if prov_verified else "fixture_or_unverified: ") \

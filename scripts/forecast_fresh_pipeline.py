@@ -579,12 +579,16 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 2
         argv = list(argv)
-    if _duplicate_flag(argv, ('--export', '--out')):
+    if _duplicate_flag(argv, ('--export', '--out', '--manifest')):
         print('duplicate flag — refusing', file=sys.stderr)
         return 2
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--export", action=_OnceAction, type=Path, default=EXPORT)
     ap.add_argument("--out", action=_OnceAction, type=Path, default=None)
+    ap.add_argument("--manifest", action=_OnceAction, type=Path,
+                    default=None,
+                    help="ingest manifest; only a fit "
+                         "export_verify bundle mints provenance")
     args, _code = _parse_args(ap, argv)
     if args is None:
         return _code if _code else 2
@@ -621,9 +625,34 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # Cap at bars closed by now: future-dated export bars
         # must not mint fresh labels (intel6c).
+        frames, loaded = load_frames_with_sources(args.export)
+        provenance = None
+        if args.manifest is not None:
+            from goldenswing.forecast.export_verify import (
+                load_manifest, verify_export_bundle)
+            from goldenswing.forecast.provenance import (
+                mint_export_provenance)
+            report = verify_export_bundle(
+                args.export, load_manifest(args.manifest))
+            provenance = mint_export_provenance(report)
+            if provenance is not None:
+                mtf = ("M5", "M15", "H1", "H4", "D1")
+                loaded_hashes = sorted(
+                    e["sha256"] for e in loaded
+                    if e["timeframe"] in mtf)
+                if loaded_hashes != sorted(
+                        provenance.source_hashes):
+                    provenance = None
+                    print("loaded export hashes do not match "
+                          "verified bundle; provenance refused",
+                          file=sys.stderr)
+            else:
+                print("export not fit_for_remeasure: "
+                      + ",".join(report["blockers"]),
+                      file=sys.stderr)
         result = evaluate_frames(
-            load_frames(args.export),
-            now=pd.Timestamp.now(tz="UTC"))
+            frames, now=pd.Timestamp.now(tz="UTC"),
+            provenance=provenance)
     except (OSError, ValueError, KeyError):
         print("cannot evaluate export", file=sys.stderr)
         return 2
