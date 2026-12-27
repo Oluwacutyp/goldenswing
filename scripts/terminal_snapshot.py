@@ -46,7 +46,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.execution.terminal_evidence import (
     SCHEMA as _MANIFEST_SCHEMA)
 from goldenswing.execution.terminal_snapshot import (
-    MAX_OFFSET_SECONDS, produce_manifest, verify_pair)
+    MAX_OFFSET_SECONDS, produce_manifest, validate_build_sha,
+    verify_pair)
 _RECEIPT_SCHEMA = "goldenswing-terminal-snapshot-producer/1"
 _MAX_EXISTING_BYTES = 16 * 1024 * 1024
 
@@ -210,6 +211,14 @@ def main(argv=None) -> int:
                         help="explicitly also write the raw snapshot "
                              "(mode 0600)")
     parser.add_argument("--require-live", action="store_true")
+    parser.add_argument(
+        "--build-sha", default=None,
+        help="exact GS head that ran this capture "
+             "(default: GS_BUILD_SHA env); hex 7-40")
+    parser.add_argument(
+        "--expected-build-sha", default=None,
+        help="require the receipt build stamp to match "
+             "this exact head; mismatch/unconfigured exits 3")
     args = parser.parse_args(argv)
 
     # Usage + output guards first: a refused path or bad argument
@@ -221,7 +230,13 @@ def main(argv=None) -> int:
         planned.append(("receipt", Path(args.receipt_out), 0o644))
     if args.snapshot_out:
         planned.append(("snapshot", Path(args.snapshot_out), 0o600))
+    build_sha = args.build_sha \
+        if args.build_sha is not None \
+        else os.environ.get("GS_BUILD_SHA") or None
     try:
+        build_sha = validate_build_sha(build_sha)
+        expected_build_sha = validate_build_sha(
+            args.expected_build_sha, "expected_build_sha")
         if not args.symbol.strip():
             raise ValueError("symbol must be a non-empty string")
         if abs(args.server_utc_offset_seconds) > MAX_OFFSET_SECONDS:
@@ -248,7 +263,8 @@ def main(argv=None) -> int:
             initialize=args.initialize,
             terminal_path=args.terminal_path,
             select_symbol=args.select_symbol,
-            server_utc_offset_seconds=args.server_utc_offset_seconds)
+            server_utc_offset_seconds=args.server_utc_offset_seconds,
+            build_sha=build_sha)
     except ValueError as exc:
         print(f"usage: {exc}", file=sys.stderr)
         return 2
@@ -268,11 +284,14 @@ def main(argv=None) -> int:
         print(f"cannot write output: {exc}", file=sys.stderr)
         return 2
     pair = verify_pair(receipt, manifest,
-                       identity_key=identity_key)
+                       identity_key=identity_key,
+                       expected_build_sha=expected_build_sha)
     print(f"proof_level={manifest['proof_level']} "
           f"verify_ok={result['verification']['ok']} "
           f"pair_ok={pair['ok']} "
           f"pair_authenticated={pair['authenticated']} "
+          f"build_identity={receipt.get('build_identity_status')} "
+          f"build_sha={receipt.get('build_sha')} "
           f"producer_findings={receipt['producer_findings']} "
           f"manifest_findings={manifest['findings']}",
           file=sys.stderr)

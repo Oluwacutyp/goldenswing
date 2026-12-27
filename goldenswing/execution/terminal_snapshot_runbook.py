@@ -103,7 +103,8 @@ _BINDING_KEYS = {"manifest_hash", "manifest_binding_hash",
 _LEGACY_RECEIPT_KEYS = _RECEIPT_KEYS - {
     "key_id", "receipt_binding_version"}
 _INVARIANT_KEYS = {"sent", "external_send", "deleted"}
-_OPTIONAL_RECEIPT_KEYS = _INVARIANT_KEYS
+_OPTIONAL_RECEIPT_KEYS = _INVARIANT_KEYS | {
+    "build_sha", "build_identity_status"}
 _SNAPSHOT_KEYS = {"source", "captured_at", "terminal", "account",
                   "symbol", "tick", "positions", "orders"}
 _OPTIONAL_SNAPSHOT_KEYS = set()
@@ -441,6 +442,8 @@ def runbook() -> dict:
             "--server-utc-offset-seconds <declared-offset> "
             "--out terminal-manifest-demo.json "
             "--receipt-out terminal-receipt-demo.json "
+            "--build-sha <exact-head-sha> "
+            "--expected-build-sha <exact-head-sha> "
             "--require-live",
             "verify_demo": "python "
             "scripts/terminal_snapshot_runbook.py "
@@ -999,6 +1002,16 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 inconsistent.append(f"receipt_{flag}_claimed")
         if receipt.get("schema") != RECEIPT_SCHEMA:
             inconsistent.append("receipt_schema_mismatch")
+        _bsha = receipt.get("build_sha")
+        _bstatus = receipt.get("build_identity_status")
+        if ("build_sha" in receipt
+                or "build_identity_status" in receipt) and not (
+                (_bsha is None and _bstatus == "unconfigured")
+                or (_bstatus == "configured"
+                    and isinstance(_bsha, str)
+                    and re.match(r"^[0-9a-f]{7,40}\Z", _bsha))):
+            inconsistent.append(
+                "receipt_build_identity_invalid")
         body = {k: v for k, v in receipt.items()
                 if k != "receipt_hash" and k not in _BINDING_KEYS}
         if not isinstance(receipt.get("receipt_hash"), str) \

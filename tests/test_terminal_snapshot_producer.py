@@ -521,3 +521,59 @@ def test_carried_evidence_schema2_checks_preserved():
         snapshot, now=NOW, identity_key=KEY,
         producer_receipt_hash="a" * 64)
     assert "tick_spread_too_wide" in blocked["findings"]
+
+
+def test_build_sha_stamp_configured_and_expected_exact():
+    result = produce(build_sha="164CBEDF")
+    assert result["receipt"]["build_sha"] == "164cbedf"
+    assert result["receipt"]["build_identity_status"] == \
+        "configured"
+    pair = verify_pair(
+        result["receipt"], result["manifest"],
+        identity_key=KEY, now=NOW,
+        expected_build_sha="164cbedfd3650aed46ef22902d0543bfd6665b8f")
+    assert pair["ok"] is True
+    assert result["manifest"]["live_allowed"] is False
+
+
+def test_build_sha_unconfigured_and_mismatch_named():
+    result = produce()
+    assert result["receipt"]["build_sha"] is None
+    assert result["receipt"]["build_identity_status"] == \
+        "unconfigured"
+    pair = verify_pair(
+        result["receipt"], result["manifest"],
+        identity_key=KEY, now=NOW,
+        expected_build_sha="164cbedf")
+    assert pair["ok"] is False
+    assert "build_sha_unconfigured" in pair["findings"]
+    stamped = produce(build_sha="164cbedf")
+    pair = verify_pair(
+        stamped["receipt"], stamped["manifest"],
+        identity_key=KEY, now=NOW,
+        expected_build_sha="b74e05d0")
+    assert "build_sha_mismatch" in pair["findings"]
+
+
+def test_build_sha_garbage_bad_input_never_echoed():
+    secret = "sk-secret-shaped-value"
+    with pytest.raises(ValueError) as caught:
+        produce(build_sha=secret)
+    assert str(caught.value) == "bad_input:build_sha"
+    assert secret not in str(caught.value)
+    result = produce(build_sha="164cbedf")
+    pair = verify_pair(
+        result["receipt"], result["manifest"],
+        identity_key=KEY, now=NOW,
+        expected_build_sha=secret)
+    assert "bad_input:expected_build_sha" in pair["findings"]
+    assert secret not in repr(pair)
+
+
+def test_build_sha_forged_status_invalid_named():
+    result = produce(build_sha="164cbedf")
+    forged = copy.deepcopy(result["receipt"])
+    forged["build_identity_status"] = "unconfigured"
+    pair = verify_pair(forged, result["manifest"],
+                       identity_key=KEY, now=NOW)
+    assert "receipt_build_identity_invalid" in pair["findings"]

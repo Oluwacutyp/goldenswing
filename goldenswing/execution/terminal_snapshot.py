@@ -85,6 +85,36 @@ _READ_ONLY_CALLS = {"initialize", "shutdown", "terminal_info",
 
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
+_BUILD_SHA_RE = re.compile(r"^[0-9a-f]{7,40}\Z")
+
+
+def validate_build_sha(value, field="build_sha"):
+    """Exact-head build stamp: hex 7-40 or None.
+
+    Garbage (including secret-shaped values) is
+    ``bad_input:<field>`` and the value is never echoed.
+    The stamp is operator-declared provenance for the code
+    that ran the capture; it is not capture authenticity.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) \
+            or not _BUILD_SHA_RE.match(value.strip().lower()):
+        raise ValueError(f"bad_input:{field}")
+    return value.strip().lower()
+
+
+def _build_identity_ok(receipt) -> bool:
+    """Receipt build stamp consistency; legacy absent is ok."""
+    if "build_sha" not in receipt \
+            and "build_identity_status" not in receipt:
+        return True
+    sha = receipt.get("build_sha")
+    status = receipt.get("build_identity_status")
+    if sha is None:
+        return status == "unconfigured"
+    return status == "configured" and isinstance(sha, str) \
+        and bool(_BUILD_SHA_RE.match(sha))
 # Receipt fields filled in after the manifest exists; the receipt
 # hash binds the core receipt without them (no circular hash).
 _RECEIPT_BINDING_KEYS = ("manifest_hash", "manifest_binding_hash",
@@ -286,7 +316,7 @@ def _book_rows(cap, label, raw, fields):
 
 def capture_snapshot(mt5=None, *, symbol, now=None, initialize=False,
                      terminal_path=None, select_symbol=False,
-                     server_utc_offset_seconds=0):
+                     server_utc_offset_seconds=0, build_sha=None):
     """Capture one snapshot.  Returns (snapshot, producer_receipt).
 
     ``mt5=None`` imports the real MetaTrader5 package (live source);
@@ -318,6 +348,7 @@ def capture_snapshot(mt5=None, *, symbol, now=None, initialize=False,
         raise ValueError(
             "terminal_path must pin a trusted MT5 terminal .exe; "
             "initialize(path=...) launches/executes that binary")
+    build_sha = validate_build_sha(build_sha)
     if isinstance(server_utc_offset_seconds, bool) \
             or not isinstance(server_utc_offset_seconds, int) \
             or abs(server_utc_offset_seconds) > MAX_OFFSET_SECONDS:
@@ -477,6 +508,9 @@ def capture_snapshot(mt5=None, *, symbol, now=None, initialize=False,
         "positions_count": len(snapshot["positions"]),
         "orders_count": len(snapshot["orders"]),
         "snapshot_hash": _hash(snapshot),
+        "build_sha": build_sha,
+        "build_identity_status": "configured"
+        if build_sha is not None else "unconfigured",
         "live_allowed": False,
         "promotion_authorized": False,
         # Filled by produce_manifest once the manifest exists;
@@ -544,7 +578,7 @@ def produce_manifest(mt5=None, *, symbol, identity_key=None, now=None,
 
 
 def verify_pair(receipt, manifest, *, identity_key=None,
-                now=None) -> dict:
+                now=None, expected_build_sha=None) -> dict:
     """Check a producer receipt + manifest as one bound pair.
 
     Cross-checks both hash directions, source/symbol/capture time/
@@ -564,6 +598,22 @@ def verify_pair(receipt, manifest, *, identity_key=None,
                 "authenticated": False, "proof_level": None}
     if receipt.get("schema") != SCHEMA:
         findings.append("receipt_schema_mismatch")
+    if not _build_identity_ok(receipt):
+        findings.append("receipt_build_identity_invalid")
+    if expected_build_sha is not None:
+        try:
+            expected = validate_build_sha(
+                expected_build_sha, "expected_build_sha")
+        except ValueError:
+            findings.append("bad_input:expected_build_sha")
+        else:
+            stamped = receipt.get("build_sha")
+            if stamped is None:
+                findings.append("build_sha_unconfigured")
+            elif not isinstance(stamped, str) or not (
+                    stamped.startswith(expected)
+                    or expected.startswith(stamped)):
+                findings.append("build_sha_mismatch")
     if receipt.get("live_allowed") is not False \
             or receipt.get("promotion_authorized") is not False:
         findings.append("receipt_live_or_promotion_claimed")
