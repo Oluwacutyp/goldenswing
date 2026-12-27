@@ -80,6 +80,7 @@ import numpy as np
 from ..heikin_ashi import heikin_ashi_frame
 from ..reader import session_timeframes as sessions
 from . import screenshot, tv_page
+from ._seam16 import scrub16 as _seam16_scrub
 from .safe_json import exact_number, redact_secret_text
 from .signal_model import admit_level_bounds, chart_targets, panel_role, score_text
 
@@ -1176,6 +1177,19 @@ def _scrub16(clean: str, auth=True) -> str:
         "[redacted]" if _p in _values16 else _p
         for _p in _parts16]
     return "".join(_parts16)
+
+
+__scrub16_base16 = _scrub16
+
+
+def _scrub16(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    _out16 = __scrub16_base16(*args, **kwargs)
+    if type(_out16) is str and _out16:
+        _seam_out16 = _seam16_scrub(_out16)
+        if _seam_out16 is not None:
+            return _seam_out16
+    return _out16
 
 
 

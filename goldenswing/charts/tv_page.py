@@ -41,6 +41,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ._seam16 import scrub16 as _seam16_scrub
+from ._seam16 import taint16 as _seam16_taint
 from .safe_json import (
     authority14_entry,
     claim14_text,
@@ -635,6 +637,19 @@ def _scrub16(clean: str, auth=True) -> str:
     return "".join(_parts16)
 
 
+__scrub16_base16 = _scrub16
+
+
+def _scrub16(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    _out16 = __scrub16_base16(*args, **kwargs)
+    if type(_out16) is str and _out16:
+        _seam_out16 = _seam16_scrub(_out16)
+        if _seam_out16 is not None:
+            return _seam_out16
+    return _out16
+
+
 
 _DISSENT16_SQUASH = (
     "feeddisconnected", "orderwasnotfilled", "notfilled",
@@ -750,6 +765,14 @@ def _dissent16_text(text) -> bool:
             if _plain_dissent16(shifted):
                 return True
     return False
+
+
+__dissent16_text_base16 = _dissent16_text
+
+
+def _dissent16_text(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(__dissent16_text_base16(*args, **kwargs) or (_seam16_taint(args[0]) if args else False))
 
 
 

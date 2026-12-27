@@ -49,6 +49,8 @@ from datetime import date, timedelta
 from itertools import islice, pairwise
 from types import MappingProxyType as _MappingProxy15
 
+from ._seam16 import any16 as _seam16_any
+from ._seam16 import classify16 as _seam16_classify
 from .safe_json import dumps_strict, is_secret_key
 
 _CSS = """
@@ -2151,6 +2153,14 @@ def _dissent15(text, exclude=(), depth=0, words=None):
     return False
 
 
+__dissent15_base16 = _dissent15
+
+
+def _dissent15(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(__dissent15_base16(*args, **kwargs) or (_seam16_any(args[0]) if args else False))
+
+
 def _secret15(text):
     """Bare pass/pwd dress (web15b): pass.<value>,
     pwd|<value> and pass_rate=<secret> leak the same as
@@ -2172,6 +2182,14 @@ def _secret15(text):
                 _PASS15_RE.search(decoded.casefold()):
             return True
     return False
+
+
+__secret15_base16 = _secret15
+
+
+def _secret15(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(__secret15_base16(*args, **kwargs) or (_seam16_classify(args[0])[3] if args else False))
 
 
 def _exact_frac15(value):

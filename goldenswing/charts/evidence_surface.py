@@ -127,6 +127,9 @@ _PHRASE12 = None
 # judging, negations stand, honest vocab survives.
 import re as _re13
 
+from ._seam16 import scan16 as _seam16_scan
+from ._seam16 import scrub16 as _seam16_scrub
+
 _CONF13 = {
     "\u0561": "a", "\u0562": "b", "\u0564": "d",
     "\u0565": "e", "\u0567": "e", "\u056b": "i",
@@ -364,6 +367,14 @@ def _dressed_dissent13(value) -> bool:
                for phrase in _DISSENT13_SQUASH):
             return True
     return False
+
+
+__dressed_dissent13_base16 = _dressed_dissent13
+
+
+def _dressed_dissent13(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(__dressed_dissent13_base16(*args, **kwargs) or (_seam16_scan(args[0]) if args else False))
 
 
 _SECRET13_RE = _re13.compile(
@@ -2472,6 +2483,19 @@ def _text(value) -> str:
         # keep the mixed-case requirement.
         return ""
     return html.escape(clean[:4096])
+
+
+__text_base16 = _text
+
+
+def _text(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    _out16 = __text_base16(*args, **kwargs)
+    if type(_out16) is str and _out16:
+        _seam_out16 = _seam16_scrub(_out16)
+        if _seam_out16 is not None:
+            return _seam_out16
+    return _out16
 
 
 _freeze12((

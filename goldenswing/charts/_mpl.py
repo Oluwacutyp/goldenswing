@@ -18,6 +18,11 @@ from decimal import Decimal
 from fractions import Fraction
 from urllib.parse import unquote
 
+from ._seam16 import key16_dissent as _seam16_key
+from ._seam16 import scan16 as _seam16_scan
+from ._seam16 import scrub16 as _seam16_scrub
+from ._seam16 import taint16 as _seam16_taint
+
 _plt = None
 _patches = None
 _LOCK = threading.Lock()
@@ -1689,6 +1694,8 @@ def _taint15(text):
         return False
     if _bare_secret15(text):
         return True
+    if _seam16_taint(text):
+        return True
     if _forged_text15(text)[0]:
         return True
     return any(_decoded_plain15(plain)
@@ -1700,6 +1707,8 @@ def _key15_dissent(key, value):
     beside an exact claim."""
     if type(key) is not str:
         return False
+    if _seam16_key(key, value):
+        return True
     if _forged_dissent15(key, value):
         return True
     norm = _norm14_key(key)
@@ -1778,6 +1787,21 @@ def scrub14(text, _secret_re=_SECRET14_RE):
         "[redacted]", clean)
     return " ".join(clean.split()) \
         if clean.split() != text.split() else text
+
+
+_scrub14_base16 = scrub14
+
+
+def scrub14(*args, **kwargs):
+    """Round16 seam superset (charts16): comma/space
+    dress, synonym/transformed twins and dressed
+    secrets blank or scrub past the round15 scrub."""
+    _out16 = _scrub14_base16(*args, **kwargs)
+    if type(_out16) is str and _out16:
+        _seam_out16 = _seam16_scrub(_out16)
+        if _seam_out16 is not None:
+            return _seam_out16
+    return _out16
 
 
 def scrub15(text):
@@ -2050,6 +2074,21 @@ def dissent15(value, allowed=(), *, budget=512):
     dissent, forged authority twins, container stored
     dissent and bare pass/pwd dress beside an exact claim."""
     return dissent14(value, allowed, budget=budget)
+
+
+_dissent14_base16 = dissent14
+
+
+def dissent14(value, allowed=(), *, budget=512):
+    """Round16 seam superset (charts16): descriptor /
+    class-attribute stored synonym twins and comma/space
+    dress in containers dissent beside an exact claim;
+    agreeing twins still mint nothing."""
+    if _dissent14_base16(value, allowed, budget=budget):
+        return True
+    if allowed:
+        return False
+    return _seam16_scan(value, _any=False)
 
 
 def _finite_dim(x) -> float:

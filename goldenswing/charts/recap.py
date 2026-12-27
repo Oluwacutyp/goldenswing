@@ -59,6 +59,9 @@ from ..execution.journal_audit import (
     _secret16_text as _secret16,
 )
 from ._mpl import plt as _mpl
+from ._seam16 import any16 as _seam16_any
+from ._seam16 import key16_dissent as _seam16_key
+from ._seam16 import scrub16 as _seam16_scrub
 from .tiles import BG as _BG
 from .tiles import DOWN as _DOWN
 from .tiles import MONO as _MONO
@@ -600,6 +603,14 @@ def _dissent_text14(text):
         for reading in _readings14(raw))
 
 
+__dissent_text14_base16 = _dissent_text14
+
+
+def _dissent_text14(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(__dissent_text14_base16(*args, **kwargs) or (_seam16_any(args[0]) if args else False))
+
+
 def _scrub14(text):
     """Secret dress (charts14b) never rides a render:
     card/ssn/passport/dob/[at]email/spelled digits and
@@ -636,6 +647,19 @@ def _scrub14(text):
         if _secret_text14(out):
             return "[redacted]"
     return out
+
+
+__scrub14_base16 = _scrub14
+
+
+def _scrub14(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    _out16 = __scrub14_base16(*args, **kwargs)
+    if type(_out16) is str and _out16:
+        _seam_out16 = _seam16_scrub(_out16)
+        if _seam_out16 is not None:
+            return _seam_out16
+    return _out16
 
 
 def _key14(key):
@@ -700,6 +724,9 @@ def _scan14(node, _depth=0, _budget=None, _seen=None):
             return True
         for key, value in items:
             stem = _key14(key)
+            if isinstance(key, str) and _seam16_key(
+                    key, value):
+                return True
             if stem in _FORGED15:
                 return True
             if stem in _AUTHORITY14 \

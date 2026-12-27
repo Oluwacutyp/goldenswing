@@ -31,6 +31,7 @@ from collections import deque as _deque
 from dataclasses import dataclass, field
 from types import MappingProxyType as _MappingProxyType
 
+from ._seam16 import scrub16 as _seam16_scrub
 from .safe_json import (
     _forged15_base,
     _pass15_entry,
@@ -1111,7 +1112,12 @@ def _safe_text(x, cap=256, _restore=None):
                          "approved", "cleared",
                          "password", "passwd", "pwd",
                          "secret", "token", "bearer"}
-                     for r in _readings15(text))):
+                     # charts16: honest counters are
+                     # substituted before the readings
+                     # check, so combined telemetry
+                     # (pass_rate + pwd_index +
+                     # token_count) is not a secret
+                     for r in _readings15(_check))):
         return ""
     if text and (dissent14_text(text)
                  or dissent15_text(text)
@@ -1127,6 +1133,19 @@ def _safe_text(x, cap=256, _restore=None):
            for tok in text.split()):
         return ""
     return text
+
+
+__safe_text_base16 = _safe_text
+
+
+def _safe_text(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    _out16 = __safe_text_base16(*args, **kwargs)
+    if type(_out16) is str and _out16:
+        _seam_out16 = _seam16_scrub(_out16)
+        if _seam_out16 is not None:
+            return _seam_out16
+    return _out16
 
 
 def _fin(x):

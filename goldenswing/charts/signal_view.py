@@ -49,6 +49,7 @@ from itertools import pairwise
 from ..reader import (
     session_timeframes as sessions,  # Step 3: DST-aware authority (was fixed-UTC sessions)
 )
+from ._seam16 import taint16 as _seam16_taint
 from .safe_json import (
     _forged15_base,
     _pass15_entry,
@@ -1154,6 +1155,14 @@ def _dissent14(text, exclude=(), depth=0, words=None):
         if _dissent_text13(decoded, exclude, depth + 1):
             return True
     return False
+
+
+__dissent14_base16 = _dissent14
+
+
+def _dissent14(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(__dissent14_base16(*args, **kwargs) or (_seam16_taint(args[0]) if args else False))
 
 
 def _secret14(text):

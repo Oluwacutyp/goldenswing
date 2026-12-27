@@ -94,6 +94,8 @@ _PHRASE12 = None
 # judging, negations stand, honest vocab survives.
 import re as _re13
 
+from ._seam16 import scrub16 as _seam16_scrub
+
 _CONF13 = {
     "\u0561": "a", "\u0562": "b", "\u0564": "d",
     "\u0565": "e", "\u0567": "e", "\u056b": "i",
@@ -1115,6 +1117,19 @@ def _scrub16(clean: str, auth=True) -> str:
         "[redacted]" if _p in _values16 else _p
         for _p in _parts16]
     return "".join(_parts16)
+
+
+__scrub16_base16 = _scrub16
+
+
+def _scrub16(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    _out16 = __scrub16_base16(*args, **kwargs)
+    if type(_out16) is str and _out16:
+        _seam_out16 = _seam16_scrub(_out16)
+        if _seam_out16 is not None:
+            return _seam_out16
+    return _out16
 
 
 

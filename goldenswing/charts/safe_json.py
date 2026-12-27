@@ -31,6 +31,10 @@ from fractions import Fraction
 from itertools import islice
 
 from ..finite import sanitize_finite as sanitize
+from ._seam16 import forged_key16 as _seam16_forged_key
+from ._seam16 import scan16 as _seam16_scan
+from ._seam16 import scrub16 as _seam16_scrub
+from ._seam16 import taint16 as _seam16_taint
 
 #: Plausible bar epoch window (1970..2100): a huge/negative time
 #: is corrupt data, and LWC throws on it, blanking the chart.
@@ -563,6 +567,19 @@ def redact_secret_text(text: str, _restore=None) -> str:
         _REDACT_CACHE[text] = result
         return result
     return _redact_secret_text_uncached(text)
+
+
+_redact_secret_text_base16 = redact_secret_text
+
+
+def redact_secret_text(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    _out16 = _redact_secret_text_base16(*args, **kwargs)
+    if type(_out16) is str and _out16:
+        _seam_out16 = _seam16_scrub(_out16)
+        if _seam_out16 is not None:
+            return _seam_out16
+    return _out16
 
 
 def _redact_secret_text_uncached(text: str) -> str:
@@ -1524,6 +1541,14 @@ def authority14_entry(key, value) -> bool:
                 len(digits) >= 5
         return True
     return False
+
+
+_authority14_entry_base16 = authority14_entry
+
+
+def authority14_entry(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(_authority14_entry_base16(*args, **kwargs) or (_seam16_forged_key(args[0], args[1]) if len(args) > 1 else False))
 
 
 _ASSIGN14_RE = re.compile(
@@ -2569,6 +2594,14 @@ def dissent15_text(text, _exclude=()) -> bool:
     return False
 
 
+_dissent15_text_base16 = dissent15_text
+
+
+def dissent15_text(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(_dissent15_text_base16(*args, **kwargs) or (_seam16_taint(args[0]) if args else False))
+
+
 def claim15_text(text) -> bool:
     if not isinstance(text, str):
         return False
@@ -2717,10 +2750,33 @@ def scrub15_text(text: str) -> str:
     return clean
 
 
+_scrub15_text_base16 = scrub15_text
+
+
+def scrub15_text(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    _out16 = _scrub15_text_base16(*args, **kwargs)
+    if type(_out16) is str and _out16:
+        _seam_out16 = _seam16_scrub(_out16)
+        if _seam_out16 is not None:
+            return _seam_out16
+    return _out16
+
+
 def container15_dissent(node, _depth=0, _seen=None,
                         _budget=None) -> bool:
     return container14_dissent(node, _depth, _seen,
                                _budget)
+
+_container15_base16 = container15_dissent
+
+
+def container15_dissent(*args, **kwargs):
+    """Round16 seam superset (charts16): ChainMap
+    shadowed layers and synonym twins in containers."""
+    if _container15_base16(*args, **kwargs):
+        return True
+    return bool(args) and _seam16_scan(args[0], _any=False)
 
 
 

@@ -56,6 +56,8 @@ import threading
 
 from ._mpl import plt as _mpl
 from ._mpl import rect as _rect
+from ._seam16 import any16 as _seam16_any
+from ._seam16 import taint16 as _seam16_taint
 from .tiles import BG as _BG
 from .tiles import DOWN as _DOWN
 from .tiles import EDGE as _EDGE
@@ -1188,6 +1190,14 @@ def _dissent14(text, exclude=(), depth=0, words=None):
     return False
 
 
+__dissent14_base16 = _dissent14
+
+
+def _dissent14(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(__dissent14_base16(*args, **kwargs) or (_seam16_taint(args[0]) if args else False))
+
+
 def _secret14(text):
     """Secret dress (web14b): card/ssn/account/passport/
     dob/address shapes, [at]-email, spelled digits and
@@ -1374,6 +1384,7 @@ def _readings15(text, _depth=0):
 
 
 _CACHE15 = {}
+_CACHE15_STAMP16 = object()
 
 
 def _text15_inner(text) -> bool:
@@ -1424,13 +1435,25 @@ def _text15(text) -> bool:
         return False
     key = str.__str__(text)[:2048]
     cached = _CACHE15.get(key)
-    if cached is not None:
-        return cached
+    # Sealed cache (charts16): a plain planted verdict
+    # never serves; only a stamped entry reads back.
+    if isinstance(cached, tuple) and len(cached) == 2 \
+            and cached[1] is _CACHE15_STAMP16 \
+            and isinstance(cached[0], bool):
+        return cached[0]
     result = _text15_inner(key)
     if len(_CACHE15) > 4096:
         _CACHE15.clear()
-    _CACHE15[key] = result
+    _CACHE15[key] = (result, _CACHE15_STAMP16)
     return result
+
+
+__text15_base16 = _text15
+
+
+def _text15(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(__text15_base16(*args, **kwargs) or (_seam16_any(args[0]) if args else False))
 
 
 def _items15(value):

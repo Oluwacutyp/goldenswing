@@ -90,6 +90,9 @@ from types import MappingProxyType
 from urllib.parse import parse_qs, unquote, urlparse
 
 from ..reader import session_timeframes as sessions
+from ._seam16 import any16 as _seam16_any
+from ._seam16 import forged_key16 as _seam16_forged_key
+from ._seam16 import scrub16 as _seam16_scrub
 from .safe_json import (
     clean_bar_rows,
     dumps_strict,
@@ -1067,6 +1070,14 @@ def _bare_state_dissent(key, value) -> bool:
                        - {"live", "real"})
 
 
+__bare_state_dissent_base16 = _bare_state_dissent
+
+
+def _bare_state_dissent(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(__bare_state_dissent_base16(*args, **kwargs) or (_seam16_forged_key(args[0], args[1]) if len(args) > 1 else False))
+
+
 def _claim_key(key) -> bool:
     """An affix/currency/number twin naming a verdict or an
     authority (web12a): verdict_usd, resolved2, usd_outcome,
@@ -1236,6 +1247,14 @@ def _phrase_dissent(text) -> bool:
                for phrase in _COMPACT_DISSENT):
             return True
     return False
+
+
+__phrase_dissent_base16 = _phrase_dissent
+
+
+def _phrase_dissent(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(__phrase_dissent_base16(*args, **kwargs) or (_seam16_any(args[0]) if args else False))
 
 
 def _claim_value(value) -> bool:
@@ -1633,6 +1652,19 @@ def _clean_text(value, cap):
     for index, phrase in enumerate(protected):
         out = out.replace(f"\ue000{index}\ue001", phrase)
     return out[:cap].rstrip() or None
+
+
+__clean_text_base16 = _clean_text
+
+
+def _clean_text(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    _out16 = __clean_text_base16(*args, **kwargs)
+    if type(_out16) is str and _out16:
+        _seam_out16 = _seam16_scrub(_out16)
+        if _seam_out16 is not None:
+            return _seam_out16
+    return _out16
 
 
 def _clean_studies(raw):

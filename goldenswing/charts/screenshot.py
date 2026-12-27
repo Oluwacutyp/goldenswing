@@ -55,6 +55,9 @@ from ..execution.journal_audit import (
 )
 from ._mpl import dissent12 as _dissent12
 from ._mpl import scrub_claim_secret_text as _scrub10
+from ._seam16 import any16 as _seam16_any
+from ._seam16 import key16_dissent as _seam16_key
+from ._seam16 import scrub16 as _seam16_scrub
 from .safe_json import is_secret_key, redact_secret_text
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -311,13 +314,18 @@ def _phrase14(text):
 
 
 _READINGS14_CACHE = {}
+_READINGS14_STAMP16 = object()
 
 
 def _readings14(text):
     raw = str.__str__(text)[:4096]
     cached = _READINGS14_CACHE.get(raw)
-    if cached is not None:
-        return list(cached)
+    # Sealed cache (charts16): a plain planted readings
+    # entry never blinds or crashes the judge.
+    if isinstance(cached, tuple) and len(cached) == 2 \
+            and cached[1] is _READINGS14_STAMP16 \
+            and isinstance(cached[0], tuple):
+        return list(cached[0])
     out = [raw]
     cur = raw
     for _ in range(3):
@@ -415,7 +423,8 @@ def _readings14(text):
     result = [r for r in dict.fromkeys(out) if r]
     if len(_READINGS14_CACHE) > 4096:
         _READINGS14_CACHE.clear()
-    _READINGS14_CACHE[raw] = tuple(result)
+    _READINGS14_CACHE[raw] = (
+        tuple(result), _READINGS14_STAMP16)
     return result
 
 
@@ -510,6 +519,14 @@ def _dissent_text14(text):
         for reading in _readings14(raw))
 
 
+__dissent_text14_base16 = _dissent_text14
+
+
+def _dissent_text14(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    return bool(__dissent_text14_base16(*args, **kwargs) or (_seam16_any(args[0]) if args else False))
+
+
 def _scrub14(text):
     """Secret dress (charts14b) never rides a render:
     card/ssn/passport/dob/[at]email/spelled digits and
@@ -546,6 +563,19 @@ def _scrub14(text):
         if _secret_text14(out):
             return "[redacted]"
     return out
+
+
+__scrub14_base16 = _scrub14
+
+
+def _scrub14(*args, **kwargs):
+    """Round16 seam superset (charts16)."""
+    _out16 = __scrub14_base16(*args, **kwargs)
+    if type(_out16) is str and _out16:
+        _seam_out16 = _seam16_scrub(_out16)
+        if _seam_out16 is not None:
+            return _seam_out16
+    return _out16
 
 
 def _key14(key):
@@ -610,6 +640,9 @@ def _scan14(node, _depth=0, _budget=None, _seen=None):
             return True
         for key, value in items:
             stem = _key14(key)
+            if isinstance(key, str) and _seam16_key(
+                    key, value):
+                return True
             if stem in _FORGED15:
                 return True
             if stem in _AUTHORITY14 \
