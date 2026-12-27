@@ -113,9 +113,21 @@ trading decision. Where this runbook disagrees with
    the identity change (`allow_demo_identity_change`, the
    archive layer's `--allow-demo-identity-change`), which is
    named in `owed` and the demo scope -- never silent, and
-   exact symbol/chronology still bind. The demo gap window
-   defaults to 86400s; a caller-declared wider window is
-   echoed as `demo_first.max_gap_seconds`.
+   exact symbol/chronology still bind. The demo must be
+   strictly earlier than the real capture (same-instant
+   blocks `demo_not_strictly_before_real`). The demo gap
+   window defaults to 86400s; a caller-declared wider window
+   (the archive's 7-day/continuity declarations) is echoed
+   as `demo_first.max_gap_seconds` and remains archive
+   evidence only. Every scope binds the exact demo into the
+   signed verdict (`demo_bundle_hash`, `demo_captured_at`,
+   `demo_key_id`); live-provenance minting requires that
+   exact shape, gap/max-gap within the 86400s runbook
+   window, the gap recomputing from the two capture
+   instants, the demo on the active key generation, and
+   owed/scope agreement on any declared identity change.
+   Legacy verdicts without the bound demo fields refuse
+   minting -- re-verify, never relabel.
 
    ```powershell
    python scripts\terminal_snapshot_runbook.py `

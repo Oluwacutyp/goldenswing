@@ -393,9 +393,10 @@ def test_real_live_blocked_until_demo_bundle_reverified():
         hashed["blocked_findings"]
     assert "demo_bundle_reverify_owed" in hashed["owed"]
     # A re-verified complete live demo bundle satisfies it fully.
-    full = verify_bundle(real, now=NOW, identity_key=KEY,
-                         require_live=True,
-                         demo_bundle=forged_live(0))
+    full = verify_bundle(
+        real, now=NOW, identity_key=KEY, require_live=True,
+        demo_bundle=forged_live(
+            0, when=NOW - timedelta(seconds=60)))
     assert full["status"] == "complete"
     assert full["demo_first"]["scope"] == \
         "demo_bundle_reverified_bound"
@@ -519,6 +520,31 @@ def test_demo_chronology_and_binding_enforced():
             0, when=NOW - timedelta(seconds=60)))
     assert after["status"] == "blocked"
     assert "demo_captured_after_real" in after["blocked_findings"]
+    # Same-instant and sub-second-after demos do not prove
+    # demo-first; an 86400.9s gap exceeds the window.
+    same = verify_bundle(
+        real, now=NOW, identity_key=KEY, require_live=True,
+        demo_bundle=forged_live(0))
+    assert same["status"] == "blocked"
+    assert "demo_not_strictly_before_real" in \
+        same["blocked_findings"]
+    assert same["demo_first"]["demo_bundle_hash"]
+    assert same["demo_first"]["demo_captured_at"]
+    assert same["demo_first"]["demo_key_id"]
+    sub = verify_bundle(
+        real, now=NOW, identity_key=KEY, require_live=True,
+        demo_bundle=forged_live(
+            0, when=NOW + timedelta(seconds=0.9)))
+    assert sub["status"] == "blocked"
+    assert "demo_captured_after_real" in \
+        sub["blocked_findings"]
+    over = verify_bundle(
+        real, now=NOW, identity_key=KEY, require_live=True,
+        demo_bundle=forged_live(
+            0, when=NOW - timedelta(seconds=86400.9)))
+    assert over["status"] == "blocked"
+    assert "demo_too_old_before_real" in \
+        over["blocked_findings"]
     # Other symbol / server / login do not satisfy the gate.
     for demo, field in (
             (forged_live(0, symbol_name="EURUSD"), "symbol"),
@@ -535,8 +561,9 @@ def test_demo_chronology_and_binding_enforced():
     # symbol/chronology still enforced under the allowance.
     declared = verify_bundle(
         real, now=NOW, identity_key=KEY, require_live=True,
-        demo_bundle=forged_live(0, login=654321,
-                                server="OtherBroker"),
+        demo_bundle=forged_live(
+            0, login=654321, server="OtherBroker",
+            when=NOW - timedelta(seconds=60)),
         allow_demo_identity_change=True)
     assert declared["status"] == "complete", declared["findings"]
     assert declared["demo_first"]["scope"] == \

@@ -670,6 +670,80 @@ def mint_live_provenance(verdict, frames, *, symbol):
             or "active_generation_demo_capture_owed" in (
                 verdict.get("owed") or []):
         return None
+    # Demo-first precondition binding: the scope label alone
+    # is operator attestation. Minting requires the exact
+    # demo_first shape verify_bundle now emits, the runbook
+    # window (a caller-widened demo_max_gap_seconds -- the
+    # archive's 7-day/continuity declarations included --
+    # is archive evidence, never live provenance), a
+    # strictly-earlier demo whose capture instant recomputes
+    # the stated gap against the real capture, the exact
+    # demo bundle hash (distinct from the real bundle), the
+    # demo on the same active key generation, no rebind
+    # fields riding a bound/declared scope, and owed/scope
+    # agreement on any declared identity change. Legacy
+    # verdicts without the bound demo fields refuse; the
+    # remedy is re-verify, never relabel.
+    if set(_demo) != {
+            "required", "satisfied", "scope", "gap_seconds",
+            "max_gap_seconds", "demo_bundle_hash",
+            "demo_captured_at", "demo_key_id",
+            "demo_rebind_proof_hash", "demo_rebound_at"}:
+        return None
+    _gap = _demo.get("gap_seconds")
+    _max_gap = _demo.get("max_gap_seconds")
+    if type(_gap) is not int or type(_max_gap) is not int \
+            or not 1 <= _gap <= 86_400 \
+            or not _gap <= _max_gap <= 86_400 \
+            or _hex(_demo.get("demo_bundle_hash")) is None \
+            or _demo.get("demo_bundle_hash") == \
+            verdict.get("bundle_hash") \
+            or _demo.get("demo_key_id") != \
+            verdict.get("key_id") \
+            or _demo.get("demo_rebind_proof_hash") is not None \
+            or _demo.get("demo_rebound_at") is not None:
+        return None
+    _owed = verdict.get("owed")
+    if type(_owed) is not list or any(
+            type(_item) is not str for _item in _owed):
+        return None
+    if any(o.startswith("identity_binding")
+           for o in _owed):
+        # Legacy/v1/unbound identity binding (demo or real)
+        # is not live provenance; rebind parity.
+        return None
+    _declared = [o for o in _owed if o.startswith(
+        "demo_identity_change_declared:")]
+    if _demo.get("scope") == "demo_bundle_reverified_bound" \
+            and _declared:
+        return None
+    if _demo.get("scope") == (
+            "demo_bundle_reverified_"
+            "identity_change_declared") and (
+            not _declared or any(
+                o not in (
+                    "demo_identity_change_declared:login_hmac",
+                    "demo_identity_change_declared:server_hmac")
+                for o in _declared)
+            or len(set(_declared)) != len(_declared)):
+        return None
+    try:
+        _demo_captured = pd.Timestamp(
+            _demo.get("demo_captured_at"))
+        _real_captured = pd.Timestamp(
+            verdict.get("captured_at"))
+    except Exception:  # noqa: BLE001
+        return None
+    if pd.isna(_demo_captured) or pd.isna(_real_captured) \
+            or _demo_captured.tzinfo is None \
+            or _real_captured.tzinfo is None:
+        return None
+    _recomputed_gap = (_real_captured.tz_convert("UTC")
+                       - _demo_captured.tz_convert("UTC")
+                       ).total_seconds()
+    # verify_bundle ceils the gap to whole seconds.
+    if not _gap - 1 < _recomputed_gap <= _gap:
+        return None
     try:
         _captured = pd.Timestamp(verdict.get("captured_at"))
     except Exception:  # noqa: BLE001

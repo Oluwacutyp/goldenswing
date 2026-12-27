@@ -122,6 +122,9 @@ def _frames():
             for tf in ("M5", "M15", "H1", "H4", "D1")}
 
 
+_CAPTURED = pd.Timestamp.now(tz="UTC")
+
+
 def _verdict(**over):
     # Key-holder-signed verdict, as verify_bundle emits:
     # verdict_hmac over the body under its own domain.
@@ -135,13 +138,21 @@ def _verdict(**over):
             "consistency_only_not_capture_authenticity",
         "symbol": "XAUUSD", "environment": "real",
         "source": "live_terminal",
-        "captured_at": pd.Timestamp.now(
-            tz="UTC").isoformat(),
+        "captured_at": _CAPTURED.isoformat(),
         "demo_first": {"required": True,
                        "satisfied": True,
                        "scope": "demo_bundle_reverified_bound",
                        "gap_seconds": 3600,
-                       "max_gap_seconds": 86400},
+                       "max_gap_seconds": 86400,
+                       "demo_bundle_hash": "1" * 64,
+                       "demo_captured_at": (
+                           _CAPTURED
+                           - pd.Timedelta(seconds=3600)
+                           ).isoformat(),
+                       "demo_key_id":
+                           identity_key_id(IDENTITY_KEY),
+                       "demo_rebind_proof_hash": None,
+                       "demo_rebound_at": None},
         "owed": ["capture_authenticity_owed"],
         "findings": [], "inconsistent_findings": [],
         "blocked_findings": [],
@@ -196,6 +207,9 @@ def test_live_token_bound_to_frames_and_honesty():
         "scope": "demo_bundle_reverified_rebind_attested",
         "gap_seconds": 3600, "max_gap_seconds": 86400,
         "demo_bundle_hash": "1" * 64,
+        "demo_captured_at": (
+            _CAPTURED - pd.Timedelta(seconds=3600)
+            ).isoformat(),
         "demo_key_id": "gsik1-" + "2" * 16,
         "demo_rebind_proof_hash": "3" * 64,
         "demo_rebound_at": "2026-12-26T05:30:00+00:00"}

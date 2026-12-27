@@ -1390,6 +1390,7 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
     demo_scope = "not_required"
     demo_gap_seconds = None
     _demo_rebind_info = {"demo_bundle_hash": None,
+                         "demo_captured_at": None,
                          "demo_key_id": None,
                          "demo_rebind_proof_hash": None,
                          "demo_rebound_at": None}
@@ -1413,12 +1414,24 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 blocked.append("demo_chronology_unverifiable")
                 chronology_ok = False
             else:
-                demo_gap_seconds = int(
-                    (captured - demo_captured).total_seconds())
-                if demo_gap_seconds < 0:
+                _gap_exact = (
+                    captured - demo_captured).total_seconds()
+                # Ceil, never truncate: a demo 0.9s after the
+                # real capture is after, and an 86400.9s gap
+                # exceeds an 86400s window.
+                demo_gap_seconds = math.ceil(_gap_exact)
+                if _gap_exact < 0:
                     blocked.append("demo_captured_after_real")
                     chronology_ok = False
-                elif demo_gap_seconds > demo_max_gap_seconds:
+                elif _gap_exact == 0:
+                    # Demo-first means strictly earlier: a
+                    # same-instant demo cannot prove the demo
+                    # run preceded the real capture (archive
+                    # candidate selection already requires <).
+                    blocked.append(
+                        "demo_not_strictly_before_real")
+                    chronology_ok = False
+                elif _gap_exact > demo_max_gap_seconds:
                     blocked.append("demo_too_old_before_real")
                     chronology_ok = False
                 if (demo_captured - now).total_seconds() > 60:
@@ -1505,6 +1518,10 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     _demo_rebind_info = {
                         "demo_bundle_hash": _proof[
                             "old_bundle_hash"],
+                        "demo_captured_at":
+                            demo_manifest.get("captured_at")
+                            if demo_captured is not None
+                            else None,
                         "demo_key_id": _demo_key_id,
                         "demo_rebind_proof_hash": _hash(_proof),
                         "demo_rebound_at": _proof[
@@ -1544,6 +1561,20 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                     owed.append(
                         "active_generation_demo_capture_owed")
                     binding_ok = False
+            if (_demo_key_id is None
+                    or _real_key_id is None) and (
+                    demo_terminal.get("server_hmac")
+                    != terminal.get("server_hmac")
+                    or demo_account.get("login_hmac")
+                    != account.get("login_hmac")):
+                # Archive parity: differing identity HMACs
+                # under an unlabelled generation cannot
+                # distinguish account change from rotation;
+                # stripping the label must not convert a
+                # rotation into a declared account change.
+                blocked.append(
+                    "demo_binding_key_generation_absent")
+                binding_ok = False
             if demo_rebind_proofs \
                     and not _demo_gen_mismatch:
                 blocked.append(
@@ -1600,6 +1631,25 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 expected_environment="demo", require_live=True,
                 expected_build_sha=_expected_build_sha,
                 _demo_recursion=True)
+            if not _demo_rebind_accepted:
+                # Bind which demo satisfied (or failed) the
+                # gate into the signed verdict for every
+                # scope, not only rebind-attested: hash,
+                # capture instant and generation. Without
+                # these, mint-side consumers could only trust
+                # the scope label.
+                _demo_rebind_info = {
+                    "demo_bundle_hash":
+                        demo_verdict.get("bundle_hash"),
+                    "demo_captured_at":
+                        demo_manifest.get("captured_at")
+                        if demo_captured is not None else None,
+                    "demo_key_id": _demo_key_id
+                    if isinstance(_demo_key_id, str)
+                    and KEY_ID_RE.match(_demo_key_id)
+                    else None,
+                    "demo_rebind_proof_hash": None,
+                    "demo_rebound_at": None}
             # Demo owed that bears on identity binding
             # propagates; it never vanishes into the real
             # verdict. Rebind acceptance additionally
@@ -1624,6 +1674,9 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 blocked.append(
                     "demo_rebind_identity_binding_unbound")
                 _demo_rebind_info = {
+                    "demo_captured_at":
+                        demo_manifest.get("captured_at")
+                        if demo_captured is not None else None,
                     "demo_bundle_hash": None,
                     "demo_key_id": None,
                     "demo_rebind_proof_hash": None,
