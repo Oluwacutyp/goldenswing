@@ -55,6 +55,7 @@ jobs:
           tests/test_terminal_snapshot_retention.py
           tests/test_terminal_retention_audit.py
           tests/test_terminal_continuity.py
+          tests/test_terminal_health.py
           --junitxml=ci-evidence-junit.xml
       - name: Upload junit evidence
         if: always()
