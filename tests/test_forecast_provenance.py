@@ -12,6 +12,7 @@ import pytest
 from goldenswing.forecast.fresh_pipeline import fresh_gate_live
 from goldenswing.forecast.provenance import (
     ProvenanceToken,
+    bind_export_identity,
     mint_export_provenance,
     mint_live_provenance,
     sign_payload,
@@ -19,6 +20,15 @@ from goldenswing.forecast.provenance import (
 )
 
 KEY = "k" * 40
+IDENTITY = {
+    "terminal_build": 4755, "server": "FixtureServer-Demo",
+    "login": 12345678, "environment": "demo",
+    "currency": "USD", "symbol": "XAUUSDm",
+    "digits": 3, "point": 0.001}
+IDENTITY_KEY = "i" * 40
+_IDENTITY_BLOCK, _b = bind_export_identity(IDENTITY, IDENTITY_KEY)
+assert not _b
+
 
 
 def _report(**over):
@@ -31,7 +41,9 @@ def _report(**over):
                 ("M5", "M15", "H1", "H4", "D1"), "abcde")],
         "manifest_claims": {
             "manifest_hash": "f" * 64,
-            "manifest_hash_valid": True}}
+            "manifest_hash_valid": True},
+        "export_identity": _IDENTITY_BLOCK,
+        "identity_bound": True}
     report.update(over)
     report["verification_hash"] = hashlib.sha256(
         json.dumps(report, sort_keys=True, default=str,

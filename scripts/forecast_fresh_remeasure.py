@@ -71,6 +71,10 @@ def main(argv=None) -> int:
                              "only a fit export_verify bundle "
                              "mints verified provenance")
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument(
+        "--identity", type=Path, default=None,
+        help="private JSON raw export identity; required "
+             "with --manifest for verified provenance")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
     try:
@@ -99,18 +103,28 @@ def main(argv=None) -> int:
                     load_manifest, verify_export_bundle)
                 from goldenswing.forecast.provenance import (
                     mint_export_provenance)
+                from goldenswing.forecast.ingest import (
+                    load_export_identity)
+                identity = load_export_identity(args.identity) \
+                    if args.identity is not None else None
                 report = verify_export_bundle(
-                    args.export, load_manifest(args.manifest))
+                    args.export, load_manifest(args.manifest),
+                    identity=identity)
                 provenance = mint_export_provenance(report)
                 if provenance is None:
                     print("export not fit_for_remeasure: "
                           + ",".join(report["blockers"]),
                           file=sys.stderr)
                 inputs.append(args.manifest)
+                if args.identity is not None:
+                    inputs.append(args.identity)
         else:
             if args.manifest is not None:
                 raise ValueError(
                     "--manifest requires --export")
+            if args.identity is not None:
+                raise ValueError(
+                    "--identity requires --export/--manifest")
             provenance = None
             frames, sources = load_repo_frames(root)
             inputs = [root / rel for rel in REPO_SOURCES.values()]

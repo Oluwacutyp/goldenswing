@@ -418,16 +418,17 @@ def _json_safe(obj, _seen=None, _depth=0, _key=None):
     return None
 
 
-def _out_refused(out: Path, export: Path) -> bool:
-    """True when --out would overwrite an input CSV —
-    directly, via symlink, or via a hardlink alias whose
-    resolved path looks innocent."""
+def _out_refused(out: Path, export: Path, extra=()) -> bool:
+    """True when --out would overwrite an input CSV (or a
+    manifest/identity input) — directly, via symlink, or via
+    a hardlink alias whose resolved path looks innocent."""
     if out.is_dir() or out.is_symlink() \
             or any(a.is_symlink() for a in out.absolute().parents) \
             or (out.exists() and not out.is_file()):
         return True
-    inputs = list(export.glob("mt5-*.csv")) \
-        if export.is_dir() else []
+    inputs = (list(export.glob("mt5-*.csv"))
+              if export.is_dir() else []) \
+        + [Path(e) for e in extra if e is not None]
     if out.resolve() in {p.resolve() for p in inputs}:
         return True
     if out.exists():
@@ -579,7 +580,8 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 2
         argv = list(argv)
-    if _duplicate_flag(argv, ('--export', '--out', '--manifest')):
+    if _duplicate_flag(argv, ('--export', '--out', '--manifest',
+                              '--identity')):
         print('duplicate flag — refusing', file=sys.stderr)
         return 2
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -589,6 +591,10 @@ def main(argv: list[str] | None = None) -> int:
                     default=None,
                     help="ingest manifest; only a fit "
                          "export_verify bundle mints provenance")
+    ap.add_argument("--identity", action=_OnceAction, type=Path,
+                    default=None,
+                    help="private JSON raw export identity; "
+                         "required with --manifest for fit")
     args, _code = _parse_args(ap, argv)
     if args is None:
         return _code if _code else 2
@@ -616,8 +622,12 @@ def main(argv: list[str] | None = None) -> int:
         print("--out must not overwrite code/evidence",
               file=sys.stderr)
         return 2
-    if args.out is not None and _out_refused(args.out,
-                                             args.export):
+    if args.identity is not None and args.manifest is None:
+        print("--identity requires --manifest", file=sys.stderr)
+        return 2
+    if args.out is not None and _out_refused(
+            args.out, args.export,
+            extra=(args.manifest, args.identity)):
         print("--out must not overwrite an input CSV "
               "(or be a symlink/hardlink alias)",
               file=sys.stderr)
@@ -630,10 +640,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.manifest is not None:
             from goldenswing.forecast.export_verify import (
                 load_manifest, verify_export_bundle)
+            from goldenswing.forecast.ingest import (
+                load_export_identity)
             from goldenswing.forecast.provenance import (
                 mint_export_provenance)
+            identity = load_export_identity(args.identity) \
+                if args.identity is not None else None
             report = verify_export_bundle(
-                args.export, load_manifest(args.manifest))
+                args.export, load_manifest(args.manifest),
+                identity=identity)
             provenance = mint_export_provenance(report)
             if provenance is not None:
                 mtf = ("M5", "M15", "H1", "H4", "D1")

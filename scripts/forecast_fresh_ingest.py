@@ -9,7 +9,13 @@ to the exact bytes the loader parsed either way.
 Usage:
   python scripts/forecast_fresh_ingest.py [--out PATH]
   python scripts/forecast_fresh_ingest.py --export DIR
-      [--out PATH] [--require-ready]
+      --identity IDENTITY.json [--out PATH] [--require-ready]
+
+Readiness requires the bound export identity: --identity is a
+private JSON file (terminal_build/server/login/environment/
+currency/symbol/digits/point) bound under the
+GS_TERMINAL_IDENTITY_KEY env key; only HMACs reach the
+manifest. Without it the manifest blocks export_identity_absent.
 
 Exit codes: 0 = manifest produced; 2 = cannot ingest;
 3 = --require-ready and ingestion blockers remain.
@@ -25,7 +31,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from goldenswing.forecast.ingest import audit_frames
+from goldenswing.forecast.ingest import audit_frames, load_export_identity
 from goldenswing.forecast.mtf import MTF_TFS
 from goldenswing.forecast.remeasure import REPO_SOURCES, load_repo_frames
 
@@ -62,6 +68,11 @@ def main(argv=None) -> int:
     parser.add_argument("--export", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--require-ready", action="store_true")
+    parser.add_argument(
+        "--identity", type=Path, default=None,
+        help="private JSON raw export identity (terminal/"
+             "account/symbol/point); bound under "
+             "GS_TERMINAL_IDENTITY_KEY, never committed")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
     try:
@@ -95,8 +106,13 @@ def main(argv=None) -> int:
             inputs = [root / rel for rel in REPO_SOURCES.values()]
             source_paths = {tf: root / rel
                             for tf, rel in REPO_SOURCES.items()}
+        identity = load_export_identity(args.identity) \
+            if args.identity is not None else None
+        if args.identity is not None:
+            inputs = inputs + [args.identity]
         manifest = audit_frames(
-            frames, sources, source_paths=source_paths)
+            frames, sources, source_paths=source_paths,
+            identity=identity)
         text = json.dumps(manifest, indent=2, allow_nan=False) + "\n"
         if args.out is not None:
             _write_out(args.out, text, inputs)

@@ -3358,7 +3358,16 @@ def evaluate_frames(frames: dict, now=None,
     spread_col = h1_close["spread"].reindex(X.index) \
         if "spread" in h1_close \
         and not h1_close.columns.duplicated().any() else None
-    spread_row = (spread_col.to_numpy(dtype=float) * 0.001) \
+    # Bar spread is in points; price spread = points x point.
+    # A bound export token carries the symbol point (XAUUSD
+    # 0.01 vs XAUUSDm 0.001 -- 10x friction difference);
+    # fixture/unverified measurement keeps the XAUUSDm point
+    # and stays live-blocked by provenance, never by pricing.
+    _point = 0.001
+    if type(provenance) is ProvenanceToken \
+            and provenance.export_identity is not None:
+        _point = provenance.export_identity["symbol"]["point"]
+    spread_row = (spread_col.to_numpy(dtype=float) * _point) \
         if spread_col is not None \
         and spread_col.dtype.kind in "fiu" \
         else np.full(len(X), np.nan)

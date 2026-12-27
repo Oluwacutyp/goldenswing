@@ -1,0 +1,109 @@
+# Forecast fit-bundle runbook (MT5 export → remeasure)
+
+How to produce the first **fit** fresh export bundle and hand it
+to remeasure. Fit means fit to measure — never live, never a
+promotion. The forecast gate stays **BLOCKED /
+`live_allowed=false`** until `p5-gates-v1` passes on at least
+one complete fresh block with verified provenance and a causal
+pass. Identity binding is an operator-attested claim bound to
+the bundle under the identity key; it is not proof the export
+was captured from that terminal (capture authenticity owed).
+
+## 0. Prerequisites
+
+- MT5 terminal logged in by hand (demo first). No login or
+  password is ever passed to these scripts.
+- Identity key in the environment, at least 32 bytes, same key
+  the terminal snapshot/evidence path uses so export and
+  terminal identities are matchable:
+
+  ```sh
+  export GS_TERMINAL_IDENTITY_KEY='<operator-held secret>'
+  ```
+
+- A private identity file (never committed, never inside the
+  export directory, permissions operator-only). Exact keys:
+
+  ```json
+  {
+    "terminal_build": 4755,
+    "server": "<broker server name>",
+    "login": 12345678,
+    "environment": "demo",
+    "currency": "USD",
+    "symbol": "XAUUSDm",
+    "digits": 3,
+    "point": 0.001
+  }
+  ```
+
+  `environment` is `demo` / `real` / `contest`, never blurred.
+  `point` must equal `10**-digits`; symbol/digits pairing is
+  exact (`XAUUSDm`/3 or `XAUUSD`/2, gold only). Bar `spread`
+  is in points (integer >= 1), priced at points x point. Login and server reach
+  manifests/reports only as HMACs under the identity key.
+
+## 1. Export
+
+Export the full MTF stack for the one symbol into a fresh
+directory, one file per timeframe, named
+`mt5-<TF>-<symbol>.csv` (`M5`, `M15`, `H1`, `H4`, `D1`;
+`M30`/`H2` are ignored extras). Columns: `time` (with timezone
+offset — naive broker-local timestamps block), `open`, `high`,
+`low`, `close`, `volume`, `spread` (integral points,
+full coverage). History must
+cover 63 warmup bars before `FRESH_START` on every timeframe
+plus fresh bars; audit within 7 days of the last H1 close.
+
+## 2. Ingest manifest
+
+```sh
+python scripts/forecast_fresh_ingest.py \
+  --export <export-dir> --identity <identity.json> \
+  --out <manifest.json> --require-ready
+```
+
+Exit 0 with `ready=True` only when sources re-derive from the
+export files **and** the export identity binds
+(`identity_bound=true` in the manifest). Without `--identity`
+or the env key it blocks by name (`export_identity_absent` /
+`identity_key_missing_or_short`) — an anonymous bundle is
+never ready.
+
+## 3. Independent verification
+
+```sh
+python scripts/forecast_export_verify.py \
+  --export <export-dir> --manifest <manifest.json> \
+  --identity <identity.json> --out <verify-report.json>
+```
+
+Exit 0 = `fit_for_remeasure`. The verifier recomputes hashes,
+frames, readiness and the bound identity from the raw identity
+file + key; the manifest alone never verifies itself. Without
+`--identity` it blocks `export_identity_unverified`.
+
+## 4. Remeasure / pipeline
+
+```sh
+python scripts/forecast_fresh_remeasure.py \
+  --export <export-dir> --manifest <manifest.json> \
+  --identity <identity.json> --out <remeasure.json>
+```
+
+Only a fit bundle mints verified provenance; anything else
+measures as `fixture_or_unverified` with live blocked. The
+same `--manifest` + `--identity` pair applies to
+`scripts/forecast_fresh_pipeline.py`.
+
+## 5. Honesty bounds
+
+- Zero fresh blocks = `inconclusive_zero_blocks`, gate metrics
+  null, `live_allowed=false`. Recorded, not dressed up.
+- A fit bundle + gate PASS on fresh blocks is still not a
+  promotion; promotion/live authority is a separate decision.
+- Keep the identity file and key off-repo. Rotating the key
+  invalidates prior identity bindings and attestations —
+  re-ingest and re-verify after rotation.
+- Demo-first: bind a demo account identity and prove the whole
+  chain before any real-account bundle is measured.

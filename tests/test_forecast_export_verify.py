@@ -22,6 +22,19 @@ from goldenswing.forecast import export_verify, ingest
 from goldenswing.forecast.fresh_pipeline import FRESH_START
 
 NOW = FRESH_START + pd.Timedelta(days=9)
+IDENTITY = {
+    "terminal_build": 4755, "server": "FixtureServer-Demo",
+    "login": 12345678, "environment": "demo",
+    "currency": "USD", "symbol": "XAUUSDm",
+    "digits": 3, "point": 0.001}
+IDENTITY_KEY = "i" * 40
+
+def _verify(export, manifest, **kw):
+    kw.setdefault("identity", IDENTITY)
+    kw.setdefault("identity_key", IDENTITY_KEY)
+    return export_verify.verify_export_bundle(
+        export, manifest, **kw)
+
 HISTORY = pd.Timedelta(days=90)
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -31,7 +44,7 @@ def _price(close_times):
     return 2000.0 + 10.0 * np.sin(hours / 24.0) + hours * 0.01
 
 
-def _frame(minutes, bars, start=None, spread=0.3):
+def _frame(minutes, bars, start=None, spread=240.0):
     if start is None:
         start = FRESH_START - HISTORY
     idx = pd.date_range(start, periods=bars,
@@ -90,7 +103,8 @@ def _bundle(tmp_path, frames=None, manifest_frames=None,
         manifest_frames if manifest_frames is not None else frames,
         _sources(export, frames), now=NOW,
         source_paths={tf: export / f"mt5-{tf}-x.csv"
-                      for tf in frames})
+                      for tf in frames},
+        identity=IDENTITY, identity_key=IDENTITY_KEY)
     return export, manifest
 
 
@@ -116,7 +130,7 @@ def test_genuine_bundle_verifies_fit_never_live(tmp_path):
     export, manifest = _bundle(tmp_path)
     assert manifest["ready_for_remeasure"] is True
     assert manifest["sources_verified"] is True
-    r = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r = _verify(export, manifest, now=NOW)
     assert r["fit_for_remeasure"] is True, r["blockers"]
     assert r["blockers"] == []
     assert r["live_allowed"] is False
@@ -133,7 +147,7 @@ def test_genuine_bundle_verifies_fit_never_live(tmp_path):
 def test_tampered_manifest_hash_and_claim_block(tmp_path):
     export, manifest = _bundle(tmp_path)
     manifest["potential_complete_blocks"] = 99
-    r = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r = _verify(export, manifest, now=NOW)
     assert r["fit_for_remeasure"] is False
     assert "manifest_hash_mismatch" in r["blockers"]
     assert "manifest_mismatch:potential_complete_blocks" \
@@ -145,7 +159,7 @@ def test_rehashed_live_forgery_still_blocks(tmp_path):
     manifest["live_allowed"] = True
     manifest["block_bars"] = 24
     _rehash(manifest)
-    r = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r = _verify(export, manifest, now=NOW)
     assert r["manifest_claims"]["manifest_hash_valid"] is True
     assert r["fit_for_remeasure"] is False
     assert "manifest_live_allowed_claim" in r["blockers"]
@@ -161,7 +175,7 @@ def test_ready_manifest_on_zero_fresh_bundle_blocks(tmp_path):
     genuine.mkdir()
     _export, manifest = _bundle(genuine)
     export, _manifest = _bundle(tmp_path, frames=frames)
-    r = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r = _verify(export, manifest, now=NOW)
     assert r["fit_for_remeasure"] is False
     assert r["recomputed"]["fresh_h1_rows"] == 0
     assert r["recomputed"]["potential_complete_blocks"] == 0
@@ -175,7 +189,7 @@ def test_swapped_bytes_after_manifest_block(tmp_path):
     export, manifest = _bundle(tmp_path)
     with open(export / "mt5-H1-x.csv", "ab") as handle:
         handle.write(b"\n")
-    r = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r = _verify(export, manifest, now=NOW)
     assert r["fit_for_remeasure"] is False
     assert "source_hash_mismatch:H1" in r["blockers"]
     assert "source_bytes_mismatch:H1" in r["blockers"]
@@ -186,7 +200,7 @@ def test_duplicate_and_non_monotonic_named_not_crash(tmp_path):
     dup = pd.concat([h1, h1.iloc[[100]]])
     export, manifest = _bundle(tmp_path, frames=_stack(H1=dup),
                                manifest_frames=_stack())
-    r = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r = _verify(export, manifest, now=NOW)
     assert r["fit_for_remeasure"] is False
     assert any(b.startswith("duplicate_timestamps:H1")
                for b in r["blockers"])
@@ -195,7 +209,7 @@ def test_duplicate_and_non_monotonic_named_not_crash(tmp_path):
     sub.mkdir()
     export2, manifest2 = _bundle(sub, frames=_stack(H1=shuffled),
                                  manifest_frames=_stack())
-    r2 = export_verify.verify_export_bundle(
+    r2 = _verify(
         export2, manifest2, now=NOW)
     assert r2["fit_for_remeasure"] is False
     assert "non_monotonic_timestamps:H1" in r2["blockers"]
@@ -208,7 +222,7 @@ def test_corrupt_ohlc_and_nan_close_block(tmp_path):
         = np.nan
     export, manifest = _bundle(tmp_path, frames=frames,
                                manifest_frames=_stack())
-    r = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r = _verify(export, manifest, now=NOW)
     assert r["fit_for_remeasure"] is False
     assert "impossible_ohlc:H1" in r["blockers"] or \
         "implausible_ohlc_magnitude:H1" in r["blockers"]
@@ -218,7 +232,7 @@ def test_corrupt_ohlc_and_nan_close_block(tmp_path):
 def test_zero_spread_blocks_readiness(tmp_path):
     frames = _stack(H1=_frame(60, 2360, spread=0.0))
     export, manifest = _bundle(tmp_path, frames=frames)
-    r = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r = _verify(export, manifest, now=NOW)
     assert r["fit_for_remeasure"] is False
     assert "spread_zero:H1" in r["readiness_blockers"]
     assert r["verification_blockers"] == []
@@ -227,7 +241,7 @@ def test_zero_spread_blocks_readiness(tmp_path):
 def test_naive_timestamps_block_by_name(tmp_path):
     export, manifest = _bundle(tmp_path, naive_tfs=("H1",))
     _refresh_source(export, manifest, "H1")
-    r = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r = _verify(export, manifest, now=NOW)
     assert r["fit_for_remeasure"] is False
     assert "naive_timestamps_assumed_utc:H1" in r["blockers"]
 
@@ -238,11 +252,11 @@ def test_extra_tf_ignored_unknown_file_blocks(tmp_path):
     _write_csv(export / "mt5-H2-x.csv", _frame(120, 1180))
     manifest["ignored_timeframes"] = ["H2", "M30"]
     _rehash(manifest)
-    r = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r = _verify(export, manifest, now=NOW)
     assert r["fit_for_remeasure"] is True, r["blockers"]
     assert r["ignored_timeframes"] == ["H2", "M30"]
     _write_csv(export / "mt5-X9-x.csv", _frame(60, 10))
-    r2 = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r2 = _verify(export, manifest, now=NOW)
     assert r2["fit_for_remeasure"] is False
     assert "unknown_export_file:mt5-X9-x.csv" in r2["blockers"]
 
@@ -251,7 +265,7 @@ def test_missing_and_ambiguous_files_block(tmp_path):
     export, manifest = _bundle(tmp_path)
     (export / "mt5-D1-x.csv").unlink()
     _write_csv(export / "mt5-H1-y.csv", _stack()["H1"])
-    r = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r = _verify(export, manifest, now=NOW)
     assert r["fit_for_remeasure"] is False
     assert "missing_export_file:D1" in r["blockers"]
     assert "ambiguous_export_file:H1" in r["blockers"]
@@ -265,7 +279,7 @@ def test_cross_timeframe_close_mismatch_blocks(tmp_path):
     export, manifest = _bundle(
         tmp_path, frames=_stack(H4=h4), manifest_frames=frames)
     _refresh_source(export, manifest, "H4")
-    r = export_verify.verify_export_bundle(export, manifest, now=NOW)
+    r = _verify(export, manifest, now=NOW)
     assert r["fit_for_remeasure"] is False
     assert "cross_timeframe_close_mismatch" in r["blockers"]
     assert r["cross_timeframe_closes"]["total_mismatches"] > 0
@@ -273,7 +287,7 @@ def test_cross_timeframe_close_mismatch_blocks(tmp_path):
 
 def test_stale_at_verification_blocks(tmp_path):
     export, manifest = _bundle(tmp_path)
-    r = export_verify.verify_export_bundle(
+    r = _verify(
         export, manifest, now=NOW + pd.Timedelta(days=30))
     assert r["fit_for_remeasure"] is False
     assert "stale_at_verification" in r["blockers"]
@@ -401,7 +415,7 @@ def test_rehashed_unchecked_claims_and_extra_keys_block(tmp_path):
     cases.append(("missing_limits", forged,
                   "manifest_missing_key:limits"))
     for name, forged, blocker in cases:
-        r = export_verify.verify_export_bundle(
+        r = _verify(
             export, forged, now=NOW)
         assert r["manifest_claims"]["manifest_hash_valid"] is True, \
             name
@@ -421,7 +435,7 @@ def test_non_finite_manifest_claims_block_not_crash(tmp_path):
             lambda m: m.update(feature_rows=-math.inf)):
         forged = copy.deepcopy(manifest)
         mutate(forged)
-        r = export_verify.verify_export_bundle(
+        r = _verify(
             export, forged, now=NOW)
         assert r["fit_for_remeasure"] is False
         assert any(b.startswith("manifest_non_finite_claim:")
@@ -483,3 +497,29 @@ def test_out_allowlist_refuses_existing_non_report(tmp_path):
     assert module.main(["--export", str(export),
                         "--manifest", str(manifest_path),
                         "--out", str(out)]) == 3
+
+
+def test_rehashed_identity_plaintext_edit_blocks(tmp_path):
+    # demo->real with a correctly recomputed manifest_hash and
+    # untouched login/server HMACs: identity re-derivation from
+    # raw identity + key must still block by name.
+    export, manifest = _bundle(tmp_path)
+    forged = copy.deepcopy(manifest)
+    forged["export_identity"]["account"]["environment"] = "real"
+    _rehash(forged)
+    r = _verify(export, forged, now=NOW)
+    assert r["fit_for_remeasure"] is False
+    assert "export_identity_mismatch" in r["blockers"]
+    # No raw identity at verify: unverified, never fit.
+    r = export_verify.verify_export_bundle(
+        export, manifest, now=NOW)
+    assert r["fit_for_remeasure"] is False
+    assert "export_identity_unverified" in r["blockers"]
+    # Old v1 manifest (no identity keys) blocks named.
+    old = copy.deepcopy(manifest)
+    old["artifact"] = "forecast-fresh-ingest-v1"
+    del old["export_identity"], old["identity_bound"]
+    _rehash(old)
+    r = _verify(export, old, now=NOW)
+    assert r["fit_for_remeasure"] is False
+    assert "manifest_missing_key:export_identity" in r["blockers"]

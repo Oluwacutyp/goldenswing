@@ -20,12 +20,30 @@ Without that key a verdict cannot go live in persisted
 form: ``fresh_gate_live`` fails closed. The HMAC proves the
 payload was produced by a holder of the identity key; it
 does not prove capture authenticity, which stays owed.
+
+Export identity binding: a fit export bundle must name the
+terminal/account/symbol it came from. ``bind_export_identity``
+turns the operator-supplied raw identity (terminal build,
+server, account login/environment/currency, symbol
+name/digits/point) into the sanitised block stored in the
+ingest manifest: login and server appear only as HMACs under
+the identity key (same ``login:``/``server:`` labels terminal
+evidence uses, so an export identity can be matched against a
+terminal snapshot identity without revealing either), symbol
+digits/point must agree (point == 10**-digits). Absent,
+misshapen or unkeyed identity blocks by name and the bundle
+is never ready/fit. This binds an operator-attested claim to
+the bundle under the key; it does not prove the export was
+captured from that terminal -- capture authenticity stays
+owed, and the forecast stays BLOCKED until the gate passes
+on fresh blocks.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 
@@ -50,6 +68,185 @@ def identity_key_bytes(key=None):
     else:
         return None
     return raw if len(raw) >= MIN_KEY_BYTES else None
+
+
+# Raw export identity claim (operator-supplied, private file;
+# never committed, never echoed in blockers/reports).
+EXPORT_IDENTITY_KEYS = {
+    "terminal_build", "server", "login", "environment",
+    "currency", "symbol", "digits", "point"}
+_ENVIRONMENTS = {"demo", "real", "contest"}
+# The forecast stack is gold-only and friction pricing is
+# point-denominated: symbol/digits pairing is exact, never a
+# free claim (XAUUSDm quotes 3 decimals, XAUUSD 2).
+SYMBOL_DIGITS = {"XAUUSD": 2, "XAUUSDm": 3}
+IDENTITY_CLAIM_SCOPE = (
+    "operator_attested_identity_consistency_only_"
+    "not_capture_authenticity")
+_SYMBOL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+_CURRENCY_RE = re.compile(r"[A-Z]{3}")
+
+
+def _identity_hmac(raw_key, label, value):
+    # Same labels as terminal evidence ("login:"/"server:") so
+    # export and terminal-snapshot identities are matchable
+    # under the key without revealing login or server.
+    return hmac.new(raw_key, f"{label}:{value}".encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def empty_export_identity() -> dict:
+    """Sanitised identity block with nothing bound."""
+    return {
+        "terminal": {"build": None, "server_hmac": None},
+        "account": {"environment": None, "currency": None,
+                    "login_hmac": None},
+        "symbol": {"name": None, "digits": None, "point": None},
+        "identity_bound": False,
+        "claim_scope": IDENTITY_CLAIM_SCOPE,
+        "capture_authenticity_owed": True,
+    }
+
+
+def bind_export_identity(identity, key=None):
+    """(sanitised block, blockers) for a raw identity claim.
+
+    Every defect is a named blocker; raw login/server values
+    never appear in the block or the blockers. ``identity_bound``
+    is True only with zero blockers: complete terminal/account/
+    symbol fields, digits/point agreement, and login+server
+    HMAC-bound under a >=32-byte identity key.
+    """
+    block = empty_export_identity()
+    if identity is None:
+        return block, ["export_identity_absent"]
+    if type(identity) is not dict:
+        return block, ["export_identity_not_object"]
+    blockers = []
+    for field in sorted(set(identity) - EXPORT_IDENTITY_KEYS,
+                        key=repr):
+        blockers.append(f"export_identity_extra_key:{field}")
+    for field in sorted(EXPORT_IDENTITY_KEYS - set(identity)):
+        blockers.append(f"export_identity_missing:{field}")
+    build = identity.get("terminal_build")
+    if type(build) is int and build > 0:
+        block["terminal"]["build"] = build
+    elif "terminal_build" in identity:
+        blockers.append("terminal_build_invalid")
+    server = identity.get("server")
+    server_ok = type(server) is str and bool(server.strip()) \
+        and len(server) <= 128 and server.isprintable()
+    if "server" in identity and not server_ok:
+        blockers.append("terminal_server_invalid")
+    login = identity.get("login")
+    login_ok = (type(login) is int and login > 0) or (
+        type(login) is str and bool(login.strip())
+        and len(login) <= 64 and login.isprintable())
+    if "login" in identity and not login_ok:
+        blockers.append("account_login_invalid")
+    environment = identity.get("environment")
+    if environment in _ENVIRONMENTS:
+        block["account"]["environment"] = environment
+    elif "environment" in identity:
+        blockers.append("account_environment_unknown")
+    currency = identity.get("currency")
+    if type(currency) is str and _CURRENCY_RE.fullmatch(currency):
+        block["account"]["currency"] = currency
+    elif "currency" in identity:
+        blockers.append("account_currency_invalid")
+    symbol = identity.get("symbol")
+    if type(symbol) is str and symbol in SYMBOL_DIGITS:
+        block["symbol"]["name"] = symbol
+    elif "symbol" in identity:
+        blockers.append("symbol_not_allowlisted")
+    digits = identity.get("digits")
+    digits_ok = type(digits) is int and 0 <= digits <= 8
+    if digits_ok:
+        block["symbol"]["digits"] = digits
+    elif "digits" in identity:
+        blockers.append("symbol_digits_invalid")
+    point = identity.get("point")
+    point_ok = type(point) in (int, float) \
+        and math.isfinite(float(point)) and float(point) > 0
+    if point_ok:
+        block["symbol"]["point"] = float(point)
+    elif "point" in identity:
+        blockers.append("symbol_point_invalid")
+    if digits_ok and point_ok:
+        expected = 10.0 ** -digits
+        if abs(float(point) - expected) > 1e-6 * expected:
+            blockers.append("symbol_digits_point_mismatch")
+    if block["symbol"]["name"] is not None and digits_ok \
+            and SYMBOL_DIGITS[block["symbol"]["name"]] != digits:
+        blockers.append("symbol_digits_pairing_mismatch")
+    raw_key = identity_key_bytes(key)
+    if raw_key is None:
+        blockers.append("identity_key_missing_or_short")
+    else:
+        if server_ok:
+            block["terminal"]["server_hmac"] = _identity_hmac(
+                raw_key, "server", server)
+        if login_ok:
+            block["account"]["login_hmac"] = _identity_hmac(
+                raw_key, "login", login)
+    blockers = sorted(set(blockers))
+    block["identity_bound"] = not blockers
+    return block, blockers
+
+
+def export_identity_block_valid(block) -> bool:
+    """Sanitised block shape + bound fields, no raw values."""
+    if type(block) is not dict or set(block) != {
+            "terminal", "account", "symbol", "identity_bound",
+            "claim_scope", "capture_authenticity_owed"}:
+        return False
+    terminal, account, symbol = (block.get("terminal"),
+                                 block.get("account"),
+                                 block.get("symbol"))
+    if type(terminal) is not dict or set(terminal) != {
+            "build", "server_hmac"} \
+            or type(account) is not dict or set(account) != {
+            "environment", "currency", "login_hmac"} \
+            or type(symbol) is not dict or set(symbol) != {
+            "name", "digits", "point"}:
+        return False
+    if block.get("identity_bound") is not True \
+            or block.get("claim_scope") != IDENTITY_CLAIM_SCOPE \
+            or block.get("capture_authenticity_owed") is not True:
+        return False
+    digits, point = symbol.get("digits"), symbol.get("point")
+    return type(terminal.get("build")) is int \
+        and terminal["build"] > 0 \
+        and _hex(terminal.get("server_hmac")) is not None \
+        and account.get("environment") in _ENVIRONMENTS \
+        and type(account.get("currency")) is str \
+        and bool(_CURRENCY_RE.fullmatch(account["currency"])) \
+        and _hex(account.get("login_hmac")) is not None \
+        and symbol.get("name") in SYMBOL_DIGITS \
+        and type(digits) is int \
+        and SYMBOL_DIGITS[symbol["name"]] == digits \
+        and type(point) in (int, float) \
+        and math.isfinite(float(point)) and float(point) > 0 \
+        and abs(float(point) - 10.0 ** -digits) \
+        <= 1e-6 * 10.0 ** -digits
+
+
+def verify_export_identity(block, identity, key=None):
+    """Blockers for a claimed block vs raw identity + key.
+
+    Rebinding the raw identity must reproduce the claimed
+    block exactly; without the raw identity or the key the
+    claim is unverified and blocks -- a manifest alone, however
+    well-shaped, never verifies its own identity.
+    """
+    if identity is None:
+        return ["export_identity_unverified"]
+    rebound, blockers = bind_export_identity(identity, key)
+    if blockers:
+        return blockers
+    if rebound != block:
+        return ["export_identity_mismatch"]
+    return []
 
 
 def frame_sha256(tf, frame) -> str:
@@ -87,10 +284,12 @@ class ProvenanceToken:
     """Opaque capability; constructible only via the minters."""
 
     __slots__ = ("_kind", "_sources", "_manifest_hash",
-                 "_verification_hash", "_bundle_hash")
+                 "_verification_hash", "_bundle_hash",
+                 "_export_identity")
 
     def __init__(self, sentinel, kind, sources, manifest_hash,
-                 verification_hash, bundle_hash):
+                 verification_hash, bundle_hash,
+                 export_identity=None):
         if sentinel is not _SENTINEL:
             raise TypeError("provenance tokens are minted, "
                             "not constructed")
@@ -100,10 +299,16 @@ class ProvenanceToken:
         self._manifest_hash = manifest_hash
         self._verification_hash = verification_hash
         self._bundle_hash = bundle_hash
+        self._export_identity = export_identity
 
     @property
     def kind(self):
         return self._kind
+
+    @property
+    def export_identity(self):
+        """Sanitised bound identity block (export tokens)."""
+        return self._export_identity
 
     @property
     def sources(self):
@@ -181,8 +386,17 @@ def mint_export_provenance(report) -> ProvenanceToken | None:
     if manifest_hash is None \
             or claims.get("manifest_hash_valid") is not True:
         return None
+    # Identity binding is part of fit: a report without a bound
+    # terminal/account/symbol/point block mints nothing, even
+    # if every hash recomputes. The persisted state label binds
+    # the identity transitively via manifest+verification hash.
+    identity_block = report.get("export_identity")
+    if report.get("identity_bound") is not True \
+            or not export_identity_block_valid(identity_block):
+        return None
     return ProvenanceToken(_SENTINEL, "mt5_export_verified",
-                           sources, manifest_hash, stated, None)
+                           sources, manifest_hash, stated, None,
+                           export_identity=identity_block)
 
 
 def mint_live_provenance(verdict, frames, *, symbol):

@@ -16,7 +16,12 @@ match the caller-supplied entries; absent sources block as
 set, all-zero hash, empty file, no paths to re-derive from,
 or a hash/byte mismatch) blocks as ``sources_unverified``.
 ``live_allowed`` is always False; readiness only means fit
-to hand to ``remeasure``.
+to hand to ``remeasure``. Readiness also requires a bound
+export identity (terminal/account/symbol/point, login and
+server HMAC-bound under the identity key -- see
+``provenance.bind_export_identity``): an anonymous bundle,
+however clean its bars, is not ready, and a median spread
+below one symbol point blocks as fabricated friction.
 """
 from __future__ import annotations
 
@@ -38,8 +43,9 @@ from .fresh_pipeline import (
     plan_blocks,
 )
 from .mtf import MTF_TFS, TF_MINUTES, build_mtf_frame, close_stamped_frames
+from .provenance import bind_export_identity
 
-MANIFEST_SCHEMA = "forecast-fresh-ingest-v1"
+MANIFEST_SCHEMA = "forecast-fresh-ingest-v2"
 WARMUP_BARS = 63
 MAX_STACK_AGE_DAYS = 7
 MAX_SOURCE_BYTES = 512 * 1024 * 1024
@@ -116,6 +122,48 @@ def source_manifest(paths: dict) -> list[dict]:
                     "sha256": digest.hexdigest(),
                     "bytes": total})
     return out
+
+
+MAX_IDENTITY_BYTES = 64 * 1024
+
+
+def load_export_identity(path) -> dict:
+    """Raw export identity claim from a private JSON file.
+
+    No-follow, capped, JSON object. The file holds the raw
+    login/server: it stays on the operator's machine, is never
+    committed, and only its HMAC-bound sanitised block reaches
+    a manifest or report.
+    """
+    path = Path(path)
+    fd = _open_no_follow(path)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise ValueError(f"{path.name}: not a regular file")
+        chunks, total = [], 0
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            while True:
+                chunk = handle.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_IDENTITY_BYTES:
+                    raise ValueError(
+                        f"{path.name}: identity file exceeds "
+                        f"{MAX_IDENTITY_BYTES} bytes")
+                chunks.append(chunk)
+    finally:
+        os.close(fd)
+    try:
+        identity = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(
+            f"identity file is not valid JSON: "
+            f"{type(exc).__name__}") from exc
+    if type(identity) is not dict:
+        raise ValueError("identity file is not a JSON object")
+    return identity
 
 
 def _validate_sources(sources) -> list[dict]:
@@ -373,7 +421,9 @@ def _planned_blocks(frames, now):
 
 
 def audit_frames(frames: dict, sources: list[dict] | None = None,
-                 *, now=None, source_paths: dict | None = None) -> dict:
+                 *, now=None, source_paths: dict | None = None,
+                 identity: dict | None = None,
+                 identity_key=None) -> dict:
     """Ingestion manifest + readiness verdict. Never promotes."""
     if type(frames) is not dict or any(
             type(tf) is not str for tf in frames):
@@ -404,6 +454,11 @@ def audit_frames(frames: dict, sources: list[dict] | None = None,
         sources, source_paths)
     if source_blocker:
         blockers.append(source_blocker)
+    identity_block, identity_blockers = bind_export_identity(
+        identity, identity_key)
+    blockers.extend(identity_blockers)
+    symbol_point = identity_block["symbol"]["point"] \
+        if identity_block["identity_bound"] else None
     if now > pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=1):
         blockers.append("audit_clock_future")
     missing = [tf for tf in MTF_TFS if tf not in summaries]
@@ -430,6 +485,25 @@ def audit_frames(frames: dict, sources: list[dict] | None = None,
                 blockers.append(f"spread_zero:{tf}")
             elif s["spread"]["median"] < MIN_PLAUSIBLE_SPREAD:
                 blockers.append(f"spread_below_floor:{tf}")
+            elif symbol_point is not None:
+                # MT5 bar spread is in points (integer), not
+                # price units: every bar must carry integral
+                # points >= 1, and the median price spread
+                # (median points x point) must be plausible
+                # gold friction, never epsilon dressing.
+                vals = relevant[tf]["spread"].to_numpy(
+                    dtype=float)
+                finite = vals[np.isfinite(vals)]
+                if len(finite) != len(vals) or (
+                        finite < 1).any() or (
+                        np.abs(finite - np.round(finite))
+                        > 1e-9).any():
+                    blockers.append(
+                        f"spread_not_integral_points:{tf}")
+                elif not 0.01 <= s["spread"]["median"] \
+                        * symbol_point <= 5.0:
+                    blockers.append(
+                        f"spread_median_implausible:{tf}")
         if s["fresh_rows"] == 0:
             blockers.append(f"no_fresh_rows:{tf}")
         if s["warmup_bars_before_fresh"] < WARMUP_BARS:
@@ -516,6 +590,8 @@ def audit_frames(frames: dict, sources: list[dict] | None = None,
         "potential_complete_blocks": int(potential),
         "train_rows_before_first_block": train_rows,
         "cross_timeframe_closes": cross,
+        "export_identity": identity_block,
+        "identity_bound": identity_block["identity_bound"],
         "ready_for_remeasure": not blockers,
         "blockers": blockers,
         "live_allowed": False,
@@ -540,6 +616,12 @@ def audit_frames(frames: dict, sources: list[dict] | None = None,
             "bars are not graded as complete.",
             f"A stack audited more than {MAX_STACK_AGE_DAYS} "
             "days after its last H1 close is stale, not ready.",
+            "Readiness requires a bound export identity "
+            "(terminal/account/symbol/point, login and server "
+            "HMAC-bound under the identity key); an anonymous "
+            "bundle blocks as export_identity_absent. Identity "
+            "is an operator-attested claim bound to the bundle, "
+            "not proof of capture from that terminal.",
         ],
     }
     canonical = json.dumps(

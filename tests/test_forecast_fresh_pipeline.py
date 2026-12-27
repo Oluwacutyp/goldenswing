@@ -65,7 +65,13 @@ def _verified_token():
     os.environ.setdefault(
         "GS_TERMINAL_IDENTITY_KEY", "t" * 40)
     from goldenswing.forecast.provenance import (
-        mint_export_provenance)
+        bind_export_identity, mint_export_provenance)
+    _block, _b = bind_export_identity({
+        "terminal_build": 4755, "server": "FixtureServer-Demo",
+        "login": 12345678, "environment": "demo",
+        "currency": "USD", "symbol": "XAUUSDm",
+        "digits": 3, "point": 0.001}, "i" * 40)
+    assert not _b
     report = {
         "fit_for_remeasure": True, "live_allowed": False,
         "promotion_authorized": False, "blockers": [],
@@ -75,7 +81,8 @@ def _verified_token():
                 ("M5", "M15", "H1", "H4", "D1"), "abcde")],
         "manifest_claims": {
             "manifest_hash": "f" * 64,
-            "manifest_hash_valid": True}}
+            "manifest_hash_valid": True},
+        "export_identity": _block, "identity_bound": True}
     report["verification_hash"] = hashlib.sha256(
         json.dumps(report, sort_keys=True, default=str,
                    allow_nan=False).encode()).hexdigest()

@@ -9,7 +9,12 @@ always false and no gate number is produced here.
 
 Usage:
   python scripts/forecast_export_verify.py \
-      --export DIR --manifest PATH [--out PATH]
+      --export DIR --manifest PATH --identity IDENTITY.json
+      [--out PATH]
+
+Fit requires the bound export identity to re-derive from the
+private --identity file under GS_TERMINAL_IDENTITY_KEY;
+without it verification blocks export_identity_unverified.
 
 Exit codes: 0 = verified fit for remeasure; 3 = verification
 completed and blocked (tamper, forgery, divergence or readiness
@@ -43,6 +48,7 @@ from goldenswing.forecast.export_verify import (
     load_manifest,
     verify_export_bundle,
 )
+from goldenswing.forecast.ingest import load_export_identity
 
 _MAX_EXISTING_BYTES = 16 * 1024 * 1024
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -131,15 +137,23 @@ def main(argv=None) -> int:
     parser.add_argument("--export", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument(
+        "--identity", type=Path, default=None,
+        help="private JSON raw export identity; required "
+             "for fit, bound under GS_TERMINAL_IDENTITY_KEY")
     args = parser.parse_args(argv)
     inputs = sorted(args.export.glob("mt5-*.csv")) \
-        + [args.manifest]
+        + [args.manifest] \
+        + ([args.identity] if args.identity else [])
     try:
         if args.out is not None:
             # Refuse a destructive --out before doing any work.
             _validate_out(args.out, inputs, args.export)
         manifest = load_manifest(args.manifest)
-        report = verify_export_bundle(args.export, manifest)
+        identity = load_export_identity(args.identity) \
+            if args.identity is not None else None
+        report = verify_export_bundle(
+            args.export, manifest, identity=identity)
         text = json.dumps(report, indent=2, allow_nan=False) + "\n"
         if args.out is not None:
             _write_out(args.out, text, inputs, args.export)

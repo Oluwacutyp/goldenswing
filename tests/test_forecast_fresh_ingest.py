@@ -19,6 +19,13 @@ from goldenswing.forecast import ingest
 from goldenswing.forecast.fresh_pipeline import FRESH_START
 
 NOW = FRESH_START + pd.Timedelta(days=9)
+IDENTITY = {
+    "terminal_build": 4755, "server": "FixtureServer-Demo",
+    "login": 12345678, "environment": "demo",
+    "currency": "USD", "symbol": "XAUUSDm",
+    "digits": 3, "point": 0.001}
+IDENTITY_KEY = "i" * 40
+
 HISTORY = pd.Timedelta(days=90)
 
 
@@ -27,7 +34,7 @@ def _price(close_times):
     return 2000.0 + 10.0 * np.sin(hours / 24.0) + hours * 0.01
 
 
-def _frame(tf, minutes, bars, start=None, spread=0.3):
+def _frame(tf, minutes, bars, start=None, spread=240.0):
     if start is None:
         start = FRESH_START - HISTORY
     idx = pd.date_range(start, periods=bars,
@@ -66,8 +73,10 @@ def _verified_sources(tmp_path):
 def test_ready_stack_is_ready_but_never_live(tmp_path):
     sources, paths = _verified_sources(tmp_path)
     m = ingest.audit_frames(
-        _stack(), sources, now=NOW, source_paths=paths)
+        _stack(), sources, now=NOW, source_paths=paths,
+        identity=IDENTITY, identity_key=IDENTITY_KEY)
     assert m["sources_verified"] is True
+    assert m["identity_bound"] is True
     assert m["ready_for_remeasure"] is True, m["blockers"]
     assert m["blockers"] == []
     assert m["live_allowed"] is False
@@ -377,3 +386,17 @@ def test_out_allowlist_new_json_only(tmp_path, script):
     ok = tmp_path / "fresh-manifest.json"
     module._write_out(ok, "{}\n", [])
     assert ok.read_text(encoding="utf-8") == "{}\n"
+
+
+def test_fractional_spread_points_block(tmp_path):
+    # MT5 bar spread is integral points; 0.5-point dressing
+    # with a bound identity blocks by name.
+    sources, paths = _verified_sources(tmp_path)
+    frames = _stack()
+    for frame in frames.values():
+        frame["spread"] = 0.5
+    m = ingest.audit_frames(
+        frames, sources, now=NOW, source_paths=paths,
+        identity=IDENTITY, identity_key=IDENTITY_KEY)
+    assert m["ready_for_remeasure"] is False
+    assert "spread_not_integral_points:H1" in m["blockers"]

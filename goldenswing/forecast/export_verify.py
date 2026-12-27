@@ -1,6 +1,6 @@
 """Independent verification of a fresh MT5 export bundle.
 
-The ingest manifest (``forecast-fresh-ingest-v1``) is a claim, not
+The ingest manifest (``forecast-fresh-ingest-v2``) is a claim, not
 proof. This verifier trusts none of it: it re-reads every export
 file once from a no-follow descriptor under a byte cap, hashes
 exactly the bytes it parses, recomputes per-timeframe row counts,
@@ -15,7 +15,11 @@ top-level key set, ``stack_age_days``, ``feature_span``,
 cross-timeframe close claim including every pair -- so a
 correctly re-hashed forgery with extra keys (say a fake
 ``gate_verdict``) or altered unchecked claims still blocks by
-name.  Non-finite (NaN/Inf) manifest claims are named blockers
+name. The bound export identity (terminal/account/symbol/
+point) is re-derived from the raw identity claim and identity
+key supplied at verification; without them, or on mismatch,
+verification blocks by name and never fits. Non-finite
+(NaN/Inf) manifest claims are named blockers
 in a completed verification, never a crash.  Tampering, forgery
 (including claiming ``live_allowed`` or altered constants) and
 bundle/manifest divergence are named blockers, never silently
@@ -57,6 +61,11 @@ from .ingest import (
     audit_frames,
 )
 from .mtf import MTF_TFS, TF_MINUTES
+from .provenance import (
+    empty_export_identity,
+    export_identity_block_valid,
+    verify_export_identity,
+)
 
 VERIFY_SCHEMA = "forecast-fresh-export-verify-v1"
 EXTRA_TFS = ("M30", "H2")
@@ -83,6 +92,10 @@ MANIFEST_KEYS = {
     # against recomputation/constants, never merely allowed.
     "sources_verified", "source_verification",
     "min_plausible_spread",
+    # Bound export identity (terminal/account/symbol/point):
+    # re-derived from the raw identity + key at verify time,
+    # never trusted from the manifest alone.
+    "export_identity", "identity_bound",
 }
 _SOURCE_VERIFIED_TEXT = (
     "complete MTF source set re-derived from "
@@ -111,6 +124,12 @@ _EXPECTED_LIMITS = [
     "bars are not graded as complete.",
     f"A stack audited more than {MAX_STACK_AGE_DAYS} "
     "days after its last H1 close is stale, not ready.",
+    "Readiness requires a bound export identity "
+    "(terminal/account/symbol/point, login and server "
+    "HMAC-bound under the identity key); an anonymous "
+    "bundle blocks as export_identity_absent. Identity "
+    "is an operator-attested claim bound to the bundle, "
+    "not proof of capture from that terminal.",
 ]
 
 
@@ -529,7 +548,8 @@ def _manifest_blockers(manifest, bundle, stats, cross,
                       "train_rows_before_first_block",
                       "frames_missing_from_full_stack",
                       "stack_age_days", "feature_span",
-                      "sources_verified", "source_verification"):
+                      "sources_verified", "source_verification",
+                      "export_identity", "identity_bound"):
             if not _close(manifest.get(field), recomputed[field]):
                 blockers.append(f"manifest_mismatch:{field}")
         if manifest.get("audited_at") != recomputed["audited_at"]:
@@ -548,14 +568,20 @@ def _manifest_blockers(manifest, bundle, stats, cross,
     return blockers, hash_valid
 
 
-def verify_export_bundle(export, manifest, *, now=None) -> dict:
+def verify_export_bundle(export, manifest, *, now=None,
+                         identity=None, identity_key=None) -> dict:
     """Verify bundle bytes against an ingest manifest claim.
 
     ``export`` is the MT5 export directory, ``manifest`` the
-    parsed ingest manifest dict. Never raises for a defective
-    bundle or forged manifest -- defects are named blockers in
-    the returned report. Raises only when the bundle directory
-    itself cannot be listed.
+    parsed ingest manifest dict. ``identity`` is the raw
+    terminal/account/symbol/point claim and ``identity_key``
+    the identity key (env GS_TERMINAL_IDENTITY_KEY when None):
+    the manifest's bound identity block is re-derived from
+    them, never trusted alone -- without them verification
+    blocks as export_identity_unverified and never fits.
+    Never raises for a defective bundle or forged manifest --
+    defects are named blockers in the returned report. Raises
+    only when the bundle directory itself cannot be listed.
     """
     if type(manifest) is not dict:
         raise ValueError("verify_export_bundle: manifest not a dict")
@@ -645,19 +671,37 @@ def verify_export_bundle(export, manifest, *, now=None) -> dict:
     recomputed = current = None
     try:
         recomputed = audit_frames(frames, sources, now=audit_now,
-                                  source_paths=source_paths)
+                                  source_paths=source_paths,
+                                  identity=identity,
+                                  identity_key=identity_key)
     except (ValueError, TypeError, KeyError) as exc:
         blockers.append(
             f"audit_recompute_failed:{type(exc).__name__}")
     if recomputed is not None and now != audit_now:
         try:
             current = audit_frames(frames, sources, now=now,
-                                   source_paths=source_paths)
+                                   source_paths=source_paths,
+                                   identity=identity,
+                                   identity_key=identity_key)
         except (ValueError, TypeError, KeyError) as exc:
             blockers.append(
                 f"audit_recompute_failed:{type(exc).__name__}")
     elif recomputed is not None:
         current = recomputed
+
+    # Identity: the claimed sanitised block must re-derive
+    # exactly from the raw identity + key supplied here. A
+    # well-shaped block in a re-hashed manifest, or verification
+    # without the raw identity/key, blocks by name.
+    claimed_identity = manifest.get("export_identity")
+    identity_blockers = verify_export_identity(
+        claimed_identity, identity, identity_key)
+    blockers.extend(identity_blockers)
+    identity_bound = not identity_blockers \
+        and export_identity_block_valid(claimed_identity) \
+        and manifest.get("identity_bound") is True
+    if not identity_bound and not identity_blockers:
+        blockers.append("export_identity_not_bound")
 
     manifest_blockers, hash_valid = _manifest_blockers(
         manifest, bundle, stats, cross, recomputed, ignored_tfs)
@@ -710,10 +754,14 @@ def verify_export_bundle(export, manifest, *, now=None) -> dict:
             "ready_at_verification":
                 current["ready_for_remeasure"] if current else False,
         },
+        "export_identity": claimed_identity
+        if export_identity_block_valid(claimed_identity)
+        else empty_export_identity(),
+        "identity_bound": bool(identity_bound),
         "verification_blockers": sorted(set(blockers)),
         "readiness_blockers": readiness_blockers,
         "blockers": all_blockers,
-        "fit_for_remeasure": bool(fit),
+        "fit_for_remeasure": bool(fit and identity_bound),
         "live_allowed": False,
         "promotion_authorized": False,
         "gate": {
@@ -736,6 +784,11 @@ def verify_export_bundle(export, manifest, *, now=None) -> dict:
             "A correctly re-hashed forgery still blocks when "
             "its claims diverge from the bundle bytes or claim "
             "live/promotion authority.",
+            "Fit requires the bound export identity "
+            "(terminal/account/symbol/point) to re-derive from "
+            "the raw identity and identity key at verification; "
+            "the manifest alone never verifies its identity, "
+            "and identity binding is not capture proof.",
         ],
     }
     canonical = json.dumps(report, sort_keys=True, default=str,
