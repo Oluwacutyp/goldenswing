@@ -1,0 +1,157 @@
+# Terminal snapshot bundle archive
+
+PR #15 captures a bundle, PR #16 verifies one bundle and states
+the runbook. This layer keeps the archive honest as bundles
+accumulate: demo first, then real, rehearsals in between.
+
+## Layout
+
+One combined JSON file per kept bundle in one directory:
+
+```text
+terminal-archive/
+  2026-12-26-demo.json     manifest + receipt (+ private snapshot)
+  2026-12-26-real.json
+  index.json               built by the archive CLI, hashes only
+```
+
+A raw snapshot inside a bundle carries login/server. Keep the
+whole archive private if any bundle carries one; the audit names
+`private_snapshot_storage_owed` whenever a snapshot is present.
+The index never contains raw identity or snapshot content; it
+binds each bundle's relative path plus login/server HMACs.
+
+Completeness is accounting, not filename opt-out. Every entry
+under the archive directory is walked recursively: regular
+`.json`/`.JSON` files are bundles (bound by relative path, so
+renaming one after indexing is a named `bundle_path_mismatch`),
+the exact `--index` file is the index, and anything else —
+non-JSON file, empty directory, symlink, FIFO or other
+non-regular file — refuses the run by name
+(`unaccounted_archive_entry:<relpath>:<kind>`, exit 2) instead
+of being skipped. Explicit `--bundle` files outside the archive
+are bound and named `external:<basename>` in entries and notes;
+two different external files with the same basename are refused
+as ambiguous. Move notes/READMEs out of the archive directory.
+
+## Build the index
+
+```bash
+python scripts/terminal_snapshot_archive.py \
+    --archive-dir terminal-archive --build-index \
+    --out terminal-archive/index.json
+```
+
+Entries are capture-ordered and hash-chained: each entry binds
+the previous entry hash, its bundle's relative path, symbol and
+login/server HMACs, so deleting, inserting, reordering,
+renaming, swapping or editing an entry breaks agreement by
+name. The builder refuses to backdate an index before the last
+capture it indexes. Building an index blesses nothing — each
+entry records that bundle's verdict at capture, blocked and
+inconsistent included. Exit 0 only when every indexed bundle
+was complete at capture and a complete live demo is present
+(or `--allow-rehearsal-only` explicitly accepts a
+rehearsal-only index). Audit-only flags (`--require-*`,
+`--expected-symbol`, gap/retention bounds) are refused in
+`--build-index` mode, never silently ignored. `--out` must not
+already exist or resolve to any input (index, bundle, archive
+entry); pick a new path to rebuild. Output is written through
+a unique O_EXCL temp file and linked into place without
+overwriting, so a planted `<out>.tmp` symlink is never followed.
+
+## Audit the archive
+
+```bash
+set GS_TERMINAL_IDENTITY_KEY=<same >=32-byte secret as capture>
+python scripts/terminal_snapshot_archive.py \
+    --archive-dir terminal-archive \
+    --index terminal-archive/index.json \
+    --require-index --require-live-demo
+```
+
+Each bundle is re-verified **at its own capture time**. Archived
+bundles are expected to be expired by audit time; expiry is
+counted (`expired_at_audit`), not treated as tampering. On top
+of the per-bundle verdicts the audit checks what one bundle
+cannot see:
+
+- **Demo before real.** The first real live bundle needs a
+  complete live demo bundle captured strictly earlier and
+  re-verified at its capture. Same-instant, later, contest, or
+  rehearsal demo bundles do not satisfy it. Demo proof expires:
+  the demo must be within `--max-demo-age-seconds` (default
+  7 days) before the first real capture it proves (later
+  reals are bound by identity/symbol continuity)
+  (`demo_proof_expired`), and is bound by exact symbol
+  (`XAUUSD.m` demo does not prove `XAUUSD` real) and by
+  server/login HMAC. The actual demo bundle is supplied to the
+  per-bundle verifier, never a demo hash alone. Demo and real accounts legitimately differ
+  on a real host, so declare that explicitly with
+  `--allow-demo-identity-change` (named in the verdict notes);
+  undeclared, an other-server/other-login demo blocks by name,
+  and an absent binding field is `demo_proof_unbound:<field>`,
+  never a silent pass. A rehearsal-only audit does not exit 0:
+  a complete live demo is required unless
+  `--allow-rehearsal-only` is passed explicitly.
+- **Duplicates and collisions.** The same bundle twice blocks;
+  the same manifest or receipt hash bound to a different bundle
+  is inconsistent.
+- **Continuity.** Login/server HMAC changes inside one
+  environment block by name (demo → real legitimately changes
+  account). Symbol changes block; continuity/expected-symbol
+  compare the base instrument, but demo binding above is
+  exact, so a suffix change between demo and real blocks.
+- **Declared bounds.** `--max-gap-seconds` and
+  `--max-retention-seconds` block by name when exceeded. The
+  audit is read-only: it never deletes, rotates, or rewrites a
+  bundle or the index. Retention is the owner's decision.
+- **Index agreement.** Missing bundles, unindexed bundles,
+  edited or re-hashed entries that disagree with the bundles
+  (path, symbol, identity HMACs included), broken chains, a
+  rewritten `honesty_bound` (exact-checked), and backdated or
+  future-dated indexes are inconsistent by name. Index keys and
+  string values are scanned for raw identity and secret-shaped
+  content; findings name the position, never echo the value.
+- **Snapshot recomputation.** `--require-snapshot-recompute`
+  demands every complete bundle carry its private snapshot and
+  verify by full recomputation with the identity key.
+
+Exit codes: 0 archive complete, 3 blocked or inconsistent,
+2 usage/unreadable input. Inputs are count-, per-file- and
+total-size-capped before loading (1000 bundles, 5 MB each,
+64 MB total), regular-file only (a FIFO is named from `lstat`,
+never opened), no-follow where supported; duplicate JSON keys,
+NaN/Infinity, deep nesting and huge integers are named usage
+errors, never tracebacks. On Windows, where `O_NOFOLLOW` is
+unavailable, symlinks/reparse points are refused by `lstat`
+plus an opened-file identity check — that narrows the race but
+does not eliminate it, so keep the archive directory trusted
+(ACLs) there.
+
+## Honesty bound
+
+Hashes are unkeyed and `source` is self-declared, so a
+hand-forged archive of live-shaped bundles from someone holding
+the identity key (or audited without one, binding HMAC named
+unverified owed per bundle) can audit consistent without ever
+touching a terminal; without the key a forger fails the
+receipt binding HMAC. That is tested explicitly.
+The audit proves consistency at capture, chronology, continuity,
+and index agreement — never capture authenticity.
+`live_allowed`, `promotion_authorized`, `sent`,
+`external_send` and `deleted` are always False, in verdict and
+index alike; a claimed True in a re-hashed index is
+inconsistent by name. Fixture/rehearsal evidence is never live
+evidence. Live proof remains the host run itself: demo first,
+on the Windows terminal, bundles kept and archived.
+
+No-anchor bound: an index `created_at` is self-declared.
+Without an external anchor — the head/index hash recorded
+somewhere the archive writer cannot rewrite, signed or
+timestamped — a re-hashed index can backdate `created_at` to
+any instant at/after its last capture and still agree with the
+bundles. The verdict states this (`index_anchor.anchored:
+false`), names `index_created_at_self_declared_no_anchor`, and
+owes `external_index_anchor_owed` whenever an index is
+audited; the date itself is not evidence until anchored.
