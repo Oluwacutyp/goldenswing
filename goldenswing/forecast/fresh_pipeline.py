@@ -313,6 +313,7 @@ def _provenance_state(provenance, evaluated=None) -> dict:
                   "account_environment": None,
                   "symbol_name": None, "symbol_digits": None,
                   "symbol_point": None,
+                  "terminal_build": None,
                   "capture_authenticity_proven": False,
                   "claim_scope":
                       "consistency_only_not_capture_authenticity",
@@ -340,6 +341,7 @@ def _provenance_verified_state(state) -> bool:
             "demo_identity_change_declared",
             "account_environment",
             "symbol_name", "symbol_digits", "symbol_point",
+            "terminal_build",
             "capture_authenticity_proven", "claim_scope",
             "attestation_hmac"}:
         return False
@@ -454,6 +456,13 @@ def _provenance_verified_state(state) -> bool:
         and abs(_sym_point
                 - 10.0 ** -state["symbol_digits"])
         <= 1e-6 * 10.0 ** -state["symbol_digits"])
+    # Terminal build recomputes, both kinds: exact
+    # positive int (bool/float/str respellings refuse).
+    # The label names which MT5 terminal version produced
+    # the tape -- not build_sha, our producer code -- so
+    # an old/patched-build tape never reads as current.
+    build_ok = type(state.get("terminal_build")) is int \
+        and 0 < state["terminal_build"] <= 999_999_999
     # Capture window recomputes: first bar open per TF is
     # canonical and sits at or before its last close minus
     # one TF bar, equality iff a single evaluated row --
@@ -505,7 +514,8 @@ def _provenance_verified_state(state) -> bool:
                 for c, m in zip(eval_closes, _tf_minutes))
         except Exception:  # noqa: BLE001
             window_ok = False
-    return demo_ok and symbol_ok and window_ok \
+    return demo_ok and symbol_ok and build_ok \
+        and window_ok \
         and state.get("verified") is True \
         and kind in PROVENANCE_VERIFIED_KINDS \
         and state.get("label") == "verified" \
@@ -2802,7 +2812,7 @@ def _payload_clean(state) -> bool:
                        "demo_identity_change_declared",
                        "account_environment",
                        "symbol_name", "symbol_digits",
-                       "symbol_point",
+                       "symbol_point", "terminal_build",
                        "capture_authenticity_proven",
                        "claim_scope", "attestation_hmac"},
         "variants": {spec["name"] for spec in VARIANTS},
@@ -2910,6 +2920,13 @@ def _payload_clean(state) -> bool:
         if type(value) in (int, float) or (
                 isinstance(value, (np.integer, np.floating))
                 and type(value).__module__ == "numpy"):
+            if key == "terminal_build":
+                # Exact positive int, judged without float
+                # conversion: a huge-int build is not a
+                # terminal version and must not overflow
+                # or journal as one.
+                return type(value) is int \
+                    and 0 < value <= 999_999_999
             import math as _math
             v = float(value)
             if not _math.isfinite(v):
@@ -3292,6 +3309,7 @@ PROVENANCE_CHECK_FINDINGS = frozenset({
     "legacy_25key_no_account_environment",
     "legacy_26key_no_symbol_point",
     "legacy_29key_no_tape_window",
+    "legacy_30key_no_terminal_build",
     "legacy_partial_provenance_label",
     "provenance_not_verified_fixture",
     "fixture_block_not_canonical",
@@ -3308,7 +3326,7 @@ PROVENANCE_CHECK_FINDINGS = frozenset({
     "live_claim_gate_refused",
 })
 
-_PROVENANCE_30_KEYS = frozenset({
+_PROVENANCE_31_KEYS = frozenset({
     "verified", "kind", "label", "source_count",
     "sources_sha256", "frame_sources_sha256",
     "cap_timestamp", "evaluated_frame_sources_sha256",
@@ -3320,14 +3338,18 @@ _PROVENANCE_30_KEYS = frozenset({
     "demo_max_gap_seconds", "demo_identity_change_declared",
     "account_environment",
     "symbol_name", "symbol_digits", "symbol_point",
+    "terminal_build",
     "capture_authenticity_proven", "claim_scope",
     "attestation_hmac"})
-# Pre-tape-window label: the 30-key block minus the
-# first-bar opens. It names rows and last closes but not
-# where the tape starts, so a dense tape and a gappy one
-# spanning years read exactly alike; it refuses here
-# exactly as every consumer refuses it.
-_LEGACY_29_KEYS = _PROVENANCE_30_KEYS - {
+# Pre-terminal-build label: the 31-key block minus the
+# MT5 build. It names symbol/environment/window but not
+# which terminal version produced the tape, so an
+# old/patched-build tape reads exactly like a current
+# one; it refuses here exactly as every consumer does.
+_LEGACY_30_KEYS = _PROVENANCE_31_KEYS - {
+    "terminal_build"}
+# Pre-tape-window label: minus the first-bar opens too.
+_LEGACY_29_KEYS = _LEGACY_30_KEYS - {
     "evaluated_first_bar_open"}
 # Pre-symbol/point label: minus the symbol fields too.
 _LEGACY_26_KEYS = _LEGACY_29_KEYS - {
@@ -3355,19 +3377,22 @@ _ARTIFACT_ROOT_KEYS = frozenset({
 _CHECK_REMEDIES = {
     "legacy_17key_no_demo_binding":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "30key_provenance_never_relabel_legacy",
+        "31key_provenance_never_relabel_legacy",
     "legacy_25key_no_account_environment":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "30key_provenance_never_relabel_legacy",
+        "31key_provenance_never_relabel_legacy",
     "legacy_26key_no_symbol_point":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "30key_provenance_never_relabel_legacy",
+        "31key_provenance_never_relabel_legacy",
     "legacy_29key_no_tape_window":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "30key_provenance_never_relabel_legacy",
+        "31key_provenance_never_relabel_legacy",
+    "legacy_30key_no_terminal_build":
+        "re_run_pipeline_or_remeasure_to_mint_current_"
+        "31key_provenance_never_relabel_legacy",
     "legacy_partial_provenance_label":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "30key_provenance_never_relabel_legacy",
+        "31key_provenance_never_relabel_legacy",
     "provenance_not_verified_fixture":
         "mint_fit_export_or_live_terminal_provenance_"
         "then_re_run_measurement_only_until_then",
@@ -3394,14 +3419,15 @@ def check_provenance_artifact(payload, key=None) -> dict:
 
     The standalone door the runbook lacked: given only the
     artifact JSON (no export, no re-evaluation, no minting),
-    name exactly what its provenance is -- current 30-key
+    name exactly what its provenance is -- current 31-key
     verified (state + payload-clean + attestation under the
     signing key generation), honest fixture/unverified,
-    legacy 17/25/26/29-key/partial label refused, or inconsistent --
-    with closed findings and a remedy. Findings and echoed
-    fields carry no artifact strings beyond closed
-    vocabularies (kind/demo_scope/account_environment/
-    symbol_name/digits/point) and the non-secret
+    legacy 17/25/26/29/30-key/partial label refused, or
+    inconsistent -- with closed findings and a remedy.
+    Findings and echoed fields carry no artifact strings
+    beyond closed vocabularies (kind/demo_scope/
+    account_environment/symbol_name/digits/point), the
+    bounded terminal_build int, and the non-secret
     key_id fingerprint: a secret-shaped extra key or value
     is a finding, never an echo. ``verified`` is True only
     for the current shape attested under the presented key;
@@ -3415,6 +3441,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
                 key_id=None, demo_scope=None,
                 account_environment=None, symbol_name=None,
                 symbol_digits=None, symbol_point=None,
+                terminal_build=None,
                 claimed_live=None, gate_live=False,
                 attestation_valid=False):
         remedy = "re_run_from_the_bundle"
@@ -3435,6 +3462,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
             "symbol_name": symbol_name,
             "symbol_digits": symbol_digits,
             "symbol_point": symbol_point,
+            "terminal_build": terminal_build,
             "stated_live_claim": claimed_live,
             "attestation_valid": attestation_valid,
             "gate_live": gate_live,
@@ -3516,6 +3544,13 @@ def check_provenance_artifact(payload, key=None) -> dict:
         and abs(prov["symbol_point"]
                 - 10.0 ** -symbol_digits)
         <= 1e-6 * 10.0 ** -symbol_digits) else None
+    # Echoed only as a bounded positive int: the build is
+    # public version naming, but an unbounded digit string
+    # dressed as a build is never echoed back.
+    terminal_build = prov.get("terminal_build") if (
+        type(prov.get("terminal_build")) is int
+        and 0 < prov["terminal_build"] <= 999_999_999) \
+        else None
     nested_live = False
     variants = payload.get("variants")
     if type(variants) is dict:
@@ -3540,6 +3575,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        symbol_name=symbol_name,
                        symbol_digits=symbol_digits,
                        symbol_point=symbol_point,
+                       terminal_build=terminal_build,
                        claimed_live=claimed_live)
     if prov_keys == _LEGACY_25_KEYS:
         findings.append(
@@ -3552,6 +3588,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        symbol_name=symbol_name,
                        symbol_digits=symbol_digits,
                        symbol_point=symbol_point,
+                       terminal_build=terminal_build,
                        claimed_live=claimed_live)
     if prov_keys == _LEGACY_26_KEYS:
         findings.append("legacy_26key_no_symbol_point")
@@ -3563,6 +3600,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        symbol_name=symbol_name,
                        symbol_digits=symbol_digits,
                        symbol_point=symbol_point,
+                       terminal_build=terminal_build,
                        claimed_live=claimed_live)
     if prov_keys == _LEGACY_29_KEYS:
         findings.append("legacy_29key_no_tape_window")
@@ -3574,9 +3612,22 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        symbol_name=symbol_name,
                        symbol_digits=symbol_digits,
                        symbol_point=symbol_point,
+                       terminal_build=terminal_build,
                        claimed_live=claimed_live)
-    if prov_keys != _PROVENANCE_30_KEYS:
-        if prov_keys < _PROVENANCE_30_KEYS \
+    if prov_keys == _LEGACY_30_KEYS:
+        findings.append("legacy_30key_no_terminal_build")
+        if live_claim:
+            findings.append("live_claim_gate_refused")
+        return _result("legacy_30key_refused", kind=kind,
+                       key_id=key_id, demo_scope=demo_scope,
+                       account_environment=account_environment,
+                       symbol_name=symbol_name,
+                       symbol_digits=symbol_digits,
+                       symbol_point=symbol_point,
+                       terminal_build=terminal_build,
+                       claimed_live=claimed_live)
+    if prov_keys != _PROVENANCE_31_KEYS:
+        if prov_keys < _PROVENANCE_31_KEYS \
                 and prov.get("verified") is True:
             findings.append(
                 "legacy_partial_provenance_label")
@@ -3589,6 +3640,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        symbol_name=symbol_name,
                        symbol_digits=symbol_digits,
                        symbol_point=symbol_point,
+                       terminal_build=terminal_build,
                            claimed_live=claimed_live)
         findings.append("provenance_key_set")
         if live_claim:
@@ -3600,6 +3652,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        symbol_name=symbol_name,
                        symbol_digits=symbol_digits,
                        symbol_point=symbol_point,
+                       terminal_build=terminal_build,
                        claimed_live=claimed_live)
     if kind == "fixture_or_unverified":
         eval_hashes = prov.get(
@@ -3668,6 +3721,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
             and prov.get("symbol_name") is None
             and prov.get("symbol_digits") is None
             and prov.get("symbol_point") is None
+            and prov.get("terminal_build") is None
             and prov.get("capture_authenticity_proven")
             is False
             and prov.get("claim_scope") ==
@@ -3696,6 +3750,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        symbol_name=symbol_name,
                        symbol_digits=symbol_digits,
                        symbol_point=symbol_point,
+                       terminal_build=terminal_build,
                            claimed_live=claimed_live)
         return _result("unverified_or_inconsistent",
                        kind=kind, key_id=key_id,
@@ -3704,6 +3759,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        symbol_name=symbol_name,
                        symbol_digits=symbol_digits,
                        symbol_point=symbol_point,
+                       terminal_build=terminal_build,
                        claimed_live=claimed_live)
     # Verified kinds (or a kind outside the vocabulary,
     # which the state check refuses by name below).
@@ -3764,6 +3820,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        symbol_name=symbol_name,
                        symbol_digits=symbol_digits,
                        symbol_point=symbol_point,
+                       terminal_build=terminal_build,
                        claimed_live=claimed_live,
                        gate_live=gate_live,
                        attestation_valid=attestation_valid)
@@ -3774,6 +3831,7 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        symbol_name=symbol_name,
                        symbol_digits=symbol_digits,
                        symbol_point=symbol_point,
+                       terminal_build=terminal_build,
                    claimed_live=claimed_live,
                    gate_live=gate_live,
                    attestation_valid=attestation_valid)

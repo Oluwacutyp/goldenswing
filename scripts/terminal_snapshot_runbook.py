@@ -447,6 +447,9 @@ def main(argv=None) -> int:
           f"demo_captured_at={_demo.get('demo_captured_at')} "
           f"demo_key_id={_demo.get('demo_key_id')} "
           f"captured_at={verdict.get('captured_at')} "
+          f"terminal_build="
+          f"{verdict.get('terminal_build') if type(verdict.get('terminal_build')) is int and 0 < verdict['terminal_build'] <= 999999999 else None} "
+          f"build_sha={verdict.get('build_sha')} "
           f"demo_identity_change_declared="
           f"{[o.split(':', 1)[1] for o in verdict['owed'] if o.startswith('demo_identity_change_declared:')]} "
           f"findings={verdict['findings']} owed={verdict['owed']}",

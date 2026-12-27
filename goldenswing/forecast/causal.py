@@ -859,7 +859,7 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
                 "demo_identity_change_declared",
                 "account_environment",
                 "symbol_name", "symbol_digits",
-                "symbol_point",
+                "symbol_point", "terminal_build",
                 "capture_authenticity_proven", "claim_scope",
                 "attestation_hmac"}:
             return False
@@ -910,6 +910,7 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
             and value["symbol_name"] is None \
             and value["symbol_digits"] is None \
             and value["symbol_point"] is None \
+            and value["terminal_build"] is None \
             and value["capture_authenticity_proven"] is False \
             and value["claim_scope"] == \
             "consistency_only_not_capture_authenticity" \

@@ -168,7 +168,7 @@ def bind_export_identity(identity, key=None):
     for field in sorted(EXPORT_IDENTITY_KEYS - set(identity)):
         blockers.append(f"export_identity_missing:{field}")
     build = identity.get("terminal_build")
-    if type(build) is int and build > 0:
+    if type(build) is int and 0 < build <= 999_999_999:
         block["terminal"]["build"] = build
     elif "terminal_build" in identity:
         blockers.append("terminal_build_invalid")
@@ -261,7 +261,7 @@ def export_identity_block_valid(block) -> bool:
         return False
     digits, point = symbol.get("digits"), symbol.get("point")
     return type(terminal.get("build")) is int \
-        and terminal["build"] > 0 \
+        and 0 < terminal["build"] <= 999_999_999 \
         and _hex(terminal.get("server_hmac")) is not None \
         and account.get("environment") in _ENVIRONMENTS \
         and type(account.get("currency")) is str \
@@ -398,7 +398,7 @@ class ProvenanceToken:
                  "_demo_identity_change_declared",
                  "_account_environment", "_symbol_name",
                  "_symbol_digits", "_symbol_point",
-                 "_frozen")
+                 "_terminal_build", "_frozen")
 
     def __init__(self, sentinel, kind, sources, manifest_hash,
                  verification_hash, bundle_hash,
@@ -412,7 +412,8 @@ class ProvenanceToken:
                  demo_max_gap_seconds=None,
                  demo_identity_change_declared=(),
                  account_environment=None, symbol_name=None,
-                 symbol_digits=None, symbol_point=None):
+                 symbol_digits=None, symbol_point=None,
+                 terminal_build=None):
         if sentinel is not _SENTINEL:
             raise TypeError("provenance tokens are minted, "
                             "not constructed")
@@ -514,6 +515,23 @@ class ProvenanceToken:
             self._symbol_name = None
             self._symbol_digits = None
             self._symbol_point = None
+        # Terminal build, explicit slot from each minter
+        # (export: bound identity terminal block; live:
+        # verdict terminal_build surfaced from the manifest
+        # terminal object; never kind-derived, never the
+        # producer build_sha -- that names our code, this
+        # names the MT5 terminal version that produced the
+        # tape). The persisted label dropped it, so a tape
+        # from an old/patched terminal build and one from
+        # the current build were indistinguishable
+        # downstream except via hashes nobody can recompute
+        # from the artifact, although identity_binding_hmac
+        # already bound it inside the bundle. Only an exact
+        # positive int binds (bool/float/str respellings
+        # empty the slot and verified state refuses).
+        self._terminal_build = terminal_build \
+            if type(terminal_build) is int \
+            and 0 < terminal_build <= 999_999_999 else None
         object.__setattr__(self, "_frozen", True)
 
     def __setattr__(self, name, value):
@@ -572,6 +590,13 @@ class ProvenanceToken:
         return {"name": self._symbol_name,
                 "digits": self._symbol_digits,
                 "point": self._symbol_point}
+
+    @property
+    def terminal_build(self):
+        """Bound MT5 terminal build (positive int) or None.
+
+        The terminal version, not the producer build_sha."""
+        return self._terminal_build
 
     @property
     def symbol_point(self):
@@ -683,6 +708,7 @@ class ProvenanceToken:
             "symbol_name": self._symbol_name,
             "symbol_digits": self._symbol_digits,
             "symbol_point": self._symbol_point,
+            "terminal_build": self._terminal_build,
             "capture_authenticity_proven": False,
             "claim_scope":
                 "consistency_only_not_capture_authenticity",
@@ -827,6 +853,7 @@ def mint_export_provenance(report, frames=None) \
         symbol_name=identity_block["symbol"]["name"],
         symbol_digits=identity_block["symbol"]["digits"],
         symbol_point=identity_block["symbol"]["point"],
+        terminal_build=identity_block["terminal"]["build"],
         frame_sources=bound_frames,
         key_id=identity_block["key_id"],
         frame_rows=[len(frames[tf]) for tf in MTF_TFS],
@@ -865,6 +892,7 @@ MINT_REFUSAL_REASONS = frozenset({
     "tape_check_exception",
     "manifest_or_bundle_hash",
     "symbol_point_unbound",
+    "terminal_build_unbound",
 })
 
 
@@ -1122,6 +1150,18 @@ def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
             or abs(float(_point) - 10.0 ** -_digits) \
             > 1e-6 * 10.0 ** -_digits:
         return None, "symbol_point_unbound"
+    # Terminal-build binding: the verdict must name the
+    # exact MT5 build beside the symbol (verify_bundle
+    # surfaces it from the manifest terminal object, where
+    # identity_binding_hmac already binds it). Legacy
+    # verdicts naming no build refuse -- the label cannot
+    # state which terminal version produced the tape, and
+    # guessing from build_sha (our producer code) would
+    # dress a different version as the terminal's.
+    # Re-verify, never relabel.
+    _build = verdict.get("terminal_build")
+    if type(_build) is not int or not 0 < _build <= 999_999_999:
+        return None, "terminal_build_unbound"
     manifest_hash = _hex(verdict.get("manifest_hash"))
     bundle_hash = _hex(verdict.get("bundle_hash"))
     if sources is None or manifest_hash is None \
@@ -1151,7 +1191,8 @@ def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
         account_environment=verdict["environment"],
         symbol_name=verdict["symbol"],
         symbol_digits=_digits,
-        symbol_point=_point), None)
+        symbol_point=_point,
+        terminal_build=_build), None)
 
 def mint_live_provenance(verdict, frames, *, symbol):
     token, _reason = mint_live_provenance_diagnosed(

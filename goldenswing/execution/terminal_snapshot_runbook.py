@@ -442,11 +442,15 @@ def runbook() -> dict:
          "GS_FORECAST_ALLOW_DEMO_IDENTITY_CHANGE=1 exactly. "
          "Compare the verdict demo_first fields (scope, "
          "demo_bundle_hash, demo_captured_at, demo_key_id, "
-         "gap/max-gap) with the journaled 30-key provenance "
+         "gap/max-gap) with the journaled 31-key provenance "
          "demo_* fields, and symbol_name/symbol_digits/"
          "symbol_point with the verdict symbol fields "
          "(exact XAUUSD/2/0.01 or XAUUSDm/3/0.001 pairing; "
-         "symbol-only verdicts refuse symbol_point_unbound); "
+         "symbol-only verdicts refuse symbol_point_unbound), "
+         "and terminal_build with the verdict terminal_build "
+         "(exact MT5 version from the manifest terminal "
+         "object; no-build verdicts refuse "
+         "terminal_build_unbound, never build_sha); "
          "evaluated_first_bar_open/evaluated_last_bar_close "
          "name the graded capture window per timeframe "
          "(first opens are cap-invariant; span/lag derive "
@@ -1686,6 +1690,28 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
                 blocked.append(
                     "demo_binding_mismatch:symbol_point")
                 binding_ok = False
+            # Demo terminal-version binding: a demo on
+            # build X authorising real on build Y proves a
+            # different terminal than the one that goes
+            # live (and is a different-install signal even
+            # when login/server match). Equality, mirroring
+            # digits/point, never waived by identity change
+            # (login/server only); an MT5 auto-update inside
+            # the window means re-capture the demo.
+            _demo_build = demo_terminal.get("build")
+            _real_build = terminal.get("build")
+            if type(_demo_build) is not int \
+                    or type(_real_build) is not int \
+                    or not 0 < _demo_build <= 999_999_999 \
+                    or not 0 < _real_build <= 999_999_999:
+                blocked.append(
+                    "demo_binding_field_absent:"
+                    "terminal_build")
+                binding_ok = False
+            elif _demo_build != _real_build:
+                blocked.append(
+                    "demo_binding_mismatch:terminal_build")
+                binding_ok = False
             if demo_captured is not None:
                 demo_now = demo_captured + timedelta(seconds=min(
                     MAX_AGE_SECONDS,
@@ -1844,6 +1870,18 @@ def verify_bundle(bundle, *, now=None, identity_key=None,
         and symbol_obj["point"] == symbol_obj["point"]
         and abs(symbol_obj["point"]) != float("inf")
         and symbol_obj["point"] > 0 else None,
+        # MT5 terminal build beside the symbol, from the
+        # manifest terminal object (identity_binding_hmac
+        # already binds it there). Minting live provenance
+        # requires the exact positive int; a verdict naming
+        # no build cannot state which terminal version
+        # produced the tape and refuses
+        # (terminal_build_unbound). Never build_sha: that
+        # names our producer code, not the terminal.
+        "terminal_build": terminal.get("build")
+        if type(terminal.get("build")) is int
+        and 0 < terminal["build"] <= 999_999_999
+        else None,
         "captured_at": manifest.get("captured_at")
         if captured is not None else None,
         "age_seconds_at_verify": age_at_verify,

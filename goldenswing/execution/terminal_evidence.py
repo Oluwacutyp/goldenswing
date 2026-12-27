@@ -627,6 +627,13 @@ def identity_binding_hmac(key_bytes, *, environment, symbol,
     """
     if key_bytes is None:
         return None
+    # Bounded-or-None, exactly as build_manifest
+    # normalises source/capture: an unbounded digit-string
+    # build must mismatch named, never crash the HMAC
+    # canonicalisation (int->str digit limit).
+    if type(terminal_build) is not int \
+            or not 0 < terminal_build <= 999_999_999:
+        terminal_build = None
     body = {
         "environment": environment, "symbol": symbol,
         "login_hmac": login_hmac,
@@ -927,7 +934,7 @@ def build_manifest(snapshot, *, now=None, identity_key=None,
     if terminal.get("connected") is not True:
         findings.append("terminal_not_connected")
     build = terminal.get("build")
-    if _int(build) is None or build <= 0:
+    if _int(build) is None or not 0 < build <= 999_999_999:
         findings.append("terminal_build_missing")
     # Canonical spelling (identity_canon), same rules the
     # export identity binds under: stray whitespace in either
@@ -1008,7 +1015,8 @@ def build_manifest(snapshot, *, now=None, identity_key=None,
         "age_seconds": int(age) if age is not None else None,
         "terminal": {
             "connected": terminal.get("connected") is True,
-            "build": build if _int(build) is not None else None,
+            "build": build if _int(build) is not None
+            and 0 < build <= 999_999_999 else None,
             "server_hmac": _identity_hmac(key_bytes, "server", server)
             if server else None},
         "account": {
@@ -1060,7 +1068,8 @@ def build_manifest(snapshot, *, now=None, identity_key=None,
             key_id=identity_key_id(key_bytes),
             currency=currency,
             terminal_build=build
-            if _int(build) is not None else None,
+            if _int(build) is not None
+            and 0 < build <= 999_999_999 else None,
             source=source,
             captured_at=captured.isoformat()
             if captured else None,
@@ -1225,7 +1234,7 @@ def verify_manifest(manifest, *, now=None) -> dict:
     if terminal.get("connected") is not True:
         field.append("terminal_not_connected")
     if _int(terminal.get("build")) is None \
-            or terminal["build"] <= 0:
+            or not 0 < terminal["build"] <= 999_999_999:
         field.append("terminal_build_missing")
     if not isinstance(terminal.get("server_hmac"), str) \
             or not _HEX64.match(terminal["server_hmac"]):

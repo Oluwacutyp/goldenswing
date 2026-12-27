@@ -224,6 +224,7 @@ def main(argv=None) -> int:
           f"symbol={_prov.get('symbol_name')} "
           f"symbol_digits={_prov.get('symbol_digits')} "
           f"symbol_point={_prov.get('symbol_point')} "
+          f"terminal_build={_prov.get('terminal_build')} "
           f"tape_first_bar_open="
           f"{_prov.get('evaluated_first_bar_open')} "
           f"tape_last_bar_close="

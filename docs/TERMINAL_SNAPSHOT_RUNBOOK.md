@@ -192,7 +192,7 @@ trading decision. Where this runbook disagrees with
    and owed when minting fails; silence plus a fixture
    label is not a pass. After a gate evaluation, check
    the journaled `forecast_fresh_gate` payload's
-   30-key `provenance`: `demo_scope`,
+   31-key `provenance`: `demo_scope`,
    `demo_bundle_hash`, `demo_captured_at`, `demo_key_id`,
    `demo_gap_seconds`, `demo_max_gap_seconds` and
    `demo_identity_change_declared` must match the step-6
@@ -207,7 +207,12 @@ trading decision. Where this runbook disagrees with
    `symbol_point` (exact pairing `XAUUSD`/2/0.01 or
    `XAUUSDm`/3/0.001; a verdict naming only the symbol
    refuses minting as `symbol_point_unbound` — friction
-   cannot price from a name alone);
+   cannot price from a name alone), and `terminal_build`
+   = verdict `terminal_build`, the exact MT5 terminal
+   version from the manifest terminal object (a verdict
+   naming no build refuses minting as
+   `terminal_build_unbound`; never `build_sha`, our
+   producer code);
    `evaluated_first_bar_open`/`evaluated_last_bar_close`
    name the graded capture window per timeframe (first
    opens cap-invariant; captured-minus-close lag
@@ -216,7 +221,7 @@ trading decision. Where this runbook disagrees with
    strings (canonical UTC respelling is expected). The
    CLI summary line (stderr) prints them; a declared-change scope with an empty declared
    list, an `account_environment` other than `real`
-   on the live label, or any legacy 17/25/26/29-key label, is refused
+   on the live label, or any legacy 17/25/26/29/30-key label, is refused
    state —
    re-verify and re-mint, never relabel. Forecast stays
    BLOCKED / `live_allowed=false` until the gate passes.

@@ -438,8 +438,17 @@ def capture_snapshot(mt5=None, *, symbol, now=None, initialize=False,
                 "connected": _strict_bool(
                     _field(terminal, "connected", cap,
                            "terminal")) is True,
-                "build": _json_int(
-                    _field(terminal, "build", cap, "terminal")),
+                # Bounded terminal version or None: an
+                # unbounded digit-string build is not a
+                # version and must not ride into the
+                # snapshot/manifest/binding.
+                "build": (lambda _b: _b
+                          if type(_b) is int
+                          and 0 < _b <= 999_999_999
+                          else None)(
+                    _json_int(_field(
+                        terminal, "build", cap,
+                        "terminal"))),
                 "server": _json_str(
                     _field(account, "server", cap, "account")),
             }

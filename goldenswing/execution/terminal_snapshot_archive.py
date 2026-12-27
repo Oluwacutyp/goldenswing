@@ -194,11 +194,16 @@ _ENTRY_KEYS = {
     "source", "symbol", "bundle_path", "login_hmac",
     "server_hmac", "bundle_hash", "manifest_hash",
     "receipt_hash", "snapshot_hash", "has_snapshot",
-    "status_at_capture", "key_id", "prev_entry_hash",
-    "entry_hash"}
-# Legacy index entries predate key_id: unknown generation,
-# dual-accepted like legacy manifests/receipts.
-_LEGACY_ENTRY_KEYS = _ENTRY_KEYS - {"key_id"}
+    "status_at_capture", "key_id", "terminal_build",
+    "prev_entry_hash", "entry_hash"}
+# Legacy index entries predate key_id / terminal_build:
+# unknown generation/version, dual-accepted like legacy
+# manifests/receipts; never relabelled with a build the
+# entry did not record.
+_LEGACY_ENTRY_KEYS = _ENTRY_KEYS - {"key_id",
+                                    "terminal_build"}
+_LEGACY_ENTRY_KEYS_KEYED = _ENTRY_KEYS - {"terminal_build"}
+_LEGACY_ENTRY_KEYS_UNKEYED = _ENTRY_KEYS - {"key_id"}
 _FALSE_FLAGS = ("live_allowed", "promotion_authorized", "sent",
                 "external_send", "deleted")
 _SECRET_KEY_PARTS = ("password", "passwd", "secret", "token",
@@ -397,6 +402,15 @@ def _demo_binding(demo, record, max_demo_age_seconds,
             elif field == "symbol" \
                     or not allow_demo_identity_change:
                 reasons.append(f"demo_proof_{label}_mismatch")
+    # Terminal-version binding, mirroring the runbook:
+    # demo build must equal real build, never waived by
+    # identity change or rebind attestation.
+    if demo.get("terminal_build") is None \
+            or record.get("terminal_build") is None:
+        reasons.append(
+            "demo_proof_unbound:terminal_build_absent")
+    elif demo["terminal_build"] != record["terminal_build"]:
+        reasons.append("demo_proof_terminal_build_mismatch")
     return reasons
 
 
@@ -508,6 +522,10 @@ def _verify_all(bundles, *, identity_key, audit_now,
             "server_hmac": terminal.get("server_hmac")
             if isinstance(terminal.get("server_hmac"), str)
             and _HEX64.match(terminal["server_hmac"]) else None,
+            "terminal_build": terminal.get("build")
+            if type(terminal.get("build")) is int
+            and 0 < terminal["build"] <= 999_999_999
+            else None,
             "key_id": manifest.get("key_id")
             if isinstance(manifest.get("key_id"), str)
             and KEY_ID_RE.match(manifest["key_id"]) else None,
@@ -613,7 +631,9 @@ def _verify_all(bundles, *, identity_key, audit_now,
                 "source": None,
                 "environment": _clean(environment, _ENVIRONMENTS),
                 "symbol": None, "symbol_digits": None,
-                "symbol_point": None, "captured_at": None,
+                "symbol_point": None,
+                "terminal_build": None,
+                "captured_at": None,
                 "manifest_hash": None, "receipt_hash": None,
                 "snapshot_hash": None,
                 "bundle_hash": _hash({"unverifiable": sequence}),
@@ -696,6 +716,7 @@ def _entry(record, prev_entry_hash):
         "has_snapshot": record["has_snapshot"],
         "status_at_capture": verdict["status"],
         "key_id": record.get("key_id"),
+        "terminal_build": record.get("terminal_build"),
         "prev_entry_hash": prev_entry_hash,
     }
     entry["entry_hash"] = _hash(entry)
@@ -898,7 +919,9 @@ def _audit_index(index, records, audit_now):
         if not isinstance(entry, dict):
             inconsistent.append(f"{label}_not_object")
             continue
-        if set(entry) not in (_ENTRY_KEYS, _LEGACY_ENTRY_KEYS):
+        if set(entry) not in (_ENTRY_KEYS, _LEGACY_ENTRY_KEYS,
+                            _LEGACY_ENTRY_KEYS_KEYED,
+                                      _LEGACY_ENTRY_KEYS_UNKEYED):
             inconsistent.append(f"{label}_keys_mismatch")
         if "key_id" in entry and entry["key_id"] is not None \
                 and not (isinstance(entry["key_id"], str)
@@ -960,9 +983,10 @@ def _audit_index(index, records, audit_now):
                       "login_hmac", "server_hmac", "manifest_hash",
                       "receipt_hash", "snapshot_hash",
                       "has_snapshot", "status_at_capture",
-                      "key_id"):
-            if field == "key_id" and "key_id" not in entry:
-                continue  # legacy entry: unknown generation
+                      "key_id", "terminal_build"):
+            if field in ("key_id", "terminal_build") \
+                    and field not in entry:
+                continue  # legacy entry: unknown gen/build
             if field == "status_at_capture" \
                     and entry.get(field) == "blocked" \
                     and expected[field] == "complete" \
@@ -1038,8 +1062,9 @@ def verified_index_entries(index, *, now=None):
     times = []
     for position, entry in enumerate(entries):
         if not isinstance(entry, dict) \
-                or set(entry) not in (_ENTRY_KEYS,
-                                      _LEGACY_ENTRY_KEYS):
+                or set(entry) not in (_ENTRY_KEYS, _LEGACY_ENTRY_KEYS,
+                                      _LEGACY_ENTRY_KEYS_KEYED,
+                            _LEGACY_ENTRY_KEYS_UNKEYED):
             raise ValueError(
                 f"archive_index_entry_{position}_keys_mismatch")
         if not isinstance(entry.get("sequence"), int) \

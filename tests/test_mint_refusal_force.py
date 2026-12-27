@@ -50,7 +50,8 @@ def _verdict(**over):
         "claim_scope":
             "consistency_only_not_capture_authenticity",
         "symbol": "XAUUSD", "symbol_digits": 2,
-        "symbol_point": 0.01, "environment": "real",
+        "symbol_point": 0.01, "terminal_build": 4755,
+        "environment": "real",
         "source": "live_terminal",
         "captured_at": CAPTURED.isoformat(),
         "demo_first": {

@@ -1191,8 +1191,21 @@ def monitor_continuity(bundles, *, index=None,
             server_changes += _transitions(gen, "server_hmac")
         login_changes.sort(key=lambda c: c["to_sequence"])
         server_changes.sort(key=lambda c: c["to_sequence"])
+        # Terminal-version drift, located by sequence:
+        # a build change (upgrade, rollback, patched
+        # terminal) was invisible longitudinally although
+        # every bundle binds its build. Warning, not
+        # blocked: upgrades are honest, downgrades named.
+        build_changes = _transitions(scoped,
+                                     "terminal_build")
+        _builds = [r["terminal_build"] for r in scoped
+                   if type(r.get("terminal_build")) is int]
         identity[environment] = {
             "bundles": len(scoped),
+            "terminal_builds": sorted(set(_builds)),
+            "latest_terminal_build": _builds[-1]
+            if _builds else None,
+            "terminal_build_transitions": build_changes,
             "distinct_login_hmacs": len(
                 {r["login_hmac"] for r in scoped if r["login_hmac"]}),
             "distinct_server_hmacs": len(
@@ -1261,6 +1274,24 @@ def monitor_continuity(bundles, *, index=None,
                 f"->entry_{change['to_sequence']}")
             alert("critical", "server_identity_drift",
                   (change["from_sequence"], change["to_sequence"]))
+        _seq_build = {r["sequence"]: r.get("terminal_build")
+                      for r in scoped}
+        for change in build_changes:
+            _from_b = _seq_build.get(
+                change["from_sequence"])
+            _to_b = _seq_build.get(change["to_sequence"])
+            _kind = ("terminal_build_downgrade"
+                     if type(_from_b) is int
+                     and type(_to_b) is int
+                     and _to_b < _from_b
+                     else "terminal_build_changed")
+            warnings.append(
+                f"{_kind}:{environment}:"
+                f"entry_{change['from_sequence']}"
+                f"->entry_{change['to_sequence']}")
+            alert("warning", _kind,
+                  (change["from_sequence"],
+                   change["to_sequence"]))
     symbol_changes = _transitions(records, "symbol")
     symbol_bases = sorted({base for base in
                            (_symbol_base(r["symbol"])

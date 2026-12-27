@@ -151,11 +151,11 @@ python scripts/forecast_fresh_pipeline.py \
   --check-provenance <artifact.json>
 ```
 
-Exit 0 = current 30-key provenance verified (state +
+Exit 0 = current 31-key provenance verified (state +
 payload-clean + attestation under the signing key
 generation; `gate_live` in the printed verdict is the
 deep gate's own answer, never the stated live claim);
-exit 3 = not verified — legacy 17/25/26/29-key/partial label
+exit 3 = not verified — legacy 17/25/26/29/30-key/partial label
 (re-run to re-mint, never relabel; a recomputing legacy
 attestation does not upgrade the shape), honest fixture
 (measurement only), key absent/short/rotated, attestation
@@ -169,7 +169,11 @@ vocabularies; the verdict names `account_environment`
 `symbol_name`/`symbol_digits`/`symbol_point` (exact
 pairing `XAUUSD`/2/0.01 or `XAUUSDm`/3/0.001, null
 fixture) — the friction pricing basis, inside the
-attestation.
+attestation — and `terminal_build`, the exact MT5
+terminal version that produced the tape (bounded
+positive int, null fixture; never `build_sha`, which
+names our producer code). Legacy 30-key labels refuse
+(`legacy_30key_no_terminal_build`) even when re-signed.
 The label also names the capture window:
 `evaluated_first_bar_open` beside
 `evaluated_last_bar_close` per timeframe, so the graded
@@ -325,8 +329,10 @@ on fresh blocks.
   `account_environment` (pipeline also
   `demo_gap_seconds`); ingest/verify summaries print
   `account_environment` too. All four summaries print
-  `symbol=`/`symbol_digits=`/`symbol_point=` — check the
+  `symbol=`/`symbol_digits=`/`symbol_point=`/
+  `terminal_build=` — check the
   point matches the symbol (0.01 XAUUSD, 0.001 XAUUSDm)
+  and the build is the terminal version you captured on
   before trusting any friction number. Export runs must read
   `demo_scope=None`, an empty declared list, and the
   bound account environment (`demo`/`real`/`contest`) —
@@ -335,7 +341,7 @@ on fresh blocks.
   `account_environment=None`; a live label must name its
   demo scope and any declared identity-change fields on
   that line with `account_environment=real`, matching
-  the artifact's 30-key provenance block and the
+  the artifact's 31-key provenance block and the
   terminal verdict's `demo_first`. If the summary and
-  artifact disagree, or the block is a legacy 17/25/26/29-key
+  artifact disagree, or the block is a legacy 17/25/26/29/30-key
   label, treat the run as unverified and re-mint.

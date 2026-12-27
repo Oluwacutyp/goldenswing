@@ -36,7 +36,8 @@ DEMO_KEYS = (
     "demo_captured_at", "demo_key_id", "demo_gap_seconds",
     "demo_max_gap_seconds", "demo_identity_change_declared",
     "account_environment", "symbol_name", "symbol_digits",
-    "symbol_point", "evaluated_first_bar_open")
+    "symbol_point", "terminal_build",
+    "evaluated_first_bar_open")
 
 
 def _script():
@@ -103,7 +104,7 @@ def _verified_blocked(monkeypatch):
         provenance=token, evaluated=evaluated)
     assert payload["live_allowed"] is False
     assert payload["provenance"]["verified"] is True
-    assert len(payload["provenance"]) == 30
+    assert len(payload["provenance"]) == 31
     assert verify_payload_attestation(payload)
     return payload
 
