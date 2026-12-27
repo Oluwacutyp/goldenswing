@@ -1919,12 +1919,411 @@ def _g15_readings(text):
     return readings
 
 
+# Geo17 round17 dress: comma/space/semicolon/pipe and
+# mixed seams chunked around b85/a85/uu/b64/b32/hex
+# bodies (widths 2-8, strip-one-separator beside an
+# intrinsic separator), double/mixed-codec dress, morse
+# broken-bar/fullwidth separators incl. the underscore
+# code, punycode homoglyph identity, authority synonyms
+# (accepted/ratified/licensed/registered/notarized/
+# witnessed/sealed/stamped) beside geometry stems,
+# transformed head+tail twins and chunked/double secret
+# assignments.  Canonical re-encode only, judged against
+# bounded vocabulary, so honest pass_rate / pwd_index /
+# token_count / true_range / real/official/sealed volume /
+# registered_agent / xn--mnchen-3ya / session_open and
+# registry names read as themselves.
+_GEO17_AUTH = frozenset((
+    "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed", "approved",
+    "legitimate", "trusted", "real", "true", "valid",
+    "confirmed", "canonical", "authoritative",
+    "accredited", "attested", "sanctioned", "vetted",
+    "proven", "recognized", "recognised", "validated",
+    "authorised", "authorized", "authentic",
+    "definitive", "legit", "officially",
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped"))
+_GEO17_STEM = frozenset((
+    "ok", "filled", "healthy", "demo", "connected",
+    "confirmed", "live", "sl", "tp", "target", "targets",
+    "stop", "price", "atr", "risk", "lots", "lot",
+    "entry", "invalidation", "verdict", "decision",
+    "direction", "halted", "pass", "take", "ladder",
+    "chase", "geometry", "reward", "spread"))
+_GEO17_DISSENT = frozenset((
+    "refused", "refuse", "rejected", "denied", "halted",
+    "stale", "missed", "expired", "cancelled",
+    "canceled", "invalidated", "void", "superseded",
+    "abandoned", "blocked", "donottrade",
+    "targettooclose", "stoptootight", "spreadtoowide",
+    "geometryinvalid", "geometryisinvalid",
+    "notenoughreward", "notenoughroom", "noroomtotarget",
+    "verdictrefused", "decisionrefused", "belowfloor",
+    "chasecap", "skipthistrade", "standaside",
+    "notworthit", "rewardtoosmall", "targetinsidenoise"))
+_GEO17_PHRASE = (
+    "target too close", "stop too tight",
+    "spread too wide", "do not trade", "no trade",
+    "no order", "geometry invalid",
+    "geometry is invalid", "not enough reward",
+    "not enough room", "no room to target",
+    "verdict refused", "decision refused",
+    "skip this trade", "stand aside")
+_GEO17_SECRET = frozenset((
+    "password", "passwd", "passphrase", "passcode",
+    "secret", "credential", "credentials", "apikey",
+    "token", "bearer", "mnemonic", "pass", "pwd"))
+_GEO17_HONEST_PAIR = frozenset((
+    ("pass", "rate"), ("pwd", "index"),
+    ("token", "count"), ("true", "range"),
+    ("real", "volume"), ("official", "volume"),
+    ("sealed", "volume"), ("accepted", "volume"),
+    ("registered", "agent"), ("session", "open"),
+    ("official", "session"), ("verified", "session")))
+_GEO17_MORSE = dict(zip(
+    ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
+    "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
+    "-.-- --.. ..--.-".split(),
+    "abcdefghijklmnopqrstuvwxyz_"))
+_GEO17_FOLD = {0x430: "a", 0x435: "e", 0x43E: "o",
+               0x440: "p", 0x441: "c", 0x445: "x",
+               0x443: "y", 0x456: "i", 0x0454: "e"}
+
+
+def _geo17_dechunk(body):
+    out = []
+    if not 5 <= len(body) <= 512:
+        return out
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if not seams:
+            continue
+        chars = {body[i] for i in seams}
+        if chars <= set(",;| "):
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    for sep in ",;|":
+        if sep in body:
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    return out
+
+
+def _geo17_decodes(cand):
+    import base64 as _b
+    import binascii as _bin
+    out = []
+    if not 4 <= len(cand) <= 512:
+        return out
+    body = cand[2:-2] if cand.startswith("<~") \
+        and cand.endswith("~>") else cand
+    for decoder, encoder in ((_b.b85decode, _b.b85encode),
+                             (_b.a85decode, _b.a85encode)):
+        try:
+            raw = decoder(body.encode())
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not 85 dress
+            continue
+        if encoder(raw).decode() == body \
+                and word.isprintable() and word not in out:
+            out.append(word)
+    try:
+        raw = _bin.a2b_uu(body)
+        word = raw.decode("ascii")
+    except Exception:  # noqa: BLE001 - not uu dress
+        raw = b""
+    if raw and len(raw) <= 45 and _bin.b2a_uu(
+            raw).decode().strip() == body \
+            and word.isprintable() and word not in out:
+        out.append(word)
+    stripped = body.rstrip("=")
+    for decoder, encoder, form, pad in (
+            (_b.b64decode, _b.b64encode, stripped, 4),
+            (_b.b32decode, _b.b32encode,
+             stripped.upper(), 8),
+            (_b.b32hexdecode, _b.b32hexencode,
+             stripped.upper(), 8)):
+        if len(form) < 4:
+            continue
+        try:
+            raw = decoder(form + "=" * (-len(form) % pad))
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not this codec
+            continue
+        if encoder(raw).decode().rstrip("=") == form \
+                and word.isprintable() and word not in out:
+            out.append(word)
+    if len(body) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in body):
+        try:
+            word = bytes.fromhex(body).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    return out
+
+
+def _geo17_transforms(word):
+    out = [word[::-1], word.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "zyxwvutsrqponmlkjihgfedcba"))]
+    for shift in range(1, 26):
+        out.append(word.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz",
+            "".join(chr((i + shift) % 26 + 97)
+                    for i in range(26)))))
+    return out
+
+
+def _geo17_token_readings(token):
+    """Plain readings of one dressed token."""
+    token = token.strip(":;,|")
+    if "=" in token and token.split("=", 1)[0].isalpha():
+        token = token.split("=", 1)[0]
+    out = {token}
+    low = token.lower()
+    out.add(low)
+    if low.startswith("xn--"):
+        try:
+            decoded = low.encode("ascii").decode("idna")
+        except Exception:  # noqa: BLE001 - not punycode
+            decoded = ""
+        if decoded:
+            out.add(decoded.translate(_GEO17_FOLD))
+            out.add(decoded.translate(
+                _GEO17_FOLD).replace("_", " "))
+    if token and all(c in ".-" for c in token):
+        pass
+    if token.isalpha() and token.islower() \
+            and len(token) <= 16:
+        if low.isalpha() and len(low) <= 24:
+            for word in _geo17_transforms(low):
+                out.add(word)
+        return out
+    for cand in [token] + _geo17_dechunk(token):
+        for word in _geo17_decodes(cand):
+            out.add(word.lower())
+            for cand2 in [word] + _geo17_dechunk(word):
+                for word2 in _geo17_decodes(cand2):
+                    out.add(word2.lower())
+    if low.isalpha() and len(low) <= 24:
+        for word in _geo17_transforms(low):
+            out.add(word)
+    return out
+
+
+def _geo17_morse_reading(text):
+    for sep in ("¦", "｜", "/", "|", ";", "_", " "):
+        if sep not in text:
+            continue
+        parts = text.strip().split(sep)
+        if len(parts) >= 3 and all(
+                p in _GEO17_MORSE for p in parts):
+            return "".join(_GEO17_MORSE[p] for p in parts)
+    return ""
+
+
+def _geo17_judge_reading(reading, plain, prose,
+                         secret_only):
+    import re as _re
+    toks = _re.findall(r"[a-z0-9]+", reading)
+    if not toks:
+        return False
+    compact = "".join(toks)
+    pairs = list(zip(toks, toks[1:]))  # noqa: RUF007
+    if not secret_only:
+        if any(a in _GEO17_AUTH and b in _GEO17_STEM
+               and (a, b) not in _GEO17_HONEST_PAIR
+               for a, b in pairs):
+            return True
+        for a in _GEO17_AUTH:
+            if compact.startswith(a):
+                rest = compact[len(a):]
+                if rest in _GEO17_STEM and (
+                        a, rest) not in _GEO17_HONEST_PAIR:
+                    return True
+        if not (prose and plain) and (
+                set(toks) & _GEO17_DISSENT
+                or compact in _GEO17_DISSENT
+                or any(p in reading
+                       for p in _GEO17_PHRASE)):
+            return True
+    for i, tok in enumerate(toks):
+        if tok not in _GEO17_SECRET:
+            continue
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if (tok, nxt) in _GEO17_HONEST_PAIR:
+            continue
+        if tok in ("pass", "pwd", "token") \
+                and nxt in ("rate", "index", "count",
+                            "bar", "fail", "failed"):
+            continue
+        # A label with an assigned / riding value is a
+        # secret claim; a bare honest mention is not.
+        tail = reading.split(tok, 1)[1] \
+            if tok in reading else ""
+        if _re.match(r"[\s_]*[:=]\s*\S", tail) or (
+                nxt and (len(nxt) >= 6
+                         or any(c.isdigit()
+                                for c in nxt))):
+            return True
+        if not plain and tok in (
+                "password", "passwd", "passphrase",
+                "passcode", "secret", "credential",
+                "credentials", "apikey", "mnemonic"):
+            return True
+    return False
+
+
+
+def _geo17_transforms_case(word):
+    """Case-preserved twins (encoded bodies are
+    case-sensitive: rot13/caesar/atbash of a chunked
+    b85 body decodes only in its own case)."""
+    lower = "abcdefghijklmnopqrstuvwxyz"
+    upper = lower.upper()
+    out = [word[::-1], word.translate(str.maketrans(
+        lower + upper, lower[::-1] + upper[::-1]))]
+    for shift in range(1, 26):
+        out.append(word.translate(str.maketrans(
+            lower + upper,
+            "".join(chr((i + shift) % 26 + 97)
+                    for i in range(26))
+            + "".join(chr((i + shift) % 26 + 65)
+                      for i in range(26)))))
+    return out
+
+def _geo17_bad(text, prose=False, secret_only=False):
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    import re as _re
+    low = text.lower()
+    if len(text) > 512:
+        return _geo17_judge_reading(
+            low, True, prose, secret_only)
+    if _geo17_judge_reading(low, True, prose,
+                            secret_only):
+        return True
+    # Morse with bar/fullwidth/underscore separators.
+    morse = _geo17_morse_reading(text.strip())
+    if morse and _geo17_judge_reading(
+            morse.replace("_", " "), False, prose,
+            secret_only):
+        return True
+    # Whole-body dress: chunked / mixed-seam / double.
+    stripped = text.strip()
+    bodies = [stripped] + _geo17_dechunk(stripped)
+    joined = "".join(c for c in stripped
+                     if c not in " \t\r\n,;|")
+    if joined and joined not in bodies:
+        bodies.append(joined)
+    seen = set()
+    frontier = list(bodies)
+    for _depth in range(3):
+        nxt = []
+        for body in frontier:
+            for word in _geo17_decodes(body):
+                if word in seen:
+                    continue
+                seen.add(word)
+                if _geo17_judge_reading(
+                        word.lower(), False, prose,
+                        secret_only):
+                    return True
+                nxt.append(word)
+                nxt.extend(_geo17_dechunk(word))
+                if word.isalpha() and len(word) <= 32:
+                    for twin in _geo17_transforms(
+                            word.lower()):
+                        if _geo17_judge_reading(
+                                twin, False, prose,
+                                secret_only):
+                            return True
+            joined_body = "".join(
+                c for c in body if c not in ",;| ")
+            for cand_body in ({body, joined_body}
+                              if _depth == 0 else ()):
+                if not 4 <= len(cand_body) <= 64 or not any(
+                        c.isalpha() for c in cand_body):
+                    continue
+                for twin in _geo17_transforms_case(
+                        cand_body):
+                    for word in _geo17_decodes(twin):
+                        if _geo17_judge_reading(
+                                word.lower(), False,
+                                prose, secret_only):
+                            return True
+                    if _geo17_judge_reading(
+                            twin.lower(), False, prose,
+                            secret_only):
+                        return True
+            if body.isalpha() and len(body) <= 32 \
+                    and body == body.lower():
+                for twin in _geo17_transforms(body):
+                    for word in _geo17_decodes(twin):
+                        if _geo17_judge_reading(
+                                word.lower(), False,
+                                prose, secret_only):
+                            return True
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    # Punycode labels carry their underscore whole.
+    for label in _re.findall(r"xn--[^\s]+", low):
+        for reading in _geo17_token_readings(label):
+            if _geo17_judge_reading(
+                    reading, False, prose, secret_only):
+                return True
+    # Token dress: transformed / encoded head and tail.
+    tokens = _re.findall(r"xn--[^\s]+|[^\s_]+", stripped)
+    if 2 <= len(tokens) <= 12:
+        readings = [_geo17_token_readings(t)
+                    for t in tokens]
+        if not secret_only and any(
+                r & _GEO17_DISSENT for r in readings):
+            return True
+        for i in range(len(tokens) - 1):
+            heads, tails = readings[i], readings[i + 1]
+            if not secret_only and (
+                    heads & _GEO17_AUTH
+                    and tails & _GEO17_STEM):
+                pair = (next(iter(heads & _GEO17_AUTH)),
+                        next(iter(tails & _GEO17_STEM)))
+                if pair not in _GEO17_HONEST_PAIR:
+                    return True
+            if not secret_only and any(
+                    h + t in _GEO17_DISSENT
+                    for h in heads for t in tails
+                    if len(h) + len(t) <= 24):
+                return True
+            if heads & _GEO17_SECRET and not (
+                    heads & {"pass", "pwd", "token"}
+                    and tails & {"rate", "index",
+                                 "count", "bar", "fail"}):
+                return True
+    elif len(tokens) == 1:
+        for reading in _geo17_token_readings(tokens[0]):
+            if reading != low and _geo17_judge_reading(
+                    reading, False, prose, secret_only):
+                return True
+    return False
+
+
 def _g15_bad_text(text, prose=False) -> bool:
     """Dissent / forged authority / bare pass-pwd dress."""
     if type(text) is not str or not text:
         return False
     if len(text) > 2048:
         text = text[:2048]
+    if _geo17_bad(text, prose=prose):
+        return True
     cached = _G15_CACHE.get((text, prose))
     if isinstance(cached, tuple) and len(cached) == 2 \
             and isinstance(cached[0], bool) and cached[1] \
@@ -2063,7 +2462,8 @@ for _g15_pin in ("_CONF_PINNED", "_ENTRY_PINNED",
                  "_MT5_PINNED"):
     if _g15_pin in globals():
         globals()[_g15_pin] = globals()[_g15_pin] + (
-            "_g15_bad_text", "_g15_scan", "_g15_items",
+            "_g15_bad_text", "_geo17_bad",
+            "_g15_scan", "_g15_items",
             "_g15_unwrap", "_g15_readings",
             "_g15_decode_candidates", "_G15_DISSENT",
             "_G15_COMPACT", "_G15_NATO", "_G15_BRAILLE",
