@@ -10,7 +10,12 @@ Source hashes are bound to the exact bytes the loader parsed.
 
 Usage:
   python scripts/forecast_fresh_remeasure.py [--out PATH]
-  python scripts/forecast_fresh_remeasure.py --export DIR [--out PATH]
+  python scripts/forecast_fresh_remeasure.py --export DIR
+      [--manifest PATH --identity IDENTITY.json] [--out PATH]
+
+The required stack is M5/M15/H1/H4/D1; M30/H2 are ignored
+extras. --identity/--manifest/--out must live outside the
+export directory.
 
 Exit codes: 0 = artifact produced (blocked or live is in the
 artifact); 2 = cannot measure. Promotes nothing.
@@ -61,22 +66,80 @@ def _write_out(out: Path, text: str, inputs) -> None:
     atomic_write_text(out, text, refuse_parent_symlink=True)
 
 
+class _OnceAction(argparse.Action):
+    """Duplicate flag refusal: argparse last-wins silently
+    replaced the first stated manifest/identity/out."""
+
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        seen = getattr(namespace, "_once_seen", None)
+        if seen is None:
+            seen = namespace._once_seen = set()
+        if self.dest in seen:
+            parser.error(f"{option_string} given more than once")
+        seen.add(self.dest)
+        setattr(namespace, self.dest,
+                self.const if self.nargs == 0 else values)
+
+
+def _parse_args(parser, argv):
+    """Parse without echoing the offending token to stderr
+    (a secret-shaped flag must not land in logs verbatim);
+    --help still prints to stdout, exit codes preserved."""
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        raise SystemExit(int(exc.code or 0)) from None
+
+
+def _inside(path, directory) -> bool:
+    resolved = Path(path).resolve()
+    base = Path(directory).resolve()
+    return resolved == base or base in resolved.parents
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export", type=Path, default=None,
+    parser = argparse.ArgumentParser(
+        description=__doc__, allow_abbrev=False)
+    parser.add_argument("--export", action=_OnceAction,
+                        type=Path, default=None,
                         help="MT5 export dir (full stack); "
                              "default is committed repo data")
-    parser.add_argument("--manifest", type=Path, default=None,
+    parser.add_argument("--manifest", action=_OnceAction,
+                        type=Path, default=None,
                         help="ingest manifest for --export; "
                              "only a fit export_verify bundle "
                              "mints verified provenance")
-    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--out", action=_OnceAction,
+                        type=Path, default=None)
     parser.add_argument(
-        "--identity", type=Path, default=None,
+        "--identity", action=_OnceAction,
+        type=Path, default=None,
         help="private JSON raw export identity; required "
              "with --manifest for verified provenance")
-    args = parser.parse_args(argv)
+    args = _parse_args(parser, argv)
     root = Path(__file__).resolve().parent.parent
+    if args.identity is not None and args.manifest is None:
+        # Silently ignoring --identity measured as fixture
+        # while the operator believed provenance was bound.
+        print("cannot remeasure: --identity requires "
+              "--manifest", file=sys.stderr)
+        return 2
+    if args.export is not None:
+        for _label, _path in (("--identity", args.identity),
+                              ("--manifest", args.manifest),
+                              ("--out", args.out)):
+            if _path is not None and _inside(_path, args.export):
+                print(f"cannot remeasure: {_label} must not be "
+                      "inside the export directory",
+                      file=sys.stderr)
+                return 2
     try:
         if args.export is not None:
             import importlib.util

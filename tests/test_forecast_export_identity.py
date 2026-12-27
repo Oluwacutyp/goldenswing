@@ -158,6 +158,7 @@ def test_mint_requires_bound_identity():
 def test_load_export_identity_no_follow_capped(tmp_path):
     path = tmp_path / "identity.json"
     path.write_text(json.dumps(IDENTITY))
+    path.chmod(0o600)
     assert ingest.load_export_identity(path) == IDENTITY
     link = tmp_path / "link.json"
     link.symlink_to(path)
@@ -165,9 +166,11 @@ def test_load_export_identity_no_follow_capped(tmp_path):
         ingest.load_export_identity(link)
     big = tmp_path / "big.json"
     big.write_text(json.dumps({"x": "y" * 70000}))
+    big.chmod(0o600)
     with pytest.raises(ValueError):
         ingest.load_export_identity(big)
     not_obj = tmp_path / "list.json"
     not_obj.write_text("[1, 2]")
+    not_obj.chmod(0o600)
     with pytest.raises(ValueError):
         ingest.load_export_identity(not_obj)

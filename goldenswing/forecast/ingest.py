@@ -141,6 +141,13 @@ def load_export_identity(path) -> dict:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
             raise ValueError(f"{path.name}: not a regular file")
+        if os.name == "posix" and info.st_mode & 0o077:
+            # Raw login/server: operator-only means enforced,
+            # not advised. A group/world-readable identity
+            # file refuses by name (chmod 600).
+            raise ValueError(
+                f"{path.name}: identity file is group/world "
+                "accessible; chmod 600")
         chunks, total = [], 0
         with os.fdopen(os.dup(fd), "rb") as handle:
             while True:
@@ -155,12 +162,24 @@ def load_export_identity(path) -> dict:
                 chunks.append(chunk)
     finally:
         os.close(fd)
+    def _no_dupes(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate_keys")
+            obj[key] = value
+        return obj
     try:
-        identity = json.loads(b"".join(chunks).decode("utf-8"))
+        identity = json.loads(
+            b"".join(chunks).decode("utf-8"),
+            object_pairs_hook=_no_dupes)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        detail = "duplicate keys" \
+            if str(exc) == "duplicate_keys" \
+            else type(exc).__name__
         raise ValueError(
-            f"identity file is not valid JSON: "
-            f"{type(exc).__name__}") from exc
+            f"identity file is not valid JSON: {detail}") \
+            from exc
     if type(identity) is not dict:
         raise ValueError("identity file is not a JSON object")
     return identity
@@ -423,7 +442,8 @@ def _planned_blocks(frames, now):
 def audit_frames(frames: dict, sources: list[dict] | None = None,
                  *, now=None, source_paths: dict | None = None,
                  identity: dict | None = None,
-                 identity_key=None) -> dict:
+                 identity_key=None,
+                 ignored_timeframes=None) -> dict:
     """Ingestion manifest + readiness verdict. Never promotes."""
     if type(frames) is not dict or any(
             type(tf) is not str for tf in frames):
@@ -446,7 +466,10 @@ def audit_frames(frames: dict, sources: list[dict] | None = None,
         if frame is not None and len(frame):
             _validate_frame(tf, frame)
             relevant[tf] = frame
-    ignored = sorted(tf for tf in frames if tf not in MTF_TFS)
+    ignored = sorted(
+        {tf for tf in frames if tf not in MTF_TFS}
+        | {tf for tf in (ignored_timeframes or [])
+           if tf in ("M30", "H2")})
     summaries = {tf: _frame_summary(tf, relevant[tf], now)
                  for tf in sorted(relevant)}
     blockers = []
@@ -459,6 +482,22 @@ def audit_frames(frames: dict, sources: list[dict] | None = None,
     blockers.extend(identity_blockers)
     symbol_point = identity_block["symbol"]["point"] \
         if identity_block["identity_bound"] else None
+    if identity_block["identity_bound"] and source_paths:
+        # The filename symbol must be the bound symbol: EURUSD
+        # files under an XAUUSDm identity readied as gold.
+        import re as _re
+        for tf in MTF_TFS:
+            path = source_paths.get(tf)
+            if path is None:
+                continue
+            name = Path(path).name
+            segment = name[len(f"mt5-{tf}-"):-4] \
+                if name.startswith(f"mt5-{tf}-") \
+                and name.endswith(".csv") else ""
+            if _re.fullmatch(r"[A-Z]{6}m?", segment) and \
+                    segment != identity_block["symbol"]["symbol"]:
+                blockers.append(
+                    f"filename_symbol_mismatch:{tf}:{segment}")
     if now > pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=1):
         blockers.append("audit_clock_future")
     missing = [tf for tf in MTF_TFS if tf not in summaries]

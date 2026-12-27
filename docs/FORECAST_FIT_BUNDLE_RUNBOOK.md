@@ -48,12 +48,35 @@ was captured from that terminal (capture authenticity owed).
 Export the full MTF stack for the one symbol into a fresh
 directory, one file per timeframe, named
 `mt5-<TF>-<symbol>.csv` (`M5`, `M15`, `H1`, `H4`, `D1`;
-`M30`/`H2` are ignored extras). Columns: `time` (with timezone
+`M30`/`H2` are ignored extras — never required,
+never parsed; their presence is recorded as ignored).
+The filename symbol must be the identity symbol: a
+currency-pair segment that is not the bound gold pair
+blocks by name. The export directory holds only the CSVs:
+the identity file, manifest, verify report and every
+`--out` live outside it, and the CLIs refuse them inside.
+Flags are exact and single-use: abbreviated or duplicated
+flags refuse (exit 2) instead of silently replacing the
+first stated path. Columns: `time` (with timezone
 offset — naive broker-local timestamps block), `open`, `high`,
 `low`, `close`, `volume`, `spread` (integral points,
 full coverage). History must
 cover 63 warmup bars before `FRESH_START` on every timeframe
 plus fresh bars; audit within 7 days of the last H1 close.
+Readiness needs more than warmup: at least 300 purged train
+rows before the first complete 168-bar block plus its
+24-bar horizon, no trailing forming bar (export after the
+bar closes or exclude it), cross-timeframe closes agreeing
+at common instants, and no unknown `mt5-*.csv` files in the
+directory. Steps 3-4 re-audit at their own clock: verify
+and remeasure within the same 7-day window or the bundle
+goes stale (`stale_at_verification`). Exact columns are
+`time,open,high,low,close,volume,spread` (`tick_volume`/
+`real_volume` may ride along; rename tick volume to
+`volume` if that is all the terminal exports). Naive
+timestamps refuse at ingest, not just at verify. The
+identity file must be mode 0600; the loader refuses
+group/world-readable identity files by name.
 
 ## 2. Ingest manifest
 
@@ -92,9 +115,20 @@ python scripts/forecast_fresh_remeasure.py \
 ```
 
 Only a fit bundle mints verified provenance; anything else
-measures as `fixture_or_unverified` with live blocked. The
-same `--manifest` + `--identity` pair applies to
-`scripts/forecast_fresh_pipeline.py`.
+measures as `fixture_or_unverified` with live blocked.
+Remeasure exit 0 means an artifact was produced (blocked,
+inconclusive and unverified included) — gate automation on
+the artifact's `status`/`live_allowed`/provenance, never on
+the exit code alone. Pipeline exits 0 when blocks evaluate,
+3 on zero blocks.
+`--identity` without `--manifest` refuses (exit 2) rather
+than measuring as fixture under a bound-provenance belief.
+The same `--manifest` + `--identity` pair applies to
+`scripts/forecast_fresh_pipeline.py`, whose `--export` is
+required (no default export directory) and whose `--out`
+must be a new `.json` path outside the export directory;
+zero fresh blocks exits 3 (inconclusive) with the report
+still written.
 
 ## 5. Honesty bounds
 

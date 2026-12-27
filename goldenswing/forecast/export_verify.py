@@ -166,12 +166,22 @@ def load_manifest(path) -> dict:
         # are blocked by name in verification (exit 3), not
         # refused as unreadable.  Deep nesting / huge integers are
         # garbage JSON: named ValueError, never a traceback.
-        manifest = json.loads(raw.decode("utf-8"))
+        def _no_dupes(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("duplicate_keys")
+                obj[key] = value
+            return obj
+        manifest = json.loads(raw.decode("utf-8"),
+                              object_pairs_hook=_no_dupes)
     except (UnicodeDecodeError, ValueError, RecursionError,
             MemoryError) as exc:
+        detail = "duplicate keys" \
+            if str(exc) == "duplicate_keys" \
+            else type(exc).__name__
         raise ValueError(
-            f"manifest is not valid JSON: {type(exc).__name__}") \
-            from exc
+            f"manifest is not valid JSON: {detail}") from exc
     if type(manifest) is not dict:
         raise ValueError("manifest is not a JSON object")
     return manifest
@@ -673,19 +683,21 @@ def verify_export_bundle(export, manifest, *, now=None,
                     for tf in bundle}
     recomputed = current = None
     try:
-        recomputed = audit_frames(frames, sources, now=audit_now,
-                                  source_paths=source_paths,
-                                  identity=identity,
-                                  identity_key=identity_key)
+        recomputed = audit_frames(
+            frames, sources, now=audit_now,
+            source_paths=source_paths, identity=identity,
+            identity_key=identity_key,
+            ignored_timeframes=ignored_tfs)
     except (ValueError, TypeError, KeyError) as exc:
         blockers.append(
             f"audit_recompute_failed:{type(exc).__name__}")
     if recomputed is not None and now != audit_now:
         try:
-            current = audit_frames(frames, sources, now=now,
-                                   source_paths=source_paths,
-                                   identity=identity,
-                                   identity_key=identity_key)
+            current = audit_frames(
+                frames, sources, now=now,
+                source_paths=source_paths, identity=identity,
+                identity_key=identity_key,
+                ignored_timeframes=ignored_tfs)
         except (ValueError, TypeError, KeyError) as exc:
             blockers.append(
                 f"audit_recompute_failed:{type(exc).__name__}")

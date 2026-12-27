@@ -10,7 +10,20 @@ live_allowed in the output is the verdict, and the runner's
 persisted state is what the evidence vote reads.
 
 Usage: python scripts/forecast_fresh_pipeline.py \
-    [--export DIR] [--out PATH]
+    --export DIR [--manifest PATH --identity IDENTITY.json] \
+    [--out PATH]
+
+--export is required: there is no default export directory
+(a stale hardcoded path silently measured an old export).
+The required stack is M5/M15/H1/H4/D1; M30/H2 files are
+ignored extras when present (never required, never
+parsed), matching the fit-bundle runbook and export
+verification. --out must be a new .json path outside the
+export directory; it is written even when zero fresh blocks
+evaluate (exit 3), so the inconclusive verdict is evidence,
+not a missing file. Exit codes: 0 = blocks evaluated;
+3 = zero fresh blocks (inconclusive); 2 = cannot evaluate
+or a refused flag/path. Promotes nothing.
 """
 from __future__ import annotations
 
@@ -34,7 +47,6 @@ from goldenswing.forecast.fresh_pipeline import (
     fresh_gate_live,
 )
 
-EXPORT = Path("/home/hatch/workspace/gs-mt5-export-20261211")
 
 
 def _check_frame(df, name):
@@ -199,10 +211,32 @@ def load_frames_with_sources(export: Path):
         raise ValueError("export is not a directory")
     frames = {}
     sources = []
-    for tf in ("M5", "M15", "M30", "H1", "H2", "H4", "D1"):
+    # Required stack M5/M15/H1/H4/D1 (MTF_TFS); M30/H2 are
+    # ignored extras, exactly as verification treats them:
+    # never required, never parsed. Requiring them broke the
+    # runbook walkthrough (export the five) at ingest/
+    # remeasure/pipeline, and parsing them let a corrupt
+    # extra kill ingest while verify fit the same bundle.
+    symbols = set()
+    for tf in ("M5", "M15", "H1", "H4", "D1"):
         matches = sorted(export.glob(f"mt5-{tf}-*.csv"))
         if not matches:
             raise ValueError(f"no mt5-{tf} export file")
+        # Filename symbol is part of the claim: a currency-
+        # pair segment that is not the gold pair, or mixed
+        # gold symbols across timeframes, is not this stack
+        # (EURUSD files measured as gold, identity erased).
+        segment = matches[0].name[len(f"mt5-{tf}-"):-4]
+        if re.fullmatch(r"[A-Z]{6}m?", segment):
+            if segment not in ("XAUUSD", "XAUUSDm"):
+                raise ValueError(
+                    f"{matches[0].name}: filename symbol "
+                    f"{segment} is not the gold pair")
+            symbols.add(segment)
+            if len(symbols) > 1:
+                raise ValueError(
+                    "mixed filename symbols across timeframes: "
+                    + ",".join(sorted(symbols)))
         if len(matches) > 1:
             # Lexicographic-last silently measured whichever
             # export/backup sorted last — a stale window read
@@ -259,6 +293,13 @@ def load_frames_with_sources(export: Path):
                     r"[+-]?\d+(\.\d+)?").all():
             raise ValueError(
                 f"{matches[0].name}: no timestamp column")
+        if not df["time"].astype(str).str.contains(
+                r"(?:Z|[+-]\d{2}:?\d{2})$").all():
+            # Naive broker-local stamps were silently assumed
+            # UTC: ingest readied a tape verify then blocked.
+            raise ValueError(
+                f"{matches[0].name}: naive timestamps "
+                "(timezone offset required)")
         df["time"] = pd.to_datetime(df["time"], utc=True,
                                     errors="coerce")
         if df.empty or df["time"].isna().any():
@@ -566,6 +607,9 @@ def _parse_args(parser, argv):
             return parser.parse_args(
                 None if argv is None else list(argv)), None
     except SystemExit as exc:
+        if exc.code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
         raise SystemExit(int(exc.code or 0)) from None
 
 
@@ -585,7 +629,9 @@ def main(argv: list[str] | None = None) -> int:
         print('duplicate flag — refusing', file=sys.stderr)
         return 2
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    ap.add_argument("--export", action=_OnceAction, type=Path, default=EXPORT)
+    ap.add_argument("--export", action=_OnceAction, type=Path,
+                    default=None,
+                    help="MT5 export dir (required; no default)")
     ap.add_argument("--out", action=_OnceAction, type=Path, default=None)
     ap.add_argument("--manifest", action=_OnceAction, type=Path,
                     default=None,
@@ -598,6 +644,10 @@ def main(argv: list[str] | None = None) -> int:
     args, _code = _parse_args(ap, argv)
     if args is None:
         return _code if _code else 2
+    if args.export is None:
+        print("--export is required (no default export "
+              "directory)", file=sys.stderr)
+        return 2
     if str(args.export).strip() in ("", "-", ".") \
             or "-" in args.export.parts or (
             args.out is not None and (
@@ -615,13 +665,26 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
     if args.out is not None and (
-            args.out.suffix.lower() in (
-                ".py", ".csv", ".jsonl", ".joblib", ".pkl",
-                ".pickle")
-            or ".git" in args.out.parts):
-        print("--out must not overwrite code/evidence",
-              file=sys.stderr)
+            args.out.suffix.lower() != ".json"
+            or not args.out.stem
+            or ".git" in args.out.parts
+            or os.path.lexists(args.out)):
+        # Allowlist like ingest/remeasure: the old suffix
+        # denylist let --out overwrite README.md/ci.yml and
+        # existing evidence. A fresh report names a new path.
+        print("--out must be a new .json path that does not "
+              "already exist", file=sys.stderr)
         return 2
+    for _label, _path in (("--identity", args.identity),
+                          ("--manifest", args.manifest),
+                          ("--out", args.out)):
+        if _path is not None and (
+                _path.resolve() == args.export.resolve()
+                or args.export.resolve()
+                in _path.resolve().parents):
+            print(f"{_label} must not be inside the export "
+                  "directory", file=sys.stderr)
+            return 2
     if args.identity is not None and args.manifest is None:
         print("--identity requires --manifest", file=sys.stderr)
         return 2
@@ -670,8 +733,11 @@ def main(argv: list[str] | None = None) -> int:
         result = evaluate_frames(
             frames, now=pd.Timestamp.now(tz="UTC"),
             provenance=provenance)
-    except (OSError, ValueError, KeyError):
-        print("cannot evaluate export", file=sys.stderr)
+    except (OSError, ValueError, KeyError) as exc:
+        # Named like ingest/remeasure: a bare refusal left the
+        # operator unable to tell which file/timeframe failed.
+        print(f"cannot evaluate export: {str(exc)[:300]}",
+              file=sys.stderr)
         return 2
     for name, v in result["variants"].items():
         print(f"[{name}] n={v['n_scored']} abstained="
@@ -682,11 +748,13 @@ def main(argv: list[str] | None = None) -> int:
     print(f"blocks={result['blocks_evaluated']} "
           f"live_allowed={result['live_allowed']} "
           f"live_variant={result['live_variant']}")
-    if not result.get("blocks_evaluated"):
-        print("INCONCLUSIVE: zero fresh blocks evaluated — "
-              "nothing was measured.")
-        return 3
     if args.out:
+        if os.path.lexists(args.out) or _out_refused(
+                args.out, args.export,
+                extra=(args.manifest, args.identity)):
+            print("--out appeared or aliases an input — "
+                  "refusing", file=sys.stderr)
+            return 2
         if any(a.is_symlink() for a in
                args.out.absolute().parents):
             print("--out under a symlinked directory — "
@@ -709,6 +777,10 @@ def main(argv: list[str] | None = None) -> int:
             print("cannot write report", file=sys.stderr)
             return 2
         print("wrote report")
+    if not result.get("blocks_evaluated"):
+        print("INCONCLUSIVE: zero fresh blocks evaluated — "
+              "nothing was measured.")
+        return 3
     return 0
 
 
