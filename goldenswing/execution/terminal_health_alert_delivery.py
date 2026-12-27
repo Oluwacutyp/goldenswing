@@ -427,6 +427,8 @@ ROTATION_FINDING_CLASSES = (
     ("external_proof_witness_signature_invalid", "external_proof_witness_signature_invalid"),
     ("external_proof_witness_signature_malformed", "external_proof_witness_signature_malformed"),
     ("external_proof_witness_unknown", "external_proof_witness_unknown"),
+    ("external_proof_crl_archive_whole_entry_reason_unknown", "external_proof_crl_archive_whole_entry_reason_unknown"),
+    ("external_proof_crl_archive_next_update_gap", "external_proof_crl_archive_next_update_gap"),
     ("external_proof_crl_archive_whole_pruning_gate_missing", "external_proof_crl_archive_whole_pruning_gate_missing"),
     ("external_proof_crl_archive_whole_pruning_gate_future", "external_proof_crl_archive_whole_pruning_gate_future"),
     ("external_proof_crl_archive_whole_pruning_gate_regression", "external_proof_crl_archive_whole_pruning_gate_regression"),

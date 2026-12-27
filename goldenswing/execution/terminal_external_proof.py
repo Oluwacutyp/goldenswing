@@ -83,11 +83,16 @@ disappearance is excused only when the gate advanced, and for
 the path certificate only when its known expiry precedes the
 gate -- for non-path serials the excuse rests on the
 CA-signed scope assertion, strictly weaker than strict scope,
-and named so. Witness cosignatures may carry a prior head +
+and named so; a pinned gated verdict still owes
+``external_proof_revocation_expired_pruning_assertion_owed``.
+Sequence CRLs must lie within path-cert validity and the
+gate cannot exceed thisUpdate, so path-serial pruning is
+never excused in a passing sequence (no relaxation). Witness cosignatures may carry a prior head +
 consistency path bound into a v2 payload; a quorum of such
 carriers proves append-only from each witness's own prior
-head, not from the operator's sequence unless that prior
-matches the operator pin.
+head (witness-asserted; no prior log signature is carried),
+not from the operator's sequence unless that prior
+matches the operator pin. A quorum must share one prior.
 SHA-1/MD5 anywhere refuse by name; RSASSA-PSS
 refuses by name (not implemented, never silently
 accepted). A verified proof proves the anchor_hash
@@ -1234,6 +1239,13 @@ def _judge_crl_archive(cert, validated, pins, gen_time, now,
                 "external_proof_crl_archive_outside_"
                 "validity")
         if whole and any(
+                reason not in (None, 0, 1, 2, 3, 4, 5, 6,
+                               9, 10)
+                for reason, _inv in crl.reasons.values()):
+            findings.append(
+                "external_proof_crl_archive_whole_entry_"
+                "reason_unknown")
+        if whole and any(
                 revoked_at > crl.this_update
                 for revoked_at in crl.entry_dates.values()):
             findings.append(
@@ -1277,6 +1289,10 @@ def _judge_crl_archive(cert, validated, pins, gen_time, now,
             findings.append(
                 "external_proof_crl_archive_time_"
                 "regression")
+        if expired_gated and prev.next_update is not None \
+                and prev.next_update < cur.this_update:
+            findings.append(
+                "external_proof_crl_archive_next_update_gap")
         if whole:
             for serial in cur.entries:
                 if serial in pruned_serials:
@@ -1321,6 +1337,13 @@ def _judge_crl_archive(cert, validated, pins, gen_time, now,
                     # unspecified -> specific reason. Parsed
                     # fields only -- unknown non-critical
                     # entry extensions are not judged.
+                    if cur_reason == 6 and prev_reason != 6:
+                        # Hold laundering: finally-revoked
+                        # -> hold -> disappearance would
+                        # bypass every gate.
+                        findings.append(
+                            "external_proof_crl_archive_"
+                            "whole_entry_mutated")
                     allowed = same_revoked and (
                         prev_reason == 6
                         or (prev_inv is None
@@ -1337,7 +1360,8 @@ def _judge_crl_archive(cert, validated, pins, gen_time, now,
                             "whole_entry_mutated")
             for serial in cur.entries:
                 if serial not in prev.entries and \
-                        cur.entry_dates[serial] <= \
+                        min(cur.entry_dates[serial],
+                            cur.entries[serial]) <= \
                         prev.this_update:
                     # Appearing now with a revocation date
                     # before the previous CRL was issued:
@@ -2370,23 +2394,26 @@ def witness_cosignature_payload(log_id, ts_ms, size, root,
 
 def witness_cosignature_payload_v2(
         log_id, ts_ms, size, root, witness_id,
-        prior_ts_ms, prior_size, prior_root):
-    """V2 payload binding the witness's prior head too.
+        prior_ts_ms, prior_size, prior_root,
+        consistency_path=()):
+    """V2 payload binding prior head and path.
 
-    Without binding the prior head into the signature a
-    presenter could graft any prior+path onto a v1
-    cosignature the witness never attested. The path
-    itself is not bound: any valid path between the
-    bound roots proves the same append-only statement.
+    Without binding them into the signature a presenter
+    could graft any prior+path onto a cosignature the
+    witness never attested.
     """
     wid = witness_id.encode()
-    return _WITNESS_DOMAIN_V2 + bytes.fromhex(log_id) \
+    payload = _WITNESS_DOMAIN_V2 + bytes.fromhex(log_id) \
         + len(wid).to_bytes(2, "big") + wid \
         + ts_ms.to_bytes(8, "big") \
         + size.to_bytes(8, "big") + bytes.fromhex(root) \
         + prior_ts_ms.to_bytes(8, "big") \
         + prior_size.to_bytes(8, "big") \
-        + bytes.fromhex(prior_root)
+        + bytes.fromhex(prior_root) \
+        + len(consistency_path).to_bytes(2, "big")
+    for node in consistency_path:
+        payload += bytes.fromhex(node)
+    return payload
 
 
 def _check_witness(proof, trust, tree_size, root_hex,
@@ -2549,7 +2576,7 @@ def _check_witness(proof, trust, tree_size, root_hex,
                     or not _HEX64.match(prior_root) \
                     or isinstance(prior_ts, bool) \
                     or not isinstance(prior_ts, int) \
-                    or prior_ts < 0 \
+                    or prior_ts <= 0 \
                     or path is None \
                     or len(path) > MAX_CONSISTENCY_PATH \
                     or any(not isinstance(node, str)
@@ -2666,7 +2693,7 @@ def _check_witness(proof, trust, tree_size, root_hex,
             payload = witness_cosignature_payload_v2(
                 log_id, sth_timestamp_ms, tree_size,
                 root_hex, wid, prior[0], prior[1],
-                prior[2])
+                prior[2], prior[3])
         kind, key, curve_oid = pins[wid]
         if kind == "rsa":
             ok = _rsa_verify(key, "sha256", payload, sig)
@@ -2696,22 +2723,31 @@ def _check_witness(proof, trust, tree_size, root_hex,
         # quorum blocks, never verified+owed theatre.
         findings.append(
             "external_proof_witness_quorum_not_met")
-    if consistency_required \
-            and consistency_count < quorum:
+    _per_prior = {}
+    for _prior in carrier_priors:
+        _per_prior[_prior] = _per_prior.get(_prior, 0) + 1
+    if consistency_required and max(
+            _per_prior.values(), default=0) < quorum:
         findings.append(
             "external_proof_witness_consistency_"
             "required_missing")
     if findings:
         return sorted(set(findings)), "invalid", verified, \
-            quorum, consistency_count, False
+            quorum, max(_per_prior.values(), default=0), \
+            False
     pin = trust.get("transparency_prior_sth") \
         if isinstance(trust, dict) else None
+    # A quorum must share one prior; extra carriers with
+    # other priors neither discharge nor block.
+    per_prior = {}
+    for prior in carrier_priors:
+        per_prior[prior] = per_prior.get(prior, 0) + 1
+    consistency_count = max(per_prior.values(), default=0)
     consistency_pinned = bool(
-        consistency_count >= quorum and carrier_priors
-        and isinstance(pin, dict)
-        and all(prior == (pin.get("tree_size"),
-                          pin.get("root_hash"))
-                for prior in carrier_priors))
+        isinstance(pin, dict)
+        and per_prior.get((pin.get("tree_size"),
+                           pin.get("root_hash")), 0)
+        >= quorum)
     status = ("checked_quorum_consistency"
               if consistency_count >= quorum else
               "checked_quorum" if verified >= quorum
@@ -3077,6 +3113,14 @@ def verify_external_proof(anchor, proof, trust, *,
                 "external_proof_revocation_freshness_owed"],
         }.get(detail["revocation_status"],
               ["external_proof_revocation_unchecked_owed"])
+        if detail["revocation_archive_scope"] == \
+                "whole_crl_entries_expired_certs_on_crl_" \
+                "gated":
+            # CA-asserted pruning scope never discharges
+            # to strict-equivalent owed == [].
+            result["owed"] = list(result["owed"]) + [
+                "external_proof_revocation_expired_"
+                "pruning_assertion_owed"]
     else:
         proof_findings, detail = _verify_transparency(
             anchor_hash, proof, trust, now)
