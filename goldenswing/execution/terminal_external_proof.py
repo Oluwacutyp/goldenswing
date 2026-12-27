@@ -1933,10 +1933,16 @@ def verify_external_proof(anchor, proof, trust, *,
                     > CLOCK_SKEW_SECONDS:
                 findings.append(
                     "external_proof_before_anchored_at")
-        result["revocation_status"] = \
-            detail["revocation_status"]
-        result["revocation_checked_as_of"] = \
-            detail["revocation_checked_as_of"]
+        # Conditional keys only: legacy proof verdicts
+        # stay byte-identical for receipt recompute.
+        if proof.get("revocation_crls_b64") is not None \
+                or (isinstance(trust, dict) and trust.get(
+                    "rfc3161_revocation_required")
+                    is not None):
+            result["revocation_status"] = \
+                detail["revocation_status"]
+            result["revocation_checked_as_of"] = \
+                detail["revocation_checked_as_of"]
         result["owed"] = [
             "external_proof_revocation_freshness_owed"
             if detail["revocation_status"]
@@ -1960,9 +1966,17 @@ def verify_external_proof(anchor, proof, trust, *,
                     ).total_seconds() > CLOCK_SKEW_SECONDS:
                 findings.append(
                     "external_proof_before_anchored_at")
-        result["consistency_status"] = \
-            detail["consistency_status"]
-        result["prior_tree_size"] = detail["prior_tree_size"]
+        if proof.get("consistency") is not None \
+                or (isinstance(trust, dict) and (
+                    trust.get(
+                        "transparency_consistency_required")
+                    is not None
+                    or trust.get("transparency_prior_sth")
+                    is not None)):
+            result["consistency_status"] = \
+                detail["consistency_status"]
+            result["prior_tree_size"] = \
+                detail["prior_tree_size"]
         result["owed"] = {
             "checked_pinned": [],
             "checked_unpinned": [

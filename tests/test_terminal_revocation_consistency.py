@@ -159,6 +159,11 @@ def test_crl_checked_revoked_and_required():
     # delta / wrong signer / stale window block by name.
     bare = _proof(anchor, _token(anchor, leaf, leaf_key,
                                  root))
+    # Legacy verdict shape byte-identical: no new keys
+    # when no revocation evidence/requirement present.
+    legacy = verify_external_proof(
+        anchor, bare, trust, now=NOW + timedelta(hours=7))
+    assert "revocation_status" not in legacy
     verdict = verify_external_proof(
         anchor, bare,
         {**trust, "rfc3161_revocation_required": True},
