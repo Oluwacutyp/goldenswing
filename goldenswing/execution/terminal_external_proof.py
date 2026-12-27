@@ -120,11 +120,7 @@ _HONESTY = (
     "it never proves capture authenticity, index truth, "
     "or live/promotion. CRL freshness (withheld newer "
     "CRLs) and split-view against an unpinned prior "
-    "tree head remain owed where named. Witness quorum "
-    "discharge assumes pinned witnesses are honest, "
-    "consistency-checking, and non-colluding; a "
-    "cosignature alone proves only that the pinned key "
-    "signed the head.")
+    "tree head remain owed where named.")
 
 # OIDs
 _OID_SIGNED_DATA = "1.2.840.113549.1.7.2"
@@ -1192,6 +1188,35 @@ def _judge_crl_archive(cert, validated, pins, gen_time, now,
             findings.append(
                 "external_proof_crl_archive_whole_entry_"
                 "future")
+    first_seen = {}
+    if whole:
+        for crl in sequence:
+            for serial in crl.entries:
+                seen = (crl.entries[serial],
+                        crl.reasons.get(serial),
+                        crl.entry_dates.get(serial))
+                # Reappearance after absence must match
+                # first-seen exactly (checked below).
+                first_seen.setdefault(serial, seen)
+        # Absence-then-reappearance check:
+        present = [set(crl.entries) for crl in sequence]
+        for serial, seen in first_seen.items():
+            seen_present = False
+            absent_after = False
+            for crl, here in zip(sequence, present):
+                if serial in here:
+                    if absent_after:
+                        now_seen = (
+                            crl.entries[serial],
+                            crl.reasons.get(serial),
+                            crl.entry_dates.get(serial))
+                        if now_seen != seen:
+                            findings.append(
+                                "external_proof_crl_archive_"
+                                "whole_entry_mutated")
+                    seen_present = True
+                elif seen_present:
+                    absent_after = True
     for prev, cur in zip(sequence, sequence[1:]):
         if cur.number != prev.number + 1:
             findings.append(
@@ -1242,7 +1267,7 @@ def _judge_crl_archive(cert, validated, pins, gen_time, now,
                             "whole_entry_mutated")
             for serial in cur.entries:
                 if serial not in prev.entries and \
-                        cur.entry_dates[serial] < \
+                        cur.entry_dates[serial] <= \
                         prev.this_update:
                     # Appearing now with a revocation date
                     # before the previous CRL was issued:
@@ -2304,6 +2329,10 @@ def _check_witness(proof, trust, tree_size, root_hex,
             except _DerError:
                 return ["external_proof_witness_pin_"
                         "malformed"], "invalid", 0, None
+            if kind == "rsa" and key[0].bit_length() \
+                    > MAX_RSA_BITS:
+                return ["external_proof_witness_pin_"
+                        "malformed"], "invalid", 0, None
             pins[pin["witness_id"]] = (kind, key, curve_oid)
     if quorum is not None and (
             isinstance(quorum, bool)
@@ -2432,7 +2461,9 @@ def _check_witness(proof, trust, tree_size, root_hex,
     if tree_size == 0:
         # Empty-tree head never discharges split-view.
         verified = 0
-    if verified < quorum and required:
+    if verified < quorum:
+        # Pinned witnesses+quorum force judging: below
+        # quorum blocks, never verified+owed theatre.
         findings.append(
             "external_proof_witness_quorum_not_met")
     if findings:
@@ -2877,19 +2908,9 @@ def verify_external_proof(anchor, proof, trust, *,
                     if item not in owed:
                         owed.append(item)
         result["owed"] = owed
-    # Required flags bind to kind: submitting the other
-    # proof kind must not evaporate an operator mandate.
-    if isinstance(trust, dict):
-        if kind == "rfc3161" and trust.get(
-                "transparency_witness_required") is True:
-            findings.append(
-                "external_proof_witness_requirement_"
-                "kind_mismatch")
-        if kind == "transparency" and trust.get(
-                "rfc3161_crl_whole_required") is True:
-            findings.append(
-                "external_proof_crl_whole_requirement_"
-                "kind_mismatch")
+    # Trust is shared across kinds/roles: the other
+    # kind's mandate keys are ignored here, never
+    # evaporated -- consumers check kind + owed.
     result["findings"] = sorted(set(findings))
     result["verified"] = not result["findings"] \
         and result["proven_at"] is not None

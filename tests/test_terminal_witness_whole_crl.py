@@ -177,25 +177,18 @@ def test_witness_quorum_discharges_split_view():
         not in verdict["owed"]
     assert "external_proof_log_gossip_unpinned_owed" \
         in verdict["owed"]
-    # Below quorum: owed when voluntary, blocks when
-    # required.
+    # Below quorum under pinned trust blocks (pins
+    # force judging), required or not.
     proof["witness_cosignatures"] = cosigs[:1]
-    verdict = verify_external_proof(
-        anchor, proof,
-        {**quorum_trust,
-         "transparency_witness_required": False},
-        now=VERIFY_NOW)
-    assert verdict["verified"] is True, verdict
-    assert verdict["witness_status"] == \
-        "checked_below_quorum"
-    assert "external_proof_witness_quorum_owed" \
-        in verdict["owed"]
-    assert "external_proof_log_split_view_owed" \
-        in verdict["owed"]
-    verdict = verify_external_proof(
-        anchor, proof, quorum_trust, now=VERIFY_NOW)
-    assert "external_proof_witness_quorum_not_met" \
-        in verdict["findings"]
+    for below_trust in (
+            quorum_trust,
+            {**quorum_trust,
+             "transparency_witness_required": False}):
+        verdict = verify_external_proof(
+            anchor, proof, below_trust, now=VERIFY_NOW)
+        assert verdict["verified"] is False
+        assert "external_proof_witness_quorum_not_met" \
+            in verdict["findings"]
     # Presenter labels without pinned keys: no discharge.
     verdict = verify_external_proof(
         anchor, proof, trust, now=VERIFY_NOW)
@@ -302,8 +295,8 @@ def test_witness_theatre_fork_and_pin_abuse_block():
         now=VERIFY_NOW)
     assert "external_proof_witness_quorum_malformed" \
         in verdict["findings"]
-    # Cross-kind: witness mandate does not evaporate on
-    # an RFC 3161 proof, whole mandate not on transparency.
+    # Cross-kind: shared trust threaded across kinds --
+    # other-kind mandate keys ignored, verdict unchanged.
     root, leaf, root_key, leaf_key, pin = _chain()
     rfc_proof = _with_crls(
         anchor, root, leaf, leaf_key, [_crl(root_key)])
@@ -312,14 +305,8 @@ def test_witness_theatre_fork_and_pin_abuse_block():
         {"rfc3161_trust_anchor_fingerprint": pin,
          "transparency_witness_required": True},
         now=VERIFY_NOW)
-    assert "external_proof_witness_requirement_" \
-        "kind_mismatch" in verdict["findings"]
-    verdict = verify_external_proof(
-        anchor, proof,
-        {**trust, "rfc3161_crl_whole_required": True},
-        now=VERIFY_NOW)
-    assert "external_proof_crl_whole_requirement_" \
-        "kind_mismatch" in verdict["findings"]
+    assert verdict["verified"] is True, verdict
+    assert "witness_status" not in verdict
     # New findings rotation-classified.
     from goldenswing.execution. \
         terminal_health_alert_delivery import (

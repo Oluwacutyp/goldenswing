@@ -393,8 +393,9 @@ cosigned forks never discharge (fork blocks as split
 view detected); quorum discharge assumes pinned
 witnesses are honest, consistency-checking, and
 non-colluding, and clears only split-view owed.
-Required flags bind to proof kind: the other kind
-does not evaporate a mandate. A pinned prior head now keeps
+Trust is shared across kinds/roles; other-kind
+mandate keys are ignored in a verdict, so consumers
+check kind + owed. A pinned prior head now keeps
 `..._log_split_view_owed` (fork after the pin;
 deliberate verdict change for that lane). Consumers
 gate on `owed`/status, never `verified` alone. Per-role proofs thread through
