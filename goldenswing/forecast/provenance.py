@@ -355,11 +355,40 @@ def frame_last_closes(frames) -> list[str] | None:
     return out
 
 
+def frame_first_opens(frames) -> list[str] | None:
+    """Canonical UTC open of first bar per MTF TF, or None.
+
+    The label named rows and last closes but not where the
+    tape starts: rows x TF minutes is only the nominal span,
+    so a dense 600-bar H1 tape and a gappy one spanning
+    years were indistinguishable downstream except via
+    hashes nobody can recompute from the artifact. First
+    opens beside last closes make the capture window (and
+    its true span) recomputable from the label itself."""
+    if type(frames) is not dict:
+        return None
+    out = []
+    for tf in MTF_TFS:
+        frame = frames.get(tf)
+        if frame is None or not len(frame):
+            return None
+        try:
+            idx = frame.index
+            first = idx.min()
+            if first.tzinfo is None:
+                first = first.tz_localize("UTC")
+            out.append(first.tz_convert("UTC").isoformat())
+        except Exception:  # noqa: BLE001
+            return None
+    return out
+
+
 class ProvenanceToken:
     """Opaque capability; constructible only via the minters."""
 
     __slots__ = ("_kind", "_sources", "_frame_sources",
                  "_frame_rows", "_frame_last_closes",
+                 "_frame_first_opens",
                  "_manifest_hash", "_verification_hash",
                  "_bundle_hash", "_export_identity", "_key_id",
                  "_captured_at", "_demo_scope",
@@ -375,7 +404,8 @@ class ProvenanceToken:
                  verification_hash, bundle_hash,
                  export_identity=None, frame_sources=None,
                  key_id=None, frame_rows=None,
-                 frame_last_closes=None, captured_at=None,
+                 frame_last_closes=None, frame_first_opens=None,
+                 captured_at=None,
                  demo_scope=None, demo_bundle_hash=None,
                  demo_captured_at=None, demo_key_id=None,
                  demo_gap_seconds=None,
@@ -403,6 +433,23 @@ class ProvenanceToken:
         self._frame_rows = tuple(frame_rows or ())
         self._frame_last_closes = tuple(
             frame_last_closes or ())
+        # Fail-closed slot: only a len-5 canonical UTC
+        # first-open list binds; anything else empties and
+        # the persisted state refuses verified shape.
+        _opens = tuple(frame_first_opens or ())
+        def _canonical_open(v):
+            if type(v) is not str:
+                return False
+            try:
+                ts = pd.Timestamp(v)
+            except Exception:  # noqa: BLE001
+                return False
+            return ts.tzinfo is not None and \
+                ts.tz_convert("UTC").isoformat() == v
+        self._frame_first_opens = _opens if (
+            len(_opens) == len(MTF_TFS)
+            and all(_canonical_open(v) for v in _opens)
+        ) else ()
         self._key_id = key_id
         # Demo-first precondition (mt5_live only; export
         # tokens carry nulls/empty): which exact demo bundle
@@ -532,6 +579,18 @@ class ProvenanceToken:
         return self._symbol_point
 
     @property
+    def tape_window(self):
+        """Bound capture window per MTF TF (copies).
+
+        First bar open beside last bar close: the true span
+        the gate graded, gaps included -- rows alone state
+        only the nominal span."""
+        return {
+            "first_bar_open": list(self._frame_first_opens),
+            "last_bar_close": list(self._frame_last_closes),
+        }
+
+    @property
     def demo_first(self):
         """Bound demo-first precondition (live tokens).
 
@@ -588,6 +647,16 @@ class ProvenanceToken:
             "evaluated_last_bar_close": list(
                 ev.get("evaluated_last_bar_close") or []
                 if ev else self._frame_last_closes),
+            # Capture window start, inside the attestation:
+            # first bar open per TF beside the last close,
+            # so the graded span (gaps included) recomputes
+            # from the label -- rows x TF minutes is only
+            # the nominal span and a gappy tape read exactly
+            # like a dense one. Evaluated (post-cap) opens;
+            # the cap truncates the tail, never the head.
+            "evaluated_first_bar_open": list(
+                ev.get("evaluated_first_bar_open") or []
+                if ev else self._frame_first_opens),
             # Never stamp the current generation onto an
             # unlabelled token: rotation must not relabel.
             "key_id": self._key_id,
@@ -725,7 +794,8 @@ def mint_export_provenance(report, frames=None) \
             or not export_identity_block_valid(identity_block):
         return None
     bound_frames = frame_sources(frames)
-    if bound_frames is None:
+    if bound_frames is None \
+            or frame_first_opens(frames) is None:
         return None
     # Mint-time swap closure: the frames must be exactly the
     # frames verify_export_bundle parsed from the hashed
@@ -760,7 +830,8 @@ def mint_export_provenance(report, frames=None) \
         frame_sources=bound_frames,
         key_id=identity_block["key_id"],
         frame_rows=[len(frames[tf]) for tf in MTF_TFS],
-        frame_last_closes=frame_last_closes(frames))
+        frame_last_closes=frame_last_closes(frames),
+        frame_first_opens=frame_first_opens(frames))
 
 
 MINT_REFUSAL_REASONS = frozenset({
@@ -788,6 +859,7 @@ MINT_REFUSAL_REASONS = frozenset({
     "frame_entry",
     "frame_mismatch",
     "frame_closes",
+    "frame_first_opens",
     "tape_recency",
     "tape_head_gap",
     "tape_check_exception",
@@ -1009,6 +1081,8 @@ def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
     closes = frame_last_closes(frames)
     if closes is None:
         return None, "frame_closes"
+    if frame_first_opens(frames) is None:
+        return None, "frame_first_opens"
     try:
         captured = pd.Timestamp(verdict.get("captured_at"))
         if captured.tzinfo is None:
@@ -1059,6 +1133,7 @@ def mint_live_provenance_diagnosed(verdict, frames, *, symbol):
         key_id=verdict["key_id"],
         frame_rows=[len(frames[tf]) for tf in MTF_TFS],
         frame_last_closes=frame_last_closes(frames),
+        frame_first_opens=frame_first_opens(frames),
         # Canonical UTC spellings: a respelled capture
         # instant is the same instant, and the persisted
         # label must not carry twin spellings of it.

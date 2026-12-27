@@ -223,7 +223,11 @@ def main(argv=None) -> int:
           f"{_prov.get('account_environment')} "
           f"symbol={_prov.get('symbol_name')} "
           f"symbol_digits={_prov.get('symbol_digits')} "
-          f"symbol_point={_prov.get('symbol_point')}")
+          f"symbol_point={_prov.get('symbol_point')} "
+          f"tape_first_bar_open="
+          f"{_prov.get('evaluated_first_bar_open')} "
+          f"tape_last_bar_close="
+          f"{_prov.get('evaluated_last_bar_close')}")
     if args.out is None:
         print(text)
     return 0

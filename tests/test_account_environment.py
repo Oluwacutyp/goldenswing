@@ -79,7 +79,9 @@ def _payload(monkeypatch, environment):
         "evaluated_frame_sources_sha256":
             token.frame_source_hashes,
         "evaluated_rows": [10000, 5000, 1000, 300, 100],
-        "evaluated_last_bar_close": [now] * 5}
+        "evaluated_last_bar_close": [now] * 5,
+        "evaluated_first_bar_open":
+            ["2020-01-01T00:00:00+00:00"] * 5}
     times = pd.date_range("2026-11-01", periods=100,
                           freq="h", tz="UTC")
     payload = _evaluate_fresh_core(
@@ -98,7 +100,7 @@ def test_export_environment_bound_and_checked(
         monkeypatch, environment):
     payload = _payload(monkeypatch, environment)
     prov = payload["provenance"]
-    assert len(prov) == 29
+    assert len(prov) == 30
     assert prov["account_environment"] == environment
     assert _provenance_verified_state(prov) is True
     assert _payload_clean(payload) is True
@@ -127,7 +129,8 @@ def test_legacy_25key_refused_even_resigned(monkeypatch):
     payload = _payload(monkeypatch, "demo")
     legacy = copy.deepcopy(payload)
     for _k in ("account_environment", "symbol_name",
-               "symbol_digits", "symbol_point"):
+               "symbol_digits", "symbol_point",
+               "evaluated_first_bar_open"):
         del legacy["provenance"][_k]
     assert len(legacy["provenance"]) == 25
     legacy["provenance"]["attestation_hmac"] = \
@@ -139,14 +142,14 @@ def test_legacy_25key_refused_even_resigned(monkeypatch):
     assert verdict["verified"] is False
     assert verdict["findings"] == [
         "legacy_25key_no_account_environment"]
-    assert "29key" in verdict["remedy"]
+    assert "30key" in verdict["remedy"]
     assert "never_relabel" in verdict["remedy"]
 
 
 def test_live_real_fixture_null_dressed_refuses():
     # Fixture constructors state null.
     zeroed = _provenance_state(None)
-    assert len(zeroed) == 29
+    assert len(zeroed) == 30
     assert zeroed["account_environment"] is None
     spec = importlib.util.spec_from_file_location(
         "forecast_fresh_pipeline_acctenv",
@@ -192,7 +195,7 @@ def test_summaries_and_docs_name_environment():
     docs = (ROOT / "docs"
             / "FORECAST_FIT_BUNDLE_RUNBOOK.md").read_text()
     assert "account_environment" in docs
-    assert "29-key" in docs
+    assert "30-key" in docs
     terminal = (ROOT / "docs"
                 / "TERMINAL_SNAPSHOT_RUNBOOK.md").read_text()
     assert "account_environment" in terminal

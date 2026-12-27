@@ -36,7 +36,7 @@ DEMO_KEYS = (
     "demo_captured_at", "demo_key_id", "demo_gap_seconds",
     "demo_max_gap_seconds", "demo_identity_change_declared",
     "account_environment", "symbol_name", "symbol_digits",
-    "symbol_point")
+    "symbol_point", "evaluated_first_bar_open")
 
 
 def _script():
@@ -90,7 +90,9 @@ def _verified_blocked(monkeypatch):
         "evaluated_frame_sources_sha256":
             token.frame_source_hashes,
         "evaluated_rows": [10000, 5000, 1000, 300, 100],
-        "evaluated_last_bar_close": [now] * 5}
+        "evaluated_last_bar_close": [now] * 5,
+        "evaluated_first_bar_open":
+            ["2020-01-01T00:00:00+00:00"] * 5}
     times = pd.date_range("2026-11-01", periods=100,
                           freq="h", tz="UTC")
     payload = _evaluate_fresh_core(
@@ -101,7 +103,7 @@ def _verified_blocked(monkeypatch):
         provenance=token, evaluated=evaluated)
     assert payload["live_allowed"] is False
     assert payload["provenance"]["verified"] is True
-    assert len(payload["provenance"]) == 29
+    assert len(payload["provenance"]) == 30
     assert verify_payload_attestation(payload)
     return payload
 

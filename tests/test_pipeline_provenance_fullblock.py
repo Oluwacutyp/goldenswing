@@ -1,4 +1,4 @@
-"""Pipeline --out full 29-key provenance fidelity.
+"""Pipeline --out full 30-key provenance fidelity.
 
 The landed 10-key label could not pass fresh_gate_live /
 verify_payload_attestation as written: no sources/frame/
@@ -89,7 +89,9 @@ def _evaluated(token):
             "evaluated_frame_sources_sha256":
                 token.frame_source_hashes,
             "evaluated_rows": [10000, 5000, 1000, 300, 100],
-            "evaluated_last_bar_close": [now] * 5}
+            "evaluated_last_bar_close": [now] * 5,
+        "evaluated_first_bar_open":
+            ["2020-01-01T00:00:00+00:00"] * 5}
 
 
 def _live_payload(token):
@@ -111,14 +113,14 @@ def _live_payload(token):
         np.full(1400, 0.24), fit_predict=perfect,
         provenance=token, evaluated=_evaluated(token))
     assert out["live_allowed"] is True
-    assert len(out["provenance"]) == 29
+    assert len(out["provenance"]) == 30
     return out
 
 
 def _zeroed(module, payload):
     assert payload["provenance"] == \
         module._unverified_provenance()
-    assert len(payload["provenance"]) == 29
+    assert len(payload["provenance"]) == 30
     assert payload["evidence_level"].startswith(
         "fixture_or_unverified")
     assert payload["live_allowed"] is False
@@ -135,7 +137,7 @@ def test_verified_payload_copied_verbatim_full_block(
     artifact = module._artifact_payload(original, token)
     # Verbatim: sanitising would orphan the attestation.
     assert artifact == original
-    assert len(artifact["provenance"]) == 29
+    assert len(artifact["provenance"]) == 30
     for key in ("sources_sha256",
                 "frame_sources_sha256", "cap_timestamp",
                 "evaluated_frame_sources_sha256",
@@ -284,7 +286,7 @@ def test_verified_live_refused_by_gate_is_downgraded(
         assert entry["verdict"]["live_allowed"] is False
         assert entry["verdict"]["status"] == "blocked"
     assert artifact["provenance"]["verified"] is True
-    assert len(artifact["provenance"]) == 29
+    assert len(artifact["provenance"]) == 30
     assert verify_payload_attestation(artifact)
     assert fresh_gate_live(artifact) is False
     # Root already blocked, nested live (honest stale-tape
@@ -368,7 +370,8 @@ def test_cap_replay_and_evaluated_binding(monkeypatch):
     exact = {key: original["provenance"][key] for key in (
         "cap_timestamp",
         "evaluated_frame_sources_sha256", "evaluated_rows",
-        "evaluated_last_bar_close")}
+        "evaluated_last_bar_close",
+        "evaluated_first_bar_open")}
     assert module._artifact_payload(
         original, token, evaluated=exact) == original
     # Evaluated mismatch (hex secret in evaluated hashes

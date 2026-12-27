@@ -849,6 +849,7 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
                 "evaluated_frame_sources_sha256",
                 "evaluated_rows",
                 "evaluated_last_bar_close",
+                "evaluated_first_bar_open",
                 "key_id", "manifest_hash",
                 "verification_hash", "bundle_hash",
                 "captured_at", "demo_scope",
@@ -865,6 +866,7 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
         eval_hashes = value["evaluated_frame_sources_sha256"]
         eval_rows = value["evaluated_rows"]
         eval_closes = value["evaluated_last_bar_close"]
+        eval_opens = value["evaluated_first_bar_open"]
         return value["verified"] is False \
             and value["kind"] == "fixture_or_unverified" \
             and value["label"] == "fixture_or_unverified" \
@@ -887,6 +889,11 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
             and all(type(c) is str
                     and _cap_timestamp_valid(c)
                     and c is not None for c in eval_closes) \
+            and type(eval_opens) is list \
+            and len(eval_opens) == len(eval_hashes) \
+            and all(type(o) is str
+                    and _cap_timestamp_valid(o)
+                    and o is not None for o in eval_opens) \
             and value["key_id"] is None \
             and value["manifest_hash"] is None \
             and value["verification_hash"] is None \
@@ -928,6 +935,52 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
             findings.append(
                 "provenance sources hashes do not match the "
                 "stated MTF sources")
+    if prov_verified:
+        # Capture window agreement: stated source start/end
+        # are second statements of the label's first opens /
+        # last closes (cap truncates the tail, so source end
+        # may run past the evaluated close, never before it;
+        # the head is never truncated). A source window
+        # dressed beside a verified label is a finding, not
+        # decoration -- start/end were nonempty-checked only.
+        _opens = prov.get("evaluated_first_bar_open")
+        _closes = prov.get("evaluated_last_bar_close")
+        _tf_min = {"M5": 5, "M15": 15, "H1": 60,
+                   "H4": 240, "D1": 1440}
+        if type(_opens) is list and len(_opens) == 5 \
+                and type(_closes) is list \
+                and len(_closes) == 5:
+            for _i, _tf in enumerate(
+                    ("M5", "M15", "H1", "H4", "D1")):
+                for _src in artifact.get("sources") or []:
+                    if not isinstance(_src, dict) \
+                            or _src.get("timeframe") != _tf:
+                        continue
+                    try:
+                        import pandas as _pd3
+                        _start = _pd3.Timestamp(
+                            _src.get("start"))
+                        _end = _pd3.Timestamp(
+                            _src.get("end"))
+                        if _start.tzinfo is None:
+                            _start = _start.tz_localize("UTC")
+                        if _end.tzinfo is None:
+                            _end = _end.tz_localize("UTC")
+                        _open = _pd3.Timestamp(_opens[_i])
+                        _close = _pd3.Timestamp(_closes[_i])
+                        if _start.tz_convert("UTC") != _open \
+                                or _end.tz_convert("UTC") \
+                                + _pd3.Timedelta(
+                                    minutes=_tf_min[_tf]) \
+                                < _close:
+                            findings.append(
+                                "source capture window "
+                                f"disagrees with provenance "
+                                f"label for {_tf}")
+                    except Exception:  # noqa: BLE001
+                        findings.append(
+                            "source capture window is not "
+                            f"a timestamp for {_tf}")
     # Cap/evaluated bounds, mirroring fresh_gate_live:
     # signed nonsense (cap before blocks close, evaluated
     # rows below graded+horizon) is not live-consistent,
@@ -1042,6 +1095,25 @@ def verify_remeasure_artifact(artifact: dict, frames=None,
         except Exception:  # noqa: BLE001
             findings.append(
                 "feature_span end is not a timestamp")
+    if prov_verified and isinstance(span, list) \
+            and len(span) == 2 and feature_rows:
+        _opens = prov.get("evaluated_first_bar_open") \
+            if type(prov) is dict else None
+        if type(_opens) is list and len(_opens) == 5:
+            try:
+                import pandas as _pd4
+                _span_start = _pd4.Timestamp(span[0])
+                if _span_start.tzinfo is None:
+                    _span_start = _span_start.tz_localize(
+                        "UTC")
+                if _span_start.tz_convert("UTC") \
+                        < _pd4.Timestamp(_opens[2]):
+                    findings.append(
+                        "feature_span start precedes "
+                        "evaluated H1 first bar open")
+            except Exception:  # noqa: BLE001
+                findings.append(
+                    "feature_span start is not a timestamp")
     frames_used = artifact.get("frames_used")
     frames_missing = artifact.get(
         "frames_missing_from_full_stack")

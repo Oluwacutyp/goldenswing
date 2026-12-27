@@ -199,22 +199,26 @@ def _evaluated_record(frames, cap) -> dict:
     order. Partial/empty stack records empty lists: a
     partial tape is never dressed as the full stack."""
     from .provenance import (
-        MTF_TFS, frame_last_closes, frame_sources)
+        MTF_TFS, frame_first_opens, frame_last_closes,
+        frame_sources)
     sources = frame_sources(frames)
     closes = frame_last_closes(frames)
-    if sources is None or closes is None:
+    opens = frame_first_opens(frames)
+    if sources is None or closes is None or opens is None:
         return {"cap_timestamp":
                     cap.isoformat() if cap is not None else None,
                 "evaluated_frame_sources_sha256": [],
                 "evaluated_rows": [],
-                "evaluated_last_bar_close": []}
+                "evaluated_last_bar_close": [],
+                "evaluated_first_bar_open": []}
     return {"cap_timestamp":
                 cap.isoformat() if cap is not None else None,
             "evaluated_frame_sources_sha256":
                 [s["sha256"] for s in sources],
             "evaluated_rows":
                 [int(len(frames[tf])) for tf in MTF_TFS],
-            "evaluated_last_bar_close": closes}
+            "evaluated_last_bar_close": closes,
+            "evaluated_first_bar_open": opens}
 
 
 def cap_frames(frames, now):
@@ -292,6 +296,9 @@ def _provenance_state(provenance, evaluated=None) -> dict:
                   "evaluated_last_bar_close": list(
                       ev.get("evaluated_last_bar_close")
                       or []),
+                  "evaluated_first_bar_open": list(
+                      ev.get("evaluated_first_bar_open")
+                      or []),
                   "key_id": None,
                   "manifest_hash": None,
                   "verification_hash": None,
@@ -324,6 +331,7 @@ def _provenance_verified_state(state) -> bool:
             "cap_timestamp",
             "evaluated_frame_sources_sha256",
             "evaluated_rows", "evaluated_last_bar_close",
+            "evaluated_first_bar_open",
             "key_id", "manifest_hash",
             "verification_hash", "bundle_hash",
             "captured_at", "demo_scope", "demo_bundle_hash",
@@ -341,6 +349,7 @@ def _provenance_verified_state(state) -> bool:
         "evaluated_frame_sources_sha256")
     eval_rows = state.get("evaluated_rows")
     eval_closes = state.get("evaluated_last_bar_close")
+    eval_opens = state.get("evaluated_first_bar_open")
     cap = state.get("cap_timestamp")
     kind = state.get("kind")
     binding = state.get("verification_hash") \
@@ -445,7 +454,58 @@ def _provenance_verified_state(state) -> bool:
         and abs(_sym_point
                 - 10.0 ** -state["symbol_digits"])
         <= 1e-6 * 10.0 ** -state["symbol_digits"])
-    return demo_ok and symbol_ok \
+    # Capture window recomputes: first bar open per TF is
+    # canonical and sits at or before its last close minus
+    # one TF bar, equality iff a single evaluated row --
+    # a first-open dressed after the last open, or a
+    # duplicate-only tape, refuses. No span>=rows cadence
+    # bound and no TF-alignment: DST-shifted broker opens
+    # make honest short tapes violate both. Gaps widen
+    # the span freely; that widening is what the window
+    # surfaces, consistency-only beside the hashes.
+    _tf_minutes = (5, 15, 60, 240, 1440)
+    window_ok = (
+        type(eval_opens) is list and len(eval_opens) == 5
+        and type(eval_closes) is list
+        and len(eval_closes) == 5
+        and type(eval_rows) is list and len(eval_rows) == 5
+        and all(type(r) is int for r in eval_rows)
+        and all(type(o) is str
+                and _cap_timestamp_valid(o)
+                and o is not None for o in eval_opens))
+    if window_ok:
+        try:
+            window_ok = all(
+                (pd.Timestamp(c) - pd.Timestamp(o)
+                 ).total_seconds() == m * 60
+                if r == 1 else
+                (pd.Timestamp(c) - pd.Timestamp(o)
+                 ).total_seconds() > m * 60
+                for o, c, r, m in zip(
+                    eval_opens, eval_closes, eval_rows,
+                    _tf_minutes))
+        except Exception:  # noqa: BLE001
+            window_ok = False
+    # Live capture recency recomputes from the label: mint
+    # bounds captured-close per TF, but the persisted
+    # checker never did -- a re-signed live label with
+    # capture years before its tape passed verified
+    # state. Same bound as mint, no new threshold. No
+    # cap>=captured invariant: historical-cap remeasure
+    # legitimately caps before a fresh capture.
+    if kind == "mt5_live" and window_ok and demo_ok:
+        try:
+            _captured_ts = pd.Timestamp(
+                state["captured_at"])
+            window_ok = all(
+                -m * 60 - 60 <= (_captured_ts
+                                 - pd.Timestamp(c)
+                                 ).total_seconds()
+                <= 96 * 3600
+                for c, m in zip(eval_closes, _tf_minutes))
+        except Exception:  # noqa: BLE001
+            window_ok = False
+    return demo_ok and symbol_ok and window_ok \
         and state.get("verified") is True \
         and kind in PROVENANCE_VERIFIED_KINDS \
         and state.get("label") == "verified" \
@@ -2731,7 +2791,8 @@ def _payload_clean(state) -> bool:
                        "cap_timestamp",
                        "evaluated_frame_sources_sha256",
                        "evaluated_rows",
-                       "evaluated_last_bar_close", "key_id",
+                       "evaluated_last_bar_close",
+                       "evaluated_first_bar_open", "key_id",
                        "manifest_hash", "verification_hash",
                        "bundle_hash", "captured_at",
                        "demo_scope", "demo_bundle_hash",
@@ -2834,7 +2895,8 @@ def _payload_clean(state) -> bool:
             if key == "evaluated_rows":
                 return len(value) == 5 and all(
                     type(v) is int and v > 0 for v in value)
-            if key == "evaluated_last_bar_close":
+            if key in ("evaluated_last_bar_close",
+                       "evaluated_first_bar_open"):
                 return len(value) == 5 and all(
                     type(v) is str
                     and _cap_timestamp_valid(v)
@@ -3229,6 +3291,7 @@ PROVENANCE_CHECK_FINDINGS = frozenset({
     "legacy_17key_no_demo_binding",
     "legacy_25key_no_account_environment",
     "legacy_26key_no_symbol_point",
+    "legacy_29key_no_tape_window",
     "legacy_partial_provenance_label",
     "provenance_not_verified_fixture",
     "fixture_block_not_canonical",
@@ -3245,11 +3308,12 @@ PROVENANCE_CHECK_FINDINGS = frozenset({
     "live_claim_gate_refused",
 })
 
-_PROVENANCE_29_KEYS = frozenset({
+_PROVENANCE_30_KEYS = frozenset({
     "verified", "kind", "label", "source_count",
     "sources_sha256", "frame_sources_sha256",
     "cap_timestamp", "evaluated_frame_sources_sha256",
-    "evaluated_rows", "evaluated_last_bar_close", "key_id",
+    "evaluated_rows", "evaluated_last_bar_close",
+    "evaluated_first_bar_open", "key_id",
     "manifest_hash", "verification_hash", "bundle_hash",
     "captured_at", "demo_scope", "demo_bundle_hash",
     "demo_captured_at", "demo_key_id", "demo_gap_seconds",
@@ -3258,12 +3322,15 @@ _PROVENANCE_29_KEYS = frozenset({
     "symbol_name", "symbol_digits", "symbol_point",
     "capture_authenticity_proven", "claim_scope",
     "attestation_hmac"})
-# Pre-symbol/point label: the 29-key block minus the
-# symbol fields. It names the account environment but
-# not the symbol or the friction point, so XAUUSD and
-# XAUUSDm tapes read exactly alike; it refuses here
+# Pre-tape-window label: the 30-key block minus the
+# first-bar opens. It names rows and last closes but not
+# where the tape starts, so a dense tape and a gappy one
+# spanning years read exactly alike; it refuses here
 # exactly as every consumer refuses it.
-_LEGACY_26_KEYS = _PROVENANCE_29_KEYS - {
+_LEGACY_29_KEYS = _PROVENANCE_30_KEYS - {
+    "evaluated_first_bar_open"}
+# Pre-symbol/point label: minus the symbol fields too.
+_LEGACY_26_KEYS = _LEGACY_29_KEYS - {
     "symbol_name", "symbol_digits", "symbol_point"}
 # Pre-export-environment label: minus account_environment
 # and the symbol fields too.
@@ -3288,16 +3355,19 @@ _ARTIFACT_ROOT_KEYS = frozenset({
 _CHECK_REMEDIES = {
     "legacy_17key_no_demo_binding":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "29key_provenance_never_relabel_legacy",
+        "30key_provenance_never_relabel_legacy",
     "legacy_25key_no_account_environment":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "29key_provenance_never_relabel_legacy",
+        "30key_provenance_never_relabel_legacy",
     "legacy_26key_no_symbol_point":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "29key_provenance_never_relabel_legacy",
+        "30key_provenance_never_relabel_legacy",
+    "legacy_29key_no_tape_window":
+        "re_run_pipeline_or_remeasure_to_mint_current_"
+        "30key_provenance_never_relabel_legacy",
     "legacy_partial_provenance_label":
         "re_run_pipeline_or_remeasure_to_mint_current_"
-        "29key_provenance_never_relabel_legacy",
+        "30key_provenance_never_relabel_legacy",
     "provenance_not_verified_fixture":
         "mint_fit_export_or_live_terminal_provenance_"
         "then_re_run_measurement_only_until_then",
@@ -3324,10 +3394,10 @@ def check_provenance_artifact(payload, key=None) -> dict:
 
     The standalone door the runbook lacked: given only the
     artifact JSON (no export, no re-evaluation, no minting),
-    name exactly what its provenance is -- current 29-key
+    name exactly what its provenance is -- current 30-key
     verified (state + payload-clean + attestation under the
     signing key generation), honest fixture/unverified,
-    legacy 17/25/26-key/partial label refused, or inconsistent --
+    legacy 17/25/26/29-key/partial label refused, or inconsistent --
     with closed findings and a remedy. Findings and echoed
     fields carry no artifact strings beyond closed
     vocabularies (kind/demo_scope/account_environment/
@@ -3494,8 +3564,19 @@ def check_provenance_artifact(payload, key=None) -> dict:
                        symbol_digits=symbol_digits,
                        symbol_point=symbol_point,
                        claimed_live=claimed_live)
-    if prov_keys != _PROVENANCE_29_KEYS:
-        if prov_keys < _PROVENANCE_29_KEYS \
+    if prov_keys == _LEGACY_29_KEYS:
+        findings.append("legacy_29key_no_tape_window")
+        if live_claim:
+            findings.append("live_claim_gate_refused")
+        return _result("legacy_29key_refused", kind=kind,
+                       key_id=key_id, demo_scope=demo_scope,
+                       account_environment=account_environment,
+                       symbol_name=symbol_name,
+                       symbol_digits=symbol_digits,
+                       symbol_point=symbol_point,
+                       claimed_live=claimed_live)
+    if prov_keys != _PROVENANCE_30_KEYS:
+        if prov_keys < _PROVENANCE_30_KEYS \
                 and prov.get("verified") is True:
             findings.append(
                 "legacy_partial_provenance_label")
@@ -3525,9 +3606,16 @@ def check_provenance_artifact(payload, key=None) -> dict:
             "evaluated_frame_sources_sha256")
         eval_rows = prov.get("evaluated_rows")
         eval_closes = prov.get("evaluated_last_bar_close")
+        eval_opens = prov.get("evaluated_first_bar_open")
         cap = prov.get("cap_timestamp")
         evaluated_ok = (
-            (eval_hashes == [] or (
+            type(eval_hashes) is list
+            and type(eval_rows) is list
+            and type(eval_closes) is list
+            and type(eval_opens) is list
+            and len(eval_hashes) == len(eval_rows)
+            == len(eval_closes) == len(eval_opens)
+            and (eval_hashes == [] or (
                 type(eval_hashes) is list
                 and len(eval_hashes) == 5
                 and len(set(eval_hashes)) == 5
@@ -3547,6 +3635,13 @@ def check_provenance_artifact(payload, key=None) -> dict:
                         and _cap_timestamp_valid(c)
                         and c is not None
                         for c in eval_closes)))
+            and (eval_opens == [] or (
+                type(eval_opens) is list
+                and len(eval_opens) == 5
+                and all(type(o) is str
+                        and _cap_timestamp_valid(o)
+                        and o is not None
+                        for o in eval_opens)))
             and (cap is None or (
                 type(cap) is str
                 and _cap_timestamp_valid(cap))))

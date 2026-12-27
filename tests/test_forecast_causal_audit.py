@@ -285,6 +285,8 @@ def _consistent_live():
             __import__("datetime").datetime.now(
                 __import__("datetime").timezone.utc
             ).isoformat()] * 5,
+        "evaluated_first_bar_open": [
+            "2020-01-01T00:00:00+00:00"] * 5,
         "key_id": __import__(
             "goldenswing.forecast.provenance",
             fromlist=["identity_key_id"]

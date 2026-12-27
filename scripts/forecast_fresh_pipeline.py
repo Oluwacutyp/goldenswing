@@ -23,7 +23,7 @@ parsed), matching the fit-bundle runbook and export
 verification. --out must be a new .json path outside the
 export directory; it is written even when zero fresh blocks
 evaluate (exit 3), so the inconclusive verdict is evidence,
-not a missing file. The --out artifact carries the producer's full 29-key
+not a missing file. The --out artifact carries the producer's full 30-key
 provenance block verbatim only when the original payload
 passes the exact key-set, payload-clean, verified-state
 and attestation checks and binds to the minted token;
@@ -33,7 +33,7 @@ never be read back as a verified one. The label is
 consistency naming, not capture authenticity.
 --check-provenance validates one persisted artifact
 standalone (no export, no evaluation, no minting): current
-29-key provenance verifies only with state + payload-clean
+30-key provenance verifies only with state + payload-clean
 + attestation under the signing key generation; legacy
 17-key/partial labels refuse by name (re-run, never
 relabel, no dual-accept -- a recomputing legacy attestation
@@ -495,7 +495,8 @@ _PROVENANCE_KEYS = {
     "verified", "kind", "label", "source_count",
     "sources_sha256", "frame_sources_sha256",
     "cap_timestamp", "evaluated_frame_sources_sha256",
-    "evaluated_rows", "evaluated_last_bar_close", "key_id",
+    "evaluated_rows", "evaluated_last_bar_close",
+    "evaluated_first_bar_open", "key_id",
     "manifest_hash", "verification_hash", "bundle_hash",
     "captured_at", "demo_scope", "demo_bundle_hash",
     "demo_captured_at", "demo_key_id", "demo_gap_seconds",
@@ -508,7 +509,7 @@ _PROVENANCE_KEYS = {
 
 
 def _unverified_provenance():
-    """Canonical zeroed 29-key fixture/unverified block."""
+    """Canonical zeroed 30-key fixture/unverified block."""
     return {
         "verified": False,
         "kind": "fixture_or_unverified",
@@ -520,6 +521,7 @@ def _unverified_provenance():
         "evaluated_frame_sources_sha256": [],
         "evaluated_rows": [],
         "evaluated_last_bar_close": [],
+        "evaluated_first_bar_open": [],
         "key_id": None,
         "manifest_hash": None,
         "verification_hash": None,
@@ -646,7 +648,8 @@ def _producer_consistent(result, evaluated) -> bool:
                     "cap_timestamp",
                     "evaluated_frame_sources_sha256",
                     "evaluated_rows",
-                    "evaluated_last_bar_close")):
+                    "evaluated_last_bar_close",
+                    "evaluated_first_bar_open")):
             return False
     variants = result.get("variants")
     if type(variants) is not dict \
@@ -737,7 +740,7 @@ def _verified_payload(result, provenance,
                       evaluated=None):
     """Verbatim copy of the signed producer payload, or None.
 
-    Full 29-key provenance is emitted only when the original
+    Full 30-key provenance is emitted only when the original
     payload passes every check the consumer gate applies:
     exact root/provenance key-sets, _payload_clean,
     _provenance_verified_state and verify_payload_attestation
@@ -1031,7 +1034,7 @@ def _check_provenance_file(path: Path) -> int:
     (a second stated value beside the judged one is the
     respelled-twin forgery in file form), as do symlinked,
     oversize (>1MB, the producer bound) or non-UTF-8 files.
-    Exit 0 = current 29-key provenance verified under the
+    Exit 0 = current 30-key provenance verified under the
     signing key generation; 3 = not verified (legacy
     17-key/partial, fixture, attestation absent/rotated/
     mismatched, live claim the gate refuses); 2 = usage /
@@ -1309,7 +1312,11 @@ def main(argv: list[str] | None = None) -> int:
           f"{label.get('account_environment')} "
           f"symbol={label.get('symbol_name')} "
           f"symbol_digits={label.get('symbol_digits')} "
-          f"symbol_point={label.get('symbol_point')}")
+          f"symbol_point={label.get('symbol_point')} "
+          f"tape_first_bar_open="
+          f"{label.get('evaluated_first_bar_open')} "
+          f"tape_last_bar_close="
+          f"{label.get('evaluated_last_bar_close')}")
     if args.out:
         if os.path.lexists(args.out) or _out_refused(
                 args.out, args.export,

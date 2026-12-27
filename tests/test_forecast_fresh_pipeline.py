@@ -133,7 +133,9 @@ def test_honest_pass_selects_first_predeclared_variant():
             "evaluated_frame_sources_sha256":
                 VERIFIED_PROVENANCE.frame_source_hashes,
             "evaluated_rows": [10000, 5000, 1000, 300, 100],
-            "evaluated_last_bar_close": [_now] * 5})
+            "evaluated_last_bar_close": [_now] * 5,
+            "evaluated_first_bar_open":
+                ["2020-01-01T00:00:00+00:00"] * 5})
     assert out["live_allowed"] is True
     assert out["live_variant"] == VARIANTS[0]["name"]
     assert out["fresh_start"] == str(FRESH_START)
@@ -235,7 +237,9 @@ def test_vote_blocked_until_fresh_gate_passes():
             "evaluated_rows": [10000, 5000, 1000, 300, 100],
             "evaluated_last_bar_close": [
                 _dt.datetime.now(
-                    _dt.timezone.utc).isoformat()] * 5})
+                    _dt.timezone.utc).isoformat()] * 5,
+            "evaluated_first_bar_open":
+                ["2020-01-01T00:00:00+00:00"] * 5})
     assert honest["live_allowed"] is True
     b = forecast_block(ranks=hot, direction=1, horizon=24,
                        fresh=True, book_view=_trusted_book(),

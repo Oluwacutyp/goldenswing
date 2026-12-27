@@ -99,7 +99,9 @@ def _export_payload(monkeypatch, symbol, digits, point):
         "evaluated_frame_sources_sha256":
             token.frame_source_hashes,
         "evaluated_rows": [10000, 5000, 1000, 300, 100],
-        "evaluated_last_bar_close": [now] * 5}
+        "evaluated_last_bar_close": [now] * 5,
+        "evaluated_first_bar_open":
+            ["2020-01-01T00:00:00+00:00"] * 5}
     times = pd.date_range("2026-11-01", periods=100,
                           freq="h", tz="UTC")
     payload = _evaluate_fresh_core(
@@ -119,7 +121,7 @@ def test_export_symbol_bound_and_checked(
     payload = _export_payload(
         monkeypatch, symbol, digits, point)
     prov = payload["provenance"]
-    assert len(prov) == 29
+    assert len(prov) == 30
     assert prov["symbol_name"] == symbol
     assert prov["symbol_digits"] == digits
     assert prov["symbol_point"] == point
@@ -155,7 +157,8 @@ def test_legacy_26key_refused_even_resigned(monkeypatch):
                               0.001)
     legacy = copy.deepcopy(payload)
     for key in ("symbol_name", "symbol_digits",
-                "symbol_point"):
+                "symbol_point",
+                "evaluated_first_bar_open"):
         del legacy["provenance"][key]
     assert len(legacy["provenance"]) == 26
     legacy["provenance"]["attestation_hmac"] = \
@@ -167,7 +170,7 @@ def test_legacy_26key_refused_even_resigned(monkeypatch):
     assert verdict["verified"] is False
     assert verdict["findings"] == [
         "legacy_26key_no_symbol_point"]
-    assert "29key" in verdict["remedy"]
+    assert "30key" in verdict["remedy"]
     assert "never_relabel" in verdict["remedy"]
     assert verdict["symbol_name"] is None
 
@@ -228,7 +231,7 @@ def test_live_symbol_point_mints_and_legacy_refuses(
     assert token.symbol == {"name": "XAUUSD", "digits": 2,
                             "point": 0.01}
     state = token.state()
-    assert len(state) == 29
+    assert len(state) == 30
     assert state["symbol_name"] == "XAUUSD"
     assert state["symbol_point"] == 0.01
     # Symbol-only legacy verdict, swapped pairing, 10x
@@ -280,7 +283,7 @@ def test_live_friction_prices_bound_point(monkeypatch):
 
 def test_fixture_null_dressed_refuses():
     zeroed = _provenance_state(None)
-    assert len(zeroed) == 29
+    assert len(zeroed) == 30
     assert zeroed["symbol_name"] is None
     assert zeroed["symbol_digits"] is None
     assert zeroed["symbol_point"] is None
@@ -337,7 +340,7 @@ def test_summaries_and_docs_name_symbol_point():
     docs = (ROOT / "docs"
             / "FORECAST_FIT_BUNDLE_RUNBOOK.md").read_text()
     assert "symbol_point" in docs
-    assert "29-key" in docs
+    assert "30-key" in docs
     terminal = (ROOT / "docs"
                 / "TERMINAL_SNAPSHOT_RUNBOOK.md").read_text()
     assert "symbol_point_unbound" in terminal

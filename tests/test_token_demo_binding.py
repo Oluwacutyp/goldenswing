@@ -107,13 +107,15 @@ def _state(token=None):
             "evaluated_frame_sources_sha256":
                 token.frame_source_hashes,
             "evaluated_rows": [10000, 5000, 1000, 300, 100],
-            "evaluated_last_bar_close": [now] * 5})
+            "evaluated_last_bar_close": [now] * 5,
+        "evaluated_first_bar_open":
+            ["2020-01-01T00:00:00+00:00"] * 5})
 
 
 def test_live_token_state_binds_exact_demo():
     token = _token()
     state = _state(token)
-    assert len(state) == 29
+    assert len(state) == 30
     assert state["captured_at"] == CAPTURED.isoformat()
     assert state["demo_scope"] == \
         "demo_bundle_reverified_bound"
@@ -205,7 +207,8 @@ def test_demo_mutants_and_legacy_refuse_verified_state():
         "demo_gap_seconds", "demo_max_gap_seconds",
         "demo_identity_change_declared",
         "account_environment", "symbol_name",
-        "symbol_digits", "symbol_point")}
+        "symbol_digits", "symbol_point",
+            "evaluated_first_bar_open")}
     assert len(legacy) == 17
     assert _provenance_verified_state(legacy) is False
     # Payload-clean: invented scope/declared/hash strings
@@ -221,7 +224,7 @@ def test_demo_mutants_and_legacy_refuse_verified_state():
 
 def test_export_and_fixture_carry_no_demo():
     zeroed = _provenance_state(None)
-    assert len(zeroed) == 29
+    assert len(zeroed) == 30
     assert zeroed["demo_scope"] is None
     assert zeroed["demo_bundle_hash"] is None
     assert zeroed["demo_identity_change_declared"] == []
@@ -248,7 +251,7 @@ def test_script_token_binds_demo_fields():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     token = _token()
-    assert len(module._unverified_provenance()) == 29
+    assert len(module._unverified_provenance()) == 30
     assert module._token_binds(token, token.state()) is True
     # Transplanted demo beside the same token refuses.
     transplanted = {**token.state(),
