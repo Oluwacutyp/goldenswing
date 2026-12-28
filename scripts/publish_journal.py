@@ -20010,7 +20010,247 @@ def anchor_record_seq_check(pre, post, status,
                 _rec_current_writes60())):
             _coh60(_tk60, _st60)
     _finalize59()
+
+    # Witness61: coherence covered two
+    # hundred thirty relations only.
+    # Candidates assessed: seen
+    # magnitude beyond cap, bloom
+    # estimate range, attested vs
+    # weakened beyond stamp, and
+    # receipt stamp magnitude vs seq
+    # built; witness current/behind
+    # tail dichotomy originated to
+    # complete the tail cells.
+    # Fabricated-distinct hashes,
+    # name-hash None order under
+    # clock skew, crafted-legacy
+    # current ck0 and prefix-junk
+    # domain strings stay accepted
+    # named residuals (domain exact
+    # set already judged per-field).
+    # Name eight coherence trusts on
+    # every return. Raw producer
+    # values are inputs; fallback
+    # never manufactures coherence
+    # from junk/absent; incoherent
+    # named; evil-eq never crashes.
+    # Junk knobs/blocked (incl.
+    # falsy) void all eight. Display
+    # only; gates/refusal order
+    # unchanged.
+    def _finalize61():
+        def _coh61(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int61(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha61(_v):
+            return type(_v) is str and len(
+                _v) == 64 and all(
+                _c in "0123456789abcdef"
+                for _c in _v)
+        _wit61 = _raw("append_witness")
+        _CUR61 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        def _wit_tail61(_vals):
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            _tail = _raw(
+                "append_witness_checkpoint_tail")
+            if not _has(
+                    "append_witness",
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_"
+                    "tail") \
+                    or type(_wit61) is not str \
+                    or _wit61 not in \
+                    _APPEND_VALUES \
+                    or not _int61(_ck) \
+                    or not (_tail is None
+                            or _sha61(_tail)):
+                return None
+            if _wit61 not in _vals:
+                return True
+            # Checkpoint pair retained
+            # together in current/behind
+            # cells too (crafted-legacy
+            # current ck0 keeps no tail).
+            return bool(
+                (_ck > 0) == (_tail is not None))
+        def _rec_stamp61(_vals):
+            _rec = _raw("append_receipt")
+            _stamp = _raw("append_receipt_at_seq")
+            _seq = _raw("seq")
+            if not _has(
+                    "append_witness",
+                    "append_receipt",
+                    "append_receipt_at_seq",
+                    "seq") \
+                    or type(_wit61) is not str \
+                    or _wit61 not in \
+                    _APPEND_VALUES \
+                    or type(_rec) is not str \
+                    or _rec not in \
+                    _RECEIPT_VALUES \
+                    or not _int61(_seq) \
+                    or not (_stamp is None
+                            or _int61(_stamp)):
+                return None
+            if _rec not in _vals:
+                return True
+            # Receipt stamp is owed only
+            # when producer knows it, and
+            # never from the future in
+            # current/behind/migration
+            # cells (blocked judged in
+            # witness60).
+            return bool(
+                _stamp is None or _stamp <= _seq)
+        def _seen_cap61():
+            _seen = _raw("seen_txids")
+            _names = _raw("seen_name_hashes")
+            if not _has(
+                    "append_witness",
+                    "seen_txids",
+                    "seen_name_hashes") \
+                    or type(_wit61) is not str \
+                    or _wit61 not in \
+                    _APPEND_VALUES \
+                    or type(_seen) is not list \
+                    or type(_names) is not list:
+                return None
+            # Producer caps seen at the
+            # hard cap; magnitude beyond
+            # it is not producer shape.
+            return bool(
+                len(_seen) <= _SEEN_HARD_CAP
+                and len(_names) <= _SEEN_HARD_CAP)
+        def _bloom_range61():
+            _est = _raw("pruned_bloom_fp_estimate")
+            _segs = _raw("pruned_segments")
+            if not _has(
+                    "append_witness",
+                    "pruned_bloom_fp_estimate",
+                    "pruned_segments") \
+                    or type(_wit61) is not str \
+                    or _wit61 not in \
+                    _APPEND_VALUES \
+                    or type(_segs) is not list \
+                    or not (_est is None
+                            or type(_est) is float
+                            or type(_est) is int):
+                return None
+            # Estimate is a probability
+            # over bloom-only segments:
+            # absent with no segments,
+            # else within [0, 1].
+            if not _segs:
+                return bool(_est is None)
+            return bool(
+                _est is None
+                or 0 <= _est <= 1)
+        def _attest61():
+            _att = _raw(
+                "ancestor_placement_"
+                "attestation")
+            _stamp = _raw(
+                "ancestor_placement_at_seq")
+            _weak = _raw(
+                "ancestor_placement_"
+                "weakened_at_seq")
+            _seq = _raw("seq")
+            if not _has(
+                    "append_witness",
+                    "ancestor_placement_"
+                    "attestation",
+                    "ancestor_placement_at_seq",
+                    "ancestor_placement_"
+                    "weakened_at_seq",
+                    "seq") \
+                    or type(_wit61) is not str \
+                    or _wit61 not in \
+                    _APPEND_VALUES \
+                    or type(_att) is not str \
+                    or not _int61(_seq) \
+                    or not (_stamp is None
+                            or _int61(_stamp)) \
+                    or not (_weak is None
+                            or _int61(_weak)):
+                return None
+            if _att not in (
+                    "serial_unavailable_"
+                    "attested_only_not_restore_"
+                    "domain_proof",
+                    "operator_attested_labels_"
+                    "not_restore_domain_proof"):
+                return True
+            # Earned attestation requires
+            # a placement stamp at or
+            # before seq, not weakened
+            # at or after that stamp.
+            return bool(
+                _int61(_stamp)
+                and _stamp <= _seq
+                and (_weak is None
+                     or _weak < _stamp))
+        for _tk61, _st61 in zip((
+                "witness_current_tail_"
+                "conjunction_coherence_trust",
+                "witness_behind_tail_"
+                "conjunction_coherence_trust",
+                "receipt_current_stamp_bound_"
+                "conjunction_coherence_trust",
+                "receipt_behind_stamp_bound_"
+                "conjunction_coherence_trust",
+                "receipt_migration_stamp_bound_"
+                "conjunction_coherence_trust",
+                "seen_magnitude_cap_"
+                "conjunction_coherence_trust",
+                "bloom_estimate_range_"
+                "conjunction_coherence_trust",
+                "attestation_weakened_order_"
+                "conjunction_coherence_trust"), (
+                _wit_tail61(_CUR61),
+                _wit_tail61(
+                    ("configured_behind_"
+                     "heal_owed",)),
+                _rec_stamp61(_CUR61),
+                _rec_stamp61(
+                    ("configured_behind_"
+                     "heal_owed",)),
+                _rec_stamp61(
+                    ("configured_migration_"
+                     "unverified",)),
+                _seen_cap61(),
+                _bloom_range61(),
+                _attest61())):
+            _coh61(_tk61, _st61)
     _finalize60()
+    _finalize61()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
