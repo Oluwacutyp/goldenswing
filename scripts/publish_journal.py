@@ -212,6 +212,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 from itertools import permutations
 import stat as _stat
@@ -1958,6 +1959,144 @@ def journal_blocks(directory, names=None, key=None,
             "(recover_publish), refusing half-published "
             "state")
 
+
+# --- anchor_mode surfacing (caller alarm contract) ---
+# anchor_mode is the alarm channel for migration /
+# genesis / override / opt-out honesty. A caller that
+# discards it silently launders those names, so every
+# production caller surfaces through anchor_alarms() /
+# surface_anchor() and readers through anchor_status().
+_ALARM_TOKENS = (
+    "migration_unverified",
+    "genesis_unverified",
+    "allow_rollback_env_armed",
+    "external_optout",
+    "in_dir_only",
+    "fork_unverified",
+    "heal_forward",
+    "override",
+    "unchecked_reader_skip",
+    "unanchored",
+    "external_default_unavailable",
+    "shared_parent",
+    "shared_ancestor",
+    "group_writable_parent",
+    "anchor_writable_by_others",
+    "unauthenticated",
+)
+
+
+def anchor_alarms(mode) -> list:
+    """Alarm tokens present in an anchor_mode string.
+    Missing/junk mode is itself an alarm: a discarded
+    or fabricated mode must never read as clean."""
+    if type(mode) is not str or not mode.strip():
+        return ["anchor_mode_missing"]
+    alarms = [t for t in _ALARM_TOKENS if t in mode]
+    known = ("anchored", "genesis", "migration",
+             "optout", "in_dir_only", "override",
+             "heal_forward", "fork_unverified",
+             "unavailable", "shared", "unauthenticated",
+             "group_writable", "writable_by_others",
+             "unanchored", "unchecked_reader_skip")
+    if not any(t in mode for t in known):
+        alarms.append("anchor_mode_unknown")
+    return alarms
+
+
+def surface_anchor(mode, where="publish", stream=None):
+    """Write ANCHOR-ALARM lines for alarm tokens to
+    stderr (or stream); returns the alarm list. Clean
+    anchored modes stay silent; unauthenticated_no_key
+    alone is named in the mode, not an alarm here."""
+    alarms = anchor_alarms(mode)
+    out = stream if stream is not None else sys.stderr
+    for token in alarms:
+        try:
+            print(f"ANCHOR-ALARM {where}: {token} "
+                  f"(anchor_mode={mode!r}); migration/"
+                  "genesis/override honesty -- not proven "
+                  "anchored history", file=out)
+        except OSError:
+            pass  # alarm channel full: never brick work
+    return alarms
+
+
+def surface_recover(result, where="recover",
+                    stream=None):
+    """Surface recover auth/freshness/state honesty
+    (stale/future override, unfresh/unbound legacy,
+    unauthenticated) plus anchor alarms. Returns all
+    alarm tokens; non-raising on a full stream."""
+    if type(result) is not dict:
+        return surface_anchor(None, where=where,
+                              stream=stream)
+    alarms = surface_anchor(
+        result.get("anchor_mode"), where=where,
+        stream=stream)
+    for field in ("auth_mode", "freshness_mode",
+                  "state_auth"):
+        val = result.get(field)
+        if type(val) is str and any(
+                t in val for t in (
+                    "override", "legacy",
+                    "unauthenticated", "unfresh")):
+            alarms.append(f"{field}:{val}")
+            out = stream if stream is not None \
+                else sys.stderr
+            try:
+                print(f"ANCHOR-ALARM {where}: "
+                      f"{field}={val!r}", file=out)
+            except OSError:
+                pass
+    return alarms
+
+
+def anchor_status(directory, key=None,
+                  allow_unauthenticated=None,
+                  allow_unbound=None,
+                  allow_rollback=None,
+                  anchor_path=None) -> dict:
+    """Read-only anchor check for readers: returns
+    {anchor_mode, alarms, blocked}. Creates nothing;
+    a present journal or rollback refusal is blocked
+    naming recovery owed, never silently clean."""
+    try:
+        directory = _check_dir(directory)
+        doc = _load_journal(directory, _skip_auth=True)
+        if doc is not None:
+            blocked = journal_blocks(
+                directory, key=key,
+                allow_unauthenticated=allow_unauthenticated,
+                allow_unbound=allow_unbound,
+                allow_rollback=allow_rollback,
+                anchor_path=anchor_path)
+            return {"anchor_mode": None,
+                    "alarms": ["journal_present"],
+                    "blocked": blocked or
+                    "publish journal present; recovery owed"}
+        derived = _journal_key(key)[0]
+        st = _load_state(directory, derived, None,
+                         allow_unauthenticated,
+                         allow_unbound)
+        anchors = _load_anchors(
+            directory, derived, None,
+            allow_unauthenticated, anchor_path)
+        mode = _check_anchor(
+            directory, st, anchors, allow_rollback,
+            allow_unbound, None, anchor_path)
+    except PublishRefused as exc:
+        return {"anchor_mode": None,
+                "alarms": ["anchor_refused"],
+                "blocked": str(exc)}
+    except OSError as exc:
+        return {"anchor_mode": None,
+                "alarms": ["anchor_unreadable"],
+                "blocked": f"anchor status unreadable: "
+                           f"{exc}"}
+    return {"anchor_mode": mode,
+            "alarms": anchor_alarms(mode),
+            "blocked": None}
 
 def _acquire_lock(directory: Path):
     """Hold BOTH locks: flock on the directory fd and

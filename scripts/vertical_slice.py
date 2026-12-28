@@ -82,9 +82,17 @@ def _stamp_bundle(out_dir) -> str | None:
     if out_dir.is_symlink() or not out_dir.is_dir():
         return f"bundle dir missing/aliased: {out_dir}"
     try:
-        _journal.recover_publish(out_dir)
+        _rec = _journal.recover_publish(out_dir)
     except _journal.PublishRefused as exc:
         return f"bundle publish recovery refused: {exc}"
+    _rec_alarms = _journal.surface_recover(
+        _rec, where="bundle-recover")
+    _pre = _journal.anchor_status(out_dir)
+    if _pre.get("blocked"):
+        return ("bundle anchor blocked after recovery: "
+                + str(_pre["blocked"]))
+    _journal.surface_anchor(
+        _pre.get("anchor_mode"), where="bundle-pre")
     line = _reg_basis.basis_line(
         "vertical_slice.py", label="bundle_outcomes")
     comment = f"<!-- {line} -->"
@@ -262,6 +270,10 @@ def _stamp_bundle(out_dir) -> str | None:
          "bundle_json_scope": (
              "geometry/thesis only, no outcome "
              "rows; unstamped by design"),
+         "publish_anchor_pre": {
+             "anchor_mode": _pre.get("anchor_mode"),
+             "alarms": _pre.get("alarms"),
+             "blocked": _pre.get("blocked")},
          "manifest_sha256": manifest},
         indent=2, sort_keys=True, allow_nan=False) + "\n"))
 
@@ -273,12 +285,38 @@ def _stamp_bundle(out_dir) -> str | None:
     # never left as a half-stamped mix.
     writes.sort(key=lambda w: w[0].name == "row_basis.json")
     try:
-        _journal.publish_files(
+        _txid = _journal.publish_files(
             out_dir,
             [(target.name, text.encode("utf-8"))
              for target, text in writes])
     except _journal.PublishRefused as exc:
         return f"bundle stamp publish refused: {exc}"
+    _pub_alarms = _journal.surface_anchor(
+        getattr(_txid, "anchor_mode", None),
+        where="bundle-publish")
+    try:
+        _side = _json.loads(
+            (out_dir / "row_basis.json").read_text(
+                encoding="utf-8"))
+        _side["publish_anchor_post"] = {
+            "recover_anchor_mode":
+                _rec.get("anchor_mode"),
+            "publish_anchor_mode": getattr(
+                _txid, "anchor_mode", None),
+            "alarms": sorted(set(
+                _rec_alarms + _pub_alarms))}
+        _post_txid = _journal.publish_files(
+            out_dir, [("row_basis.json", _json.dumps(
+                _side, indent=2, sort_keys=True,
+                allow_nan=False).encode("utf-8")
+            + b"\n")])
+    except (_journal.PublishRefused, OSError,
+            ValueError) as exc:
+        return ("bundle stamped but anchor post-bind "
+                f"refused: {exc}")
+    _journal.surface_anchor(
+        getattr(_post_txid, "anchor_mode", None),
+        where="bundle-postbind")
     return None
 
 def _validate_stamped_bundle(out_dir) -> str | None:
@@ -296,9 +334,19 @@ def _validate_stamped_bundle(out_dir) -> str | None:
         "vertical_slice.py", label="bundle_outcomes")
     if out_dir.is_symlink() or not out_dir.is_dir():
         return f"stamped bundle dir aliased: {out_dir}"
-    _blocked = _journal.journal_blocks(out_dir)
+    _blocked = _journal.journal_blocks(
+        out_dir, allow_rollback=False,
+        allow_unbound=False)
     if _blocked is not None:
         return f"stamped bundle {_blocked}"
+    _status = _journal.anchor_status(
+        out_dir, allow_rollback=False,
+        allow_unbound=False)
+    if _status.get("blocked"):
+        return ("stamped bundle anchor blocked: "
+                + str(_status["blocked"]))
+    _journal.surface_anchor(
+        _status.get("anchor_mode"), where="bundle-read")
 
     def _no_dupes(pairs):
         doc = {}
@@ -331,11 +379,51 @@ def _validate_stamped_bundle(out_dir) -> str | None:
             "chart_pages_row_basis_applies",
             "chart_pages_scope",
             "bundle_json_row_basis_applies",
+            "bundle_json_scope", "manifest_sha256",
+            "publish_anchor_pre",
+            "publish_anchor_post"} and \
+            set(sidecar) != {
+            "schema", "row_basis", "basis_line",
+            "chart_pages_row_basis_applies",
+            "chart_pages_scope",
+            "bundle_json_row_basis_applies",
             "bundle_json_scope", "manifest_sha256"} or \
             sidecar.get("schema") != \
             "vertical-bundle-basis/1" or \
             sidecar.get("basis_line") != line:
         return "stamped bundle sidecar schema junk"
+    _pre = sidecar.get("publish_anchor_pre")
+    if _pre is None:
+        _journal.surface_anchor(
+            None, where="bundle-sidecar-pre-legacy")
+    elif type(_pre) is not dict or set(_pre) != {
+            "anchor_mode", "alarms", "blocked"} or \
+            _pre.get("blocked") is not None or \
+            _pre.get("alarms") != _journal.anchor_alarms(
+                _pre.get("anchor_mode")):
+        return "stamped bundle publish_anchor_pre junk"
+    else:
+        _journal.surface_anchor(
+            _pre.get("anchor_mode"),
+            where="bundle-sidecar-pre")
+    _post = sidecar.get("publish_anchor_post")
+    if _post is None:
+        _journal.surface_anchor(
+            None, where="bundle-sidecar-post-legacy")
+    elif type(_post) is not dict or set(_post) != {
+            "recover_anchor_mode",
+            "publish_anchor_mode", "alarms"} or \
+            type(_post.get("alarms")) is not list or \
+            not (set(_journal.anchor_alarms(
+                _post.get("recover_anchor_mode"))) |
+                set(_journal.anchor_alarms(
+                    _post.get("publish_anchor_mode")))) \
+            <= set(_post["alarms"]):
+        return "stamped bundle publish_anchor_post junk"
+    else:
+        _journal.surface_anchor(
+            _post.get("publish_anchor_mode"),
+            where="bundle-sidecar-post")
     fields = _reg_basis.registry_fields("vertical_slice.py")
     if doc.get("row_basis") != fields or \
             sidecar.get("row_basis") != fields:

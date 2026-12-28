@@ -55,7 +55,7 @@ _journal = _ilu_reg.module_from_spec(_spec_journal)
 _spec_journal.loader.exec_module(_journal)
 
 
-def publish_context_maps(out_path, all_maps) -> None:
+def publish_context_maps(out_path, all_maps) -> dict:
     """Validate serialized bytes, crash-journaled publish
     (recover any crashed prior publish first), re-read
     through the reader; a failed re-read restores the
@@ -68,12 +68,25 @@ def publish_context_maps(out_path, all_maps) -> None:
         raise ValueError(refusal)
     text = json.dumps(all_maps, indent=1, allow_nan=False)
     _validate_context_maps(json.loads(text))
-    _journal.recover_publish(out_path.parent)
+    try:
+        _rec = _journal.recover_publish(out_path.parent)
+    except _journal.PublishRefused as exc:
+        raise ValueError(
+            f"context map recovery refused: {exc}") from exc
+    _rec_alarms = _journal.surface_recover(
+        _rec, where="context-recover")
     prior = out_path.read_bytes() \
         if out_path.is_file() else None
-    _journal.publish_files(
-        out_path.parent,
-        [(out_path.name, text.encode("utf-8"))])
+    try:
+        _txid = _journal.publish_files(
+            out_path.parent,
+            [(out_path.name, text.encode("utf-8"))])
+    except _journal.PublishRefused as exc:
+        raise ValueError(
+            f"context map publish refused: {exc}") from exc
+    _alarms = _journal.surface_anchor(
+        getattr(_txid, "anchor_mode", None),
+        where="context-publish")
     try:
         load_context_maps(out_path)
     except (ValueError, OSError) as exc:
@@ -82,10 +95,26 @@ def publish_context_maps(out_path, all_maps) -> None:
         if prior is None:
             out_path.unlink(missing_ok=True)
         else:
-            _journal.publish_files(
-                out_path.parent, [(out_path.name, prior)])
+            try:
+                _rtxid = _journal.publish_files(
+                    out_path.parent,
+                    [(out_path.name, prior)])
+            except _journal.PublishRefused as rexc:
+                raise ValueError(
+                    f"context map re-read refused: {exc}; "
+                    f"restore of prior map also refused: "
+                    f"{rexc}") from rexc
+            _journal.surface_anchor(
+                getattr(_rtxid, "anchor_mode", None),
+                where="context-restore")
         raise ValueError(
             f"context map re-read refused: {exc}") from exc
+    return {"anchor_mode": getattr(
+                _txid, "anchor_mode", None),
+            "recover_anchor_mode":
+                _rec.get("anchor_mode"),
+            "alarms": sorted(set(
+                _rec_alarms + _alarms))}
 
 def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
@@ -411,10 +440,23 @@ def load_context_maps(path) -> dict:
             f"context map path junk: {type(path).__name__}")
     path = Path(path)
     _blocked = _journal.journal_blocks(
-        path.parent, names=[path.name]) \
+        path.parent, names=[path.name],
+        allow_rollback=False, allow_unbound=False) \
         if path.parent.is_dir() else None
     if _blocked is not None:
         raise ValueError(f"context map {_blocked}")
+    _status = _journal.anchor_status(
+        path.parent, allow_rollback=False,
+        allow_unbound=False) \
+        if path.parent.is_dir() else None
+    if _status is not None:
+        if _status.get("blocked"):
+            raise ValueError(
+                "context map anchor blocked: "
+                + str(_status["blocked"]))
+        _journal.surface_anchor(
+            _status.get("anchor_mode"),
+            where="context-read")
     refusal = _out_refusal(path)
     if refusal is not None or not path.is_file():
         raise ValueError(
@@ -586,7 +628,10 @@ def main(argv: list[str] | None = None) -> int:
     # Loader contract: validate, crash-journaled
     # publish, re-read through the in-tree reader.
     try:
-        publish_context_maps(out_path, all_maps)
+        _pub = publish_context_maps(out_path, all_maps)
+        print(f"publish anchor_mode="
+              f"{_pub.get('anchor_mode')} alarms="
+              f"{_pub.get('alarms')}")
     except (ValueError, KeyError, AttributeError) as exc:
         print(f"context map basis refused: {exc}",
               file=sys.stderr)
