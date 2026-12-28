@@ -15158,9 +15158,485 @@ def anchor_record_seq_check(pre, post, status,
                         "append_witness_blocked")))
         _coh43("alarms_witness_value_"
                "coherence_trust", _aw43_state)
+
+    # Witness44: coherence covered ninety-
+    # four relations only; head vs name
+    # hashes, segment
+    # heads/commit distinctness, checkpoint
+    # exact vs log/tail, behind/genesis
+    # receipt writes vs log, legacy bound
+    # magnitude vs checkpoint/log/witness,
+    # generation and epoch-anchor hash
+    # distinctness, and alarm duplicate
+    # multiplicity were per-field only.
+    # Name eight coherence trusts on every
+    # return. Raw status producer values are
+    # inputs; fallback never manufactures
+    # coherence from junk/absent; incoherent
+    # named; evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void all
+    # eight. Display only; gates/refusal
+    # order unchanged.
+    def _finalize44():
+        def _coh44(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        def _hash_sets():
+            # (seen, names, seg_heads, commits,
+            # entries, seg_names, ok)
+            _seen = _raw("seen_txids")
+            _names = _raw("seen_name_hashes")
+            _segs = _raw("pruned_segments")
+            if type(_seen) is not list or not all(
+                    _sha(_x) for _x in _seen) \
+                    or type(_names) is not list \
+                    or type(_segs) is not list:
+                return None
+            try:
+                _name_set = set()
+                for _n in _names:
+                    if _n is None:
+                        continue
+                    if type(_n) is not list or \
+                            not all(_sha(_x)
+                                    for _x in _n):
+                        return None
+                    _name_set |= set(_n)
+                _heads = []
+                _heads_list = []
+                _seg_heads = []
+                _commits = []
+                _entries = []
+                _seg_names = set()
+                for _s in _segs:
+                    if type(_s) is not dict:
+                        return None
+                    _h = _s.get("heads")
+                    if _h is not None:
+                        if type(_h) is not list or \
+                                not all(_sha(_x)
+                                        for _x in _h):
+                            return None
+                        _heads += _h
+                        _heads_list += _h
+                    if _sha(_s.get("head")):
+                        _heads.append(_s["head"])
+                        _seg_heads.append(_s["head"])
+                    elif _s.get("head") is not None:
+                        return None
+                    if not _sha(_s.get("commit")):
+                        return None
+                    _commits.append(_s["commit"])
+                    _e = _s.get("entries")
+                    if _e is not None:
+                        if type(_e) is not list:
+                            return None
+                        for _x in _e:
+                            if type(_x) is not dict \
+                                    or not _sha(_x.get(
+                                        "txid_sha256")):
+                                return None
+                            _entries.append(
+                                _x["txid_sha256"])
+                            _xn = _x.get("name_hashes")
+                            if _xn is not None:
+                                if type(_xn) is not list \
+                                        or not all(
+                                            _sha(_y)
+                                            for _y in _xn):
+                                    return None
+                                _seg_names |= set(_xn)
+                    _u = _s.get("name_hashes")
+                    if _u is not None:
+                        if type(_u) is not list or \
+                                not all(_sha(_x)
+                                        for _x in _u):
+                            return None
+                        _seg_names |= set(_u)
+                return (set(_seen), _name_set,
+                        _heads, _commits,
+                        set(_entries), _seg_names,
+                        _segs, _heads_list,
+                        _seg_heads)
+            except Exception:
+                return None
+        _seq44 = _raw("seq")
+        _sets44 = _hash_sets() if _has(
+            "seen_txids", "seen_name_hashes",
+            "pruned_segments", "head",
+            "repair_head", "seq") else None
+        _head44 = _raw("head")
+        _rhead44 = _raw("repair_head")
+        if _sets44 is None or not _int(_seq44) \
+                or not (_head44 is None
+                        or _sha(_head44)) \
+                or not (_rhead44 is None
+                        or _sha(_rhead44)):
+            _hn_state = None
+        else:
+            # Journal/repair heads are chain
+            # hashes, never a seen/segment
+            # name hash they indirectly bind
+            # (named legacy seen excess is
+            # producer shape, breaker w44).
+            try:
+                _hn_state = bool(
+                    _head44 not in _sets44[1]
+                    and _head44 not in _sets44[5]
+                    and _rhead44 not in _sets44[1]
+                    and _rhead44 not in _sets44[5])
+            except Exception:
+                _hn_state = False
+        _coh44("head_name_hashes_distinct_"
+               "coherence_trust", _hn_state)
+        if _sets44 is None or not _int(_seq44) \
+                or not (_head44 is None
+                        or _sha(_head44)) \
+                or not (_rhead44 is None
+                        or _sha(_rhead44)):
+            _sd_state = None
+        else:
+            # Segment heads chain distinct
+            # seqs and commits hash segment
+            # fields: heads/commits are each
+            # distinct and disjoint from seen/
+            # entry txids and name hashes;
+            # journal head rides segment heads
+            # only at the last boundary, repair
+            # head never rides either.
+            try:
+                (_seen_set, _name_set, _heads,
+                 _commits, _entries, _seg_names,
+                 _segs44, _heads_list,
+                 _seg_heads) = _sets44
+                _head_set = set(_heads)
+                _commit_set = set(_commits)
+                _boundary = bool(
+                    _segs44 and _head44 is not None
+                    and _int(
+                        _segs44[-1].get("upto_seq"), 1)
+                    and _seq44 == _segs44[-1][
+                        "upto_seq"]
+                    and _head44 in _head_set)
+                _allowed_pairs = sum(
+                    1 for _s in _segs44
+                    if type(_s.get("heads")) is list
+                    and _s["heads"]
+                    and _s.get("head")
+                    == _s["heads"][-1])
+                _sd_state = bool(
+                    len(_heads_list) + len(_seg_heads)
+                    - _allowed_pairs
+                    == len(set(_heads_list)
+                           | set(_seg_heads))
+                    and len(_commit_set) == len(_commits)
+                    and not _head_set & _commit_set
+                    and not _head_set & _seen_set
+                    and not _head_set & _entries
+                    and not _head_set & _name_set
+                    and not _head_set & _seg_names
+                    and not _commit_set & _seen_set
+                    and not _commit_set & _entries
+                    and not _commit_set & _name_set
+                    and not _commit_set & _seg_names
+                    and (_head44 not in _head_set
+                         or _boundary)
+                    and _head44 not in _commit_set
+                    and _rhead44 not in _head_set
+                    and _rhead44 not in _commit_set)
+            except Exception:
+                _sd_state = False
+        _coh44("segment_heads_commit_distinct_"
+               "coherence_trust", _sd_state)
+        _wit44 = _raw("append_witness")
+        _ck44 = _raw(
+            "append_witness_checkpoint_entries")
+        _log44 = _raw(
+            "append_witness_log_entries")
+        _exact44 = _raw(
+            "append_witness_checkpoint_exact")
+        _tail44 = _raw(
+            "append_witness_checkpoint_tail")
+        if not _has(
+                "append_witness",
+                "append_witness_checkpoint_entries",
+                "append_witness_log_entries",
+                "append_witness_checkpoint_exact",
+                "append_witness_checkpoint_tail") \
+                or type(_wit44) is not str \
+                or _wit44 not in _APPEND_VALUES \
+                or not _int(_ck44) \
+                or not (_log44 is None
+                        or _int(_log44)) \
+                or type(_exact44) is not bool \
+                or not (_tail44 is None
+                        or _sha(_tail44)):
+            _ce_state = None
+        elif _wit44 == "configured_blocked":
+            _ce_state = False
+        elif _wit44.startswith(
+                "configured_current") or \
+                _wit44 == \
+                "configured_behind_heal_owed":
+            # Append check ran at this loc:
+            # exact is exactly checkpoint
+            # covering the whole read log.
+            _ce_state = bool(
+                _exact44 == (
+                    _ck44 > 0 and _log44 == _ck44)
+                and (not _exact44
+                     or _sha(_tail44)))
+        elif _exact44:
+            # Migration may earn exact at the
+            # same loc; loc-switch migration
+            # and unconfigured/genesis never do.
+            _ce_state = bool(
+                _wit44 ==
+                "configured_migration_unverified"
+                and _ck44 > 0
+                and _log44 == _ck44
+                and _sha(_tail44))
+        else:
+            _ce_state = True
+        _coh44("checkpoint_exact_log_tail_"
+               "coherence_trust", _ce_state)
+        _wr44 = _raw("append_receipt_writes")
+        _epoch44 = _raw("repair_epoch")
+        if not _has(
+                "append_witness",
+                "append_receipt_writes",
+                "append_witness_log_entries",
+                "repair_epoch") \
+                or type(_wit44) is not str \
+                or _wit44 not in _APPEND_VALUES \
+                or not (_wr44 is None
+                        or _int(_wr44, 1)) \
+                or not (_log44 is None
+                        or _int(_log44)) \
+                or not _int(_epoch44):
+            _rb_state = None
+        elif _wr44 is None:
+            _rb_state = True
+        elif _wit44 in (
+                "configured_behind_heal_owed",
+                "configured_genesis_unverified"):
+            # Behind/genesis at this loc:
+            # every receipt write rode a wired
+            # append (plus genesis/rotations),
+            # as current does. Migration past
+            # a switched log is the named
+            # exception, current names in w43.
+            _rb_state = bool(
+                _log44 is not None
+                and _wr44 <= _log44 + 1
+                + _epoch44)
+        elif _wit44.startswith(
+                "configured_current") or \
+                _wit44 == \
+                "configured_migration_unverified":
+            _rb_state = True
+        else:
+            _rb_state = False
+        _coh44("receipt_writes_behind_genesis_"
+               "log_coherence_trust", _rb_state)
+        _leg44 = _raw(
+            "legacy_prefix_bound_entries")
+        if not _has(
+                "append_witness",
+                "legacy_prefix_bound_entries",
+                "append_witness_checkpoint_entries",
+                "append_witness_log_entries") \
+                or type(_wit44) is not str \
+                or _wit44 not in _APPEND_VALUES \
+                or not _int(_leg44) \
+                or not _int(_ck44) \
+                or not (_log44 is None
+                        or _int(_log44)):
+            _lb_state = None
+        elif _leg44 == 0:
+            _lb_state = True
+        else:
+            # A bound legacy prefix was read
+            # in a configured log and bound
+            # into the checkpoint at the next
+            # wired append; only first-wiring
+            # migration may still owe the
+            # checkpoint. Retained bound rides
+            # after-seen, never owed/genesis.
+            _lb_state = bool(
+                _wit44 in (
+                    "unconfigured_after_seen_named",
+                    "configured_migration_unverified",
+                    "configured_behind_heal_owed")
+                or _wit44.startswith(
+                    "configured_current")
+                ) and bool(
+                _ck44 >= _leg44
+                or (_wit44 ==
+                    "configured_migration_"
+                    "unverified" and _ck44 == 0)
+                ) and bool(
+                _log44 is None or _log44 >= _leg44)
+        _coh44("legacy_bound_checkpoint_witness_"
+               "coherence_trust", _lb_state)
+        _gen44 = _raw("status_generation")
+        _core44 = [
+            _head44, _rhead44,
+            _raw("repair_chain_digest"),
+            _raw("repair_keys_hash"),
+            _raw("repair_epoch_anchor"),
+            _raw("append_receipt_head_hash"),
+            _raw("append_receipt_chain"),
+            _tail44]
+        if not _has(
+                "status_generation", "head",
+                "repair_head",
+                "repair_chain_digest",
+                "repair_keys_hash",
+                "repair_epoch_anchor",
+                "append_receipt_head_hash",
+                "append_receipt_chain",
+                "append_witness_checkpoint_tail",
+                "seen_txids", "seen_name_hashes",
+                "pruned_segments") \
+                or not _sha(_gen44) \
+                or _sets44 is None or any(
+                    not (_v is None or _sha(_v)
+                         or (type(_v) is str and _v in (
+                             "unconfigured_named_owed",
+                             "legacy_v1_migration_"
+                             "named")))
+                    for _v in _core44):
+            _gd_state = None
+        else:
+            # Generation hashes the whole doc;
+            # it is never itself a head, seen/
+            # pruned txid, segment head/commit,
+            # name hash, receipt/checkpoint/
+            # repair hash it binds.
+            try:
+                (_seen_set, _name_set, _heads,
+                 _commits, _entries, _seg_names,
+                 _segs44, _heads_list,
+                 _seg_heads) = _sets44
+                _gd_state = bool(
+                    _gen44 not in _core44
+                    and _gen44 not in _seen_set
+                    and _gen44 not in _name_set
+                    and _gen44 not in set(_heads)
+                    and _gen44 not in set(_commits)
+                    and _gen44 not in _entries
+                    and _gen44 not in _seg_names)
+            except Exception:
+                _gd_state = False
+        _coh44("generation_hash_distinct_"
+               "coherence_trust", _gd_state)
+        _eanch44 = _raw("repair_epoch_anchor")
+        if not _has(
+                "repair_epoch",
+                "repair_epoch_anchor",
+                "status_generation",
+                "append_receipt_head_hash",
+                "append_receipt_chain",
+                "append_witness_checkpoint_tail",
+                "seen_txids", "seen_name_hashes",
+                "pruned_segments") \
+                or not _int(_epoch44) \
+                or not (_eanch44 is None
+                        or _sha(_eanch44)) \
+                or not _sha(_gen44) \
+                or _sets44 is None:
+            _ed_state = None
+        elif _epoch44 == 0:
+            _ed_state = _eanch44 is None
+        else:
+            # Epoch anchor digests predecessor
+            # state; never itself generation,
+            # receipt/checkpoint hash, seen/
+            # pruned txid, segment head/commit
+            # or name hash (core heads in w40).
+            try:
+                (_seen_set, _name_set, _heads,
+                 _commits, _entries, _seg_names,
+                 _segs44, _heads_list,
+                 _seg_heads) = _sets44
+                _ed_state = bool(
+                    _sha(_eanch44)
+                    and _eanch44 != _gen44
+                    and _eanch44 != _raw(
+                        "append_receipt_head_hash")
+                    and _eanch44 != _raw(
+                        "append_receipt_chain")
+                    and _eanch44 != _tail44
+                    and _eanch44 not in _seen_set
+                    and _eanch44 not in _name_set
+                    and _eanch44 not in set(_heads)
+                    and _eanch44 not in set(_commits)
+                    and _eanch44 not in _entries
+                    and _eanch44 not in _seg_names)
+            except Exception:
+                _ed_state = False
+        _coh44("epoch_anchor_hash_distinct_"
+               "coherence_trust", _ed_state)
+        _alarms44 = _raw("alarms")
+        if not _has("alarms") \
+                or type(_alarms44) is not list \
+                or not all(
+                    type(_a) is str
+                    for _a in _alarms44):
+            _ad_state = None
+        else:
+            # Producer alarms: mode tokens
+            # once each, per-anchor epoch
+            # extras (the only repeats, at
+            # most one per anchor, four
+            # anchors), one append extra last
+            # (order in w37). Any other
+            # duplicate alarm is forged.
+            _epoch_alarms = (
+                "unauthenticated_anchor_fork_"
+                "named",
+                "pre_rotation_predecessor_"
+                "verified")
+            try:
+                _ad_state = bool(
+                    sum(_alarms44.count(_t)
+                        for _t in _epoch_alarms) <= 4
+                    and all(
+                        _alarms44.count(_a) == 1
+                        or _a in _epoch_alarms
+                        for _a in set(_alarms44)))
+            except Exception:
+                _ad_state = False
+        _coh44("alarms_duplicate_epoch_"
+               "coherence_trust", _ad_state)
     _finalize41()
     _finalize42()
     _finalize43()
+    _finalize44()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
