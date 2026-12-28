@@ -38,7 +38,9 @@ def test_publish_and_recover_none(tmp_path):
     assert journal.recover_publish(tmp_path) == {
         "action": "none", "files": [],
         "auth_mode": "no_journal"}
-    assert not (tmp_path / journal.LOCK_NAME).exists()
+    # Legacy lock persists by design: mixed-version
+    # exclusion (never unlinked).
+    assert (tmp_path / journal.LOCK_NAME).exists()
     assert not list(tmp_path.glob(".journal-*"))
     assert not (tmp_path / journal.JOURNAL_NAME).exists()
 

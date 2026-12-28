@@ -1,6 +1,6 @@
 """Journal authentication + lock cleanup: HMAC when a
 key is available, named unauthenticated otherwise,
-downgrade/foreign refuse, no lock file persists."""
+downgrade/foreign refuse, legacy lock retained for mixed-version exclusion."""
 import fcntl
 import importlib.util
 import json
@@ -48,7 +48,9 @@ def test_authenticated_crash_recovers_with_key(tmp_path):
     assert result["action"] == "rolled_back"
     assert result["auth_mode"] == "hmac-sha256"
     assert (tmp_path / "a.json").read_bytes() == b"old-a"
-    assert not (tmp_path / journal.LOCK_NAME).exists()
+    # Legacy lock persists by design (mixed-version
+    # exclusion); it is never unlinked.
+    assert (tmp_path / journal.LOCK_NAME).exists()
 
 
 def test_tampered_journal_refuses_foreign(tmp_path):
@@ -76,14 +78,16 @@ def test_unauthenticated_named_and_downgrade_refuses(tmp_path):
     _crash(tmp_path)  # no key anywhere
     doc = json.loads((tmp_path / journal.JOURNAL_NAME)
                      .read_text())
-    assert doc["auth"] == {"mode": "unauthenticated_no_key"}
+    assert doc["auth"]["mode"] == "unauthenticated_no_key"
+    assert len(doc["auth"]["dir_binding"]) == 64
     # Key appears later: unauthenticated journal is a
     # downgrade, refused without explicit override.
     with pytest.raises(journal.PublishRefused, match="downgrade"):
         journal.recover_publish(tmp_path, key=KEY)
     result = journal.recover_publish(
         tmp_path, key=KEY, allow_unauthenticated=True)
-    assert result["auth_mode"] == "unauthenticated_no_key"
+    assert result["auth_mode"] == \
+        "unauthenticated_no_key-downgrade-override"
     assert (tmp_path / "a.json").read_bytes() == b"old-a"
 
 
@@ -103,7 +107,8 @@ def test_legacy_v1_journal_downgrade_gate(tmp_path):
     with pytest.raises(journal.PublishRefused, match="downgrade"):
         journal.recover_publish(tmp_path, key=KEY)
     result = journal.recover_publish(tmp_path)
-    assert result["auth_mode"] == "unauthenticated_legacy"
+    assert result["auth_mode"] == \
+        "unauthenticated_legacy-unbound-legacy"
 
 
 def test_weak_key_refuses_never_silent(tmp_path, monkeypatch):
@@ -125,12 +130,12 @@ def test_env_key_authenticates(tmp_path, monkeypatch):
         tmp_path)["auth_mode"] == "hmac-sha256"
 
 
-def test_no_lock_file_and_legacy_lock_removed(tmp_path):
+def test_legacy_lock_retained_never_unlinked(tmp_path):
     (tmp_path / journal.LOCK_NAME).write_bytes(b"")
     journal.publish_files(tmp_path, [("a.json", b"x")])
-    assert not (tmp_path / journal.LOCK_NAME).exists()
+    assert (tmp_path / journal.LOCK_NAME).exists()
     assert journal.recover_publish(tmp_path)["action"] == "none"
-    assert not (tmp_path / journal.LOCK_NAME).exists()
+    assert (tmp_path / journal.LOCK_NAME).exists()
 
 
 def test_live_directory_lock_refuses(tmp_path):
@@ -193,7 +198,8 @@ def test_empty_dedicated_secret_and_env_override(
     monkeypatch.setenv(
         "GS_PUBLISH_JOURNAL_ALLOW_UNAUTHENTICATED", "1")
     assert journal.recover_publish(
-        tmp_path)["auth_mode"] == "unauthenticated_no_key"
+        tmp_path)["auth_mode"] == \
+        "unauthenticated_no_key-downgrade-override"
 
 
 def test_weak_identity_key_is_absent_not_brick(

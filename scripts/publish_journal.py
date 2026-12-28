@@ -36,7 +36,7 @@ before the prepare point leaves only orphans; targets
 were never swapped). Charge/populations unchanged:
 this moves bytes, it stamps nothing.
 
-Journal authentication (schema /2): when a key is
+Journal authentication (schema /3): when a key is
 available (GS_PUBLISH_JOURNAL_KEY, else the terminal
 identity key GS_TERMINAL_IDENTITY_KEY, domain-separated
 either way; >=32 bytes or publish refuses by name --
@@ -55,10 +55,34 @@ allow_unauthenticated=True explicitly, named in the
 result. HMAC proves key-holder authorship of the
 journal, not that the publish was wise.
 
-The lock is flock on the directory fd itself: kernel
-releases on process death and no lock file persists in
-the publish directory. A legacy .publish-journal.lock
-file is removed under the directory lock.
+Directory binding (schema /3): the journal carries a
+dir_binding hash of the canonical publish directory
+(realpath + inode, hashed -- the path itself is
+never stored), inside the MAC when authenticated. A
+journal transplanted to another directory, or left in
+a moved/recreated directory, mismatches and recovery
+refuses by name (journal kept) unless the operator
+passes allow_unbound=True explicitly (or env
+GS_PUBLISH_JOURNAL_ALLOW_UNBOUND=1), named in the
+result auth_mode. Migration: an authenticated /2
+journal has no binding, so it is an unbound downgrade
+under the same gate; an unauthenticated /2 or /1
+journal was never authenticated, so it recovers named
+*-unbound-legacy without the gate (binding an
+unauthenticated journal is forgeable anyway; the /3
+unauthenticated binding only catches accidental
+transplant, never dressed as authentication).
+
+Mixed-version exclusion: publish/recovery hold BOTH
+flock on the directory fd AND flock on the legacy
+.publish-journal.lock file, which is created if absent
+and never unlinked (unlinking would let a newcomer
+lock a fresh inode beside a live holder). An
+old-version publisher holding only the legacy lock is
+therefore excluded, and vice versa. The empty lock
+file persisting in the publish directory is the price
+of that exclusion, by design. Kernel releases both
+locks on process death.
 """
 from __future__ import annotations
 
@@ -74,11 +98,13 @@ from pathlib import Path
 
 JOURNAL_NAME = ".publish-journal.json"
 LOCK_NAME = ".publish-journal.lock"
-_SCHEMA = "publish-journal/2"
+_SCHEMA = "publish-journal/3"
+_V2_SCHEMA = "publish-journal/2"
 _LEGACY_SCHEMA = "publish-journal/1"
 JOURNAL_KEY_ENV = "GS_PUBLISH_JOURNAL_KEY"
 _IDENTITY_KEY_ENV = "GS_TERMINAL_IDENTITY_KEY"
 _AUTH_DOMAIN = b"gs-publish-journal/2\x00"
+_DIR_DOMAIN = b"gs-publish-journal-dir/1\x00"
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]*")
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
 _TXID_RE = re.compile(r"[0-9a-f]{16}")
@@ -157,6 +183,66 @@ def _journal_mac(key: bytes, body: dict) -> str:
                     hashlib.sha256).hexdigest()
 
 
+def _dir_binding(directory: Path, fd=None) -> str:
+    """Hash of canonical directory identity: realpath
+    plus inode (not device: a remount changing st_dev
+    must not brick recovery). Same dir via relative/absolute/
+    trailing-slash paths binds identically; a copied,
+    moved, or recreated directory does not. The path
+    itself is never stored in the journal."""
+    real = os.path.realpath(str(directory))
+    try:
+        info = os.stat(real)
+    except OSError as exc:
+        raise PublishRefused(
+            f"publish dir unstatable: {directory}") from exc
+    if fd is not None:
+        held = os.fstat(fd)
+        if held.st_ino != info.st_ino:
+            raise PublishRefused(
+                "publish dir moved/aliased under lock; "
+                "refusing")
+        info = held
+    try:
+        raw = real.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise PublishRefused(
+            "publish dir path not utf-8 encodable; "
+            "refusing") from exc
+    return hashlib.sha256(
+        _DIR_DOMAIN + raw + b"\x00"
+        + str(info.st_ino).encode()
+    ).hexdigest()
+
+
+def _assert_dir_identity(directory, lock_fds,
+                         expected_binding=None) -> None:
+    """Per-swap identity re-verification: path-based
+    ops must still name the locked directory (rename+
+    replace split-brain refuses) and the legacy lock
+    path must still name the locked legacy inode."""
+    if not lock_fds:
+        return
+    dir_fd, legacy_fd = lock_fds
+    binding = _dir_binding(directory, dir_fd)
+    if expected_binding is not None \
+            and binding != expected_binding:
+        raise PublishRefused(
+            "publish dir_binding mismatch mid-operation "
+            "(directory replaced); refusing")
+    try:
+        held = os.fstat(legacy_fd)
+        named = os.stat(directory / LOCK_NAME)
+    except OSError as exc:
+        raise PublishRefused(
+            "publish legacy lock vanished mid-operation "
+            "(mixed-version overlap); refusing") from exc
+    if held.st_ino != named.st_ino or held.st_nlink != 1:
+        raise PublishRefused(
+            "publish legacy lock replaced mid-operation "
+            "(mixed-version overlap); refusing")
+
+
 def _fsync_dir(directory: Path) -> None:
     fd = os.open(str(directory), os.O_RDONLY)
     try:
@@ -197,9 +283,10 @@ def _check_dir(directory) -> Path:
             and not isinstance(directory, Path):
         raise PublishRefused(
             f"publish dir junk: {type(directory).__name__}")
-    directory = Path(directory)
-    _abs = directory if directory.is_absolute() \
-        else Path.cwd() / directory
+    if type(directory) is str and not directory.strip():
+        raise PublishRefused("publish dir junk: empty")
+    directory = Path(os.path.abspath(str(directory)))
+    _abs = directory
     if directory.is_symlink() or not directory.is_dir() \
             or any(parent.is_symlink()
                    for parent in _abs.parents):
@@ -222,7 +309,8 @@ def _journal_path(directory: Path) -> Path:
 
 
 def _load_journal(directory: Path, key=None,
-                  allow_unauthenticated=False,
+                  allow_unauthenticated=None,
+                  allow_unbound=None, _lock_fd=None,
                   _derived=None, _skip_auth=False) -> dict | None:
     """Parsed+validated+authenticated journal, None when
     absent. Junk/foreign journal refuses by name (never
@@ -260,11 +348,13 @@ def _load_journal(directory: Path, key=None,
             "recovery owed, refusing") from exc
     legacy = type(doc) is dict and \
         doc.get("schema") == _LEGACY_SCHEMA
+    bound_schema = type(doc) is dict and \
+        doc.get("schema") == _SCHEMA
     if type(doc) is not dict or set(doc) != (
             {"schema", "txid", "files"} if legacy else
             {"schema", "txid", "files", "auth"}) \
             or doc.get("schema") not in (
-                _SCHEMA, _LEGACY_SCHEMA) \
+                _SCHEMA, _V2_SCHEMA, _LEGACY_SCHEMA) \
             or type(doc.get("txid")) is not str \
             or not _TXID_RE.fullmatch(doc["txid"]) \
             or type(doc.get("files")) is not list \
@@ -321,7 +411,10 @@ def _load_journal(directory: Path, key=None,
                 "refusing")
         mode = auth["mode"]
         if mode == "hmac-sha256" and (
-                set(auth) != {"mode", "key_id", "mac"}
+                set(auth) != ({"mode", "key_id", "mac",
+                               "dir_binding"}
+                              if bound_schema else
+                              {"mode", "key_id", "mac"})
                 or type(auth["key_id"]) is not str
                 or not re.fullmatch(r"[0-9a-f]{16}",
                                     auth["key_id"])
@@ -330,19 +423,38 @@ def _load_journal(directory: Path, key=None,
             raise PublishRefused(
                 "publish journal auth junk; recovery owed, "
                 "refusing")
+        if bound_schema and (
+                type(auth.get("dir_binding")) is not str
+                or not _SHA_RE.fullmatch(
+                    auth["dir_binding"])):
+            raise PublishRefused(
+                "publish journal dir_binding junk; "
+                "recovery owed, refusing")
         if mode == "unauthenticated_no_key" and \
-                set(auth) != {"mode"}:
+                set(auth) != ({"mode", "dir_binding"}
+                              if bound_schema else {"mode"}):
             raise PublishRefused(
                 "publish journal auth junk; recovery owed, "
                 "refusing")
-    if type(allow_unauthenticated) is not bool:
+    # Tri-state: None = operator env may decide,
+    # explicit False vetoes the env, True allows.
+    if allow_unauthenticated is not None and \
+            type(allow_unauthenticated) is not bool:
         raise PublishRefused(
             "allow_unauthenticated junk (exact bool only)")
-    if not allow_unauthenticated and os.environ.get(
-            "GS_PUBLISH_JOURNAL_ALLOW_UNAUTHENTICATED") == "1":
+    if allow_unbound is not None and \
+            type(allow_unbound) is not bool:
+        raise PublishRefused(
+            "allow_unbound junk (exact bool only)")
+    if allow_unbound is None:
+        allow_unbound = os.environ.get(
+            "GS_PUBLISH_JOURNAL_ALLOW_UNBOUND") == "1"
+    if allow_unauthenticated is None:
         # Operator-reachable downgrade override for
-        # existing callers that pass no parameter.
-        allow_unauthenticated = True
+        # existing callers that pass no parameter;
+        # explicit False vetoes it.
+        allow_unauthenticated = os.environ.get(
+            "GS_PUBLISH_JOURNAL_ALLOW_UNAUTHENTICATED") == "1"
     available = _derived if _derived is not None \
         else _journal_key(key)[0]
     if _skip_auth:
@@ -359,30 +471,83 @@ def _load_journal(directory: Path, key=None,
                 "publish journal key_id mismatch (foreign "
                 "journal or wrong key); journal kept, "
                 "refusing")
+        body_auth = {"mode": mode,
+                     "key_id": auth["key_id"]}
+        if bound_schema:
+            body_auth["dir_binding"] = auth["dir_binding"]
         body = {"schema": doc["schema"],
                 "txid": doc["txid"], "files": doc["files"],
-                "auth": {"mode": mode,
-                         "key_id": auth["key_id"]}}
+                "auth": body_auth}
         if not hmac.compare_digest(
                 auth["mac"], _journal_mac(available, body)):
             raise PublishRefused(
                 "publish journal MAC mismatch (foreign/"
                 "tampered journal); journal kept, refusing")
+        if bound_schema:
+            if auth["dir_binding"] != _dir_binding(
+                    directory, _lock_fd):
+                if not allow_unbound:
+                    raise PublishRefused(
+                        "publish journal dir_binding "
+                        "mismatch (transplanted/moved/"
+                        "recreated directory); journal "
+                        "kept, refusing -- operator may "
+                        "pass allow_unbound=True or set "
+                        "GS_PUBLISH_JOURNAL_ALLOW_UNBOUND=1")
+                mode = "hmac-sha256-dir-mismatch-override"
+        elif not allow_unbound:
+            raise PublishRefused(
+                "publish journal authenticated but "
+                "unbound legacy /2 (no directory "
+                "binding; transplantable); journal kept, "
+                "refusing -- operator may pass "
+                "allow_unbound=True explicitly")
+        else:
+            mode = "hmac-sha256-unbound-legacy-override"
     elif available is not None and not allow_unauthenticated:
         raise PublishRefused(
             f"publish journal {mode} while a key is "
             "available (downgrade/foreign); journal kept, "
             "refusing -- operator may pass "
-            "allow_unauthenticated=True explicitly")
+            "allow_unauthenticated=True or set "
+            "GS_PUBLISH_JOURNAL_ALLOW_UNAUTHENTICATED=1")
+    elif mode != "hmac-sha256":
+        # Unauthenticated: binding (when present) is
+        # forgeable, so it only catches accidental
+        # transplant; unbound legacy recovers named,
+        # never dressed as bound/authenticated.
+        if bound_schema:
+            if auth["dir_binding"] != _dir_binding(
+                    directory, _lock_fd):
+                if not allow_unbound:
+                    raise PublishRefused(
+                        "publish journal dir_binding "
+                        "mismatch (transplanted/moved/"
+                        "recreated directory); journal "
+                        "kept, refusing -- operator may "
+                        "pass allow_unbound=True or set "
+                        "GS_PUBLISH_JOURNAL_ALLOW_UNBOUND=1")
+                mode = mode + "-dir-mismatch-override"
+        else:
+            mode = mode + "-unbound-legacy"
+        if available is not None:
+            mode = mode + "-downgrade-override"
     doc["auth_mode"] = mode
     return doc
 
 
 def journal_blocks(directory, names=None, key=None,
-                   allow_unauthenticated=False) -> str | None:
+                   allow_unauthenticated=None,
+                   allow_unbound=None) -> str | None:
     """Reader guard: refusal naming recovery owed when a
     journal covers any of `names` (all files when None),
     else None. Read-only; junk journal also blocks."""
+    if names is not None:
+        if type(names) is str:
+            names = [names]
+        if type(names) is not list or any(
+                type(n) is not str for n in names):
+            return "journal_blocks names junk; refusing"
     try:
         directory = _check_dir(directory)
         doc = _load_journal(directory, _skip_auth=True)
@@ -392,19 +557,17 @@ def journal_blocks(directory, names=None, key=None,
         return None
     covered = [e["name"] for e in doc["files"]]
     if names is not None:
-        if type(names) is str:
-            names = [names]
-        if type(names) is not list or any(
-                type(n) is not str for n in names):
-            return "journal_blocks names junk; refusing"
         covered = [n for n in covered if n in set(names)]
         if not covered:
             return None
     try:
         doc = _load_journal(directory, key,
-                            allow_unauthenticated)
+                            allow_unauthenticated,
+                            allow_unbound)
     except PublishRefused as exc:
         return str(exc)
+    if doc is None:
+        return None  # recovery completed between loads
     return ("publish journal present (auth="
             + doc["auth_mode"] + ") for "
             + ", ".join(covered)
@@ -414,11 +577,14 @@ def journal_blocks(directory, names=None, key=None,
 
 
 def _acquire_lock(directory: Path):
-    """flock on the directory fd itself: kernel releases
-    on process death, a live publisher is never recovered
-    under, and no lock file persists in the publish
-    directory. A legacy lock file is removed under the
-    directory lock. Returns the fd (close to release)."""
+    """Hold BOTH locks: flock on the directory fd and
+    flock on the legacy .publish-journal.lock file
+    (created if absent, never unlinked). Old-version
+    publishers hold only the legacy lock, so holding it
+    excludes them and vice versa; unlinking it would
+    let a newcomer lock a fresh inode beside a live
+    holder. Kernel releases both on process death.
+    Returns (dir_fd, legacy_fd); close both to release."""
     fd = os.open(str(directory), os.O_RDONLY
                  | getattr(os, "O_NOFOLLOW", 0))
     try:
@@ -428,35 +594,83 @@ def _acquire_lock(directory: Path):
         raise PublishRefused(
             "publish lock held by a live publisher/"
             "recovery; refusing") from exc
+    if directory.is_symlink() or any(
+            parent.is_symlink()
+            for parent in directory.parents):
+        os.close(fd)
+        raise PublishRefused(
+            f"publish dir aliased under lock: {directory}")
     legacy_lock = directory / LOCK_NAME
-    if os.path.lexists(legacy_lock):
+    created = False
+    try:
+        lfd = os.open(str(legacy_lock),
+                      os.O_RDWR | os.O_CREAT | os.O_EXCL
+                      | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        created = True
+    except FileExistsError:
         if not _regular(legacy_lock):
             os.close(fd)
             raise PublishRefused(
                 f"publish legacy lock aliased: {legacy_lock}")
-        lfd = os.open(str(legacy_lock), os.O_RDWR
-                      | getattr(os, "O_NOFOLLOW", 0))
         try:
-            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lfd = os.open(str(legacy_lock), os.O_RDWR
+                          | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as exc:
+            os.close(fd)
+            raise PublishRefused(
+                f"publish legacy lock unopenable: {exc}; "
+                "refusing") from exc
+    except OSError as exc:
+        os.close(fd)
+        raise PublishRefused(
+            f"publish legacy lock uncreatable: {exc}; "
+            "refusing") from exc
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(lfd)
+        os.close(fd)
+        raise PublishRefused(
+            "publish legacy lock held by a live "
+            "old-version publisher; refusing") from exc
+    # The path must still name the inode we locked: an
+    # old version unlinking/recreating it mid-acquire
+    # would otherwise split the lock domain.
+    try:
+        held = os.fstat(lfd)
+        named = os.stat(legacy_lock)
+    except OSError as exc:
+        os.close(lfd)
+        os.close(fd)
+        raise PublishRefused(
+            "publish legacy lock vanished under acquire "
+            "(mixed-version race); refusing") from exc
+    if (held.st_dev, held.st_ino) != \
+            (named.st_dev, named.st_ino) \
+            or held.st_nlink != 1:
+        os.close(lfd)
+        os.close(fd)
+        raise PublishRefused(
+            "publish legacy lock replaced under acquire "
+            "(mixed-version race); refusing")
+    if created:
+        try:
+            _fsync_dir(directory)
         except OSError as exc:
             os.close(lfd)
             os.close(fd)
             raise PublishRefused(
-                "publish legacy lock held by a live "
-                "old-version publisher; refusing") from exc
-        # Unheld: remove under both locks. A mixed-version
-        # publisher starting after this still cannot be
-        # excluded by the directory lock (named residual).
-        try:
-            os.unlink(legacy_lock)
-            _fsync_dir(directory)
-        finally:
-            os.close(lfd)
-    return fd
+                f"publish legacy lock fsync failed: {exc}; "
+                "refusing") from exc
+    return fd, lfd
 
 
-def _release_lock(fd) -> None:
-    if fd is not None:
+def _release_lock(fds) -> None:
+    if fds is None:
+        return
+    if type(fds) is int:
+        fds = (fds,)
+    for fd in reversed(fds):
         try:
             os.close(fd)
         except OSError:
@@ -474,9 +688,18 @@ def _cleanup(directory: Path, doc: dict) -> None:
                     pass
     try:
         os.unlink(_journal_path(directory))
-    except OSError:
-        pass
-    _fsync_dir(directory)
+    except OSError as exc:
+        raise PublishRefused(
+            f"publish cleanup: journal unlink failed "
+            f"({exc}); state swapped but journal remains, "
+            "readers blocked, recovery owed") from exc
+    try:
+        _fsync_dir(directory)
+    except OSError as exc:
+        raise PublishRefused(
+            f"publish cleanup: journal deleted but dir "
+            f"fsync failed ({exc}); state is post-swap, "
+            "durability unproven") from exc
 
 
 def _recheck(directory: Path, entry, state) -> None:
@@ -506,7 +729,8 @@ def _recheck(directory: Path, entry, state) -> None:
 
 def recover_publish(directory, _lock_held=False,
                     key=None,
-                    allow_unauthenticated=False) -> dict:
+                    allow_unauthenticated=None,
+                    allow_unbound=None) -> dict:
     """Recover a crashed publish deterministically.
 
     Returns {action: none|orphans_cleaned|rolled_back|
@@ -515,20 +739,24 @@ def recover_publish(directory, _lock_held=False,
     kept) on foreign modification or staged/backup sha
     mismatch -- recovery never guesses."""
     directory = _check_dir(directory)
-    _fd = None if _lock_held else _acquire_lock(directory)
+    _fds = None if _lock_held else _acquire_lock(directory)
     try:
-        return _recover_locked(directory, key,
-                               allow_unauthenticated)
+        return _recover_locked(
+            directory, key, allow_unauthenticated,
+            allow_unbound, _lock_fds=_fds)
     finally:
-        _release_lock(_fd)
+        _release_lock(_fds)
 
 
 def _recover_locked(directory: Path, key=None,
-                    allow_unauthenticated=False,
+                    allow_unauthenticated=None,
+                    allow_unbound=None, _lock_fds=None,
                     _derived=None) -> dict:
-    doc = _load_journal(directory, key,
-                        allow_unauthenticated,
-                        _derived=_derived)
+    doc = _load_journal(
+        directory, key, allow_unauthenticated,
+        allow_unbound,
+        _lock_fds[0] if _lock_fds else None,
+        _derived=_derived)
     if doc is None:
         orphans = []
         _orphan_re = re.compile(
@@ -549,6 +777,10 @@ def _recover_locked(directory: Path, key=None,
                 "auth_mode": "no_journal"}
 
     entries = doc["files"]
+    _expected = doc["auth"].get("dir_binding") \
+        if type(doc.get("auth")) is dict else None
+    if "override" in doc["auth_mode"]:
+        _expected = None  # operator-authorized mismatch
     # Classify every target before touching anything.
     states = []
     for entry in entries:
@@ -594,12 +826,15 @@ def _recover_locked(directory: Path, key=None,
                     "mismatch; journal kept")
         for entry, state in zip(entries, states):
             if state != "new":
+                _assert_dir_identity(
+                    directory, _lock_fds, _expected)
                 _recheck(directory, entry, state)
                 os.chmod(directory / entry["staged"],
                          entry["mode"])
                 os.replace(directory / entry["staged"],
                            directory / entry["name"])
         _fsync_dir(directory)
+        _assert_dir_identity(directory, _lock_fds, _expected)
         _cleanup(directory, doc)
         return {"action": "rolled_forward",
                 "files": [e["name"] for e in entries],
@@ -622,6 +857,7 @@ def _recover_locked(directory: Path, key=None,
         if state == "old":
             continue
         target = directory / entry["name"]
+        _assert_dir_identity(directory, _lock_fds, _expected)
         _recheck(directory, entry, state)
         if entry["old_sha256"] is None:
             os.unlink(target)
@@ -707,20 +943,28 @@ def publish_files(directory, writes, *,
                 "backup": backup,
                 "new_sha256": _sha(raw),
                 "old_sha256": old_sha, "mode": mode})
+        binding = _dir_binding(directory, _lock_fd[0])
         if journal_key is not None:
             auth = {"mode": "hmac-sha256",
-                    "key_id": _key_id(journal_key)}
+                    "key_id": _key_id(journal_key),
+                    "dir_binding": binding}
             body = {"schema": _SCHEMA, "txid": txid,
                     "files": entries, "auth": auth}
             auth = {**auth,
                     "mac": _journal_mac(journal_key, body)}
         else:
-            auth = {"mode": "unauthenticated_no_key"}
+            auth = {"mode": "unauthenticated_no_key",
+                    "dir_binding": binding}
         doc = {"schema": _SCHEMA, "txid": txid,
                "files": entries, "auth": auth}
         journal_raw = (json.dumps(
             doc, indent=2, sort_keys=True,
             allow_nan=False) + "\n").encode("utf-8")
+        if os.path.lexists(_journal_path(directory)):
+            raise PublishRefused(
+                "publish journal appeared during staging "
+                "(mixed-version overlap); crash recovery "
+                "owed before publishing (recover_publish)")
         tmp = directory / f".journal-tmp-{txid}"
         _write_fsync(tmp, journal_raw, 0o644)
         os.replace(tmp, _journal_path(directory))
@@ -744,6 +988,19 @@ def publish_files(directory, writes, *,
 
     try:
         for index, entry in enumerate(entries):
+            # A mixed-version publisher that slipped the
+            # lock domain (legacy lock unlinked under it
+            # by a /2 publisher) must not swap under us:
+            # the journal on disk must still be ours.
+            _assert_dir_identity(
+                directory, _lock_fd, binding)
+            if not _regular(_journal_path(directory)) or \
+                    _journal_path(directory).read_bytes() \
+                    != journal_raw:
+                raise PublishRefused(
+                    "publish journal replaced foreign "
+                    "mid-swap (mixed-version overlap); "
+                    "recovery owed, refusing")
             _recheck(directory, entry, "old")
             os.chmod(directory / entry["staged"],
                      entry["mode"])
@@ -752,6 +1009,7 @@ def publish_files(directory, writes, *,
             if _crash_hook is not None:
                 _crash_hook(index, entry["name"])
         _fsync_dir(directory)
+        _assert_dir_identity(directory, _lock_fd, binding)
         _cleanup(directory, doc)
     except SimulatedCrash:
         raise
@@ -761,7 +1019,8 @@ def publish_files(directory, writes, *,
             # a possibly rotated/removed env mid-publish.
             result = _recover_locked(
                 directory, _derived=journal_key,
-                allow_unauthenticated=journal_key is None)
+                allow_unauthenticated=journal_key is None,
+                _lock_fds=_lock_fd)
         except PublishRefused as rb_exc:
             raise PublishRefused(
                 f"publish failed ({exc}) and rollback "
