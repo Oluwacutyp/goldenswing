@@ -8964,7 +8964,9 @@ def _status_generation_ok(status, key=None):
         return False
     _auth = status.get("status_generation_auth")
     _window = status.get("status_generation_window")
-    if (_auth, _window) not in (
+    if type(_auth) is not str or \
+            type(_window) is not str or \
+            (_auth, _window) not in (
             ("hmac-sha256", _GEN_WINDOW_KEYED),
             (_GEN_AUTH_UNKEYED, _GEN_WINDOW_UNKEYED)):
         # Junk-key pair (and every mismatch) never
@@ -9055,6 +9057,8 @@ def anchor_record_seq_check(pre, post, status,
     alarms = []
     _gen_ok = _status_generation_ok(status, key)
     _gen_keyed = bool(_gen_ok and type(status) is dict
+                      and type(status.get(
+                          "status_generation_auth")) is str
                       and status.get(
                           "status_generation_auth")
                       == "hmac-sha256")
@@ -9943,8 +9947,9 @@ def anchor_record_seq_check(pre, post, status,
                 or (type(status) is dict
                     and "blocked" in status
                     and status["blocked"] is not None
-                    and type(status["blocked"])
-                    is not str):
+                    and (type(status["blocked"])
+                         is not str
+                         or status["blocked"] == "")):
             info[_tk] = (
                 "not_earned_junk_knob_or_blocked_"
                 "named_not_authenticity")
@@ -9968,6 +9973,193 @@ def anchor_record_seq_check(pre, post, status,
                     status["restore_scope"]) is not str:
             info["restore_scope"] = \
                 "unknown_unverified"
+    # Witness29: mode/auth/basis/window
+    # diagnostics read clean beside the
+    # witness25-28 trust names (anchored mode,
+    # hmac state auth, stream lag basis, receipt
+    # rollback window, generation auth/window,
+    # identical/post-final windows); name their
+    # trust on every return. Status-only
+    # dimension (like current_seq); missing/junk
+    # values are named, never dressed by
+    # keyed/opt-in trust; junk/blocked (incl.
+    # falsy junk blocked) void all eight.
+    # Anchor mode is a producer segment string:
+    # exact producer segment grammar only,
+    # arbitrary clean segments are junk. Empty
+    # blocked is falsy junk and voids too.
+    # State auth is the exact producer set (with
+    # transplant suffix); generation auth/window
+    # exact producer values. Lag basis trust is
+    # the dimension only: the basis value itself
+    # is finalized later (stream/legacy) under
+    # witness22 naming. Display only;
+    # witness20/21/22 nulling/suffixing, gates
+    # and refusal order unchanged.
+    def _mode_ok(_v):
+        # Exact producer segment grammar: where
+        # segments, source suffix, witness source,
+        # fixed warning segments, migrated-at-seq
+        # and load-state suffix segments only.
+        # Arbitrary clean segments are junk.
+        if type(_v) is not str or not _v or \
+                len(_v) > 2048:
+            return False
+        _where = (
+            r"(?:in_dir|in_dir_missing|external|"
+            r"external_missing|external_default_"
+            r"sibling_present|witness|witness_"
+            r"missing|witness_genesis_unknown|"
+            r"witness_unconfigured_after_seen)")
+        _auth = (
+            r"\[(?:hmac-sha256|authenticated_"
+            r"unverified_override|unauthenticated_"
+            r"downgrade_override|unauthenticated_"
+            r"no_key|None)\]")
+        _ovr = r"_override_(?:explicit|env_persistent)"
+        _shared = (
+            r"(?:_(?:sticky_shared_parent|shared_"
+            r"parent|group_writable_parent|shared_"
+            r"ancestor|anchor_writable_by_others))*")
+        _seg = (
+            r"(?:anchor_genesis_unverified|"
+            + _where + r"_anchored" + _auth + r"|"
+            + _where + r"_heal_forward_ancestry_"
+            r"verified" + _auth + r"|"
+            + _where + r"_heal_forward_fork_"
+            r"unverified" + _ovr + _auth + r"|"
+            + _where + _ovr + r"|"
+            + _where + r"_(?:state_missing|dir_"
+            r"mismatch|rollback|fork)" + _ovr + r"|"
+            + _where + r"_binding_mismatch_override|"
+            + _where + r"_genesis_unverified|"
+            r"witness_unconfigured_after_seen|"
+            r"witness_genesis_unverified|"
+            r"witness_migration_unverified|"
+            r"external_default_sibling_migration_"
+            r"unverified|external_configured_"
+            r"migration_unverified|external_missing_"
+            r"moved_dir_override|external_configured_"
+            r"(?:explicit|env)" + _shared + r"|"
+            r"external_default_sibling" + _shared + r"|"
+            r"external_optout_in_dir_only|external_"
+            r"default_unavailable_(?:root|missing_"
+            r"parent|aliased_parent|shared_parent|"
+            r"unwritable_parent)_in_dir_only|"
+            r"witness_configured_(?:env|xdg)"
+            + _shared + r"(?:_witness_home_shared)?|"
+            r"witness_home_repair_migration_"
+            r"unverified|witness_home_repair_"
+            r"available_publish_owed|witness_"
+            r"relocated_migration_unverified|"
+            r"legacy_schema_migration_unverified|"
+            r"witness_migrated_at_seq_[0-9]+|"
+            r"default_sibling_parent_restore_"
+            r"unprotected|configured_sibling_parent_"
+            r"restore_unprotected|repair_legacy_"
+            r"base_unverified_named|pre7_pruned_"
+            r"keys_underivable_named|segment_"
+            r"replay_proof_missing|allow_rollback_"
+            r"env_(?:armed|vetoed)|repair_epoch_"
+            r"adopted_override_migration_"
+            r"unverified|repair_epoch_unverified_"
+            r"adopted|repair_epoch_anchor_behind_"
+            r"unverified_named|pre_rotation_"
+            r"predecessor_verified|repair_chain_"
+            r"incomparable_override_migration_"
+            r"unverified|repair_epoch_anchor_pre_"
+            r"rotation_override_migration_"
+            r"unverified|append_witness_migration_"
+            r"unverified|append_witness_"
+            r"unconfigured_after_seen|append_"
+            r"witness_behind_heal_owed|append_"
+            r"witness_unauthenticated|append_"
+            r"witness_shared_writable_named)")
+        return re.fullmatch(
+            _seg + r"(?:\+" + _seg + r")*", _v) \
+            is not None
+    _state_auth_values = tuple(
+        _b + _s for _b in (
+            "hmac-sha256",
+            "hmac-sha256+legacy_fields_"
+            "unauthenticated",
+            "authenticated_unverified_override",
+            "unauthenticated_downgrade_override",
+            "unauthenticated_no_key")
+        for _s in ("", "+state-transplant-override"))
+    for _tk, _vk, _ok in (
+            ("current_anchor_mode_trust",
+             "current_anchor_mode",
+             _mode_ok(info.get("current_anchor_mode"))),
+            ("state_auth_trust", "state_auth",
+             type(info.get("state_auth")) is str
+             and info["state_auth"]
+             in _state_auth_values),
+            ("lag_basis_trust", "lag_basis",
+             type(info.get("lag_basis")) is str
+             and info["lag_basis"] in (
+                 "directory_global", "stream_names",
+                 "stream_names_pruned_segment",
+                 "directory_global_legacy_names")),
+            ("receipt_rollback_window_trust",
+             "receipt_rollback_window",
+             type(info.get(
+                 "receipt_rollback_window")) is str
+             and info["receipt_rollback_window"] == (
+                 "anchored_writes_head_in_state_"
+                 "anchor_coordinated_restore_"
+                 "incl_receipt_and_pre_anchor_"
+                 "migration_rollback_named_"
+                 "not_closed")),
+            ("status_generation_auth_trust",
+             "status_generation_auth",
+             type(info.get(
+                 "status_generation_auth")) is str
+             and info["status_generation_auth"] in (
+                 "hmac-sha256",
+                 "unkeyed_consistency_named_"
+                 "not_authenticity",
+                 "junk_key_refused_generation_"
+                 "never_verifies")),
+            ("status_generation_window_trust",
+             "status_generation_window",
+             type(info.get(
+                 "status_generation_window")) is str
+             and info["status_generation_window"] in (
+                 "hmac_key_holder_authenticity_"
+                 "unkeyed_recompute_forgery_named",
+                 "field_binding_consistency_"
+                 "recompute_forgery_named_not_"
+                 "authenticity",
+                 "junk_key_blocked_generation_"
+                 "named_never_verifies")),
+            ("identical_copy_window_trust",
+             "identical_copy_window",
+             info.get("identical_copy_window") == (
+                 "same_inode_same_tick_identical_"
+                 "content_named_not_closed")),
+            ("post_final_window_trust",
+             "post_final_window",
+             info.get("post_final_window") == (
+                 "swap_after_final_recheck_named_"
+                 "caller_window_not_closed"))):
+        if info["current_seq_trust"].startswith(
+                "not_earned_junk_knob_or_blocked") \
+                or (type(status) is dict
+                    and "blocked" in status
+                    and status["blocked"] is not None
+                    and (type(status["blocked"])
+                         is not str
+                         or status["blocked"] == "")):
+            info[_tk] = (
+                "not_earned_junk_knob_or_blocked_"
+                "named_not_authenticity")
+        elif not _ok:
+            info[_tk] = (
+                _vk + "_missing_or_junk_named_"
+                "not_authenticity")
+        else:
+            info[_tk] = info["current_seq_trust"]
     # Gates read raw status-derived values (refusal
     # specificity/order preserved); downgrade below
     # is info-display only and never earns: every
