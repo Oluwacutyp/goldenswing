@@ -12985,6 +12985,354 @@ def anchor_record_seq_check(pre, post, status,
                         "unauthenticated")))
         _coh38("legacy_schema_mode_seq_auth_"
                "coherence_trust", _ls_state)
+
+    # Witness39: coherence covered fifty-four
+    # relations only; raw scope bound vs scope,
+    # mode segment multiplicity/configuration,
+    # receipt head vs chain/writes, append log
+    # and receipt writes vs seq, and pruned head
+    # vs seq boundary were per-field only. Name
+    # eight coherence trusts on every return.
+    # Raw status producer values are inputs;
+    # fallback never manufactures coherence
+    # from junk/absent; incoherent named;
+    # evil-eq never crashes. Junk knobs/blocked
+    # (incl. falsy) void all eight. Display
+    # only; gates/refusal order unchanged.
+    def _finalize39():
+        def _coh39(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        _scope39 = _raw("restore_scope")
+        _bound39 = _raw("restore_scope_bound")
+        if not _has("restore_scope",
+                    "restore_scope_bound") \
+                or type(_scope39) is not str \
+                or _scope39 not in _scope_values \
+                or type(_bound39) is not str:
+            _sb39_state = None
+        else:
+            # _status_doc derives the raw bound
+            # from the raw scope exactly; the
+            # sibling downgrade scope maps to
+            # the none bound by the same formula.
+            _sb39_state = _bound39 == \
+                _restore_scope_bound(_scope39)
+        _coh39("scope_bound_raw_scope_coherence_"
+               "trust", _sb39_state)
+        _mode39 = _raw("anchor_mode")
+        _mode_ok39 = _mode_ok(_mode39)
+        _segs39 = _mode39.split("+") \
+            if _mode_ok39 else []
+        if not _has("anchor_mode") \
+                or not _mode_ok39:
+            _dup_state = None
+        else:
+            # Producer appends each where/source/
+            # marker segment at most once (one
+            # anchor per where, one source
+            # suffix, one witness source, fixed
+            # markers once); an exact repeat is
+            # forged, never producer shape.
+            _dup_state = len(set(_segs39)) == \
+                len(_segs39)
+        _coh39("mode_segment_duplicate_coherence_"
+               "trust", _dup_state)
+        if not _has("anchor_mode") \
+                or not _mode_ok39:
+            _wseg_state = None
+        else:
+            # A witness anchor segment is read
+            # only from a configured witness
+            # dir, whose source segment rides
+            # the same mode; at most one of
+            # each. Witness missing/genesis/
+            # migration segments may ride with
+            # or without the source segment
+            # (genesis-unknown geometry), so
+            # only anchored/heal witness
+            # segments owe it.
+            _wcfg = [_s for _s in _segs39
+                     if _s.startswith(
+                         "witness_configured_")]
+            _wanch = [_s for _s in _segs39
+                      if _s.startswith(
+                          "witness_anchored[")
+                      or _s.startswith(
+                          "witness_heal_forward_")]
+            _wseg_state = bool(
+                len(_wcfg) <= 1
+                and len(_wanch) <= 1
+                and (not _wanch or _wcfg))
+        _coh39("witness_segment_configuration_"
+               "coherence_trust", _wseg_state)
+        if not _has("anchor_mode") \
+                or not _mode_ok39:
+            _eseg_state = None
+        else:
+            # External anchor segments ride
+            # only beside their source suffix
+            # (configured or default sibling);
+            # source suffix families are
+            # mutually exclusive, at most one
+            # segment each. The surviving
+            # default-sibling-present anchor
+            # is its own where segment.
+            _ecfg = [_s for _s in _segs39
+                     if _s.startswith(
+                         "external_configured_")
+                     and not _s.startswith(
+                         "external_configured_"
+                         "migration_")]
+            _edef = [_s for _s in _segs39
+                     if _s == (
+                         "external_default_sibling")
+                     or _s.startswith(
+                         "external_default_"
+                         "sibling_")
+                     and not _s.startswith(
+                         "external_default_"
+                         "sibling_present")
+                     and not _s.startswith(
+                         "external_default_"
+                         "sibling_migration_")]
+            _eopt = [_s for _s in _segs39
+                     if _s.startswith(
+                         "external_optout_")
+                     or _s.startswith(
+                         "external_default_"
+                         "unavailable_")]
+            _eanch = [_s for _s in _segs39
+                      if _s.startswith(
+                          "external_anchored[")
+                      or _s.startswith(
+                          "external_heal_forward_")]
+            _eseg_state = bool(
+                len(_ecfg) <= 1
+                and len(_edef) <= 1
+                and len(_eopt) <= 1
+                and len(_eanch) <= 1
+                and sum(bool(_x) for _x in (
+                    _ecfg, _edef, _eopt)) <= 1
+                and (not _eanch
+                     or _ecfg or _edef))
+        _coh39("external_segment_configuration_"
+               "coherence_trust", _eseg_state)
+        _rec39 = _raw("append_receipt")
+        _chain39 = _raw("append_receipt_chain")
+        _rhead39 = _raw("append_receipt_head_hash")
+        _rwrites39 = _raw("append_receipt_writes")
+        _ranch39 = _raw(
+            "append_receipt_writes_anchored")
+        if not _has("append_receipt",
+                    "append_receipt_chain",
+                    "append_receipt_head_hash",
+                    "append_receipt_writes",
+                    "append_receipt_writes_"
+                    "anchored") \
+                or type(_rec39) is not str \
+                or _rec39 not in _RECEIPT_VALUES \
+                or type(_chain39) is not str \
+                or not (_rhead39 is None
+                        or _sha(_rhead39)) \
+                or not (_rwrites39 is None
+                        or _int(_rwrites39, 1)) \
+                or not _int(_ranch39):
+            _rh_state = None
+        elif _sha(_chain39):
+            # Chain is the current receipt hash;
+            # head is the anchored receipt hash.
+            # Anchored at the current writes
+            # means head is that same receipt;
+            # anchored behind it means an
+            # earlier, different receipt;
+            # anchored zero means no head yet.
+            _rh_state = bool(
+                _rwrites39 is not None
+                and _ranch39 <= _rwrites39
+                and ((_ranch39 == _rwrites39
+                      and _rhead39 == _chain39)
+                     or (0 < _ranch39
+                         < _rwrites39
+                         and _sha(_rhead39)
+                         and _rhead39 != _chain39)
+                     or (_ranch39 == 0
+                         and _rhead39 is None)))
+        elif _chain39 in (
+                "unconfigured_named_owed",
+                "legacy_v1_migration_named"):
+            # No current chain hash: head is
+            # retained anchored history only,
+            # present exactly when anchored
+            # writes exist (legacy migration
+            # has anchored zero, head owed).
+            _rh_state = bool(
+                (_ranch39 > 0) == _sha(_rhead39)
+                and (_chain39 !=
+                     "legacy_v1_migration_named"
+                     or _ranch39 == 0))
+        else:
+            _rh_state = False
+        _coh39("receipt_head_chain_writes_"
+               "coherence_trust", _rh_state)
+        _wit39 = _raw("append_witness")
+        _logn39 = _raw("append_witness_log_entries")
+        _seq39 = _raw("seq")
+        _legn39 = _raw(
+            "legacy_prefix_bound_entries")
+        if not _has("append_witness",
+                    "append_witness_log_entries",
+                    "seq",
+                    "legacy_prefix_bound_"
+                    "entries") \
+                or type(_wit39) is not str \
+                or _wit39 not in _APPEND_VALUES \
+                or not (_logn39 is None
+                        or _int(_logn39)) \
+                or not _int(_seq39) \
+                or not _int(_legn39):
+            _log_state = None
+        elif _wit39 in (
+                "unconfigured_named_owed",
+                "unconfigured_after_seen_named"):
+            # No log read on these paths (the
+            # checkpoint may be retained, the
+            # log count is owed). Genesis
+            # reads the log (empty or legacy
+            # prefix) and falls to the bound.
+            _log_state = _logn39 is None
+        elif _wit39 == "configured_blocked":
+            # Blocked witness blocks the status
+            # (void above); never unblocked.
+            _log_state = False
+        elif _wit39 in (
+                "configured_genesis_unverified",
+                "configured_migration_unverified"):
+            # State-absent genesis/migration
+            # never sets the log count (breaker);
+            # present-state genesis reads it.
+            # Either way a read count covers
+            # any bound legacy prefix.
+            _log_state = bool(
+                _logn39 is None
+                or _logn39 >= _legn39)
+        else:
+            # No upper bound vs seq (breaker):
+            # a shared append log counts every
+            # dir's entries and repair-epoch
+            # rotation appends without a
+            # publish. A read count still
+            # covers any bound legacy prefix.
+            _log_state = bool(
+                _logn39 is not None
+                and _logn39 >= _legn39)
+        _coh39("append_log_entries_seq_coherence_"
+               "trust", _log_state)
+        _epoch39 = _raw("repair_epoch")
+        if not _has("append_receipt",
+                    "append_receipt_writes",
+                    "seq", "repair_epoch") \
+                or type(_rec39) is not str \
+                or _rec39 not in _RECEIPT_VALUES \
+                or not (_rwrites39 is None
+                        or _int(_rwrites39, 1)) \
+                or not _int(_seq39) \
+                or not _int(_epoch39):
+            _rw39_state = None
+        elif _rwrites39 is None:
+            # Writes owed only on owed/migration/
+            # legacy receipt paths.
+            _rw39_state = _rec39 in (
+                "unconfigured_named_owed",
+                "configured_migration_unverified",
+                "configured_current_keyed",
+                "configured_current_keyed_"
+                "shared_writable_named",
+                "configured_current_"
+                "unauthenticated_named",
+                "configured_behind_heal_owed")
+        elif _rec39 == "configured_blocked":
+            _rw39_state = False
+        else:
+            # One receipt write per publish
+            # plus genesis plus one per
+            # repair-epoch rotation (breaker:
+            # rotation rewrites the receipt
+            # with no publish); adoption jumps
+            # at most one past anchored, and
+            # anchored writes are themselves
+            # bounded likewise, so writes
+            # never exceed seq+1+epoch on an
+            # unblocked doc.
+            _rw39_state = bool(
+                _rec39 != "unconfigured_named_owed"
+                and _rwrites39 <= _seq39 + 1
+                + _epoch39)
+        _coh39("receipt_writes_seq_coherence_"
+               "trust", _rw39_state)
+        _segs_p39 = _raw("pruned_segments")
+        _head39 = _raw("head")
+        _seen39 = _raw("seen_txids")
+        if not _has("pruned_segments", "seq",
+                    "head", "seen_txids") \
+                or type(_segs_p39) is not list \
+                or not _int(_seq39) \
+                or not (_head39 is None
+                        or _sha(_head39)) \
+                or type(_seen39) is not list \
+                or not all(_sha(_x)
+                           for _x in _seen39):
+            _pb_state = None
+        elif not _segs_p39:
+            _pb_state = True
+        elif not all(
+                type(_s) is dict
+                and _int(_s.get("upto_seq"), 1)
+                and (_s.get("head") is None
+                     or _sha(_s.get("head")))
+                for _s in _segs_p39):
+            _pb_state = False
+        else:
+            # At the pruned boundary the state
+            # head is the last segment head;
+            # past it, later publishes are
+            # kept seen (never all pruned
+            # without a later segment).
+            _last39 = _segs_p39[-1]
+            _upto39 = _last39["upto_seq"]
+            _pb_state = bool(
+                _upto39 <= _seq39
+                and (_seq39 != _upto39
+                     or _last39.get("head")
+                     is None
+                     or _head39 == _last39["head"])
+                and (_seq39 <= _upto39
+                     or len(_seen39) > 0))
+        _coh39("pruned_head_seq_boundary_"
+               "coherence_trust", _pb_state)
     _finalize32()
     _finalize33()
     _finalize34()
@@ -12992,6 +13340,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize36()
     _finalize37()
     _finalize38()
+    _finalize39()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
