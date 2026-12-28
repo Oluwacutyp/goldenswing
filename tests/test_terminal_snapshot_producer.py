@@ -650,7 +650,27 @@ def test_pair_owed_and_claimed_live_unproven():
             lambda r, m: r.update(green="on"),
             lambda r, m: m.update(ready="on"),
             lambda r, m: r.update(live_proven="on"),
-            lambda r, m: m.update(live="live")):
+            lambda r, m: m.update(live="live"),
+            lambda r, m: r.update(ci_green=True),
+            lambda r, m: r.update(passed=True),
+            lambda r, m: m.update(success=True),
+            lambda r, m: m.update(verified=True),
+            lambda r, m: r.update(complete=True),
+            lambda r, m: r.update(ok=True),
+            lambda r, m: m.update(done=True),
+            lambda r, m: m.update(live_ready=True),
+            lambda r, m: r.update(green=1.0),
+            lambda r, m: r.update(green="passed"),
+            lambda r, m: m.update(green="success"),
+            lambda r, m: m.update(green="ok"),
+            lambda r, m: r.update(green="y"),
+            lambda r, m: m.update(green="enabled"),
+            lambda r, m: r.update(**{"live-proven": True}),
+            lambda r, m: m.update(**{"exact-ci-complete": True}),
+            lambda r, m: m.update(**{"live allowed": True}),
+            lambda r, m: r.update(claim={"a": {"b": {"c": {
+                "d": {"e": {"f": {"green": True}}}}}}}),
+            lambda r, m: r.update(claims={("green", True)})):
         forged = produce(build_sha=full)
         mutate(forged["receipt"], forged["manifest"])
         pair = verify_pair(

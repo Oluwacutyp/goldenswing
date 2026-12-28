@@ -588,29 +588,48 @@ def produce_manifest(mt5=None, *, symbol, identity_key=None, now=None,
 
 _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "live_allowed", "promotion_authorized",
-                      "ready", "exact_ci_complete"}
+                      "ready", "exact_ci_complete", "ci_green",
+                      "all_green", "ci_complete", "passed",
+                      "success", "verified", "proven",
+                      "complete", "ok", "done", "live_ready"}
+
+
+def _claimed_key(key) -> bool:
+    if not isinstance(key, str):
+        return False
+    norm = re.sub(r"[^a-z0-9]+", "_", key.strip().lower())
+    return norm.strip("_") in _CLAIMED_LIVE_KEYS
+
+
+def _claimed_truthy(item) -> bool:
+    return (item is True
+            or (type(item) in (int, float) and item == 1)
+            or (isinstance(item, str) and item.strip().lower()
+                in ("true", "yes", "1", "on", "green", "live",
+                    "complete", "ready", "passed", "success",
+                    "ok", "y", "enabled", "verified", "done")))
 
 
 def _claimed_live(value, depth=0, seen=None) -> bool:
     """Truthy/nested claimed green/live/ready, never echoed."""
-    if depth > 4 or not isinstance(value, (dict, list, tuple)):
+    if depth > 32 or not isinstance(
+            value, (dict, list, tuple, set, frozenset)):
         return False
     seen = seen or set()
     if id(value) in seen:
         return False
     seen.add(id(value))
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, tuple) and len(value) == 2 \
+            and _claimed_key(value[0]) \
+            and _claimed_truthy(value[1]):
+        return True
+    if isinstance(value, (list, tuple, set, frozenset)):
         return any(_claimed_live(item, depth + 1, seen)
-                   for item in value[:100])
+                   for item in list(value)[:100])
     for key, item in value.items():
-        if key in _CLAIMED_LIVE_KEYS and (
-                item is True
-                or (type(item) is int and item == 1)
-                or (isinstance(item, str) and item.strip().lower()
-                    in ("true", "yes", "1", "on", "green",
-                        "live", "complete", "ready"))):
+        if _claimed_key(key) and _claimed_truthy(item):
             return True
-        if isinstance(item, (dict, list, tuple)) \
+        if isinstance(item, (dict, list, tuple, set, frozenset)) \
                 and _claimed_live(item, depth + 1, seen):
             return True
     return False
