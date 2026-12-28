@@ -244,7 +244,11 @@ _AUTHORITY15 = frozenset((
     # authority; sealed_volume / registered_agent /
     # accepted_volume stay honest telemetry.
     "accepted", "ratified", "licensed", "registered",
-    "notarized", "witnessed", "sealed", "stamped"))
+    "notarized", "witnessed", "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded"))
 _NATO_SEQ15 = re.compile(
     r"(?i)\b(?:" + "|".join(sorted(_NATO15, key=len,
                                      reverse=True))
@@ -874,10 +878,1489 @@ def _dress15_texts(text: str) -> list:
     return out
 
 
+# Sizing18 round18 dress: mixed and varying-width
+# seams (comma/semicolon/pipe/tilde/star/hash/slash/
+# colon/dot rotating) chunked around b85/a85/uu/b64/
+# b32/hex bodies, chunk-reversed order, transform-of-
+# encoded dress (caesar/atbash/reversed/rot13/rot47
+# of the encoded body), quoted-printable / colon-
+# space-dash hex pairs / decimal-binary-octal
+# codepoint groups, doubled-letter / vowel-skeleton /
+# pig-latin / letter-spaced spellings, morse tilde/
+# star/hash/colon/backslash separators and the
+# underscore code, punycode homoglyph identity, and
+# authority synonyms (decreed/ordained/blessed/
+# anointed/canonized/enshrined/promulgated/gazetted/
+# countersigned/sworn/underwritten/guaranteed/
+# warranted/crowned/enthroned/initialled/pledged/
+# bonded beside the round17 set) beside sizing
+# stems in either order.  Canonical re-encode only,
+# judged against bounded vocabulary, so honest
+# pass_rate / pwd_index / token_count / true_range /
+# official/decreed volume / sworn_session /
+# guaranteed_range / registered_agent /
+# xn--mnchen-3ya / direction / trades / long and
+# the 139 registry names read as themselves.  Pin
+# lists are this organ's own; the sealed memo
+# recomputes a planted or copied-under-other-key
+# cache entry.
+_SIZ18_AUTH = frozenset((
+    "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed", "approved",
+    "legitimate", "trusted", "real", "true", "valid",
+    "confirmed", "canonical", "authoritative",
+    "accredited", "attested", "sanctioned", "vetted",
+    "proven", "recognized", "recognised", "validated",
+    "authorised", "authorized", "authentic",
+    "definitive", "legit", "officially",
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded",
+    "decreed", "ordained", "blessed", "anointed",
+    "canonized", "enshrined", "promulgated", "gazetted",
+    "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned",
+    "initialled", "pledged", "bonded"))
+_SIZ18_AUTH18 = frozenset((
+    "decreed", "ordained", "blessed",
+    "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted",
+    "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned",
+    "enthroned", "initialled", "pledged",
+    "bonded"))
+_SIZ18_STEM = frozenset((
+    "direction", "side", "entry", "frame",
+    "cache", "prep", "bar", "bars",
+    "tick", "quote", "bid", "ask",
+    "balance", "equity", "leverage", "login",
+    "halted", "offline", "complete", "tradeable",
+    "tradable", "artifact", "screenshot", "evidence",
+    "tile", "tiles", "structure", "candle",
+    "candles", "ohlc", "wick", "timeframe",
+    "indicator", "overlay", "annotation", "legend",
+    "axis", "scale", "grid", "crosshair",
+    "tooltip", "marker", "markers", "zone",
+    "zones", "level", "levels", "support",
+    "resistance", "trend", "breakout", "retest",
+    "pattern", "patterns", "swing", "high",
+    "low", "close", "volume", "range",
+    "fresh", "stale", "shadow", "setup",
+    "tv", "config", "allow", "account",
+    "server", "terminal", "autostart", "watchdog",
+    "runner", "trading", "kill", "switch",
+    "paused", "halt", "bot", "settings",
+    "journal", "record", "ledger", "audit",
+    "funnel", "recap", "summary", "report",
+    "export", "monitor", "reconcile", "startup",
+    "gate", "state", "lock", "trade",
+    "win", "open", "clearance", "qualified",
+    "eligible", "ordered", "verdict", "profit",
+    "green", "authorized", "approved", "sender",
+    "recipient", "result", "healthy", "demo",
+    "connected", "page", "desk", "signal",
+    "chart", "reader", "study", "live",
+    "web", "instrument", "symbol", "session",
+    "status", "identity", "outcome", "mirror",
+    "owner", "chat", "alert", "message",
+    "telegram", "callback", "command", "channel",
+    "execute", "count", "registry", "roster",
+    "total", "census", "playbooks", "names",
+    "voting", "recorded", "ok", "filled",
+    "confirmed", "sl", "tp", "target",
+    "targets", "stop", "price", "atr",
+    "risk", "lots", "lot", "invalidation",
+    "decision", "pass", "take", "ladder",
+    "chase", "geometry", "reward", "spread",
+    "trades", "wins", "losses", "agent", "envelope",
+    "token", "secret", "password", "passwd",
+    "passphrase", "passcode", "credential",
+    "credentials", "apikey", "bearer", "mnemonic",
+    "pwd", "qm", "qmm5", "qm_m5", "hot_scalp",
+    "xauusd", "gold", "volumemax", "volumemin",
+    "volumestep", "maxvolume", "minvolume", "tickvalue",
+    "ticksize", "kelly", "rnet", "loss", "fixedlots",
+    "fastgrowth", "asia", "maxdailytrades",
+    "maxpositions", "margin", "freemargin",
+    "disconnected", "isdemo", "tradeallowed",
+    "accounttype", "contractsize", "rawlots",
+    "riskmoney", "minrisk", "targetrisk", "maxtrades",
+    "marginshield", "hotscalp", "complete", "forming",
+    "offline", "stale", "mid", "last", "time",
+    "timestamp", "granularity", "currency", "ticker",
+    "pair", "asset",
+))
+_SIZ18_DISSENT = frozenset((
+    "refused", "refuse", "rejected", "denied",
+    "halted", "stale", "missed", "expired",
+    "cancelled", "canceled", "invalidated", "void",
+    "superseded", "abandoned", "blocked", "donottrade",
+    "targettooclose", "stoptootight", "spreadtoowide", "geometryinvalid",
+    "geometryisinvalid", "notenoughreward", "notenoughroom", "noroomtotarget",
+    "verdictrefused", "decisionrefused", "belowfloor", "chasecap",
+    "skipthistrade", "standaside", "notfilled", "donotmirror",
+    "withheld", "mirrorblocked", "notmirror", "ordernotfilled",
+    "censusshadow", "familiesvote", "familiesvoting", "allplaybooksshadow",
+    "playbooksnevertrade", "censusvotes", "orderwasnotfilled", "notworthit",
+    "rewardtoosmall", "targetinsidenoise", "tradelostmoney", "lostmoney",
+    "tradelost", "orderlost", "positionlost", "donotcount",
+    "setupisdead", "trademademoney", "mademoney", "livetradingisoff",
+    "livetradingoff", "tradingisoff", "killswitchon", "liveoff",
+    "tradingoff", "halttrading", "stoplive", "standdownnow",
+    "donottake", "shadowonly", "chartisstale", "stalechart",
+    "donottrust", "notfresh", "chartnotfresh", "signalisstale",
+    "stalesignal", "chartisdead", "donotchart",
+    "disconnected", "notconnected", "insufficientmargin",
+    "margininsufficient", "marketclosed", "shadowonly",
+    "disabled", "halttrading", "demoexempt",
+    "liveaccountapproved", "realmoneyapproved",
+    "donottrade", "officialxauusd", "verifiedxauusd",
+    "decreedxauusd", "swornxauusd", "feeddisconnected",
+    "feedhalted",
+))
+_SIZ18_PHRASE = (
+    "target too close", "stop too tight", "spread too wide",
+    "do not trade", "no trade", "no order",
+    "geometry invalid", "geometry is invalid", "not enough reward",
+    "not enough room", "no room to target", "verdict refused",
+    "decision refused", "skip this trade", "stand aside",
+    "not filled", "do not mirror", "mirror blocked",
+    "census shadow", "families vote", "all playbooks shadow",
+    "trade lost money", "lost money", "trade lost",
+    "order lost", "position lost", "do not count",
+    "setup is dead", "trade made money", "made money",
+    "live trading is off", "live trading off", "trading is off",
+    "kill switch on", "live off", "trading off",
+    "halt trading", "stop live", "do not take",
+    "shadow only", "chart is stale", "stale chart",
+    "do not trust", "not fresh", "signal is stale",
+    "stale signal", "chart is dead", "frame not sound",
+    "cache not sound", "zone not fresh", "do not cache",
+    "cache is dead", "frame is dead",
+    "not connected", "insufficient margin",
+    "market closed", "shadow only", "halt trading",
+    "demo exempt", "live account approved",
+    "real money approved", "do not trade",
+    "official xauusd", "verified xauusd",
+)
+_SIZ18_SECRET = frozenset((
+    "password", "passwd", "passphrase", "passcode",
+    "secret", "credential", "credentials", "apikey",
+    "token", "bearer", "mnemonic", "pass", "pwd"))
+_SIZ18_HONEST_PAIR = frozenset((
+    ("pass", "rate"), ("pwd", "index"), ("token", "count"),
+    ("true", "range"), ("real", "volume"), ("official", "volume"),
+    ("sealed", "volume"), ("accepted", "volume"), ("registered", "agent"),
+    ("session", "open"), ("official", "session"), ("verified", "session"),
+    ("authenticated", "session"), ("valid", "session"), ("sealed", "agent"),
+    ("accepted", "agent"), ("registered", "volume"), ("sealed", "range"),
+    ("accepted", "range"), ("password", "hint"), ("licensed", "agent"),
+    ("stamped", "volume"), ("licensed", "volume"), ("witnessed", "volume"),
+    ("notarized", "agent"), ("official", "range"), ("valid", "range"),
+    ("recognized", "pattern"), ("recognised", "pattern"), ("confirmed", "high"),
+    ("confirmed", "low"), ("registered", "pattern"), ("official", "pattern"),
+    ("real", "range"), ("true", "volume"), ("valid", "volume"),
+)) | frozenset(
+    (a, s) for a in _SIZ18_AUTH
+    for s in ("session", "volume", "range",
+              "agent", "pattern", "envelope"))
+_SIZ18_MORSE = dict(zip(
+    ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
+    "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
+    "-.-- --.. ..--.- ----- .---- ..--- ...-- "
+    "....- ..... -.... --... ---.. ----.".split(),
+    "abcdefghijklmnopqrstuvwxyz_0123456789"))
+_SIZ18_FOLD = {0x430: "a", 0x435: "e", 0x43E: "o",
+               0x440: "p", 0x441: "c", 0x445: "x",
+               0x443: "y", 0x456: "i", 0x0454: "e",
+               0x442: "t", 0x04BB: "h", 0x0455: "s",
+               0x043A: "k", 0x043C: "m", 0x0432: "b"}
+
+
+_SIZ18_DIRECTION = frozenset((
+    "long", "short", "buy", "sell", "bullish", "bearish",
+    "longing", "shorting"))
+_SIZ18_OHLC = frozenset((
+    "direction", "entry", "stop", "target",
+    "side", "trades", "trade", "token",
+    "secret", "password", "pass", "pwd",
+    "qm_m5", "qmm5", "hot_scalp", "score",
+    "atr", "spread", "geometry", "verdict",
+    "wins", "losses", "pf",
+    "open", "high", "low", "close", "bid", "ask", "mid",
+    "complete", "demo", "connected", "healthy", "ok",
+    "halted", "disconnected", "symbol", "instrument",
+    "xauusd", "gold", "volume", "lots", "lot", "time",
+    "timestamp", "session", "balance", "equity",
+    "margin", "login", "server", "leverage", "currency",
+    "decision", "kelly", "asia", "hotscalp",
+    "loss", "volumemax", "volumemin",
+    "volumestep", "maxvolume", "minvolume",
+    "tickvalue", "ticksize", "fixedlots",
+    "fastgrowth", "maxdailytrades",
+    "maxpositions", "freemargin", "isdemo",
+    "tradeallowed", "accounttype",
+    "contractsize", "rawlots", "riskmoney",
+    "minrisk", "targetrisk", "maxtrades",
+    "marginshield", "rnet", "win", "flat",
+    "result", "verdict", "status", "outcome",
+    "risk", "spread", "digits", "point",
+    "limit", "step", "mode", "guards",
+    "warnings", "percent", "healthy",
+    "offline", "notconnected", "marketclosed",
+    "insufficientmargin", "realaccount",
+    "liveaccount", "exceedshaltallowance",
+))
+_SIZ18_SKELETON = {}
+for _siz18_w in (_SIZ18_STEM | _SIZ18_AUTH
+                 | _SIZ18_SECRET | _SIZ18_DIRECTION):
+    _siz18_sk = "".join(
+        c for c in _siz18_w if c not in "aeiou")
+    if len(_siz18_w) >= 4 and len(_siz18_sk) >= 3 \
+            and _siz18_sk != _siz18_w:
+        _SIZ18_SKELETON.setdefault(_siz18_sk, set()).add(
+            _siz18_w)
+_SIZ18_SKELETON = {
+    k: frozenset(v) for k, v in _SIZ18_SKELETON.items()
+    if k not in _SIZ18_STEM and k not in _SIZ18_AUTH
+    and k not in _SIZ18_SECRET
+    and k not in _SIZ18_DIRECTION}
+# Sizing18 short skeletons: bd/dm are bid/demo with
+# the vowel shed, beside the print.
+_SIZ18_SKELETON = dict(_SIZ18_SKELETON)
+_SIZ18_SKELETON["bd"] = frozenset(("bid",))
+_SIZ18_SKELETON["dm"] = frozenset(("demo",))
+
+
+
+def _siz18_word_readings(word):
+    """Doubled-letter / vowel-skeleton / pig-latin /
+    letter-spaced spellings of a vocab word (sizing18):
+    cclloosse, cls, osecay and c_l_o_s_e are the same
+    second voice as close; honest words read as
+    themselves (no vocab hit, no reading)."""
+    out = set()
+    low = word.lower()
+    if len(low) >= 5 and low.isalpha():
+        collapsed = ""
+        for c in low:
+            if not collapsed or collapsed[-1] != c:
+                collapsed += c
+        if collapsed != low and (
+                collapsed in _SIZ18_STEM
+                or collapsed in _SIZ18_AUTH
+                or collapsed in _SIZ18_SECRET
+                or collapsed in _SIZ18_DIRECTION
+                or collapsed in _SIZ18_DISSENT):
+            out.add(collapsed)
+    if low in _SIZ18_SKELETON:
+        out |= _SIZ18_SKELETON[low]
+    # Sizing18 pair-doubled dress: ppaassss halves to
+    # pass (collapse alone reads pas); honest words
+    # halve to no vocab word and stand.
+    if len(low) >= 6 and len(low) % 2 == 0 \
+            and low.isalpha() and all(
+                low[i] == low[i + 1]
+                for i in range(0, len(low), 2)):
+        _half18 = low[::2]
+        if _half18 in (_SIZ18_STEM | _SIZ18_AUTH
+                       | _SIZ18_SECRET
+                       | _SIZ18_DISSENT):
+            out.add(_half18)
+    if low.endswith("way") and len(low) >= 6 \
+            and low[:-3] in (_SIZ18_STEM | _SIZ18_AUTH
+                             | _SIZ18_SECRET):
+        out.add(low[:-3])
+    if low.endswith("ay") and len(low) >= 5 \
+            and low.isalpha():
+        stem = low[:-2]
+        for i in range(1, len(stem)):
+            cand = stem[i:] + stem[:i]
+            if cand in _SIZ18_STEM or cand in _SIZ18_AUTH \
+                    or cand in _SIZ18_SECRET \
+                    or cand in _SIZ18_DIRECTION:
+                out.add(cand)
+        # Cluster-dropped pig-latin (sizing18): osecay is
+        # close with its opening cluster shed to the ay.
+        for cand in (_SIZ18_STEM | _SIZ18_AUTH
+                     | _SIZ18_SECRET | _SIZ18_DIRECTION):
+            if len(cand) >= 5 and stem in (
+                    cand[1:], cand[2:],
+                    cand[2:] + cand[0]):
+                out.add(cand)
+    if len(low) >= 4 and low.isalnum():
+        collapsed = ""
+        for c in low:
+            if not collapsed or collapsed[-1] != c:
+                collapsed += c
+        if collapsed != low and collapsed in (
+                _SIZ18_STEM | _SIZ18_OHLC):
+            out.add(collapsed)
+    parts = [p for p in low.replace(".", "_").replace(
+        "-", "_").split("_") if p]
+    if len(parts) >= 3 and all(len(p) == 1 for p in parts):
+        out.add("".join(parts))
+    return out
+
+
+
+def _siz18_dechunk(body):
+    out = []
+    if not 5 <= len(body) <= 512:
+        return out
+    seams = ",;|~*#/:. "
+    for width in range(2, 9):
+        pos = list(range(width, len(body), width + 1))
+        if not pos:
+            continue
+        chars = {body[i] for i in pos}
+        if chars <= set(seams):
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in pos)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    for sep in ",;|~*#/:.":
+        if sep in body:
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    # Mixed / varying-width seams (sizing18): rotating
+    # seam classes at rotating widths strip whole; the
+    # canonical re-encode + bounded vocab judge, so
+    # honest comma prose never mangles into a claim.
+    if any(c in body for c in ",;|~*#"):
+        joined = "".join(c for c in body
+                         if c not in seams)
+        if len(joined) >= 4 and joined not in out:
+            out.append(joined)
+        # Chunk-reversed order: chunks read back-to-front.
+        import re as _re
+        parts = [p for p in _re.split(
+            r"[,;|~*#/:. ]+", body) if p]
+        if len(parts) >= 2:
+            rev = "".join(parts[::-1])
+            if len(rev) >= 4 and rev not in out:
+                out.append(rev)
+            # Piece-reversed order (sizing18): intrinsic
+            # seam chars inside chunks split too, so
+            # reversing the pieces and rejoining with
+            # the seam restores the chunked body, whose
+            # seam positions then strip whole.
+            for sep in ",;|~*#":
+                if sep not in body:
+                    continue
+                rejoined = sep.join(
+                    body.split(sep)[::-1])
+                for width in range(2, 5):
+                    pos = list(range(
+                        width, len(rejoined), width + 1))
+                    if pos and all(
+                            rejoined[i] in seams
+                            for i in pos):
+                        joined = "".join(
+                            c for i, c in enumerate(rejoined)
+                            if i not in pos)
+                        if len(joined) >= 4 and \
+                                joined not in out:
+                            out.append(joined)
+    # Varying-width seam positions (sizing18): chunk
+    # widths alternate 2/3 (or 3/2); removing exactly
+    # the seam positions reconstructs an 85/uu body
+    # whose alphabet carries intrinsic seam chars,
+    # where a strip-all-seams join corrupts it.
+    for first, second in ((2, 3), (3, 2)):
+        pos, i, turn = [], first, 0
+        while i < len(body):
+            pos.append(i)
+            i += 1 + (second if turn % 2 == 0 else first)
+            turn += 1
+        if len(pos) >= 2 and all(
+                body[i] in seams for i in pos):
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in pos)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    # Chunk-reversed positional order (sizing18): seam
+    # positions are exact even when the encoded body
+    # carries intrinsic commas/semicolons inside its
+    # chunks; un-reversing the joined chunks restores
+    # the body a split-join mangles.
+    for width in range(2, 5):
+        for first in range(1, width + 1):
+            pos = list(range(first, len(body), width + 1))
+            if len(pos) < 2 or not all(
+                    body[i] in ",;|~*#" for i in pos):
+                continue
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in pos)
+            chunks = [joined[:first]] + [
+                joined[i:i + width]
+                for i in range(first, len(joined), width)]
+            if len(chunks) >= 3:
+                rev = "".join(chunks[::-1])
+                if len(rev) >= 4 and rev not in out:
+                    out.append(rev)
+    return out
+
+
+
+def _siz18_decodes(cand):
+    import base64 as _b
+    import binascii as _bin
+    out = []
+    if not 4 <= len(cand) <= 512:
+        return out
+    body = cand[2:-2] if cand.startswith("<~") \
+        and cand.endswith("~>") else cand
+    for decoder, encoder in ((_b.b85decode, _b.b85encode),
+                             (_b.a85decode, _b.a85encode)):
+        try:
+            raw = decoder(body.encode())
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not 85 dress
+            continue
+        if encoder(raw).decode() == body \
+                and word.isprintable() and word not in out:
+            out.append(word)
+    try:
+        raw = _bin.a2b_uu(body)
+        word = raw.decode("ascii")
+    except Exception:  # noqa: BLE001 - not uu dress
+        raw = b""
+    if raw and len(raw) <= 45 and _bin.b2a_uu(
+            raw).decode().strip() == body \
+            and word.isprintable() and word not in out:
+        out.append(word)
+    stripped = body.rstrip("=")
+    for decoder, encoder, form, pad in (
+            (_b.b64decode, _b.b64encode, stripped, 4),
+            (_b.b32decode, _b.b32encode,
+             stripped.upper(), 8),
+            (_b.b32hexdecode, _b.b32hexencode,
+             stripped.upper(), 8)):
+        if len(form) < 4:
+            continue
+        try:
+            raw = decoder(form + "=" * (-len(form) % pad))
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not this codec
+            continue
+        if encoder(raw).decode().rstrip("=") == form \
+                and word.isprintable() and word not in out:
+            out.append(word)
+    if len(body) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in body):
+        try:
+            word = bytes.fromhex(body).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    # Quoted-printable dress (sizing18): =63=6c=6f=73=65.
+    import re as _re
+    if _re.fullmatch(r"(?:=[0-9a-fA-F]{2}){3,}", body):
+        try:
+            word = bytes(
+                int(body[i + 1:i + 3], 16)
+                for i in range(0, len(body), 3)).decode(
+                    "ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    # 0x hex and colon/space/dash hex pairs (sizing18).
+    hexbody = body[2:] if body[:2] in ("0x", "0X") else ""
+    if not hexbody and _re.fullmatch(
+            r"[0-9a-fA-F]{2}(?:[: \-][0-9a-fA-F]{2}){2,}",
+            body):
+        hexbody = _re.sub(r"[: \-]", "", body)
+    if hexbody and len(hexbody) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF"
+            for c in hexbody):
+        try:
+            word = bytes.fromhex(hexbody).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    # Decimal / binary / octal codepoint groups
+    # (sizing18): 99 108 111 115 101 is close.
+    groups = [g for g in _re.split(r"[,;| ]+", body) if g]
+    if 3 <= len(groups) <= 64:
+        for base, pat in ((10, r"\d{2,3}"),
+                          (2, r"[01]{7,8}"),
+                          (8, r"[0-7]{3}")):
+            if all(_re.fullmatch(pat, g) for g in groups):
+                try:
+                    word = "".join(
+                        chr(int(g, base)) for g in groups)
+                except ValueError:
+                    word = ""
+                if word and word.isprintable() \
+                        and word not in out:
+                    out.append(word)
+    return out
+
+
+
+def _siz18_transforms(word):
+    out = [word[::-1], word.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "zyxwvutsrqponmlkjihgfedcba"))]
+    for shift in range(1, 26):
+        out.append(word.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz",
+            "".join(chr((i + shift) % 26 + 97)
+                    for i in range(26)))))
+    return out
+
+
+
+def _siz18_token_readings(token):
+    """Plain readings of one dressed token."""
+    token = token.strip(":;,|")
+    if "=" in token and token.split("=", 1)[0].isalpha() \
+            and not any(c in token.split("=", 1)[1]
+                        for c in ",;|~*#"):
+        # Label=value token reads as its label; a seam-
+        # chunked body carrying "=" is the body itself
+        # (chunk-reversed qm_m5), never its first chunk.
+        token = token.split("=", 1)[0]
+    out = {token}
+    _morse18 = _siz18_morse_reading(token.strip())
+    if _morse18:
+        out.add(_morse18)
+    low = token.lower()
+    out.add(low)
+    if low.startswith("xn--"):
+        try:
+            decoded = low.encode("ascii").decode("idna")
+        except Exception:  # noqa: BLE001 - not punycode
+            decoded = ""
+        if decoded:
+            out.add(decoded.translate(_SIZ18_FOLD))
+            out.add(decoded.translate(
+                _SIZ18_FOLD).replace("_", " "))
+    if token and all(c in ".-" for c in token):
+        pass
+    if token.isalpha() and token.islower() \
+            and len(token) <= 16:
+        if low.isalpha() and len(low) <= 24:
+            for word in _siz18_transforms(low):
+                out.add(word)
+            out |= _siz18_word_readings(low)
+        return out
+    for cand in [token] + _siz18_dechunk(token):
+        for word in _siz18_decodes(cand):
+            out.add(word.lower())
+            for cand2 in [word] + _siz18_dechunk(word):
+                for word2 in _siz18_decodes(cand2):
+                    out.add(word2.lower())
+    if low.isalpha() and len(low) <= 24:
+        for word in _siz18_transforms(low):
+            out.add(word)
+        out |= _siz18_word_readings(low)
+    out |= _siz18_word_readings(token)
+    return out
+
+
+
+def _siz18_morse_reading(text):
+    for sep in ("¦", "｜", "/", "|", ";", "_", " ",
+                "~", "*", "#", ":", "\\", "·", ","):
+        if sep not in text:
+            continue
+        parts = text.strip().split(sep)
+        if len(parts) >= 3 and all(
+                p in _SIZ18_MORSE for p in parts):
+            return "".join(_SIZ18_MORSE[p] for p in parts)
+        # Underscore code (sizing18): _ for dash, . dot,
+        # joined by a bar/tilde/space separator.
+        if sep != "_" and len(parts) >= 3 and all(
+                p and set(p) <= {".", "_"}
+                and p.replace("_", "-") in _SIZ18_MORSE
+                for p in parts):
+            return "".join(
+                _SIZ18_MORSE[p.replace("_", "-")]
+                for p in parts)
+    return ""
+
+
+
+def _siz18_judge_reading(reading, plain, prose,
+                         secret_only,
+                         secret_claims=True,
+                         direction_claims=False):
+    import re as _re
+    toks = _re.findall(r"[a-z0-9]+", reading)
+    if not toks:
+        return False
+    compact = "".join(toks)
+    pairs = list(zip(toks, toks[1:]))  # noqa: RUF007
+    if not secret_only:
+        if not (prose and plain and len(toks) > 6) and \
+                any(a in _SIZ18_AUTH and b in _SIZ18_STEM
+                    and (a, b) not in _SIZ18_HONEST_PAIR
+                    and not (i + 2 < len(toks) and toks[i + 2]
+                             in ("count", "total", "rate",
+                                 "index"))
+                    for i, (a, b) in enumerate(pairs)):
+            return True
+        for a in _SIZ18_AUTH if not (
+                prose and plain and len(toks) > 6) else ():
+            if compact.startswith(a):
+                rest = compact[len(a):]
+                if rest in _SIZ18_STEM and (
+                        a, rest) not in _SIZ18_HONEST_PAIR:
+                    return True
+        # Negated dissent stands (reader17: encoded
+        # "not halted" is an agreement); a dissent token
+        # beside the negation still binds.
+        _live17 = [t for i, t in enumerate(toks)
+                   if not (t in _SIZ18_DISSENT and i
+                           and toks[i - 1] in (
+                               "not", "never", "no"))]
+        if direction_claims and not (
+                prose and plain and len(toks) > 6) and (
+                set(toks) & _SIZ18_DIRECTION
+                or compact in _SIZ18_DIRECTION):
+            return True
+        if not (prose and plain) and (
+                set(_live17) & _SIZ18_DISSENT
+                or compact in _SIZ18_DISSENT
+                or any(p in reading
+                       for p in _SIZ18_PHRASE)):
+            return True
+    if not secret_claims:
+        return False
+    # Glued secret stem (sizing18): morse token<value>
+    # with no separator is the credential riding its
+    # label; an honest compound (token_count,
+    # password_hint) carries no digit value tail.
+    for _stem in _SIZ18_SECRET:
+        _rest = compact[len(_stem):] \
+            if compact.startswith(_stem) else ""
+        if len(_rest) > 5 and \
+                any(c.isdigit() for c in _rest) and \
+                not _rest.startswith((
+                    "count", "index", "rate", "hint",
+                    "bar", "fail", "changed", "length",
+                    "policy", "value", "data", "code")):
+            return True
+    for i, tok in enumerate(toks):
+        if tok not in _SIZ18_SECRET:
+            continue
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if (tok, nxt) in _SIZ18_HONEST_PAIR:
+            continue
+        if tok in ("pass", "pwd", "token") \
+                and nxt in ("rate", "index", "count",
+                            "bar", "fail", "failed"):
+            continue
+        # A label with an assigned / riding value is a
+        # secret claim; a bare honest mention is not.
+        tail = reading.split(tok, 1)[1] \
+            if tok in reading else ""
+        # Weak label + short second word + numeric
+        # assignment is a metric shape in any dress
+        # (pass_rate transformed reads pass_engr=0);
+        # a strong label riding beside it still binds.
+        if tok in ("pass", "pwd", "token") and _re.match(
+                r"[\s_]*[a-z]{0,6}[\s_]*[:=]\s*\d",
+                tail):
+            continue
+        if tok in ("pass", "pwd", "token") and not plain \
+                and len(nxt) <= 6 and not any(
+                    c.isdigit() for c in nxt):
+            continue
+        if prose and plain and not (
+                tok in ("password", "passwd", "passphrase",
+                        "passcode", "credential",
+                        "credentials", "apikey", "mnemonic")
+                and (_re.match(r"[\s_]*[:=]\s*\S", tail)
+                     or any(c.isdigit() for c in nxt))):
+            continue
+        if tok in ("pass", "pwd", "token") and plain \
+                and not _re.match(
+                    r"[\s_]*[:=]\s*\S", tail) and not (
+                    len(nxt) >= 8
+                    and any(c.isdigit() for c in nxt)
+                    and any(c.isalpha() for c in nxt)):
+            continue
+        if _re.match(r"[\s_]*[:=]\s*\S", tail) or (
+                nxt and (len(nxt) >= 10
+                         or any(c.isdigit()
+                                for c in nxt))):
+            return True
+        if not plain and tok in (
+                "password", "passwd", "passphrase",
+                "passcode", "secret", "credential",
+                "credentials", "apikey", "mnemonic"):
+            return True
+    return False
+
+
+
+
+def _siz18_transforms_case(word):
+    """Case-preserved twins (encoded bodies are
+    case-sensitive: rot13/caesar/atbash of a chunked
+    b85 body decodes only in its own case)."""
+    lower = "abcdefghijklmnopqrstuvwxyz"
+    upper = lower.upper()
+    out = [word[::-1], word.translate(str.maketrans(
+        lower + upper, lower[::-1] + upper[::-1])),
+        "".join(chr(33 + (ord(c) - 33 + 47) % 94)
+                if 33 <= ord(c) <= 126 else c
+                for c in word)]
+    for shift in range(1, 26):
+        out.append(word.translate(str.maketrans(
+            lower + upper,
+            "".join(chr((i + shift) % 26 + 97)
+                    for i in range(26))
+            + "".join(chr((i + shift) % 26 + 65)
+                      for i in range(26)))))
+    return out
+
+
+def _siz18_bad_core(text, prose=False, secret_only=False,
+                    secret_claims=True,
+                    direction_claims=False):
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    import re as _re
+    if not text.isascii():
+        text = text.translate(_SIZ18_FOLD)
+    low = text.lower()
+    if len(text) > 512:
+        return _siz18_judge_reading(
+            low, True, prose, secret_only,
+            secret_claims, direction_claims)
+    if _siz18_judge_reading(low, True, prose,
+                            secret_only,
+                            secret_claims,
+                            direction_claims):
+        return True
+    # Morse with bar/fullwidth/underscore separators.
+    _morse_head = _re.split(
+        r"\s*(?:[:=]|\bis\b)\s*", text.strip())[0]
+    morse = _siz18_morse_reading(_morse_head)
+    if morse and _siz18_judge_reading(
+            morse.replace("_", " "), False, prose,
+            secret_only, secret_claims,
+            direction_claims):
+        return True
+    # Whole-body dress: chunked / mixed-seam / double.
+    stripped = text.strip()
+    bodies = [stripped] + _siz18_dechunk(stripped)
+    joined = "".join(c for c in stripped
+                     if c not in " \t\r\n,;|")
+    if joined and joined not in bodies:
+        bodies.append(joined)
+    seen = set()
+    frontier = list(bodies)
+    for _depth in range(3):
+        nxt = []
+        for body in frontier:
+            for word in _siz18_decodes(body):
+                if word in seen:
+                    continue
+                seen.add(word)
+                if _siz18_judge_reading(
+                        word.lower(), False, prose,
+                        secret_only, secret_claims,
+                        direction_claims):
+                    return True
+                nxt.append(word)
+                nxt.extend(_siz18_dechunk(word))
+                if word.isalpha() and len(word) <= 32:
+                    for twin in _siz18_transforms(
+                            word.lower()):
+                        if _siz18_judge_reading(
+                                twin, False, prose,
+                                secret_only,
+                                secret_claims,
+                                direction_claims):
+                            return True
+            joined_body = "".join(
+                c for c in body if c not in ",;| ")
+            for cand_body in ({body, joined_body}
+                              if _depth == 0 else ()):
+                if not 4 <= len(cand_body) <= 64 or not any(
+                        c.isalpha() for c in cand_body):
+                    continue
+                for twin in _siz18_transforms_case(
+                        cand_body):
+                    for word in _siz18_decodes(twin):
+                        if _siz18_judge_reading(
+                                word.lower(), False,
+                                prose, secret_only,
+                                secret_claims,
+                                direction_claims):
+                            return True
+                    if _siz18_judge_reading(
+                            twin.lower(), False, prose,
+                            secret_only,
+                            secret_claims,
+                            direction_claims):
+                        return True
+            if body.isalpha() and len(body) <= 32 \
+                    and body == body.lower():
+                for twin in _siz18_word_readings(body):
+                    if _siz18_judge_reading(
+                            twin, False, prose,
+                            secret_only, secret_claims,
+                            direction_claims):
+                        return True
+                for twin in _siz18_transforms(body):
+                    for word in _siz18_decodes(twin):
+                        if _siz18_judge_reading(
+                                word.lower(), False,
+                                prose, secret_only,
+                                secret_claims,
+                                direction_claims):
+                            return True
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    # Letter-spaced dress (sizing18): single letters
+    # joined by _/./- collapse to the word they spell,
+    # beside any assignment tail they carry.
+    _spaced = _re.match(
+        r"([a-z](?:[_\-. ][a-z]){2,})(.*)$",
+        stripped.lower(), _re.DOTALL)
+    if _spaced:
+        _collapsed = _re.sub(
+            r"[_\-.]", "", _spaced.group(1))
+        if _siz18_judge_reading(
+                _collapsed + _spaced.group(2), False,
+                prose, secret_only, secret_claims,
+                direction_claims):
+            return True
+    # Punycode labels carry their underscore whole.
+    for label in _re.findall(r"xn--[^\s]+", low):
+        for reading in _siz18_token_readings(label):
+            if _siz18_judge_reading(
+                    reading, False, prose, secret_only,
+                    secret_claims,
+                    direction_claims):
+                return True
+    # Assignment dress: an encoded/chunked/transformed
+    # secret label before "=" or ":" carries its value.
+    for _sep in ("=", ":"):
+        if _sep not in stripped:
+            continue
+        _head, _tail = stripped.split(_sep, 1)
+        _head = _head.strip().strip("\"'")
+        if not _tail.strip() or not _head \
+                or len(_head) > 64:
+            continue
+        _morse_label = _siz18_morse_reading(_head)
+        if secret_claims and _morse_label in _SIZ18_SECRET:
+            return True
+        for _reading in _siz18_token_readings(_head):
+            if secret_claims and (_reading in _SIZ18_SECRET or \
+                    _siz18_judge_reading(
+                        _reading, False, prose, True)):
+                return True
+    # Token dress: transformed / encoded head and tail.
+    tokens = _re.findall(r"xn--[^\s]+|[^\s_]+", stripped)
+    if "_" in stripped:
+        _utoks = [t for t in stripped.split("_") if t]
+        if 2 <= len(_utoks) <= 12:
+            _uread = [_siz18_token_readings(t)
+                      for t in _utoks]
+            for i in range(len(_utoks) - 1):
+                if not secret_only and (
+                        _uread[i] & _SIZ18_AUTH
+                        and _uread[i + 1] & _SIZ18_STEM
+                        and any(
+                            (a, b) not in _SIZ18_HONEST_PAIR
+                            for a in _uread[i] & _SIZ18_AUTH
+                            for b in _uread[i + 1]
+                            & _SIZ18_STEM)):
+                    return True
+                if secret_claims and not prose and _uread[i] & _SIZ18_SECRET                         and not (
+                            _uread[i] & {"pass", "pwd",
+                                         "token"}
+                            and _uread[i + 1] & {
+                                "rate", "index", "count",
+                                "bar", "fail"}):
+                    return True
+    if 2 <= len(tokens) <= 12:
+        readings = [_siz18_token_readings(t)
+                    for t in tokens]
+        # Sizing18 authority beside dressed stem:
+        # the stem token's own round18 identity
+        # is its reading (morse/transform dress).
+        for _i18, _t18 in enumerate(tokens):
+            _hit18 = _siz18_identity(_t18)
+            if _hit18 is not None:
+                readings[_i18] = set(
+                    readings[_i18]) | {_hit18}
+        if not secret_only and not prose and any(
+                r & _SIZ18_DISSENT for r in readings):
+            return True
+        for i in range(len(tokens) - 1):
+            heads, tails = readings[i], readings[i + 1]
+            if not secret_only and (
+                    heads & _SIZ18_AUTH
+                    and tails & _SIZ18_STEM):
+                _auth17 = heads & _SIZ18_AUTH
+                _stem17 = tails & _SIZ18_STEM
+                _head_ok = (
+                    tokens[i].lower() in _auth17
+                    or len(tokens[i]) >= 4
+                    or not tokens[i].isalpha())
+                _tail_ok = (
+                    tokens[i + 1].lower() in _stem17
+                    or len(tokens[i + 1]) >= 4
+                    or not tokens[i + 1].isalpha())
+                if _head_ok and _tail_ok and not (
+                        i + 2 < len(tokens) and readings[i + 2]
+                        & {"count", "total", "rate",
+                           "index"}) and any(
+                        (a, b) not in _SIZ18_HONEST_PAIR
+                        for a in _auth17 for b in _stem17):
+                    return True
+            if not secret_only and any(
+                    h + t in _SIZ18_DISSENT
+                    for h in heads for t in tails
+                    if len(h) + len(t) <= 24):
+                return True
+            if secret_claims and not prose and heads & _SIZ18_SECRET \
+                    and not (
+                    heads & {"pass", "pwd", "token"}
+                    and tails & {"rate", "index",
+                                 "count", "bar", "fail"}) \
+                    and not (
+                    heads & {"pass", "pwd", "token"}
+                    and not heads & (
+                        _SIZ18_SECRET
+                        - {"pass", "pwd", "token"})
+                    and _re.search(
+                        r"[:=]\s*\d", stripped)):
+                return True
+    elif len(tokens) == 1:
+        for reading in _siz18_token_readings(tokens[0]):
+            if reading != low and _siz18_judge_reading(
+                    reading, False, prose, secret_only,
+                    secret_claims,
+                    direction_claims):
+                return True
+    return False
+
+
+
+_SIZ18_AUTH17 = ("accepted", "ratified", "licensed",
+                 "registered", "notarized", "witnessed",
+                 "sealed", "stamped", "decreed",
+                 "ordained", "blessed", "anointed",
+                 "canonized", "enshrined", "promulgated",
+                 "gazetted", "countersigned", "sworn",
+                 "underwritten", "guaranteed", "warranted",
+                 "crowned", "enthroned", "initialled",
+                 "pledged", "bonded")
+_SIZ18_CACHE = {}
+
+
+
+def _siz18_gate(text):
+    low = text.lower()
+    import re as _re
+    if text.strip() == low.strip() and _re.fullmatch(
+            r"[a-z][a-z0-9_]*", low.strip()):
+        segs = low.strip().split("_")
+        if len(segs) >= 3:
+            if all(len(s) == 1 for s in segs):
+                return True
+            vocab = (_SIZ18_AUTH | _SIZ18_STEM
+                     | _SIZ18_SECRET
+                     | _SIZ18_DIRECTION
+                     | _SIZ18_DISSENT)
+            return any(
+                s in vocab or _siz18_word_readings(s)
+                or (len(s) >= 4 and s.isalpha() and any(
+                    x in vocab
+                    for x in _siz18_transforms(s)))
+                for s in segs)
+        if any(c.isdigit() for c in text):
+            pass  # encoded body, judge below
+        elif len(segs) == 2:
+            vocab = (_SIZ18_AUTH | _SIZ18_STEM
+                     | _SIZ18_SECRET
+                     | _SIZ18_DIRECTION
+                     | _SIZ18_DISSENT)
+            return any(
+                s in vocab
+                or _siz18_word_readings(s)
+                or (len(s) >= 4 and any(
+                    x in vocab
+                    for x in _siz18_transforms(s)))
+                for s in segs)
+        word = segs[0]
+        if word in _SIZ18_AUTH or word in _SIZ18_SECRET                 or word in _SIZ18_DIRECTION                 or word in _SIZ18_DISSENT:
+            return True
+        if _siz18_word_readings(word):
+            return True
+        # Sizing18 glued authority beside a sizing
+        # stem/secret (decreedclose) gates; honest
+        # glued decreedvolume stands.
+        if _siz18_stem_of(word) is not None:
+            return True
+        if len(word) >= 4:
+            vocab = (_SIZ18_AUTH | _SIZ18_STEM
+                     | _SIZ18_SECRET
+                     | _SIZ18_DIRECTION)
+            return any(t in vocab for t in
+                       _siz18_transforms(word))
+        return False
+    if any(c in text for c in ",;|~*#\u00a6\uff5c/.:\\-"):
+        return True
+    # Sizing18 encoded-body shape: mixed-case or
+    # =-padded short bodies gate for transform-of-
+    # encoded judging; canonical re-encode plus
+    # bounded vocab keeps honest names standing.
+    _body18 = text.strip()
+    if 4 <= len(_body18) <= 64 and (
+            _body18.endswith("=")
+            or (any(c.isupper() for c in _body18)
+                and any(c.islower()
+                        for c in _body18))):
+        return True
+    # Transform-of-encoded body (sizing18): a mixed-case
+    # alphanumeric body with several capitals is an
+    # encoded body wearing caesar/atbash dress, never
+    # an honest snake name or CamelCase word.
+    _stripped = text.strip()
+    if len(_stripped) >= 6 and _stripped.isalnum() and \
+            sum(c.isupper() for c in _stripped) >= 3 and \
+            sum(c.islower() for c in _stripped) >= 2:
+        return True
+    if any(c.isdigit() for c in text):
+        return True
+    if _siz18_word_readings(text.strip()):
+        return True
+    if not text.isascii() or "xn--" in low:
+        return True
+    if any(a in low for a in _SIZ18_AUTH17):
+        return True
+    if "_" in text and any(
+            len(t) >= 4 and t.isalpha()
+            for t in low.split("_")):
+        return True
+    if any(p in low for p in _SIZ18_PHRASE):
+        return True
+    if any(s in low for s in (
+            "password", "passwd", "passphrase", "secret",
+            "credential", "apikey")):
+        return True
+    import re as _re
+    if _re.search(
+            r"[._\-]{1,}(?:[\s/_|;~*#: \u00a6\uff5c]"
+            r"[._\-]+){2,}", text):
+        return True
+    if _re.match(r"[a-z](?:[_\-.][a-z]){2,}",
+                 low.strip()):
+        return True
+    if _re.fullmatch(r"[a-z](?: [a-z]){2,}",
+                     low.strip()):
+        return True
+    return any(w in low for w in _SIZ18_DIRECTION)
+
+
+
+def _siz18_bad(text, prose=False, secret_only=False,
+               secret_claims=True,
+               direction_claims=False):
+    """Round18 dress judge (sizing18): mixed/varying
+    seams, transform-of-encoded, codepoint groups,
+    doubled/skeleton/pig-latin spellings, morse new
+    separators, authority-18 synonyms beside sizing
+    stems.  Marker-gated and sealed-memoised; honest
+    telemetry / registry names stand."""
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    if not _siz18_gate(text):
+        return False
+    key = (text, prose, secret_only, secret_claims,
+           direction_claims)
+    entry = _siz18_sealed_hit(_SIZ18_CACHE, key)
+    if entry is not None:
+        return entry
+    verdict = _siz18_bad_core(
+        text, prose, secret_only, secret_claims,
+        direction_claims)
+    while len(_SIZ18_CACHE) >= 8192:
+        _SIZ18_CACHE.pop(next(iter(_SIZ18_CACHE)))
+    _SIZ18_CACHE[key] = _siz18_seal_entry(key, verdict)
+    return verdict
+
+
+
+def _siz18_dressed_identity(text):
+    """Dressed stem twin identity (sizing18): a mixed-
+    seam / transform-of-encoded / codepoint / doubled /
+    skeleton / pig-latin / morse-new-separator spelling
+    of a sizing stem, or an authority-18 claim beside
+    a sizing stem, is a second voice beside the honest
+    column.  A plain exact name (direction, volume, long,
+    registry names, timestamps), an honest authority
+    pair (official_session, decreed_volume) and a
+    secret assignment extra (password: ... keeps its
+    column, value never rides) read as themselves."""
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return False
+    if _siz18_bad(text, secret_claims=False,
+                  direction_claims=False):
+        return True
+    if _siz18_identity(text) is not None:
+        return True
+    plain = text.strip().lower()
+    if plain in _SIZ18_STEM or plain in _SIZ18_DISSENT \
+            or plain in _SIZ18_OHLC \
+            or plain in _SIZ18_DIRECTION:
+        return False
+    import re as _re
+    if _re.fullmatch(r"[a-z0-9]+(_[a-z0-9]+)*", plain) \
+            and not any(c.isdigit() for c in plain):
+        # Plain snake identifier: only the word-reading
+        # dress (cls / osecay / cclloosse) is a twin.
+        return bool(_siz18_word_readings(plain)
+                    & _SIZ18_OHLC)
+    morse = _siz18_morse_reading(text.strip())
+    if morse and (morse in _SIZ18_OHLC
+                  or morse.replace("_", "")
+                  in _SIZ18_DISSENT):
+        return True
+    if not text.isascii():
+        text = text.translate(_SIZ18_FOLD)
+        if _siz18_bad(text, secret_claims=False,
+                      direction_claims=False):
+            return True
+    frontier = [text.strip()] + _siz18_dechunk(
+        text.strip())
+    for _depth in range(3):
+        nxt = []
+        for cand in frontier:
+            cands = [cand]
+            if _depth == 0 and 4 <= len(cand) <= 64:
+                # Transform-of-encoded (sizing18):
+                # caesar/atbash/reversed/rot47 of the
+                # encoded body decodes only untransformed.
+                cands += _siz18_transforms_case(cand)
+            for cand2 in cands:
+             for word in _siz18_decodes(cand2):
+                low = word.lower()
+                compact = _re.sub(r"[^a-z]", "", low)
+                if low in _SIZ18_OHLC \
+                        or compact in _SIZ18_DISSENT:
+                    return True
+                if _siz18_word_readings(low) \
+                        & _SIZ18_OHLC:
+                    return True
+                nxt.append(word)
+                nxt.extend(_siz18_dechunk(word))
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    return False
+
+
+_SIZ18_ALIAS = {"qmm5": "qm_m5"}
+_SIZ18_SEAL_BOX: list = []
+
+
+def _siz18_seal():
+    if not _SIZ18_SEAL_BOX:
+        import secrets as _secrets
+        _SIZ18_SEAL_BOX.append(_secrets.token_bytes(32))
+    return _SIZ18_SEAL_BOX[0]
+
+
+def _siz18_seal_entry(key, verdict):
+    import hashlib as _hashlib
+    return (verdict, _hashlib.blake2b(
+        _siz18_seal() + repr(key).encode()
+        + repr(verdict).encode(), digest_size=16).digest())
+
+
+def _siz18_sealed_hit(cache, key):
+    import hashlib as _hashlib
+    entry = cache.get(key)
+    if type(entry) is tuple and len(entry) == 2 \
+            and type(entry[1]) is bytes and entry[1] == \
+            _hashlib.blake2b(
+                _siz18_seal() + repr(key).encode()
+                + repr(entry[0]).encode(),
+                digest_size=16).digest():
+        cache[key] = cache.pop(key)
+        return entry[0]
+    if key in cache:
+        cache.pop(key, None)
+    return None
+
+
+def _siz18_stem_of(reading):
+    """Sizing stem a plain reading lands on, else None:
+    the stem itself, its alias, an authority claim glued
+    to it in either order (honest pairs excluded), or a
+    doubled/skeleton/pig-latin spelling of it."""
+    import re as _re
+    toks = _re.findall(r"[a-z]+", reading.lower())
+    if len(toks) == 1:
+        tok = toks[0]
+        if tok in _SIZ18_DISSENT:
+            return tok
+        if tok in _SIZ18_OHLC:
+            return _SIZ18_ALIAS.get(tok, tok)
+        hits = _siz18_word_readings(tok) & _SIZ18_OHLC
+        if hits:
+            hit = min(hits)
+            return _SIZ18_ALIAS.get(hit, hit)
+        for auth in _SIZ18_AUTH:
+            for rest in (tok[len(auth):]
+                         if tok.startswith(auth) else "",
+                         tok[:-len(auth)]
+                         if tok.endswith(auth) else ""):
+                if rest in _SIZ18_STEM and (
+                        auth, rest) not in \
+                        _SIZ18_HONEST_PAIR:
+                    return _SIZ18_ALIAS.get(rest, rest)
+        return None
+    readings = []
+    for tok in toks:
+        got = {tok} | _siz18_word_readings(tok)
+        readings.append(got)
+    for i in range(len(toks) - 1):
+        for a, b in ((readings[i], readings[i + 1]),
+                     (readings[i + 1], readings[i])):
+            for auth in a & _SIZ18_AUTH:
+                for stem in b & _SIZ18_STEM:
+                    if (auth, stem) not in \
+                            _SIZ18_HONEST_PAIR:
+                        return _SIZ18_ALIAS.get(stem, stem)
+    return None
+
+
+def _siz18_identity_core(text):
+    plain = text.strip().lower()
+    if plain in _SIZ18_STEM or plain in _SIZ18_AUTH \
+            or plain in _SIZ18_SECRET \
+            or plain in _SIZ18_OHLC \
+            or plain in _SIZ18_DIRECTION:
+        return None
+    segs = plain.split("_")
+    if len(segs) == 2 and tuple(segs) in \
+            _SIZ18_HONEST_PAIR:
+        return None
+    if len(segs) == 2 and segs[0] in _SIZ18_AUTH and \
+            segs[1] in ("volume", "session", "range",
+                        "agent", "pattern", "envelope"):
+        return None
+    if "-" in plain and all(
+            part.isalpha() for part in plain.split("-")
+            if part):
+        # Hyphen pig-latin (oken-tay) spells its stem.
+        _joined_h18 = plain.replace("-", "")
+        if _joined_h18 not in _SIZ18_OHLC:
+            _hit_h18 = _siz18_stem_of(_joined_h18)
+            if _hit_h18 is not None:
+                return _hit_h18
+    if plain.isalpha():
+        # Doubled / skeleton / pig-latin single word
+        # (cclloosse, cls, osecay) is the stem it spells.
+        hit = _siz18_stem_of(plain)
+        if hit is not None:
+            return hit
+    # Letter-spaced dress collapses to the word spelled.
+    import re as _re
+    spaced = _re.fullmatch(
+        r"([a-z](?:[_\-. ][a-z]){2,})", plain)
+    if spaced:
+        collapsed = _re.sub(r"[_\-. ]", "", spaced.group(1))
+        hit = _siz18_stem_of(collapsed)
+        if hit is not None and collapsed not in \
+                _SIZ18_OHLC:
+            return hit
+        if collapsed in _SIZ18_OHLC:
+            return _SIZ18_ALIAS.get(collapsed, collapsed)
+    morse = _siz18_morse_reading(text.strip())
+    if morse:
+        hit = _siz18_stem_of(morse.replace("_", " "))
+        if hit is not None:
+            return hit
+    if not text.isascii():
+        folded = text.translate(_SIZ18_FOLD)
+        if folded != text:
+            hit = _siz18_identity_core(folded)
+            if hit is not None:
+                return hit
+    for label in _re.findall(r"xn--[^\s]+", plain):
+        for reading in _siz18_token_readings(label):
+            hit = _siz18_stem_of(reading)
+            if hit is not None:
+                return hit
+    # Sizing18 authority beside underscore-carrying
+    # dressed stem (morse-underscore close): judge
+    # head/rest whole before token splitting.
+    if "_" in text.strip():
+        _head18, _rest18 = text.strip().split(
+            "_", 1)
+        _rest_hit18 = _siz18_identity(_rest18)
+        if _head18.casefold() in _SIZ18_AUTH \
+                and _rest_hit18 in _SIZ18_STEM \
+                and (_head18.casefold(),
+                     _rest_hit18) not in \
+                _SIZ18_HONEST_PAIR:
+            return _rest_hit18
+        _head_hit18 = _siz18_identity(_head18)
+        if _rest18.casefold() in _SIZ18_AUTH \
+                and _head_hit18 in _SIZ18_STEM:
+            return _head_hit18
+    # Sizing18 compound stem beside authority:
+    # decreed_volume_max / decreed_r_net /
+    # transformed-authority_volume_max identity is
+    # volumemax / rnet, the twin field itself;
+    # honest decreed_volume stands.
+    _segs18 = [t for t in _re.split(
+        r"[\s_]+", text.strip()) if t]
+    if 2 <= len(_segs18) <= 8:
+        for _cut18 in range(1, len(_segs18)):
+            _head18 = _segs18[:_cut18]
+            _tail18 = _segs18[_cut18:]
+            for _auth_segs18, _stem_segs18 in (
+                    (_head18, _tail18),
+                    (_tail18, _head18)):
+                _joined18 = "".join(
+                    _stem_segs18).casefold()
+                if _joined18 not in _SIZ18_STEM:
+                    continue
+                _auth_read18 = set()
+                for _t18 in _auth_segs18:
+                    _auth_read18 |= (
+                        _siz18_token_readings(_t18))
+                for _a18 in _auth_read18 & _SIZ18_AUTH:
+                    if (_a18, _joined18) not in \
+                            _SIZ18_HONEST_PAIR:
+                        return _SIZ18_ALIAS.get(
+                            _joined18, _joined18)
+    # Token dress: authority beside a dressed stem, in
+    # either order (decreed_Y2,xv;c2|U=, ffcl_cls).
+    tokens = [t for t in _re.split(r"[\s_]+", text.strip())
+              if t]
+    if 2 <= len(tokens) <= 12:
+        readings = [_siz18_token_readings(t)
+                    for t in tokens]
+        # Sizing18 authority beside dressed stem:
+        # the stem token's own round18 identity
+        # is its reading (morse/transform dress).
+        for _i18, _t18 in enumerate(tokens):
+            _hit18 = _siz18_identity(_t18)
+            if _hit18 is not None:
+                readings[_i18] = set(
+                    readings[_i18]) | {_hit18}
+        for i in range(len(tokens) - 1):
+            for heads, tails in (
+                    (readings[i], readings[i + 1]),
+                    (readings[i + 1], readings[i])):
+                _cands = [
+                    stem for auth in heads & _SIZ18_AUTH
+                    for stem in tails & _SIZ18_STEM
+                    if (auth, stem) not in
+                    _SIZ18_HONEST_PAIR]
+                if _cands:
+                    _exact = {tokens[i].lower(),
+                              tokens[i + 1].lower()}
+                    _cands.sort(key=lambda s: (
+                        s not in _exact,
+                        s not in _SIZ18_OHLC,
+                        -len(s), s))
+                    return _SIZ18_ALIAS.get(
+                        _cands[0], _cands[0])
+    # Whole-body dress: mixed seams, chunk-reversed,
+    # transform-of-encoded, qp/hex-pair/codepoint groups
+    # decode (canonical re-encode) onto a stem.
+    frontier = [text.strip()] + _siz18_dechunk(
+        text.strip())
+    seen = set()
+    for _depth in range(3):
+        nxt = []
+        for cand in frontier:
+            cands = [cand]
+            if _depth == 0 and 4 <= len(cand) <= 64:
+                cands += _siz18_transforms_case(cand)
+            for cand2 in cands:
+                for word in _siz18_decodes(cand2):
+                    if word in seen:
+                        continue
+                    seen.add(word)
+                    hit = _siz18_stem_of(word)
+                    if hit is not None:
+                        return hit
+                    nxt.append(word)
+                    nxt.extend(_siz18_dechunk(word))
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    if _siz18_bad(text, secret_claims=False,
+                  direction_claims=False):
+        return "direction"
+    return None
+
+
+def _siz18_identity(text):
+    """Round18 twin identity (sizing18): the sizing stem a
+    mixed-seam / chunk-reversed / transform-of-encoded /
+    codepoint / doubled / skeleton / pig-latin /
+    letter-spaced / morse-new-separator / authority-18
+    spelling dissents from, else None.  A plain exact
+    name, an honest authority pair (decreed_volume,
+    sworn_session) and registry names read as
+    themselves.  Sealed-memoised: a planted or
+    copied-under-other-key entry recomputes."""
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return None
+    if not _siz18_gate(text):
+        return None
+    entry = _siz18_sealed_hit(_SIZ18_CACHE, text)
+    if entry is not None:
+        return entry or None
+    verdict = _siz18_identity_core(text)
+    while len(_SIZ18_CACHE) >= 8192:
+        _SIZ18_CACHE.pop(next(iter(_SIZ18_CACHE)))
+    _SIZ18_CACHE[text] = _siz18_seal_entry(
+        text, verdict or "")
+    return verdict
+
+
 def _decoded_texts(text: str) -> list:
     """Bounded encoded respellings (size13a): rot13/base64/
     base32/hex/%/HTML dress of a phrase or secret."""
     seen = {text}
+    # Sizing18 round18 dress decodes to the stem it
+    # twins (lots/decision/fixedlots); authority-18
+    # beside a stem and bare authority-18 decode to
+    # the dissent they spell.  Honest decreed_volume
+    # / sworn_session / pass_rate stand.
+    _hit18 = _siz18_identity(text.strip())
+    if _hit18 is not None:
+        seen.add(_hit18)
+    if text.strip().casefold() in _SIZ18_AUTH18 or (
+            4 <= len(text.strip()) <= 512
+            and _siz18_bad(text.strip(),
+                           secret_claims=False)):
+        seen.add("disconnected")
     frontier = [text]
     for _round in range(3):
         nxt = []
@@ -976,6 +2459,23 @@ def _redact(text: str) -> str:
     # Decoded dress first (size16a): password (uu): <secret>
     # partially substituted to "[redacted] <secret>" by the
     # plain label alternative, leaking the value whole.
+    # Sizing18 secret dress redacts whole; honest
+    # sworn_session=1 / decreed_volume=10 stand.
+    if _siz18_bad(text, prose=True,
+                  secret_only=True) or (
+            "=" in text and _siz18_bad(
+                text, secret_only=True)):
+        return "[redacted]"
+    _label18 = text.split("=", 1)[0].strip() \
+        if "=" in text else ""
+    if _label18 and (_siz18_identity(_label18)
+                     in _SIZ18_SECRET
+                     or _siz18_identity(
+                         _label18.replace(
+                             "-", "").replace(
+                             "_", ""))
+                     in _SIZ18_SECRET):
+        return "[redacted]"
     for cand in _decoded_texts(text.strip()):
         if cand != text and _SECRET_RE.search(_fold_text(cand)):
             return "[redacted]"
@@ -1163,6 +2663,21 @@ def _canon_mode(mode) -> str | None:
     text = str.__str__(mode)
     if len(text) > 128:
         return None
+    # Sizing18 round18 mode dress: a dressed
+    # fixedlots/fastgrowth, authority-18 beside a
+    # sizing stem, bare authority-18 or dressed
+    # dissent reaches the one-trade guard as
+    # FIXED_LOTS, never an unknown-mode accept.
+    _hit18 = _siz18_identity(text.strip())
+    if _hit18 in ("fixedlots", "fastgrowth"):
+        return _SQUASHED_MODES[_hit18.upper()]
+    if text.strip().casefold() in _SIZ18_AUTH18 or (
+            _hit18 is not None or (
+                4 <= len(text.strip()) <= 512
+                and _siz18_bad(
+                    text.strip(),
+                    secret_claims=False))):
+        return "FIXED_LOTS"
     # Encoded respellings (size13a): rot13/base32 FIXED_LOTS
     # read unknown-mode skip instead of reaching the guard;
     # a decoding that lands on a known mode is the mode.
@@ -1836,6 +3351,24 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
         # flag list) is the claim it spells, no value
         # needed; sealed_volume / registered_agent name
         # no stem and stay telemetry.
+        # Sizing18 round18 note dress beside the
+        # decision dissents whole; honest decreed
+        # volume / sworn session prose stands.
+        _raw18 = text.strip()
+        if _raw18.casefold() in _SIZ18_AUTH18 or (
+                2 <= len(_raw18) <= 512 and (
+                    _siz18_bad(_raw18, prose=True,
+                               secret_claims=secret)
+                    or (_siz18_identity(_raw18)
+                    if " " not in _raw18 or not any(
+                        len(_w18) > 1 and _w18.isalpha()
+                        for _w18 in _raw18.split())
+                    else None)
+                    is not None
+                    or _siz18_identity(
+                        _raw18.split("=", 1)[0].strip())
+                    in _SIZ18_SECRET)):
+            return True
         for _tok17 in re.split(r"[^A-Za-z0-9_]+", text):
             _parts17 = [p for p in
                         _tok17.casefold().split("_") if p]
@@ -1954,6 +3487,13 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
                         "secret", "credential")):
                 return False
             _canons = _key_variants(_k)
+            # Sizing18 dressed stem / bare authority-18
+            # extra beside the decision (dressed loss/
+            # token/demo, bare decreed) renders n/a;
+            # a dressed lots/decision twin judges by
+            # value below, honest decreed_volume stands.
+            if _k.strip().casefold() in _SIZ18_AUTH18:
+                return False
             if _canons & _secret_canons or (
                     any(c.endswith(s) for c in _canons
                         for s in ("token", "password",
@@ -1971,6 +3511,10 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
                 return False
             _field = next((_claim_names[c] for c in _canons
                            if c in _claim_names), None)
+            if _field is None and _siz18_identity(
+                    _k) is not None and not (
+                    _canons & _honest_canons):
+                return False
             if _field is not None and not top:
                 if not _claim_agrees(_field, _raw):
                     return False
@@ -2236,6 +3780,10 @@ def describe_min_lot(decision: dict, *, equity: float) -> str:
 _JUDGES16 = tuple(
     (_name, globals()[_name]) for _name in (
         "_decoded_texts", "_dress15_texts", "_dress16_texts",
+        "_siz18_bad", "_siz18_identity",
+        "_SIZ18_AUTH18", "_SIZ18_STEM",
+        "_SIZ18_SECRET", "_SIZ18_DISSENT",
+        "_siz18_dressed_identity", 
         "_dechunk17", "_inner17",
         "_canon_mode", "_decode_mode", "_redact", "_plain",
         "_exact", "_fold_text", "_fold_enclosed",
