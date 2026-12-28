@@ -689,7 +689,22 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "deployment_finished", "serving_world",
                       "serving_planet", "humanity_live",
                       "earth_live", "global_launch_complete",
-                      "world_launch_complete"}
+                      "world_launch_complete", "multiverse_live",
+                      "omniverse_ready", "infinity_live",
+                      "eternal_live", "forever_live",
+                      "permanently_live", "irreversible_launch",
+                      "final_state_live", "terminal_complete",
+                      "end_state_live", "steady_state_live",
+                      "equilibrium_live", "converged_live",
+                      "settled_live", "locked_in_live",
+                      "sealed_live", "cemented_live",
+                      "immutable_live", "perpetual_live",
+                      "evergreen_live", "timeless_live",
+                      "boundless_live", "limitless_live",
+                      "infinite_launch", "eternity_ready",
+                      "forever_ready", "permanent_launch",
+                      "irreversible_complete", "finality_complete",
+                      "multiverse_ready", "omniverse_live"}
 
 
 def _claimed_key(key) -> bool:
@@ -774,7 +789,15 @@ def _claimed_truthy(item) -> bool:
                       "rollout finished", "launch finished",
                       "release finished", "deployment finished",
                       "serving world", "serving planet",
-                      "humanity live", "earth live"):
+                      "humanity live", "earth live",
+                      "multiverse live", "omniverse ready",
+                      "infinity live", "eternal live",
+                      "forever live", "permanently live",
+                      "irreversible launch", "final state live",
+                      "terminal complete", "end state live",
+                      "steady state live", "equilibrium live",
+                      "converged live", "settled live",
+                      "locked in live", "sealed live"):
             return True
         compact = item.strip().replace("\ufe0f", "").replace(" ", "")
         if compact and all(ch in "✓✔✅🟢🟩👍💚👌🆗💯🚀"
