@@ -58,10 +58,11 @@ def test_nested_rows_stamp_per_row():
     assert "spread_source" not in \
         fx["symbols"]["EURUSD"]["framework"]["f"]
 
-    ev = {"rows": [{"ts": "t", "r": 1.0}],
+    ev = {"rows": [{"ts": "t", "r": 1.0,
+                   "status": "measured"}],
           "per_direction": {"1": {"measured": 1}},
           "per_category": {"trend": {
-              "support": {"n": 1}, "contradict": {"n": 2}}}}
+              "support": {"n": 1, "resolved": 1}, "contradict": {"n": 2, "resolved": 2}}}}
     out = reg.stamp_nested_basis("measure_evidence.py", ev)
     _assert_stamped(out["rows"][0])
     _assert_stamped(out["per_direction"]["1"])
@@ -86,7 +87,7 @@ def test_nested_refusals():
     with pytest.raises(ValueError, match="nested-row spec"):
         reg.stamp_nested_basis("paper_report.py", {})
     # Missing required population: structure drift.
-    with pytest.raises(ValueError, match="missing"):
+    with pytest.raises(ValueError, match="unknown nested population"):
         reg.stamp_nested_basis(
             "measure_evidence.py", {"rows2": []})
     # Junk nested population.
@@ -96,7 +97,8 @@ def test_nested_refusals():
     with pytest.raises(ValueError, match="plain dict"):
         reg.stamp_nested_basis(
             "measure_evidence.py",
-            {"rows": [{"playbook": "x"}, "junk"],
+            {"rows": [{"playbook": "x",
+                       "status": "measured"}, "junk"],
              "per_direction": {}, "per_category": {}})
     # Conflicting existing basis on a nested row: relabel
     # refused (legacy rows re-run, never relabel).
@@ -104,6 +106,7 @@ def test_nested_refusals():
         reg.stamp_nested_basis(
             "measure_evidence.py",
             {"rows": [{"playbook": "x",
+                       "status": "measured",
                        "spread_source": "FAKE"}],
              "per_direction": {}, "per_category": {}})
     # Junk result.

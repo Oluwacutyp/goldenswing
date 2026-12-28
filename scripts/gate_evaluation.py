@@ -58,6 +58,16 @@ from sklearn.metrics import roc_auc_score
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# Row basis stamping (counts/hot-scalp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 from goldenswing.backtest.mtf12 import resample_bars
 from goldenswing.forecast import governance
 from goldenswing.forecast import mtf as mtf_mod
@@ -706,6 +716,12 @@ def main(argv: list[str] | None = None) -> int:
                    "rather than 20% of a larger set"),
     }
     verdict["as_of"] = str(as_of)
+    # Verdict shape is exact-schema (live_use_decision
+    # requires gate dicts {verdict,detail,measured}):
+    # stamping inside the verdict would block a genuine
+    # PASS. Basis is named by line only; friction cell
+    # already carries closed-vocab spread_source.
+    print(_reg_basis.basis_line("gate_evaluation.py"))
 
     print()
     print(f"GATE SET {verdict['gate_set_version']} — "

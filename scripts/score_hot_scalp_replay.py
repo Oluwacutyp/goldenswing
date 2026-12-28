@@ -409,6 +409,19 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         event = row.get("event", row) if isinstance(row, dict) else None
         if isinstance(event, dict) and event.get("event") == "candidate_shadow":
+            # Legacy unstamped candidate input is never
+            # relabelled by scoring: exact shadow basis
+            # required on the event itself.
+            _shadow = _reg_basis.registry_fields(
+                "replay_hot_scalp.py",
+                basis="shadow_events")
+            if any(event.get(k) != v
+                   for k, v in _shadow.items()):
+                print(f"line {lineno}: candidate_shadow "
+                      "event is legacy unstamped or "
+                      "wrong-basis; refusing to score "
+                      "it into stamped totals")
+                return 2
             candidates.append(event)
     if not candidates:
         print("no candidate_shadow events to score")
@@ -433,8 +446,12 @@ def main(argv: list[str] | None = None) -> int:
         print("no ticks to score against")
         return 2
     result.pop("scored")
-    result = _reg_basis.stamp_nested_basis(
-        "score_hot_scalp_replay.py", result)
+    try:
+        result = _reg_basis.stamp_nested_basis(
+            "score_hot_scalp_replay.py", result)
+    except ValueError as exc:
+        print(f"basis stamp refused: {exc}")
+        return 2
     print(json.dumps(result, indent=2, sort_keys=True, default=str,
                      allow_nan=False))
     if not result["totals"]["resolved"]:

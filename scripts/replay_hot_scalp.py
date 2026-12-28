@@ -23,6 +23,53 @@ from goldenswing.live.setup_store import SetupStore
 
 TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "H1": 60}
 
+# Row basis stamping (counts/hot-scalp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
+def _refuse_legacy_append(output_path, basis=None):
+    """Appending onto legacy/mixed-basis JSONL mixes
+    bases in one file: every existing line must carry
+    exactly the basis being appended (or be named
+    basis-inapplicable), else refuse by name. Re-run to
+    a fresh file, never relabel legacy rows."""
+    fields = _reg_basis.registry_fields(
+        "replay_hot_scalp.py", basis=basis)
+    try:
+        with output_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    raise ValueError(
+                        f"{output_path}: existing JSONL "
+                        "is corrupt; refusing to append")
+                if type(rec) is not dict:
+                    raise ValueError(
+                        f"{output_path}: existing JSONL "
+                        "row is not a plain dict; "
+                        "refusing to append")
+                if rec.get("row_basis_applies") is False:
+                    continue
+                if any(rec.get(k) != v
+                       for k, v in fields.items()):
+                    raise ValueError(
+                        f"{output_path}: existing JSONL "
+                        "rows are legacy unstamped or "
+                        "carry a different basis; "
+                        "refusing to append stamped "
+                        "rows (re-run to a fresh file)")
+    except FileNotFoundError:
+        return
+
 
 def _check_max_ticks(max_ticks) -> None:
     if max_ticks is None:
@@ -194,8 +241,17 @@ def replay_live_path(*, symbol: str, ticks: pd.DataFrame,
         if max_ticks is not None and processed >= max_ticks:
             break
     records = runner.journal.records()
+    _refuse_legacy_append(output_path)
+    stamped_records = [
+        _reg_basis.stamp_registry_row(
+            "replay_hot_scalp.py", rec)
+        if type(rec) is dict
+        and rec.get("type") == "close"
+        else {**rec, "row_basis_applies": False}
+        if type(rec) is dict else rec
+        for rec in records]
     with output_path.open("a", encoding="utf-8") as out:
-        for rec in records:
+        for rec in stamped_records:
             out.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
     candidates = [r for r in records
                   if r.get("type") == "hot_scalp_event"
@@ -223,12 +279,21 @@ def replay_live_path(*, symbol: str, ticks: pd.DataFrame,
                 1 for c in judged
                 if c.get("execution_status") == "refused"),
             "orders_placed": len(executor.orders),
-            "orders": [{"ticket": o["ticket"],
-                        "direction": o["direction"],
-                        "entry": o["entry"], "sl": o["sl"],
-                        "tp": o["tp"]} for o in executor.orders],
+            "orders": _reg_basis.stamp_registry_rows(
+                "replay_hot_scalp.py",
+                [{"ticket": o["ticket"],
+                  "direction": o["direction"],
+                  "entry": o["entry"], "sl": o["sl"],
+                  "tp": o["tp"]}
+                 for o in executor.orders]),
             "fills_reconciled": len(filled),
             "execution_authority": "live-path-replay",
+            "row_basis": (
+                _reg_basis.registry_fields(
+                    "replay_hot_scalp.py")
+                if any(type(r) is dict
+                       and r.get("type") == "close"
+                       for r in records) else None),
             "output_path": str(output_path),
             "store_path": str(store_path)}
 
@@ -391,7 +456,10 @@ def replay(*, symbol: str, ticks: pd.DataFrame, frames: dict[str, pd.DataFrame],
         instance_id="historical-shadow-replay")
     counts: dict[str, int] = {}
     processed = 0
-    with output_path.open("a", encoding="utf-8") as out:
+    _refuse_legacy_append(
+        output_path, basis="shadow_events")
+    _lines = []
+    if True:
         for row in ticks.itertuples(index=False):
             now = pd.Timestamp(row.time)
             available = {tf: _closed_asof(frame, tf, now)
@@ -402,17 +470,37 @@ def replay(*, symbol: str, ticks: pd.DataFrame, frames: dict[str, pd.DataFrame],
             for event in events:
                 event_name = str(event.get("event", "unknown"))
                 counts[event_name] = counts.get(event_name, 0) + 1
-                out.write(json.dumps({"timestamp": now.isoformat(),
-                                      "symbol": symbol,
-                                      "execution_authority": "shadow_only",
-                                      "event": event}, sort_keys=True,
-                                     default=str) + "\n")
+                if type(event) is not dict:
+                    raise ValueError(
+                        "shadow event is not a plain "
+                        "dict: refusing to stamp it")
+                stamped_event = (
+                    _reg_basis.stamp_registry_row(
+                        "replay_hot_scalp.py", event,
+                        basis="shadow_events"))
+                _lines.append(json.dumps(
+                    _reg_basis.stamp_registry_row(
+                        "replay_hot_scalp.py",
+                        {"timestamp": now.isoformat(),
+                         "symbol": symbol,
+                         "execution_authority":
+                             "shadow_only",
+                         "event": stamped_event},
+                        basis="shadow_events"),
+                    sort_keys=True, default=str) + "\n")
             processed += 1
             if max_ticks is not None and processed >= max_ticks:
                 break
+    with output_path.open("a", encoding="utf-8") as out:
+        out.writelines(_lines)
     return {"symbol": symbol, "ticks_processed": processed,
             "event_counts": counts, "output_path": str(output_path),
             "store_path": str(store_path), "execution_authority": "shadow_only",
+            "row_basis": (
+                _reg_basis.registry_fields(
+                    "replay_hot_scalp.py",
+                    basis="shadow_events")
+                if _lines else None),
             "tick_first": (str(ticks["time"].iloc[0])
                            if len(ticks) else None),
             "tick_last": (str(ticks["time"].iloc[-1])

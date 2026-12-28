@@ -2618,6 +2618,7 @@ class ConfluenceEngine:
             bonuses = []
         self.journal.log_note(
             "shadow candidate graded (paper only — not in live P&L)",
+            shadow_candidate=True,
             playbook=_clean_text(_get(cand, "playbook"), 128),
             bar=_get(sig, "index"),
             direction=_dir(_get(sig, "direction")),

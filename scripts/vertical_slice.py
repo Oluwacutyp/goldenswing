@@ -105,7 +105,23 @@ def _stamp_bundle(out_dir) -> str | None:
         doc = dict(doc)
         outcome = doc.get("simulated_outcome")
         setups = doc.get("setups")
-        if outcome is None and not setups:
+
+        def _outcome_ok(o):
+            if type(o) is not dict or not o:
+                return False
+            r = o.get("r_net")
+            return r is None or (
+                type(r) in (int, float) and r == r
+                and abs(r) != float("inf"))
+
+        _real_rows = (1 if _outcome_ok(outcome) else 0) + sum(
+            1 for rec in (setups or [])
+            if type(rec) is dict
+            and _outcome_ok(rec.get("outcome")))
+        if outcome is not None and not _outcome_ok(outcome):
+            return "bundle simulated_outcome incoherent: " \
+                "refusing to stamp junk outcome"
+        if not _real_rows:
             return "bundle run_record.json carries no " \
                 "outcome rows: refusing to stamp a basis " \
                 "over no rows"
@@ -125,6 +141,9 @@ def _stamp_bundle(out_dir) -> str | None:
                         "unstamppable: setup not a dict"
                 rec = dict(rec)
                 if rec.get("outcome") is not None:
+                    if not _outcome_ok(rec["outcome"]):
+                        return "bundle setup outcome " \
+                            "incoherent: refusing"
                     rec["outcome"] = \
                         _reg_basis.stamp_registry_row(
                             "vertical_slice.py",
@@ -143,15 +162,29 @@ def _stamp_bundle(out_dir) -> str | None:
             if setups:
                 page_names.append("index.html")
         charts = doc.get("charts")
-        if type(charts) is dict:
+        if charts is not None:
+            if type(charts) is not dict:
+                return "bundle charts manifest junk: " \
+                    "refusing"
             for tf in charts:
-                if type(tf) is str and _re.fullmatch(
-                        r"[A-Za-z0-9]+", tf):
-                    chart = out_dir / \
-                        f"chart_{tf.lower()}.html"
-                    if not _regular(chart):
-                        return "bundle chart page " \
-                            f"missing/aliased: {chart}"
+                if type(tf) is not str or not \
+                        _re.fullmatch(r"[A-Za-z0-9]+", tf):
+                    return "bundle chart tf junk: refusing"
+                chart = out_dir / \
+                    f"chart_{tf.lower()}.html"
+                if not _regular(chart):
+                    return "bundle chart page " \
+                        f"missing/aliased: {chart}"
+                if "row_basis[" in chart.read_text(
+                        encoding="utf-8", errors="replace"):
+                    return "bundle chart page carries a " \
+                        "basis line: geometry pages are " \
+                        "unstamped, refusing spoof"
+        if "row_basis" in (out_dir / "bundle.json") \
+                .read_text(encoding="utf-8",
+                           errors="replace"):
+            return "bundle.json carries a basis claim: " \
+                "geometry only, refusing spoof"
         stamped = _reg_basis.stamp_result_basis(
             "vertical_slice.py", doc)
     except (ValueError, OSError) as exc:
@@ -165,7 +198,15 @@ def _stamp_bundle(out_dir) -> str | None:
     writes.append((sidecar, _json.dumps(
         {"row_basis": _reg_basis.registry_fields(
             "vertical_slice.py"),
-         "basis_line": line},
+         "basis_line": line,
+         "chart_pages_row_basis_applies": False,
+         "chart_pages_scope": (
+             "geometry only, no outcome rows; "
+             "unstamped by design"),
+         "bundle_json_row_basis_applies": False,
+         "bundle_json_scope": (
+             "geometry/thesis only, no outcome "
+             "rows; unstamped by design")},
         indent=2, sort_keys=True, allow_nan=False) + "\n"))
     for name in page_names:
         page = out_dir / name
@@ -207,6 +248,64 @@ def _stamp_bundle(out_dir) -> str | None:
                 pass
             return f"bundle stamp write failed: {target}: {exc}"
     return None
+
+def _validate_stamped_bundle(out_dir) -> str | None:
+    """Read-only revalidation of a stamped bundle: the
+    stamped run_record must re-stamp idempotently under
+    the registered basis (foreign/conflicting basis
+    refuses), the sidecar must name the same basis and
+    the chart/bundle-json non-row scope, and manifest
+    pages must carry the basis line. Returns a refusal
+    reason or None; writes nothing."""
+    import json as _json
+    line = _reg_basis.basis_line(
+        "vertical_slice.py", label="bundle_outcomes")
+    try:
+        doc = _json.loads(
+            (out_dir / "run_record.json").read_text(
+                encoding="utf-8"))
+        sidecar = _json.loads(
+            (out_dir / "row_basis.json").read_text(
+                encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"stamped bundle unreadable: {exc}"
+    if type(doc) is not dict or type(sidecar) is not dict:
+        return "stamped bundle doc/sidecar not plain dicts"
+    fields = _reg_basis.registry_fields("vertical_slice.py")
+    if doc.get("row_basis") != fields or \
+            sidecar.get("row_basis") != fields:
+        return ("stamped bundle row_basis does not match "
+                "the registered basis: refusing")
+    if sidecar.get("chart_pages_row_basis_applies") \
+            is not False or sidecar.get(
+                "bundle_json_row_basis_applies") is not False:
+        return ("stamped bundle sidecar does not name "
+                "the chart/bundle-json non-row scope")
+    try:
+        outcome = doc.get("simulated_outcome")
+        if outcome is not None and \
+                _reg_basis.stamp_registry_row(
+                    "vertical_slice.py", outcome) != outcome:
+            return "stamped outcome not idempotent"
+        for rec in doc.get("setups") or []:
+            if type(rec) is dict and \
+                    rec.get("outcome") is not None and \
+                    _reg_basis.stamp_registry_row(
+                        "vertical_slice.py",
+                        rec["outcome"]) != rec["outcome"]:
+                return "stamped setup outcome not idempotent"
+    except ValueError as exc:
+        return f"stamped bundle revalidation refused: {exc}"
+    for name in ("bundle.html",):
+        try:
+            text = (out_dir / name).read_text(
+                encoding="utf-8")
+        except OSError as exc:
+            return f"stamped bundle page unreadable: {exc}"
+        if line not in text:
+            return f"stamped bundle {name} lacks basis line"
+    return None
+
 
 def _duplicate_flag(argv, flags):
     """Duplicate flags refuse: argparse last-wins silently
@@ -376,6 +475,11 @@ def main(argv: list[str] | None = None) -> int:
     refusal = _stamp_bundle(out_dir)
     if refusal is not None:
         print(f"bundle basis not stamped: {refusal}",
+              file=sys.stderr)
+        return 1
+    refusal = _validate_stamped_bundle(out_dir)
+    if refusal is not None:
+        print(f"stamped bundle invalid: {refusal}",
               file=sys.stderr)
         return 1
     setup = bundle.setup

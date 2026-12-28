@@ -1361,10 +1361,14 @@ def _main_impl(argv: list[str] | None = None) -> int:
     print(f"run: {elapsed:.1f}s wall | stats: {stats}")
 
     # -------------------------------------------------------- analysis
-    report = _reg_basis.stamp_nested_basis(
-        "backtest_full_engine.py",
-        analyze(out / "mt5_journal.jsonl", runner, stats,
-                     frames, broker, ticks))
+    try:
+        report = _reg_basis.stamp_nested_basis(
+            "backtest_full_engine.py",
+            analyze(out / "mt5_journal.jsonl", runner, stats,
+                         frames, broker, ticks))
+    except ValueError as exc:
+        print(f"basis stamp refused: {exc}", file=sys.stderr)
+        return 2
     report["window"] = {"start": str(start), "end_open": str(end_open),
                         "ticks": len(ticks), "elapsed_s": round(elapsed, 1),
                         "days_requested": args.days,

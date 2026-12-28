@@ -232,7 +232,14 @@ def stats(trades, n_bars):
                 round(len(rows) / denominator_kept, 4)
                 if denominator_kept else None)
         if not _clean:
-            return {"n": 0, **base}
+            # No measured rows: no basis stamp over an
+            # empty population (dilution guard).
+            empty = {k: v for k, v in base.items()
+                     if k not in ("spread_price",
+                                  "spread_source")
+                     and not k.startswith("overlap_")}
+            return {"n": 0, **empty,
+                    "row_basis_applies": False}
         rs = np.array(_clean)
         wins = rs[rs > 0].sum()
         losses = -rs[rs < 0].sum()
@@ -252,6 +259,10 @@ def stats(trades, n_bars):
            "invalid_rows_dropped": len(_raw) - len(trades),
            "kept_nonoverlap": len(kept),
            "overlap_dropped": len(trades) - len(kept),
+           "spread_price": 0.24,
+           "spread_source":
+               "hardcoded_flat_assumed_unbound_not_per_"
+               "bar_measured",
            **overlap_fields(
                "population_once_subsets_inherit", "exit_bar_v1")}
     # Conviction presence denominator: clock trades carry
@@ -271,7 +282,8 @@ def stats(trades, n_bars):
         "kept": len(kept), "present": conv_present,
         "missing": conv_missing, "invalid": conv_invalid,
         "share_present_of_kept": (
-            round(conv_present / len(kept), 4) if kept else None)}
+            round(conv_present / len(kept), 4) if kept else None),
+        "row_basis_applies": False}
     for field in ("wait_retrace", "wait_pattern", "hold"):
         measured = []
         for x in kept:
@@ -296,7 +308,8 @@ def stats(trades, n_bars):
             max(measured) if measured else None)
         out[f"{field}_denominator"] = {
             "kept": len(kept), "measured": len(measured),
-            "invalid": len(kept) - len(measured)}
+            "invalid": len(kept) - len(measured),
+            "row_basis_applies": False}
     reasons = {}
     invalid_reason = 0
     for x in kept:
@@ -308,12 +321,24 @@ def stats(trades, n_bars):
         reasons[reason] = reasons.get(reason, 0) + 1
     assert sum(reasons.values()) + invalid_reason == len(kept)
     out["exit_reasons"] = reasons
+    # Nested subset cells carry the same flat/exit-bar
+    # basis as all/half rows: an extracted reason cell
+    # must not borrow the document basis unnamed.
+    _cell_basis = {
+        "spread_price": 0.24,
+        "spread_source":
+            "hardcoded_flat_assumed_unbound_not_per_bar_"
+            "measured",
+        **overlap_fields(
+            "population_once_subsets_inherit",
+            "exit_bar_v1")}
     out["exit_reason_denominator"] = {
         "kept": len(kept), "invalid_reason": invalid_reason,
         "reasons": {
             name: {"n": n,
                    "share_of_kept": (
-                       round(n / len(kept), 4) if kept else None)}
+                       round(n / len(kept), 4) if kept else None),
+                   **_cell_basis}
             for name, n in sorted(reasons.items())}}
     return out
 
@@ -368,7 +393,11 @@ def death_stage_accounting(engine):
                        round(n / journaled, 4) if journaled else None),
                    "share_of_deaths_total": (
                        round(n / total, 4)
-                       if total and not exceeds else None)}
+                       if total and not exceeds else None),
+                   # Deaths are pre-trade counts, never
+                   # charged/spaced: basis-inapplicable,
+                   # never dressed in trade basis.
+                   "row_basis_applies": False}
             for name, n in sorted(stages.items())}}
 
 

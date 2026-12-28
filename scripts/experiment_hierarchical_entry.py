@@ -67,6 +67,32 @@ _spec_reg = _ilu_reg.spec_from_file_location(
 _reg_basis = _ilu_reg.module_from_spec(_spec_reg)
 _spec_reg.loader.exec_module(_reg_basis)
 
+def stamp_extracted_arm(container, arm):
+    """Verify-then-name an extracted arm: container must
+    already carry the registered row_basis (a legacy
+    pickle / junk list never mints a basis here).
+    Returns (outcomes, fields) with arm+count bound."""
+    if arm not in ("base", "hier"):
+        raise ValueError(
+            f"unknown hierarchical arm {arm!r}: "
+            "refusing to name its basis")
+    fields = _reg_basis.registry_fields(
+        "experiment_hierarchical_entry.py")
+    if type(container) is not dict or \
+            container.get("row_basis") != fields:
+        raise ValueError(
+            "extracted arm container does not carry "
+            "the registered row_basis: refusing to "
+            "relabel legacy/junk outcomes")
+    outcomes = container.get(arm)
+    if type(outcomes) not in (list, tuple):
+        raise ValueError(
+            "extracted arm is not a plain list/tuple: "
+            "refusing to name its basis")
+    return list(outcomes), {**fields, "arm": arm,
+                             "outcomes": len(outcomes)}
+
+
 def simulate_hierarchical(sig, df_h1) -> object | None:
     """M5 patient entry for one H1 signal. None if no zone touch."""
     d = sig.direction
@@ -277,13 +303,35 @@ def main() -> int:
         print(f"refusing aliased basis sidecar: {sidecar}")
         return 2
     # persist outcomes so metric tweaks never require a re-run
+    import hashlib as _hashlib
+    import os as _os_pkl
     import pickle
-    with open(pkl, "wb") as f:
+    import tempfile as _tempfile_pkl
+    _fd_pkl, _tmp_pkl = _tempfile_pkl.mkstemp(
+        dir=str(pkl.parent), prefix=".hier-", suffix=".tmp")
+    with _os_pkl.fdopen(_fd_pkl, "wb") as f:
         pickle.dump({"base": base_out, "hier": hier_out,
                      "years": years,
                      "row_basis": _reg_basis.registry_fields(
-                         "experiment_hierarchical_entry.py")},
+                         "experiment_hierarchical_entry.py"),
+                     "base_row_basis": {
+                         **_reg_basis.registry_fields(
+                             "experiment_hierarchical_"
+                             "entry.py"),
+                         "arm": "base",
+                         "outcomes": len(base_out)},
+                     "hier_row_basis": {
+                         **_reg_basis.registry_fields(
+                             "experiment_hierarchical_"
+                             "entry.py"),
+                         "arm": "hier",
+                         "outcomes": len(hier_out)}},
                     f)
+        f.flush()
+        _os_pkl.fsync(f.fileno())
+    _os_pkl.replace(_tmp_pkl, pkl)
+    _pkl_sha = _hashlib.sha256(
+        pkl.read_bytes()).hexdigest()
     def row(m):
         if not m["trades"]:
             return "    0  INCONCLUSIVE (no sample)"
@@ -324,7 +372,8 @@ touched the zone (no trade — by design).
     # commit marker (atomic temp+replace). The container
     # dict and sidecar name the basis; extracted base/hier
     # lists or single Outcome objects alone do not --
-    # named residual, never relabel old pickles.
+    # stamp_extracted_arm names an extracted arm's
+    # basis; never relabel old pickles.
     import json as _json
     import os as _os
     import tempfile as _tempfile
@@ -339,6 +388,7 @@ touched the zone (no trade — by design).
          "basis_line": _reg_basis.basis_line(
              "experiment_hierarchical_entry.py"),
          "pickle": pkl.name,
+         "pickle_sha256": _pkl_sha,
          "base_outcomes": len(base_out),
          "hier_outcomes": len(hier_out)},
         indent=2, sort_keys=True, allow_nan=False) + "\n")

@@ -479,6 +479,7 @@ def main(argv=None) -> int:
             "orders": orders[name],
             "fills": fills[name],
             "closes": closes[name],
+            "row_basis_applies": False,
         })
     print(f"{'playbook':38s} {'armed':>5s} {'store_fires':>11s} "
           f"{'orders':>6s} {'fills':>5s} {'closes':>6s}")
@@ -513,8 +514,12 @@ def main(argv=None) -> int:
         "lifecycle_stats": dict(lc_stats),
         "rows": rows,
     }
-    out = _reg_basis.stamp_result_basis(
-        "store_trigger_replay.py", out)
+    try:
+        out = _reg_basis.stamp_result_basis(
+            "store_trigger_replay.py", out)
+    except ValueError as exc:
+        print(f"basis stamp refused: {exc}")
+        return 2
     print("\nCOUNTS:")
     print(json.dumps({k: v for k, v in out.items()
                       if k != "rows"}, indent=2, allow_nan=False))

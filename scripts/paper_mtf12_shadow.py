@@ -168,6 +168,7 @@ def run_shadow(*, csv_path: str | Path, preset: str = "swing",
     result = run_mtf12_backtest(frames, PRESETS[preset], start_balance=balance)
     journal_path = str(journal_path)
     seqs = []
+    _records = []
     for t in result["trades"]:
         record = {
             "v": 1,
@@ -186,8 +187,11 @@ def run_shadow(*, csv_path: str | Path, preset: str = "swing",
             "start_balance": balance,
             "risk_money": balance * 0.01,
         }
-        record = _reg_basis.stamp_registry_row(
-            "paper_mtf12_shadow.py", record)
+        # Stamp-validate every record before appending
+        # any: a refusal mid-loop must not half-write.
+        _records.append(_reg_basis.stamp_registry_row(
+            "paper_mtf12_shadow.py", record))
+    for record in _records:
         seqs.append(append_journal_record(journal_path, record))
     summary = {
         "preset": preset,

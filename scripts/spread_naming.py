@@ -150,6 +150,14 @@ def basis_named_row(row, spread_source, overlap=None,
             raise ValueError(
                 f"row already carries {key}={row[key]!r}: "
                 "refusing to dress it in another basis")
+    for _bk in ("row_basis", "row_basis_secondary",
+                "row_basis_extra", "row_basis_applies"):
+        if _bk in row:
+            raise ValueError(
+                f"row already carries {_bk}="
+                f"{row[_bk]!r}: refusing to dress it "
+                "in a flat basis beside a document "
+                "basis claim")
     if "spacing_basis" in row and row["spacing_basis"] \
             not in (None,):
         raise ValueError(

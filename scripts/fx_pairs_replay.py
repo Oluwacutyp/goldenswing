@@ -113,8 +113,12 @@ def main() -> int:
         # before stamping so inconclusive stays rc=3.
         print("INCONCLUSIVE: export carried no measured symbols")
         return 3
-    result = _reg_basis.stamp_nested_basis(
-        "fx_pairs_replay.py", raw)
+    try:
+        result = _reg_basis.stamp_nested_basis(
+            "fx_pairs_replay.py", raw)
+    except ValueError as exc:
+        print(f"basis stamp refused: {exc}")
+        return 2
     try:
         text = json.dumps(result, indent=1, allow_nan=False)
     except (ValueError, TypeError):

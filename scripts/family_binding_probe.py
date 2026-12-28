@@ -1028,8 +1028,8 @@ def main() -> int:
               f"{r['closes']:6d}  "
               f"{r['rules']} {r['stages']}"
               + (f"  [{r['note']}]" if r["note"] else ""))
-    rows = _reg_basis.stamp_registry_rows(
-        "family_binding_probe.py", rows)
+    rows = [{**r, "row_basis_applies": False}
+            for r in rows]
     out = tmp / "binding_counts.json"
     if out.is_symlink():
         raise SystemExit(f"refusing symlinked report path: {out}")
@@ -1074,8 +1074,12 @@ def main() -> int:
         "fills_by_playbook": {k: v for k, v in sorted(fills.items())
                               if v},
     }
-    funnel_doc = _reg_basis.stamp_result_basis(
-        "family_binding_probe.py", funnel_doc)
+    try:
+        funnel_doc = _reg_basis.stamp_result_basis(
+            "family_binding_probe.py", funnel_doc)
+    except ValueError as exc:
+        print(f"basis stamp refused: {exc}")
+        return 2
     print("\nFUNNEL:")
     print(json.dumps(funnel_doc, indent=2, allow_nan=False))
     fout = tmp / "funnel_counts.json"

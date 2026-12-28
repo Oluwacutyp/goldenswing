@@ -490,8 +490,12 @@ def main() -> int:
         "journal_records": len(records),
         "warmup": warm_report,
     }
-    out = _reg_basis.stamp_nested_basis(
-        "funnel_seam_replay.py", out)
+    try:
+        out = _reg_basis.stamp_nested_basis(
+            "funnel_seam_replay.py", out)
+    except ValueError as exc:
+        print(f"basis stamp refused: {exc}", flush=True)
+        return 2
     if not _write_report(args.out, json.dumps(
             out, indent=2, allow_nan=False)):
         print(f"--out {args.out} aliased — refusing",

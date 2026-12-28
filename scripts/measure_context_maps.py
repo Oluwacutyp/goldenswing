@@ -242,20 +242,32 @@ def main(argv: list[str] | None = None) -> int:
             hg = derive_hunting_ground(m, overall)
         # Nested map cells are rows too: stamp each cell,
         # not only the playbook entry carrying them.
-        m = {dim: {level: _reg_basis.stamp_registry_row(
-                        "measure_context_maps.py", cell,
-                        basis="map_cells")
-                    for level, cell in levels.items()}
-             for dim, levels in m.items()}
-        all_maps[pb.name] = _reg_basis.stamp_registry_row(
-            "measure_context_maps.py", {
-                "n_trades": len(outs),
-                "overall_avg_r": overall,
+        if outs:
+            m = {dim: {level:
+                        _reg_basis.stamp_registry_row(
+                            "measure_context_maps.py",
+                            cell, basis="map_cells")
+                        for level, cell in levels.items()}
+                 for dim, levels in m.items()}
+            _entry = _reg_basis.stamp_registry_row(
+                "measure_context_maps.py", {
+                    "n_trades": len(outs),
+                    "overall_avg_r": overall,
+                    "map": m,
+                    "hunting_ground": hg.to_dict(),
+                })
+        else:
+            # Zero trades: no basis over no rows.
+            m = {dim: {level: {**cell,
+                                "row_basis_applies": False}
+                        for level, cell in levels.items()}
+                 for dim, levels in m.items()}
+            _entry = {
+                "n_trades": 0, "overall_avg_r": overall,
                 "map": m,
-                # hunting_ground is bonuses/excluded,
-                # not an R row: unstamped (breaker).
                 "hunting_ground": hg.to_dict(),
-            })
+                "row_basis_applies": False}
+        all_maps[pb.name] = _entry
         overall_s = (f"{overall:+.3f}" if overall is not None
                      else "n/a INCONCLUSIVE")
         print(f"\n{'=' * 70}\n{pb.name}: {len(outs)} trades, "
@@ -286,6 +298,50 @@ def main(argv: list[str] | None = None) -> int:
         print("INCONCLUSIVE: no trades for any playbook — "
               "maps not overwritten")
         return 3
+    # Loader contract: a stamped map doc must revalidate
+    # under the registered basis before publish, so a
+    # future reader can refuse foreign/junk maps by name
+    # instead of tolerating them silently.
+    try:
+        _fields = _reg_basis.registry_fields(
+            "measure_context_maps.py")
+        _cell_fields = _reg_basis.registry_fields(
+            "measure_context_maps.py", basis="map_cells")
+        for _pb, _entry in all_maps.items():
+            if type(_entry) is not dict:
+                raise ValueError(
+                    f"context map {_pb!r} entry junk")
+            if _entry.get("n_trades") == 0:
+                if _entry.get("row_basis_applies") \
+                        is not False or \
+                        "spread_source" in _entry:
+                    raise ValueError(
+                        f"context map {_pb!r} zero-trade "
+                        "entry dressed in a basis")
+                continue
+            if any(_entry.get(k) != v
+                   for k, v in _fields.items()):
+                raise ValueError(
+                    f"context map {_pb!r} entry basis "
+                    "does not match the registered basis")
+            if type(_entry.get("hunting_ground")) \
+                    is not dict:
+                raise ValueError(
+                    f"context map {_pb!r} hunting_ground "
+                    "is not a plain dict")
+            for _dim, _levels in _entry["map"].items():
+                for _lvl, _cell in _levels.items():
+                    if type(_cell) is not dict or any(
+                            _cell.get(k) != v for k, v
+                            in _cell_fields.items()):
+                        raise ValueError(
+                            f"context map {_pb!r} cell "
+                            f"{_dim}/{_lvl} basis does "
+                            "not match map_cells basis")
+    except (ValueError, KeyError, AttributeError) as exc:
+        print(f"context map basis refused: {exc}",
+              file=sys.stderr)
+        return 2
     _refusal = _out_refusal(out_path)
     if _refusal is not None:
         print(_refusal, file=sys.stderr)

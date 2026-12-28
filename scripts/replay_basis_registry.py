@@ -187,6 +187,23 @@ REGISTRY = {
     "experiment_failure_modes.py": (
         _JOURNAL, _ENGINE, "population",
         "loser classification counts only, no trade rows"),
+    "refusal_split_replay.py": (
+        _JOURNAL, _ENGINE, "population",
+        "seam-verdict counts/alerts/exemplars only, no "
+        "trade rows; count maps unstamped per-row "
+        "(uniform counts policy), document + alert + "
+        "exemplar rows stamped"),
+    "replay_hot_scalp.py": (
+        _JOURNAL, _ENGINE, "population",
+        "live-path journal records stamped at JSONL "
+        "emission; shadow events under shadow_events"),
+    "gate_evaluation.py": (
+        "measured_per_bar_spread_charged_once", _UNSPACED,
+        "population",
+        "forecast gate verdict is exact-schema and "
+        "never stamped inside (stamp would block a "
+        "genuine PASS); basis_line only, friction cell "
+        "carries its own spread_source"),
 }
 
 # Second bases in the same report (shadow/unspaced rows
@@ -325,6 +342,10 @@ EXTRA = {
         "subsets": (_JOURNAL, _ENGINE,
                     "population_once_subsets_inherit"),
     },
+    "replay_hot_scalp.py": {
+        "shadow_events": (_PRODUCER, _UNSPACED,
+                          "all_candidates"),
+    },
     "experiment_trendline_claims.py": {
         "context_rows": (_HARNESS_BANKED, _UNSPACED,
                          "population_once_subsets_"
@@ -376,26 +397,80 @@ NESTED = {
          "primary", "rows", True),
         (("symbols", "*", "nonoverlap"),
          "secondary", "rows", True),
+        (("symbols", "*", "validation"),
+         "primary", "rows_nonrow", True),
     ),
     # store_trigger_replay rows are count-only
     # (armed/fires/orders, no trade rows): count maps are
     # not stamped per-row anywhere (uniform count policy);
     # the document basis names their source.
     "measure_evidence.py": (
-        (("rows",), "primary", "rows", False),
-        (("per_direction",), "subsets", "rows", False),
+        (("rows",), "primary", "rows_measured_status",
+         False),
+        (("per_direction",), "subsets",
+         "rows_measured_count", False),
         (("per_category", "*", "*"),
-         "subsets", "rows", False),
+         "subsets", "self_resolved", False),
     ),
     "score_hot_scalp_replay.py": (
-        (("totals",), "primary", "self", False),
-        (("per_strategy",), "per_strategy", "rows", False),
+        (("totals",), "primary", "self_resolved", False),
+        (("per_strategy",), "per_strategy",
+         "rows_resolved", False),
     ),
     "funnel_seam_replay.py": (
         (("close_r_by_playbook",), "primary", "rows", False),
     ),
     "backtest_full_engine.py": _NESTED_BACKTEST,
     "backtest_mt5_full.py": _NESTED_BACKTEST,
+}
+
+# Top-level keys that are counts/metadata, not row
+# populations: stamp_nested_basis refuses any other
+# row-shaped top-level container (list-of-dicts or
+# dict-of-dicts) as an unknown population instead of
+# passing it through unstamped. Count maps are never
+# stamped per-row (uniform counts policy); the document
+# row_basis names their source.
+NONROW_KEYS = {
+    "fx_pairs_replay.py": {"manifest_kind"},
+    "measure_evidence.py": {"samples", "assumptions"},
+    "score_hot_scalp_replay.py": {"duplicates", "method"},
+    "funnel_seam_replay.py": {
+        "window", "fires_total", "fires_while_holding",
+        "fires_at_max_positions", "fires_with_pending",
+        "terminal_counts", "terminal_by_playbook",
+        "signal_decisions",
+        "signal_decisions_by_playbook",
+        "evaluation_outcomes", "judgment_decisions",
+        "judgment_gate_codes", "abstain_reasons",
+        "abstain_by_playbook",
+        "judgment_take_by_playbook",
+        "orders_by_playbook", "opens_by_playbook",
+        "opens_total", "closes_by_playbook",
+        "armed_setups_by_playbook", "holding_hist_steps",
+        "pending_hist_steps", "note_buckets", "stats",
+        "lifecycle_stats", "broker_fills",
+        "broker_closes", "alerts_sent",
+        "journal_records", "warmup"},
+    "backtest_full_engine.py": {
+        "window", "run_stats", "blocked_stats",
+        "signals", "management", "pendings",
+        "golden_swing", "journal_counts", "broker_end",
+        "config"},
+    "backtest_mt5_full.py": {
+        "window", "run_stats", "blocked_stats",
+        "signals", "management", "pendings",
+        "golden_swing", "journal_counts", "broker_end",
+        "config"},
+    "gate_evaluation.py": {
+        "system", "gate_set_version", "live_allowed",
+        "status", "blockers", "look_ahead_guard",
+        "rows", "split", "as_of"},
+}
+COUNTS_ONLY = {
+    "family_binding_probe.py", "store_trigger_replay.py",
+    "experiment_failure_modes.py",
+    "refusal_split_replay.py",
 }
 
 # --- Row stamping -------------------------------------------------
@@ -617,6 +692,73 @@ def stamp_nested_basis(script, result, charged=()):
             return stamp_registry_row(
                 script, node, charged=charged,
                 basis=selector)
+        if mode in ("self_resolved", "rows_resolved",
+                    "rows_measured_status", "rows_nonrow",
+                    "self_nonrow", "rows_measured_count"):
+            # Dilution guard: a row the basis does not
+            # describe (non-measured evidence, invalid-
+            # only score bucket, frame-validation cell)
+            # is named basis-inapplicable, never dressed
+            # in the population basis.
+            def one(row):
+                if type(row) is not dict:
+                    raise ValueError(
+                        f"nested row {path} is not a "
+                        "plain dict: refusing")
+                if mode in ("rows_nonrow", "self_nonrow"):
+                    applies = False
+                elif mode == "rows_measured_status":
+                    applies = row.get("status") == "measured"
+                    if type(row.get("status")) is not str:
+                        raise ValueError(
+                            f"nested row {path} status "
+                            "junk: refusing to guess "
+                            "whether the basis applies")
+                elif mode == "rows_measured_count":
+                    measured = row.get("measured")
+                    if type(measured) is not int or \
+                            measured < 0:
+                        raise ValueError(
+                            f"nested row {path} measured "
+                            "junk: refusing")
+                    applies = measured > 0
+                else:
+                    resolved = row.get("resolved")
+                    if type(resolved) is not int or \
+                            resolved < 0:
+                        raise ValueError(
+                            f"nested row {path} resolved "
+                            "junk: refusing to guess "
+                            "whether the basis applies")
+                    applies = resolved > 0
+                if applies:
+                    stamped_any.append(1)
+                    return stamp_registry_row(
+                        script, row, charged=charged,
+                        basis=selector)
+                if "row_basis" in row or (
+                        "spread_source" in row and mode
+                        not in ("rows_nonrow",
+                                "self_nonrow")):
+                    raise ValueError(
+                        f"nested row {path} already "
+                        "names a basis but the basis "
+                        "does not apply: refusing to "
+                        "relabel")
+                out = dict(row)
+                out["row_basis_applies"] = False
+                return out
+            if mode in ("self_resolved", "self_nonrow"):
+                return one(node)
+            if type(node) is list:
+                return [one(r) for r in node]
+            if type(node) is dict:
+                return {k: one(v)
+                        for k, v in node.items()}
+            raise ValueError(
+                f"nested population {path} is "
+                f"{type(node).__name__}, not rows: "
+                "refusing")
         if mode != "rows":
             raise ValueError(
                 f"nested spec {path} mode {mode!r}: "
@@ -676,6 +818,42 @@ def stamp_nested_basis(script, result, charged=()):
                         optional, trail + (seg,))
         return out
 
+    declared = {path[0] for path, _s, _m, _o
+                in NESTED[script]}
+    allowed = declared | NONROW_KEYS.get(script, set()) | {
+        "row_basis", "row_basis_secondary",
+        "row_basis_extra"}
+    for key, value in result.items():
+        if key in allowed:
+            continue
+        raise ValueError(
+            f"unknown nested population {key!r} in "
+            f"{script} result: refusing to pass it "
+            "through unstamped (declare it in the "
+            "nested spec or NONROW_KEYS)")
+    # Recursive: fx symbol containers carry only declared
+    # populations + named metadata; a new R population
+    # nested under a symbol refuses, never passes
+    # through under the stamped document.
+    if script == "fx_pairs_replay.py":
+        _sym_keys = {
+            "symbol", "refused", "spread_price",
+            "validation", "triggers", "span",
+            "by_kind_raw", "framework",
+            "framework_confirm_struct", "nonoverlap",
+            "row_basis", "row_basis_secondary",
+            "row_basis_extra"}
+        _symbols = result.get("symbols")
+        if type(_symbols) is dict:
+            for _sym, _cell in _symbols.items():
+                if type(_cell) is dict:
+                    _unknown = set(_cell) - _sym_keys
+                    if _unknown:
+                        raise ValueError(
+                            "unknown nested population "
+                            f"{sorted(_unknown)!r} under "
+                            f"fx symbol {_sym!r}: refusing "
+                            "to pass it through unstamped")
     out = result
     for path, selector, mode, optional in NESTED[script]:
         # Validate the selector before touching rows.

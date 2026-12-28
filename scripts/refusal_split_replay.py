@@ -65,6 +65,16 @@ from store_trigger_replay import _ReplayFeed
 from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
 from goldenswing.live.hierarchy import TF_MINUTES, TimeframeStack
 
+# Row basis stamping (counts/hot-scalp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 
 def _abstain_bucket(reason: str) -> str:
     """Same buckets as family_binding_probe's funnel count."""
@@ -577,6 +587,28 @@ def main(argv=None) -> int:
         "lifecycle_stats": dict(lc_stats),
         "exemplars": {k: v for k, v in exemplars.items()},
     }
+    # Counts policy: count maps unstamped per-row; the
+    # document, exemplar rows and alert rows stamp the
+    # registered journal/engine basis. Stamp refusal is
+    # a named rc, not a traceback.
+    try:
+        # Counts policy uniform: document basis + line
+        # only; extracted count/alert/exemplar rows are
+        # basis-inapplicable, never trade-dressed.
+        out["exemplars"] = {
+            k: [{**r, "row_basis_applies": False}
+                for r in v]
+            for k, v in out["exemplars"].items()}
+        out = _reg_basis.stamp_result_basis(
+            "refusal_split_replay.py", out)
+        sent_alerts = [{**a, "row_basis_applies": False}
+                       for a in sent_alerts]
+    except ValueError as exc:
+        print(f"basis stamp refused: {exc}",
+              file=sys.stderr)
+        return 2
+    print(_reg_basis.basis_line(
+        "refusal_split_replay.py", label="counts_alerts"))
     print("\nCOUNTS:")
     print(json.dumps({k: v for k, v in out.items()
                       if k != "exemplars"}, indent=2, allow_nan=False))

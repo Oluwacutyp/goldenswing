@@ -919,10 +919,14 @@ def main(argv: list[str] | None = None) -> int:
         time.time = real_time
     print(f"run: {elapsed:.1f}s wall | stats: {stats}")
 
-    report = _reg_basis.stamp_nested_basis(
-        "backtest_mt5_full.py",
-        bfe.analyze(out / "mt5_journal.jsonl", runner, stats,
-                         frames, broker, ticks))
+    try:
+        report = _reg_basis.stamp_nested_basis(
+            "backtest_mt5_full.py",
+            bfe.analyze(out / "mt5_journal.jsonl", runner, stats,
+                             frames, broker, ticks))
+    except ValueError as exc:
+        print(f"basis stamp refused: {exc}", file=sys.stderr)
+        return 2
     report["data_provenance"] = provenance
     report["data_provenance"]["ticks"] = tick_provenance
     report["data_provenance"]["fetch"] = manifest.get("source")

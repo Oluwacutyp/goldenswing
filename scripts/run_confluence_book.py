@@ -83,15 +83,48 @@ class _BasisJournal(TradeJournal):
             raise TypeError(
                 "journal record is not a plain dict: "
                 "refusing an unstamppable record")
+        # Structural marker, not text prefix: a note
+        # merely starting with the shadow text (spoof /
+        # thesis echo) is not a shadow candidate, and a
+        # junk marker refuses instead of guessing.
+        if "shadow_candidate" in record and \
+                record["shadow_candidate"] is not True:
+            raise ValueError(
+                "shadow_candidate marker is not plain "
+                "True: refusing to guess the record "
+                "basis")
         if record.get("type") == "note" and \
-                record.get("type") == "note" and \
-                type(record.get("text")) is str and \
-                record["text"].startswith(
-                    "shadow candidate graded"):
+                record.get("shadow_candidate") is True:
+            # Marker + exact schema: a forged marker on
+            # an arbitrary note must not mint a shadow row.
+            _r = record.get("r_net")
+            if type(record.get("playbook")) is not str \
+                    or not record["playbook"] \
+                    or type(record.get("bar")) is not int \
+                    or record.get("direction") not in \
+                    (-1, 0, 1) or not (
+                        _r is None or (
+                            type(_r) in (int, float)
+                            and _r == _r
+                            and abs(_r) != float("inf"))):
+                raise ValueError(
+                    "shadow candidate record schema "
+                    "junk: refusing to stamp it")
             record = _reg_basis.stamp_registry_row(
                 "run_confluence_book.py", record,
                 basis="shadow_candidates")
         elif record.get("type") == "close":
+            _aid = record.get("alert_id")
+            _r = record.get("r_net")
+            if type(_aid) is not str or not \
+                    _aid.startswith("cfx-") or not (
+                        _r is None or (
+                            type(_r) in (int, float)
+                            and _r == _r
+                            and abs(_r) != float("inf"))):
+                raise ValueError(
+                    "close record schema junk: "
+                    "refusing to stamp it")
             record = _reg_basis.stamp_registry_row(
                 "run_confluence_book.py", record)
         return super().append(record)
