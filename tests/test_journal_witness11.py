@@ -90,7 +90,7 @@ def test_receipt_coordinated_restore_blocks(
     st = journal.anchor_status(d)
     assert st["append_receipt"] == \
         "configured_current_keyed", st
-    assert st["append_receipt_at_seq"] == 3
+    assert st["append_receipt_at_seq"] == 1
     assert st["append_receipt_domain"].startswith(
         "disclosure_")
     # Coordinated restore state+anchors+log, receipt
@@ -126,16 +126,20 @@ def test_receipt_require_gate_and_junk(
         pre, post, st, keyed=True, authenticated=True)
     assert refusal and "RECEIPT" in refusal
     monkeypatch.setenv(REQUIRE_REC_ENV, "1")
-    # Record at/before receipt stamp (seq 3) refuses.
+    # Genuine status earns post-stamp (stamp=1).
     _a, refusal, info = \
         journal.anchor_record_seq_check(
             pre, post, st, keyed=True,
             authenticated=True)
-    assert refusal and "receipt" in refusal
+    assert refusal is None, refusal
     assert info["append_receipt"] == \
         "configured_current_keyed"
-    # Fabricated current receipt post-stamp earns
-    # gate shape (generation recheck binds status).
+    # Record at/before stamp refuses.
+    st2 = dict(st, append_receipt_at_seq=3)
+    _a, refusal, _i = journal.anchor_record_seq_check(
+        pre, post, st2, keyed=True,
+        authenticated=True)
+    assert refusal and "receipt" in refusal
     st2 = dict(st, append_receipt_at_seq=1)
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st2, keyed=True,

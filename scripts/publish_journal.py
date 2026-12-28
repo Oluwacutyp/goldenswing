@@ -410,6 +410,23 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
+Witness12: receipt env may name a directory
+(trailing slash or existing dir): the receipt file
+is derived per publish location
+(append-receipt-<dir-loc-hash>.json), so one
+receipt directory serves many publish dirs without
+alternating foreign-binding blocks; identity reset
+at the same location reuses the same derived file
+and still blocks. Receipt schema /2 chains
+prev_receipt_hash + monotonic writes (writer
+increments only over a valid own receipt; /1 is
+migration input, upgraded on next write, and
+REQUIRE_APPEND_RECEIPT refuses /1 -- chain earning
+never retroactive). Coordinated restore including
+the receipt, attestation without independent
+failure domain, legacy /1 loc, pre-/7 until
+rotation, identical/same-tick/post-final remain
+named, not closed.
 Reader final
 recheck pins directory identity (create/unlink/
 rename inside the pinned dir during validation
@@ -1057,13 +1074,16 @@ _APPEND_RECEIPT_ENV = (
     "GS_PUBLISH_JOURNAL_APPEND_RECEIPT_PATH")
 _REQUIRE_APPEND_RECEIPT_ENV = (
     "GS_PUBLISH_JOURNAL_REQUIRE_APPEND_RECEIPT")
-_RECEIPT_SCHEMA = "publish-journal-append-receipt/1"
+_RECEIPT_SCHEMA = "publish-journal-append-receipt/2"
+_RECEIPT_V1_SCHEMA = "publish-journal-append-receipt/1"
 _RECEIPT_VALUES = (
     "unconfigured_named_owed",
     "configured_current_keyed",
     "configured_current_unauthenticated_named",
     "configured_behind_heal_owed",
     "configured_migration_unverified",
+    "configured_current_keyed_shared_"
+    "writable_named",
     "configured_blocked")
 _APPEND_WITNESS_ENV = (
     "GS_PUBLISH_JOURNAL_APPEND_WITNESS_PATH")
@@ -1096,7 +1116,8 @@ def _resolve_append_witness(directory):
     raw = os.environ.get(_APPEND_WITNESS_ENV)
     if raw is None:
         return None
-    if not raw.strip() or raw.strip().lower() in (
+    if raw != raw.strip() or not raw.strip() \
+            or raw.strip().lower() in (
             "none", "off") or not os.path.isabs(raw):
         raise PublishRefused(
             "GS_PUBLISH_JOURNAL_APPEND_WITNESS_PATH "
@@ -1424,6 +1445,20 @@ def _resolve_append_receipt(directory, log_path):
             "must be a non-empty absolute path; "
             "refusing fail-closed")
     path = Path(os.path.abspath(raw))
+    # Directory form: derive per publish location so
+    # one receipt dir serves many publish dirs.
+    if raw.endswith(("/", os.sep)) or (
+            os.path.lexists(path) and path.is_dir()
+            and not path.is_symlink()):
+        if directory is None:
+            raise PublishRefused(
+                "publish journal append receipt "
+                "directory form needs a publish "
+                "directory; refusing fail-closed")
+        path = path / (
+            "append-receipt-"
+            + _append_dir_loc_hash(directory)[:32]
+            + ".json")
     if log_path is not None and os.path.realpath(
             str(path)) == os.path.realpath(
             str(log_path)):
@@ -1496,9 +1531,13 @@ def _append_receipt_check(directory, state,
         return ("unconfigured_named_owed", None,
                 None, "unconfigured_named_owed")
     domain = _append_domain(directory, path)
-    if log_path is not None and os.path.realpath(
-            str(path.parent)) == os.path.realpath(
-            str(Path(log_path).parent)):
+    if log_path is not None and (
+            os.path.realpath(str(path))
+            == os.path.realpath(str(Path(
+                log_path).parent))
+            or os.path.realpath(str(path)).startswith(
+                os.path.realpath(str(Path(
+                    log_path).parent)) + os.sep)):
         domain = ("disclosure_same_domain_as_log_"
                   "named_not_proof")
     if not os.path.lexists(path):
@@ -1548,9 +1587,29 @@ def _append_receipt_check(directory, state,
              "dir_loc_hash", "log_loc_hash",
              "entries", "tail", "seq", "head",
              "domain", "at", "auth"}
+    _keys2 = _keys | {"prev_receipt_hash", "writes"}
     if type(doc) is not dict or set(doc) not in (
-            _keys, _keys | {"mac", "key_id"}) \
-            or doc.get("schema") != _RECEIPT_SCHEMA \
+            _keys, _keys | {"mac", "key_id"},
+            _keys2, _keys2 | {"mac", "key_id"}) \
+            or doc.get("schema") not in (
+                _RECEIPT_SCHEMA,
+                _RECEIPT_V1_SCHEMA) \
+            or (doc.get("schema") == _RECEIPT_SCHEMA
+                and set(doc) not in (
+                    _keys2,
+                    _keys2 | {"mac", "key_id"})) \
+            or (doc.get("schema")
+                == _RECEIPT_V1_SCHEMA
+                and set(doc) not in (
+                    _keys, _keys | {"mac", "key_id"})) \
+            or (doc.get("schema") == _RECEIPT_SCHEMA
+                and (type(doc.get("writes")) is not int
+                     or isinstance(doc["writes"], bool)
+                     or doc["writes"] < 1
+                     or doc["writes"] > 1000000000
+                     or not _SHA_RE.fullmatch(str(
+                         doc.get(
+                             "prev_receipt_hash"))))) \
             or type(doc.get("entries")) is not int \
             or isinstance(doc["entries"], bool) \
             or doc["entries"] < 0 \
@@ -1560,7 +1619,13 @@ def _append_receipt_check(directory, state,
             or not _SHA_RE.fullmatch(
                 str(doc.get("tail"))) \
             or not _SHA_RE.fullmatch(
-                str(doc.get("head"))):
+                str(doc.get("head"))) \
+            or type(doc.get("at")) is not int \
+            or isinstance(doc.get("at"), bool) \
+            or type(doc.get("domain")) is not str \
+            or not doc["domain"].startswith(
+                ("earned_", "disclosure_",
+                 "unconfigured_")):
         return ("configured_blocked",
                 "publish journal append receipt "
                 "junk; refusing", None, domain)
@@ -1594,6 +1659,24 @@ def _append_receipt_check(directory, state,
                 "foreign dir/loc/log binding; "
                 "refusing -- receipt path is "
                 "per publish dir", None, domain)
+    state["_append_receipt_writes"] = (
+        doc["writes"]
+        if doc.get("schema") == _RECEIPT_SCHEMA
+        else None)
+    state["_append_receipt_chain"] = (
+        _sha(_raw)
+        if doc.get("schema") == _RECEIPT_SCHEMA
+        else "legacy_v1_migration_named")
+    if doc["entries"] == 0 and doc["tail"] != "0" * 64:
+        return ("configured_blocked",
+                "publish journal append receipt "
+                "junk tail at zero entries; "
+                "refusing", None, domain)
+    if doc["seq"] > int(state.get("seq") or 0):
+        return ("configured_blocked",
+                "publish journal append receipt "
+                "seq ahead of state; refusing",
+                None, domain)
     _lines = raw[:-1].split(b"\n") if raw else []
     if doc["entries"] > len(entries) or (
             doc["entries"] > 0 and _sha(
@@ -1607,7 +1690,11 @@ def _append_receipt_check(directory, state,
                 f"log entries {len(entries)}; "
                 "refusing -- restore log/receipt "
                 "or rotate both by operator "
-                "decision", doc["seq"], domain)
+                "decision",
+                state.get("append_receipt_at_seq")
+                if type(state.get(
+                    "append_receipt_at_seq")) is int
+                else doc["seq"], domain)
     if doc["seq"] < int(state.get("seq") or 0) or \
             doc["head"] != state.get(
                 "head",
@@ -1615,12 +1702,32 @@ def _append_receipt_check(directory, state,
         # Foreign-dir growth after own receipt is
         # not behind: prefix binding intact above.
         return ("configured_behind_heal_owed",
-                None, doc["seq"], domain)
+                None,
+                state.get("append_receipt_at_seq")
+                if type(state.get(
+                    "append_receipt_at_seq")) is int
+                else doc["seq"], domain)
+    _stamp = state.get("append_receipt_at_seq") \
+        if type(state.get(
+            "append_receipt_at_seq")) is int \
+        else doc["seq"]
+    if derived_key is not None:
+        try:
+            _shared = bool(
+                os.stat(path).st_mode & 0o022
+                or os.stat(path.parent).st_mode
+                & 0o022)
+        except OSError:
+            _shared = True
+        if _shared:
+            return ("configured_current_keyed_"
+                    "shared_writable_named",
+                    None, _stamp, domain)
     return (("configured_current_keyed"
              if derived_key is not None else
              "configured_current_"
              "unauthenticated_named"),
-            None, doc["seq"], domain)
+            None, _stamp, domain)
 
 
 def _write_append_receipt(directory, state,
@@ -1631,7 +1738,65 @@ def _write_append_receipt(directory, state,
         return ""
     raw = _read_append_log(log_path)
     lines = raw[:-1].split(b"\n") if raw else []
+    _prev_hash, _writes = "0" * 64, 1
+    if os.path.lexists(path):
+        try:
+            _praw = _read_append_log(path)
+            _pdoc = json.loads(
+                _praw.decode("utf-8"))
+            if type(_pdoc) is dict and _pdoc.get(
+                    "dir_id_hash") == \
+                    _append_dir_hash(
+                        state["dir_id"]) and \
+                    _pdoc.get("dir_loc_hash") == \
+                    _append_dir_loc_hash(directory):
+                # Only chain over a receipt whose MAC
+                # verifies (or unauthenticated when no
+                # key): a forged predecessor must not
+                # launder writes/prev.
+                _pbody = {k: _pdoc[k] for k in _pdoc
+                          if k not in ("mac", "key_id")}
+                _pok = (
+                    derived_key is not None
+                    and _pdoc.get("auth")
+                    == "hmac-sha256"
+                    and _pdoc.get("key_id")
+                    == _key_id(derived_key)
+                    and hmac.compare_digest(
+                        str(_pdoc.get("mac")),
+                        _receipt_mac(
+                            derived_key, _pbody))
+                ) or (
+                    derived_key is None
+                    and _pdoc.get("auth")
+                    == "unauthenticated_no_key"
+                    and "mac" not in _pdoc)
+                if _pok:
+                    _prev_hash = _sha(_praw)
+                    if type(_pdoc.get(
+                            "writes")) is int and \
+                            not isinstance(
+                                _pdoc["writes"], bool) \
+                            and _pdoc["writes"] >= 1:
+                        _writes = _pdoc["writes"] + 1
+                    else:
+                        _writes = 2
+        except (PublishRefused, OSError, ValueError,
+                UnicodeDecodeError) as _exc:
+            raise PublishRefused(
+                "publish journal append receipt "
+                f"predecessor unreadable: {_exc}; "
+                "refusing -- restore receipt or "
+                "rotate by operator decision")
+        if _prev_hash == "0" * 64 and _writes == 1:
+            raise PublishRefused(
+                "publish journal append receipt "
+                "predecessor invalid/foreign; "
+                "refusing -- restore receipt or "
+                "rotate by operator decision")
     body = {"schema": _RECEIPT_SCHEMA,
+            "prev_receipt_hash": _prev_hash,
+            "writes": _writes,
             "dir_id_hash": _append_dir_hash(
                 state["dir_id"]),
             "dir_loc_hash":
@@ -1689,9 +1854,12 @@ def _append_witness_value(directory, state,
                     None, None)
         return "unconfigured_named_owed", None, None
     if state is None:
-        _rpath = _resolve_append_receipt(
-            directory,
-            _resolve_append_witness(directory))
+        try:
+            _rpath = _resolve_append_receipt(
+                directory,
+                _resolve_append_witness(directory))
+        except PublishRefused as exc:
+            return "configured_blocked", str(exc), None
         if _rpath is not None and os.path.lexists(
                 _rpath):
             return ("configured_blocked",
@@ -7342,6 +7510,31 @@ def _status_doc(mode, alarms, blocked, st,
                if type((st or {}).get(
                    "_append_receipt_domain")) is str
                else "unconfigured_named_owed"),
+           "append_receipt_writes": (
+               (st or {}).get(
+                   "_append_receipt_writes")
+               if type((st or {}).get(
+                   "_append_receipt_writes")) is int
+               else None),
+           "append_receipt_chain": (
+               (st or {}).get(
+                   "_append_receipt_chain")
+               if type((st or {}).get(
+                   "_append_receipt_chain")) is str
+               else "unconfigured_named_owed"),
+           "legacy_prefix_bound_entries": (
+               (st or {}).get(
+                   "legacy_prefix_bound_entries")
+               if type((st or {}).get(
+                   "legacy_prefix_bound_entries"))
+               is int else 0),
+           "legacy_loc": (
+               "loc_unproven_named_bound_prefix_only"
+               if type((st or {}).get(
+                   "legacy_prefix_bound_entries"))
+               is int and (st or {}).get(
+                   "legacy_prefix_bound_entries") > 0
+               else "no_legacy_prefix"),
            "pre7_rotation_due": bool(
                (st or {}).get(
                    "_pre7_pruned_keys_underivable")
@@ -7469,10 +7662,10 @@ def _status_doc(mode, alarms, blocked, st,
             "append_receipt",
             "append_receipt_at_seq",
             "append_receipt_domain",
-            "pre7_rotation_due",
-            "append_receipt",
-            "append_receipt_at_seq",
-            "append_receipt_domain",
+            "append_receipt_writes",
+            "append_receipt_chain",
+            "legacy_prefix_bound_entries",
+            "legacy_loc",
             "pre7_rotation_due",
             "identical_copy_window",
             "post_final_window",
@@ -8353,6 +8546,37 @@ def anchor_record_seq_check(pre, post, status,
                     status.get(
                         "append_receipt_domain"))
                 is str else None),
+            "append_receipt_writes": (
+                status.get("append_receipt_writes")
+                if type(status) is dict and type(
+                    status.get(
+                        "append_receipt_writes"))
+                is int and not isinstance(status.get(
+                    "append_receipt_writes"), bool)
+                else None),
+            "append_receipt_chain": (
+                status.get("append_receipt_chain")
+                if type(status) is dict and type(
+                    status.get(
+                        "append_receipt_chain"))
+                is str else None),
+            "legacy_prefix_bound_entries": (
+                status.get(
+                    "legacy_prefix_bound_entries")
+                if type(status) is dict and type(
+                    status.get(
+                        "legacy_prefix_bound_"
+                        "entries")) is int
+                and not isinstance(status.get(
+                    "legacy_prefix_bound_entries"),
+                    bool) else None),
+            "legacy_loc": (
+                status.get("legacy_loc")
+                if type(status) is dict and status.get(
+                    "legacy_loc") in (
+                    "loc_unproven_named_bound_"
+                    "prefix_only",
+                    "no_legacy_prefix") else None),
             "append_witness_log_entries": (
                 status.get(
                     "append_witness_log_entries")
@@ -8390,6 +8614,10 @@ def anchor_record_seq_check(pre, post, status,
                         "append_receipt",
                         "append_receipt_at_seq",
                         "append_receipt_domain",
+                        "append_receipt_writes",
+                        "append_receipt_chain",
+                        "legacy_prefix_bound_entries",
+                        "legacy_loc",
                         "append_witness_log_entries",
                         "append_witness_checkpoint_"
                         "exact",
@@ -8742,14 +8970,29 @@ def anchor_record_seq_check(pre, post, status,
         _peek_seq = post.get("publish_seq") \
             if type(post) is dict else None
         _rstamp = info.get("append_receipt_at_seq")
-        if info.get("append_receipt") != \
-                "configured_current_keyed" or \
-                info.get("append_receipt_domain") == \
-                "disclosure_same_domain_as_log_" \
-                "named_not_proof" or \
-                type(_rstamp) is not int or \
-                type(_peek_seq) is not int or \
-                _peek_seq <= _rstamp:
+        if (info.get("append_receipt")
+                != "configured_current_keyed"
+                or info.get("append_receipt_domain")
+                == "disclosure_same_domain_as_log_"
+                "named_not_proof"
+                or type(_rstamp) is not int
+                or type(_peek_seq) is not int
+                or _peek_seq <= _rstamp
+                or type(info.get(
+                    "append_receipt_writes"))
+                is not int
+                or info["append_receipt_writes"] < 1
+                or not _SHA_RE.fullmatch(str(
+                    info.get("append_receipt_chain")))
+                or (type(info.get(
+                        "legacy_prefix_bound_entries"))
+                    is int
+                    and info[
+                        "legacy_prefix_bound_entries"]
+                    > 0
+                    and info.get("legacy_loc")
+                    != "loc_unproven_named_bound_"
+                    "prefix_only")):
             return alarms, (
                 "anchor append receipt "
                 f"{info.get('append_receipt')} "
