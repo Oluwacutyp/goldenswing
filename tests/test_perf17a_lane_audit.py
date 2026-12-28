@@ -282,3 +282,166 @@ def test_reader_read_plain_frame_states():
     assert [s.close for s in states] == list(close)
     assert all(s.trend in ("up", "down", "range") for s in states)
     assert all(type(s.close) is float for s in states)
+
+
+
+# --- Round17 (perf17): mixed seams, morse bars, authority
+# synonyms in finite + frame_identity.  Secrets are
+# runtime-assembled; honest telemetry stands.
+def _r17_chunk(text, sep=";", width=2):
+    return sep.join(text[i:i + width]
+                    for i in range(0, len(text), width))
+
+
+def _r17_mixed(text, width=2):
+    seps = [",", " ", ";", "|"]
+    out = []
+    for i in range(0, len(text), width):
+        out.append(text[i:i + width])
+        if i + width < len(text):
+            out.append(seps[(i // width) % 4])
+    return "".join(out)
+
+
+def _r17_encs(text):
+    import base64 as _b64
+    import binascii as _bin
+    raw = text.encode()
+    return {
+        "b64": _b64.b64encode(raw).decode(),
+        "b85": _b64.b85encode(raw).decode(),
+        "a85": _b64.a85encode(raw).decode(),
+        "uu": _bin.b2a_uu(raw).decode().strip(),
+        "hex": raw.hex(),
+        "b32": _b64.b32encode(raw).decode(),
+    }
+
+
+_R17_MORSE = dict(zip(
+    "abcdefghijklmnopqrstuvwxyz_",
+    [".-", "-...", "-.-.", "-..", ".", "..-.", "--.", "....",
+     "..", ".---", "-.-", ".-..", "--", "-.", "---", ".--.",
+     "--.-", ".-.", "...", "-", "..-", "...-", ".--",
+     "-..-", "-.--", "--..", "..--.-"]))
+_R17_AUTH = ("accepted", "ratified", "licensed",
+             "registered", "notarized", "witnessed",
+             "sealed", "stamped")
+_R17_SECRET = "abcd" + "1234" + "efgh"
+_R17_WORD = "pass" + "word"
+_R17_ASSIGN = _R17_WORD + "=" + _R17_SECRET
+
+
+def _r17_morse(word, sep):
+    return sep.join(_R17_MORSE[c] for c in word)
+
+
+def test_r17_mixed_seam_secret_assignments_redact():
+    import base64 as _b64
+    import codecs as _codecs
+
+    from goldenswing.finite import sanitize_finite, secret_dress15
+    for name, enc in _r17_encs(_R17_ASSIGN).items():
+        for dressed in (_r17_chunk(enc, ";"),
+                        _r17_chunk(enc, "|", 3),
+                        _r17_mixed(enc), _r17_mixed(enc, 3)):
+            assert secret_dress15(dressed), (name, dressed)
+            assert sanitize_finite(dressed) == "[redacted]", \
+                (name, dressed)
+    double = _r17_mixed(_b64.b85encode(
+        _b64.b85encode(_R17_ASSIGN.encode())).decode())
+    assert sanitize_finite(double) == "[redacted]"
+    rot = _codecs.encode(_r17_chunk(
+        _b64.b85encode(_R17_ASSIGN.encode()).decode(), ";"),
+        "rot_13")
+    assert sanitize_finite(rot) == "[redacted]"
+    label = _r17_mixed(
+        _b64.b85encode(_R17_WORD.encode()).decode())
+    assert sanitize_finite(label + "=" + _R17_SECRET) == \
+        "[redacted]"
+
+
+def test_r17_morse_bar_secret_labels_redact():
+    from goldenswing.finite import sanitize_finite, secret_dress15
+    for sep in ("¦", "｜", "_", ";"):
+        dressed = _r17_morse(_R17_WORD, sep) + " = " \
+            + _R17_SECRET
+        assert secret_dress15(dressed), sep
+        assert sanitize_finite(dressed) == "[redacted]", sep
+    puny = ("se\u0430led_" + _R17_WORD).encode(
+        "idna").decode() + "=" + _R17_SECRET
+    assert sanitize_finite(puny) == "[redacted]"
+
+
+def test_r17_authority17_twins_drop():
+    import base64 as _b64
+
+    from goldenswing.finite import sanitize_finite
+    for auth in _R17_AUTH:
+        for stem in ("connected", "live", "demo", "close",
+                     "direction", "frame", "cache", "zone"):
+            key = f"{auth}_{stem}"
+            out = sanitize_finite(
+                {key: False, stem: True, "connected": True})
+            assert key not in out, key
+    caesar = "".join(
+        chr((ord(c) - 97 + 3) % 26 + 97) for c in "sealed")
+    keys = [
+        caesar + "_connected",
+        "sealed"[::-1] + "_connected",
+        _r17_mixed(_b64.b85encode(b"sealed").decode())
+        + "_connected",
+        "sealed_" + _b64.b85encode(b"close").decode(),
+        ("se\u0430led_close").encode("idna").decode(),
+    ]
+    for key in keys:
+        out = sanitize_finite(
+            {key: False, "connected": True, "close": 1.0})
+        assert key not in out, key
+
+
+def test_r17_dressed_close_twin_mints_no_key():
+    from goldenswing.frame_identity import frame_content_key
+
+    def _frame_r17():
+        return pd.DataFrame({
+            "time": [1, 2], "open": [1.0, 1.0],
+            "high": [1.0, 1.0], "low": [1.0, 1.0],
+            "close": [1.0, 1.0]})
+    for name, enc in _r17_encs("close").items():
+        for dressed in (_r17_chunk(enc, ";"),
+                        _r17_chunk(enc, "|"),
+                        _r17_mixed(enc), _r17_mixed(enc, 3)):
+            frame = _frame_r17()
+            frame[dressed] = [9.0, 9.0]
+            assert frame_content_key(frame) is None, \
+                (name, dressed)
+    for sep in ("¦", "｜", "_", ";"):
+        frame = _frame_r17()
+        frame[_r17_morse("direction", sep)] = [9.0, 9.0]
+        assert frame_content_key(frame) is None, sep
+    for auth in _R17_AUTH:
+        frame = _frame_r17()
+        frame[f"{auth}_close"] = [9.0, 9.0]
+        assert frame_content_key(frame) is None, auth
+
+
+def test_r17_honest_telemetry_and_frame_stand():
+    from goldenswing.finite import sanitize_finite
+    from goldenswing.frame_identity import frame_content_key
+    payload = {"pass_rate": 0.87, "pwd_index": 3,
+               "token_count": 5, "true_range": 1.2,
+               "real_volume": 10, "sealed_volume": 5,
+               "registered_agent": "x",
+               "official_session": "london",
+               "sealed_session": "london",
+               "note": "session range held",
+               "xn--mnchen-3ya": "host"}
+    assert sanitize_finite(payload) == payload
+    assert sanitize_finite("pass_rate=0.87") == "pass_rate=0.87"
+    frame = pd.DataFrame({
+        "time": [1, 2], "open": [1.0, 1.0], "high": [1.0, 1.0],
+        "low": [1.0, 1.0], "close": [1.0, 1.0],
+        "xn--mnchen-3ya": [1.0, 2.0],
+        "official_session": ["a", "b"],
+        "tick_volume": [3.0, 4.0]})
+    assert frame_content_key(frame) is not None

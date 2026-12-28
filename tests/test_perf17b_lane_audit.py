@@ -395,3 +395,130 @@ def test_prep_bos_key_param_matches_rehash():
     assert H._prep_bos(f, fk=f._key) == H._prep_bos(f)
     assert H._prep_bos_levels(f, fk=f._key) == \
         H._prep_bos_levels(f)
+
+
+
+# --- Round17 (perf17): mixed seams, morse bars, authority
+# synonyms in playbooks/base + signal_sanity judges.
+def _r17b_chunk(text, sep=";", width=2):
+    return sep.join(text[i:i + width]
+                    for i in range(0, len(text), width))
+
+
+def _r17b_mixed(text, width=2):
+    seps = [",", " ", ";", "|"]
+    out = []
+    for i in range(0, len(text), width):
+        out.append(text[i:i + width])
+        if i + width < len(text):
+            out.append(seps[(i // width) % 4])
+    return "".join(out)
+
+
+def _r17b_encs(text):
+    import base64 as _b64
+    import binascii as _bin
+    raw = text.encode()
+    return {
+        "b64": _b64.b64encode(raw).decode(),
+        "b85": _b64.b85encode(raw).decode(),
+        "a85": _b64.a85encode(raw).decode(),
+        "uu": _bin.b2a_uu(raw).decode().strip(),
+        "hex": raw.hex(),
+        "b32": _b64.b32encode(raw).decode(),
+    }
+
+
+_R17B_MORSE = dict(zip(
+    "abcdefghijklmnopqrstuvwxyz_",
+    [".-", "-...", "-.-.", "-..", ".", "..-.", "--.", "....",
+     "..", ".---", "-.-", ".-..", "--", "-.", "---", ".--.",
+     "--.-", ".-.", "...", "-", "..-", "...-", ".--",
+     "-..-", "-.--", "--..", "..--.-"]))
+_R17B_AUTH = ("accepted", "ratified", "licensed",
+              "registered", "notarized", "witnessed",
+              "sealed", "stamped")
+
+
+def test_r17_authority17_direction_key_dissents():
+    from goldenswing.playbooks.base import _key_dissent15
+    from goldenswing.playbooks.signal_sanity import _authority_readings15
+    for auth in _R17B_AUTH:
+        for stem in ("direction", "entry", "verdict",
+                     "connected", "live", "frame", "cache"):
+            assert _key_dissent15(f"{auth}_{stem}"), \
+                (auth, stem)
+        assert "direction" in _authority_readings15(
+            f"{auth}_direction"), auth
+
+
+def test_r17_mixed_seam_direction_key_dissents():
+    import base64 as _b64
+
+    from goldenswing.playbooks.base import _key_dissent15
+    from goldenswing.playbooks.signal_sanity import _round15_identity
+    for name, enc in _r17b_encs("direction").items():
+        for dressed in (_r17b_chunk(enc, ";"),
+                        _r17b_chunk(enc, "|"),
+                        _r17b_mixed(enc)):
+            assert _key_dissent15(dressed), (name, dressed)
+            assert _round15_identity(dressed) == \
+                "direction", (name, dressed)
+        double = _b64.b64encode(enc.encode()).decode()
+        assert _key_dissent15(_r17b_chunk(double, ";", 3)), \
+            name
+    for sep in ("¦", "｜", "_", ";"):
+        dressed = sep.join(
+            _R17B_MORSE[c] for c in "direction")
+        assert _key_dissent15(dressed), sep
+        assert _round15_identity(dressed) == "direction", sep
+        dissent = sep.join(
+            _R17B_MORSE[c] for c in "do_not_take")
+        assert _key_dissent15(dissent), sep
+
+
+def test_r17_transformed_and_puny_twins_dissent():
+    import base64 as _b64
+
+    from goldenswing.playbooks.base import _key_dissent15
+    caesar = lambda t: "".join(
+        chr((ord(c) - 97 + 3) % 26 + 97) if c.islower()
+        else c for c in t)
+    keys = [
+        caesar("sealed") + "_" + caesar("direction"),
+        "sealed"[::-1] + "_" + "direction"[::-1],
+        _r17b_mixed(_b64.b85encode(b"sealed").decode())
+        + "_connected",
+        "sealed_" + _b64.b85encode(b"direction").decode(),
+        ("se\u0430led_direction").encode("idna").decode(),
+        (b"\\u0430ccepted_live").decode(
+            "unicode_escape").encode("idna").decode(),
+    ]
+    for key in keys:
+        assert _key_dissent15(key), key
+
+
+def test_r17_secret_assignment_key_dissents():
+    from goldenswing.playbooks.base import _key_dissent15
+    from goldenswing.playbooks.signal_sanity import secret_shaped
+    assign = "pass" + "word=" + "abcd" + "1234" + "efgh"
+    for name, enc in _r17b_encs(assign).items():
+        for dressed in (_r17b_chunk(enc, ";"),
+                        _r17b_mixed(enc)):
+            assert _key_dissent15(dressed), (name, dressed)
+            assert secret_shaped(dressed), (name, dressed)
+
+
+def test_r17_honest_keys_stand():
+    from goldenswing.playbooks.base import _key_dissent15
+    from goldenswing.playbooks.signal_sanity import _authority_readings15, secret_shaped
+    for key in ("pass_rate", "pwd_index", "token_count",
+                "official_volume", "sealed_volume",
+                "registered_agent", "official_session",
+                "sealed_session", "true_range", "real_volume",
+                "direction", "session", "direction_label",
+                "xn--mnchen-3ya"):
+        assert not _key_dissent15(key), key
+        assert not _authority_readings15(key), key
+    assert not secret_shaped("pass_rate=0.87")
+    assert not secret_shaped("session range held")

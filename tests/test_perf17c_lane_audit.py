@@ -366,3 +366,101 @@ def test_config_canonical_and_problems(tmp_path):
     store = mt5_config.LiveConfigStore(tmp_path / "mt5_config.json")
     store.save({"paused": True, "disabled_playbooks": []})
     assert store.load()["paused"] is True
+
+
+
+# --- Round17 (perf17): dressed cache identities never
+# mint or serve sealed hierarchy/zones entries, even
+# correctly sealed; honest keys and registry stand.
+_R17C_AUTH = ("accepted", "ratified", "licensed",
+              "registered", "notarized", "witnessed",
+              "sealed", "stamped")
+_R17C_MORSE = dict(zip(
+    "abcdefghijklmnopqrstuvwxyz_",
+    [".-", "-...", "-.-.", "-..", ".", "..-.", "--.", "....",
+     "..", ".---", "-.-", ".-..", "--", "-.", "---", ".--.",
+     "--.-", ".-.", "...", "-", "..-", "...-", ".--",
+     "-..-", "-.--", "--..", "..--.-"]))
+
+
+def _r17c_dressed():
+    import base64 as _b64
+    enc = _b64.b85encode(b"direction").decode()
+    mixed = []
+    seps = [",", " ", ";", "|"]
+    for i in range(0, len(enc), 2):
+        mixed.append(enc[i:i + 2])
+        if i + 2 < len(enc):
+            mixed.append(seps[(i // 2) % 4])
+    return [f"{a}_frame" for a in _R17C_AUTH] + [
+        "".join(mixed),
+        ";".join(enc[i:i + 2]
+                 for i in range(0, len(enc), 2)),
+        "¦".join(_R17C_MORSE[c] for c in "direction"),
+        "｜".join(_R17C_MORSE[c] for c in "do_not_take"),
+        ("se\u0430led_cache").encode("idna").decode(),
+    ]
+
+
+def test_r17_dressed_prep_cache_entries_do_not_serve():
+    from goldenswing.playbooks import hierarchy as _H
+    saved = dict(_H._PREP_CACHE)
+    try:
+        for dressed in _r17c_dressed():
+            key = (dressed, ("M15", "x"))
+            _H._PREP_CACHE.clear()
+            _H._PREP_CACHE[key] = _H._prep_seal(key, True)
+            assert _H._cached(key, lambda: False) is False, \
+                dressed
+            assert key not in _H._PREP_CACHE, dressed
+        # Honest sealed entry still serves.
+        key = ("frame_sound", ("M15", "x"))
+        _H._PREP_CACHE.clear()
+        _H._PREP_CACHE[key] = _H._prep_seal(key, True)
+        assert _H._cached(key, lambda: False) is True
+        # Honest build still caches and hits.
+        _H._PREP_CACHE.clear()
+        assert _H._cached(
+            ("ind", ("M15", "y"), "keltner"),
+            lambda: [("real",)]) == [("real",)]
+        assert _H._cached(
+            ("ind", ("M15", "y"), "keltner"),
+            list) == [("real",)]
+    finally:
+        _H._PREP_CACHE.clear()
+        _H._PREP_CACHE.update(saved)
+
+
+def test_r17_dressed_zone_caches_do_not_serve():
+    from goldenswing.live import zones as _Z
+    ts_saved = dict(_Z._TS_ISO_CACHE)
+    age_saved = dict(_Z._AGE_PARSE_CACHE)
+    try:
+        for dressed in _r17c_dressed():
+            _Z._TS_ISO_CACHE.clear()
+            _Z._TS_ISO_CACHE[dressed] = _Z._zone_seal(
+                dressed, "PLANTED")
+            assert _Z._ts_iso(dressed) != "PLANTED", dressed
+            assert dressed not in _Z._TS_ISO_CACHE, dressed
+        # Honest stamp caches and serves.
+        _Z._TS_ISO_CACHE.clear()
+        assert _Z._ts_iso("2026-01-01").startswith(
+            "2026-01-01")
+        assert "2026-01-01" in _Z._TS_ISO_CACHE
+        assert _Z._age_d1("2026-01-01", "2026-01-03") == 2.0
+    finally:
+        _Z._TS_ISO_CACHE.clear()
+        _Z._TS_ISO_CACHE.update(ts_saved)
+        _Z._AGE_PARSE_CACHE.clear()
+        _Z._AGE_PARSE_CACHE.update(age_saved)
+
+
+def test_r17_registry_and_honest_names_stand():
+    from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
+    from goldenswing.finite import sanitize_finite
+    from goldenswing.playbooks.base import _key_dissent15
+    assert len(PLAYBOOK_REGISTRY) == 139
+    for spec in PLAYBOOK_REGISTRY:
+        assert not _key_dissent15(spec.name), spec.name
+        assert sanitize_finite({spec.name: 1}) == \
+            {spec.name: 1}, spec.name

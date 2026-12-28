@@ -121,10 +121,10 @@ _VOCAB_ATTRS = ("_SECRET_KEYS", "_SECRET_RE", "_CONFUSABLES",
                 "_plain_num", "_float_array", "_scale_ok",
                 # Round15: the encoded-dissent decoder
                 # vocabularies/helpers in base and common.
-                "_key_dissent15", "_secret_dress15",
+                "_key_dissent15", "_per17_bad", "_secret_dress15",
                 "_summary_key_dissent15", "_NATO15",
                 "_BRAILLE15", "_AUTHORITY15",
-                "_DRESS_STEMS15", "_readings15",
+                "_DRESS_STEMS15", "_readings15", "_per17_bad",
                 # Round16: uu/punycode/morse/transform
                 # vocabularies and the dressed-authority
                 # spellings map, wherever a sibling organ
@@ -314,8 +314,8 @@ def _vocab_snapshot():
                      "_stamp_value", "_FACT_SPELLINGS",
                      "_FACT_NORM_CANON", "_FACT_CONFUSABLES",
                      "_TEXT_GEOMETRY_RE", "_TEXT_ASSIGN_RE",
-                     "_SECRET_SQUASH", "_key_dissent15",
-                     "_secret_dress15", "_readings15",
+                     "_SECRET_SQUASH", "_key_dissent15", "_per17_bad",
+                     "_secret_dress15", "_readings15", "_per17_bad",
                      "_NATO15", "_BRAILLE15", "_AUTHORITY15",
                      "_DRESS_STEMS15", "_b64", "_binascii",
                      "_unicodedata", "_AUTHORITY_SPELLINGS16",
@@ -1187,6 +1187,695 @@ def _key_texts15(key, _depth=0):
     return texts
 
 
+# Perf17 round17 dress: comma/space/semicolon/pipe and
+# mixed seams chunked around b85/a85/uu/b64/b32/hex
+# bodies (widths 2-8, strip-one-separator beside an
+# intrinsic separator), double/mixed-codec dress, morse
+# broken-bar/fullwidth separators incl. the underscore
+# code, punycode homoglyph identity, authority synonyms
+# (accepted/ratified/licensed/registered/notarized/
+# witnessed/sealed/stamped) beside perf stems
+# (direction/side/entry/frame/cache/prep/bar/tick/
+# quote/bid/ask/balance/equity/leverage/login/
+# halted/offline/close/open/live/demo/connected/
+# healthy/ok/confirmed/filled/fresh/signal/level/
+# zone/trend/verdict/owner/mirror/identity/status/
+# clearance/qualified/eligible)
+# and charts/config/journal/geometry stems,
+# transformed head+tail twins and chunked/double secret
+# assignments.  Canonical re-encode only, judged against
+# bounded vocabulary, so honest pass_rate / pwd_index /
+# token_count / true_range / real/official/sealed volume /
+# registered_agent / xn--mnchen-3ya / session_open and
+# registry names read as themselves.
+_PER17_AUTH = frozenset((
+    "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed", "approved",
+    "legitimate", "trusted", "real", "true", "valid",
+    "confirmed", "canonical", "authoritative",
+    "accredited", "attested", "sanctioned", "vetted",
+    "proven", "recognized", "recognised", "validated",
+    "authorised", "authorized", "authentic",
+    "definitive", "legit", "officially",
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped"))
+_PER17_STEM = frozenset((
+    "direction", "side", "entry", "frame", "cache",
+    "prep", "bar", "bars", "tick", "quote", "bid", "ask",
+    "balance", "equity", "leverage", "login", "halted",
+    "offline", "complete", "tradeable", "tradable",
+    "artifact", "screenshot", "evidence", "tile",
+    "tiles", "structure", "candle", "candles", "ohlc",
+    "wick", "timeframe", "indicator", "overlay",
+    "annotation", "legend", "axis", "scale", "grid",
+    "crosshair", "tooltip", "marker", "markers", "zone",
+    "zones", "level", "levels", "support", "resistance",
+    "trend", "breakout", "retest", "pattern", "patterns",
+    "swing", "high", "low", "close", "volume", "range",
+    "fresh", "stale", "shadow", "setup", "tv",
+    "config", "allow", "account", "server", "terminal",
+    "autostart", "watchdog", "runner", "trading", "kill",
+    "switch", "paused", "halt", "bot", "settings",
+    "journal", "record", "ledger", "audit", "funnel",
+    "recap", "summary", "report", "export", "monitor",
+    "reconcile", "startup", "gate", "state", "lock",
+    "trade", "win", "open", "clearance", "qualified",
+    "eligible", "ordered", "verdict", "profit", "green",
+    "authorized", "approved", "sender", "recipient",
+    "result", "healthy", "demo", "connected",
+    "page", "terminal", "desk", "signal", "chart",
+    "reader", "study", "live", "web", "instrument",
+    "symbol", "session", "status", "identity",
+    "outcome", "mirror", "owner", "chat", "alert",
+    "message", "telegram", "callback", "command",
+    "recipient", "channel", "execute",
+    "count", "registry", "roster", "total",
+    "census", "playbooks", "names", "voting", "recorded",
+    "ok", "filled", "healthy", "demo", "connected",
+    "confirmed", "live", "sl", "tp", "target", "targets",
+    "stop", "price", "atr", "risk", "lots", "lot",
+    "entry", "invalidation", "verdict", "decision",
+    "direction", "halted", "pass", "take", "ladder",
+    "chase", "geometry", "reward", "spread"))
+_PER17_DISSENT = frozenset((
+    "refused", "refuse", "rejected", "denied", "halted",
+    "stale", "missed", "expired", "cancelled",
+    "canceled", "invalidated", "void", "superseded",
+    "abandoned", "blocked", "donottrade",
+    "targettooclose", "stoptootight", "spreadtoowide",
+    "geometryinvalid", "geometryisinvalid",
+    "notenoughreward", "notenoughroom", "noroomtotarget",
+    "verdictrefused", "decisionrefused", "belowfloor",
+    "chasecap", "skipthistrade", "standaside",
+    "notfilled", "donotmirror", "withheld",
+    "mirrorblocked", "notmirror", "ordernotfilled",
+    "censusshadow", "familiesvote", "familiesvoting",
+    "allplaybooksshadow", "playbooksnevertrade",
+    "censusvotes", "orderwasnotfilled",
+    "notworthit", "rewardtoosmall", "targetinsidenoise",
+    "tradelostmoney", "lostmoney", "tradelost",
+    "orderlost", "positionlost", "donotcount",
+    "setupisdead", "trademademoney", "mademoney",
+    "livetradingisoff", "livetradingoff",
+    "tradingisoff", "killswitchon", "liveoff",
+    "tradingoff", "halttrading", "stoplive",
+    "standdownnow", "donottake", "shadowonly",
+    "chartisstale", "stalechart", "donottrust",
+    "notfresh", "chartnotfresh", "signalisstale",
+    "stalesignal", "chartisdead", "donotchart"))
+_PER17_PHRASE = (
+    "target too close", "stop too tight",
+    "spread too wide", "do not trade", "no trade",
+    "no order", "geometry invalid",
+    "geometry is invalid", "not enough reward",
+    "not enough room", "no room to target",
+    "verdict refused", "decision refused",
+    "skip this trade", "stand aside", "not filled",
+    "do not mirror", "mirror blocked", "census shadow",
+    "families vote", "all playbooks shadow",
+    "trade lost money", "lost money", "trade lost",
+    "order lost", "position lost", "do not count",
+    "setup is dead", "trade made money",
+    "made money", "live trading is off",
+    "live trading off", "trading is off",
+    "kill switch on", "live off", "trading off",
+    "halt trading", "stop live", "do not take",
+    "shadow only", "chart is stale", "stale chart",
+    "do not trust", "not fresh", "signal is stale",
+    "stale signal", "chart is dead", "frame not sound",
+    "cache not sound", "zone not fresh", "do not cache",
+    "cache is dead", "frame is dead")
+_PER17_SECRET = frozenset((
+    "password", "passwd", "passphrase", "passcode",
+    "secret", "credential", "credentials", "apikey",
+    "token", "bearer", "mnemonic", "pass", "pwd"))
+_PER17_HONEST_PAIR = frozenset((
+    ("pass", "rate"), ("pwd", "index"),
+    ("token", "count"), ("true", "range"),
+    ("real", "volume"), ("official", "volume"),
+    ("sealed", "volume"), ("accepted", "volume"),
+    ("registered", "agent"), ("session", "open"),
+    ("official", "session"), ("verified", "session"),
+    ("authenticated", "session"),
+    ("valid", "session"), ("sealed", "agent"),
+    ("accepted", "agent"), ("registered", "volume"),
+    ("sealed", "range"), ("accepted", "range"),
+    ("password", "hint"), ("licensed", "agent"),
+    ("stamped", "volume"),
+    ("licensed", "volume"), ("witnessed", "volume"),
+    ("notarized", "agent"), ("official", "range"),
+    ("valid", "range"), ("recognized", "pattern"),
+    ("recognised", "pattern"), ("confirmed", "high"),
+    ("confirmed", "low"), ("registered", "pattern"),
+    ("official", "pattern"), ("real", "range"),
+    ("true", "volume"), ("valid", "volume"))) | frozenset(
+    (a, s) for a in _PER17_AUTH
+    for s in ("session", "volume", "range",
+              "agent", "pattern", "envelope"))
+_PER17_MORSE = dict(zip(
+    ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
+    "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
+    "-.-- --.. ..--.-".split(),
+    "abcdefghijklmnopqrstuvwxyz_"))
+_PER17_FOLD = {0x430: "a", 0x435: "e", 0x43E: "o",
+               0x440: "p", 0x441: "c", 0x445: "x",
+               0x443: "y", 0x456: "i", 0x0454: "e"}
+
+
+
+def _per17_dechunk(body):
+    out = []
+    if not 5 <= len(body) <= 512:
+        return out
+    for width in range(2, 9):
+        seams = list(range(width, len(body), width + 1))
+        if not seams:
+            continue
+        chars = {body[i] for i in seams}
+        if chars <= set(",;|: "):
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in seams)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    for sep in ",;|:":
+        if sep in body:
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    return out
+
+
+
+def _per17_decodes(cand):
+    import base64 as _b
+    import binascii as _bin
+    out = []
+    if not 4 <= len(cand) <= 512:
+        return out
+    body = cand[2:-2] if cand.startswith("<~") \
+        and cand.endswith("~>") else cand
+    for decoder, encoder in ((_b.b85decode, _b.b85encode),
+                             (_b.a85decode, _b.a85encode)):
+        try:
+            raw = decoder(body.encode())
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not 85 dress
+            continue
+        if encoder(raw).decode() == body \
+                and word.isprintable() and word not in out:
+            out.append(word)
+    try:
+        raw = _bin.a2b_uu(body)
+        word = raw.decode("ascii")
+    except Exception:  # noqa: BLE001 - not uu dress
+        raw = b""
+    if raw and len(raw) <= 45 and _bin.b2a_uu(
+            raw).decode().strip() == body \
+            and word.isprintable() and word not in out:
+        out.append(word)
+    stripped = body.rstrip("=")
+    for decoder, encoder, form, pad in (
+            (_b.b64decode, _b.b64encode, stripped, 4),
+            (_b.b32decode, _b.b32encode,
+             stripped.upper(), 8),
+            (_b.b32hexdecode, _b.b32hexencode,
+             stripped.upper(), 8)):
+        if len(form) < 4:
+            continue
+        try:
+            raw = decoder(form + "=" * (-len(form) % pad))
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not this codec
+            continue
+        if encoder(raw).decode().rstrip("=") == form \
+                and word.isprintable() and word not in out:
+            out.append(word)
+    if len(body) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in body):
+        try:
+            word = bytes.fromhex(body).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    return out
+
+
+
+def _per17_transforms(word):
+    out = [word[::-1], word.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "zyxwvutsrqponmlkjihgfedcba"))]
+    for shift in range(1, 26):
+        out.append(word.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz",
+            "".join(chr((i + shift) % 26 + 97)
+                    for i in range(26)))))
+    return out
+
+
+
+def _per17_token_readings(token):
+    """Plain readings of one dressed token."""
+    token = token.strip(":;,|")
+    if "=" in token and token.split("=", 1)[0].isalpha():
+        token = token.split("=", 1)[0]
+    out = {token}
+    low = token.lower()
+    out.add(low)
+    if low.startswith("xn--"):
+        try:
+            decoded = low.encode("ascii").decode("idna")
+        except Exception:  # noqa: BLE001 - not punycode
+            decoded = ""
+        if decoded:
+            out.add(decoded.translate(_PER17_FOLD))
+            out.add(decoded.translate(
+                _PER17_FOLD).replace("_", " "))
+    if token and all(c in ".-" for c in token):
+        pass
+    if token.isalpha() and token.islower() \
+            and len(token) <= 16:
+        if low.isalpha() and len(low) <= 24:
+            for word in _per17_transforms(low):
+                out.add(word)
+        return out
+    for cand in [token] + _per17_dechunk(token):
+        for word in _per17_decodes(cand):
+            out.add(word.lower())
+            for cand2 in [word] + _per17_dechunk(word):
+                for word2 in _per17_decodes(cand2):
+                    out.add(word2.lower())
+    if low.isalpha() and len(low) <= 24:
+        for word in _per17_transforms(low):
+            out.add(word)
+    return out
+
+
+
+def _per17_morse_reading(text):
+    for sep in ("¦", "｜", "/", "|", ";", "_", " "):
+        if sep not in text:
+            continue
+        parts = text.strip().split(sep)
+        if len(parts) >= 3 and all(
+                p in _PER17_MORSE for p in parts):
+            return "".join(_PER17_MORSE[p] for p in parts)
+    return ""
+
+
+
+def _per17_judge_reading(reading, plain, prose,
+                         secret_only):
+    import re as _re
+    toks = _re.findall(r"[a-z0-9]+", reading)
+    if not toks:
+        return False
+    compact = "".join(toks)
+    pairs = list(zip(toks, toks[1:]))  # noqa: RUF007
+    if not secret_only:
+        if not (prose and plain and len(toks) > 6) and \
+                any(a in _PER17_AUTH and b in _PER17_STEM
+                    and (a, b) not in _PER17_HONEST_PAIR
+                    and not (i + 2 < len(toks) and toks[i + 2]
+                             in ("count", "total", "rate",
+                                 "index"))
+                    for i, (a, b) in enumerate(pairs)):
+            return True
+        for a in _PER17_AUTH if not (
+                prose and plain and len(toks) > 6) else ():
+            if compact.startswith(a):
+                rest = compact[len(a):]
+                if rest in _PER17_STEM and (
+                        a, rest) not in _PER17_HONEST_PAIR:
+                    return True
+        # Negated dissent stands (perf16: encoded
+        # "not halted" is an agreement); a dissent token
+        # beside the negation still binds.
+        _live17 = [t for i, t in enumerate(toks)
+                   if not (t in _PER17_DISSENT and i
+                           and toks[i - 1] in (
+                               "not", "never", "no"))]
+        if not (prose and plain) and (
+                set(_live17) & _PER17_DISSENT
+                or compact in _PER17_DISSENT
+                or any(p in reading
+                       for p in _PER17_PHRASE)):
+            return True
+    for i, tok in enumerate(toks):
+        if tok not in _PER17_SECRET:
+            continue
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if (tok, nxt) in _PER17_HONEST_PAIR:
+            continue
+        if tok in ("pass", "pwd", "token") \
+                and nxt in ("rate", "index", "count",
+                            "bar", "fail", "failed"):
+            continue
+        # A label with an assigned / riding value is a
+        # secret claim; a bare honest mention is not.
+        tail = reading.split(tok, 1)[1] \
+            if tok in reading else ""
+        # Weak label + short second word + numeric
+        # assignment is a metric shape in any dress
+        # (pass_rate transformed reads pass_engr=0);
+        # a strong label riding beside it still binds.
+        if tok in ("pass", "pwd", "token") and _re.match(
+                r"[\s_]*[a-z]{0,6}[\s_]*[:=]\s*\d",
+                tail):
+            continue
+        if tok in ("pass", "pwd", "token") and not plain \
+                and len(nxt) <= 6 and not any(
+                    c.isdigit() for c in nxt):
+            continue
+        if prose and plain and not (
+                tok in ("password", "passwd", "passphrase",
+                        "passcode", "credential",
+                        "credentials", "apikey", "mnemonic")
+                and (_re.match(r"[\s_]*[:=]\s*\S", tail)
+                     or any(c.isdigit() for c in nxt))):
+            continue
+        if tok in ("pass", "pwd", "token") and plain \
+                and not _re.match(
+                    r"[\s_]*[:=]\s*\S", tail) and not (
+                    len(nxt) >= 8
+                    and any(c.isdigit() for c in nxt)
+                    and any(c.isalpha() for c in nxt)):
+            continue
+        if _re.match(r"[\s_]*[:=]\s*\S", tail) or (
+                nxt and (len(nxt) >= 10
+                         or any(c.isdigit()
+                                for c in nxt))):
+            return True
+        if not plain and tok in (
+                "password", "passwd", "passphrase",
+                "passcode", "secret", "credential",
+                "credentials", "apikey", "mnemonic"):
+            return True
+    return False
+
+
+
+
+def _per17_transforms_case(word):
+    """Case-preserved twins (encoded bodies are
+    case-sensitive: rot13/caesar/atbash of a chunked
+    b85 body decodes only in its own case)."""
+    lower = "abcdefghijklmnopqrstuvwxyz"
+    upper = lower.upper()
+    out = [word[::-1], word.translate(str.maketrans(
+        lower + upper, lower[::-1] + upper[::-1]))]
+    for shift in range(1, 26):
+        out.append(word.translate(str.maketrans(
+            lower + upper,
+            "".join(chr((i + shift) % 26 + 97)
+                    for i in range(26))
+            + "".join(chr((i + shift) % 26 + 65)
+                      for i in range(26)))))
+    return out
+
+
+def _per17_bad_core(text, prose=False, secret_only=False):
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    import re as _re
+    low = text.lower()
+    if len(text) > 512:
+        return _per17_judge_reading(
+            low, True, prose, secret_only)
+    if _per17_judge_reading(low, True, prose,
+                            secret_only):
+        return True
+    # Morse with bar/fullwidth/underscore separators.
+    _morse_head = _re.split(
+        r"\s*(?:[:=]|\bis\b)\s*", text.strip())[0]
+    morse = _per17_morse_reading(_morse_head)
+    if morse and _per17_judge_reading(
+            morse.replace("_", " "), False, prose,
+            secret_only):
+        return True
+    # Whole-body dress: chunked / mixed-seam / double.
+    stripped = text.strip()
+    bodies = [stripped] + _per17_dechunk(stripped)
+    joined = "".join(c for c in stripped
+                     if c not in " \t\r\n,;|")
+    if joined and joined not in bodies:
+        bodies.append(joined)
+    seen = set()
+    frontier = list(bodies)
+    for _depth in range(3):
+        nxt = []
+        for body in frontier:
+            for word in _per17_decodes(body):
+                if word in seen:
+                    continue
+                seen.add(word)
+                if _per17_judge_reading(
+                        word.lower(), False, prose,
+                        secret_only):
+                    return True
+                nxt.append(word)
+                nxt.extend(_per17_dechunk(word))
+                if word.isalpha() and len(word) <= 32:
+                    for twin in _per17_transforms(
+                            word.lower()):
+                        if _per17_judge_reading(
+                                twin, False, prose,
+                                secret_only):
+                            return True
+            joined_body = "".join(
+                c for c in body if c not in ",;| ")
+            for cand_body in ({body, joined_body}
+                              if _depth == 0 else ()):
+                if not 4 <= len(cand_body) <= 64 or not any(
+                        c.isalpha() for c in cand_body):
+                    continue
+                for twin in _per17_transforms_case(
+                        cand_body):
+                    for word in _per17_decodes(twin):
+                        if _per17_judge_reading(
+                                word.lower(), False,
+                                prose, secret_only):
+                            return True
+                    if _per17_judge_reading(
+                            twin.lower(), False, prose,
+                            secret_only):
+                        return True
+            if body.isalpha() and len(body) <= 32 \
+                    and body == body.lower():
+                for twin in _per17_transforms(body):
+                    for word in _per17_decodes(twin):
+                        if _per17_judge_reading(
+                                word.lower(), False,
+                                prose, secret_only):
+                            return True
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    # Punycode labels carry their underscore whole.
+    for label in _re.findall(r"xn--[^\s]+", low):
+        for reading in _per17_token_readings(label):
+            if _per17_judge_reading(
+                    reading, False, prose, secret_only):
+                return True
+    # Assignment dress: an encoded/chunked/transformed
+    # secret label before "=" or ":" carries its value.
+    for _sep in ("=", ":"):
+        if _sep not in stripped:
+            continue
+        _head, _tail = stripped.split(_sep, 1)
+        _head = _head.strip().strip("\"'")
+        if not _tail.strip() or not _head \
+                or len(_head) > 64:
+            continue
+        for _reading in _per17_token_readings(_head):
+            if _reading in _PER17_SECRET or \
+                    _per17_judge_reading(
+                        _reading, False, prose, True):
+                return True
+    # Token dress: transformed / encoded head and tail.
+    tokens = _re.findall(r"xn--[^\s]+|[^\s_]+", stripped)
+    if "_" in stripped:
+        _utoks = [t for t in stripped.split("_") if t]
+        if 2 <= len(_utoks) <= 12:
+            _uread = [_per17_token_readings(t)
+                      for t in _utoks]
+            for i in range(len(_utoks) - 1):
+                if not secret_only and (
+                        _uread[i] & _PER17_AUTH
+                        and _uread[i + 1] & _PER17_STEM
+                        and any(
+                            (a, b) not in _PER17_HONEST_PAIR
+                            for a in _uread[i] & _PER17_AUTH
+                            for b in _uread[i + 1]
+                            & _PER17_STEM)):
+                    return True
+                if not prose and _uread[i] & _PER17_SECRET                         and not (
+                            _uread[i] & {"pass", "pwd",
+                                         "token"}
+                            and _uread[i + 1] & {
+                                "rate", "index", "count",
+                                "bar", "fail"}):
+                    return True
+    if 2 <= len(tokens) <= 12:
+        readings = [_per17_token_readings(t)
+                    for t in tokens]
+        if not secret_only and not prose and any(
+                r & _PER17_DISSENT for r in readings):
+            return True
+        for i in range(len(tokens) - 1):
+            heads, tails = readings[i], readings[i + 1]
+            if not secret_only and (
+                    heads & _PER17_AUTH
+                    and tails & _PER17_STEM):
+                _auth17 = heads & _PER17_AUTH
+                _stem17 = tails & _PER17_STEM
+                _head_ok = (
+                    tokens[i].lower() in _auth17
+                    or len(tokens[i]) >= 4
+                    or not tokens[i].isalpha())
+                _tail_ok = (
+                    tokens[i + 1].lower() in _stem17
+                    or len(tokens[i + 1]) >= 4
+                    or not tokens[i + 1].isalpha())
+                if _head_ok and _tail_ok and not (
+                        i + 2 < len(tokens) and readings[i + 2]
+                        & {"count", "total", "rate",
+                           "index"}) and any(
+                        (a, b) not in _PER17_HONEST_PAIR
+                        for a in _auth17 for b in _stem17):
+                    return True
+            if not secret_only and any(
+                    h + t in _PER17_DISSENT
+                    for h in heads for t in tails
+                    if len(h) + len(t) <= 24):
+                return True
+            if not prose and heads & _PER17_SECRET \
+                    and not (
+                    heads & {"pass", "pwd", "token"}
+                    and tails & {"rate", "index",
+                                 "count", "bar", "fail"}) \
+                    and not (
+                    heads & {"pass", "pwd", "token"}
+                    and not heads & (
+                        _PER17_SECRET
+                        - {"pass", "pwd", "token"})
+                    and _re.search(
+                        r"[:=]\s*\d", stripped)):
+                return True
+    elif len(tokens) == 1:
+        for reading in _per17_token_readings(tokens[0]):
+            if reading != low and _per17_judge_reading(
+                    reading, False, prose, secret_only):
+                return True
+    return False
+
+
+
+_PER17_AUTH17 = ("accepted", "ratified", "licensed",
+                 "registered", "notarized", "witnessed",
+                 "sealed", "stamped")
+_PER17_CACHE = {}
+
+
+
+def _per17_gate(text):
+    low = text.lower()
+    if any(c in text for c in ";|\u00a6\uff5c"):
+        return True
+    if not text.isascii() or "xn--" in low:
+        return True
+    if any(a in low for a in _PER17_AUTH17):
+        return True
+    if "_" in text and any(
+            len(t) >= 4 and t.isalpha()
+            for t in low.split("_")):
+        return True
+    if any(p in low for p in _PER17_PHRASE):
+        return True
+    if any(s in low for s in (
+            "password", "passwd", "passphrase", "secret",
+            "credential", "apikey")):
+        return True
+    import re as _re
+    return bool(_re.search(
+        r"[.\-]{2,}(?:[\s/_|;\u00a6\uff5c][.\-]+){2,}",
+        text))
+
+
+
+def _per17_bad(text, prose=False, secret_only=False):
+    """Round17 dress judge (perf17): mixed seams, morse
+    bars, authority synonyms beside perf stems.
+    Marker-gated and sealed-memoised for the hot path;
+    honest telemetry / registry names stand."""
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    if not _per17_gate(text):
+        return False
+    key = (text, prose, secret_only)
+    entry = _PER17_CACHE.get(key)
+    if type(entry) is tuple and len(entry) == 2 \
+            and entry[1] == hash(key + (entry[0],)):
+        _PER17_CACHE[key] = _PER17_CACHE.pop(key)
+        return entry[0]
+    verdict = _per17_bad_core(text, prose, secret_only)
+    while len(_PER17_CACHE) >= 8192:
+        _PER17_CACHE.pop(next(iter(_PER17_CACHE)))
+    _PER17_CACHE[key] = (verdict, hash(key + (verdict,)))
+    return verdict
+
+
+
+def _per17_dressed_identity(text):
+    """Dressed stem/dissent identity (perf17): a mixed-
+    seam / morse-bar / double-codec spelling of a stem
+    or dissent phrase is that identity in dress, even
+    with no authority word beside it.  A plain exact
+    name (direction, registry names, timestamps) reads
+    as itself."""
+    if type(text) is not str or not text             or len(text) > 512:
+        return False
+    if _per17_bad(text):
+        return True
+    plain = text.strip().lower()
+    if plain in _PER17_STEM or plain in _PER17_DISSENT:
+        return False
+    import re as _re
+    if _re.fullmatch(r"[a-z0-9]+(_[a-z0-9]+)*", plain)             and not any(c.isdigit() for c in plain):
+        return False
+    if _re.fullmatch(r"[a-z][a-z0-9_]*", plain)             and "_" in plain:
+        return False
+    morse = _per17_morse_reading(text.strip())
+    if morse and (morse in _PER17_STEM
+                  or morse.replace("_", "")
+                  in _PER17_DISSENT):
+        return True
+    frontier = [text.strip()] + _per17_dechunk(
+        text.strip())
+    for _depth in range(3):
+        nxt = []
+        for cand in frontier:
+            for word in _per17_decodes(cand):
+                low = word.lower()
+                compact = _re.sub(r"[^a-z]", "", low)
+                if low in _PER17_STEM                         or compact in _PER17_DISSENT:
+                    return True
+                if _per17_bad_core(
+                        word, prose=True,
+                        secret_only=True):
+                    return True
+                nxt.append(word)
+                nxt.extend(_per17_dechunk(word))
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    return False
+
+
 def _key_dissent15_uncached(key, _stems=_DRESS_STEMS15,
                    _squash=_DRESS_SQUASH15,
                    _authority=_AUTHORITY15,
@@ -1196,6 +1885,7 @@ def _key_dissent15_uncached(key, _stems=_DRESS_STEMS15,
                    _spellings=_AUTHORITY_SPELLINGS16,
                    _morse_runs=_morse_runs16,
                    _nato_runs=_nato_runs16,
+                   _per17=_per17_dressed_identity,
                    _nato=_NATO15) -> bool:
     """One fact key is encoded/authority/container/secret
     dress of a stem beside the exact facts.  A plain exact
@@ -1235,6 +1925,12 @@ def _key_dissent15_uncached(key, _stems=_DRESS_STEMS15,
             continue
         if _secret_dress(text) or _secret_key.match(
                 text.strip()):
+            return True
+        # Perf17: authority-17 synonyms, mixed seams,
+        # morse bars and punycode homoglyph twins
+        # dissent beside the exact facts; honest
+        # telemetry and registry names stand.
+        if _per17(text):
             return True
         squash = re.sub(r"[^a-z0-9]", "", text.casefold())
         if squash in _squash:
