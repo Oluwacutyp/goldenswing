@@ -4,7 +4,7 @@ Configured log refuses coordinated state+anchor
 snapshot restore / token replay (allow_rollback does
 not override), migration/unconfigured-after-seen/
 unauthenticated named never dressed, require-append
-gate consumed in seq check, schema state/9+anchor/7.
+gate consumed in seq check, schema state/10+anchor/8.
 """
 import json
 import os
@@ -220,12 +220,12 @@ def test_append_rotation_epoch_entry(
     journal.publish_files(d, [("a.json", b"v1")])
     st = json.loads(
         (d / journal.STATE_NAME).read_text())
-    assert st["schema"] == "publish-journal-state/9"
+    assert st["schema"] == "publish-journal-state/10"
     assert st["append_witness_seen"] is True
     anch = json.loads(
         (d / journal.ANCHOR_NAME).read_text())
     assert anch["schema"] == \
-        "publish-journal-anchor/7"
+        "publish-journal-anchor/8"
     assert anch["append_witness_seen"] is True
     derived, _ = journal._journal_key(KEY)
     token = journal.repair_epoch_rotate_token(

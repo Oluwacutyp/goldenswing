@@ -109,14 +109,14 @@ def test_schema_required_fields_old_writer_refuses(
     state = json.loads(
         (d / ".publish-journal.state").read_text())
     assert state["schema"] == \
-        "publish-journal-state/9"
+        "publish-journal-state/10"
     for field in ("witness_seen", "pruned_segments",
                   "witness_migration_at_seq"):
         assert field in state
     anchor = json.loads(
         (d / ".publish-journal.anchor").read_text())
     assert anchor["schema"] == \
-        "publish-journal-anchor/7"
+        "publish-journal-anchor/8"
     assert "witness_migration_at_seq" in anchor
     # Dropping a required field (old-writer shape)
     # refuses instead of silently losing it.
@@ -300,7 +300,11 @@ def test_legacy_state_fields_not_dressed_hmac(
               "pre7_pruned_keys_seen", "repair_head", "repair_count",
               "append_witness_seen",
               "append_witness_migration_at_seq",
-              "append_witness_loc_hash"):
+              "append_witness_loc_hash",
+              "append_witness_checkpoint_entries",
+              "append_witness_checkpoint_tail",
+              "append_witness_domain",
+              "append_witness_domain_at_seq"):
         state.pop(k, None)
     derived = journal._journal_key()[0]
     body = {k: state[k] for k in state
