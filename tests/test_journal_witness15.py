@@ -163,7 +163,8 @@ def test_current_alarms_junk_not_carried(
     _a, _r, info = journal.anchor_record_seq_check(
         pre, post, fake, keyed=True,
         authenticated=True)
-    assert info["current_alarms"] == []
+    assert info["current_alarms"] == [
+        "status_alarms_junk_unverified_named"]
     assert info["status_generation_verified"] is False
     # Witness19: claimed key-holder window over
     # unverified generation names claimed.
@@ -203,4 +204,5 @@ def test_breaker_current_alarms_capped(
                 pre, post, fake, keyed=True,
                 authenticated=True,
                 require_external_anchor=True)
-        assert info["current_alarms"] == []
+        assert info["current_alarms"] == [
+        "status_alarms_junk_unverified_named"]

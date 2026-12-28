@@ -410,6 +410,13 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
+Witness20: assuring status-asserted info
+(checkpoint_exact, pre7_rotation_due=False,
+legacy_loc clean, migration-window clean,
+markers_present, pre7 tombstone clean,
+checkpoint-segment ancestry) downgrades to
+unknown/named when generation does not earn;
+current_alarms carries explicit trust naming.
 Witness19: clean current/stale naming earns only
 authenticated + HMAC-keyed generation; caller
 authenticated=True over unkeyed/forged status
@@ -4609,6 +4616,11 @@ def _segment_chain_ok(seg, prev_seq):
             len(heads) != len(entries) or \
             not entries:
         return False
+    if not all(type(e) is dict and type(
+            e.get("txid_sha256")) is str
+            for e in entries) or not all(
+            type(h) is str for h in heads):
+        return False
     for i in range(1, len(entries)):
         if head_chain_next(
                 heads[i - 1],
@@ -8761,8 +8773,30 @@ def _checkpoint_ancestry(status, pub_seq, pub_head,
     prev_commit = None
     boundary = False
     for seg in segs:
-        if seg.get("commit") != _segment_commit(
-                prev_commit, seg):
+        if type(seg.get("upto_seq")) is not int \
+                or type(seg.get("count")) is not int \
+                or type(seg.get("head")) is not str \
+                or (seg.get("name_hashes") is not None
+                    and not _valid_name_hashes(
+                        seg.get("name_hashes"))) \
+                or (type(seg.get("heads")) is list
+                    and not all(
+                        type(h) is str
+                        for h in seg["heads"])) \
+                or (type(seg.get("entries")) is list
+                    and not all(
+                        type(e) is dict and type(
+                            e.get("txid_sha256"))
+                        is str
+                        for e in seg["entries"])):
+            return False
+        try:
+            _commit = _segment_commit(
+                prev_commit, seg)
+        except (KeyError, TypeError, ValueError,
+                AttributeError):
+            return False
+        if seg.get("commit") != _commit:
             return False
         prev_commit = seg["commit"]
         upto, count = seg.get("upto_seq"), \
@@ -9057,28 +9091,40 @@ def anchor_record_seq_check(pre, post, status,
             "stale_policy": _policy,
             "stale_policy_source": (
                 _stale_source or _psource),
-            "current_anchor_mode": (status or {}).get(
-                "anchor_mode")
-            if type(status) is dict else None,
-            "state_auth": (status or {}).get(
-                "state_auth")
-            if type(status) is dict else None,
+            "current_anchor_mode": (
+                status.get("anchor_mode")
+                if type(status) is dict and type(
+                    status.get("anchor_mode")) is str
+                else None),
+            "state_auth": (
+                status.get("state_auth")
+                if type(status) is dict and type(
+                    status.get("state_auth")) is str
+                else None),
             "stream_seq_lag": None,
             "lag_basis": "directory_global",
-            "restore_scope": (status or {}).get(
-                "restore_scope") or _restore_scope(
-                (status or {}).get("anchor_mode"))
-            if type(status) is dict else
-            "unknown_unverified",
+            "restore_scope": (
+                status.get("restore_scope")
+                if type(status) is dict and type(
+                    status.get("restore_scope"))
+                is str and status.get(
+                    "restore_scope")
+                else _restore_scope(
+                    status.get("anchor_mode"))
+                if type(status) is dict else
+                "unknown_unverified"),
             # Bound derived from scope, never trusted
             # from status (forged bound cannot dress
             # weak scope as dir+parent protected).
             "restore_scope_bound":
                 _restore_scope_bound(
-                    (status or {}).get("restore_scope")
-                    or _restore_scope(
-                        (status or {}).get(
-                            "anchor_mode"))
+                    status.get("restore_scope")
+                    if type(status) is dict and type(
+                        status.get("restore_scope"))
+                    is str and status.get(
+                        "restore_scope")
+                    else _restore_scope(
+                        status.get("anchor_mode"))
                     if type(status) is dict
                     else "unknown_unverified"),
             "pruned_bloom_fp_estimate": (
@@ -9427,13 +9473,25 @@ def anchor_record_seq_check(pre, post, status,
                 and all(type(a) is str
                         and len(a) <= 512
                         for a in status["alarms"])
-                else [])}
+                else ["status_alarms_junk_"
+                      "unverified_named"]
+                if type(status) is dict else [])}
     info["status_info_trust"] = (
         "hmac_keyed_generation_authenticated"
         if (_gen_keyed
             and authenticated is True) else
         "hmac_keyed_generation_record_"
         "unauthenticated_named"
+        if _gen_keyed else
+        "unkeyed_consistency_operator_opt_in_"
+        "named_not_authenticity"
+        if (_gen_ok and _allow_unkeyed) else
+        "unkeyed_consistency_named_"
+        "not_authenticity" if _gen_ok else
+        "generation_unverified_named_"
+        "not_authenticity")
+    info["current_alarms_trust"] = (
+        "hmac_keyed_generation"
         if _gen_keyed else
         "unkeyed_consistency_operator_opt_in_"
         "named_not_authenticity"
@@ -9453,7 +9511,11 @@ def anchor_record_seq_check(pre, post, status,
         "restore_scope", "repair_chain",
         "state_auth", "append_witness_domain",
         "append_receipt_domain")}
-    if not _gen_earns:
+    _info_earns = bool(
+        _gen_earns and not _gate_junk
+        and not (type(status) is dict
+                 and status.get("blocked")))
+    if not _info_earns:
         # Earning-looking info values are status-
         # asserted; without keyed generation (or
         # named opt-in) a recompute forger could
@@ -9462,6 +9524,7 @@ def anchor_record_seq_check(pre, post, status,
         # status_info_trust naming.
         info["restore_scope_bound"] = (
             "none_parent_restore_unprotected_"
+            "ancestor_restore_unprotected_"
             "status_not_keyed_generation")
         info["restore_ancestor_placement"] = (
             "unverified")
@@ -9474,7 +9537,14 @@ def anchor_record_seq_check(pre, post, status,
                         "configured_current"):
                 info[_k] = (
                     "configured_current_"
-                    "unauthenticated_named")
+                    "unauthenticated_named"
+                    + (info[_k][len(
+                        "configured_current"):]
+                       if info[_k] not in (
+                           "configured_current_keyed",
+                           "configured_current_"
+                           "unauthenticated")
+                       else ""))
         # Retained earning-looking status-asserted
         # values name unauthenticated too (breaker
         # witness19): clean scope, hmac state/mode,
@@ -9523,6 +9593,73 @@ def anchor_record_seq_check(pre, post, status,
             info["status_generation_window"] = (
                 "claimed_key_holder_window_"
                 "generation_unverified_named")
+        # Witness20: assuring (clean-direction)
+        # status-asserted values are forgeable
+        # without earning generation; they read
+        # unknown, never clean. Warning-direction
+        # values (rotation due, loc unproven,
+        # migration window named) stay named.
+        # Require gates refuse on generation
+        # before marker gates, so specificity
+        # and refusal order are preserved.
+        if info.get(
+                "append_witness_checkpoint_exact") \
+                is True:
+            info["append_witness_checkpoint_"
+                 "exact"] = None
+        if info.get("pre7_rotation_due") is False:
+            info["pre7_rotation_due"] = None
+        if info.get("legacy_loc") == \
+                "no_legacy_prefix":
+            info["legacy_loc"] = None
+        if info.get(
+                "append_receipt_migration_window") \
+                == ("anchored_or_unconfigured_"
+                    "no_migration_window"):
+            info["append_receipt_migration_"
+                 "window"] = None
+        if info.get(
+                "append_witness_markers_present"):
+            info["append_witness_markers_"
+                 "present"] = None
+        if info.get(
+                "pre7_pruned_tombstone_keys") == \
+                "none_or_searchable":
+            info["pre7_pruned_tombstone_keys"] = \
+                None
+        # Breaker: arbitrary clean-looking variants
+        # bypass exact lists; suffix any value
+        # without a warning token. Numeric/string
+        # assuring diagnostics read unknown.
+        _warn = ("unprotected", "unverified",
+                 "unauthenticated", "disclosure",
+                 "weak", "missing", "blocked",
+                 "behind", "migration", "legacy",
+                 "shared", "writable", "named",
+                 "unknown", "unconfigured",
+                 "sibling", "in_dir", "default")
+        for _k in ("restore_scope",
+                   "current_anchor_mode",
+                   "state_auth",
+                   "append_witness_domain",
+                   "append_receipt_domain",
+                   "repair_chain"):
+            _v = info.get(_k)
+            if type(_v) is str and _v and not any(
+                    w in _v for w in _warn):
+                info[_k] = _v + \
+                    "_unauthenticated_named"
+        for _k in (
+                "append_witness_checkpoint_entries",
+                "append_witness_log_entries",
+                "append_receipt_writes",
+                "append_receipt_chain",
+                "append_receipt_writes_anchored",
+                "append_receipt_head_hash",
+                "append_receipt_anchored_lag",
+                "legacy_prefix_bound_entries",
+                "pruned_bloom_fp_estimate"):
+            info[_k] = None
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
@@ -10174,15 +10311,18 @@ def anchor_record_seq_check(pre, post, status,
                 "forked state or replay); "
                 "refusing"), info
         info["anchor_head_ancestry"] = (
-            "verified" if _gen_earns else
+            "verified" if _info_earns else
             "verified_against_status_not_"
             "keyed_generation_named")
     elif _checkpoint_ancestry(status, pub_seq,
                               pub_head, cur_seq,
                               cur_head,
                               authenticated):
-        info["anchor_head_ancestry"] = \
+        info["anchor_head_ancestry"] = (
             "verified_checkpoint_segment"
+            if _info_earns else
+            "verified_checkpoint_segment_against_"
+            "status_not_keyed_generation_named")
     else:
         alarms.append(
             "anchor_head_ancestry_unverified")
