@@ -20945,10 +20945,176 @@ def anchor_record_seq_check(pre, post, status,
                 _seen_name_shape65(),
                 _gen_auth_shape65())):
             _coh65(_tk65, _st65)
+    # Witness66: coherence covered two
+    # hundred seventy relations only.
+    # Candidates assessed: name-hash
+    # None order under clock skew,
+    # fabricated-distinct hashes,
+    # crafted-legacy current ck0 and
+    # prefix-junk domain strings stay
+    # accepted named residuals --
+    # originated finer conjunctions
+    # built instead: pruned segment
+    # element shape, anchor mode
+    # shape, restore scope shape,
+    # restore scope bound shape,
+    # restore ancestor placement
+    # shape, ancestor placement
+    # attestation shape, legacy loc
+    # shape and pre7 pruned tombstone
+    # keys shape conjunctions. Name
+    # eight coherence trusts on every
+    # return. Raw producer values are
+    # inputs; fallback never
+    # manufactures coherence from
+    # junk/absent; incoherent named;
+    # evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void
+    # all eight. Display only;
+    # gates/refusal order unchanged.
+    def _finalize66():
+        def _coh66(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq66 = _raw("seq")
+        def _seq_ok66():
+            return _has("seq") \
+                and type(_seq66) is int \
+                and _seq66 >= 0
+        def _pruned_shape66():
+            _v = _raw("pruned_segments")
+            if not _seq_ok66() or not _has(
+                    "pruned_segments") \
+                    or type(_v) is not list:
+                return None
+            try:
+                return bool(
+                    _valid_pruned_segments(
+                        _v, _seq66))
+            except Exception:
+                return False
+        def _anchor_mode_shape66():
+            _v = _raw("anchor_mode")
+            if not _seq_ok66() or not _has(
+                    "anchor_mode"):
+                return None
+            return bool(
+                type(_v) is str and _v and all(
+                    _c in "abcdefghijklmnopqrstuvwxyz"
+                    "0123456789_+-[]:"
+                    for _c in _v))
+        def _token66(_field, _tokens):
+            _v = _raw(_field)
+            if not _seq_ok66() or not _has(_field):
+                return None
+            return bool(
+                type(_v) is str and _v in _tokens)
+        for _tk66, _st66 in zip((
+                "pruned_segments_element_"
+                "shape_conjunction_"
+                "coherence_trust",
+                "anchor_mode_shape_"
+                "conjunction_coherence_trust",
+                "restore_scope_shape_"
+                "conjunction_coherence_trust",
+                "restore_scope_bound_shape_"
+                "conjunction_coherence_trust",
+                "restore_ancestor_placement_"
+                "shape_conjunction_"
+                "coherence_trust",
+                "ancestor_placement_"
+                "attestation_shape_"
+                "conjunction_coherence_trust",
+                "legacy_loc_shape_"
+                "conjunction_coherence_trust",
+                "pre7_pruned_tombstone_keys_"
+                "shape_conjunction_"
+                "coherence_trust"), (
+                _pruned_shape66(),
+                _anchor_mode_shape66(),
+                _token66("restore_scope", (
+                    "unknown_unverified",
+                    "unverified_genesis_or_"
+                    "migration",
+                    "configured_sibling_parent_"
+                    "restore_unprotected",
+                    "configured_external_weak_"
+                    "unprotected",
+                    "operator_configured_"
+                    "external_post_migration",
+                    "operator_configured_"
+                    "external",
+                    "witness_weak_unprotected",
+                    "witness_external_post_"
+                    "migration",
+                    "witness_external",
+                    "witness_unconfigured_"
+                    "unprotected",
+                    "default_sibling_parent_"
+                    "restore_unprotected",
+                    "in_dir_only_restore_"
+                    "unprotected",
+                    "external_unavailable_"
+                    "unprotected")),
+                _token66("restore_scope_bound", (
+                    "dir_and_parent_only_"
+                    "ancestor_restore_"
+                    "unprotected",
+                    "dir_and_parent_only_post_"
+                    "migration_ancestor_"
+                    "restore_unprotected",
+                    "unverified_no_restore_"
+                    "bound",
+                    "none_parent_restore_"
+                    "unprotected")),
+                _token66(
+                    "restore_ancestor_placement", (
+                    "earned_separate_mount_"
+                    "domain",
+                    "disclosure_only_same_tree",
+                    "none_weak_scope",
+                    "unverified")),
+                _token66(
+                    "ancestor_placement_"
+                    "attestation", (
+                    "operator_attested_labels_"
+                    "not_restore_domain_proof",
+                    "serial_unavailable_"
+                    "attested_only_not_"
+                    "restore_domain_proof",
+                    "none_or_disclosure_only")),
+                _token66("legacy_loc", (
+                    "loc_unproven_named_bound_"
+                    "prefix_only",
+                    "no_legacy_prefix")),
+                _token66(
+                    "pre7_pruned_tombstone_keys", (
+                    "underivable_named",
+                    "none_or_searchable")))):
+            _coh66(_tk66, _st66)
     _finalize62()
     _finalize63()
     _finalize64()
     _finalize65()
+    _finalize66()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
