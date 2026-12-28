@@ -16674,8 +16674,409 @@ def anchor_record_seq_check(pre, post, status,
                 _post_mig47(),
                 _genesis_wit47())):
             _coh47(_tk47, _st47)
+
+    # Witness48: coherence covered one
+    # hundred twenty-six relations only.
+    # Candidates assessed: crafted-legacy
+    # current ck0 and repair-head txid
+    # equality stay accepted named
+    # residuals (breaker witness47);
+    # fabricated-distinct hashes remain
+    # undetectable beyond the distinctness
+    # matrix; count/alarm inflation bounds
+    # already exact; name-hash None order
+    # producer-genuine under clock skew --
+    # originated finer conjunctions built
+    # instead: receipt current and receipt
+    # unconfigured conjunctions, witness
+    # unconfigured conjunction, anchored
+    # lag arithmetic, genesis alarm/mode
+    # conjunction, bloom fp segment
+    # conjunction, domain stamp earned
+    # conjunction and receipt migration
+    # window conjunction. Name eight
+    # coherence trusts on every return.
+    # Raw status producer values are
+    # inputs; fallback never manufactures
+    # coherence from junk/absent;
+    # incoherent named; evil-eq never
+    # crashes. Junk knobs/blocked (incl.
+    # falsy) void all eight. Display
+    # only; gates/refusal order
+    # unchanged.
+    def _finalize48():
+        def _coh48(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int48(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        _seq48 = _raw("seq")
+        _wit48 = _raw("append_witness")
+        _rec48 = _raw("append_receipt")
+        _WIN48 = (
+            "pre_anchor_migration_receipt_"
+            "rollback_named_until_first_"
+            "anchored_publish_not_closed",
+            "anchored_or_unconfigured_"
+            "no_migration_window")
+        def _receipt_fields48():
+            _writes = _raw(
+                "append_receipt_writes")
+            _anch = _raw(
+                "append_receipt_writes_anchored")
+            _lag = _raw(
+                "append_receipt_anchored_lag")
+            _at = _raw("append_receipt_at_seq")
+            _chain = _raw("append_receipt_chain")
+            _rhead = _raw(
+                "append_receipt_head_hash")
+            if not _has(
+                    "append_receipt",
+                    "append_receipt_writes",
+                    "append_receipt_writes_"
+                    "anchored",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_at_seq",
+                    "append_receipt_chain",
+                    "append_receipt_head_hash") \
+                    or type(_rec48) is not str \
+                    or _rec48 not in \
+                    _RECEIPT_VALUES \
+                    or not (_writes is None
+                            or _int48(_writes)) \
+                    or not _int48(_anch) \
+                    or not (_lag is None
+                            or _int48(_lag)) \
+                    or not (_at is None
+                            or _int48(_at)) \
+                    or type(_chain) is not str \
+                    or not (_rhead is None
+                            or _sha(_rhead)):
+                return None
+            return (_writes, _anch, _lag, _at,
+                    _chain, _rhead)
+        def _receipt_current48():
+            _f = _receipt_fields48()
+            _win = _raw(
+                "append_receipt_migration_window")
+            if _f is None or not _has(
+                    "append_receipt_migration_"
+                    "window") \
+                    or type(_win) is not str \
+                    or _win not in _WIN48:
+                return None
+            if not _rec48.startswith(
+                    "configured_current"):
+                return True
+            _writes, _anch, _lag, _at, \
+                _chain, _rhead = _f
+            if _chain == \
+                    "legacy_v1_migration_named":
+                # Legacy v1 receipt current
+                # cell (breaker): no writes/
+                # lag/anchored counters yet.
+                return bool(
+                    _writes is None
+                    and _lag is None
+                    and _anch == 0)
+            # Current receipt conjunction:
+            # anchored writes at zero lag on
+            # a sha chain/head, no migration
+            # window.
+            return bool(
+                _int48(_writes, 1)
+                and _int48(_anch, 1)
+                and _lag == 0
+                and _int48(_at)
+                and _sha(_chain)
+                and _sha(_rhead)
+                and _win == _WIN48[1])
+        def _receipt_unconf48():
+            _f = _receipt_fields48()
+            if _f is None or not _has(
+                    "append_witness") \
+                    or type(_wit48) is not str \
+                    or _wit48 not in \
+                    _APPEND_VALUES:
+                return None
+            if _rec48 != \
+                    "unconfigured_named_owed":
+                return True
+            _writes, _anch, _lag, _at, \
+                _chain, _rhead = _f
+            if _wit48 == (
+                    "unconfigured_after_seen_"
+                    "named"):
+                # Receipt has no after-seen
+                # value (breaker): owed beside
+                # after-seen witness retains
+                # anchored/head/stamp; only
+                # writes/lag stay absent.
+                return bool(
+                    _writes is None
+                    and _lag is None)
+            # Unconfigured receipt writes
+            # nothing: owed chain, no head,
+            # writes, stamp or lag.
+            return bool(
+                _chain
+                == "unconfigured_named_owed"
+                and _rhead is None
+                and _writes is None
+                and _at is None
+                and _lag is None
+                and _anch == 0)
+        def _witness_unconf48():
+            _log = _raw(
+                "append_witness_log_entries")
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            _tail = _raw(
+                "append_witness_checkpoint_tail")
+            _exact = _raw(
+                "append_witness_checkpoint_exact")
+            _dstamp = _raw(
+                "append_witness_domain_at_seq")
+            _mig = _raw(
+                "append_witness_migration_at_seq")
+            if not _has(
+                    "append_witness",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_"
+                    "tail",
+                    "append_witness_checkpoint_"
+                    "exact",
+                    "append_witness_domain_at_seq",
+                    "append_witness_migration_"
+                    "at_seq") \
+                    or type(_wit48) is not str \
+                    or _wit48 not in \
+                    _APPEND_VALUES \
+                    or not (_log is None
+                            or _int48(_log)) \
+                    or not _int48(_ck) \
+                    or not (_tail is None
+                            or _sha(_tail)) \
+                    or type(_exact) is not bool \
+                    or not (_dstamp is None
+                            or _int48(_dstamp)) \
+                    or not (_mig is None
+                            or _int48(_mig)):
+                return None
+            if _wit48 != \
+                    "unconfigured_named_owed":
+                return True
+            # Never-configured witness reads
+            # no log and retains no
+            # checkpoint, domain or
+            # migration stamp (after-seen
+            # removal names its own value).
+            return bool(
+                _log is None
+                and _ck == 0
+                and _tail is None
+                and _exact is False
+                and _dstamp is None
+                and _mig is None)
+        def _lag48():
+            _f = _receipt_fields48()
+            if _f is None:
+                return None
+            _writes, _anch, _lag = _f[0], _f[1], _f[2]
+            # Lag arithmetic: no writes, no
+            # lag; else lag and anchored
+            # both inside writes.
+            if _writes is None:
+                return _lag is None
+            return bool(
+                _int48(_lag)
+                and _lag <= _writes
+                and _anch <= _writes)
+        def _genesis_alarm48():
+            _alarms = _raw("alarms")
+            _mode = _raw("anchor_mode")
+            _head = _raw("head")
+            if not _has(
+                    "seq", "alarms", "anchor_mode",
+                    "head") \
+                    or not _int48(_seq48) \
+                    or type(_alarms) is not list \
+                    or not all(
+                        type(_a) is str
+                        for _a in _alarms) \
+                    or type(_mode) is not str \
+                    or not (_head is None
+                            or _sha(_head)):
+                return None
+            _gen = any(
+                _a == "genesis_unverified"
+                for _a in _alarms)
+            # Genesis alarm rides seq0 with
+            # a genesis mode segment; no-
+            # state seq0 always alarms it.
+            return bool(
+                (not _gen
+                 or (_seq48 == 0
+                     and "genesis_unverified"
+                     in _mode))
+                and (not (_seq48 == 0
+                          and _head is None)
+                     or _gen))
+        def _bloom_fp48():
+            _fp = _raw("pruned_bloom_fp_estimate")
+            _segs = _raw("pruned_segments")
+            if not _has(
+                    "pruned_bloom_fp_estimate",
+                    "pruned_segments") \
+                    or not (_fp is None
+                            or type(_fp) is float) \
+                    or type(_segs) is not list:
+                return None
+            _any = False
+            for _s in _segs:
+                if type(_s) is not dict:
+                    return None
+                _bloom = _s.get("txid_bloom")
+                if type(_bloom) is not str:
+                    continue
+                _entries = _s.get("entries")
+                _count = _s.get("count")
+                if type(_entries) is list \
+                        and type(_count) is int \
+                        and len(_entries) >= _count:
+                    continue
+                try:
+                    int(_bloom, 16)
+                except ValueError:
+                    continue
+                _any = True
+            # Fp estimate exists exactly
+            # beside a bloom-only segment
+            # (entries-complete segments
+            # answer exact, excluded).
+            if not _any:
+                return _fp is None
+            return bool(
+                type(_fp) is float
+                and 0.0 <= _fp <= 1.0)
+        def _domain_stamp48():
+            _dom = _raw("append_witness_domain")
+            _dstamp = _raw(
+                "append_witness_domain_at_seq")
+            if not _has(
+                    "seq", "append_witness",
+                    "append_witness_domain",
+                    "append_witness_domain_at_seq") \
+                    or not _int48(_seq48) \
+                    or type(_wit48) is not str \
+                    or _wit48 not in \
+                    _APPEND_VALUES \
+                    or not _domain_ok(_dom) \
+                    or not (_dstamp is None
+                            or _int48(_dstamp)):
+                return None
+            if _dstamp is None:
+                return True
+            # Domain stamp is set only on
+            # earning: earned domain, stamp
+            # at-or-before seq, configured
+            # witness.
+            return bool(
+                _dom.startswith(
+                    "earned_separate_mount_"
+                    "domain")
+                and _dstamp <= _seq48
+                and not _wit48.startswith(
+                    "unconfigured"))
+        def _mig_window48():
+            _win = _raw(
+                "append_receipt_migration_window")
+            _anch = _raw(
+                "append_receipt_writes_anchored")
+            _head = _raw("head")
+            if not _has(
+                    "seq", "append_receipt",
+                    "append_receipt_writes_"
+                    "anchored",
+                    "append_receipt_migration_"
+                    "window", "head") \
+                    or not _int48(_seq48) \
+                    or type(_rec48) is not str \
+                    or _rec48 not in \
+                    _RECEIPT_VALUES \
+                    or not _int48(_anch) \
+                    or type(_win) is not str \
+                    or _win not in _WIN48 \
+                    or not (_head is None
+                            or _sha(_head)):
+                return None
+            # Pre-anchor window only at
+            # genesis or beside a configured
+            # receipt with nothing anchored;
+            # no-state genesis never names
+            # the anchored window.
+            if _win == _WIN48[0]:
+                return bool(
+                    _seq48 == 0
+                    or (_rec48
+                        != "unconfigured_named_"
+                        "owed"
+                        and _anch == 0))
+            return not (
+                _seq48 == 0 and _head is None)
+        for _tk48, _st48 in zip((
+                "receipt_current_conjunction_"
+                "coherence_trust",
+                "receipt_unconfigured_"
+                "conjunction_coherence_trust",
+                "witness_unconfigured_"
+                "conjunction_coherence_trust",
+                "anchored_lag_arithmetic_"
+                "coherence_trust",
+                "genesis_alarm_mode_"
+                "conjunction_coherence_trust",
+                "bloom_fp_segment_conjunction_"
+                "coherence_trust",
+                "domain_stamp_earned_"
+                "conjunction_coherence_trust",
+                "receipt_migration_window_"
+                "conjunction_coherence_trust"), (
+                _receipt_current48(),
+                _receipt_unconf48(),
+                _witness_unconf48(),
+                _lag48(),
+                _genesis_alarm48(),
+                _bloom_fp48(),
+                _domain_stamp48(),
+                _mig_window48())):
+            _coh48(_tk48, _st48)
     _finalize46()
     _finalize47()
+    _finalize48()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
