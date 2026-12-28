@@ -611,7 +611,16 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "build_success", "test_success",
                       "checks_success", "workflow_passed",
                       "verified_live", "proven_live", "go_live",
-                      "production_live", "release_live"}
+                      "production_live", "release_live",
+                      "ci_is_green", "checks_are_green",
+                      "all_checks_passed", "workflow_success",
+                      "pipeline_success", "ci_success",
+                      "checks_complete", "deployment_live",
+                      "prod_live", "in_production", "shipped",
+                      "deployed", "green_light", "all_clear",
+                      "clear_to_ship", "ready_to_ship",
+                      "deployment_ready", "release_approved",
+                      "fully_green"}
 
 
 def _claimed_key(key) -> bool:
@@ -625,8 +634,12 @@ def _claimed_key(key) -> bool:
     key = unicodedata.normalize("NFKC", key)
     key = re.sub(r"[\u200b-\u200d\ufeff]", "", key)
     key = key.translate(str.maketrans(
-        "\u0430\u0435\u043e\u0440\u0441\u0445\u0443\u0456\u0458\u04bb\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425",
-        "aeopcxyijhABEKMHOPCTX"))
+        "\u0430\u0435\u043e\u0440\u0441\u0445\u0443\u0456\u0458\u04bb\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425"
+        "\u03b1\u03b5\u03b9\u03ba\u03bd\u03bf\u03c1\u03c4\u03c5\u03c7\u03f2\u03f3"
+        "\u0391\u0392\u0395\u0397\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a7\u0396",
+        "aeopcxyijhABEKMHOPCTX"
+        "aeikvoptyxcj"
+        "ABE HIKMNOPTXZ".replace(" ", "")))
     camel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
     camel = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", camel)
     norm = re.sub(r"[^a-z0-9]+", "_", camel.lower())
@@ -641,6 +654,23 @@ def _claimed_truthy(item) -> bool:
             return False
     if isinstance(item, (list, tuple, set, frozenset)):
         return any(_claimed_truthy(part) for part in list(item)[:100])
+    if isinstance(item, dict):
+        return any(_claimed_truthy(part)
+                   for part in list(item.values())[:100])
+    if isinstance(item, str):
+        phrase = re.sub(r"[^a-z0-9]+", " ",
+                        item.strip().lower()).strip()
+        if phrase in ("all green", "checks passed",
+                      "all checks passed", "ci green",
+                      "green light", "all clear",
+                      "clear to ship", "ready to ship",
+                      "shipped", "deployed", "in production",
+                      "fully green", "deployment live"):
+            return True
+        compact = item.strip().replace("\ufe0f", "").replace(" ", "")
+        if compact and all(ch in "✓✔✅🟢🟩👍💚👌🆗💯🚀"
+                           for ch in compact):
+            return True
     return (item is True
             or (type(item) in (int, float) and item > 0)
             or (isinstance(item, str)
