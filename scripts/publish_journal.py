@@ -21110,11 +21110,151 @@ def anchor_record_seq_check(pre, post, status,
                     "underivable_named",
                     "none_or_searchable")))):
             _coh66(_tk66, _st66)
+    # Witness67: coherence covered two
+    # hundred seventy-eight relations
+    # only. Candidates assessed:
+    # seen name-hash None prefix
+    # position, anchor_mode token
+    # grammar beyond charset and
+    # restore_scope/anchor_mode
+    # cross-relation stay accepted
+    # named residuals -- originated
+    # finer conjunctions built
+    # instead: append witness shape,
+    # append receipt shape, receipt
+    # rollback window shape, append
+    # receipt migration window shape,
+    # identical copy window shape,
+    # post final window shape,
+    # coordinated snapshot replay
+    # shape and status generation
+    # window shape conjunctions.
+    # Name eight coherence trusts
+    # on every return. Raw producer
+    # values are inputs; fallback
+    # never manufactures coherence
+    # from junk/absent; incoherent
+    # named; evil-eq never crashes.
+    # Junk knobs/blocked (incl.
+    # falsy) void all eight.
+    # Display only; gates/refusal
+    # order unchanged.
+    def _finalize67():
+        def _coh67(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq67 = _raw("seq")
+        def _seq_ok67():
+            return _has("seq") \
+                and type(_seq67) is int \
+                and _seq67 >= 0
+        def _token67(_field, _tokens):
+            _v = _raw(_field)
+            if not _seq_ok67() or not _has(_field):
+                return None
+            return bool(
+                type(_v) is str and _v in _tokens)
+        for _tk67, _st67 in zip((
+                "append_witness_shape_"
+                "conjunction_coherence_trust",
+                "append_receipt_shape_"
+                "conjunction_coherence_trust",
+                "receipt_rollback_window_"
+                "shape_conjunction_"
+                "coherence_trust",
+                "append_receipt_migration_"
+                "window_shape_conjunction_"
+                "coherence_trust",
+                "identical_copy_window_"
+                "shape_conjunction_"
+                "coherence_trust",
+                "post_final_window_shape_"
+                "conjunction_coherence_trust",
+                "coordinated_snapshot_replay_"
+                "shape_conjunction_"
+                "coherence_trust",
+                "status_generation_window_"
+                "shape_conjunction_"
+                "coherence_trust"), (
+                _token67(
+                    "append_witness",
+                    _APPEND_VALUES),
+                _token67(
+                    "append_receipt",
+                    _RECEIPT_VALUES),
+                _token67(
+                    "receipt_rollback_window", (
+                    "anchored_writes_head_in_"
+                    "state_anchor_coordinated_"
+                    "restore_incl_receipt_and_"
+                    "pre_anchor_migration_"
+                    "rollback_named_not_closed",)),
+                _token67(
+                    "append_receipt_"
+                    "migration_window", (
+                    "pre_anchor_migration_"
+                    "receipt_rollback_named_"
+                    "until_first_anchored_"
+                    "publish_not_closed",
+                    "anchored_or_unconfigured_"
+                    "no_migration_window")),
+                _token67(
+                    "identical_copy_window", (
+                    "same_inode_same_tick_"
+                    "identical_content_named_"
+                    "not_closed",)),
+                _token67(
+                    "post_final_window", (
+                    "swap_after_final_recheck_"
+                    "named_caller_window_not_"
+                    "closed",)),
+                _token67(
+                    "coordinated_snapshot_"
+                    "replay", (
+                    "append_witness_configured_"
+                    "current_keyed_snapshot_"
+                    "replay_refused",
+                    "append_witness_configured_"
+                    "unauthenticated_named_not_"
+                    "proof",
+                    "named_not_closed_external_"
+                    "append_only_witness_owed")),
+                _token67(
+                    "status_generation_window", (
+                    "hmac_key_holder_"
+                    "authenticity_unkeyed_"
+                    "recompute_forgery_named",
+                    "junk_key_blocked_"
+                    "generation_named_never_"
+                    "verifies",
+                    "field_binding_consistency_"
+                    "recompute_forgery_named_"
+                    "not_authenticity")))):
+            _coh67(_tk67, _st67)
     _finalize62()
     _finalize63()
     _finalize64()
     _finalize65()
     _finalize66()
+    _finalize67()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
