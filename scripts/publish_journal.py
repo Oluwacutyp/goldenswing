@@ -18376,11 +18376,332 @@ def anchor_record_seq_check(pre, post, status,
                 _wit_owed_fields54(),
                 _blocked_owed_dom54())):
             _coh54(_tk54, _st54)
+
+    # Witness55: coherence covered one
+    # hundred eighty-two relations only.
+    # Candidates assessed: crafted-legacy
+    # current ck0 and repair-head txid
+    # equality stay accepted named
+    # residuals; fabricated-distinct hashes
+    # undetectable beyond the distinctness
+    # matrix; count/alarm inflation bounds
+    # already exact; name-hash None order
+    # producer-genuine under clock skew --
+    # originated finer conjunctions built
+    # instead: witness after-seen and
+    # migration checkpoint dichotomies,
+    # witness current/behind checkpoint
+    # tail, receipt blocked writes,
+    # receipt migration anchored fields,
+    # receipt owed beside after-seen
+    # witness fields and witness genesis
+    # receipt fields conjunctions. Name
+    # eight coherence trusts on every
+    # return. Raw producer values are
+    # inputs; fallback never manufactures
+    # coherence from junk/absent;
+    # incoherent named; evil-eq never
+    # crashes. Junk knobs/blocked (incl.
+    # falsy) void all eight. Display
+    # only; gates/refusal order
+    # unchanged.
+    def _finalize55():
+        def _coh55(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int55(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha55(_v):
+            return type(_v) is str and len(
+                _v) == 64 and all(
+                _c in "0123456789abcdef"
+                for _c in _v)
+        _wit55 = _raw("append_witness")
+        _rec55 = _raw("append_receipt")
+        _CUR55 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        def _pair55():
+            if not _has(
+                    "append_witness",
+                    "append_receipt") \
+                    or type(_wit55) is not str \
+                    or _wit55 not in \
+                    _APPEND_VALUES \
+                    or type(_rec55) is not str \
+                    or _rec55 not in \
+                    _RECEIPT_VALUES:
+                return None
+            return True
+        def _ckpt55():
+            _log = _raw(
+                "append_witness_log_entries")
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            _tail = _raw(
+                "append_witness_checkpoint_tail")
+            _exact = _raw(
+                "append_witness_checkpoint_"
+                "exact")
+            if not _has(
+                    "append_witness",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_"
+                    "tail",
+                    "append_witness_checkpoint_"
+                    "exact") \
+                    or type(_wit55) is not str \
+                    or _wit55 not in \
+                    _APPEND_VALUES \
+                    or not (_log is None
+                            or _int55(_log)) \
+                    or not _int55(_ck) \
+                    or not (_tail is None
+                            or _sha55(_tail)) \
+                    or type(_exact) is not bool:
+                return None
+            return (_log, _ck, _tail, _exact)
+        def _dichotomy55(_f):
+            # Checkpoint entries and tail
+            # are retained together: empty
+            # checkpoint has no tail, a
+            # retained checkpoint names it.
+            return bool(
+                (_f[1] == 0 and _f[2] is None)
+                or (_int55(_f[1], 1)
+                    and _sha55(_f[2])))
+        def _after_seen_ckpt55():
+            _f = _ckpt55()
+            if _f is None:
+                return None
+            if _wit55 != (
+                    "unconfigured_after_seen_"
+                    "named"):
+                return True
+            return bool(
+                _f[0] is None
+                and _f[3] is False
+                and _dichotomy55(_f))
+        def _migration_ckpt55():
+            _f = _ckpt55()
+            if _f is None:
+                return None
+            if _wit55 != (
+                    "configured_migration_"
+                    "unverified"):
+                return True
+            return _dichotomy55(_f)
+        def _tail55(_vals):
+            _f = _ckpt55()
+            if _f is None:
+                return None
+            if _wit55 not in _vals:
+                return True
+            # Current/behind witness rides
+            # a read log; checkpoint is
+            # either retained inside it
+            # with tail named, or the
+            # empty pre-checkpoint cell
+            # (crash lag at first wiring /
+            # legacy pre-checkpoint docs,
+            # breaker witness55).
+            return bool(
+                _int55(_f[0], 1)
+                and ((_f[1] == 0
+                      and _f[2] is None)
+                     or (1 <= _f[1] <= _f[0]
+                         and _sha55(_f[2]))))
+        def _rec_fields55():
+            _writes = _raw(
+                "append_receipt_writes")
+            _lag = _raw(
+                "append_receipt_anchored_lag")
+            _chain = _raw(
+                "append_receipt_chain")
+            _anch = _raw(
+                "append_receipt_writes_"
+                "anchored")
+            _head = _raw(
+                "append_receipt_head_hash")
+            _at = _raw("append_receipt_at_seq")
+            _dom = _raw(
+                "append_receipt_domain")
+            if not _has(
+                    "append_receipt_writes",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_chain",
+                    "append_receipt_writes_"
+                    "anchored",
+                    "append_receipt_head_hash",
+                    "append_receipt_at_seq",
+                    "append_receipt_domain") \
+                    or not (_writes is None
+                            or _int55(_writes)) \
+                    or not (_lag is None
+                            or _int55(_lag)) \
+                    or type(_chain) is not str \
+                    or not _int55(_anch) \
+                    or not (_head is None
+                            or _sha55(_head)) \
+                    or not (_at is None
+                            or _int55(_at)) \
+                    or type(_dom) is not str:
+                return None
+            return (_writes, _lag, _chain,
+                    _anch, _head, _at, _dom)
+        def _blocked_writes55():
+            if _pair55() is None:
+                return None
+            _f = _rec_fields55()
+            if _f is None:
+                return None
+            if _rec55 != "configured_blocked":
+                return True
+            # Blocked receipt read no
+            # receipt document in any
+            # domain cell: no writes/lag
+            # counters, owed chain
+            # fallback (anchored/head may
+            # be retained from state).
+            return bool(
+                _f[0] is None
+                and _f[1] is None
+                and _f[2] == (
+                    "unconfigured_named_owed"))
+        def _migration_anchored55():
+            if _pair55() is None:
+                return None
+            _f = _rec_fields55()
+            if _f is None:
+                return None
+            if _rec55 != (
+                    "configured_migration_"
+                    "unverified"):
+                return True
+            # Migration receipt anchored
+            # nothing yet: no counters,
+            # owed chain, no head/stamp.
+            return bool(
+                _f[0] is None
+                and _f[1] is None
+                and _f[2] == (
+                    "unconfigured_named_owed")
+                and _f[3] == 0
+                and _f[4] is None
+                and _f[5] is None)
+        def _owed_after_seen55():
+            if _pair55() is None:
+                return None
+            _f = _rec_fields55()
+            if _f is None:
+                return None
+            if _rec55 != (
+                    "unconfigured_named_owed") \
+                    or _wit55 != (
+                        "unconfigured_after_"
+                        "seen_named"):
+                return True
+            # Owed receipt beside an
+            # after-seen witness was not
+            # read: counters/chain/domain/
+            # stamp owed, while anchored
+            # and head may be retained.
+            return bool(
+                _f[0] is None
+                and _f[1] is None
+                and _f[2] == (
+                    "unconfigured_named_owed")
+                and _f[5] is None
+                and _f[6] == (
+                    "unconfigured_named_owed"))
+        def _genesis_receipt55():
+            if _pair55() is None:
+                return None
+            _f = _rec_fields55()
+            if _f is None:
+                return None
+            if _wit55 != (
+                    "configured_genesis_"
+                    "unverified"):
+                return True
+            # Genesis witness anchored no
+            # receipt: owed/migration
+            # receipt cell, no counters,
+            # anchored, head or stamp.
+            return bool(
+                _rec55 in (
+                    "unconfigured_named_owed",
+                    "configured_migration_"
+                    "unverified")
+                and _f[0] is None
+                and _f[1] is None
+                and _f[2] == (
+                    "unconfigured_named_owed")
+                and _f[3] == 0
+                and _f[4] is None
+                and _f[5] is None)
+        for _tk55, _st55 in zip((
+                "witness_after_seen_checkpoint_"
+                "conjunction_coherence_trust",
+                "witness_migration_checkpoint_"
+                "conjunction_coherence_trust",
+                "witness_current_checkpoint_"
+                "tail_conjunction_"
+                "coherence_trust",
+                "witness_behind_checkpoint_"
+                "tail_conjunction_"
+                "coherence_trust",
+                "receipt_blocked_writes_"
+                "conjunction_coherence_trust",
+                "receipt_migration_anchored_"
+                "conjunction_coherence_trust",
+                "receipt_owed_after_seen_"
+                "fields_conjunction_"
+                "coherence_trust",
+                "witness_genesis_receipt_"
+                "fields_conjunction_"
+                "coherence_trust"), (
+                _after_seen_ckpt55(),
+                _migration_ckpt55(),
+                _tail55(_CUR55),
+                _tail55(
+                    ("configured_behind_heal_"
+                     "owed",)),
+                _blocked_writes55(),
+                _migration_anchored55(),
+                _owed_after_seen55(),
+                _genesis_receipt55())):
+            _coh55(_tk55, _st55)
     _finalize50()
     _finalize51()
     _finalize52()
     _finalize53()
     _finalize54()
+    _finalize55()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
