@@ -14731,8 +14731,436 @@ def anchor_record_seq_check(pre, post, status,
                              and _pwk42 < _pst42))))
         _coh42("ancestor_attestation_weakened_"
                "coherence_trust", _aw_state)
+
+    # Witness43: coherence covered eighty-
+    # six relations only; seen+pruned vs seq
+    # magnitude, segment bloom vs entries
+    # exactness, receipt writes vs log
+    # magnitude, legacy prefix vs current
+    # log, attestation vs generation key,
+    # repair hash distinctness, checkpoint
+    # tail vs segments, and witness alarms
+    # vs witness value were per-field only.
+    # Name eight coherence trusts on every
+    # return. Raw status producer values are
+    # inputs; fallback never manufactures
+    # coherence from junk/absent; incoherent
+    # named; evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void all
+    # eight. Display only; gates/refusal
+    # order unchanged.
+    def _finalize43():
+        def _coh43(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        _seq43 = _raw("seq")
+        _seen43 = _raw("seen_txids")
+        _segs43 = _raw("pruned_segments")
+        if not _has(
+                "seq", "seen_txids",
+                "pruned_segments") \
+                or not _int(_seq43) \
+                or type(_seen43) is not list \
+                or not all(_sha(_x)
+                           for _x in _seen43) \
+                or type(_segs43) is not list:
+            _sm_state = None
+        else:
+            # Pruned segments are cut by exact
+            # seq math: kept seen plus the
+            # last pruned upto never exceeds
+            # seq (expiry drops only shrink
+            # the sum). No segments: legacy
+            # seen may exceed seq, bounded
+            # only by the hard cap.
+            try:
+                if not _segs43:
+                    _sm_state = bool(
+                        len(_seen43)
+                        <= _SEEN_HARD_CAP)
+                elif all(
+                        type(_s) is dict
+                        and _int(
+                            _s.get("upto_seq"), 1)
+                        for _s in _segs43):
+                    _sm_state = bool(
+                        len(_seen43)
+                        + _segs43[-1]["upto_seq"]
+                        <= _seq43)
+                else:
+                    _sm_state = False
+            except Exception:
+                _sm_state = False
+        _coh43("seen_pruned_seq_magnitude_"
+               "coherence_trust", _sm_state)
+        if not _has("pruned_segments") \
+                or type(_segs43) is not list:
+            _bx_state = None
+        else:
+            # A segment carrying both complete
+            # entries and a bloom was cut (or
+            # merged) by the producer from
+            # exactly those entries: the
+            # bloom recomputes exactly, no
+            # extra bits. Bloom or entries
+            # alone name elsewhere.
+            try:
+                _bx_state = True
+                for _s43 in _segs43:
+                    if type(_s43) is not dict:
+                        _bx_state = False
+                        break
+                    _e43 = _s43.get("entries")
+                    _b43 = _s43.get("txid_bloom")
+                    if _e43 is None or \
+                            _b43 is None:
+                        continue
+                    if type(_e43) is not list \
+                            or not _int(
+                                _s43.get("count"), 1) \
+                            or len(_e43) != \
+                            _s43["count"] \
+                            or not all(
+                                type(_x) is dict
+                                and _sha(_x.get(
+                                    "txid_sha256"))
+                                for _x in _e43) \
+                            or type(_b43) is not str \
+                            or _b43 != _bloom_of(
+                                _e43):
+                        _bx_state = False
+                        break
+            except Exception:
+                _bx_state = False
+        _coh43("segment_bloom_entries_exact_"
+               "coherence_trust", _bx_state)
+        _wit43 = _raw("append_witness")
+        _rec43 = _raw("append_receipt")
+        _wr43 = _raw("append_receipt_writes")
+        _log43 = _raw(
+            "append_witness_log_entries")
+        _epoch43 = _raw("repair_epoch")
+        if not _has(
+                "append_witness",
+                "append_receipt",
+                "append_receipt_writes",
+                "append_witness_log_entries",
+                "repair_epoch", "seq") \
+                or not _int(_seq43) \
+                or type(_wit43) is not str \
+                or _wit43 not in _APPEND_VALUES \
+                or type(_rec43) is not str \
+                or _rec43 not in _RECEIPT_VALUES \
+                or not (_wr43 is None
+                        or _int(_wr43, 1)) \
+                or not (_log43 is None
+                        or _int(_log43)) \
+                or not _int(_epoch43):
+            _rl_state = None
+        elif _wr43 is None:
+            # Writes owed: receipt owed,
+            # migration, or legacy v1 only.
+            _rl_state = _rec43 in (
+                "unconfigured_named_owed",
+                "configured_migration_unverified",
+                "configured_current_keyed",
+                "configured_current_keyed_"
+                "shared_writable_named",
+                "configured_current_"
+                "unauthenticated_named",
+                "configured_behind_heal_owed")
+        elif _wit43.startswith(
+                "configured_current"):
+            # Current tail: every receipt
+            # write rode a wired append (plus
+            # genesis and one per rotation);
+            # a shared log only inflates the
+            # log side. Writes never outrun
+            # the log by more than that.
+            _rl_state = bool(
+                _log43 is not None
+                and _wr43 <= _log43 + 1
+                + _epoch43)
+        else:
+            # Migration/behind/genesis log
+            # geometry may retain writes past
+            # a switched log; only a read log
+            # beside retained writes names.
+            _rl_state = _log43 is not None
+        _coh43("receipt_writes_log_magnitude_"
+               "coherence_trust", _rl_state)
+        _leg43 = _raw(
+            "legacy_prefix_bound_entries")
+        if not _has(
+                "append_witness",
+                "append_witness_log_entries",
+                "legacy_prefix_bound_entries",
+                "seq") \
+                or not _int(_seq43) \
+                or type(_wit43) is not str \
+                or _wit43 not in _APPEND_VALUES \
+                or not (_log43 is None
+                        or _int(_log43)) \
+                or not _int(_leg43):
+            _lc_state = None
+        elif _wit43.startswith(
+                "configured_current"):
+            # Current tail is a modern entry
+            # past any bound legacy prefix:
+            # the log strictly exceeds the
+            # bound. Genesis/migration/behind
+            # may sit on an all-legacy log.
+            _lc_state = bool(
+                _log43 is not None
+                and _log43 > _leg43)
+        elif _wit43 in (
+                "unconfigured_named_owed",
+                "unconfigured_after_seen_named"):
+            _lc_state = _log43 is None
+        elif _wit43 == "configured_blocked":
+            _lc_state = False
+        else:
+            _lc_state = bool(
+                _log43 is None
+                or _log43 >= _leg43)
+        _coh43("legacy_prefix_current_log_"
+               "coherence_trust", _lc_state)
+        _att43 = _raw(
+            "ancestor_placement_attestation")
+        _place43 = _raw(
+            "restore_ancestor_placement")
+        _gen43 = _raw("status_generation_auth")
+        if not _has(
+                "ancestor_placement_attestation",
+                "restore_ancestor_placement",
+                "status_generation_auth") \
+                or type(_att43) is not str \
+                or _att43 not in (
+                    "operator_attested_labels_not_"
+                    "restore_domain_proof",
+                    "serial_unavailable_attested_"
+                    "only_not_restore_domain_proof",
+                    "none_or_disclosure_only") \
+                or type(_place43) is not str \
+                or _place43 not in (
+                    "earned_separate_mount_domain",
+                    "disclosure_only_same_tree",
+                    "none_weak_scope",
+                    "unverified") \
+                or type(_gen43) is not str \
+                or _gen43 not in (
+                    "hmac-sha256",
+                    "junk_key_refused_generation_"
+                    "never_verifies",
+                    "unkeyed_consistency_named_"
+                    "not_authenticity"):
+            _ag_state = None
+        else:
+            # Earned/attested placement needs
+            # an agreeing HMAC anchor, which
+            # needs the key: attested beside
+            # an unkeyed generation, or earned
+            # beside none attestation, is
+            # forged. None beside weakened or
+            # disclosure names nothing here.
+            _ag_state = bool(
+                (_att43 ==
+                 "none_or_disclosure_only")
+                == (_place43 !=
+                    "earned_separate_mount_"
+                    "domain")
+                and (_att43 ==
+                     "none_or_disclosure_only"
+                     or _gen43 == "hmac-sha256"))
+        _coh43("attestation_generation_keyed_"
+               "coherence_trust", _ag_state)
+        _head43 = _raw("head")
+        _rhead43 = _raw("repair_head")
+        _rdig43 = _raw("repair_chain_digest")
+        _keys43 = _raw("repair_keys_hash")
+        if not _has(
+                "seq", "head", "repair_head",
+                "repair_chain_digest",
+                "repair_keys_hash") \
+                or not _int(_seq43) \
+                or not (_head43 is None
+                        or _sha(_head43)) \
+                or not (_rhead43 is None
+                        or _sha(_rhead43)) \
+                or not (_rdig43 is None
+                        or _sha(_rdig43)) \
+                or not (_keys43 is None
+                        or _sha(_keys43)):
+            _rh_state = None
+        elif _head43 is None:
+            _rh_state = bool(
+                _seq43 == 0
+                and _rhead43 is None
+                and _rdig43 is None
+                and _keys43 is None)
+        else:
+            # Journal head, repair head, chain
+            # digest and keys hash are four
+            # distinct hash chains; only the
+            # seq0 genesis head is shared by
+            # the journal and repair chains.
+            _rh_state = bool(
+                _sha(_rhead43)
+                and _sha(_rdig43)
+                and _sha(_keys43)
+                and _rdig43 not in (
+                    _head43, _rhead43, _keys43)
+                and _keys43 not in (
+                    _head43, _rhead43)
+                and (_seq43 == 0
+                     or _head43 != _rhead43))
+        _coh43("repair_hashes_distinct_"
+               "coherence_trust", _rh_state)
+        _tail43 = _raw(
+            "append_witness_checkpoint_tail")
+        _names43 = _raw("seen_name_hashes")
+        if not _has(
+                "append_witness_checkpoint_tail",
+                "pruned_segments",
+                "seen_name_hashes") \
+                or not (_tail43 is None
+                        or _sha(_tail43)) \
+                or type(_segs43) is not list \
+                or type(_names43) is not list:
+            _ts_state = None
+        elif _tail43 is None:
+            _ts_state = True
+        else:
+            # Checkpoint tail is the sha of a
+            # whole log line, never a segment
+            # head/commit/entry txid/head or
+            # a name hash it indirectly binds.
+            try:
+                _ts_state = True
+                for _n43 in _names43:
+                    if type(_n43) is list and \
+                            _tail43 in _n43:
+                        _ts_state = False
+                        break
+                if _ts_state:
+                    for _s43 in _segs43:
+                        if type(_s43) is not dict:
+                            _ts_state = False
+                            break
+                        _vals43 = [
+                            _s43.get("head"),
+                            _s43.get("commit")]
+                        _u43 = _s43.get(
+                            "name_hashes")
+                        if type(_u43) is list:
+                            _vals43 += _u43
+                        _h43 = _s43.get("heads")
+                        if type(_h43) is list:
+                            _vals43 += _h43
+                        _e43 = _s43.get("entries")
+                        if type(_e43) is list:
+                            for _x43 in _e43:
+                                if type(_x43) \
+                                        is dict:
+                                    _vals43.append(
+                                        _x43.get(
+                                            "txid_"
+                                            "sha256"))
+                                    _xn43 = _x43.get(
+                                        "name_hashes")
+                                    if type(_xn43) \
+                                            is list:
+                                        _vals43 += _xn43
+                        if _tail43 in _vals43:
+                            _ts_state = False
+                            break
+            except Exception:
+                _ts_state = False
+        _coh43("checkpoint_tail_segment_"
+               "coherence_trust", _ts_state)
+        _alarms43 = _raw("alarms")
+        _mode43 = _raw("anchor_mode")
+        if not _has(
+                "alarms", "anchor_mode",
+                "append_witness") \
+                or type(_alarms43) is not list \
+                or not all(
+                    type(_a) is str
+                    for _a in _alarms43) \
+                or not _mode_ok(_mode43) \
+                or type(_wit43) is not str \
+                or _wit43 not in _APPEND_VALUES:
+            _aw43_state = None
+        else:
+            # Unblocked producer alarms are
+            # mode tokens plus exactly one
+            # witness extra alarm for the
+            # after-seen/migration/behind/
+            # unauthenticated values, none
+            # otherwise; blocked never rides
+            # unblocked (void above).
+            _extra43 = {
+                "unconfigured_after_seen_named":
+                    "append_witness_unconfigured_"
+                    "after_seen",
+                "configured_migration_"
+                    "unverified":
+                    "append_witness_migration_"
+                    "unverified",
+                "configured_behind_heal_owed":
+                    "append_witness_behind_"
+                    "heal_owed",
+                "configured_current_"
+                    "unauthenticated_named":
+                    "append_witness_"
+                    "unauthenticated",
+            }.get(_wit43)
+            _aw43_state = bool(
+                _wit43 != "configured_blocked"
+                and all(
+                    _alarms43.count(_t43) == (
+                        1 if _t43 == _extra43
+                        else 0)
+                    for _t43 in (
+                        "append_witness_"
+                        "unconfigured_after_seen",
+                        "append_witness_migration_"
+                        "unverified",
+                        "append_witness_behind_"
+                        "heal_owed",
+                        "append_witness_"
+                        "unauthenticated",
+                        "append_witness_shared_"
+                        "writable_named",
+                        "append_witness_blocked")))
+        _coh43("alarms_witness_value_"
+               "coherence_trust", _aw43_state)
     _finalize41()
     _finalize42()
+    _finalize43()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
