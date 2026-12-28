@@ -400,7 +400,8 @@ def test_vertical_rollback_and_rollback_failure(
     after = {p.name: p.read_bytes()
              for p in tmp_path.iterdir()
              if p.name not in (".publish-journal.lock",
-                      ".publish-journal.state")}
+                      ".publish-journal.state",
+                          ".publish-journal.anchor")}
     assert after == before
     # Rollback itself failing is named distinctly.
     calls["n"] = 0
@@ -423,5 +424,6 @@ def test_vertical_rollback_and_rollback_failure(
     after = {p.name: p.read_bytes()
              for p in tmp_path.iterdir()
              if p.name not in (".publish-journal.lock",
-                      ".publish-journal.state")}
+                      ".publish-journal.state",
+                          ".publish-journal.anchor")}
     assert after == before

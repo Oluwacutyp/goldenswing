@@ -26,7 +26,9 @@ def _no_env(monkeypatch):
                  "GS_TERMINAL_IDENTITY_KEY",
                  "GS_PUBLISH_JOURNAL_ALLOW_UNAUTHENTICATED",
                  "GS_PUBLISH_JOURNAL_ALLOW_UNBOUND",
-                 "GS_PUBLISH_JOURNAL_ALLOW_STALE"):
+                 "GS_PUBLISH_JOURNAL_ALLOW_STALE",
+                 "GS_PUBLISH_JOURNAL_ALLOW_ROLLBACK",
+                 "GS_PUBLISH_JOURNAL_ANCHOR_PATH"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -66,7 +68,7 @@ def _rewrite(directory, doc, key=None):
 def test_fresh_schema_nonce_expiry_and_age(tmp_path):
     _crash(tmp_path, key=KEY)
     doc = _doc(tmp_path)
-    assert doc["schema"] == "publish-journal/4"
+    assert doc["schema"] == "publish-journal/5"
     assert len(doc["auth"]["nonce"]) == 32
     assert doc["expires_at"] - doc["issued_at"] == \
         journal._FRESH_TTL_S
@@ -210,8 +212,11 @@ def test_state_missing_with_v4_journal_refuses(tmp_path):
     with pytest.raises(journal.PublishRefused,
                        match="dir_binding|state"):
         journal.recover_publish(tmp_path, key=KEY)
+    # Anchor present: state deletion also needs the
+    # explicit rollback override now.
     result = journal.recover_publish(
-        tmp_path, key=KEY, allow_unbound=True)
+        tmp_path, key=KEY, allow_unbound=True,
+        allow_rollback=True)
     assert "override" in result["auth_mode"]
 
 
@@ -235,7 +240,7 @@ def test_recreated_dir_same_path_dir_id_mismatch(tmp_path):
         if not (src / journal.JOURNAL_NAME).exists() \
         else None
     with pytest.raises(journal.PublishRefused,
-                       match="dir_binding|journal present"):
+                       match="dir_binding|journal present|state missing"):
         journal.recover_publish(src, key=KEY)
 
 
@@ -366,6 +371,7 @@ def test_state_downgrade_launder_replay_refused(tmp_path):
     state = {"schema": state["schema"],
              "dir_id": state["dir_id"],
              "dir_binding": state["dir_binding"],
+             "seq": state["seq"], "head": state["head"],
              "seen": []}
     path.write_text(json.dumps(state))
     (tmp_path / journal.JOURNAL_NAME).write_bytes(

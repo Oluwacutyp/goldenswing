@@ -56,7 +56,7 @@ def test_bound_journal_schema_and_recovers(tmp_path):
     _crash(tmp_path, key=KEY)
     doc = json.loads(
         (tmp_path / journal.JOURNAL_NAME).read_text())
-    assert doc["schema"] == "publish-journal/4"
+    assert doc["schema"] == "publish-journal/5"
     assert len(doc["auth"]["dir_binding"]) == 64
     assert str(tmp_path) not in json.dumps(doc)
     result = journal.recover_publish(tmp_path, key=KEY)

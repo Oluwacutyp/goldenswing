@@ -120,6 +120,37 @@ cap 4096 named when pruned). The nonce binds the
 journal instance inside the MAC; the txid ledger is
 the replay mechanism.
 
+Monotonic anchor (schema /5): state schema /3
+carries a monotonic seq and a hash-chain head
+(head = H(prev_head, txid_hash, seq)); each /5
+journal carries its seq inside the MAC. Completion
+advances seq/head in state, then writes the same
+{dir_id, seq, head} to .publish-journal.anchor
+(MAC when a key is available, downgrade-gated like
+state) BEFORE journal unlink. On load, anchor seq
+ahead of state seq (state snapshot restored or
+rolled back), equal seq with a different head
+(forked state), or anchor present with state
+missing (state deleted) refuses by name unless the
+operator passes allow_rollback=True (env
+GS_PUBLISH_JOURNAL_ALLOW_ROLLBACK=1, tri-state),
+named anchor_mode=*_override -- allow_unbound alone
+no longer launders state deletion. Anchor behind
+state (crash between state and anchor write) heals
+forward, named. The in-directory anchor catches
+state-only restore/deletion; restoring the whole
+directory (state+anchor+journal together) is only
+caught by the optional external anchor: set
+GS_PUBLISH_JOURNAL_ANCHOR_PATH (or anchor_path=)
+to a file outside the publish directory and the
+same monotonic record is written there too, so a
+whole-directory snapshot restore mismatches it.
+With no external anchor configured anchor_mode
+names in_dir_only and whole-directory restore
+remains outside protection, never dressed as
+anchored. Legacy /1-/4 journals and /1-/2 state
+migrate named unsequenced-legacy / seq 0.
+
 Path-race narrowing: locked file operations
 (stage/backup/journal/target read, write, replace,
 unlink) are dir_fd-relative (openat-style), so they
@@ -145,10 +176,14 @@ from pathlib import Path
 JOURNAL_NAME = ".publish-journal.json"
 LOCK_NAME = ".publish-journal.lock"
 STATE_NAME = ".publish-journal.state"
-_SCHEMA = "publish-journal/4"
+ANCHOR_NAME = ".publish-journal.anchor"
+_SCHEMA = "publish-journal/5"
+_V4_SCHEMA = "publish-journal/4"
 _V3_SCHEMA = "publish-journal/3"
 _V2_SCHEMA = "publish-journal/2"
-_STATE_SCHEMA = "publish-journal-state/2"
+_STATE_SCHEMA = "publish-journal-state/3"
+_STATE_V2_SCHEMA = "publish-journal-state/2"
+_ANCHOR_SCHEMA = "publish-journal-anchor/1"
 _STATE_V1_SCHEMA = "publish-journal-state/1"
 _FRESH_TTL_S = 30 * 24 * 3600
 _FUTURE_SKEW_S = 300
@@ -160,6 +195,7 @@ _IDENTITY_KEY_ENV = "GS_TERMINAL_IDENTITY_KEY"
 _AUTH_DOMAIN = b"gs-publish-journal/2\x00"
 _DIR_DOMAIN = b"gs-publish-journal-dir/1\x00"
 _STATE_DOMAIN = b"gs-publish-journal-state/1\x00"
+_ANCHOR_DOMAIN = b"gs-publish-journal-anchor/1\x00"
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]*")
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
 _TXID_RE = re.compile(r"[0-9a-f]{16}")
@@ -393,6 +429,331 @@ def _state_mac(key, body) -> str:
                     hashlib.sha256).hexdigest()
 
 
+def _genesis_head(dir_id: str) -> str:
+    return hashlib.sha256(
+        _ANCHOR_DOMAIN + b"genesis\x00"
+        + dir_id.encode()).hexdigest()
+
+
+def _next_head(prev_head, txid, seq) -> str:
+    return hashlib.sha256(
+        _ANCHOR_DOMAIN + prev_head.encode() + b"\x00"
+        + _txid_hash(txid).encode() + b"\x00"
+        + str(seq).encode()).hexdigest()
+
+
+def _anchor_mac(key, body) -> str:
+    canon = json.dumps(body, sort_keys=True,
+                       separators=(",", ":"),
+                       allow_nan=False).encode("utf-8")
+    return hmac.new(key, _ANCHOR_DOMAIN + canon,
+                    hashlib.sha256).hexdigest()
+
+
+def _external_anchor_path(anchor_path=None,
+                          directory=None):
+    raw = anchor_path if anchor_path is not None else \
+        os.environ.get(
+            "GS_PUBLISH_JOURNAL_ANCHOR_PATH")
+    if raw is None:
+        return None
+    if type(raw) is not str and not isinstance(raw, Path):
+        raise PublishRefused("anchor_path junk")
+    raw = str(raw)
+    if raw.strip() and not os.path.isabs(raw):
+        raise PublishRefused(
+            "publish journal external anchor path must "
+            "be absolute (relative is cwd-dependent); "
+            "refusing")
+    if not raw.strip():
+        raise PublishRefused(
+            "GS_PUBLISH_JOURNAL_ANCHOR_PATH empty; "
+            "refusing (never silently unanchored)")
+    path = Path(os.path.abspath(raw))
+    if path.is_symlink() or path.is_dir() \
+            or not path.parent.is_dir() \
+            or path.parent.is_symlink() \
+            or any(q.is_symlink() for q in path.parents):
+        raise PublishRefused(
+            f"publish journal external anchor path "
+            f"aliased/missing parent: {path}; refusing")
+    if os.path.lexists(path) and not _regular(path):
+        raise PublishRefused(
+            f"publish journal external anchor aliased: "
+            f"{path}; refusing")
+    if directory is not None:
+        real_dir = os.path.realpath(str(directory))
+        real_path = os.path.realpath(str(path))
+        if real_path == real_dir or real_path.startswith(
+                real_dir + os.sep):
+            raise PublishRefused(
+                "publish journal external anchor inside "
+                "publish directory (whole-directory "
+                "restore would restore it too; never "
+                "dressed as external); refusing -- point "
+                "GS_PUBLISH_JOURNAL_ANCHOR_PATH outside "
+                "the publish directory")
+    return path
+
+
+def _parse_anchor(raw, derived_key, allow_unauthenticated):
+    def _no_dupes(pairs):
+        doc = {}
+        for k, v in pairs:
+            if k in doc:
+                raise ValueError(f"duplicate key {k!r}")
+            doc[k] = v
+        return doc
+    try:
+        doc = json.loads(raw.decode("utf-8"),
+                         object_pairs_hook=_no_dupes)
+    except (ValueError, UnicodeDecodeError,
+            RecursionError) as exc:
+        raise PublishRefused(
+            f"publish journal anchor unreadable: {exc}; "
+            "refusing -- operator repair: verify state, "
+            "then remove the anchor and recover with "
+            "allow_rollback=True") from exc
+    if type(doc) is not dict \
+            or doc.get("schema") != _ANCHOR_SCHEMA \
+            or type(doc.get("dir_id")) is not str \
+            or not re.fullmatch(r"[0-9a-f]{32}",
+                                doc["dir_id"]) \
+            or type(doc.get("dir_binding")) is not str \
+            or not _SHA_RE.fullmatch(doc["dir_binding"]) \
+            or type(doc.get("seq")) is not int \
+            or isinstance(doc["seq"], bool) \
+            or doc["seq"] < 0 \
+            or type(doc.get("head")) is not str \
+            or not _SHA_RE.fullmatch(doc["head"]) \
+            or type(doc.get("updated_at")) is not int \
+            or isinstance(doc["updated_at"], bool) \
+            or doc["updated_at"] < 0 \
+            or set(doc) not in (
+                {"schema", "dir_id", "dir_binding", "seq",
+                 "head", "updated_at"},
+                {"schema", "dir_id", "dir_binding", "seq",
+                 "head", "updated_at", "mac", "key_id"}):
+        raise PublishRefused(
+            "publish journal anchor schema junk; "
+            "refusing -- operator repair: verify state, "
+            "then remove the anchor and recover with "
+            "allow_rollback=True")
+    if "mac" in doc:
+        body = {k: doc[k] for k in doc
+                if k not in ("mac", "key_id")}
+        verified = derived_key is not None and \
+            doc["key_id"] == _key_id(derived_key) and \
+            type(doc["mac"]) is str and \
+            hmac.compare_digest(
+                doc["mac"],
+                _anchor_mac(derived_key, body))
+        if not verified:
+            if not allow_unauthenticated:
+                raise PublishRefused(
+                    "publish journal anchor authenticated "
+                    "but unverifiable; refusing")
+            doc["anchor_auth"] = \
+                "authenticated_unverified_override"
+        else:
+            doc["anchor_auth"] = "hmac-sha256"
+    elif derived_key is not None:
+        if not allow_unauthenticated:
+            raise PublishRefused(
+                "publish journal anchor unauthenticated "
+                "while a key is available (downgrade); "
+                "refusing -- operator may pass "
+                "allow_unauthenticated=True")
+        doc["anchor_auth"] = \
+            "unauthenticated_downgrade_override"
+    else:
+        doc["anchor_auth"] = "unauthenticated_no_key"
+    return doc
+
+
+def _load_anchors(directory, derived_key, dir_fd,
+                  allow_unauthenticated=None,
+                  anchor_path=None):
+    """[(where, anchor_doc)] for in-dir + external."""
+    if allow_unauthenticated is None:
+        allow_unauthenticated = os.environ.get(
+            "GS_PUBLISH_JOURNAL_ALLOW_UNAUTHENTICATED") \
+            == "1"
+    out = []
+    if dir_fd is not None:
+        if _exists_at(dir_fd, ANCHOR_NAME):
+            if not _regular_at(dir_fd, ANCHOR_NAME):
+                raise PublishRefused(
+                    "publish journal anchor aliased; "
+                    "refusing")
+            out.append(("in_dir", _parse_anchor(
+                _read_at(dir_fd, ANCHOR_NAME),
+                derived_key, allow_unauthenticated)))
+    elif os.path.lexists(directory / ANCHOR_NAME):
+        if not _regular(directory / ANCHOR_NAME):
+            raise PublishRefused(
+                "publish journal anchor aliased; refusing")
+        out.append(("in_dir", _parse_anchor(
+            (directory / ANCHOR_NAME).read_bytes(),
+            derived_key, allow_unauthenticated)))
+    if not any(w == "in_dir" for w, _ in out):
+        out.append(("in_dir_missing", None))
+    ext = _external_anchor_path(anchor_path, directory)
+    if ext is not None:
+        if os.path.lexists(ext):
+            out.append(("external", _parse_anchor(
+                ext.read_bytes(), derived_key,
+                allow_unauthenticated)))
+        else:
+            out.append(("external_missing", None))
+    return out
+
+
+def _check_anchor(directory, state, anchors,
+                  allow_rollback=None,
+                  allow_unbound=None, dir_fd=None,
+                  anchor_path=None):
+    """Monotonic check. Returns anchor_mode string.
+    Anchor ahead of state = snapshot restore/rollback;
+    equal seq different head = fork; anchor with no
+    state = state deleted. All refuse unless explicit
+    allow_rollback (tri-state env), named override."""
+    if allow_rollback is not None and \
+            type(allow_rollback) is not bool:
+        raise PublishRefused(
+            "allow_rollback junk (exact bool only)")
+    if allow_rollback is None:
+        allow_rollback = os.environ.get(
+            "GS_PUBLISH_JOURNAL_ALLOW_ROLLBACK") == "1"
+    if allow_unbound is None:
+        allow_unbound = os.environ.get(
+            "GS_PUBLISH_JOURNAL_ALLOW_UNBOUND") == "1"
+    real = [(w, a) for w, a in anchors if a is not None]
+    if not real and state is None:
+        return "anchor_genesis"
+    modes = []
+    for where, anchor in anchors:
+        if anchor is None:
+            # Configured/in-dir anchor absent. Genesis
+            # (seq 0, nothing completed) creates it;
+            # after completions absence is deletion
+            # evidence and refuses unless override.
+            if state is not None and \
+                    state.get("seq", 0) > 0:
+                if not allow_rollback:
+                    raise PublishRefused(
+                        f"publish journal {where}: anchor "
+                        f"missing after seq "
+                        f"{state.get('seq', 0)} completions "
+                        "(anchor deleted); refusing -- "
+                        "operator may pass "
+                        "allow_rollback=True")
+                modes.append(f"{where}_override")
+            else:
+                modes.append(f"{where}_genesis")
+            continue
+        if state is None:
+            if not allow_rollback:
+                raise PublishRefused(
+                    f"publish journal state missing but "
+                    f"{where} anchor present at seq "
+                    f"{anchor['seq']} (state deleted; "
+                    "allow_unbound alone does not launder "
+                    "this); refusing -- operator may pass "
+                    "allow_rollback=True or set "
+                    "GS_PUBLISH_JOURNAL_ALLOW_ROLLBACK=1")
+            modes.append(f"{where}_state_missing_override")
+            continue
+        if anchor["dir_id"] != state["dir_id"]:
+            if not allow_rollback:
+                raise PublishRefused(
+                    f"publish journal {where} anchor "
+                    "dir_id mismatch (transplanted state, "
+                    "anchor, or shared external anchor "
+                    "across directories); refusing -- "
+                    "operator may pass "
+                    "allow_rollback=True")
+            modes.append(f"{where}_dir_mismatch_override")
+            continue
+        if anchor["dir_binding"] != _dir_binding(
+                directory, dir_fd):
+            if not (allow_rollback or allow_unbound):
+                raise PublishRefused(
+                    f"publish journal {where} anchor "
+                    "dir_binding mismatch (directory "
+                    "moved/recreated); refusing -- "
+                    "operator may pass allow_unbound=True")
+            modes.append(
+                f"{where}_binding_mismatch_override")
+            # Fall through: a moved directory does not
+            # launder rollback/fork seq checks.
+        if anchor["seq"] > state.get("seq", 0):
+            if not allow_rollback:
+                raise PublishRefused(
+                    f"publish journal state rollback: "
+                    f"{where} anchor seq {anchor['seq']} "
+                    f"ahead of state seq "
+                    f"{state.get('seq', 0)} (state "
+                    "snapshot restored); refusing -- "
+                    "operator may pass "
+                    "allow_rollback=True or set "
+                    "GS_PUBLISH_JOURNAL_ALLOW_ROLLBACK=1")
+            modes.append(f"{where}_rollback_override")
+        elif anchor["seq"] == state.get("seq", 0) and \
+                anchor["head"] != state.get("head"):
+            if not allow_rollback:
+                raise PublishRefused(
+                    f"publish journal state fork: {where} "
+                    f"anchor head mismatch at seq "
+                    f"{anchor['seq']}; refusing -- "
+                    "operator may pass "
+                    "allow_rollback=True")
+            modes.append(f"{where}_fork_override")
+        elif anchor["seq"] < state.get("seq", 0):
+            modes.append(
+                f"{where}_heal_forward_fork_unverified"
+                f"[{anchor.get('anchor_auth')}]")
+        else:
+            modes.append(
+                f"{where}_anchored"
+                f"[{anchor.get('anchor_auth')}]")
+    ext = _external_anchor_path(anchor_path, directory)
+    if ext is None:
+        modes.append("in_dir_only")
+    return "+".join(modes)
+
+
+def _write_anchors(directory, state, derived_key,
+                   dir_fd, anchor_path=None):
+    body = {"schema": _ANCHOR_SCHEMA,
+            "dir_id": state["dir_id"],
+            "dir_binding": _dir_binding(
+                directory, dir_fd),
+            "seq": state.get("seq", 0),
+            "head": state.get(
+                "head", _genesis_head(state["dir_id"])),
+            "updated_at": int(time.time())}
+    doc = dict(body)
+    if derived_key is not None:
+        doc["key_id"] = _key_id(derived_key)
+        doc["mac"] = _anchor_mac(derived_key, body)
+    raw = (json.dumps(doc, indent=2, sort_keys=True,
+                      allow_nan=False) + "\n").encode()
+    tmp = f".journal-anchor-tmp-{secrets.token_hex(8)}"
+    _write_fsync_at(dir_fd, tmp, raw, 0o600)
+    _replace_at(dir_fd, tmp, ANCHOR_NAME)
+    os.fsync(dir_fd)
+    ext = _external_anchor_path(anchor_path, directory)
+    if ext is not None:
+        etmp = ext.parent / (
+            f".journal-anchor-tmp-{secrets.token_hex(8)}")
+        _write_fsync(etmp, raw, 0o600)
+        os.replace(etmp, ext)
+        _fsync_dir(ext.parent)
+    return "external_anchored" if ext is not None \
+        else "in_dir_only"
+
+
 def _load_state(directory, derived_key=None, dir_fd=None,
                 allow_unauthenticated=None,
                 allow_unbound=None):
@@ -431,9 +792,11 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             f"publish journal state unreadable: {exc}; "
             "refusing -- operator repair: remove "
             f"{STATE_NAME} and recover with "
-            "allow_unbound=True") from exc
+            "allow_unbound=True and "
+            "allow_rollback=True") from exc
     if type(doc) is not dict or doc.get("schema") not in (
-            _STATE_SCHEMA, _STATE_V1_SCHEMA) \
+            _STATE_SCHEMA, _STATE_V2_SCHEMA,
+            _STATE_V1_SCHEMA) \
             or type(doc.get("dir_id")) is not str \
             or not re.fullmatch(r"[0-9a-f]{32}",
                                 doc["dir_id"]) \
@@ -444,12 +807,42 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                 {"schema", "dir_id", "seen", "dir_binding"},
                 {"schema", "dir_id", "seen", "mac", "key_id"},
                 {"schema", "dir_id", "seen", "dir_binding",
-                 "mac", "key_id"}):
+                 "mac", "key_id"},
+                {"schema", "dir_id", "seen", "seq", "head"},
+                {"schema", "dir_id", "seen", "seq", "head",
+                 "dir_binding"},
+                {"schema", "dir_id", "seen", "seq", "head",
+                 "mac", "key_id"},
+                {"schema", "dir_id", "seen", "seq", "head",
+                 "dir_binding", "mac", "key_id"}):
         raise PublishRefused(
             "publish journal state schema junk; refusing "
             "-- operator repair: remove "
             f"{STATE_NAME} and recover with "
             "allow_unbound=True")
+    if doc["schema"] == _STATE_SCHEMA:
+        if set(doc) & {"seq", "head"} != {"seq", "head"} \
+                or type(doc["seq"]) is not int \
+                or isinstance(doc["seq"], bool) \
+                or doc["seq"] < 0 \
+                or type(doc["head"]) is not str \
+                or not _SHA_RE.fullmatch(doc["head"]):
+            raise PublishRefused(
+                "publish journal state seq/head junk; "
+                "refusing")
+    elif "seq" in doc or "head" in doc:
+        raise PublishRefused(
+            "publish journal state legacy seq junk; "
+            "refusing")
+    else:
+        doc["seq"] = 0
+        doc["head"] = _genesis_head(doc["dir_id"])
+    if doc["schema"] == _STATE_SCHEMA and \
+            doc["seq"] == 0 and \
+            doc["head"] != _genesis_head(doc["dir_id"]):
+        raise PublishRefused(
+            "publish journal state seq0 head junk; "
+            "refusing")
     for entry in doc["seen"]:
         if type(entry) is not dict or set(entry) != {
                 "txid_sha256", "at"} \
@@ -468,25 +861,24 @@ def _load_state(directory, derived_key=None, dir_fd=None,
     if allow_unbound is None:
         allow_unbound = os.environ.get(
             "GS_PUBLISH_JOURNAL_ALLOW_UNBOUND") == "1"
-    if "dir_binding" in doc:
-        if type(doc["dir_binding"]) is not str or not \
-                _SHA_RE.fullmatch(doc["dir_binding"]):
-            raise PublishRefused(
-                "publish journal state dir_binding junk; "
-                "refusing")
-        if doc["dir_binding"] != _dir_binding(
-                directory, dir_fd):
-            if not allow_unbound:
-                raise PublishRefused(
-                    "publish journal state transplanted "
-                    "(dir_binding mismatch); refusing -- "
-                    "operator may pass allow_unbound=True or set "
-                    "GS_PUBLISH_JOURNAL_ALLOW_UNBOUND=1")
-            doc["state_auth"] = "state-transplant-override"
-            return doc
+    if "dir_binding" in doc and (
+            type(doc["dir_binding"]) is not str or not
+            _SHA_RE.fullmatch(doc["dir_binding"])):
+        raise PublishRefused(
+            "publish journal state dir_binding junk; "
+            "refusing")
+    # MAC/downgrade verification BEFORE any transplant
+    # override: allow_unbound means "directory moved",
+    # never "seen/seq/head are attacker-controlled".
     if "mac" in doc:
         body = {k: doc[k] for k in doc
-                if k not in ("mac", "key_id")}
+                if k not in ("mac", "key_id",
+                              "state_auth")}
+        if doc["schema"] != _STATE_SCHEMA:
+            # Legacy writer MAC'd without seq/head;
+            # injected migration fields are not in body.
+            body.pop("seq", None)
+            body.pop("head", None)
         verified = derived_key is not None and \
             doc["key_id"] == _key_id(derived_key) and \
             type(doc["mac"]) is str and \
@@ -501,7 +893,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                     "key, or MAC mismatch); refusing -- "
                     "may pass allow_unauthenticated=True "
                     "or remove " + STATE_NAME +
-                    " and recover with allow_unbound=True")
+                    " and recover with allow_unbound=True "
+                    "and allow_rollback=True")
             doc["state_auth"] = \
                 "authenticated_unverified_override"
         else:
@@ -519,6 +912,16 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "unauthenticated_downgrade_override"
     else:
         doc["state_auth"] = "unauthenticated_no_key"
+    if "dir_binding" in doc and \
+            doc["dir_binding"] != _dir_binding(
+                directory, dir_fd):
+        if not allow_unbound:
+            raise PublishRefused(
+                "publish journal state transplanted "
+                "(dir_binding mismatch); refusing -- "
+                "operator may pass allow_unbound=True or set "
+                "GS_PUBLISH_JOURNAL_ALLOW_UNBOUND=1")
+        doc["state_auth"] += "+state-transplant-override"
     return doc
 
 
@@ -526,6 +929,9 @@ def _write_state(directory, state, derived_key, dir_fd):
     body = {"schema": _STATE_SCHEMA,
             "dir_id": state["dir_id"],
             "dir_binding": _dir_binding(directory, dir_fd),
+            "seq": state.get("seq", 0),
+            "head": state.get(
+                "head", _genesis_head(state["dir_id"])),
             "seen": state["seen"][-_SEEN_HARD_CAP:]}
     doc = dict(body)
     if derived_key is not None:
@@ -541,32 +947,73 @@ def _write_state(directory, state, derived_key, dir_fd):
 
 def _ensure_state(directory, derived_key, dir_fd,
                   allow_unauthenticated=None,
-                  allow_unbound=None):
+                  allow_unbound=None,
+                  allow_rollback=None, anchor_path=None):
     state = _load_state(directory, derived_key, dir_fd,
                         allow_unauthenticated,
                         allow_unbound)
+    anchors = _load_anchors(
+        directory, derived_key, dir_fd,
+        allow_unauthenticated, anchor_path)
+    mode = _check_anchor(
+        directory, state, anchors, allow_rollback,
+        allow_unbound, dir_fd, anchor_path)
     if state is None:
         state = {"schema": _STATE_SCHEMA,
                  "dir_id": secrets.token_hex(16),
-                 "seen": []}
+                 "seen": [], "seq": 0}
+        state["head"] = _genesis_head(state["dir_id"])
         _write_state(directory, state, derived_key, dir_fd)
         state["state_auth"] = "hmac-sha256" \
             if derived_key is not None else \
             "unauthenticated_no_key"
+    state["anchor_mode"] = mode
+    if "state-transplant-override" in \
+            state.get("state_auth", ""):
+        # Moved directory: rebind state so later
+        # publishes do not need a permanent env override.
+        _write_state(directory, state, derived_key,
+                     dir_fd)
+    if "heal_forward" in mode or "genesis" in mode:
+        # Safe heals only. Override modes are NOT
+        # consumed here: anchor lowering waits for
+        # completion (_record_seen), so a crash after
+        # an override publish still needs the override
+        # to recover.
+        _write_anchors(directory, state, derived_key,
+                       dir_fd, anchor_path)
     return state
 
 
 def _record_seen(directory, txid, derived_key, dir_fd,
                  allow_unauthenticated=None,
-                 allow_unbound=None):
-    """Record completion in the seen ledger (bounded).
-    Called BEFORE journal unlink so replay is caught."""
-    state = _ensure_state(directory, derived_key, dir_fd,
-                          allow_unauthenticated,
-                          allow_unbound)
+                 allow_unbound=None, seq=None,
+                 allow_rollback=None, anchor_path=None):
+    """Record completion in the seen ledger (bounded)
+    and advance the monotonic seq/head + anchor.
+    Called BEFORE journal unlink so replay is caught.
+    Returns (seen_pruned, anchor_mode)."""
+    state = _ensure_state(
+        directory, derived_key, dir_fd,
+        allow_unauthenticated, allow_unbound,
+        allow_rollback, anchor_path)
     digest = _txid_hash(txid)
-    if digest not in [e["txid_sha256"]
-                      for e in state["seen"]]:
+    already = digest in [e["txid_sha256"]
+                         for e in state["seen"]]
+    if not already:
+        if seq is not None and seq <= state.get("seq", 0):
+            raise PublishRefused(
+                f"publish journal sequence replay: "
+                f"journal seq {seq} <= state seq "
+                f"{state.get('seq', 0)} with unseen txid; "
+                "journal kept, refusing")
+        new_seq = seq if seq is not None else \
+            state.get("seq", 0) + 1
+        state["head"] = _next_head(
+            state.get("head",
+                      _genesis_head(state["dir_id"])),
+            txid, new_seq)
+        state["seq"] = new_seq
         state["seen"].append(
             {"txid_sha256": digest,
              "at": int(time.time())})
@@ -585,7 +1032,11 @@ def _record_seen(directory, txid, derived_key, dir_fd,
         pruned = len(state["seen"]) - _SEEN_HARD_CAP
         state["seen"] = state["seen"][-_SEEN_HARD_CAP:]
     _write_state(directory, state, derived_key, dir_fd)
-    return pruned
+    written = _write_anchors(
+        directory, state, derived_key, dir_fd,
+        anchor_path)
+    return pruned, state.get("anchor_mode", "") \
+        + "->" + written
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -642,7 +1093,9 @@ def _check_dir(directory) -> Path:
 
 def _check_name(name) -> str:
     if type(name) is not str or not _NAME_RE.fullmatch(name) \
-            or ".." in name or name == JOURNAL_NAME \
+            or ".." in name or name in (
+                JOURNAL_NAME, STATE_NAME, ANCHOR_NAME,
+                LOCK_NAME) \
             or name != name.strip() or name.endswith(".") \
             or len(name.encode("utf-8")) > 200:
         raise PublishRefused(f"publish file name junk: {name!r}")
@@ -657,7 +1110,9 @@ def _load_journal(directory: Path, key=None,
                   allow_unauthenticated=None,
                   allow_unbound=None, _lock_fd=None,
                   _derived=None, _skip_auth=False,
-                  allow_stale=None, _now=None) -> dict | None:
+                  allow_stale=None, _now=None,
+                  allow_rollback=None,
+                  anchor_path=None) -> dict | None:
     """Parsed+validated+authenticated journal, None when
     absent. Junk/foreign journal refuses by name (never
     guessed away). Authenticated journal requires the
@@ -704,17 +1159,23 @@ def _load_journal(directory: Path, key=None,
     legacy = type(doc) is dict and \
         doc.get("schema") == _LEGACY_SCHEMA
     fresh_schema = type(doc) is dict and \
+        doc.get("schema") in (_SCHEMA, _V4_SCHEMA)
+    seq_schema = type(doc) is dict and \
         doc.get("schema") == _SCHEMA
     bound_schema = type(doc) is dict and \
-        doc.get("schema") in (_SCHEMA, _V3_SCHEMA)
+        doc.get("schema") in (
+            _SCHEMA, _V4_SCHEMA, _V3_SCHEMA)
     if type(doc) is not dict or set(doc) != (
             {"schema", "txid", "files"} if legacy else
+            {"schema", "txid", "seq", "issued_at",
+             "expires_at", "files", "auth"}
+            if seq_schema else
             {"schema", "txid", "issued_at", "expires_at",
              "files", "auth"} if fresh_schema else
             {"schema", "txid", "files", "auth"}) \
             or doc.get("schema") not in (
-                _SCHEMA, _V3_SCHEMA, _V2_SCHEMA,
-                _LEGACY_SCHEMA) \
+                _SCHEMA, _V4_SCHEMA, _V3_SCHEMA,
+                _V2_SCHEMA, _LEGACY_SCHEMA) \
             or type(doc.get("txid")) is not str \
             or not _TXID_RE.fullmatch(doc["txid"]) \
             or type(doc.get("files")) is not list \
@@ -723,6 +1184,12 @@ def _load_journal(directory: Path, key=None,
             "publish journal schema junk; recovery owed, "
             "refusing")
     txid = doc["txid"]
+    if seq_schema and (type(doc["seq"]) is not int
+            or isinstance(doc["seq"], bool)
+            or doc["seq"] < 1):
+        raise PublishRefused(
+            "publish journal seq junk; recovery owed, "
+            "refusing")
     if fresh_schema and (
             type(doc["issued_at"]) is not int
             or isinstance(doc["issued_at"], bool)
@@ -859,14 +1326,40 @@ def _load_journal(directory: Path, key=None,
         state = _load_state(
             directory, available, _lock_fd,
             allow_unauthenticated, allow_unbound)
+        anchors = _load_anchors(
+            directory, available, _lock_fd,
+            allow_unauthenticated, anchor_path)
+        doc["_anchor_mode"] = _check_anchor(
+            directory, state, anchors, allow_rollback,
+            allow_unbound, _lock_fd, anchor_path)
+        doc["_state_seq"] = state.get("seq", 0) \
+            if state else None
         dir_id = state["dir_id"] if state else None
     doc["_dir_id"] = dir_id
     doc["_state_auth"] = state["state_auth"] \
         if state else None
+    if seq_schema and state is not None and \
+            doc["seq"] > state.get("seq", 0) + 1:
+        raise PublishRefused(
+            f"publish journal sequence gap: journal "
+            f"seq {doc['seq']} > state seq "
+            f"{state.get('seq', 0)} + 1 (intermediate "
+            "completions missing/rolled back); journal "
+            "kept, refusing before any swap")
+    if seq_schema and state is not None and \
+            doc["seq"] <= state.get("seq", 0) and \
+            _txid_hash(txid) not in [
+                e["txid_sha256"] for e in state["seen"]]:
+        raise PublishRefused(
+            f"publish journal sequence replay: journal "
+            f"seq {doc['seq']} <= state seq "
+            f"{state.get('seq', 0)} with unseen txid; "
+            "journal kept, refusing before any swap")
     doc["_seen"] = bool(state) and _txid_hash(txid) in [
         e["txid_sha256"] for e in state["seen"]] \
         if state else False
     if _skip_auth:
+        doc["_anchor_mode"] = "unchecked_reader_skip"
         doc["auth_mode"] = mode
         doc["freshness_mode"] = "fresh" \
             if fresh_schema else "unfresh-legacy"
@@ -895,6 +1388,8 @@ def _load_journal(directory: Path, key=None,
         if fresh_schema:
             body["issued_at"] = doc["issued_at"]
             body["expires_at"] = doc["expires_at"]
+        if seq_schema:
+            body["seq"] = doc["seq"]
         if not hmac.compare_digest(
                 auth["mac"], _journal_mac(available, body)):
             raise PublishRefused(
@@ -990,7 +1485,9 @@ def _load_journal(directory: Path, key=None,
 def journal_blocks(directory, names=None, key=None,
                    allow_unauthenticated=None,
                    allow_unbound=None,
-                   allow_stale=None) -> str | None:
+                   allow_stale=None,
+                   allow_rollback=None,
+                   anchor_path=None) -> str | None:
     """Reader guard: refusal naming recovery owed when a
     journal covers any of `names` (all files when None),
     else None. Read-only; junk journal also blocks."""
@@ -1006,6 +1503,21 @@ def journal_blocks(directory, names=None, key=None,
     except PublishRefused as exc:
         return str(exc)
     if doc is None:
+        # Readers must not proceed on rolled-back state
+        # just because no journal is present.
+        try:
+            derived = _journal_key(key)[0]
+            st = _load_state(
+                directory, derived, None,
+                allow_unauthenticated, allow_unbound)
+            anchors = _load_anchors(
+                directory, derived, None,
+                allow_unauthenticated, anchor_path)
+            _check_anchor(
+                directory, st, anchors, allow_rollback,
+                allow_unbound, None, anchor_path)
+        except PublishRefused as exc:
+            return str(exc)
         return None
     covered = [e["name"] for e in doc["files"]]
     if names is not None:
@@ -1013,10 +1525,11 @@ def journal_blocks(directory, names=None, key=None,
         if not covered:
             return None
     try:
-        doc = _load_journal(directory, key,
-                            allow_unauthenticated,
-                            allow_unbound,
-                            allow_stale=allow_stale)
+        doc = _load_journal(
+            directory, key, allow_unauthenticated,
+            allow_unbound, allow_stale=allow_stale,
+            allow_rollback=allow_rollback,
+            anchor_path=anchor_path)
     except PublishRefused as exc:
         return str(exc)
     if doc is None:
@@ -1024,7 +1537,8 @@ def journal_blocks(directory, names=None, key=None,
     return ("publish journal present (auth="
             + doc["auth_mode"] + ", freshness="
             + doc["freshness_mode"] + ", state="
-            + str(doc.get("_state_auth")) + ") for "
+            + str(doc.get("_state_auth")) + ", anchor="
+            + str(doc.get("_anchor_mode")) + ") for "
             + ", ".join(covered)
             + "; crash recovery owed before reading "
             "(recover_publish), refusing half-published "
@@ -1135,18 +1649,21 @@ def _release_lock(fds) -> None:
 def _cleanup(directory: Path, doc: dict,
              derived_key=None, dir_fd=None,
              allow_unauthenticated=None,
-             allow_unbound=None) -> int:
+             allow_unbound=None, allow_rollback=None,
+             anchor_path=None):
     # Seen-ledger first: a crash after this point leaves
     # journal+seen with all targets new, which recovery
     # rolls forward as a no-op; a journal copied back
     # later is refused as replay.
-    pruned = 0
+    pruned, anchor_mode = 0, "unanchored_no_dir_fd"
     if dir_fd is not None:
         try:
-            pruned = _record_seen(
+            pruned, anchor_mode = _record_seen(
                 directory, doc["txid"], derived_key,
                 dir_fd, allow_unauthenticated,
-                allow_unbound)
+                allow_unbound, seq=doc.get("seq"),
+                allow_rollback=allow_rollback,
+                anchor_path=anchor_path)
         except OSError as exc:
             raise PublishRefused(
                 f"publish cleanup: seen-ledger write "
@@ -1183,7 +1700,7 @@ def _cleanup(directory: Path, doc: dict,
             f"publish cleanup: journal deleted but dir "
             f"fsync failed ({exc}); state is post-swap, "
             "durability unproven") from exc
-    return pruned
+    return pruned, anchor_mode
 
 
 def _recheck(directory: Path, entry, state,
@@ -1239,7 +1756,9 @@ def recover_publish(directory, _lock_held=False,
                     key=None,
                     allow_unauthenticated=None,
                     allow_unbound=None,
-                    allow_stale=None) -> dict:
+                    allow_stale=None,
+                    allow_rollback=None,
+                    anchor_path=None) -> dict:
     """Recover a crashed publish deterministically.
 
     Returns {action: none|orphans_cleaned|rolled_back|
@@ -1258,7 +1777,9 @@ def recover_publish(directory, _lock_held=False,
             return _recover_locked(
                 directory, key, allow_unauthenticated,
                 allow_unbound, _lock_fds=_fds,
-                allow_stale=allow_stale)
+                allow_stale=allow_stale,
+                allow_rollback=allow_rollback,
+                anchor_path=anchor_path)
         finally:
             os.close(fd)
     _fds = _acquire_lock(directory)
@@ -1266,7 +1787,9 @@ def recover_publish(directory, _lock_held=False,
         return _recover_locked(
             directory, key, allow_unauthenticated,
             allow_unbound, _lock_fds=_fds,
-            allow_stale=allow_stale)
+            allow_stale=allow_stale,
+            allow_rollback=allow_rollback,
+            anchor_path=anchor_path)
     finally:
         _release_lock(_fds)
 
@@ -1274,21 +1797,53 @@ def recover_publish(directory, _lock_held=False,
 def _recover_locked(directory: Path, key=None,
                     allow_unauthenticated=None,
                     allow_unbound=None, _lock_fds=None,
-                    _derived=None, allow_stale=None) -> dict:
+                    _derived=None, allow_stale=None,
+                    allow_rollback=None,
+                    anchor_path=None) -> dict:
     dir_fd = _lock_fds[0] if _lock_fds else None
     derived = _derived if _derived is not None \
         else _journal_key(key)[0]
     doc = _load_journal(
         directory, key, allow_unauthenticated,
         allow_unbound, dir_fd,
-        _derived=derived, allow_stale=allow_stale)
+        _derived=derived, allow_stale=allow_stale,
+        allow_rollback=allow_rollback,
+        anchor_path=anchor_path)
     if doc is None:
+        # No journal: still surface state rollback /
+        # state deletion against the anchor.
+        _st = _load_state(
+            directory, derived, dir_fd,
+            allow_unauthenticated, allow_unbound)
+        _anchors = _load_anchors(
+            directory, derived, dir_fd,
+            allow_unauthenticated, anchor_path)
+        _amode = _check_anchor(
+            directory, _st, _anchors, allow_rollback,
+            allow_unbound, dir_fd, anchor_path)
+        if dir_fd is not None and (
+                "override" in _amode
+                or (_st is not None
+                    and "genesis" in _amode)
+                or "heal_forward" in _amode):
+            # Operator-authorized rollback / crash-window
+            # heal: re-anchor to current state (creating
+            # fresh state when it was deleted under
+            # override) so the override is one-shot.
+            _st = _ensure_state(
+                directory, derived, dir_fd,
+                allow_unauthenticated, allow_unbound,
+                allow_rollback, anchor_path)
+            _write_anchors(
+                directory, _st, derived, dir_fd,
+                anchor_path)
         orphans = []
         _orphan_re = re.compile(
             r"(?:\.journal-(?:stage|backup)-[0-9a-f]{16}-"
             r"[A-Za-z0-9][A-Za-z0-9_.+\- ]*"
             r"|\.journal-tmp-[0-9a-f]{16}"
-            r"|\.journal-state-tmp-[0-9a-f]{16})")
+            r"|\.journal-state-tmp-[0-9a-f]{16}"
+            r"|\.journal-anchor-tmp-[0-9a-f]{16})")
         names = sorted(os.listdir(dir_fd)) \
             if dir_fd is not None else \
             sorted(c.name for c in directory.iterdir())
@@ -1311,11 +1866,13 @@ def _recover_locked(directory: Path, key=None,
                     "files": orphans,
                     "auth_mode": "no_journal",
                     "freshness_mode": "no_journal",
-                    "journal_age_s": None}
+                    "journal_age_s": None,
+                    "anchor_mode": _amode}
         return {"action": "none", "files": [],
                 "auth_mode": "no_journal",
                 "freshness_mode": "no_journal",
-                "journal_age_s": None}
+                "journal_age_s": None,
+                "anchor_mode": _amode}
 
     entries = doc["files"]
     _expected = doc["auth"].get("dir_binding") \
@@ -1323,7 +1880,8 @@ def _recover_locked(directory: Path, key=None,
     if "override" in doc["auth_mode"]:
         _expected = None  # operator-authorized mismatch
     _expected_dir_id = doc.get("_dir_id") \
-        if doc.get("schema") == _SCHEMA else None
+        if doc.get("schema") in (_SCHEMA, _V4_SCHEMA) \
+        else None
     # Classify every target before touching anything.
     states = []
     for entry in entries:
@@ -1366,9 +1924,10 @@ def _recover_locked(directory: Path, key=None,
         # (rollback done) is a byte-harmless no-op
         # completion. Mixed states are replay.
         if all(st == "new" for st in states):
-            pruned = _cleanup(
+            pruned, anchor_mode = _cleanup(
                 directory, doc, derived, dir_fd,
-                allow_unauthenticated, allow_unbound)
+                allow_unauthenticated, allow_unbound,
+                allow_rollback, anchor_path)
             return {"action": "rolled_forward",
                     "files": [e["name"] for e in entries],
                     "auth_mode": doc["auth_mode"],
@@ -1376,11 +1935,13 @@ def _recover_locked(directory: Path, key=None,
                     "journal_age_s": doc["journal_age_s"],
                     "state_auth": doc.get("_state_auth"),
                     "seen_pruned": pruned,
+                    "anchor_mode": anchor_mode,
                     "seen_noop": True}
         if all(st == "old" for st in states):
-            pruned = _cleanup(
+            pruned, anchor_mode = _cleanup(
                 directory, doc, derived, dir_fd,
-                allow_unauthenticated, allow_unbound)
+                allow_unauthenticated, allow_unbound,
+                allow_rollback, anchor_path)
             return {"action": "rolled_back",
                     "files": [e["name"] for e in entries],
                     "auth_mode": doc["auth_mode"],
@@ -1388,6 +1949,7 @@ def _recover_locked(directory: Path, key=None,
                     "journal_age_s": doc["journal_age_s"],
                     "state_auth": doc.get("_state_auth"),
                     "seen_pruned": pruned,
+                    "anchor_mode": anchor_mode,
                     "seen_noop": True}
         raise PublishRefused(
             "publish journal replay: txid already in "
@@ -1437,16 +1999,18 @@ def _recover_locked(directory: Path, key=None,
             _fsync_dir(directory)
         _assert_dir_identity(directory, _lock_fds, _expected,
                              _expected_dir_id)
-        pruned = _cleanup(
+        pruned, anchor_mode = _cleanup(
             directory, doc, derived, dir_fd,
-            allow_unauthenticated, allow_unbound)
+            allow_unauthenticated, allow_unbound,
+            allow_rollback, anchor_path)
         return {"action": "rolled_forward",
                 "files": [e["name"] for e in entries],
                 "auth_mode": doc["auth_mode"],
                 "freshness_mode": doc["freshness_mode"],
                 "journal_age_s": doc["journal_age_s"],
                 "state_auth": doc.get("_state_auth"),
-                "seen_pruned": pruned}
+                "seen_pruned": pruned,
+                "anchor_mode": anchor_mode}
     # Roll back: backups verified by sha before any swap.
     for entry, state in zip(entries, states):
         if state == "old":
@@ -1490,21 +2054,29 @@ def _recover_locked(directory: Path, key=None,
         os.fsync(dir_fd)
     else:
         _fsync_dir(directory)
-    pruned = _cleanup(
+    pruned, anchor_mode = _cleanup(
         directory, doc, derived, dir_fd,
-        allow_unauthenticated, allow_unbound)
+        allow_unauthenticated, allow_unbound,
+        allow_rollback, anchor_path)
     return {"action": "rolled_back",
             "files": [e["name"] for e in entries],
             "auth_mode": doc["auth_mode"],
             "freshness_mode": doc["freshness_mode"],
             "journal_age_s": doc["journal_age_s"],
             "state_auth": doc.get("_state_auth"),
-            "seen_pruned": pruned}
+            "seen_pruned": pruned,
+                "anchor_mode": anchor_mode}
+
+
+class _Txid(str):
+    """txid string carrying anchor_mode naming."""
 
 
 def publish_files(directory, writes, *,
                   _crash_hook=None, key=None,
-                  allow_unauthenticated=None):
+                  allow_unauthenticated=None,
+                  allow_rollback=None, anchor_path=None,
+                  allow_unbound=None):
     """Journaled publish of [(name, bytes), ...] in order
     (commit marker last). Returns the txid.
 
@@ -1558,7 +2130,10 @@ def publish_files(directory, writes, *,
         # the seen ledger (migration creates it here).
         state = _ensure_state(
             directory, journal_key, dir_fd,
-            allow_unauthenticated)
+            allow_unauthenticated,
+            allow_unbound=allow_unbound,
+            allow_rollback=allow_rollback,
+            anchor_path=anchor_path)
         seen_hashes = [e["txid_sha256"]
                        for e in state["seen"]]
         while _txid_hash(txid) in seen_hashes:
@@ -1591,6 +2166,7 @@ def publish_files(directory, writes, *,
                 "old_sha256": old_sha, "mode": mode})
         binding = _dir_binding(directory, dir_fd,
                                state["dir_id"])
+        seq = state.get("seq", 0) + 1
         issued_at = int(time.time())
         expires_at = issued_at + _FRESH_TTL_S
         nonce = secrets.token_hex(16)
@@ -1600,6 +2176,7 @@ def publish_files(directory, writes, *,
                     "dir_binding": binding,
                     "nonce": nonce}
             body = {"schema": _SCHEMA, "txid": txid,
+                    "seq": seq,
                     "issued_at": issued_at,
                     "expires_at": expires_at,
                     "files": entries, "auth": auth}
@@ -1610,6 +2187,7 @@ def publish_files(directory, writes, *,
                     "dir_binding": binding,
                     "nonce": nonce}
         doc = {"schema": _SCHEMA, "txid": txid,
+               "seq": seq,
                "issued_at": issued_at,
                "expires_at": expires_at,
                "files": entries, "auth": auth}
@@ -1670,8 +2248,12 @@ def publish_files(directory, writes, *,
         _assert_dir_identity(directory, _lock_fd, binding,
                              state["dir_id"])
         _swapped = True
-        _cleanup(directory, doc, journal_key, dir_fd,
-                 allow_unauthenticated)
+        _pruned, _amode = _cleanup(
+            directory, doc, journal_key, dir_fd,
+            allow_unauthenticated,
+            allow_unbound=allow_unbound,
+            allow_rollback=allow_rollback,
+            anchor_path=anchor_path)
     except SimulatedCrash:
         raise
     except PublishRefused:
@@ -1688,7 +2270,9 @@ def publish_files(directory, writes, *,
             result = _recover_locked(
                 directory, _derived=journal_key,
                 allow_unauthenticated=journal_key is None,
-                _lock_fds=_lock_fd)
+                _lock_fds=_lock_fd,
+                allow_rollback=allow_rollback,
+                anchor_path=anchor_path)
         except PublishRefused as rb_exc:
             raise PublishRefused(
                 f"publish failed ({exc}) and rollback "
@@ -1699,4 +2283,7 @@ def publish_files(directory, writes, *,
             f"{exc}") from exc
     finally:
         _release_lock(_lock_fd)
-    return txid
+    out = _Txid(txid)
+    out.anchor_mode = _amode
+    out.seq = seq
+    return out
