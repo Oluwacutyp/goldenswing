@@ -150,7 +150,12 @@ def publish_context_maps(out_path, all_maps) -> dict:
                 "publish_head": getattr(
                     _txid, "head", None),
                 "recover_state_auth":
-                    _rec.get("state_auth")},
+                    _rec.get("state_auth"),
+                "publish_name_hashes": getattr(
+                    _txid, "name_hashes", None),
+                "publish_postbind_name_hash":
+                    _journal._sha(
+                        _trace_path.name.encode("utf-8"))},
                 "context-post", _journal.anchor_bind(
                     "context-post-bind", _cbind,
                     _trace["publish_anchor_pre"]),
@@ -175,7 +180,8 @@ def publish_context_maps(out_path, all_maps) -> dict:
         load_context_maps(
             out_path, anchor_info=_reread_info,
             require_current=False,
-            max_seq_lag=False)
+            max_seq_lag=False,
+            require_external_anchor=False)
     except (ValueError, OSError) as exc:
         # Restore the prior map: a failed re-read must
         # not leave the bad publish in place.
@@ -563,7 +569,8 @@ def _validate_context_maps(all_maps) -> None:
 
 def load_context_maps(path, anchor_info=None,
                       require_current=None,
-                      max_seq_lag=None) -> dict:
+                      max_seq_lag=None,
+                      require_external_anchor=None) -> dict:
     with _journal.reader_lock(
             path.parent if isinstance(path, (str, Path))
             else '.') as _held:
@@ -585,13 +592,15 @@ def load_context_maps(path, anchor_info=None,
             raise ValueError(f"context map {_pref}")
         _blocked = _journal.journal_blocks(
             path.parent, names=[path.name],
-            allow_rollback=False, allow_unbound=False) \
+            allow_rollback=False, allow_unbound=False,
+            allow_unauthenticated=False) \
             if path.parent.is_dir() else None
         if _blocked is not None:
             raise ValueError(f"context map {_blocked}")
-        _status = _journal.anchor_status(
-            path.parent, allow_rollback=False,
-            allow_unbound=False) \
+        _status = _journal.anchor_status_at(
+            _held, path.parent, allow_rollback=False,
+            allow_unbound=False,
+            allow_unauthenticated=False) \
             if path.parent.is_dir() else None
         if _status is not None:
             if _status.get("blocked"):
@@ -683,10 +692,10 @@ def load_context_maps(path, anchor_info=None,
                 f"context anchor trace aliased: "
                 f"{_trace_path}")
         try:
+            _trace_bytes = _journal.reader_read(
+                _held, _trace_path.name)
             _trace = json.loads(
-                _journal.reader_read(
-                    _held, _trace_path.name
-                ).decode("utf-8"),
+                _trace_bytes.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
                 parse_constant=_no_constant)
         except (ValueError, UnicodeDecodeError,
@@ -766,6 +775,21 @@ def load_context_maps(path, anchor_info=None,
                      "recover_seq", "recover_head",
                      "publish_seq", "publish_head",
                      "recover_state_auth",
+                     "anchor_auth"},
+                    {"recover_anchor_mode",
+                     "publish_anchor_mode", "alarms",
+                     "recover_seq", "recover_head",
+                     "publish_seq", "publish_head",
+                     "recover_state_auth",
+                     "publish_name_hashes",
+                     "publish_postbind_name_hash"},
+                    {"recover_anchor_mode",
+                     "publish_anchor_mode", "alarms",
+                     "recover_seq", "recover_head",
+                     "publish_seq", "publish_head",
+                     "recover_state_auth",
+                     "publish_name_hashes",
+                     "publish_postbind_name_hash",
                      "anchor_auth"}) or \
                 type(_post.get("alarms")) is not list or \
                 not all(type(a) is str
@@ -813,9 +837,13 @@ def load_context_maps(path, anchor_info=None,
                 {"seq": None, "head": None},
                 keyed=_keyed,
                 authenticated=_keyed and not
-                _auth_alarms_all,
+                _auth_alarms_all and
+                (_status or {}).get("state_auth")
+                == "hmac-sha256",
                 require_current=_pol[0],
                 max_seq_lag=_pol[1],
+                require_external_anchor=
+                require_external_anchor,
                 _stale_source=_pol[3])
         _journal.surface_auth_alarms(
             _seq_alarms, where="context-trace-seq")
@@ -847,6 +875,11 @@ def load_context_maps(path, anchor_info=None,
         if _srecheck is not None:
             raise ValueError(
                 f"context map {_srecheck}")
+        _sand = _journal.reader_verify_unchanged(
+            _held, [(path.name, _map_bytes),
+                    (_trace_path.name, _trace_bytes)])
+        if _sand is not None:
+            raise ValueError(f"context map {_sand}")
         if type(anchor_info) is dict:
             anchor_info.update({
                 "anchor_auth_alarms": sorted(set(

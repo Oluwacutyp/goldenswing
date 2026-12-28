@@ -325,7 +325,12 @@ def _stamp_bundle(out_dir, anchor_info=None) -> str | None:
                 "publish_head": getattr(
                     _txid, "head", None),
                 "recover_state_auth":
-                    _rec.get("state_auth")},
+                    _rec.get("state_auth"),
+                "publish_name_hashes": getattr(
+                    _txid, "name_hashes", None),
+                "publish_postbind_name_hash":
+                    _journal._sha(
+                        "row_basis.json".encode("utf-8"))},
                 "vertical-post", _journal.anchor_bind(
                     "vertical-post-bind", _mbind,
                     _side.get("publish_anchor_pre")),
@@ -358,7 +363,8 @@ def _stamp_bundle(out_dir, anchor_info=None) -> str | None:
 def _validate_stamped_bundle(out_dir,
                              anchor_info=None,
                              require_current=None,
-                             max_seq_lag=None) -> str | None:
+                             max_seq_lag=None,
+                             require_external_anchor=None) -> str | None:
     with _journal.reader_lock(out_dir) as _held:
         if not _held:
             return ("stamped bundle reader lock "
@@ -386,12 +392,14 @@ def _validate_stamped_bundle(out_dir,
             return f"stamped bundle dir aliased: {out_dir}"
         _blocked = _journal.journal_blocks(
             out_dir, allow_rollback=False,
-            allow_unbound=False)
+            allow_unbound=False,
+            allow_unauthenticated=False)
         if _blocked is not None:
             return f"stamped bundle {_blocked}"
-        _status = _journal.anchor_status(
-            out_dir, allow_rollback=False,
-            allow_unbound=False)
+        _status = _journal.anchor_status_at(
+            _held, out_dir, allow_rollback=False,
+            allow_unbound=False,
+            allow_unauthenticated=False)
         if _status.get("blocked"):
             return ("stamped bundle anchor blocked: "
                     + str(_status["blocked"]))
@@ -411,10 +419,13 @@ def _validate_stamped_bundle(out_dir,
             raise ValueError(
                 f"non-finite JSON constant {name}")
 
+        _sandwich_pairs = []
+
         def _load(name):
+            _raw_b = _journal.reader_read(_held, name)
+            _sandwich_pairs.append((name, _raw_b))
             return _json.loads(
-                _journal.reader_read(
-                    _held, name).decode("utf-8"),
+                _raw_b.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
                 parse_constant=_no_constant)
 
@@ -499,6 +510,21 @@ def _validate_stamped_bundle(out_dir,
                  "recover_seq", "recover_head",
                  "publish_seq", "publish_head",
                  "recover_state_auth",
+                 "anchor_auth"},
+                {"recover_anchor_mode",
+                 "publish_anchor_mode", "alarms",
+                 "recover_seq", "recover_head",
+                 "publish_seq", "publish_head",
+                 "recover_state_auth",
+                 "publish_name_hashes",
+                 "publish_postbind_name_hash"},
+                {"recover_anchor_mode",
+                 "publish_anchor_mode", "alarms",
+                 "recover_seq", "recover_head",
+                 "publish_seq", "publish_head",
+                 "recover_state_auth",
+                 "publish_name_hashes",
+                 "publish_postbind_name_hash",
                  "anchor_auth"}) or \
                 type(_post.get("alarms")) is not list or \
                 not all(type(a) is str
@@ -594,6 +620,7 @@ def _validate_stamped_bundle(out_dir,
                 return f"stamped bundle file aliased: {name}"
             try:
                 _raw = _journal.reader_read(_held, name)
+                _sandwich_pairs.append((name, _raw))
             except (_journal.PublishRefused,
                     OSError) as exc:
                 return (f"stamped bundle pinned read "
@@ -646,9 +673,13 @@ def _validate_stamped_bundle(out_dir,
             _journal.anchor_record_seq_check(
                 _pre, _post, _status, keyed=_keyed,
                 authenticated=_keyed and not
-                _auth_alarms_all,
+                _auth_alarms_all and
+                (_status or {}).get("state_auth")
+                == "hmac-sha256",
                 require_current=_pol[0],
                 max_seq_lag=_pol[1],
+                require_external_anchor=
+                require_external_anchor,
                 _stale_source=_pol[3])
         _journal.surface_auth_alarms(
             _seq_alarms, where="bundle-sidecar-seq")
@@ -672,6 +703,10 @@ def _validate_stamped_bundle(out_dir,
             _held, _status, out_dir)
         if _srecheck is not None:
             return f"stamped bundle {_srecheck}"
+        _sand = _journal.reader_verify_unchanged(
+            _held, _sandwich_pairs)
+        if _sand is not None:
+            return f"stamped bundle {_sand}"
         if type(anchor_info) is dict:
             anchor_info.update({
                 "anchor_auth_alarms": sorted(set(
@@ -857,7 +892,8 @@ def main(argv: list[str] | None = None) -> int:
     refusal = _validate_stamped_bundle(
         out_dir, anchor_info=_ainfo,
         require_current=False,
-        max_seq_lag=False)
+        max_seq_lag=False,
+        require_external_anchor=False)
     if refusal is not None:
         print(f"stamped bundle invalid: {refusal}",
               file=sys.stderr)

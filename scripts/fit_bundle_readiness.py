@@ -231,7 +231,16 @@ def readiness(*, export=None, manifest=None, identity=None,
             # replayed verdict refuses, not alarms.
             _gate_mod.validate_gate_basis_sidecar(
                 Path(gate_verdict), anchor_info=_ainfo,
-                require_current=True)
+                require_current=True,
+                require_external_anchor=True)
+            import hashlib as _hl
+            if _ainfo.get("verdict_sha256") != \
+                    _hl.sha256(
+                        _verdict_bytes).hexdigest():
+                raise ValueError(
+                    "gate verdict decided doc is not "
+                    "the validated pair (sha mismatch); "
+                    "refusing")
             if Path(gate_verdict).read_bytes() != \
                     _verdict_bytes:
                 raise ValueError(
@@ -241,13 +250,22 @@ def readiness(*, export=None, manifest=None, identity=None,
             _mode = str(_ainfo.get(
                 "current_anchor_mode") or "")
             if _ainfo.get("reader_lock_alarms") or \
+                    _ainfo.get("current_alarms") or \
+                    _ainfo.get("state_auth") != \
+                    "hmac-sha256" or \
+                    _ainfo.get("restore_scope") != \
+                    "operator_configured_external" or \
                     any(t in _mode for t in (
                         "optout", "genesis",
                         "migration_unverified",
                         "in_dir_only", "unavailable")):
                 raise ValueError(
                     "gate verdict anchor honesty "
-                    f"mode={_mode!r} reader_lock="
+                    f"mode={_mode!r} restore_scope="
+                    f"{_ainfo.get('restore_scope')} "
+                    f"stream_lag="
+                    f"{_ainfo.get('stream_seq_lag')} "
+                    "reader_lock="
                     f"{_ainfo.get('reader_lock_alarms')} "
                     "lag="
                     f"{_ainfo.get('seq_lag')} policy="

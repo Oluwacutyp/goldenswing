@@ -772,7 +772,12 @@ def _write_verdict_with_basis(out: Path, verdict,
                 "publish_head": getattr(
                     _txid, "head", None),
                 "recover_state_auth":
-                    _rec.get("state_auth")},
+                    _rec.get("state_auth"),
+                "publish_name_hashes": getattr(
+                    _txid, "name_hashes", None),
+                "publish_postbind_name_hash":
+                    _journal._sha(
+                        sidecar.name.encode("utf-8"))},
                 "gate-post", _journal.anchor_bind(
                     "gate-post-bind", _vsha,
                     _side_doc["publish_anchor_pre"]),
@@ -799,7 +804,8 @@ def _write_verdict_with_basis(out: Path, verdict,
 def validate_gate_basis_sidecar(out: Path,
                                anchor_info=None,
                                require_current=None,
-                               max_seq_lag=None) -> dict:
+                               max_seq_lag=None,
+                               require_external_anchor=None) -> dict:
     with _journal.reader_lock(out.parent) as _held:
         if not _held:
             raise ValueError(
@@ -819,13 +825,15 @@ def validate_gate_basis_sidecar(out: Path,
         sidecar = _basis_sidecar_path(out)
         _blocked = _journal.journal_blocks(
             out.parent, names=[out.name, sidecar.name],
-            allow_rollback=False, allow_unbound=False) \
+            allow_rollback=False, allow_unbound=False,
+            allow_unauthenticated=False) \
             if out.parent.is_dir() else None
         if _blocked is not None:
             raise ValueError(f"gate verdict/basis {_blocked}")
-        _status = _journal.anchor_status(
-            out.parent, allow_rollback=False,
-            allow_unbound=False) \
+        _status = _journal.anchor_status_at(
+            _held, out.parent, allow_rollback=False,
+            allow_unbound=False,
+            allow_unauthenticated=False) \
             if out.parent.is_dir() else None
         if _status is not None:
             if _status.get("blocked"):
@@ -945,6 +953,25 @@ def validate_gate_basis_sidecar(out: Path,
                              "publish_seq",
                              "publish_head",
                              "recover_state_auth",
+                             "anchor_auth"},
+                            {"recover_anchor_mode",
+                             "publish_anchor_mode",
+                             "alarms", "recover_seq",
+                             "recover_head",
+                             "publish_seq",
+                             "publish_head",
+                             "recover_state_auth",
+                             "publish_name_hashes",
+                             "publish_postbind_name_hash"},
+                            {"recover_anchor_mode",
+                             "publish_anchor_mode",
+                             "alarms", "recover_seq",
+                             "recover_head",
+                             "publish_seq",
+                             "publish_head",
+                             "recover_state_auth",
+                             "publish_name_hashes",
+                             "publish_postbind_name_hash",
                              "anchor_auth"}) or \
                         type(_rec_doc.get("alarms")) is not list or \
                         not all(type(a) is str for a in
@@ -1029,9 +1056,13 @@ def validate_gate_basis_sidecar(out: Path,
                 {"seq": None, "head": None},
                 keyed=_keyed,
                 authenticated=_keyed and not
-                _auth_alarms_all,
+                _auth_alarms_all and
+                (_status or {}).get("state_auth")
+                == "hmac-sha256",
                 require_current=_pol[0],
                 max_seq_lag=_pol[1],
+                require_external_anchor=
+                require_external_anchor,
                 _stale_source=_pol[3])
         _journal.surface_auth_alarms(
             _seq_alarms, where="gate-sidecar-seq")
@@ -1066,6 +1097,15 @@ def validate_gate_basis_sidecar(out: Path,
         if _srecheck is not None:
             raise ValueError(
                 f"gate verdict/basis {_srecheck}")
+        _sand = _journal.reader_verify_unchanged(
+            _held, [(out.name, verdict_bytes),
+                    (sidecar.name, sidecar_bytes)])
+        if _sand is not None:
+            raise ValueError(
+                f"gate verdict/basis {_sand}")
+        if type(anchor_info) is dict:
+            anchor_info["verdict_sha256"] = \
+                _journal._sha(verdict_bytes)
         doc["publish_anchor_pre"] = _pre
         doc["publish_anchor_post"] = _post
         if type(anchor_info) is dict:
@@ -1396,7 +1436,8 @@ def main(argv: list[str] | None = None) -> int:
         validate_gate_basis_sidecar(
             args.out, anchor_info=_ainfo,
             require_current=False,
-            max_seq_lag=False)
+            max_seq_lag=False,
+            require_external_anchor=False)
         if _ainfo.get("anchor_seq_alarms") or \
                 _ainfo.get("anchor_auth_alarms"):
             print("anchor validation alarms: "

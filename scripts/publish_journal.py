@@ -488,6 +488,27 @@ def _txid_hash(txid: str) -> str:
         _STATE_DOMAIN + txid.encode()).hexdigest()
 
 
+def name_hashes(names):
+    """Sorted sha256 of plain publish names (stream
+    identity for scoped freshness; names themselves
+    are not stored in the seen ledger). Junk refuses."""
+    if type(names) is not list or not names or \
+            len(names) > 512 or any(
+            type(n) is not str or not n or "/" in n
+            or "\\" in n or "\x00" in n
+            for n in names):
+        raise PublishRefused("publish names junk")
+    return sorted({_sha(n.encode("utf-8"))
+                   for n in names})
+
+
+def _valid_name_hashes(val):
+    return type(val) is list and 0 < len(val) <= 512 \
+        and val == sorted(set(val)) and all(
+        type(x) is str and _SHA_RE.fullmatch(x)
+        for x in val)
+
+
 def _state_mac(key, body) -> str:
     canon = json.dumps(body, sort_keys=True,
                        separators=(",", ":"),
@@ -1269,14 +1290,17 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "publish journal state legacy marker junk; "
             "refusing")
     for entry in doc["seen"]:
-        if type(entry) is not dict or set(entry) != {
-                "txid_sha256", "at"} \
+        if type(entry) is not dict or set(entry) not in (
+                {"txid_sha256", "at"},
+                {"txid_sha256", "at", "name_hashes"}) \
                 or type(entry["txid_sha256"]) is not str \
                 or not _SHA_RE.fullmatch(
                     entry["txid_sha256"]) \
                 or type(entry["at"]) is not int \
                 or isinstance(entry["at"], bool) \
-                or entry["at"] < 0:
+                or entry["at"] < 0 or (
+                "name_hashes" in entry and not
+                _valid_name_hashes(entry["name_hashes"])):
             raise PublishRefused(
                 "publish journal state seen junk; refusing")
     if allow_unauthenticated is None:
@@ -1422,7 +1446,8 @@ def _ensure_state(directory, derived_key, dir_fd,
 def _record_seen(directory, txid, derived_key, dir_fd,
                  allow_unauthenticated=None,
                  allow_unbound=None, seq=None,
-                 allow_rollback=None, anchor_path=None):
+                 allow_rollback=None, anchor_path=None,
+                 names=None):
     """Record completion in the seen ledger (bounded)
     and advance the monotonic seq/head + anchor.
     Called BEFORE journal unlink so replay is caught.
@@ -1450,9 +1475,11 @@ def _record_seen(directory, txid, derived_key, dir_fd,
                       _genesis_head(state["dir_id"])),
             txid, new_seq)
         state["seq"] = new_seq
-        state["seen"].append(
-            {"txid_sha256": digest,
-             "at": int(time.time())})
+        _entry = {"txid_sha256": digest,
+                  "at": int(time.time())}
+        if names is not None:
+            _entry["name_hashes"] = name_hashes(names)
+        state["seen"].append(_entry)
     # Retain at least the journal TTL: cap prunes only
     # expired entries; hard cap bounds file size.
     now = int(time.time())
@@ -2079,89 +2106,158 @@ def surface_recover(result, where="recover",
     return alarms
 
 
+def _restore_scope(mode):
+    """Whole-restore protection scope from mode segments:
+    only a clean operator-configured external anchor
+    catches dir+parent restore. Shared/group-writable
+    parent, writable anchor, heal-forward, override,
+    unauthenticated, genesis/migration, default
+    sibling, in-dir/opt-out all downgrade named --
+    substring presence never dresses weak scope."""
+    if type(mode) is not str or not mode:
+        return "unknown_unverified"
+    if "genesis_unverified" in mode or \
+            "migration_unverified" in mode:
+        return "unverified_genesis_or_migration"
+    weak = ("shared_parent", "shared_ancestor",
+            "group_writable", "writable_by_others",
+            "heal_forward", "override",
+            "unauthenticated", "fork_unverified",
+            "allow_rollback_env_armed")
+    if "external_configured" in mode:
+        if any(w in mode for w in weak) or \
+                "external_anchored" not in mode:
+            return ("configured_external_weak_"
+                    "unprotected")
+        return "operator_configured_external"
+    if "external_default_sibling" in mode:
+        return "default_sibling_parent_restore_unprotected"
+    if "external_optout" in mode or \
+            "in_dir_only" in mode:
+        return "in_dir_only_restore_unprotected"
+    if "unavailable" in mode:
+        return "external_unavailable_unprotected"
+    return "unknown_unverified"
+
+
+def _status_doc(mode, alarms, blocked, st,
+                seq_default=None, scope=None):
+    seen = (st or {}).get("seen", [])
+    doc = {"anchor_mode": mode, "alarms": alarms,
+           "blocked": blocked,
+           "seq": (st or {}).get("seq", 0) if st
+           else seq_default,
+           "head": (st or {}).get("head"),
+           "state_auth": (st or {}).get("state_auth"),
+           "seen_txids": [e["txid_sha256"] for e in seen],
+           "seen_name_hashes": [
+               e.get("name_hashes") for e in seen],
+           "restore_scope": scope or _restore_scope(mode)}
+    doc["status_generation"] = _sha(json.dumps(
+        {k: doc[k] for k in (
+            "anchor_mode", "blocked", "seq", "head",
+            "state_auth", "seen_txids",
+            "seen_name_hashes", "restore_scope")},
+        sort_keys=True, separators=(",", ":"),
+        allow_nan=False).encode("utf-8"))
+    return doc
+
+
 def anchor_status(directory, key=None,
                   allow_unauthenticated=None,
                   allow_unbound=None,
                   allow_rollback=None,
-                  anchor_path=None) -> dict:
+                  anchor_path=None,
+                  _dir_fd=None) -> dict:
     """Read-only anchor check for readers: returns
     {anchor_mode, alarms, blocked, seq, head,
-    state_auth}. seq/head are the current monotonic
-    state (0/None at genesis, named by the mode);
-    sidecar records bind them so a byte-identical
-    replay can be told from the current publish.
-    Creates nothing; a present journal or rollback
-    refusal is blocked naming recovery owed, never
-    silently clean."""
+    state_auth, seen_txids, seen_name_hashes,
+    restore_scope, status_generation}. With _dir_fd
+    (reader_lock pinned inode) journal/state/in-dir
+    anchor read dir_fd-relative, so a path rename+
+    replace cannot substitute another directory's
+    status (ABA); the external anchor remains
+    path-based and dir_id-bound. Creates nothing."""
     _st = None
     try:
         directory = _check_dir(directory)
-        doc = _load_journal(directory, _skip_auth=True)
-        if doc is not None:
-            blocked = journal_blocks(
-                directory, key=key,
-                allow_unauthenticated=allow_unauthenticated,
-                allow_unbound=allow_unbound,
-                allow_rollback=allow_rollback,
-                anchor_path=anchor_path)
+        if _dir_fd is not None:
+            _journal_present = _exists_at(
+                _dir_fd, JOURNAL_NAME)
+        else:
+            _journal_present = _load_journal(
+                directory, _skip_auth=True) is not None
+        if _journal_present:
+            if _dir_fd is not None:
+                blocked = ("publish journal present in "
+                           "pinned directory; recovery "
+                           "owed before reading")
+            else:
+                blocked = journal_blocks(
+                    directory, key=key,
+                    allow_unauthenticated=
+                    allow_unauthenticated,
+                    allow_unbound=allow_unbound,
+                    allow_rollback=allow_rollback,
+                    anchor_path=anchor_path)
             try:
                 _st = _load_state(
                     directory, _journal_key(key)[0],
-                    None, allow_unauthenticated,
+                    _dir_fd, allow_unauthenticated,
                     allow_unbound)
             except PublishRefused:
                 _st = None
-            return {"anchor_mode": None,
-                    "alarms": ["journal_present"],
-                    "blocked": blocked or
-                    "publish journal present; recovery owed",
-                    "seq": (_st or {}).get("seq", 0)
-                    if _st else None,
-                    "head": (_st or {}).get("head"),
-                    "state_auth": (_st or {}).get(
-                        "state_auth"),
-                    "seen_txids": [e["txid_sha256"]
-                                   for e in
-                                   (_st or {}).get(
-                                       "seen", [])]}
+            return _status_doc(
+                None, ["journal_present"],
+                blocked or
+                "publish journal present; recovery owed",
+                _st)
         derived = _journal_key(key)[0]
-        st = _load_state(directory, derived, None,
+        st = _load_state(directory, derived, _dir_fd,
                          allow_unauthenticated,
                          allow_unbound)
         _st = st
         anchors = _load_anchors(
-            directory, derived, None,
+            directory, derived, _dir_fd,
             allow_unauthenticated, anchor_path)
         mode = _check_anchor(
             directory, st, anchors, allow_rollback,
-            allow_unbound, None, anchor_path)
+            allow_unbound, _dir_fd, anchor_path)
     except PublishRefused as exc:
-        return {"anchor_mode": None,
-                "alarms": ["anchor_refused"],
-                "blocked": str(exc),
-                "seq": (_st or {}).get("seq", 0)
-                if _st else None,
-                "head": (_st or {}).get("head"),
-                "state_auth": (_st or {}).get(
-                    "state_auth"),
-                "seen_txids": [e["txid_sha256"]
-                               for e in (_st or {}).get(
-                                   "seen", [])]}
+        return _status_doc(
+            None, ["anchor_refused"], str(exc), _st)
     except OSError as exc:
-        return {"anchor_mode": None,
-                "alarms": ["anchor_unreadable"],
-                "blocked": f"anchor status unreadable: "
-                           f"{exc}",
-                "seq": None, "head": None,
-                "state_auth": None, "seen_txids": []}
-    return {"anchor_mode": mode,
-            "alarms": anchor_alarms(mode),
-            "blocked": None,
-            "seq": (st or {}).get("seq", 0),
-            "head": (st or {}).get("head"),
-            "state_auth": (st or {}).get("state_auth"),
-            "seen_txids": [e["txid_sha256"] for e in
-                           (st or {}).get("seen", [])]}
+        return _status_doc(
+            None, ["anchor_unreadable"],
+            f"anchor status unreadable: {exc}", None)
+    _scope = _restore_scope(mode)
+    if _scope == "operator_configured_external":
+        _ext, _src = _resolve_external_anchor(
+            anchor_path, directory)
+        if _ext is not None and Path(_ext).parent == \
+                Path(directory).parent:
+            # Configured but sibling: parent restore
+            # takes it, same weakness as default.
+            _scope = ("configured_sibling_parent_"
+                      "restore_unprotected")
+    return _status_doc(mode, anchor_alarms(mode),
+                       None, st, seq_default=0,
+                       scope=_scope)
+
+
+def anchor_status_at(held, directory, **kw):
+    """anchor_status pinned to a held reader_lock inode.
+    Junk/unheld refuses by name (blocked doc), never
+    falls back to a path read."""
+    if type(held) is not _ReaderLock or \
+            getattr(held, "_dir_fd", None) is None:
+        return _status_doc(
+            None, ["reader_lock_missing"],
+            "anchor status without held reader lock; "
+            "refusing path read", None)
+    return anchor_status(directory, _dir_fd=held._dir_fd,
+                         **kw)
+
 
 # --- sidecar anchor-record authentication ---
 # Pre/post records bound into gate/vertical sidecars (and
@@ -2461,6 +2557,7 @@ def anchor_record_seq_check(pre, post, status,
                             authenticated=False,
                             require_current=None,
                             max_seq_lag=None,
+                            require_external_anchor=None,
                             _stale_source=None):
     """Seq/head replay check for a sealed pre/post pair
     against current anchor_status. Returns (alarms,
@@ -2504,9 +2601,50 @@ def anchor_record_seq_check(pre, post, status,
             if type(status) is dict else None,
             "state_auth": (status or {}).get(
                 "state_auth")
-            if type(status) is dict else None}
+            if type(status) is dict else None,
+            "stream_seq_lag": None,
+            "lag_basis": "directory_global",
+            "restore_scope": (status or {}).get(
+                "restore_scope") or _restore_scope(
+                (status or {}).get("anchor_mode"))
+            if type(status) is dict else
+            "unknown_unverified",
+            "require_external_anchor": None,
+            "current_alarms": list(
+                (status or {}).get("alarms") or [])
+            if type(status) is dict else []}
     if _pref is not None:
         return alarms, _pref, info
+    _ext_env = os.environ.get(
+        "GS_PUBLISH_JOURNAL_REQUIRE_EXTERNAL_ANCHOR")
+    if require_external_anchor is not None and \
+            type(require_external_anchor) is not bool:
+        return alarms, (
+            "require_external_anchor junk (exact "
+            "bool/None only); refusing"), info
+    if require_external_anchor is None:
+        if _ext_env is None or _ext_env == "0":
+            _require_ext = False
+        elif _ext_env == "1":
+            _require_ext = True
+        else:
+            return alarms, (
+                "GS_PUBLISH_JOURNAL_REQUIRE_EXTERNAL_"
+                "ANCHOR junk (0/1 only); refusing "
+                "fail-closed"), info
+    else:
+        _require_ext = require_external_anchor
+    info["require_external_anchor"] = _require_ext
+    if _require_ext and info["restore_scope"] != \
+            "operator_configured_external":
+        return alarms, (
+            "anchor restore scope "
+            f"{info['restore_scope']} under "
+            "require_external_anchor (whole-directory "
+            "+parent restore would read current; "
+            "operator-configured external anchor "
+            "outside the restored tree owed); "
+            "refusing"), info
     _armed = bool(_require) or _max_lag is not None
     if type(status) is not dict:
         return alarms, "anchor status junk; refusing", info
@@ -2667,10 +2805,71 @@ def anchor_record_seq_check(pre, post, status,
             "anchor_head_ancestry_unverified")
         info["anchor_head_ancestry"] = "unverified"
     info["seq_lag"] = cur_seq - (pub_seq + 1)
+    # Stream-scoped lag: intervening publishes that
+    # touched none of this record's names do not stale
+    # it (shared directory); overlapping republishes
+    # do. Postbind (seq pub+1, sidecar-only) excluded,
+    # matching directory lag. Legacy record/ledger
+    # without name hashes: directory-global basis,
+    # named, never dressed stream-current.
+    _rec_names = post.get("publish_name_hashes") \
+        if type(post) is dict else None
+    if _rec_names is not None and not \
+            _valid_name_hashes(_rec_names):
+        return alarms, (
+            "anchor publish_name_hashes junk; "
+            "refusing"), info
+    _seen_names = status.get("seen_name_hashes")
+    if _rec_names is not None and \
+            type(_seen_names) is list and \
+            len(_seen_names) > delta:
+        _at_pub = _seen_names[-(delta + 1)]
+        if _valid_name_hashes(_at_pub) and \
+                _at_pub != _rec_names:
+            return alarms, (
+                "anchor publish_name_hashes do not "
+                "match seen ledger entry at publish "
+                "seq (forged stream identity); "
+                "refusing"), info
+    _stream_lag = None
+    if _rec_names is not None and \
+            type(_seen_names) is list and \
+            len(_seen_names) >= delta:
+        _intervening = _seen_names[-delta:]
+        if all(_valid_name_hashes(x)
+               for x in _intervening):
+            _rec_set = set(_rec_names)
+            # Exclude postbind only on exact singleton
+            # match with the sealed postbind name hash
+            # (sidecar/trace-only); any other overlap
+            # at pub+1 counts, never laundered.
+            _pb = post.get(
+                "publish_postbind_name_hash")
+            if _pb is not None and not (
+                    type(_pb) is str
+                    and _SHA_RE.fullmatch(_pb)
+                    and _pb in _rec_set):
+                return alarms, (
+                    "anchor publish_postbind_name_"
+                    "hash junk; refusing"), info
+            if _intervening and _pb is not None and \
+                    _intervening[0] == [_pb]:
+                _intervening = _intervening[1:]
+            _stream_lag = sum(
+                1 for x in _intervening
+                if _rec_set & set(x))
+    if _stream_lag is not None:
+        info["stream_seq_lag"] = _stream_lag
+        info["lag_basis"] = "stream_names"
+        _eff_lag = _stream_lag
+    else:
+        info["lag_basis"] = \
+            "directory_global_legacy_names"
+        _eff_lag = info["seq_lag"]
     if _armed and info.get(
             "anchor_head_ancestry") == "unverified":
         info["anchor_seq_status"] = (
-            "current" if info["seq_lag"] == 0
+            "current" if _eff_lag == 0
             else "stale_seq") + suffix
         return alarms, (
             "anchor head ancestry unverified under "
@@ -2678,25 +2877,26 @@ def anchor_record_seq_check(pre, post, status,
             "ledger cannot chain publish head to "
             "current head; pruned/forked ledger); "
             "refusing -- republish"), info
-    if cur_seq == pub_seq + 1:
+    if _eff_lag == 0:
         info["anchor_seq_status"] = "current" + suffix
         return alarms, None, info
     alarms.append("anchor_record_stale_seq")
     info["anchor_seq_status"] = "stale_seq" + suffix
     if _require or (_max_lag is not None
-                    and info["seq_lag"] > _max_lag):
+                    and _eff_lag > _max_lag):
         return alarms, (
             f"anchor record stale seq (publish seq "
             f"{pub_seq}, current seq {cur_seq}, "
-            f"seq_lag {info['seq_lag']}; superseded-"
-            "or-replayed) under "
+            f"seq_lag {info['seq_lag']}, "
+            f"stream_seq_lag {info['stream_seq_lag']}, "
+            f"lag_basis {info['lag_basis']}; "
+            "superseded-or-replayed) under "
             f"{_policy} policy; refusing -- "
-            "republish in a dedicated directory "
-            "(lag is directory-global: any "
-            "intervening publish counts) or pass "
+            "republish the same stream or pass "
             "require_current=False explicitly for "
             "a historical read"), info
     return alarms, None, info
+
 
 class _ReaderLock:
     """Held reader lock: truthy, carries mode/alarms
@@ -3032,26 +3232,57 @@ def reader_lock(directory):
 
 
 def reader_status_recheck(held, status, directory):
-    """Refusal if re-read anchor_status differs from
-    the status the seq check trusted (seq/head/seen/
-    mode/blocked). Status reads are path-based while
-    artifact bytes are dir_fd-pinned; an ABA directory
-    swap during the first status read is caught when
-    the name is back to the locked inode at recheck
-    and the re-read disagrees. A swap sustained across
-    both reads is caught by reader_lock_recheck."""
+    """Refusal if pinned re-read anchor_status differs
+    from the status the seq check trusted (generation
+    covers seq/head/seen/name-hashes/mode/blocked/
+    scope). Re-read is dir_fd-pinned to the locked
+    inode, so a path ABA swap cannot substitute the
+    other directory's status for either read; a raw
+    writer mutating state in the pinned inode between
+    reads changes generation and refuses."""
     if type(status) is not dict:
-        return None
-    again = anchor_status(
-        directory, allow_rollback=False,
+        return "anchor status junk; refusing"
+    again = anchor_status_at(
+        held, directory, allow_rollback=False,
         allow_unbound=False)
     keys = ("seq", "head", "seen_txids",
-            "anchor_mode", "blocked", "state_auth")
+            "seen_name_hashes", "anchor_mode",
+            "blocked", "state_auth", "restore_scope",
+            "status_generation")
     if any(again.get(k) != status.get(k)
            for k in keys):
         return ("anchor status changed during read "
-                "(directory swap or concurrent "
-                "publish); refusing")
+                "(pinned generation drift: raw writer "
+                "or concurrent publish); refusing")
+    return None
+
+
+def reader_verify_unchanged(held, pairs):
+    """Sandwich re-read: [(name, raw)] re-read pinned
+    and byte-compared after status recheck. A raw
+    writer (no flock) mutating artifact/sidecar
+    between first read and validation end refuses
+    instead of validating a vanished mix. Mutation
+    restored byte-identical before re-read is the
+    same bytes -- indistinguishable, named residual.
+    Returns refusal string or None."""
+    if type(pairs) is not list or not pairs:
+        return "reader_verify_unchanged pairs junk"
+    for item in pairs:
+        if type(item) is not tuple or len(item) != 2:
+            return "reader_verify_unchanged pair junk"
+        name, raw = item
+        if type(raw) is not bytes:
+            return "reader_verify_unchanged raw junk"
+        try:
+            again = reader_read(held, name)
+        except (PublishRefused, OSError) as exc:
+            return (f"reader sandwich re-read refused "
+                    f"{name}: {exc}")
+        if again != raw:
+            return (f"reader sandwich {name} changed "
+                    "during validation (raw writer, "
+                    "no flock); refusing vanished mix")
     return None
 
 
@@ -3175,7 +3406,8 @@ def _cleanup(directory: Path, doc: dict,
                 dir_fd, allow_unauthenticated,
                 allow_unbound, seq=doc.get("seq"),
                 allow_rollback=allow_rollback,
-                anchor_path=anchor_path)
+                anchor_path=anchor_path,
+                names=[e["name"] for e in doc["files"]])
             # Preserve pre-completion naming that the
             # ensure-state heal would otherwise erase
             # (migration/heal/genesis modes).
@@ -3836,6 +4068,8 @@ def publish_files(directory, writes, *,
     finally:
         _release_lock(_lock_fd)
     out = _Txid(txid)
+    out.name_hashes = name_hashes(
+        [name for name, _raw in prepared])
     out.anchor_mode = _amode
     out.seq = _cseq if _cseq is not None else seq
     out.head = _chead
