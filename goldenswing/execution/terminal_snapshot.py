@@ -717,7 +717,23 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "spacetime_ready", "absolute_ready",
                       "ultimate_ready", "supreme_ready",
                       "transcendent_ready", "beyond_ready",
-                      "meta_ready", "hyper_ready", "ultra_ready"}
+                      "meta_ready", "hyper_ready", "ultra_ready",
+                      "singularity_live", "ascension_ready",
+                      "apotheosis_complete", "omega_ready",
+                      "zenith_live", "apex_ready",
+                      "pinnacle_live", "summit_ready",
+                      "nirvana_live", "enlightened_ready",
+                      "awakened_live", "celestial_ready",
+                      "divine_live", "godmode_ready",
+                      "omnipotent_live", "omniscient_ready",
+                      "singularity_ready", "ascension_live",
+                      "apotheosis_live", "omega_live",
+                      "zenith_ready", "apex_live",
+                      "pinnacle_ready", "summit_live",
+                      "nirvana_ready", "enlightened_live",
+                      "awakened_ready", "celestial_live",
+                      "divine_ready", "godmode_live",
+                      "omnipotent_ready", "omniscient_live"}
 
 
 def _claimed_key(key) -> bool:
@@ -818,7 +834,14 @@ def _claimed_truthy(item) -> bool:
                       "ultimate live", "supreme live",
                       "transcendent live", "beyond live",
                       "meta live", "hyper live", "ultra live",
-                      "reality ready"):
+                      "reality ready", "singularity live",
+                      "ascension ready", "apotheosis complete",
+                      "omega ready", "zenith live", "apex ready",
+                      "pinnacle live", "summit ready",
+                      "nirvana live", "enlightened ready",
+                      "awakened live", "celestial ready",
+                      "divine live", "godmode ready",
+                      "omnipotent live", "omniscient ready"):
             return True
         compact = item.strip().replace("\ufe0f", "").replace(" ", "")
         if compact and all(ch in "✓✔✅🟢🟩👍💚👌🆗💯🚀"
