@@ -430,6 +430,14 @@ def test_state_downgrade_launder_replay_refused(tmp_path):
              "append_witness_domain_at_seq":
                  state[
                      "append_witness_domain_at_seq"],
+             "append_receipt_seen":
+                 state["append_receipt_seen"],
+             "append_receipt_at_seq":
+                 state["append_receipt_at_seq"],
+             "legacy_prefix_bound_entries":
+                 state["legacy_prefix_bound_entries"],
+             "legacy_prefix_bound_hash":
+                 state["legacy_prefix_bound_hash"],
              "seen": []}
     path.write_text(json.dumps(state))
     (tmp_path / journal.JOURNAL_NAME).write_bytes(

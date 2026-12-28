@@ -32,8 +32,8 @@ def test_schema6_anchor4_stamp_fields(tmp_path):
     journal.publish_files(d, [("a.json", b"v1")])
     st = json.loads((d / journal.STATE_NAME).read_text())
     an = json.loads((d / journal.ANCHOR_NAME).read_text())
-    assert st["schema"] == "publish-journal-state/10"
-    assert an["schema"] == "publish-journal-anchor/8"
+    assert st["schema"] == "publish-journal-state/11"
+    assert an["schema"] == "publish-journal-anchor/9"
     for k in ("ancestor_placement_at_seq",
               "ancestor_placement_loc_hash",
               "ancestor_placement_weakened_at_seq",
@@ -51,7 +51,11 @@ def test_schema6_anchor4_stamp_fields(tmp_path):
               "append_witness_checkpoint_entries",
               "append_witness_checkpoint_tail",
               "append_witness_domain",
-              "append_witness_domain_at_seq"):
+              "append_witness_domain_at_seq",
+                  "append_receipt_seen",
+                  "append_receipt_at_seq",
+                  "legacy_prefix_bound_entries",
+                  "legacy_prefix_bound_hash"):
         assert k in st, k
     for k in ("ancestor_placement_at_seq",
               "bloom_repair_receipt_hashes",
@@ -67,7 +71,11 @@ def test_schema6_anchor4_stamp_fields(tmp_path):
               "append_witness_checkpoint_entries",
               "append_witness_checkpoint_tail",
               "append_witness_domain",
-              "append_witness_domain_at_seq"):
+              "append_witness_domain_at_seq",
+                  "append_receipt_seen",
+                  "append_receipt_at_seq",
+                  "legacy_prefix_bound_entries",
+                  "legacy_prefix_bound_hash"):
         assert k in an, k
     status = journal.anchor_status(d)
     assert status["ancestor_placement_at_seq"] is None
@@ -107,7 +115,11 @@ def test_legacy_migration_never_retroactive(
               "append_witness_checkpoint_entries",
               "append_witness_checkpoint_tail",
               "append_witness_domain",
-              "append_witness_domain_at_seq")),
+              "append_witness_domain_at_seq",
+              "append_receipt_seen",
+              "append_receipt_at_seq",
+              "legacy_prefix_bound_entries",
+              "legacy_prefix_bound_hash")),
             (journal.ANCHOR_NAME,
              "publish-journal-anchor/3",
              ("ancestor_placement_at_seq",
@@ -127,7 +139,11 @@ def test_legacy_migration_never_retroactive(
               "append_witness_checkpoint_entries",
               "append_witness_checkpoint_tail",
               "append_witness_domain",
-              "append_witness_domain_at_seq"))):
+              "append_witness_domain_at_seq",
+              "append_receipt_seen",
+              "append_receipt_at_seq",
+              "legacy_prefix_bound_entries",
+              "legacy_prefix_bound_hash"))):
         doc = json.loads((d / name).read_text())
         doc["schema"] = schema
         for k in drop:
@@ -135,7 +151,7 @@ def test_legacy_migration_never_retroactive(
         (d / name).write_text(json.dumps(doc))
     journal.publish_files(d, [("a.json", b"v3")])
     st = json.loads((d / journal.STATE_NAME).read_text())
-    assert st["schema"] == "publish-journal-state/10"
+    assert st["schema"] == "publish-journal-state/11"
     assert st["ancestor_placement_at_seq"] is None
     assert st["ancestor_placement_weakened_at_seq"] \
         is not None

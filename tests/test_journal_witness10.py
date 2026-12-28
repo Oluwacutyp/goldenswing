@@ -57,11 +57,11 @@ def test_checkpoint_truncation_blocks_not_heals(
         "not_closed")
     doc = json.loads(
         (d / journal.STATE_NAME).read_text())
-    assert doc["schema"] == "publish-journal-state/10"
+    assert doc["schema"] == "publish-journal-state/11"
     anch = json.loads(
         (d / journal.ANCHOR_NAME).read_text())
     assert anch["schema"] == \
-        "publish-journal-anchor/8"
+        "publish-journal-anchor/9"
     # Truncate below checkpoint: blocked, no heal.
     lines = log.read_bytes().split(b"\n")
     log.write_bytes(b"\n".join(lines[:1]) + b"\n")
@@ -150,7 +150,8 @@ def test_pre7_require_append_refuses(
     journal.publish_files(d, [("a.json", b"v3")])
     st = journal.anchor_status(d)
     st = dict(st, pre7_pruned_tombstone_keys=
-              "underivable_named")
+              "underivable_named",
+              pre7_rotation_due=True)
     monkeypatch.setenv(REQUIRE_ENV, "1")
     pre = {"anchor_seq": 1, "anchor_head": "a" * 64}
     post = {"publish_seq": tx2.seq,
@@ -265,6 +266,10 @@ def test_breaker_anchor7_upgrade_and_fresh_log(
                   "append_witness_checkpoint_tail",
                   "append_witness_domain",
                   "append_witness_domain_at_seq",
+                  "append_receipt_seen",
+                  "append_receipt_at_seq",
+                  "legacy_prefix_bound_entries",
+                  "legacy_prefix_bound_hash",
                   "mac", "key_id"):
             doc.pop(k, None)
         doc["mac"] = journal._anchor_mac(derived, doc)

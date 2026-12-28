@@ -369,7 +369,8 @@ needed), and a lying pinned server remain named,
 not closed. Shared log: MACs verified for own-dir
 entries, chain hash binds other dirs (different
 keys may share).
-Witness10: state/10 + anchor/8 required append
+Witness11: state/11 + anchor/9 sticky receipt/
+legacy markers; witness10: state/10 + anchor/8 required append
 checkpoint (lag-one whole-log entries+tail hash)
 and domain; append entry/2 binds dir loc hash +
 domain (old writer refuses /2). Truncating the log
@@ -386,6 +387,29 @@ consumes it (attestation not proof). Pre-/7
 underivable keys refuse require_append earning
 until rotation. Identical-copy/post-final windows
 named in status/generation/seq-check info.
+Witness11: opt-in append receipt mirror
+(GS_PUBLISH_JOURNAL_APPEND_RECEIPT_PATH, second
+location outside publish parent, MAC'd whole-log
+entries+tail+seq/head): coordinated restore+
+truncate must also restore the receipt or blocks;
+REQUIRE_APPEND_RECEIPT=1 gate consumes current-
+keyed receipt post its seq stamp (geometry-earned
+domain naming only, attestation not proof).
+Whole-log checkpoint -- after a
+successful append, state+anchors are rewritten
+with checkpoint = whole log incl. the new entry,
+so removing the final entry blocks instead of
+behind-healing (crash between append and rewrite
+leaves the lag checkpoint, healed next write,
+named). Append entry/3 binds the legacy /1 prefix
+(count+hash of /1 lines before it); rewriting or
+truncating that prefix blocks thereafter (reset
+against a /1-only log before any /3 remains
+migration-stamped, named). Coordinated restore of
+state+anchors+log to a checkpoint, attestation
+without an independent failure domain, pre-/7
+until rotation, and identical/same-tick/post-final
+windows remain named, not closed.
 Reader final
 recheck pins directory identity (create/unlink/
 rename inside the pinned dir during validation
@@ -432,7 +456,8 @@ _SCHEMA = "publish-journal/5"
 _V4_SCHEMA = "publish-journal/4"
 _V3_SCHEMA = "publish-journal/3"
 _V2_SCHEMA = "publish-journal/2"
-_STATE_SCHEMA = "publish-journal-state/10"
+_STATE_SCHEMA = "publish-journal-state/11"
+_STATE_V10_SCHEMA = "publish-journal-state/10"
 _STATE_V9_SCHEMA = "publish-journal-state/9"
 _STATE_V8_SCHEMA = "publish-journal-state/8"
 _STATE_V7_SCHEMA = "publish-journal-state/7"
@@ -441,7 +466,8 @@ _STATE_V5_SCHEMA = "publish-journal-state/5"
 _STATE_V4_SCHEMA = "publish-journal-state/4"
 _STATE_V3_SCHEMA = "publish-journal-state/3"
 _STATE_V2_SCHEMA = "publish-journal-state/2"
-_ANCHOR_SCHEMA = "publish-journal-anchor/8"
+_ANCHOR_SCHEMA = "publish-journal-anchor/9"
+_ANCHOR_V8_SCHEMA = "publish-journal-anchor/8"
 _ANCHOR_V7_SCHEMA = "publish-journal-anchor/7"
 _ANCHOR_V6_SCHEMA = "publish-journal-anchor/6"
 _ANCHOR_V5_SCHEMA = "publish-journal-anchor/5"
@@ -1027,12 +1053,25 @@ def _witness_home_shared(directory, wdir):
                and _under(wdir, h) for h in homes)
 
 
+_APPEND_RECEIPT_ENV = (
+    "GS_PUBLISH_JOURNAL_APPEND_RECEIPT_PATH")
+_REQUIRE_APPEND_RECEIPT_ENV = (
+    "GS_PUBLISH_JOURNAL_REQUIRE_APPEND_RECEIPT")
+_RECEIPT_SCHEMA = "publish-journal-append-receipt/1"
+_RECEIPT_VALUES = (
+    "unconfigured_named_owed",
+    "configured_current_keyed",
+    "configured_current_unauthenticated_named",
+    "configured_behind_heal_owed",
+    "configured_migration_unverified",
+    "configured_blocked")
 _APPEND_WITNESS_ENV = (
     "GS_PUBLISH_JOURNAL_APPEND_WITNESS_PATH")
 _REQUIRE_APPEND_ENV = (
     "GS_PUBLISH_JOURNAL_REQUIRE_APPEND_WITNESS")
 _APPEND_DOMAIN = b"gs-publish-append-witness/1\x00"
 _APPEND_SCHEMA = "publish-journal-append-witness/2"
+_APPEND_V3_SCHEMA = "publish-journal-append-witness/3"
 _APPEND_V1_SCHEMA = "publish-journal-append-witness/1"
 _REQUIRE_APPEND_DOMAIN_ENV = (
     "GS_PUBLISH_JOURNAL_REQUIRE_APPEND_DOMAIN")
@@ -1157,15 +1196,36 @@ def _parse_append_entries(raw, derived_key,
                  "repair_count", "repair_head",
                  "prev", "at", "auth"}
         _keys2 = _keys | {"dir_loc_hash", "domain"}
+        _keys3 = _keys2 | {"legacy_prefix_entries",
+                           "legacy_prefix_hash"}
         if type(doc) is not dict or set(doc) not in (
                 _keys, _keys | {"mac", "key_id"},
-                _keys2, _keys2 | {"mac", "key_id"}) \
+                _keys2, _keys2 | {"mac", "key_id"},
+                _keys3, _keys3 | {"mac", "key_id"}) \
                 or doc.get("schema") not in (
-                    _APPEND_SCHEMA,
+                    _APPEND_SCHEMA, _APPEND_V3_SCHEMA,
                     _APPEND_V1_SCHEMA) \
-                or (doc.get("schema") ==
-                    _APPEND_SCHEMA) != (
+                or (doc.get("schema") in (
+                    _APPEND_SCHEMA,
+                    _APPEND_V3_SCHEMA)) != (
                     "dir_loc_hash" in doc) \
+                or (doc.get("schema") ==
+                    _APPEND_V3_SCHEMA) != (
+                    "legacy_prefix_entries" in doc) \
+                or ("legacy_prefix_entries" in doc
+                    and (type(doc.get(
+                        "legacy_prefix_entries"))
+                        is not int
+                        or isinstance(doc[
+                            "legacy_prefix_entries"],
+                            bool)
+                        or doc["legacy_prefix_entries"]
+                        < 1
+                        or type(doc.get(
+                            "legacy_prefix_hash"))
+                        is not str
+                        or not _SHA_RE.fullmatch(doc[
+                            "legacy_prefix_hash"]))) \
                 or ("dir_loc_hash" in doc and (
                     type(doc.get("dir_loc_hash"))
                     is not str
@@ -1261,6 +1321,31 @@ def _parse_append_entries(raw, derived_key,
         _last_by_dir[doc["dir_id_hash"]] = doc
         entries.append(doc)
         prev = _sha(line)
+    # Entry/3 legacy-prefix binding: /1 lines before
+    # a /3 entry must hash to its bound prefix;
+    # truncating/rewriting the legacy prefix (or
+    # inserting /1 lines before it) blocks.
+    _lines = raw[:-1].split(b"\n") if raw else []
+    _leg = []
+    _leg_hash = None
+    for _i, _e in enumerate(entries):
+        if _e.get("schema") == _APPEND_V1_SCHEMA:
+            _leg.append(_lines[_i])
+            _leg_hash = None
+            continue
+        if _e.get("schema") != _APPEND_V3_SCHEMA:
+            continue
+        if _leg_hash is None:
+            _leg_hash = _sha(b"\n".join(_leg))
+        if len(_leg) != _e["legacy_prefix_entries"] \
+                or _leg_hash != \
+                _e["legacy_prefix_hash"]:
+            raise PublishRefused(
+                "publish journal append witness "
+                "legacy prefix truncated/rewritten "
+                "vs entry/3 binding; refusing -- "
+                "restore the log or rotate the log "
+                "path by operator decision")
     return entries
 
 
@@ -1328,8 +1413,270 @@ def _read_append_log(path):
         os.close(fd)
 
 
+def _resolve_append_receipt(directory, log_path):
+    raw = os.environ.get(_APPEND_RECEIPT_ENV)
+    if raw is None:
+        return None
+    if not raw.strip() or raw.strip().lower() in (
+            "none", "off") or not os.path.isabs(raw):
+        raise PublishRefused(
+            "GS_PUBLISH_JOURNAL_APPEND_RECEIPT_PATH "
+            "must be a non-empty absolute path; "
+            "refusing fail-closed")
+    path = Path(os.path.abspath(raw))
+    if log_path is not None and os.path.realpath(
+            str(path)) == os.path.realpath(
+            str(log_path)):
+        raise PublishRefused(
+            "publish journal append receipt equals "
+            "log path; refusing")
+    # Same placement rules as the log itself,
+    # parameterized (no env mutation: thread-safe).
+    if directory is not None:
+        parent = os.path.realpath(
+            str(Path(directory).parent))
+        real = os.path.realpath(str(path))
+        if real == parent or real.startswith(
+                parent + os.sep):
+            raise PublishRefused(
+                "publish journal append receipt "
+                "inside publish parent; refusing")
+        _lp = os.path.realpath(str(path.parent))
+        _rd = os.path.realpath(str(directory))
+        if _rd == _lp or _rd.startswith(_lp + os.sep):
+            raise PublishRefused(
+                "publish journal append receipt in "
+                "ancestor of publish directory; "
+                "refusing")
+    if path.is_symlink() or any(
+            q.is_symlink() for q in path.parents):
+        raise PublishRefused(
+            "publish journal append receipt "
+            "aliased; refusing")
+    if os.path.lexists(path) and not _regular(path):
+        raise PublishRefused(
+            "publish journal append receipt "
+            "aliased; refusing")
+    return path
+
+
+def _receipt_mac(key, body):
+    return hmac.new(
+        key, b"gs-append-receipt-v1\x00" + json.dumps(
+            body, sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False).encode(),
+        hashlib.sha256).hexdigest()
+
+
+def _append_receipt_check(directory, state,
+                          derived_key, raw, entries,
+                          log_path, _for_write=False):
+    """(value, refusal|None, at_seq|None, domain).
+    Second-location whole-log receipt: coordinated
+    restore+truncate of state+anchors+log blocks
+    unless the receipt is restored too."""
+    try:
+        path = _resolve_append_receipt(
+            directory, log_path)
+    except PublishRefused as exc:
+        return ("configured_blocked", str(exc),
+                None, "disclosure_junk_path_named")
+    if path is None:
+        if state.get("append_receipt_seen"):
+            return ("configured_blocked",
+                    "publish journal append receipt "
+                    "unconfigured after seen (sticky "
+                    "marker; unconfigure evaporates "
+                    "coordinated-restore resistance); "
+                    "refusing -- restore receipt env "
+                    "or rotate by operator decision",
+                    state.get("append_receipt_at_seq"),
+                    "unconfigured_after_seen_named")
+        return ("unconfigured_named_owed", None,
+                None, "unconfigured_named_owed")
+    domain = _append_domain(directory, path)
+    if log_path is not None and os.path.realpath(
+            str(path.parent)) == os.path.realpath(
+            str(Path(log_path).parent)):
+        domain = ("disclosure_same_domain_as_log_"
+                  "named_not_proof")
+    if not os.path.lexists(path):
+        if state.get("append_receipt_seen") and not (
+                _for_write and (
+                    (state.get(
+                        "append_receipt_at_seq")
+                     is None and int(state.get(
+                         "seq") or 0) == 0)
+                    or (type(state.get(
+                        "append_receipt_at_seq"))
+                        is int
+                        and state[
+                            "append_receipt_at_seq"]
+                        >= int(state.get("seq")
+                               or 0)))):
+            return ("configured_blocked",
+                    "publish journal append receipt "
+                    "missing after seen (sticky "
+                    "marker; deletion bypass); "
+                    "refusing -- restore receipt or "
+                    "rotate by operator decision",
+                    state.get("append_receipt_at_seq"),
+                    domain)
+        return ("configured_migration_unverified",
+                None, None, domain)
+    try:
+        _raw = _read_append_log(path)
+        if len(_raw) > 65536:
+            raise PublishRefused("receipt oversize")
+        def _no_dupes(pairs):
+            _d = {}
+            for _k, _v in pairs:
+                if _k in _d:
+                    raise ValueError("duplicate key")
+                _d[_k] = _v
+            return _d
+        doc = json.loads(_raw.decode("utf-8"),
+                         object_pairs_hook=_no_dupes)
+    except (PublishRefused, OSError, ValueError,
+            UnicodeDecodeError) as exc:
+        return ("configured_blocked",
+                "publish journal append receipt "
+                f"unreadable: {exc}; refusing",
+                None, domain)
+    _keys = {"schema", "dir_id_hash",
+             "dir_loc_hash", "log_loc_hash",
+             "entries", "tail", "seq", "head",
+             "domain", "at", "auth"}
+    if type(doc) is not dict or set(doc) not in (
+            _keys, _keys | {"mac", "key_id"}) \
+            or doc.get("schema") != _RECEIPT_SCHEMA \
+            or type(doc.get("entries")) is not int \
+            or isinstance(doc["entries"], bool) \
+            or doc["entries"] < 0 \
+            or type(doc.get("seq")) is not int \
+            or isinstance(doc["seq"], bool) \
+            or doc["seq"] < 0 \
+            or not _SHA_RE.fullmatch(
+                str(doc.get("tail"))) \
+            or not _SHA_RE.fullmatch(
+                str(doc.get("head"))):
+        return ("configured_blocked",
+                "publish journal append receipt "
+                "junk; refusing", None, domain)
+    if "mac" in doc:
+        body = {k: doc[k] for k in doc
+                if k not in ("mac", "key_id")}
+        if derived_key is None or doc.get(
+                "auth") != "hmac-sha256" or doc.get(
+                "key_id") != _key_id(derived_key) \
+                or not hmac.compare_digest(
+                    str(doc.get("mac")),
+                    _receipt_mac(derived_key, body)):
+            return ("configured_blocked",
+                    "publish journal append receipt "
+                    "authenticated but unverifiable; "
+                    "refusing", None, domain)
+    elif doc.get("auth") != "unauthenticated_no_key" \
+            or derived_key is not None:
+        return ("configured_blocked",
+                "publish journal append receipt "
+                "unauthenticated downgrade; "
+                "refusing", None, domain)
+    if doc.get("dir_id_hash") != _append_dir_hash(
+            state["dir_id"]) or doc.get(
+            "dir_loc_hash") != \
+            _append_dir_loc_hash(directory) or \
+            doc.get("log_loc_hash") != \
+            _append_loc_hash(log_path):
+        return ("configured_blocked",
+                "publish journal append receipt "
+                "foreign dir/loc/log binding; "
+                "refusing -- receipt path is "
+                "per publish dir", None, domain)
+    _lines = raw[:-1].split(b"\n") if raw else []
+    if doc["entries"] > len(entries) or (
+            doc["entries"] > 0 and _sha(
+                _lines[doc["entries"] - 1])
+            != doc["tail"]):
+        return ("configured_blocked",
+                "publish journal append receipt "
+                "ahead of log (coordinated restore+"
+                "truncate without receipt); "
+                f"receipt entries {doc['entries']} "
+                f"log entries {len(entries)}; "
+                "refusing -- restore log/receipt "
+                "or rotate both by operator "
+                "decision", doc["seq"], domain)
+    if doc["seq"] < int(state.get("seq") or 0) or \
+            doc["head"] != state.get(
+                "head",
+                _genesis_head(state["dir_id"])):
+        # Foreign-dir growth after own receipt is
+        # not behind: prefix binding intact above.
+        return ("configured_behind_heal_owed",
+                None, doc["seq"], domain)
+    return (("configured_current_keyed"
+             if derived_key is not None else
+             "configured_current_"
+             "unauthenticated_named"),
+            None, doc["seq"], domain)
+
+
+def _write_append_receipt(directory, state,
+                          derived_key, log_path):
+    path = _resolve_append_receipt(
+        directory, log_path)
+    if path is None:
+        return ""
+    raw = _read_append_log(log_path)
+    lines = raw[:-1].split(b"\n") if raw else []
+    body = {"schema": _RECEIPT_SCHEMA,
+            "dir_id_hash": _append_dir_hash(
+                state["dir_id"]),
+            "dir_loc_hash":
+            _append_dir_loc_hash(directory),
+            "log_loc_hash":
+            _append_loc_hash(log_path),
+            "entries": len(lines),
+            "tail": _sha(lines[-1]) if lines
+            else "0" * 64,
+            "seq": int(state.get("seq") or 0),
+            "head": state.get(
+                "head",
+                _genesis_head(state["dir_id"])),
+            "domain": _append_domain(
+                directory, path),
+            "at": int(time.time()),
+            "auth": "hmac-sha256"
+            if derived_key is not None
+            else "unauthenticated_no_key"}
+    doc = dict(body)
+    if derived_key is not None:
+        doc["key_id"] = _key_id(derived_key)
+        doc["mac"] = _receipt_mac(derived_key, body)
+    path.parent.mkdir(parents=True, exist_ok=True,
+                      mode=0o700)
+    if path.is_symlink() or any(
+            q.is_symlink() for q in path.parents):
+        raise PublishRefused(
+            "publish journal append receipt "
+            "aliased; refusing")
+    tmp = path.parent / (
+        ".journal-receipt-tmp-"
+        + secrets.token_hex(8))
+    _write_fsync(tmp, (json.dumps(
+        doc, sort_keys=True,
+        separators=(",", ":")) + "\n").encode(),
+        0o600)
+    os.replace(tmp, path)
+    _fsync_dir(path.parent)
+    return "+append_receipt_mirrored"
+
+
 def _append_witness_value(directory, state,
-                          derived_key):
+                          derived_key,
+                          _for_write=False):
     """(value, refusal|None, tail|None). Read-only."""
     try:
         path = _resolve_append_witness(directory)
@@ -1341,7 +1688,19 @@ def _append_witness_value(directory, state,
             return ("unconfigured_after_seen_named",
                     None, None)
         return "unconfigured_named_owed", None, None
-    if state is None or not state.get("dir_id"):
+    if state is None:
+        _rpath = _resolve_append_receipt(
+            directory,
+            _resolve_append_witness(directory))
+        if _rpath is not None and os.path.lexists(
+                _rpath):
+            return ("configured_blocked",
+                    "publish journal append receipt "
+                    "present but state absent "
+                    "(identity reset vs receipt); "
+                    "refusing -- restore state or "
+                    "rotate log+receipt by operator "
+                    "decision", None)
         # Genesis readers still see identity reset:
         # log loc memory for a different dir_id at
         # this path blocks status/guard/recover, not
@@ -1414,13 +1773,12 @@ def _append_witness_value(directory, state,
                 "restore original state or rotate "
                 "the log path by operator decision",
                 tail)
-    # Checkpoint binding (state/10+anchor/8, lag-one:
-    # checkpoint = whole-log tail before the last
-    # append): truncating the log below the
-    # checkpoint, or rewriting its prefix, blocks
-    # instead of behind-healing. Removing only the
-    # final entry remains behind-heal named;
-    # coordinated restore+truncate to the checkpoint
+    # Checkpoint binding (state/10+anchor/8, whole-log
+    # checkpoint rewritten after each append):
+    # truncating the log below the checkpoint
+    # (incl. removing the final entry), or rewriting
+    # its prefix, blocks instead of behind-healing.
+    # Coordinated restore+truncate to the checkpoint
     # remains named (independent domain owed).
     _loc_mismatch = (
         state.get("append_witness_loc_hash")
@@ -1445,6 +1803,37 @@ def _append_witness_value(directory, state,
                     "restore the log or rotate the "
                     "log path by operator decision",
                     tail)
+    state["_append_log_entries"] = len(entries)
+    state["_append_checkpoint_exact"] = bool(
+        type(_ckpt_n) is int and _ckpt_n > 0
+        and _ckpt_n == len(entries))
+    _lbe = int(state.get(
+        "legacy_prefix_bound_entries") or 0)
+    if _lbe > 0:
+        _leg_now = [
+            _l for _l, _e in zip(
+                raw[:-1].split(b"\n") if raw else [],
+                entries)
+            if _e.get("schema") ==
+            _APPEND_V1_SCHEMA]
+        if len(_leg_now) != _lbe or _sha(
+                b"\n".join(_leg_now)) != state.get(
+                "legacy_prefix_bound_hash"):
+            return ("configured_blocked",
+                    "publish journal legacy prefix "
+                    "bound marker mismatch (sticky "
+                    "bound prefix truncated/rewritten "
+                    "or /3 binding removed); "
+                    "refusing", tail)
+    _rval, _rref, _rseq, _rdom = \
+        _append_receipt_check(
+            directory, state, derived_key, raw,
+            entries, path, _for_write=_for_write)
+    state["_append_receipt"] = _rval
+    state["_append_receipt_at_seq"] = _rseq
+    state["_append_receipt_domain"] = _rdom
+    if _rref is not None:
+        return "configured_blocked", _rref, tail
     _cur = _append_tuple({
         "seq": state.get("seq", 0),
         "head": state.get(
@@ -1476,6 +1865,14 @@ def _append_witness_value(directory, state,
             return ("configured_migration_"
                     "unverified", None, tail)
     if _tail == _cur:
+        if state.get("_append_receipt") == \
+                "configured_behind_heal_owed":
+            return ("configured_behind_heal_owed",
+                    None, tail)
+        if state.get("_append_receipt") == \
+                "configured_migration_unverified":
+            return ("configured_migration_"
+                    "unverified", None, tail)
         if derived_key is None:
             return ("configured_current_"
                     "unauthenticated_named", None, tail)
@@ -1538,6 +1935,32 @@ def _union_append_markers(state, anchors):
             continue
         if a.get("append_witness_seen"):
             state["append_witness_seen"] = True
+        if a.get("append_receipt_seen"):
+            state["append_receipt_seen"] = True
+            _ars = a.get("append_receipt_at_seq")
+            if type(_ars) is int:
+                _cur_ars = state.get(
+                    "append_receipt_at_seq")
+                state["append_receipt_at_seq"] = (
+                    _ars if type(_cur_ars) is not int
+                    else min(_cur_ars, _ars))
+        _lbe = a.get("legacy_prefix_bound_entries")
+        if type(_lbe) is int and _lbe > int(
+                state.get(
+                    "legacy_prefix_bound_entries")
+                or 0):
+            state["legacy_prefix_bound_entries"] = \
+                _lbe
+            state["legacy_prefix_bound_hash"] = \
+                a.get("legacy_prefix_bound_hash")
+        elif type(_lbe) is int and _lbe > 0 and \
+                _lbe == int(state.get(
+                    "legacy_prefix_bound_entries")
+                    or 0) and a.get(
+                    "legacy_prefix_bound_hash") != \
+                state.get("legacy_prefix_bound_hash"):
+            return ("publish journal legacy prefix "
+                    "bound fork vs anchor; refusing")
         _am = a.get("append_witness_migration_at_seq")
         if type(_am) is int:
             state["append_witness_migration_at_seq"] \
@@ -1590,7 +2013,8 @@ def _append_witness_append(directory, state,
     if path is None:
         return ""
     _val, refusal, _tail = _append_witness_value(
-        directory, state, derived_key)
+        directory, state, derived_key,
+        _for_write=True)
     if refusal is not None:
         raise PublishRefused(refusal)
     try:
@@ -1692,9 +2116,30 @@ def _append_witness_append(directory, state,
                 "repair_count", 0),
             "repair_head": state.get("repair_head")
             or _genesis_head(state["dir_id"])})
+        _leg_now = [
+            _l for _l, _e in zip(
+                raw[:-1].split(b"\n") if raw else [],
+                entries)
+            if _e.get("schema") ==
+            _APPEND_V1_SCHEMA]
+        _bound = tail is not None and \
+            tail.get("schema") == \
+            _APPEND_V3_SCHEMA and \
+            tail.get("legacy_prefix_entries") == \
+            len(_leg_now)
         if tail is not None and \
-                _append_tuple(tail) == _cur:
-            return "+append_witness_current"
+                _append_tuple(tail) == _cur and \
+                (not _leg_now or _bound):
+            _lines_now = raw[:-1].split(b"\n") \
+                if raw else []
+            state["_append_exact_checkpoint"] = (
+                len(_lines_now),
+                _sha(_lines_now[-1])
+                if _lines_now else None)
+            return ("+append_witness_current"
+                    + _write_append_receipt(
+                        directory, state,
+                        derived_key, path))
         if tail is not None:
             _t = _append_tuple(tail)
             if _t[0] > _cur[0] or (
@@ -1710,7 +2155,14 @@ def _append_witness_append(directory, state,
                     "publish journal append witness "
                     "ahead/forked vs state under log "
                     "lock; refusing")
-        body = {"schema": _APPEND_SCHEMA,
+        _leg_lines = [
+            _l for _l, _e in zip(
+                raw[:-1].split(b"\n") if raw else [],
+                entries)
+            if _e.get("schema") == _APPEND_V1_SCHEMA]
+        body = {"schema": (_APPEND_V3_SCHEMA
+                           if _leg_lines
+                           else _APPEND_SCHEMA),
                 "dir_id_hash": _dh,
                 "seq": _cur[0], "head": _cur[1],
                 "repair_epoch": _cur[2],
@@ -1726,6 +2178,11 @@ def _append_witness_append(directory, state,
                 "auth": "hmac-sha256"
                 if derived_key is not None
                 else "unauthenticated_no_key"}
+        if _leg_lines:
+            body["legacy_prefix_entries"] = \
+                len(_leg_lines)
+            body["legacy_prefix_hash"] = _sha(
+                b"\n".join(_leg_lines))
         doc = dict(body)
         if derived_key is not None:
             doc["key_id"] = _key_id(derived_key)
@@ -1745,7 +2202,12 @@ def _append_witness_append(directory, state,
             _off += _n
         os.fsync(fd)
         _fsync_dir(path.parent)
-        return "+append_witness_anchored"
+        state["_append_exact_checkpoint"] = (
+            len(entries) + 1, _sha(line[:-1]))
+        return ("+append_witness_anchored"
+                + _write_append_receipt(
+                    directory, state, derived_key,
+                    path))
     except PublishRefused:
         raise
     except OSError as exc:
@@ -1854,6 +2316,19 @@ def _preflight_external(directory, anchor_path=None):
                 "publish journal append witness not "
                 "writable preflight; refusing before "
                 "any swap -- repair the log path")
+    _receipt = _resolve_append_receipt(
+        directory, _append)
+    if _receipt is not None:
+        _anc = _receipt.parent
+        while not os.path.lexists(_anc) and \
+                _anc.parent != _anc:
+            _anc = _anc.parent
+        if not _anc.is_dir() or not os.access(
+                _anc, os.W_OK | os.X_OK):
+            raise PublishRefused(
+                "publish journal append receipt "
+                "not writable preflight; refusing "
+                "before any swap")
     ext, source = _resolve_external_anchor(
         anchor_path, directory)
     if ext is None:
@@ -1889,7 +2364,7 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
             "allow_rollback=True") from exc
     if type(doc) is not dict \
             or doc.get("schema") not in (
-                _ANCHOR_SCHEMA, _ANCHOR_V7_SCHEMA,
+                _ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA, _ANCHOR_V7_SCHEMA,
                 _ANCHOR_V6_SCHEMA, _ANCHOR_V5_SCHEMA,
                 _ANCHOR_V4_SCHEMA,
                 _ANCHOR_V3_SCHEMA,
@@ -2118,13 +2593,72 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                  "append_witness_checkpoint_tail",
                  "append_witness_domain",
                  "append_witness_domain_at_seq",
+                 "mac", "key_id"},
+                {"schema", "dir_id", "dir_binding", "seq",
+                 "head", "updated_at",
+                 "external_anchor_seen", "witness_seen",
+                 "witness_migration_at_seq",
+                 "witness_home_shared_seen",
+                 "witness_loc_hash",
+                 "ancestor_placement_at_seq",
+                 "ancestor_placement_loc_hash",
+                 "ancestor_placement_weakened_at_seq",
+                 "bloom_repair_receipt_hashes",
+                 "bloom_repair_tombstone_keys",
+                 "repair_head", "repair_count",
+                 "repair_epoch", "repair_epoch_anchor",
+                 "repair_chain_base",
+                 "repair_chain_base_count",
+                 "repair_chain_hashes",
+                 "repair_legacy_base_seen",
+                 "pre7_pruned_keys_seen",
+                 "append_witness_seen",
+                 "append_witness_migration_at_seq",
+                 "append_witness_loc_hash",
+                 "append_witness_checkpoint_entries",
+                 "append_witness_checkpoint_tail",
+                 "append_witness_domain",
+                 "append_witness_domain_at_seq",
+                 "append_receipt_seen",
+                 "append_receipt_at_seq",
+                 "legacy_prefix_bound_entries",
+                 "legacy_prefix_bound_hash"},
+                {"schema", "dir_id", "dir_binding", "seq",
+                 "head", "updated_at",
+                 "external_anchor_seen", "witness_seen",
+                 "witness_migration_at_seq",
+                 "witness_home_shared_seen",
+                 "witness_loc_hash",
+                 "ancestor_placement_at_seq",
+                 "ancestor_placement_loc_hash",
+                 "ancestor_placement_weakened_at_seq",
+                 "bloom_repair_receipt_hashes",
+                 "bloom_repair_tombstone_keys",
+                 "repair_head", "repair_count",
+                 "repair_epoch", "repair_epoch_anchor",
+                 "repair_chain_base",
+                 "repair_chain_base_count",
+                 "repair_chain_hashes",
+                 "repair_legacy_base_seen",
+                 "pre7_pruned_keys_seen",
+                 "append_witness_seen",
+                 "append_witness_migration_at_seq",
+                 "append_witness_loc_hash",
+                 "append_witness_checkpoint_entries",
+                 "append_witness_checkpoint_tail",
+                 "append_witness_domain",
+                 "append_witness_domain_at_seq",
+                 "append_receipt_seen",
+                 "append_receipt_at_seq",
+                 "legacy_prefix_bound_entries",
+                 "legacy_prefix_bound_hash",
                  "mac", "key_id"}):
         raise PublishRefused(
             "publish journal anchor schema junk; "
             "refusing -- operator repair: verify state, "
             "then remove the anchor and recover with "
             "allow_rollback=True")
-    if doc["schema"] in (_ANCHOR_SCHEMA,
+    if doc["schema"] in (_ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA,
                           _ANCHOR_V7_SCHEMA, _ANCHOR_V6_SCHEMA,
                           _ANCHOR_V5_SCHEMA,
                           _ANCHOR_V4_SCHEMA,
@@ -2157,7 +2691,7 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                 "ancestor_placement_weakened_at_seq",
                 "bloom_repair_receipt_hashes",
                 "repair_head", "repair_count")
-        if doc["schema"] in (_ANCHOR_SCHEMA,
+        if doc["schema"] in (_ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA,
                               _ANCHOR_V7_SCHEMA, _ANCHOR_V6_SCHEMA,
                               _ANCHOR_V5_SCHEMA,
                               _ANCHOR_V4_SCHEMA):
@@ -2175,7 +2709,7 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                 "append_witness_checkpoint_tail")
             _append_junk = (
                 doc["schema"] in (
-                    _ANCHOR_SCHEMA, _ANCHOR_V7_SCHEMA)
+                    _ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA, _ANCHOR_V7_SCHEMA)
                 and (type(doc.get(
                          "append_witness_seen"))
                      is not bool
@@ -2186,7 +2720,8 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                      or not (_aloc is None or (
                          type(_aloc) is str
                          and _SHA_RE.fullmatch(_aloc))))) or (
-                doc["schema"] == _ANCHOR_SCHEMA
+                doc["schema"] in (
+                    _ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA)
                 and (type(_ckpt_n) is not int
                      or isinstance(_ckpt_n, bool)
                      or _ckpt_n < 0
@@ -2207,10 +2742,12 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                                  r"{0,159}",
                                  doc["append_witness_"
                                      "domain"]))))) or (
-                doc["schema"] != _ANCHOR_SCHEMA
+                doc["schema"] not in (
+                    _ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA)
                 and "append_witness_checkpoint_entries"
                 in doc) or (
-                doc["schema"] == _ANCHOR_SCHEMA
+                doc["schema"] in (
+                    _ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA)
                 and not (
                     doc.get(
                         "append_witness_domain_at_seq")
@@ -2223,7 +2760,45 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                             "at_seq"), bool)
                         and 0 <= doc[
                             "append_witness_domain_"
-                            "at_seq"] <= doc["seq"])))
+                            "at_seq"] <= doc["seq"]))) or (
+                doc["schema"] == _ANCHOR_SCHEMA
+                and (type(doc.get(
+                         "append_receipt_seen"))
+                     is not bool
+                     or not (doc.get(
+                         "append_receipt_at_seq")
+                         is None or (
+                         type(doc.get(
+                             "append_receipt_at_seq"))
+                         is int and not isinstance(
+                             doc["append_receipt_"
+                                 "at_seq"], bool)
+                         and 0 <= doc[
+                             "append_receipt_at_seq"]
+                         <= doc["seq"]))
+                     or type(doc.get(
+                         "legacy_prefix_bound_entries"))
+                     is not int
+                     or isinstance(doc[
+                         "legacy_prefix_bound_entries"],
+                         bool)
+                     or doc["legacy_prefix_bound_"
+                            "entries"] < 0
+                     or not (doc.get(
+                         "legacy_prefix_bound_hash")
+                         is None or (
+                         type(doc.get(
+                             "legacy_prefix_bound_hash"))
+                         is str and _SHA_RE.fullmatch(
+                             doc["legacy_prefix_"
+                                 "bound_hash"])))
+                     or ((doc["legacy_prefix_bound_"
+                               "entries"] == 0) !=
+                         (doc.get(
+                             "legacy_prefix_bound_hash")
+                          is None)))) or (
+                doc["schema"] != _ANCHOR_SCHEMA
+                and "append_receipt_seen" in doc)
             if not all(k in doc for k in _new) or \
                     not (_ps is None or (
                         type(_ps) is int
@@ -2242,7 +2817,7 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                             "bloom_repair_receipt_hashes"),
                         _REPAIR_CAP) or \
                     (doc["schema"] in (
-                         _ANCHOR_SCHEMA,
+                         _ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA,
                          _ANCHOR_V7_SCHEMA,
                          _ANCHOR_V6_SCHEMA,
                          _ANCHOR_V5_SCHEMA)
@@ -2255,18 +2830,18 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                      and "bloom_repair_tombstone_keys"
                      in doc) or \
                     (doc["schema"] in (
-                         _ANCHOR_SCHEMA,
+                         _ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA,
                          _ANCHOR_V7_SCHEMA,
                          _ANCHOR_V6_SCHEMA)
                      and not _valid_repair_epoch(doc)) or \
                     (doc["schema"] not in (
-                         _ANCHOR_SCHEMA,
+                         _ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA,
                          _ANCHOR_V7_SCHEMA,
                          _ANCHOR_V6_SCHEMA)
                      and "repair_epoch" in doc) or \
                     _append_junk or \
                     (doc["schema"] not in (
-                         _ANCHOR_SCHEMA,
+                         _ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA,
                          _ANCHOR_V7_SCHEMA)
                      and "append_witness_seen" in doc) or \
                     type(doc.get("repair_head")) is not str \
@@ -2365,7 +2940,11 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
     doc.setdefault("append_witness_domain", None)
     doc.setdefault(
         "append_witness_domain_at_seq", None)
-    if doc["schema"] in (_ANCHOR_SCHEMA,
+    doc.setdefault("append_receipt_seen", False)
+    doc.setdefault("append_receipt_at_seq", None)
+    doc.setdefault("legacy_prefix_bound_entries", 0)
+    doc.setdefault("legacy_prefix_bound_hash", None)
+    if doc["schema"] in (_ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA,
                          _ANCHOR_V7_SCHEMA, _ANCHOR_V6_SCHEMA) and \
             not _repair_chain_recomputes(doc):
         raise PublishRefused(
@@ -2919,7 +3498,8 @@ def _check_anchor(directory, state, anchors,
 
 
 def _write_anchors(directory, state, derived_key,
-                   dir_fd, anchor_path=None):
+                   dir_fd, anchor_path=None,
+                   _append_final=False):
     ext, source = _resolve_external_anchor(
         anchor_path, directory)
     seen = bool(state.get("external_anchor_seen")
@@ -2946,7 +3526,11 @@ def _write_anchors(directory, state, derived_key,
             "append_witness_checkpoint_entries"),
         state.get("append_witness_checkpoint_tail"),
         state.get("append_witness_domain"),
-        state.get("append_witness_domain_at_seq"))
+        state.get("append_witness_domain_at_seq"),
+        bool(state.get("append_receipt_seen")),
+        state.get("append_receipt_at_seq"),
+        state.get("legacy_prefix_bound_entries"),
+        state.get("legacy_prefix_bound_hash"))
     _append_path = _resolve_append_witness(directory)
     if _append_path is not None:
         _aval, _arefusal, _atail = \
@@ -2965,10 +3549,37 @@ def _write_anchors(directory, state, derived_key,
         state["append_witness_seen"] = True
         state["append_witness_loc_hash"] = \
             _append_loc_hash(_append_path)
-        # Lag-one checkpoint: bind whole-log tail as
-        # of before this write's append (exact tail
-        # would brick on crash between append and
-        # anchor; one-entry truncation window named).
+        _receipt_path = _resolve_append_receipt(
+            directory, _append_path)
+        if _receipt_path is not None:
+            if not state.get("append_receipt_seen"):
+                state["append_receipt_seen"] = True
+                if int(state.get("seq") or 0) > 0:
+                    state["append_receipt_at_seq"] = \
+                        int(state.get("seq") or 0)
+            elif state.get(
+                    "append_receipt_at_seq") is None \
+                    and int(state.get("seq")
+                            or 0) > 0:
+                state["append_receipt_at_seq"] = \
+                    int(state.get("seq") or 0)
+        _leg_lines = [
+            _l for _l in (
+                _read_append_log(_append_path)
+                [:-1].split(b"\n")
+                if os.path.lexists(_append_path)
+                else [])
+            if b"append-witness/1" in _l]
+        if _leg_lines:
+            state["legacy_prefix_bound_entries"] = \
+                len(_leg_lines)
+            state["legacy_prefix_bound_hash"] = _sha(
+                b"\n".join(_leg_lines))
+        # Pre-append checkpoint bind; whole-log
+        # rewrite after append (below) closes the
+        # final-entry truncation window. Crash
+        # between append and rewrite leaves this lag
+        # checkpoint, healed next write (named).
         _raw_log = _read_append_log(_append_path)
         _lines = _raw_log[:-1].split(b"\n") \
             if _raw_log else []
@@ -3081,7 +3692,14 @@ def _write_anchors(directory, state, derived_key,
                 state.get(
                     "append_witness_domain"),
                 state.get(
-                    "append_witness_domain_at_seq"))):
+                    "append_witness_domain_at_seq"),
+                bool(state.get(
+                    "append_receipt_seen")),
+                state.get("append_receipt_at_seq"),
+                state.get(
+                    "legacy_prefix_bound_entries"),
+                state.get(
+                    "legacy_prefix_bound_hash"))):
         _write_state(directory, state, derived_key,
                      dir_fd)
     _receipt_hashes = sorted({
@@ -3172,6 +3790,19 @@ def _write_anchors(directory, state, derived_key,
                 if type(state.get(
                     "append_witness_domain_at_seq"))
                 is int else None),
+            "append_receipt_seen": bool(
+                state.get("append_receipt_seen")),
+            "append_receipt_at_seq": (
+                state.get("append_receipt_at_seq")
+                if type(state.get(
+                    "append_receipt_at_seq")) is int
+                else None),
+            "legacy_prefix_bound_entries": int(
+                state.get(
+                    "legacy_prefix_bound_entries")
+                or 0),
+            "legacy_prefix_bound_hash":
+                state.get("legacy_prefix_bound_hash"),
             "updated_at": int(time.time())}
     if not _valid_repair_epoch(body) or \
             not _repair_chain_recomputes(body):
@@ -3235,15 +3866,40 @@ def _write_anchors(directory, state, derived_key,
                 "GS_PUBLISH_JOURNAL_WITNESS_DIR"
             ) from exc
         written += "+witness_anchored"
-    written += _append_witness_append(
+    _suffix = _append_witness_append(
         directory, state, derived_key)
+    written += _suffix
+    _exact = state.pop(
+        "_append_exact_checkpoint", None)
+    if not _append_final and _exact is not None \
+            and (int(state.get(
+                "append_witness_checkpoint_entries")
+                or 0) != _exact[0] or state.get(
+                "append_witness_checkpoint_tail")
+                != _exact[1]):
+        # Whole-log checkpoint from under the log
+        # flock (no unlocked re-read): rewrite
+        # state+anchors binding log incl. final
+        # entry; heals lag on current writes too.
+        # Crash before rewrite leaves lag checkpoint
+        # (status checkpoint_exact=false, require
+        # gate refuses; named window).
+        state["append_witness_checkpoint_entries"] \
+            = _exact[0]
+        state["append_witness_checkpoint_tail"] = \
+            _exact[1]
+        written += "+checkpoint_whole" + \
+            _write_anchors(
+                directory, state, derived_key,
+                dir_fd, anchor_path,
+                _append_final=True)
     return written
 
 
 def _state_key_set_ok(doc):
     keys = set(doc)
     schema = doc.get("schema")
-    if schema in (_STATE_SCHEMA, _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
+    if schema in (_STATE_SCHEMA, _STATE_V10_SCHEMA, _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
                   _STATE_V7_SCHEMA,
                   _STATE_V6_SCHEMA):
         # /7: + searchable tombstone keys; /6:
@@ -3262,12 +3918,12 @@ def _state_key_set_ok(doc):
                     "bloom_repair_receipts",
                     "bloom_repair_tombstones",
                     "repair_head", "repair_count"}
-        if schema in (_STATE_SCHEMA,
+        if schema in (_STATE_SCHEMA, _STATE_V10_SCHEMA,
                       _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
                       _STATE_V7_SCHEMA):
             required = required | {
                 "bloom_repair_tombstone_keys"}
-        if schema in (_STATE_SCHEMA,
+        if schema in (_STATE_SCHEMA, _STATE_V10_SCHEMA,
                       _STATE_V9_SCHEMA, _STATE_V8_SCHEMA):
             required = required | {
                 "repair_epoch",
@@ -3277,18 +3933,25 @@ def _state_key_set_ok(doc):
                 "repair_chain_hashes",
                 "repair_legacy_base_seen",
                 "pre7_pruned_keys_seen"}
-        if schema in (_STATE_SCHEMA,
+        if schema in (_STATE_SCHEMA, _STATE_V10_SCHEMA,
                       _STATE_V9_SCHEMA):
             required = required | {
                 "append_witness_seen",
                 "append_witness_migration_at_seq",
                 "append_witness_loc_hash"}
-        if schema == _STATE_SCHEMA:
+        if schema in (_STATE_SCHEMA,
+                      _STATE_V10_SCHEMA):
             required = required | {
                 "append_witness_checkpoint_entries",
                 "append_witness_checkpoint_tail",
                 "append_witness_domain",
                 "append_witness_domain_at_seq"}
+        if schema == _STATE_SCHEMA:
+            required = required | {
+                "append_receipt_seen",
+                "append_receipt_at_seq",
+                "legacy_prefix_bound_entries",
+                "legacy_prefix_bound_hash"}
         optional = {"dir_binding", "mac", "key_id"}
     elif schema == _STATE_V5_SCHEMA:
         required = {"schema", "dir_id", "seen", "seq",
@@ -3614,7 +4277,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "allow_unbound=True and "
             "allow_rollback=True") from exc
     if type(doc) is not dict or doc.get("schema") not in (
-            _STATE_SCHEMA, _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
+            _STATE_SCHEMA, _STATE_V10_SCHEMA, _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
             _STATE_V7_SCHEMA,
             _STATE_V6_SCHEMA, _STATE_V5_SCHEMA,
             _STATE_V4_SCHEMA,
@@ -3631,7 +4294,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "-- operator repair: remove "
             f"{STATE_NAME} and recover with "
             "allow_unbound=True")
-    if doc["schema"] in (_STATE_SCHEMA,
+    if doc["schema"] in (_STATE_SCHEMA, _STATE_V10_SCHEMA,
                           _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
                           _STATE_V7_SCHEMA,
                           _STATE_V6_SCHEMA,
@@ -3654,7 +4317,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
     else:
         doc["seq"] = 0
         doc["head"] = _genesis_head(doc["dir_id"])
-    if doc["schema"] in (_STATE_SCHEMA,
+    if doc["schema"] in (_STATE_SCHEMA, _STATE_V10_SCHEMA,
                           _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
                           _STATE_V7_SCHEMA,
                           _STATE_V6_SCHEMA,
@@ -3666,7 +4329,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
         raise PublishRefused(
             "publish journal state seq0 head junk; "
             "refusing")
-    if doc["schema"] in (_STATE_SCHEMA,
+    if doc["schema"] in (_STATE_SCHEMA, _STATE_V10_SCHEMA,
                           _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
                           _STATE_V7_SCHEMA,
                           _STATE_V6_SCHEMA,
@@ -3681,7 +4344,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                 _valid_pruned_segments(
                     doc["pruned_segments"], doc["seq"])) \
                 or (doc["schema"] in (
-                        _STATE_SCHEMA, _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
+                        _STATE_SCHEMA, _STATE_V10_SCHEMA, _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
             _STATE_V7_SCHEMA,
                         _STATE_V6_SCHEMA,
                         _STATE_V5_SCHEMA)
@@ -3715,7 +4378,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                   "bloom_repair_receipts",
                   "bloom_repair_tombstones",
                   "repair_head", "repair_count")
-    if doc["schema"] in (_STATE_SCHEMA,
+    if doc["schema"] in (_STATE_SCHEMA, _STATE_V10_SCHEMA,
                           _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
                           _STATE_V7_SCHEMA,
                           _STATE_V6_SCHEMA):
@@ -3732,7 +4395,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "append_witness_checkpoint_tail")
         _append_junk = (
             doc["schema"] in (
-                _STATE_SCHEMA, _STATE_V9_SCHEMA)
+                _STATE_SCHEMA, _STATE_V10_SCHEMA, _STATE_V9_SCHEMA)
             and (type(doc.get("append_witness_seen"))
                  is not bool
                  or not (_amig is None or (
@@ -3742,7 +4405,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                  or not (_aloc is None or (
                      type(_aloc) is str
                      and _SHA_RE.fullmatch(_aloc))))) or (
-            doc["schema"] == _STATE_SCHEMA
+            doc["schema"] in (
+                _STATE_SCHEMA, _STATE_V10_SCHEMA)
             and (type(_ckpt_n) is not int
                  or isinstance(_ckpt_n, bool)
                  or _ckpt_n < 0
@@ -3762,10 +4426,12 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                              r"{0,159}",
                              doc["append_witness_"
                                  "domain"]))))) or (
-            doc["schema"] != _STATE_SCHEMA
+            doc["schema"] not in (
+                _STATE_SCHEMA, _STATE_V10_SCHEMA)
             and "append_witness_checkpoint_entries"
             in doc) or (
-            doc["schema"] == _STATE_SCHEMA
+            doc["schema"] in (
+                _STATE_SCHEMA, _STATE_V10_SCHEMA)
             and not (
                 doc.get("append_witness_domain_at_seq")
                 is None or (
@@ -3777,7 +4443,42 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                         bool)
                     and 0 <= doc[
                         "append_witness_domain_at_seq"]
-                    <= doc["seq"])))
+                    <= doc["seq"]))) or (
+            doc["schema"] == _STATE_SCHEMA
+            and (type(doc.get("append_receipt_seen"))
+                 is not bool
+                 or not (doc.get(
+                     "append_receipt_at_seq") is None
+                     or (type(doc.get(
+                         "append_receipt_at_seq"))
+                         is int and not isinstance(
+                             doc["append_receipt_"
+                                 "at_seq"], bool)
+                         and 0 <= doc[
+                             "append_receipt_at_seq"]
+                         <= doc["seq"]))
+                 or type(doc.get(
+                     "legacy_prefix_bound_entries"))
+                 is not int
+                 or isinstance(doc[
+                     "legacy_prefix_bound_entries"],
+                     bool)
+                 or doc["legacy_prefix_bound_"
+                        "entries"] < 0
+                 or not (doc.get(
+                     "legacy_prefix_bound_hash")
+                     is None or (type(doc.get(
+                         "legacy_prefix_bound_hash"))
+                         is str and _SHA_RE.fullmatch(
+                             doc["legacy_prefix_"
+                                 "bound_hash"])))
+                 or ((doc["legacy_prefix_bound_"
+                           "entries"] == 0) !=
+                     (doc.get(
+                         "legacy_prefix_bound_hash")
+                      is None)))) or (
+            doc["schema"] != _STATE_SCHEMA
+            and "append_receipt_seen" in doc)
         if not (_ps is None or (
                 type(_ps) is int
                 and not isinstance(_ps, bool)
@@ -3797,7 +4498,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                     doc.get("bloom_repair_tombstones"),
                     _REPAIR_CAP) or \
                 (doc["schema"] in (
-                     _STATE_SCHEMA, _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
+                     _STATE_SCHEMA, _STATE_V10_SCHEMA, _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
                      _STATE_V7_SCHEMA)
                  and not _valid_hash_list(
                      doc.get(
@@ -3807,14 +4508,14 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                  and "bloom_repair_tombstone_keys"
                  in doc) or \
                 (doc["schema"] in (
-                     _STATE_SCHEMA, _STATE_V9_SCHEMA, _STATE_V8_SCHEMA)
+                     _STATE_SCHEMA, _STATE_V10_SCHEMA, _STATE_V9_SCHEMA, _STATE_V8_SCHEMA)
                  and not _valid_repair_epoch(doc)) or \
                 (doc["schema"] not in (
-                     _STATE_SCHEMA, _STATE_V9_SCHEMA, _STATE_V8_SCHEMA)
+                     _STATE_SCHEMA, _STATE_V10_SCHEMA, _STATE_V9_SCHEMA, _STATE_V8_SCHEMA)
                  and "repair_epoch" in doc) or \
                 _append_junk or \
                 (doc["schema"] not in (
-                     _STATE_SCHEMA, _STATE_V9_SCHEMA)
+                     _STATE_SCHEMA, _STATE_V10_SCHEMA, _STATE_V9_SCHEMA)
                  and "append_witness_seen" in doc) or \
                 type(doc.get("repair_head")) is not str \
                 or not _SHA_RE.fullmatch(
@@ -4007,6 +4708,10 @@ def _load_state(directory, derived_key=None, dir_fd=None,
     doc.setdefault("append_witness_domain", None)
     doc.setdefault(
         "append_witness_domain_at_seq", None)
+    doc.setdefault("append_receipt_seen", False)
+    doc.setdefault("append_receipt_at_seq", None)
+    doc.setdefault("legacy_prefix_bound_entries", 0)
+    doc.setdefault("legacy_prefix_bound_hash", None)
     doc.setdefault("repair_legacy_base_seen", False)
     if "repair_chain_base" not in doc:
         doc["repair_chain_base"] = doc["repair_head"]
@@ -4017,7 +4722,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             doc["repair_chain_base_count"] > 0
         if doc["_repair_chain_legacy_base"]:
             doc["repair_legacy_base_seen"] = True
-    if doc["schema"] in (_STATE_SCHEMA,
+    if doc["schema"] in (_STATE_SCHEMA, _STATE_V10_SCHEMA,
                          _STATE_V9_SCHEMA, _STATE_V8_SCHEMA) and \
             not _repair_chain_recomputes(doc):
         raise PublishRefused(
@@ -4025,7 +4730,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "recomputation mismatch (head does not "
             "recompute from chain base over ordered "
             "receipt hashes); refusing")
-    if doc["schema"] not in (_STATE_SCHEMA,
+    if doc["schema"] not in (_STATE_SCHEMA, _STATE_V10_SCHEMA,
                              _STATE_V9_SCHEMA, _STATE_V8_SCHEMA,
                              _STATE_V7_SCHEMA) and \
             doc.get("bloom_repair_tombstones"):
@@ -4133,6 +4838,19 @@ def _write_state(directory, state, derived_key, dir_fd):
                 if type(state.get(
                     "append_witness_domain_at_seq"))
                 is int else None),
+            "append_receipt_seen": bool(
+                state.get("append_receipt_seen")),
+            "append_receipt_at_seq": (
+                state.get("append_receipt_at_seq")
+                if type(state.get(
+                    "append_receipt_at_seq")) is int
+                else None),
+            "legacy_prefix_bound_entries": int(
+                state.get(
+                    "legacy_prefix_bound_entries")
+                or 0),
+            "legacy_prefix_bound_hash":
+                state.get("legacy_prefix_bound_hash"),
             "seen": state["seen"][-_SEEN_HARD_CAP:]}
     if not _valid_repair_epoch(body) or \
             not _repair_chain_recomputes(body):
@@ -4207,7 +4925,7 @@ def _ensure_state(directory, derived_key, dir_fd,
             _mig_vals)
     _legacy_anchor = any(
         a.get("schema") not in (
-            _ANCHOR_SCHEMA, _ANCHOR_V7_SCHEMA, _ANCHOR_V6_SCHEMA,
+            _ANCHOR_SCHEMA, _ANCHOR_V8_SCHEMA, _ANCHOR_V7_SCHEMA, _ANCHOR_V6_SCHEMA,
             _ANCHOR_V5_SCHEMA,
             _ANCHOR_V4_SCHEMA)
         and a.get("seq", 0) > 0
@@ -6592,6 +7310,43 @@ def _status_doc(mode, alarms, blocked, st,
                if type((st or {}).get(
                    "append_witness_domain_at_seq"))
                is int else None),
+           "append_witness_log_entries": (
+               (st or {}).get("_append_log_entries")
+               if type((st or {}).get(
+                   "_append_log_entries")) is int
+               else None),
+           "append_witness_checkpoint_exact": bool(
+               (st or {}).get(
+                   "_append_checkpoint_exact")),
+           "append_witness_checkpoint_tail": (
+               (st or {}).get(
+                   "append_witness_checkpoint_tail")
+               if type((st or {}).get(
+                   "append_witness_checkpoint_tail"))
+               is str else None),
+           "append_receipt": (
+               (st or {}).get("_append_receipt")
+               if (st or {}).get(
+                   "_append_receipt")
+               in _RECEIPT_VALUES
+               else "unconfigured_named_owed"),
+           "append_receipt_at_seq": (
+               (st or {}).get(
+                   "_append_receipt_at_seq")
+               if type((st or {}).get(
+                   "_append_receipt_at_seq")) is int
+               else None),
+           "append_receipt_domain": (
+               (st or {}).get(
+                   "_append_receipt_domain")
+               if type((st or {}).get(
+                   "_append_receipt_domain")) is str
+               else "unconfigured_named_owed"),
+           "pre7_rotation_due": bool(
+               (st or {}).get(
+                   "_pre7_pruned_keys_underivable")
+               or (st or {}).get(
+                   "pre7_pruned_keys_seen")),
            "identical_copy_window": (
                "same_inode_same_tick_identical_"
                "content_named_not_closed"),
@@ -6708,6 +7463,17 @@ def _status_doc(mode, alarms, blocked, st,
             "append_witness_checkpoint_entries",
             "append_witness_domain",
             "append_witness_domain_at_seq",
+            "append_witness_log_entries",
+            "append_witness_checkpoint_exact",
+            "append_witness_checkpoint_tail",
+            "append_receipt",
+            "append_receipt_at_seq",
+            "append_receipt_domain",
+            "pre7_rotation_due",
+            "append_receipt",
+            "append_receipt_at_seq",
+            "append_receipt_domain",
+            "pre7_rotation_due",
             "identical_copy_window",
             "post_final_window",
             "coordinated_snapshot_replay",
@@ -7568,6 +8334,49 @@ def anchor_record_seq_check(pre, post, status,
                 is int and not isinstance(status.get(
                     "append_witness_domain_at_seq"),
                     bool) else None),
+            "append_receipt": (
+                status.get("append_receipt")
+                if type(status) is dict and status.get(
+                    "append_receipt")
+                in _RECEIPT_VALUES else None),
+            "append_receipt_at_seq": (
+                status.get("append_receipt_at_seq")
+                if type(status) is dict and type(
+                    status.get(
+                        "append_receipt_at_seq"))
+                is int and not isinstance(status.get(
+                    "append_receipt_at_seq"), bool)
+                else None),
+            "append_receipt_domain": (
+                status.get("append_receipt_domain")
+                if type(status) is dict and type(
+                    status.get(
+                        "append_receipt_domain"))
+                is str else None),
+            "append_witness_log_entries": (
+                status.get(
+                    "append_witness_log_entries")
+                if type(status) is dict and type(
+                    status.get(
+                        "append_witness_log_"
+                        "entries")) is int
+                and not isinstance(status.get(
+                    "append_witness_log_entries"),
+                    bool) else None),
+            "append_witness_checkpoint_exact": (
+                status.get(
+                    "append_witness_checkpoint_"
+                    "exact")
+                if type(status) is dict and type(
+                    status.get(
+                        "append_witness_checkpoint_"
+                        "exact")) is bool else None),
+            "pre7_rotation_due": (
+                status.get("pre7_rotation_due")
+                if type(status) is dict and type(
+                    status.get(
+                        "pre7_rotation_due")) is bool
+                else None),
             "append_witness_markers_present": (
                 type(status) is dict and all(
                     k in status for k in (
@@ -7578,6 +8387,13 @@ def anchor_record_seq_check(pre, post, status,
                         "append_witness_domain",
                         "append_witness_domain_"
                         "at_seq",
+                        "append_receipt",
+                        "append_receipt_at_seq",
+                        "append_receipt_domain",
+                        "append_witness_log_entries",
+                        "append_witness_checkpoint_"
+                        "exact",
+                        "pre7_rotation_due",
                         "pre7_pruned_tombstone_"
                         "keys"))),
             "identical_copy_window": (
@@ -7809,9 +8625,23 @@ def anchor_record_seq_check(pre, post, status,
             "DOMAIN junk (0/1 only); refusing "
             "fail-closed"), info
     info["require_append_domain"] = _require_dom
-    # Domain gate implies every append condition:
-    # never standalone/unauthenticated/retroactive.
-    _require_app = _require_app or _require_dom
+    _rec_env = os.environ.get(
+        _REQUIRE_APPEND_RECEIPT_ENV)
+    if _rec_env is None or _rec_env == "0":
+        _require_rec = False
+    elif _rec_env == "1":
+        _require_rec = True
+    else:
+        return alarms, (
+            "GS_PUBLISH_JOURNAL_REQUIRE_APPEND_"
+            "RECEIPT junk (0/1 only); refusing "
+            "fail-closed"), info
+    info["require_append_receipt"] = _require_rec
+    # Domain/receipt gates imply every append
+    # condition: never standalone/unauthenticated/
+    # retroactive.
+    _require_app = _require_app or _require_dom \
+        or _require_rec
     info["require_append_witness"] = _require_app
     if info["append_witness"] == "configured_blocked":
         return alarms, (
@@ -7863,7 +8693,22 @@ def anchor_record_seq_check(pre, post, status,
             is not int
             or info[
                 "append_witness_checkpoint_entries"]
-            <= 0):
+            <= 0
+            or info.get(
+                "append_witness_checkpoint_exact")
+            is not True
+            or type(info.get(
+                "append_witness_log_entries"))
+            is not int
+            or info["append_witness_log_entries"]
+            != info[
+                "append_witness_checkpoint_entries"]
+            or type(info.get(
+                "pre7_rotation_due")) is not bool
+            or (info.get(
+                "pre7_pruned_tombstone_keys")
+                == "underivable_named")
+            != info.get("pre7_rotation_due")):
         return alarms, (
             "anchor append witness markers "
             "missing/junk under require_append_"
@@ -7893,6 +8738,30 @@ def anchor_record_seq_check(pre, post, status,
                 "retroactive never earns independent-"
                 "domain; attestation is not restore-"
                 "domain proof); refusing"), info
+    if _require_rec:
+        _peek_seq = post.get("publish_seq") \
+            if type(post) is dict else None
+        _rstamp = info.get("append_receipt_at_seq")
+        if info.get("append_receipt") != \
+                "configured_current_keyed" or \
+                info.get("append_receipt_domain") == \
+                "disclosure_same_domain_as_log_" \
+                "named_not_proof" or \
+                type(_rstamp) is not int or \
+                type(_peek_seq) is not int or \
+                _peek_seq <= _rstamp:
+            return alarms, (
+                "anchor append receipt "
+                f"{info.get('append_receipt')} "
+                f"stamp={_rstamp} publish_seq="
+                f"{_peek_seq} under require_append_"
+                "receipt (current keyed second-"
+                "location receipt owed, post-stamp "
+                "record only; unconfigured/behind/"
+                "migration/retroactive never earns "
+                "coordinated-restore resistance; "
+                "attestation is not restore-domain "
+                "proof); refusing"), info
     if _require_app and info.get(
             "pre7_pruned_tombstone_keys") == \
             "underivable_named":

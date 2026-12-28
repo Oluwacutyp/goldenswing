@@ -220,12 +220,12 @@ def test_append_rotation_epoch_entry(
     journal.publish_files(d, [("a.json", b"v1")])
     st = json.loads(
         (d / journal.STATE_NAME).read_text())
-    assert st["schema"] == "publish-journal-state/10"
+    assert st["schema"] == "publish-journal-state/11"
     assert st["append_witness_seen"] is True
     anch = json.loads(
         (d / journal.ANCHOR_NAME).read_text())
     assert anch["schema"] == \
-        "publish-journal-anchor/8"
+        "publish-journal-anchor/9"
     assert anch["append_witness_seen"] is True
     derived, _ = journal._journal_key(KEY)
     token = journal.repair_epoch_rotate_token(
@@ -251,17 +251,15 @@ def test_append_behind_heals_on_publish(
         tmp_path, monkeypatch):
     d, log = _setup(tmp_path, monkeypatch)
     journal.publish_files(d, [("a.json", b"v1")])
-    # Truncate to a valid prefix: behind, named;
-    # next publish heals by appending current.
+    journal.publish_files(d, [("a.json", b"v2")])
+    # Witness11 whole-log checkpoint: truncating to
+    # a valid prefix blocks, never behind-heals.
     lines = log.read_bytes().split(b"\n")
     log.write_bytes(b"\n".join(lines[:1]) + b"\n")
     st = journal.anchor_status(d)
     assert st["append_witness"] == \
-        "configured_behind_heal_owed"
-    journal.publish_files(d, [("a.json", b"v2")])
-    st = journal.anchor_status(d)
-    assert st["append_witness"] == \
-        "configured_current_keyed"
+        "configured_blocked"
+    assert "checkpoint" in st["blocked"]
 
 
 def test_append_shared_log_two_dirs(
