@@ -37,7 +37,9 @@ def test_publish_and_recover_none(tmp_path):
     assert (tmp_path / "b.json").read_bytes() == b"new-b"
     assert journal.recover_publish(tmp_path) == {
         "action": "none", "files": [],
-        "auth_mode": "no_journal"}
+        "auth_mode": "no_journal",
+        "freshness_mode": "no_journal",
+        "journal_age_s": None}
     # Legacy lock persists by design: mixed-version
     # exclusion (never unlinked).
     assert (tmp_path / journal.LOCK_NAME).exists()

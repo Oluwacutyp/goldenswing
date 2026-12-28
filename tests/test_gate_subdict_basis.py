@@ -383,11 +383,14 @@ def test_vertical_rollback_and_rollback_failure(
     real_replace = os.replace
     calls = {"n": 0}
 
-    def flaky(src, dst):
-        calls["n"] += 1
-        if calls["n"] == 2:
-            raise OSError("injected swap failure")
-        return real_replace(src, dst)
+    def flaky(src, dst, **kw):
+        # Fail the first target swap (journal/state
+        # dotfile replaces are not swaps).
+        if not str(dst).startswith("."):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("injected swap failure")
+        return real_replace(src, dst, **kw)
 
     monkeypatch.setattr(os, "replace", flaky)
     refusal = ns["_stamp_bundle"](tmp_path)
@@ -396,16 +399,18 @@ def test_vertical_rollback_and_rollback_failure(
     monkeypatch.undo()
     after = {p.name: p.read_bytes()
              for p in tmp_path.iterdir()
-             if p.name != ".publish-journal.lock"}
+             if p.name not in (".publish-journal.lock",
+                      ".publish-journal.state")}
     assert after == before
     # Rollback itself failing is named distinctly.
     calls["n"] = 0
 
-    def flaky2(src, dst):
-        calls["n"] += 1
-        if calls["n"] >= 2:
-            raise OSError("injected failure")
-        return real_replace(src, dst)
+    def flaky2(src, dst, **kw):
+        if not str(dst).startswith("."):
+            calls["n"] += 1
+            if calls["n"] >= 1:
+                raise OSError("injected failure")
+        return real_replace(src, dst, **kw)
 
     monkeypatch.setattr(os, "replace", flaky2)
     refusal = ns["_stamp_bundle"](tmp_path)
@@ -417,5 +422,6 @@ def test_vertical_rollback_and_rollback_failure(
     assert not (tmp_path / ".publish-journal.json").exists()
     after = {p.name: p.read_bytes()
              for p in tmp_path.iterdir()
-             if p.name != ".publish-journal.lock"}
+             if p.name not in (".publish-journal.lock",
+                      ".publish-journal.state")}
     assert after == before

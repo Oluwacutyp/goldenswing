@@ -56,7 +56,7 @@ def test_bound_journal_schema_and_recovers(tmp_path):
     _crash(tmp_path, key=KEY)
     doc = json.loads(
         (tmp_path / journal.JOURNAL_NAME).read_text())
-    assert doc["schema"] == "publish-journal/3"
+    assert doc["schema"] == "publish-journal/4"
     assert len(doc["auth"]["dir_binding"]) == 64
     assert str(tmp_path) not in json.dumps(doc)
     result = journal.recover_publish(tmp_path, key=KEY)
@@ -158,8 +158,9 @@ def test_unauthenticated_v2_recovers_named_unbound(tmp_path):
     _crash(tmp_path)
     path = tmp_path / journal.JOURNAL_NAME
     doc = json.loads(path.read_text())
-    doc["schema"] = "publish-journal/2"
-    doc["auth"] = {"mode": "unauthenticated_no_key"}
+    doc = {"schema": "publish-journal/2",
+           "txid": doc["txid"], "files": doc["files"],
+           "auth": {"mode": "unauthenticated_no_key"}}
     path.write_text(json.dumps(doc))
     result = journal.recover_publish(tmp_path)
     assert result["auth_mode"] == \
