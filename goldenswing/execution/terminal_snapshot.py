@@ -679,7 +679,17 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "serving_everyone", "open_to_everyone",
                       "public_access_live",
                       "customer_access_live", "fully_launched",
-                      "fully_released"}
+                      "fully_released", "universe_live",
+                      "cosmos_ready", "galaxy_live",
+                      "all_humans_live", "everyone_live",
+                      "open_access_live", "migration_done",
+                      "switch_done", "transition_complete",
+                      "handover_complete", "rollout_finished",
+                      "launch_finished", "release_finished",
+                      "deployment_finished", "serving_world",
+                      "serving_planet", "humanity_live",
+                      "earth_live", "global_launch_complete",
+                      "world_launch_complete"}
 
 
 def _claimed_key(key) -> bool:
@@ -755,7 +765,16 @@ def _claimed_truthy(item) -> bool:
                       "everyone ready", "all users live",
                       "migration complete", "traffic switched",
                       "fully launched", "fully released",
-                      "users live", "public launch"):
+                      "users live", "public launch",
+                      "universe live", "cosmos ready",
+                      "galaxy live", "all humans live",
+                      "everyone live", "open access live",
+                      "migration done", "switch done",
+                      "transition complete", "handover complete",
+                      "rollout finished", "launch finished",
+                      "release finished", "deployment finished",
+                      "serving world", "serving planet",
+                      "humanity live", "earth live"):
             return True
         compact = item.strip().replace("\ufe0f", "").replace(" ", "")
         if compact and all(ch in "✓✔✅🟢🟩👍💚👌🆗💯🚀"
