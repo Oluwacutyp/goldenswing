@@ -1111,7 +1111,9 @@ def validate_gate_basis_sidecar(out: Path,
                 _journal.reader_identity_strength(
                     _held)
             anchor_info["sandwich_final_window"] = \
-                "named_post_final_swap_window"
+                ("named_post_final_swap_same_inode_"
+                 "same_tick_status_not_rechecked_"
+                 "post_lock_window")
         if type(anchor_info) is dict:
             anchor_info["verdict_sha256"] = \
                 _journal._sha(verdict_bytes)

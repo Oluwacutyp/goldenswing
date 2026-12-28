@@ -888,7 +888,9 @@ def load_context_maps(path, anchor_info=None,
                 _journal.reader_identity_strength(
                     _held)
             anchor_info["sandwich_final_window"] = \
-                "named_post_final_swap_window"
+                ("named_post_final_swap_same_inode_"
+                 "same_tick_status_not_rechecked_"
+                 "post_lock_window")
         if type(anchor_info) is dict:
             anchor_info.update({
                 "anchor_auth_alarms": sorted(set(

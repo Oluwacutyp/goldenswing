@@ -247,6 +247,15 @@ identity. Sandwich re-read pins file identity
 via rewrite/rename drifts identity and refuses;
 same-inode restore preserving every timestamp is
 the remaining indistinguishable case, named.
+Ancestor bound: even clean external/witness scope
+protects dir+parent only -- a configured anchor or
+witness under a restored ancestor (grandparent/home
+tree) is restored with it. restore_scope_bound names
+that bound on every status/info, never whole-tree.
+Bloom replay proof is probable-only once exact
+entries merge-drop: bloom-only hits refuse by name
+(txid_bloom_probable_replay), never dressed exact
+already-seen; status carries the FP estimate.
 Witness migration honesty: a pre-marker snapshot
 restore plus witness-file deletion is indistinguishable
 from first witness wiring, so first wiring after
@@ -1562,8 +1571,12 @@ def _check_anchor(directory, state, anchors,
             "default_sibling_parent_restore_"
             "unprotected")
     elif source.startswith("external_configured") \
-            and _ext is not None and \
-            Path(_ext).parent == Path(directory).parent \
+            and _ext is not None and (
+                Path(_ext).parent ==
+                Path(directory).parent or str(
+                    Path(_ext)).startswith(
+                    str(Path(directory).parent)
+                    + os.sep)) \
             and _resolve_witness_dir(
                 directory)[0] is None:
         modes.append(
@@ -1870,6 +1883,73 @@ def _txid_seen(state, digest) -> bool:
         for seg in (state or {}).get(
             "pruned_segments") or []
         if type(seg) is dict)
+
+
+def _txid_seen_detail(state, digest, seq=None) -> str:
+    """exact | bloom_probable | none. Exact kept/
+    segment entries are proof; a Bloom-only hit after
+    entries merge-dropped is probable (false positive
+    bounded, named) and must never be dressed as
+    exact already-seen by callers that would skip
+    seq advance or replay-refuse silently."""
+    if digest in _seen_txids(state):
+        return "exact"
+    _unknown = False
+    for seg in (state or {}).get(
+            "pruned_segments") or []:
+        if type(seg) is not dict:
+            continue
+        if type(seg.get("entries")) is not list and \
+                type(seg.get("txid_bloom")) is not str:
+            _unknown = True
+            continue
+        # Entries-complete segment: bloom hit is a
+        # proven false positive, exact list decides.
+        if type(seg.get("entries")) is list and \
+                type(seg.get("count")) is int and \
+                len(seg["entries"]) >= seg["count"]:
+            continue
+        # Seq proves FP: a txid recorded at seq cannot
+        # sit in a segment pruned upto an earlier seq.
+        if seq is not None and type(
+                seg.get("upto_seq")) is int and \
+                seg["upto_seq"] < seq:
+            continue
+        if _bloom_has(seg.get("txid_bloom"), digest):
+            return "bloom_probable"
+    return "unknown_proof_missing" if _unknown \
+        else "none"
+
+
+def _bloom_fp_estimate(state):
+    """Approx Bloom FP probability for a fresh txid,
+    from per-segment popcount (forged all-ones bloom
+    estimates ~1, not count-laundered ~0), combined
+    1-prod(1-p_i) over bloom-only segments (exact-
+    entries-complete segments answer exact, excluded).
+    None when no bloom-only segment. Estimate only,
+    unauthenticated unless state_auth is HMAC."""
+    _survive = 1.0
+    _any = False
+    for seg in (state or {}).get(
+            "pruned_segments") or []:
+        if type(seg) is not dict:
+            continue
+        if type(seg.get("txid_bloom")) is not str:
+            continue
+        if type(seg.get("entries")) is list and \
+                type(seg.get("count")) is int and \
+                len(seg["entries"]) >= seg["count"]:
+            continue
+        try:
+            _bits = bin(int(
+                seg["txid_bloom"], 16)).count("1")
+        except ValueError:
+            continue
+        _any = True
+        _survive *= 1.0 - (
+            _bits / _BLOOM_BITS) ** _BLOOM_K
+    return (1.0 - _survive) if _any else None
 
 
 def _seen_txids(state):
@@ -2245,7 +2325,21 @@ def _record_seen(directory, txid, derived_key, dir_fd,
     digest = _txid_hash(txid)
     genesis_first = state.get("seq", 0) == 0 and \
         not state["seen"]
-    already = _txid_seen(state, digest)
+    _seen_detail = _txid_seen_detail(
+        state, digest, seq=seq)
+    if _seen_detail == "bloom_probable":
+        raise PublishRefused(
+            "txid_bloom_probable_replay: txid hits "
+            "pruned-segment Bloom only (exact entries "
+            "merge-dropped; false positive possible, "
+            f"fp_estimate={_bloom_fp_estimate(state)}); "
+            "refusing rather than dressing probable "
+            "as exact already-seen -- fresh publish "
+            "retries with a fresh txid; journal "
+            "recovery txid is fixed, operator repair "
+            "owed (verify artifact bytes against "
+            "journal, then retire journal by hand)")
+    already = _seen_detail == "exact"
     if not already:
         if seq is not None and seq <= state.get("seq", 0):
             raise PublishRefused(
@@ -2729,6 +2823,32 @@ def _load_journal(directory: Path, key=None,
             f"{state.get('seq', 0)} + 1 (intermediate "
             "completions missing/rolled back); journal "
             "kept, refusing before any swap")
+    _detail = _txid_seen_detail(
+        state, _txid_hash(txid),
+        seq=doc.get("seq") if seq_schema else None) \
+        if state is not None else "none"
+    if _detail == "bloom_probable" and not (
+            seq_schema and doc["seq"] ==
+            state.get("seq", 0) + 1):
+        # All schemas, before any swap: legacy journal
+        # probable replay must not roll forward then
+        # refuse in cleanup. Seq==state+1 crash-before-
+        # record with seq-proven FP already filtered
+        # by segment upto_seq in detail.
+        raise PublishRefused(
+            "txid_bloom_probable_replay: journal txid "
+            "hits pruned Bloom only (probable, not "
+            "exact); journal kept, refusing before "
+            "any swap fail-closed; operator repair "
+            "owed")
+    if _detail == "unknown_proof_missing" and not (
+            seq_schema and doc["seq"] ==
+            state.get("seq", 0) + 1):
+        raise PublishRefused(
+            "segment_replay_proof_missing: pruned "
+            "segment without entries/bloom, journal "
+            "replay undecidable; journal kept, "
+            "refusing before any swap")
     if seq_schema and state is not None and \
             doc["seq"] <= state.get("seq", 0) and \
             not _txid_seen(state, _txid_hash(txid)):
@@ -2737,9 +2857,8 @@ def _load_journal(directory: Path, key=None,
             f"seq {doc['seq']} <= state seq "
             f"{state.get('seq', 0)} with unseen txid; "
             "journal kept, refusing before any swap")
-    doc["_seen"] = bool(state) and \
-        _txid_seen(state, _txid_hash(txid)) \
-        if state else False
+    doc["_seen_detail"] = _detail
+    doc["_seen"] = doc["_seen_detail"] == "exact"
     if _skip_auth:
         doc["_anchor_mode"] = "unchecked_reader_skip"
         doc["auth_mode"] = mode
@@ -3048,7 +3167,15 @@ def _restore_scope(mode):
             "witness_unconfigured_after_seen",
             "witness_missing", "witness_genesis",
             "witness_migration", "witness_home_shared")
-    if "external_configured" in mode:
+    _ext_weak = (
+        "configured_sibling_parent_restore" in mode
+        or "external_anchored" not in mode or any(
+            w in mode for w in weak))
+    if "external_configured" in mode and not (
+            _ext_weak and
+            "witness_anchored" in mode and
+            "witness_configured" in mode and
+            "[hmac-sha256]" in mode):
         if "configured_sibling_parent_restore" in mode:
             return ("configured_sibling_parent_"
                     "restore_unprotected")
@@ -3101,6 +3228,28 @@ def _restore_scope(mode):
     return "unknown_unverified"
 
 
+def _restore_scope_bound(scope):
+    """Ancestor bound for a restore_scope: clean
+    external/witness earns dir+parent restore
+    detection ONLY. An anchor/witness living under a
+    restored ancestor (grandparent, home tree) is
+    restored with it -- named on every status/info,
+    never dressed whole-tree. Weak scopes protect
+    not even parent restore."""
+    if scope in ("operator_configured_external",
+                 "witness_external"):
+        return ("dir_and_parent_only_ancestor_"
+                "restore_unprotected")
+    if scope in ("witness_external_post_migration",
+                 "operator_configured_external_"
+                 "post_migration"):
+        return ("dir_and_parent_only_post_migration_"
+                "ancestor_restore_unprotected")
+    if scope == "unverified_genesis_or_migration":
+        return "unverified_no_restore_bound"
+    return "none_parent_restore_unprotected"
+
+
 def _status_doc(mode, alarms, blocked, st,
                 seq_default=None, scope=None):
     seen = (st or {}).get("seen", [])
@@ -3122,14 +3271,19 @@ def _status_doc(mode, alarms, blocked, st,
                if type((st or {}).get(
                    "witness_migration_at_seq")) is int
                else None),
-           "restore_scope": scope or _restore_scope(mode)}
+           "restore_scope": scope or _restore_scope(mode),
+           "pruned_bloom_fp_estimate":
+               _bloom_fp_estimate(st)}
+    doc["restore_scope_bound"] = \
+        _restore_scope_bound(doc["restore_scope"])
     doc["status_generation"] = _sha(json.dumps(
         {k: doc[k] for k in (
             "anchor_mode", "blocked", "seq", "head",
             "state_auth", "seen_txids",
             "seen_name_hashes", "pruned_segments",
             "witness_migration_at_seq",
-            "restore_scope")},
+            "restore_scope", "restore_scope_bound",
+            "pruned_bloom_fp_estimate")},
         sort_keys=True, separators=(",", ":"),
         allow_nan=False).encode("utf-8"))
     return doc
@@ -3209,8 +3363,14 @@ def anchor_status(directory, key=None,
                   "post_migration"):
         _ext, _src = _resolve_external_anchor(
             anchor_path, directory)
-        if _ext is not None and Path(_ext).parent == \
-                Path(directory).parent:
+        if _ext is not None and (
+                Path(_ext).parent ==
+                Path(directory).parent or str(
+                    Path(_ext)).startswith(
+                    str(Path(directory).parent)
+                    + os.sep)) and \
+                _resolve_witness_dir(
+                    directory)[0] is None:
             # Configured but sibling: parent restore
             # takes it, same weakness as default.
             _scope = ("configured_sibling_parent_"
@@ -3650,6 +3810,20 @@ def anchor_record_seq_check(pre, post, status,
                 (status or {}).get("anchor_mode"))
             if type(status) is dict else
             "unknown_unverified",
+            # Bound derived from scope, never trusted
+            # from status (forged bound cannot dress
+            # weak scope as dir+parent protected).
+            "restore_scope_bound":
+                _restore_scope_bound(
+                    (status or {}).get("restore_scope")
+                    or _restore_scope(
+                        (status or {}).get(
+                            "anchor_mode"))
+                    if type(status) is dict
+                    else "unknown_unverified"),
+            "pruned_bloom_fp_estimate": (
+                status.get("pruned_bloom_fp_estimate")
+                if type(status) is dict else None),
             "require_external_anchor": None,
             "witness_migration_at_seq": (
                 status.get("witness_migration_at_seq")
@@ -3703,13 +3877,24 @@ def anchor_record_seq_check(pre, post, status,
             "+parent restore would read current; "
             "operator-configured external or clean "
             "witness anchor outside the restored "
-            "tree owed); "
+            "tree owed; even clean scope bounds at "
+            "dir+parent, ancestor restore "
+            "unprotected); "
             "refusing"), info
     _armed = bool(_require) or _max_lag is not None
     if authenticated and not keyed:
         return alarms, (
             "anchor authenticated without keyed "
             "(inconsistent flags); refusing"), info
+    info["restore_scope_bound_alarm"] = (
+        "ancestor_restore_unprotected_bound"
+        if "ancestor_restore_unprotected" in
+        info["restore_scope_bound"] else None)
+    if type(info["pruned_bloom_fp_estimate"]) \
+            is not float or not (
+                0.0 <= info[
+                    "pruned_bloom_fp_estimate"] <= 1.0):
+        info["pruned_bloom_fp_estimate"] = None
     _weak_scope = info["restore_scope"].startswith(
         ("default_sibling_", "configured_sibling_",
          "in_dir_only_", "witness_unconfigured_",
@@ -4585,9 +4770,15 @@ def reader_status_recheck(held, status, directory):
             "witness_migration_at_seq",
             "anchor_mode",
             "blocked", "state_auth", "restore_scope",
+            "restore_scope_bound",
+            "pruned_bloom_fp_estimate",
             "status_generation")
     if any(again.get(k) != status.get(k)
-           for k in keys):
+           for k in keys
+           if k in status or k not in (
+               "restore_scope_bound",
+               "pruned_bloom_fp_estimate",
+               "status_generation")):
         return ("anchor status changed during read "
                 "(pinned generation drift: raw writer "
                 "or concurrent publish); refusing")
@@ -4704,7 +4895,34 @@ def reader_final_recheck(held):
             return (f"reader final recheck {name} "
                     "content drift after verify; "
                     "refusing")
-    return None
+    # Second stat pass after content re-reads: a swap
+    # landing during the hash pass (same-tick restore
+    # racing the recheck itself) drifts identity here
+    # instead of passing on the first pass. Swap after
+    # THIS returns remains the named caller window;
+    # same-inode+same-tick+identical-content restore
+    # remains indistinguishable, named not closed.
+    if not set(_hashes) <= set(_ids):
+        return ("reader final recheck hash-only "
+                "pinned names without identity; "
+                "refusing")
+    drift = reader_lock_recheck(held)
+    if drift:
+        return drift
+    for name, identity in _ids.items():
+        try:
+            _now = _stat_at(held._dir_fd, name)
+        except OSError as exc:
+            return (f"reader final recheck {name} "
+                    f"vanished on second pass: {exc}; "
+                    "refusing")
+        if _identity_of(_now, held._dir_fd,
+                        name) != identity:
+            return (f"reader final recheck {name} "
+                    "identity drift on second pass "
+                    "(swap during final recheck); "
+                    "refusing")
+    return reader_lock_recheck(held)
 
 
 def _acquire_lock(directory: Path):
@@ -5339,7 +5557,15 @@ def publish_files(directory, writes, *,
             allow_unbound=allow_unbound,
             allow_rollback=allow_rollback,
             anchor_path=anchor_path)
+        _rerolls = 0
         while _txid_seen(state, _txid_hash(txid)):
+            _rerolls += 1
+            if _rerolls > 64:
+                raise PublishRefused(
+                    "txid_bloom_saturation: 64 fresh "
+                    "txids hit seen/Bloom (fp_estimate="
+                    f"{_bloom_fp_estimate(state)}); "
+                    "refusing instead of livelock")
             txid = secrets.token_hex(8)
         for name, raw in prepared:
             if _exists_at(dir_fd, name) and not \

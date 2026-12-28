@@ -272,7 +272,13 @@ def readiness(*, export=None, manifest=None, identity=None,
                                 "record_publish_seq"]
                             > _ainfo[
                                 "witness_migration_at_seq"])
-                    ) or \
+                    ) or _ainfo.get(
+                        "restore_scope_bound") not in (
+                        "dir_and_parent_only_ancestor_"
+                        "restore_unprotected",
+                        "dir_and_parent_only_post_"
+                        "migration_ancestor_restore_"
+                        "unprotected") or \
                     any(t in _mode for t in (
                         "optout", "genesis",
                         "migration_unverified",
@@ -283,6 +289,7 @@ def readiness(*, export=None, manifest=None, identity=None,
                     "gate verdict anchor honesty "
                     f"mode={_mode!r} restore_scope="
                     f"{_ainfo.get('restore_scope')} "
+                    f"bound={_ainfo.get('restore_scope_bound')} "
                     f"stream_lag="
                     f"{_ainfo.get('stream_seq_lag')} "
                     "reader_lock="
