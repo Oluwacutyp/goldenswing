@@ -20791,9 +20791,164 @@ def anchor_record_seq_check(pre, post, status,
                 _repair_head_shape64(),
                 _generation_shape64())):
             _coh64(_tk64, _st64)
+
+    # Witness65: coherence covered two
+    # hundred sixty-two relations only.
+    # Candidates assessed: name-hash
+    # None order under clock skew,
+    # fabricated-distinct hashes,
+    # crafted-legacy current ck0 and
+    # prefix-junk domain strings stay
+    # accepted named residuals --
+    # originated finer conjunctions
+    # built instead: repair keys hash
+    # shape, repair chain digest shape,
+    # repair epoch anchor shape, head
+    # shape, repair chain shape, state
+    # auth shape, seen name hashes
+    # element shape and status
+    # generation auth shape
+    # conjunctions. Name eight
+    # coherence trusts on every return.
+    # Raw producer values are inputs;
+    # fallback never manufactures
+    # coherence from junk/absent;
+    # incoherent named; evil-eq never
+    # crashes. Junk knobs/blocked
+    # (incl. falsy) void all eight.
+    # Display only; gates/refusal
+    # order unchanged.
+    def _finalize65():
+        def _coh65(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _sha65(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        _seq65 = _raw("seq")
+        def _seq_ok65():
+            return _has("seq") \
+                and type(_seq65) is int \
+                and _seq65 >= 0
+        def _none_sha65(_field):
+            _v = _raw(_field)
+            if not _seq_ok65() \
+                    or not _has(_field):
+                return None
+            return bool(
+                _v is None or _sha65(_v))
+        def _repair_chain_shape65():
+            _v = _raw("repair_chain")
+            if not _seq_ok65() or not _has(
+                    "repair_chain"):
+                return None
+            return bool(
+                type(_v) is str and _v in (
+                    "legacy_base_unverified_"
+                    "named",
+                    "recomputed_current_epoch",
+                    "genesis_or_epoch_base"))
+        def _state_auth_shape65():
+            _v = _raw("state_auth")
+            if not _seq_ok65() or not _has(
+                    "state_auth"):
+                return None
+            _bases65 = (
+                "hmac-sha256",
+                "hmac-sha256+legacy_"
+                "fields_unauthenticated",
+                "authenticated_"
+                "unverified_override",
+                "unauthenticated_"
+                "downgrade_override",
+                "unauthenticated_no_key")
+            return bool(
+                _v is None or (
+                    type(_v) is str and (
+                        _v in _bases65 or (
+                            _v.endswith(
+                                "+state-transplant-"
+                                "override")
+                            and _v[:-len(
+                                "+state-transplant-"
+                                "override")]
+                            in _bases65))))
+        def _seen_name_shape65():
+            _v = _raw("seen_name_hashes")
+            if not _seq_ok65() or not _has(
+                    "seen_name_hashes") \
+                    or type(_v) is not list:
+                return None
+            return bool(all(
+                _e is None or (
+                    type(_e) is list and all(
+                        _sha65(_h) for _h in _e))
+                for _e in _v))
+        def _gen_auth_shape65():
+            _v = _raw(
+                "status_generation_auth")
+            if not _seq_ok65() or not _has(
+                    "status_generation_auth"):
+                return None
+            return bool(
+                type(_v) is str and _v in (
+                    "hmac-sha256",
+                    "junk_key_refused_"
+                    "generation_never_verifies",
+                    "unkeyed_consistency_"
+                    "named_not_authenticity"))
+        for _tk65, _st65 in zip((
+                "repair_keys_hash_shape_"
+                "conjunction_coherence_trust",
+                "repair_chain_digest_shape_"
+                "conjunction_coherence_trust",
+                "repair_epoch_anchor_shape_"
+                "conjunction_coherence_trust",
+                "head_shape_"
+                "conjunction_coherence_trust",
+                "repair_chain_shape_"
+                "conjunction_coherence_trust",
+                "state_auth_shape_"
+                "conjunction_coherence_trust",
+                "seen_name_hashes_element_"
+                "shape_conjunction_"
+                "coherence_trust",
+                "status_generation_auth_"
+                "shape_conjunction_"
+                "coherence_trust"), (
+                _none_sha65("repair_keys_hash"),
+                _none_sha65(
+                    "repair_chain_digest"),
+                _none_sha65(
+                    "repair_epoch_anchor"),
+                _none_sha65("head"),
+                _repair_chain_shape65(),
+                _state_auth_shape65(),
+                _seen_name_shape65(),
+                _gen_auth_shape65())):
+            _coh65(_tk65, _st65)
     _finalize62()
     _finalize63()
     _finalize64()
+    _finalize65()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
