@@ -15633,10 +15633,276 @@ def anchor_record_seq_check(pre, post, status,
                 _ad_state = False
         _coh44("alarms_duplicate_epoch_"
                "coherence_trust", _ad_state)
+
+    # Witness45: coherence covered one
+    # hundred two relations only; receipt
+    # hashes vs segment hashes, checkpoint
+    # tail vs repair/segment hashes, repair
+    # keys/digest vs cross hashes, seen and
+    # segment name hashes vs txids, epoch
+    # anchor vs repair hashes, name hashes
+    # vs core hashes, and segment commit/
+    # entry hashes vs core hashes were
+    # per-field only. Candidates assessed:
+    # bloom entries-absent exactness has no
+    # deterministic bound beyond popcount/
+    # estimate (w42/w36); domain vs receipt
+    # stamp order is producer-variable by
+    # wiring order; checkpoint tail vs
+    # generation/epoch-anchor already exact
+    # (w44); repair capacity vs receipts
+    # already exact (w35/w42) -- originated
+    # cross-hash equivalents built instead.
+    # Name eight coherence trusts on every
+    # return. Raw status producer values are
+    # inputs; fallback never manufactures
+    # coherence from junk/absent; incoherent
+    # named; evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void all
+    # eight. Display only; gates/refusal
+    # order unchanged.
+    def _finalize45():
+        def _coh45(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _sha(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        def _hash_sets():
+            _seen = _raw("seen_txids")
+            _names = _raw("seen_name_hashes")
+            _segs = _raw("pruned_segments")
+            if type(_seen) is not list or not all(
+                    _sha(_x) for _x in _seen) \
+                    or type(_names) is not list \
+                    or type(_segs) is not list:
+                return None
+            try:
+                _name_set = set()
+                for _n in _names:
+                    if _n is None:
+                        continue
+                    if type(_n) is not list or \
+                            not all(_sha(_x)
+                                    for _x in _n):
+                        return None
+                    _name_set |= set(_n)
+                _heads = []
+                _commits = []
+                _entries = []
+                _seg_names = set()
+                for _s in _segs:
+                    if type(_s) is not dict:
+                        return None
+                    _h = _s.get("heads")
+                    if _h is not None:
+                        if type(_h) is not list or \
+                                not all(_sha(_x)
+                                        for _x in _h):
+                            return None
+                        _heads += _h
+                    if _sha(_s.get("head")):
+                        _heads.append(_s["head"])
+                    elif _s.get("head") is not None:
+                        return None
+                    if not _sha(_s.get("commit")):
+                        return None
+                    _commits.append(_s["commit"])
+                    _e = _s.get("entries")
+                    if _e is not None:
+                        if type(_e) is not list:
+                            return None
+                        for _x in _e:
+                            if type(_x) is not dict \
+                                    or not _sha(_x.get(
+                                        "txid_sha256")):
+                                return None
+                            _entries.append(
+                                _x["txid_sha256"])
+                            _xn = _x.get("name_hashes")
+                            if _xn is not None:
+                                if type(_xn) is not list \
+                                        or not all(
+                                            _sha(_y)
+                                            for _y in _xn):
+                                    return None
+                                _seg_names |= set(_xn)
+                    _u = _s.get("name_hashes")
+                    if _u is not None:
+                        if type(_u) is not list or \
+                                not all(_sha(_x)
+                                        for _x in _u):
+                            return None
+                        _seg_names |= set(_u)
+                return (set(_seen), _name_set,
+                        set(_heads), set(_commits),
+                        set(_entries), _seg_names)
+            except Exception:
+                return None
+        _sets45 = _hash_sets() if _has(
+            "seen_txids", "seen_name_hashes",
+            "pruned_segments") else None
+        _core45 = {
+            "head": _raw("head"),
+            "repair_head": _raw("repair_head"),
+            "repair_chain_digest": _raw(
+                "repair_chain_digest"),
+            "repair_keys_hash": _raw(
+                "repair_keys_hash"),
+            "repair_epoch_anchor": _raw(
+                "repair_epoch_anchor"),
+            "append_receipt_chain": _raw(
+                "append_receipt_chain"),
+            "append_receipt_head_hash": _raw(
+                "append_receipt_head_hash"),
+            "append_witness_checkpoint_tail":
+                _raw(
+                    "append_witness_checkpoint_"
+                    "tail"),
+            "status_generation": _raw(
+                "status_generation")}
+        _core_ok = _has(*_core45) and all(
+            _v is None or _sha(_v) or (
+                type(_v) is str and _v in (
+                    "unconfigured_named_owed",
+                    "legacy_v1_migration_named"))
+            for _v in _core45.values())
+        def _vals(*_ks):
+            return [_core45[_k] for _k in _ks
+                    if _sha(_core45[_k])]
+        def _disjoint(_vals_list, *_sets):
+            try:
+                return bool(all(
+                    _v not in _s
+                    for _v in _vals_list
+                    for _s in _sets))
+            except Exception:
+                return False
+        if _sets45 is None or not _core_ok:
+            _states45 = [None] * 8
+        else:
+            (_seen45, _names45, _heads45,
+             _commits45, _entries45,
+             _segnames45) = _sets45
+            _seg_all = (_heads45 | _commits45
+                        | _entries45 | _segnames45)
+            _receipt45 = _vals(
+                "append_receipt_chain",
+                "append_receipt_head_hash")
+            _tail45 = _vals(
+                "append_witness_checkpoint_tail")
+            _repair45 = _vals(
+                "repair_chain_digest",
+                "repair_keys_hash")
+            _states45 = [
+                # Receipt chain/head hash whole
+                # receipt docs, never a segment
+                # head/commit/entry/name hash or
+                # seen txid/name they bind.
+                _disjoint(
+                    _receipt45, _seg_all,
+                    _seen45, _names45),
+                # Checkpoint tail hashes a log
+                # line, never repair digest/
+                # keys/epoch anchor or segment
+                # head/commit/entry/name hash.
+                _disjoint(
+                    _tail45,
+                    set(_repair45)
+                    | set(_vals(
+                        "repair_epoch_anchor")),
+                    _seg_all),
+                # Repair keys/digest hash repair
+                # state, never segment/seen/name
+                # hashes or receipt/tail hashes.
+                _disjoint(
+                    _repair45, _seg_all, _seen45,
+                    _names45,
+                    set(_receipt45) | set(_tail45)),
+                # Seen name hashes hash names,
+                # never a seen or pruned-entry
+                # txid.
+                _disjoint(
+                    list(_names45), _seen45,
+                    _entries45),
+                # Segment name hashes hash
+                # names, never an entry/seen
+                # txid or segment head/commit.
+                _disjoint(
+                    list(_segnames45), _entries45,
+                    _seen45, _heads45,
+                    _commits45),
+                # Epoch anchor digests
+                # predecessor state, never the
+                # repair keys/digest/head or
+                # journal head it anchors.
+                _disjoint(
+                    _vals("repair_epoch_anchor"),
+                    set(_repair45) | set(_vals(
+                        "repair_head", "head"))),
+                # Name hashes (seen+segment)
+                # hash names, never a core
+                # chain hash: repair digest/
+                # keys/epoch anchor, receipt,
+                # tail or generation.
+                _disjoint(
+                    list(_names45 | _segnames45),
+                    set(_repair45)
+                    | set(_receipt45)
+                    | set(_tail45)
+                    | set(_vals(
+                        "repair_epoch_anchor",
+                        "status_generation"))),
+                # Segment commits/entries hash
+                # segment state/txids, never a
+                # receipt, tail, repair keys/
+                # digest hash.
+                _disjoint(
+                    list(_commits45 | _entries45),
+                    set(_receipt45) | set(_tail45)
+                    | set(_repair45))]
+        for _tk45, _st45 in zip((
+                "receipt_hashes_segment_distinct_"
+                "coherence_trust",
+                "checkpoint_tail_repair_segment_"
+                "distinct_coherence_trust",
+                "repair_keys_digest_cross_"
+                "distinct_coherence_trust",
+                "seen_name_hashes_txid_disjoint_"
+                "coherence_trust",
+                "segment_name_hashes_txid_"
+                "disjoint_coherence_trust",
+                "epoch_anchor_repair_hashes_"
+                "distinct_coherence_trust",
+                "name_hashes_core_hashes_"
+                "distinct_coherence_trust",
+                "segment_commit_entry_core_"
+                "distinct_coherence_trust"),
+                _states45):
+            _coh45(_tk45, _st45)
     _finalize41()
     _finalize42()
     _finalize43()
     _finalize44()
+    _finalize45()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
