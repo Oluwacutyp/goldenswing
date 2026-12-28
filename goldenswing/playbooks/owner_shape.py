@@ -998,7 +998,17 @@ class OwnerShapePlaybook(Playbook):
                     signal=sig, entry_index=i,
                     exit_index=exit_idx, exit_reason=exit_reason,
                     r_net=float(sim["r"]),
-                    hold_bars=exit_idx - i),
+                    hold_bars=exit_idx - i,
+                    # Zero-risk open branch tolerates risk=0;
+                    # stamp only on a real denominator.
+                    r_gross=(float(sim["r"])
+                             + self.spread
+                             / abs(t.entry - t.stop))
+                    if t.entry != t.stop else None,
+                    r_risk_usd=float(abs(t.entry - t.stop))
+                    if t.entry != t.stop else None,
+                    precharged_spread_usd=float(self.spread)
+                    if t.entry != t.stop else None),
                 base_score=SLEEVE_BASE_SCORE, thesis=thesis,
                 context=context))
         return out

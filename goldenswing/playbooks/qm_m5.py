@@ -1288,6 +1288,12 @@ class QMPlaybookBase(Playbook):
                     signal=sig, entry_index=touch.touch_index,
                     exit_index=exit_idx, exit_reason=reason, r_net=r,
                     hold_bars=exit_idx - touch.touch_index,
+                    # _simulate charged SPREAD/touch.risk once;
+                    # stamp gross per trade so harness adapters
+                    # never restore via a guessed scalar.
+                    r_gross=r + SPREAD / touch.risk,
+                    r_risk_usd=float(touch.risk),
+                    precharged_spread_usd=SPREAD,
                 )
                 side = "long" if touch.direction == 1 else "short"
                 ladder = declare_ladder(

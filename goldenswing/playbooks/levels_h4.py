@@ -70,6 +70,7 @@ from ..live.trend_momentum import last_formation_bar
 from .base import Candidate, EngineContext, Playbook
 from .levels_qm import M15_PARAMS
 from .qm_m5 import (
+    SPREAD,
     _arrays,
     _Broken,
     _Pivot,
@@ -675,7 +676,10 @@ class LevelsH4SupBuyPlaybook(Playbook):
             _, _, _, r, exit_idx, reason = sim
             oc = Outcome(signal=sig, entry_index=m,
                          exit_index=exit_idx, exit_reason=reason,
-                         r_net=r, hold_bars=exit_idx - m)
+                         r_net=r, hold_bars=exit_idx - m,
+                         r_gross=r + SPREAD / touch.risk,
+                         r_risk_usd=float(touch.risk),
+                         precharged_spread_usd=SPREAD)
             out.append(Candidate(
                 playbook=self.name, outcome=oc,
                 base_score=float(sig.score),

@@ -281,5 +281,7 @@ def simulate_scalp(df: pd.DataFrame, sig: GoldenSignal, horizon: int = 8,
         entry_index=t + 1, exit_index=exit_idx,
         exit_reason=reason, r_net=float(r_gross - cost_r),
         hold_bars=exit_idx - t,
+        r_gross=float(r_gross), r_risk_usd=float(risk),
+        precharged_spread_usd=float(cost_f),
         cost_r=float(cost_r),
         target_r=float(target_r))

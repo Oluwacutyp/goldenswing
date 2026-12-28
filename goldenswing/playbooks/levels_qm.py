@@ -112,6 +112,7 @@ from ..contextmap import HuntingGround
 from .base import Candidate, EngineContext, sound_ohlc_frame
 from .qm_checklist import checklist_evidence
 from .qm_m5 import (
+    SPREAD,
     QMParams,
     QMPlaybookBase,
     _arrays,
@@ -409,6 +410,9 @@ class LevelsQMPlaybook(QMPlaybookBase):
                     signal=sig, entry_index=touch.touch_index,
                     exit_index=exit_idx, exit_reason=reason, r_net=r,
                     hold_bars=exit_idx - touch.touch_index,
+                    r_gross=r + SPREAD / touch.risk,
+                    r_risk_usd=float(touch.risk),
+                    precharged_spread_usd=SPREAD,
                 )
                 thesis = (
                     f"{self.name} long (touch bar {touch.touch_index}): "

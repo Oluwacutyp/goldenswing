@@ -7,8 +7,8 @@ TradeSample.r_gross, so TradeSample.r_net subtracted
 friction again — measured per-bar spread stacked on the
 flat charge, understating every harness sample fed by
 research_harness_proof.  Gross is now restored in the
-adapter; the harness charge (measured spread replacing
-the flat assumption) is the only one.
+producer stamp; the harness charge (measured spread
+replacing the flat assumption) is the only one.
 Forecast BLOCKED, live_allowed=false; no gate change.
 """
 import sys
@@ -46,19 +46,22 @@ def _bars(spread=0.24, n=6):
     return df
 
 
-def _cand(r_net=R_NET_IN):
+def _cand(r_net=R_NET_IN, **stamp):
     sig = SimpleNamespace(direction=1, entry_ref=4000.0,
                           invalidation=3990.0, index=0)
     outcome = SimpleNamespace(
         signal=sig, entry_index=1, exit_index=3,
-        exit_reason="target", r_net=r_net)
+        exit_reason="target", r_net=r_net,
+        r_gross=stamp.get("r_gross", 2.0),
+        r_risk_usd=stamp.get("r_risk_usd", RISK),
+        precharged_spread_usd=stamp.get(
+            "precharged_spread_usd", 0.24))
     return SimpleNamespace(outcome=outcome, playbook="qm_m15")
 
 
-def _one(spread=0.24, **kw):
-    kw.setdefault("precharged_spread_usd", 0.24)
+def _one(spread=0.24, cand=None):
     samples, skipped = samples_from_candidates(
-        [_cand()], _bars(spread), **kw)
+        [cand or _cand()], _bars(spread))
     assert skipped == 0 and len(samples) == 1
     return samples[0]
 
@@ -96,27 +99,33 @@ def test_no_spread_column_bundle_charges_once():
 
 
 def test_truly_gross_producer_names_zero_precharge():
-    s = _one(spread=0.24, precharged_spread_usd=0.0)
+    s = _one(spread=0.24, cand=_cand(
+        r_gross=R_NET_IN, precharged_spread_usd=0.0))
     assert s.r_gross == pytest.approx(R_NET_IN)
     assert s.r_net(ExecutionAssumptions.gs_export()) \
         == pytest.approx(R_NET_IN - 0.24 / RISK)
 
 
-def test_bad_precharge_refused_by_name():
+def test_bad_stamp_precharge_skips():
     for bad in (-0.24, float("nan"), float("inf"), "0.24",
                 True, 101.0):
-        with pytest.raises(ValueError,
-                           match="precharged_spread_usd"):
-            samples_from_candidates(
-                [_cand()], _bars(), precharged_spread_usd=bad)
+        samples, skipped = samples_from_candidates(
+            [_cand(precharged_spread_usd=bad)], _bars())
+        assert samples == [] and skipped == 1, bad
 
 
-def test_precharge_is_required_no_silent_default():
+def test_no_stamp_skips_never_guesses():
     # $0.24 is QM's parity charge, not universal ($0.45 v2
-    # family, configurable spreads): omitting it must fail
-    # closed, never restore a guessed scalar.
-    with pytest.raises(TypeError):
-        samples_from_candidates([_cand()], _bars())
+    # family, configurable spreads): an unstamped outcome
+    # is skipped+counted; there is no caller scalar to
+    # restore a guessed universal charge with.
+    cand = _cand()
+    del cand.outcome.r_gross
+    del cand.outcome.r_risk_usd
+    del cand.outcome.precharged_spread_usd
+    samples, skipped = samples_from_candidates(
+        [cand], _bars())
+    assert samples == [] and skipped == 1
 
 
 def test_zero_friction_guard_still_fires_on_restored():

@@ -2543,12 +2543,18 @@ class _HierarchyBase(Playbook):
                 sdf, sidx, stimeout, sentry = sim_spec
             trig = Trigger(self.shape, sidx, d, float(sentry),
                            float(stop), float(target))
+            # simulate() divides by (sentry-stop)*d — on the
+            # retest path sentry is the M1 fill, not the
+            # level entry `risk` was measured on.
+            sim_risk = (float(sentry) - stop) * d
+            if not math.isfinite(sim_risk) or sim_risk <= 0:
+                continue
             sim = simulate(sdf, trig, spread=self.spread,
                            timeout=stimeout)
             if sim is None:
                 if sidx != len(sdf) - 1:
                     continue
-                sim = {"r": -self.spread / risk, "exit": sidx,
+                sim = {"r": -self.spread / sim_risk, "exit": sidx,
                        "why": "open"}
             # Validate the sim result BEFORE active_until:
             # a junk exit/R/why was dropped by the emission
@@ -2618,7 +2624,13 @@ class _HierarchyBase(Playbook):
                 outcome=Outcome(
                     signal=sig, entry_index=i, exit_index=exit_idx,
                     exit_reason=why, r_net=float(sim["r"]),
-                    hold_bars=exit_idx - i),
+                    hold_bars=exit_idx - i,
+                    # Configurable spread: stamp per trade,
+                    # never a universal scalar downstream.
+                    r_gross=float(sim["r"])
+                    + self.spread / sim_risk,
+                    r_risk_usd=float(sim_risk),
+                    precharged_spread_usd=float(self.spread)),
                 base_score=SLEEVE_BASE_SCORE,
                 thesis=context["assessment"]["render"]
                 + f"; exit {why} {sim['r']:+.3f}R net",

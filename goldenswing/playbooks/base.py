@@ -3528,7 +3528,9 @@ def _sound_candidate(cand, playbook_name, n_bars: int) -> bool:
                           "r_net", "hold_bars", "exit_reason",
                           "partial_taken", "wicked_inv",
                           "ladder", "tp1_taken", "tp2_taken",
-                          "tp1_price", "tp2_price")):
+                          "tp1_price", "tp2_price", "r_gross",
+                          "r_risk_usd",
+                          "precharged_spread_usd")):
         return False
     from .signal_sanity import snapshot_signal
     snap = snapshot_signal(getattr(outcome, "signal", None))
@@ -3697,7 +3699,8 @@ def _candidate_identity(cand) -> str:
                      "hold_bars", "exit_reason",
                      "partial_taken", "wicked_inv", "ladder",
                      "tp1_taken", "tp2_taken", "tp1_price",
-                     "tp2_price"))
+                     "tp2_price", "r_gross", "r_risk_usd",
+                     "precharged_spread_usd"))
     return _identity_repr((
         cand.playbook, cand.thesis,
         _finite_number(cand.base_score), cand.context,
@@ -4477,7 +4480,9 @@ def _wrap_check(fn):
                                  "exit_reason", "partial_taken",
                                  "wicked_inv", "ladder",
                                  "tp1_taken", "tp2_taken",
-                                 "tp1_price", "tp2_price"))
+                                 "tp1_price", "tp2_price",
+                                 "r_gross", "r_risk_usd",
+                                 "precharged_spread_usd"))
                 watch_signal(getattr(outcome, "signal", None))
                 if isinstance(value.context, dict):
                     watch_dict(value.context)
@@ -4492,7 +4497,9 @@ def _wrap_check(fn):
                                      "partial_taken",
                                      "wicked_inv", "ladder",
                                      "tp1_taken", "tp2_taken",
-                                     "tp1_price", "tp2_price")) \
+                                     "tp1_price", "tp2_price",
+                                     "r_gross", "r_risk_usd",
+                                     "precharged_spread_usd")) \
                         != outcome_fields
                     if changed:
                         (value.playbook, value.base_score,
@@ -4503,7 +4510,9 @@ def _wrap_check(fn):
                                  "exit_reason", "partial_taken",
                                  "wicked_inv", "ladder",
                                  "tp1_taken", "tp2_taken",
-                                 "tp1_price", "tp2_price"),
+                                 "tp1_price", "tp2_price",
+                                 "r_gross", "r_risk_usd",
+                                 "precharged_spread_usd"),
                                 outcome_fields):
                             try:
                                 setattr(outcome, attr, want)

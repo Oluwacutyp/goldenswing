@@ -650,8 +650,7 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
 
 
 def samples_from_candidates(
-        candidates, bars: pd.DataFrame, *,
-        precharged_spread_usd: float,
+        candidates, bars: pd.DataFrame,
         ) -> tuple[list[TradeSample], int]:
     """Adapt playbook candidates to TradeSamples.
 
@@ -660,35 +659,43 @@ def samples_from_candidates(
     Junk candidates are skipped and counted — one corrupt
     candidate never aborts the batch, a negative index never
     wraps to the last bar, and a negative measured spread
-    never fabricates a profitable r_net.
+    never fabricates a profitable r_net.  Skips are one
+    aggregate count (open/unstamped/incoherent/geometry
+    indistinguishable — declared limitation).
 
-    ``outcome.r_net`` is NET, not gross: the playbook
-    simulators already charged a flat spread per trade
-    (QM parity $0.24/risk inside ``qm_m5._simulate``).
+    ``outcome.r_net`` is NET, not gross: playbook
+    simulators already charged their own friction (QM
+    $0.24/risk, v2 banked-fraction-scaled cost on a
+    buffered denominator, configurable spreads).
     Storing it as ``TradeSample.r_gross`` made
-    ``TradeSample.r_net`` subtract friction a second time
-    (measured per-bar spread on top of the flat charge).
-    Gross is therefore restored here —
-    ``r_gross = outcome.r_net + precharged_spread_usd/risk``
-    — so the harness charges friction exactly once: the
-    entry bar's measured spread replaces the producer's
-    flat assumption, it does not stack on it.  A producer
-    that charged a different flat spread (or none, truly
-    gross) must say so via ``precharged_spread_usd`` —
-    required, no default: $0.24 is QM's parity charge, not
-    a universal producer cost (the v2 family charges
-    $0.45 banked-fraction-scaled, hierarchy/owner_shape
-    spreads are configurable, and most producers divide
-    by a risk denominator this adapter cannot see; only
-    QM's denominator is exactly |entry_ref-invalidation|).
-    Scalar restore is exact for flat-precharge producers
-    on that denominator; others need producer-emitted
-    gross, not a guessed scalar."""
-    precharged = finite_number(precharged_spread_usd)
-    if precharged is None or not 0 <= precharged <= 100.0:
-        raise ValueError(
-            "precharged_spread_usd must be a finite USD/oz "
-            f"spread in [0, 100], got {precharged_spread_usd!r}")
+    ``TradeSample.r_net`` subtract friction a second time.
+
+    Gross comes only from the producer stamp:
+    ``r_gross`` / ``r_risk_usd`` / ``precharged_spread_usd``
+    per trade, coherence
+    ``r_net == r_gross - precharged/r_risk_usd`` verified
+    tight, gross move converted exactly
+    (``r_gross * r_risk_usd / risk``).  There is no caller
+    scalar: a flat restore is exact only when charge,
+    denominator, closedness and rounding all align, which
+    the adapter cannot verify — unstamped, partial-stamp
+    and incoherent-stamp candidates skip, counted, never
+    guessed.  Open/truncated outcomes (``open`` /
+    ``data_end`` marks, never exited) skip regardless of
+    stamp: minting them as closed samples charges full
+    spread for a trade that never exited.
+
+    Declared normalization: the harness charges ONE
+    measured round-trip spread.  Producer per-leg extra
+    friction (v2/ladder banked legs) is normalized away,
+    not carried — measured=flat reproduces producer
+    r_net only for single-charge producers.  Sample R is
+    gross-USD over signal-geometry risk
+    |entry_ref-invalidation|, which differs from producer
+    R on buffered/fill denominators (v2 samples read
+    larger); cross-playbook R mixes denominators by
+    construction, named here, not hidden.
+    """
     if type(bars) is not pd.DataFrame \
             or type(bars.index) is not pd.DatetimeIndex \
             or bars.index.tz is None or bars.index.hasnans \
@@ -773,6 +780,23 @@ def samples_from_candidates(
             # docstring) — gross is restored below, once
             # risk is known; never stored as-is.
             r_net_in = _plain_number(outcome.r_net)
+            # Producer stamp read ONCE (flipping property):
+            # raw presence decides stamped vs legacy; plain
+            # values decide coherence below.
+            _pg_raw = getattr(outcome, "r_gross", None)
+            _pr_raw = getattr(outcome, "r_risk_usd", None)
+            _pp_raw = getattr(
+                outcome, "precharged_spread_usd", None)
+            stamped = (_pg_raw is not None
+                       or _pr_raw is not None
+                       or _pp_raw is not None)
+            prod_gross = _plain_number(_pg_raw)
+            prod_risk = _plain_number(_pr_raw)
+            prod_pre = _plain_number(_pp_raw)
+            # Read once with the other outcome facts: a
+            # flipping exit_reason must not validate closed
+            # and export open (or the reverse).
+            exit_reason_raw = outcome.exit_reason
             playbook = cand.playbook
             if isinstance(playbook, str):
                 playbook = str.__str__(playbook)
@@ -814,10 +838,39 @@ def samples_from_candidates(
                     or risk > 1e7 or risk > 0.5 * entry_ref:
                 skipped += 1
                 continue
-            # Restore gross: undo the producer's flat
-            # precharge so TradeSample.r_net charges the
-            # measured/bundle friction exactly once.
-            r_gross = r_net_in + precharged / risk
+            # Restore gross so TradeSample.r_net charges
+            # the measured/bundle friction exactly once.
+            if exit_reason_raw in ("open", "data_end"):
+                # Never exited: a mark, not a closed sample,
+                # however honest its stamp.
+                skipped += 1
+                continue
+            if not stamped:
+                # Gross unknown: never restore a guessed
+                # universal charge ($0.24 is QM parity only).
+                skipped += 1
+                continue
+            if prod_gross is None or prod_risk is None \
+                    or prod_pre is None \
+                    or abs(prod_gross) > 1e6 \
+                    or not 0.001 <= prod_risk <= entry_ref \
+                    or not 0 <= prod_pre <= 100.0 \
+                    or abs(prod_gross * prod_risk) \
+                    > 2.0 * entry_ref \
+                    or abs(r_net_in - (prod_gross
+                                       - prod_pre
+                                       / prod_risk)) \
+                    > 1e-9 + 1e-9 * max(
+                        1.0, abs(prod_gross), abs(r_net_in),
+                        prod_pre / prod_risk):
+                # Junk/incoherent stamp (precharge cap 100
+                # stated: costlier producers skip, counted):
+                # corrupt facts skip, never guessed over.
+                skipped += 1
+                continue
+            # Gross move (USD/oz) is denominator-free;
+            # re-express on the adapter risk exactly.
+            r_gross = prod_gross * prod_risk / risk
             if not math.isfinite(r_gross) or abs(r_gross) > 1e6 \
                     or (r_gross != 0 and abs(r_gross) < 1e-12):
                 skipped += 1
@@ -846,9 +899,6 @@ def samples_from_candidates(
                 if spread is None or not 0 < spread <= 50.0:
                     skipped += 1
                     continue
-            # Read once: a flipping property must not validate
-            # one reason and export another (data8c).
-            exit_reason_raw = outcome.exit_reason
             sample_id = f"{re.sub(r'[^a-z0-9]', '', _canon_label(playbook))}-{entry_i}"
             if sample_id in seen_ids:
                 skipped += 1

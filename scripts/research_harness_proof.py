@@ -133,16 +133,14 @@ def main(argv: list[str] | None = None) -> int:
 
     populations = {}
     qm = QMM15Playbook().candidates(ctx)
-    # QM outcomes are net of the flat $0.24/risk precharge;
-    # name it so gross is restored and measured per-bar
-    # spread is charged exactly once, not stacked.
-    populations["qm_m15"] = samples_from_candidates(
-        qm, m15, precharged_spread_usd=0.24)
+    # QM/levels outcomes stamp producer-emitted gross per
+    # trade; no caller scalar — measured per-bar spread
+    # replaces the producer charge exactly once.
+    populations["qm_m15"] = samples_from_candidates(qm, m15)
     levels = LevelsQMPlaybook()
     levels.set_h4_frame(h4)
     populations["levels_qm"] = samples_from_candidates(
-        levels.candidates(ctx), m15,
-        precharged_spread_usd=0.24)
+        levels.candidates(ctx), m15)
 
     for name, (samples, skipped) in populations.items():
         print(f"\n== {name}: samples={len(samples)} skipped={skipped}")
