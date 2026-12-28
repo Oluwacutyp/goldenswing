@@ -735,7 +735,9 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "divine_ready", "godmode_live",
                       "omnipotent_ready", "omniscient_live",
                       "genesis_live", "phoenix_ready", "resurrection_complete", "rebirth_live", "utopia_ready", "paradise_live", "elysium_ready", "valhalla_live", "olympus_ready", "asgard_live", "heaven_ready", "eden_live", "arcadia_ready", "liberation_live", "salvation_ready", "redemption_live", "dawn_ready", "sunrise_live",
-                      "genesis_ready", "phoenix_live", "resurrection_live", "rebirth_ready", "utopia_live", "paradise_ready", "elysium_live", "valhalla_ready", "olympus_live", "asgard_ready", "heaven_live", "eden_ready", "arcadia_live", "liberation_ready", "salvation_live", "redemption_ready", "dawn_live", "sunrise_ready"}
+                      "genesis_ready", "phoenix_live", "resurrection_live", "rebirth_ready", "utopia_live", "paradise_ready", "elysium_live", "valhalla_ready", "olympus_live", "asgard_ready", "heaven_live", "eden_ready", "arcadia_live", "liberation_ready", "salvation_live", "redemption_ready", "dawn_live", "sunrise_ready",
+                      "aurora_live", "meridian_ready", "horizon_live", "daybreak_ready", "firstlight_live", "morningstar_ready", "solstice_live", "equinox_ready", "starlight_live", "moonrise_ready", "twilight_live", "golden_hour_ready", "blue_hour_live", "eventide_ready", "vesper_live",
+                      "aurora_ready", "meridian_live", "horizon_ready", "daybreak_live", "firstlight_ready", "morningstar_live", "solstice_ready", "equinox_live", "starlight_ready", "moonrise_live", "twilight_ready", "golden_hour_live", "blue_hour_ready", "eventide_live", "vesper_ready"}
 
 
 def _claimed_key(key) -> bool:
@@ -844,7 +846,8 @@ def _claimed_truthy(item) -> bool:
                       "awakened live", "celestial ready",
                       "divine live", "godmode ready",
                       "omnipotent live", "omniscient ready",
-                      "genesis live", "phoenix ready", "resurrection complete", "rebirth live", "utopia ready", "paradise live", "elysium ready", "valhalla live", "olympus ready", "asgard live", "heaven ready", "eden live", "arcadia ready", "liberation live", "salvation ready", "redemption live", "dawn ready", "sunrise live"):
+                      "genesis live", "phoenix ready", "resurrection complete", "rebirth live", "utopia ready", "paradise live", "elysium ready", "valhalla live", "olympus ready", "asgard live", "heaven ready", "eden live", "arcadia ready", "liberation live", "salvation ready", "redemption live", "dawn ready", "sunrise live",
+                      "aurora live", "meridian ready", "horizon live", "daybreak ready", "firstlight live", "morningstar ready", "solstice live", "equinox ready", "starlight live", "moonrise ready", "twilight live", "golden hour ready", "blue hour live", "eventide ready", "vesper live"):
             return True
         compact = item.strip().replace("\ufe0f", "").replace(" ", "")
         if compact and all(ch in "✓✔✅🟢🟩👍💚👌🆗💯🚀"
