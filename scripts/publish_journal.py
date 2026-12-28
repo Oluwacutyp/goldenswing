@@ -410,6 +410,15 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
+Witness19: clean current/stale naming earns only
+authenticated + HMAC-keyed generation; caller
+authenticated=True over unkeyed/forged status
+names current_unauthenticated (generation_
+unverified when it does not verify), info
+status_info_trust names the trust, and earning-
+looking bound/placement/attestation/append
+values downgrade when generation does not earn
+(keyed, or unkeyed under named opt-in).
 Witness18: armed/require gates (require_current/
 max_seq_lag, require_external/ancestor, require
 append/domain/receipt) earn only on HMAC-keyed
@@ -8991,7 +9000,13 @@ def anchor_record_seq_check(pre, post, status,
     # unkeyed under explicit named operator opt-in.
     _gen_earns = bool(_gen_ok and (_gen_keyed
                                    or _allow_unkeyed))
-    suffix = ("" if authenticated
+    # Clean naming is earned, never caller-asserted:
+    # authenticated record + HMAC-keyed generation.
+    # Unkeyed consistency (genuine or recompute-
+    # forged) and unverified generation both name
+    # unauthenticated, opt-in included.
+    suffix = ("" if (authenticated is True
+                     and _gen_keyed)
               else "_unauthenticated") + (
         "" if _gen_ok else "_generation_unverified")
     _require, _max_lag, _policy, _psource, _pref = \
@@ -9413,6 +9428,101 @@ def anchor_record_seq_check(pre, post, status,
                         and len(a) <= 512
                         for a in status["alarms"])
                 else [])}
+    info["status_info_trust"] = (
+        "hmac_keyed_generation_authenticated"
+        if (_gen_keyed
+            and authenticated is True) else
+        "hmac_keyed_generation_record_"
+        "unauthenticated_named"
+        if _gen_keyed else
+        "unkeyed_consistency_operator_opt_in_"
+        "named_not_authenticity"
+        if (_gen_ok and _allow_unkeyed) else
+        "unkeyed_consistency_named_"
+        "not_authenticity" if _gen_ok else
+        "generation_unverified_named_"
+        "not_authenticity")
+    # Gates read raw status-derived values (refusal
+    # specificity/order preserved); downgrade below
+    # is info-display only and never earns: every
+    # require gate still refuses on generation.
+    _raw_gate = {k: info.get(k) for k in (
+        "restore_ancestor_placement",
+        "ancestor_placement_attestation",
+        "append_witness", "append_receipt",
+        "restore_scope", "repair_chain",
+        "state_auth", "append_witness_domain",
+        "append_receipt_domain")}
+    if not _gen_earns:
+        # Earning-looking info values are status-
+        # asserted; without keyed generation (or
+        # named opt-in) a recompute forger could
+        # dress them, so they downgrade in info.
+        # Raw restore_scope stays diagnostic under
+        # status_info_trust naming.
+        info["restore_scope_bound"] = (
+            "none_parent_restore_unprotected_"
+            "status_not_keyed_generation")
+        info["restore_ancestor_placement"] = (
+            "unverified")
+        info["ancestor_placement_attestation"] = (
+            "none_or_disclosure_only")
+        for _k in ("append_witness",
+                   "append_receipt"):
+            if isinstance(info.get(_k), str) and \
+                    info[_k].startswith(
+                        "configured_current"):
+                info[_k] = (
+                    "configured_current_"
+                    "unauthenticated_named")
+        # Retained earning-looking status-asserted
+        # values name unauthenticated too (breaker
+        # witness19): clean scope, hmac state/mode,
+        # earned domains, coordinated replay,
+        # repair chain, claimed generation auth.
+        if info.get("restore_scope") in (
+                "operator_configured_external",
+                "witness_external",
+                "witness_external_post_migration",
+                "operator_configured_external_"
+                "post_migration"):
+            info["restore_scope"] += (
+                "_unauthenticated_named")
+        if info.get("state_auth") == "hmac-sha256":
+            info["state_auth"] = (
+                "hmac_sha256_claimed_status_not_"
+                "keyed_generation_named")
+        if isinstance(info.get(
+                "current_anchor_mode"), str) and \
+                "hmac-sha256" in info[
+                    "current_anchor_mode"]:
+            info["current_anchor_mode"] += (
+                "_unauthenticated_named")
+        for _k in ("append_witness_domain",
+                   "append_receipt_domain"):
+            if isinstance(info.get(_k), str) and \
+                    info[_k].startswith("earned_"):
+                info[_k] += "_unauthenticated_named"
+        if info.get("coordinated_snapshot_replay") \
+                == ("append_witness_configured_"
+                    "current_keyed_snapshot_"
+                    "replay_refused"):
+            info["coordinated_snapshot_replay"] = (
+                "append_witness_configured_"
+                "unauthenticated_named_not_proof")
+        if info.get("repair_chain") == \
+                "recomputed_current_epoch":
+            info["repair_chain"] = (
+                "recomputed_current_epoch_"
+                "unauthenticated_named")
+        if info.get("status_generation_auth") == \
+                "hmac-sha256":
+            info["status_generation_auth"] = (
+                "hmac_sha256_claimed_generation_"
+                "unverified_named")
+            info["status_generation_window"] = (
+                "claimed_key_holder_window_"
+                "generation_unverified_named")
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
@@ -9449,7 +9559,7 @@ def anchor_record_seq_check(pre, post, status,
         _require_ext = require_external_anchor
     info["require_external_anchor"] = _require_ext
     _post_mig_ok = False
-    if info["restore_scope"] in (
+    if _raw_gate["restore_scope"] in (
             "witness_external_post_migration",
             "operator_configured_external_"
             "post_migration"):
@@ -9459,7 +9569,7 @@ def anchor_record_seq_check(pre, post, status,
             info["witness_migration_at_seq"] \
             is not None and _peek > \
             info["witness_migration_at_seq"]
-    if _require_ext and info["restore_scope"] not in (
+    if _require_ext and _raw_gate["restore_scope"] not in (
             "operator_configured_external",
             "witness_external") and not _post_mig_ok:
         return alarms, (
@@ -9524,7 +9634,7 @@ def anchor_record_seq_check(pre, post, status,
         # junk marker fields fail closed, and records
         # at/before a migration/rotation stamp never
         # earn retroactively under require flags.
-        if info["repair_chain"] is None or \
+        if _raw_gate["repair_chain"] is None or \
                 info["pre7_pruned_tombstone_keys"] \
                 is None:
             return alarms, (
@@ -9532,7 +9642,7 @@ def anchor_record_seq_check(pre, post, status,
                 "junk under require_external/ancestor "
                 "(fail-closed; current status owed); "
                 "refusing"), info
-        if info["repair_chain"] == \
+        if _raw_gate["repair_chain"] == \
                 "legacy_base_unverified_named" or \
                 info["pre7_pruned_tombstone_keys"] == \
                 "underivable_named":
@@ -9558,18 +9668,18 @@ def anchor_record_seq_check(pre, post, status,
                 "never verifies pre-rotation history "
                 "retroactively); refusing"), info
     if _require_anc:
-        if info["restore_ancestor_placement"] != \
+        if _raw_gate["restore_ancestor_placement"] != \
                 "earned_separate_mount_domain":
             return alarms, (
                 "anchor ancestor placement "
-                f"{info['restore_ancestor_placement']} "
+                f"{_raw_gate['restore_ancestor_placement']} "
                 "under require_ancestor_bound "
                 "(disclosure-only bound: ancestor "
                 "restore takes anchor/witness with "
                 "it; root-separated or different-"
                 "device clean anchor owed); "
                 "refusing"), info
-        _att = info.get(
+        _att = _raw_gate.get(
             "ancestor_placement_attestation")
         _serial_env = os.environ.get(
             "GS_PUBLISH_JOURNAL_PLACEMENT_SERIAL_"
@@ -9601,7 +9711,7 @@ def anchor_record_seq_check(pre, post, status,
                 "restore-domain proof, and the gate "
                 "consumes it explicitly); refusing"), info
         if not (keyed and authenticated) or \
-                info["state_auth"] != "hmac-sha256":
+                _raw_gate["state_auth"] != "hmac-sha256":
             return alarms, (
                 "anchor ancestor placement earned "
                 "but state unauthenticated under "
@@ -9621,7 +9731,7 @@ def anchor_record_seq_check(pre, post, status,
                 "require_ancestor_bound (placement "
                 "never retroactive; post-stamp record "
                 "owed); refusing"), info
-        if info["restore_scope"] not in (
+        if _raw_gate["restore_scope"] not in (
                 "operator_configured_external",
                 "witness_external") and not _post_mig_ok:
             return alarms, (
@@ -9670,17 +9780,17 @@ def anchor_record_seq_check(pre, post, status,
     _require_app = _require_app or _require_dom \
         or _require_rec
     info["require_append_witness"] = _require_app
-    if info["append_witness"] == "configured_blocked":
+    if _raw_gate["append_witness"] == "configured_blocked":
         return alarms, (
             "anchor append witness blocked (log "
             "ahead/forked vs state; coordinated "
             "snapshot replay); refusing"), info
     if _require_app:
-        if info["append_witness"] != \
+        if _raw_gate["append_witness"] != \
                 "configured_current_keyed":
             return alarms, (
                 "anchor append witness "
-                f"{info['append_witness']} under "
+                f"{_raw_gate['append_witness']} under "
                 "require_append_witness (configured "
                 "current keyed append-only log owed; "
                 "unconfigured/behind/migration/"
@@ -9702,7 +9812,7 @@ def anchor_record_seq_check(pre, post, status,
                 "verifies pre-wiring history "
                 "retroactively); refusing"), info
         if not (keyed and authenticated) or \
-                info["state_auth"] != "hmac-sha256":
+                _raw_gate["state_auth"] != "hmac-sha256":
             return alarms, (
                 "anchor append witness current but "
                 "state unauthenticated under "
@@ -9762,7 +9872,7 @@ def anchor_record_seq_check(pre, post, status,
             if type(post) is dict else None
         _dstamp = info.get(
             "append_witness_domain_at_seq")
-        if info.get("append_witness_domain") != (
+        if _raw_gate.get("append_witness_domain") != (
                 "earned_separate_mount_domain_"
                 "attested_not_restore_domain_proof") \
                 or type(_dstamp) is not int \
@@ -9783,9 +9893,9 @@ def anchor_record_seq_check(pre, post, status,
         _peek_seq = post.get("publish_seq") \
             if type(post) is dict else None
         _rstamp = info.get("append_receipt_at_seq")
-        if (info.get("append_receipt")
+        if (_raw_gate.get("append_receipt")
                 != "configured_current_keyed"
-                or info.get("append_receipt_domain")
+                or _raw_gate.get("append_receipt_domain")
                 == "disclosure_same_domain_as_log_"
                 "named_not_proof"
                 or type(_rstamp) is not int
@@ -9810,7 +9920,7 @@ def anchor_record_seq_check(pre, post, status,
                     "append_receipt_anchored_lag")
                 != 0
                 or not (
-                    info.get("append_receipt_domain")
+                    _raw_gate.get("append_receipt_domain")
                     == "earned_separate_mount_"
                     "domain_attested_not_restore_"
                     "domain_proof"
@@ -9847,7 +9957,7 @@ def anchor_record_seq_check(pre, post, status,
                     "prefix_only")):
             return alarms, (
                 "anchor append receipt "
-                f"{info.get('append_receipt')} "
+                f"{_raw_gate.get('append_receipt')} "
                 f"stamp={_rstamp} publish_seq="
                 f"{_peek_seq} under require_append_"
                 "receipt (current keyed second-"
@@ -9880,11 +9990,11 @@ def anchor_record_seq_check(pre, post, status,
                 0.0 <= info[
                     "pruned_bloom_fp_estimate"] <= 1.0):
         info["pruned_bloom_fp_estimate"] = None
-    _weak_scope = info["restore_scope"].startswith(
+    _weak_scope = _raw_gate["restore_scope"].startswith(
         ("default_sibling_", "configured_sibling_",
          "in_dir_only_", "witness_unconfigured_",
          "external_unavailable_")) or \
-        info["restore_scope"].endswith(
+        _raw_gate["restore_scope"].endswith(
             "_weak_unprotected")
     _disarm = require_external_anchor is False or \
         _ext_env == "0"
@@ -9903,7 +10013,7 @@ def anchor_record_seq_check(pre, post, status,
     if _armed and _weak_scope:
         info["restore_scope_disarmed_explicit"] = True
         alarms.append("restore_scope_disarmed_explicit")
-    if _armed and info["restore_scope"] == \
+    if _armed and _raw_gate["restore_scope"] == \
             "witness_unconfigured_unprotected":
         return alarms, (
             "anchor witness unconfigured after seen "
@@ -10063,7 +10173,10 @@ def anchor_record_seq_check(pre, post, status,
                 f"chain to state seq {cur_seq} head; "
                 "forked state or replay); "
                 "refusing"), info
-        info["anchor_head_ancestry"] = "verified"
+        info["anchor_head_ancestry"] = (
+            "verified" if _gen_earns else
+            "verified_against_status_not_"
+            "keyed_generation_named")
     elif _checkpoint_ancestry(status, pub_seq,
                               pub_head, cur_seq,
                               cur_head,

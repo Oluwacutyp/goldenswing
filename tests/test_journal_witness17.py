@@ -72,8 +72,11 @@ def test_sha_recompute_forgery_refuses(tmp_path):
             authenticated=True, require_current=True)
     assert refusal and "generation" in refusal
     assert info["status_generation_verified"] is False
-    assert info["status_generation_auth"] == \
-        "hmac-sha256"
+    # Witness19: claimed hmac auth over unverified
+    # generation names claimed, never clean.
+    assert info["status_generation_auth"] == (
+        "hmac_sha256_claimed_generation_"
+        "unverified_named")
 
 
 def test_unkeyed_downgrade_refuses_with_key(

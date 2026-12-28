@@ -170,7 +170,10 @@ def test_unkeyed_armed_never_earns_current(tmp_path):
         authenticated=True,
         require_external_anchor=False)
     assert refusal is None
-    assert info["anchor_seq_status"] == "current"
+    # Witness19: opt-in earns the gate, never clean
+    # naming over unkeyed generation.
+    assert info["anchor_seq_status"] == \
+        "current_unauthenticated"
     _a, refusal, info = journal.anchor_record_seq_check(
         pre, post, st)
     assert refusal is None

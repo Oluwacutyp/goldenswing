@@ -306,8 +306,12 @@ def test_seq_check_fork_ancestry_refuses():
                         "seen_txids": [digest]},
             keyed=True, authenticated=True)
     assert refusal is None and alarms == []
-    assert info["anchor_seq_status"] == "current_generation_unverified"
-    assert info["anchor_head_ancestry"] == "verified"
+    assert info["anchor_seq_status"] == "current_unauthenticated_generation_unverified"
+    # Witness19: ancestry verified only against
+    # unkeyed status names unauthenticated.
+    assert info["anchor_head_ancestry"] == (
+        "verified_against_status_not_"
+        "keyed_generation_named")
 
 
 def test_seq_check_junk_heads_and_ordering():

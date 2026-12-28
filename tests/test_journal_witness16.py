@@ -229,5 +229,6 @@ def test_breaker_recompute_named_not_authenticity(
     # Witness17: sha recompute over keyed status
     # refuses; window names unkeyed forgery.
     assert info["status_generation_verified"] is False
-    assert "forgery_named" in \
+    # Witness19: claimed window, unverified.
+    assert "unverified_named" in \
         info["status_generation_window"]

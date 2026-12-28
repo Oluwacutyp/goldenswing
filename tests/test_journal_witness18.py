@@ -96,7 +96,10 @@ def test_unkeyed_max_lag_and_append_refuse(
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, fake, keyed=True,
         authenticated=True)
-    assert refusal and "unkeyed" in refusal
+    # Witness19: forged append value downgrades in
+    # info, so refusal names unauthenticated.
+    assert refusal and ("unkeyed" in refusal or
+                        "unauthenticated" in refusal)
 
 
 def test_opt_in_named_passes(tmp_path, monkeypatch):

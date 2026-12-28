@@ -165,7 +165,11 @@ def test_current_alarms_junk_not_carried(
         authenticated=True)
     assert info["current_alarms"] == []
     assert info["status_generation_verified"] is False
-    assert info["status_generation_window"] == WINDOW
+    # Witness19: claimed key-holder window over
+    # unverified generation names claimed.
+    assert info["status_generation_window"] == (
+        "claimed_key_holder_window_"
+        "generation_unverified_named")
 
 
 def test_breaker_nested_junk_refuses_not_crashes(
