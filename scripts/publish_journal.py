@@ -19567,7 +19567,244 @@ def anchor_record_seq_check(pre, post, status,
                     "named"))):
             _coh58(_tk58, _st58)
     _finalize57()
+
+    # Witness59: coherence covered two
+    # hundred fourteen relations only.
+    # Candidates assessed:
+    # crafted-legacy current ck0 and
+    # repair-head txid equality stay
+    # accepted named residuals;
+    # fabricated-distinct hashes
+    # undetectable beyond the
+    # distinctness matrix; count/alarm
+    # inflation bounds already exact;
+    # name-hash None order
+    # producer-genuine under clock
+    # skew -- originated finer
+    # conjunctions built instead:
+    # receipt chain dichotomy across
+    # current, behind, blocked,
+    # migration and owed cells, and
+    # witness log exactness across
+    # genesis, blocked and owed cells.
+    # Name eight coherence trusts on
+    # every return. Raw producer
+    # values are inputs; fallback
+    # never manufactures coherence
+    # from junk/absent; incoherent
+    # named; evil-eq never crashes.
+    # Junk knobs/blocked (incl.
+    # falsy) void all eight. Display
+    # only; gates/refusal order
+    # unchanged.
+    def _finalize59():
+        def _coh59(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int59(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha59(_v):
+            return type(_v) is str and len(
+                _v) == 64 and all(
+                _c in "0123456789abcdef"
+                for _c in _v)
+        _wit59 = _raw("append_witness")
+        _CUR59 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        def _rec_chain59(_vals):
+            _rec = _raw("append_receipt")
+            _writes = _raw(
+                "append_receipt_writes")
+            _chain = _raw(
+                "append_receipt_chain")
+            if not _has(
+                    "append_witness",
+                    "append_receipt",
+                    "append_receipt_writes",
+                    "append_receipt_chain") \
+                    or type(_wit59) is not str \
+                    or _wit59 not in \
+                    _APPEND_VALUES \
+                    or type(_rec) is not str \
+                    or _rec not in \
+                    _RECEIPT_VALUES \
+                    or not (_writes is None
+                            or _int59(_writes)) \
+                    or type(_chain) is not str:
+                return None
+            if _rec not in _vals:
+                return True
+            if _vals in (
+                    ("configured_migration_"
+                     "unverified",),
+                    ("unconfigured_named_"
+                     "owed",)):
+                # Migration (receipt absent)
+                # and owed (unconfigured)
+                # read no receipt document:
+                # no writes, owed chain.
+                return bool(
+                    _writes is None
+                    and _chain == (
+                        "unconfigured_named_"
+                        "owed"))
+            if _vals == (
+                    "configured_blocked",):
+                # Blocked either read no
+                # document (owed chain) or
+                # read one before refusing
+                # (sha chain with writes,
+                # legacy chain without).
+                return bool(
+                    (_writes is None
+                     and _chain in (
+                         "unconfigured_named_"
+                         "owed",
+                         "legacy_v1_migration_"
+                         "named"))
+                    or (_int59(_writes)
+                        and _sha59(_chain)))
+            # Current/behind read a
+            # document: current-schema
+            # chain is its sha beside
+            # writes; legacy chain has
+            # no writes.
+            return bool(
+                (_int59(_writes)
+                 and _sha59(_chain))
+                or (_writes is None
+                    and _chain == (
+                        "legacy_v1_migration_"
+                        "named")))
+        def _wit_log59(_wit):
+            _log = _raw(
+                "append_witness_log_entries")
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            _tail = _raw(
+                "append_witness_checkpoint_tail")
+            _exact = _raw(
+                "append_witness_checkpoint_"
+                "exact")
+            if not _has(
+                    "append_witness",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_"
+                    "tail",
+                    "append_witness_checkpoint_"
+                    "exact") \
+                    or type(_wit59) is not str \
+                    or _wit59 not in \
+                    _APPEND_VALUES \
+                    or not (_log is None
+                            or _int59(_log)) \
+                    or not _int59(_ck) \
+                    or not (_tail is None
+                            or _sha59(_tail)) \
+                    or type(_exact) is not bool:
+                return None
+            if _wit59 != _wit:
+                return True
+            if _wit == (
+                    "unconfigured_named_owed"):
+                # Never-configured witness
+                # reads no log and retains
+                # no checkpoint at all.
+                return bool(
+                    _log is None
+                    and _ck == 0
+                    and _tail is None
+                    and not _exact)
+            # Genesis/blocked: log count
+            # is set only by a log read
+            # past the checkpoint check,
+            # and exact is computed at
+            # that read as ck>0 and
+            # ck==log. No read log (state
+            # absent genesis, early
+            # blocked) keeps exact False;
+            # genesis without a read also
+            # retains no checkpoint.
+            if _log is None:
+                if _wit == (
+                        "configured_genesis_"
+                        "unverified"):
+                    return bool(
+                        _ck == 0
+                        and _tail is None
+                        and not _exact)
+                return bool(not _exact)
+            return bool(
+                ((_ck == 0 and _tail is None)
+                 or (_int59(_ck, 1)
+                     and _sha59(_tail)))
+                and _exact == (
+                    _ck > 0 and _ck == _log))
+        for _tk59, _st59 in zip((
+                "receipt_current_chain_"
+                "conjunction_coherence_trust",
+                "receipt_behind_chain_"
+                "conjunction_coherence_trust",
+                "receipt_blocked_chain_"
+                "conjunction_coherence_trust",
+                "receipt_migration_chain_"
+                "conjunction_coherence_trust",
+                "receipt_owed_chain_"
+                "conjunction_coherence_trust",
+                "witness_genesis_log_"
+                "conjunction_coherence_trust",
+                "witness_blocked_log_"
+                "conjunction_coherence_trust",
+                "witness_owed_log_"
+                "conjunction_coherence_trust"), (
+                _rec_chain59(_CUR59),
+                _rec_chain59(
+                    ("configured_behind_"
+                     "heal_owed",)),
+                _rec_chain59(
+                    ("configured_blocked",)),
+                _rec_chain59(
+                    ("configured_migration_"
+                     "unverified",)),
+                _rec_chain59(
+                    ("unconfigured_named_"
+                     "owed",)),
+                _wit_log59(
+                    "configured_genesis_"
+                    "unverified"),
+                _wit_log59(
+                    "configured_blocked"),
+                _wit_log59(
+                    "unconfigured_named_"
+                    "owed"))):
+            _coh59(_tk59, _st59)
     _finalize58()
+    _finalize59()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
