@@ -12218,11 +12218,427 @@ def anchor_record_seq_check(pre, post, status,
                         for _a in _alarms))
         _coh36("alarms_blocked_coherence_trust",
                _ab_state)
+
+    # Witness37: coherence covered thirty-eight
+    # relations only; anchor mode vs scope/alarms,
+    # generation auth vs window, coordinated
+    # replay vs append witness, placement stamps
+    # vs seq, witness migration segment vs stamp,
+    # receipt vs witness pairing and status shape
+    # vs generation keys were per-field only.
+    # Name eight coherence trusts on every
+    # return. Raw status producer values are
+    # inputs; fallback never manufactures
+    # coherence from junk/absent (producer-
+    # invalid inputs name missing_or_junk,
+    # producer-valid but mismatched inputs name
+    # incoherent); junk/blocked (incl. falsy)
+    # void all eight. Display only; gates,
+    # refusal order and alarms unchanged.
+    def _finalize37():
+        def _coh37(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        _mode = _raw("anchor_mode")
+        _mode_ok37 = _mode_ok(_mode)
+        _scope37 = _raw("restore_scope")
+        if not _has("anchor_mode",
+                    "restore_scope") \
+                or not _mode_ok37 \
+                or type(_scope37) is not str \
+                or _scope37 not in _scope_values:
+            _ms_state = None
+        else:
+            # Producer scope is _restore_scope
+            # (mode), except the read-time
+            # configured-sibling geometry
+            # downgrade of a clean operator
+            # external scope (anchor_status).
+            # That downgrade requires no witness
+            # dir resolved in the same call, so
+            # it never fires beside a witness
+            # segment (a retained migrated-at
+            # stamp alone proves no current
+            # witness dir). Mode None is
+            # producer shape only in blocked
+            # docs (void above), so grammar-
+            # valid mode is owed here.
+            _expected_scope = _restore_scope(
+                _mode)
+            _wit_segs37 = [
+                _s for _s in _mode.split("+")
+                if _s.startswith("witness_")
+                and not _s.startswith(
+                    "witness_migrated_at_seq_")]
+            _ms_state = bool(
+                _scope37 == _expected_scope
+                or (_scope37 == (
+                    "configured_sibling_parent_"
+                    "restore_unprotected")
+                    and not _wit_segs37
+                    and _expected_scope in (
+                        "operator_configured_"
+                        "external",
+                        "operator_configured_"
+                        "external_post_migration")))
+        _coh37("anchor_mode_scope_coherence_"
+               "trust", _ms_state)
+        _alarms37 = _raw("alarms")
+        _wit37a = _raw("append_witness")
+        if not _has("anchor_mode", "alarms",
+                    "append_witness") \
+                or not _mode_ok37 \
+                or type(_alarms37) is not list \
+                or type(_wit37a) is not str \
+                or _wit37a not in _APPEND_VALUES:
+            _ma_state = None
+        elif not all(type(_a) is str
+                     for _a in _alarms37):
+            _ma_state = False
+        else:
+            # Producer alarms are anchor_alarms
+            # (mode) in token order, then extras
+            # (anchor_status): per-anchor epoch
+            # extras (fork/pre-rotation, at most
+            # one per anchor, four anchors max,
+            # any interleave), then at most one
+            # append extra, last, exactly the
+            # token the append witness value
+            # maps to. Blocked/repair extras
+            # ride only blocked docs (void
+            # above), never an unblocked status.
+            _base37 = anchor_alarms(_mode)
+            _extras37 = _alarms37[len(_base37):]
+            _epoch37 = (
+                "unauthenticated_anchor_fork_"
+                "named",
+                "pre_rotation_predecessor_"
+                "verified")
+            _append_alarm37 = {
+                "unconfigured_after_seen_named":
+                    "append_witness_unconfigured_"
+                    "after_seen",
+                "configured_migration_"
+                "unverified":
+                    "append_witness_migration_"
+                    "unverified",
+                "configured_behind_heal_owed":
+                    "append_witness_behind_heal_"
+                    "owed",
+                "configured_current_"
+                "unauthenticated_named":
+                    "append_witness_"
+                    "unauthenticated"}.get(_wit37a)
+            _epoch_extras37 = [
+                _a for _a in _extras37
+                if _a in _epoch37]
+            _append_extras37 = [
+                _a for _a in _extras37
+                if _a not in _epoch37]
+            _ma_state = bool(
+                _alarms37[:len(_base37)]
+                == _base37
+                and _wit37a != "configured_blocked"
+                and len(_epoch_extras37) <= 4
+                and _append_extras37 == (
+                    [_append_alarm37]
+                    if _append_alarm37 else [])
+                and _extras37 == (
+                    _epoch_extras37
+                    + _append_extras37))
+        _coh37("anchor_mode_alarms_coherence_"
+               "trust", _ma_state)
+        _gauth = _raw("status_generation_auth")
+        _gwin = _raw("status_generation_window")
+        _gen_pairs = (
+            ("hmac-sha256",
+             "hmac_key_holder_authenticity_"
+             "unkeyed_recompute_forgery_named"),
+            ("junk_key_refused_generation_"
+             "never_verifies",
+             "junk_key_blocked_generation_"
+             "named_never_verifies"),
+            ("unkeyed_consistency_named_not_"
+             "authenticity",
+             "field_binding_consistency_"
+             "recompute_forgery_named_not_"
+             "authenticity"))
+        if not _has("status_generation_auth",
+                    "status_generation_window") \
+                or type(_gauth) is not str \
+                or type(_gwin) is not str \
+                or _gauth not in tuple(
+                    _p[0] for _p in _gen_pairs) \
+                or _gwin not in tuple(
+                    _p[1] for _p in _gen_pairs):
+            _gw_state = None
+        else:
+            # _status_doc emits exactly one of
+            # the keyed/junk/unkeyed pairs; a
+            # crossed pair never verifies and
+            # names incoherent, never coherent.
+            _gw_state = (_gauth, _gwin) in \
+                _gen_pairs
+        _coh37("status_generation_auth_window_"
+               "coherence_trust", _gw_state)
+        _wit37 = _raw("append_witness")
+        _coord = _raw(
+            "coordinated_snapshot_replay")
+        _coord_values = (
+            "append_witness_configured_current_"
+            "keyed_snapshot_replay_refused",
+            "append_witness_configured_"
+            "unauthenticated_named_not_proof",
+            "named_not_closed_external_append_"
+            "only_witness_owed")
+        if not _has("append_witness",
+                    "coordinated_snapshot_replay",
+                    "blocked") \
+                or type(_wit37) is not str \
+                or _wit37 not in _APPEND_VALUES \
+                or type(_coord) is not str \
+                or _coord not in _coord_values:
+            _cs_state = None
+        else:
+            # Exact _status_doc formula: only
+            # exact keyed-current (unblocked;
+            # blocked voids above) refuses
+            # replay and only exact
+            # unauthenticated-current names
+            # unauthenticated; shared-writable
+            # keyed falls to named_not_closed.
+            # A blocked witness always blocks
+            # the status (anchor_status sets
+            # the epoch refusal), so it never
+            # rides an unblocked doc.
+            if _wit37 == "configured_blocked":
+                _want_coord = None
+            elif _wit37 == \
+                    "configured_current_keyed" \
+                    and _raw("blocked") is None:
+                _want_coord = _coord_values[0]
+            elif _wit37 == (
+                    "configured_current_"
+                    "unauthenticated_named"):
+                _want_coord = _coord_values[1]
+            else:
+                _want_coord = _coord_values[2]
+            _cs_state = _coord == _want_coord
+        _coh37("coordinated_snapshot_append_"
+               "coherence_trust", _cs_state)
+        _place37 = _raw(
+            "restore_ancestor_placement")
+        _pstamp = _raw(
+            "ancestor_placement_at_seq")
+        _pweak = _raw(
+            "ancestor_placement_weakened_at_seq")
+        _seq37 = _raw("seq")
+        if not _has(
+                "restore_ancestor_placement",
+                "ancestor_placement_at_seq",
+                "ancestor_placement_weakened_"
+                "at_seq", "seq") \
+                or type(_place37) is not str \
+                or _place37 not in (
+                    "earned_separate_mount_"
+                    "domain",
+                    "disclosure_only_same_tree",
+                    "none_weak_scope",
+                    "unverified") \
+                or not _int(_seq37) \
+                or not (_pstamp is None
+                        or _int(_pstamp)) \
+                or not (_pweak is None
+                        or _int(_pweak)):
+            _ps_state = None
+        elif _place37 == \
+                "earned_separate_mount_domain":
+            # Earned placement is produced only
+            # with a stamp at-or-before seq
+            # not weakened at-or-after it
+            # (_ancestor_placement_detail).
+            _ps_state = bool(
+                _int(_pstamp)
+                and _pstamp <= _seq37
+                and (_pweak is None
+                     or _pweak < _pstamp))
+        else:
+            # Status stamps are the state
+            # stamps (_status_doc); state and
+            # anchor validation both require
+            # 0 <= stamp/weakened <= seq, and
+            # anchor_status never adopts an
+            # anchor stamp, so a stamp ahead
+            # of seq blocks on load (void
+            # above), never rides unblocked.
+            _ps_state = bool(
+                (_pstamp is None
+                 or _pstamp <= _seq37)
+                and (_pweak is None
+                     or _pweak <= _seq37))
+        _coh37("ancestor_placement_stamp_seq_"
+               "coherence_trust", _ps_state)
+        _wmig37 = _raw(
+            "witness_migration_at_seq")
+        if not _has("anchor_mode",
+                    "witness_migration_at_seq") \
+                or not _mode_ok37 \
+                or not (_wmig37 is None
+                        or _int(_wmig37)):
+            _wm37_state = None
+        else:
+            # Mode segment number is the max
+            # of state/anchor migration stamps
+            # (anchor stamp may exceed the
+            # status stamp, and may exist with
+            # state absent), omitted only when
+            # witness_migration_unverified is
+            # a segment. A stamp with neither
+            # segment names incoherent. The
+            # segment is a canonical f-string
+            # int (no leading zeros) and each
+            # migration segment rides at most
+            # once.
+            _segs37 = _mode.split("+")
+            _mig_segs = [
+                _s for _s in _segs37
+                if _s.startswith(
+                    "witness_migrated_at_seq_")]
+            if len(_mig_segs) > 1 or _segs37.count(
+                    "witness_migration_"
+                    "unverified") > 1:
+                _wm37_state = False
+            elif _mig_segs:
+                _mig_digits = _mig_segs[0][len(
+                    "witness_migrated_at_seq_"):]
+                _mig_n = int(_mig_digits) \
+                    if _mig_digits == "0" or not \
+                    _mig_digits.startswith("0") \
+                    else -1
+                _wm37_state = bool(
+                    _mig_n >= 0
+                    and "witness_migration_"
+                    "unverified" not in _segs37
+                    and (_wmig37 is None
+                         or _wmig37 <= _mig_n))
+            else:
+                _wm37_state = bool(
+                    _wmig37 is None
+                    or "witness_migration_"
+                    "unverified" in _segs37)
+        _coh37("witness_migration_mode_stamp_"
+               "coherence_trust", _wm37_state)
+        _rec37 = _raw("append_receipt")
+        if not _has("append_receipt",
+                    "append_witness") \
+                or type(_rec37) is not str \
+                or _rec37 not in _RECEIPT_VALUES \
+                or type(_wit37) is not str \
+                or _wit37 not in _APPEND_VALUES:
+            _rw37_state = None
+        else:
+            # Exact _append_witness_value
+            # matrix. Unconfigured log: the
+            # receipt check never runs, owed
+            # only. Receipt refusal forces a
+            # blocked witness (and a blocked
+            # status, void above), so blocked
+            # on either side never rides
+            # unblocked. The receipt check
+            # runs before the tail check, so
+            # genesis/migration/behind witness
+            # (state-present seq0 genesis
+            # included) pair with any
+            # non-blocked receipt. A current
+            # tail forces witness behind/
+            # migration when the receipt is
+            # behind/migration, so current
+            # witness pairs only with owed or
+            # same-auth current receipt
+            # (keyed/shared cross by path
+            # geometry; keyed/unauthenticated
+            # never cross, same derived key).
+            _owed37 = ("unconfigured_named_owed",)
+            _keyed37 = (
+                "configured_current_keyed",
+                "configured_current_keyed_"
+                "shared_writable_named")
+            _unauth37 = (
+                "configured_current_"
+                "unauthenticated_named",)
+            _nonblocked37 = tuple(
+                _v for _v in _RECEIPT_VALUES
+                if _v != "configured_blocked")
+            _rw37_state = _rec37 in {
+                "unconfigured_named_owed":
+                    _owed37,
+                "unconfigured_after_seen_named":
+                    _owed37,
+                "configured_genesis_"
+                "unverified": _nonblocked37,
+                "configured_migration_"
+                "unverified": _nonblocked37,
+                "configured_behind_heal_owed":
+                    _nonblocked37,
+                "configured_current_keyed":
+                    _owed37 + _keyed37,
+                "configured_current_keyed_"
+                "shared_writable_named":
+                    _owed37 + _keyed37,
+                "configured_current_"
+                "unauthenticated_named":
+                    _owed37 + _unauth37,
+                "configured_blocked": (),
+            }[_wit37]
+        _coh37("append_receipt_witness_"
+               "coherence_trust", _rw37_state)
+        if type(status) is not dict:
+            _shape_state = None
+        elif not all(type(_k) is str
+                     for _k in status):
+            _shape_state = False
+        else:
+            # _status_doc emits exactly the
+            # generation key set plus the
+            # generation itself; absent keys
+            # name missing, extra injected
+            # keys name incoherent.
+            _want_keys = set(
+                _STATUS_GENERATION_KEYS) | {
+                    "status_generation"}
+            if not _want_keys <= set(status):
+                _shape_state = None
+            else:
+                _shape_state = \
+                    set(status) == _want_keys
+        _coh37("status_shape_generation_keys_"
+               "coherence_trust", _shape_state)
     _finalize32()
     _finalize33()
     _finalize34()
     _finalize35()
     _finalize36()
+    _finalize37()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
