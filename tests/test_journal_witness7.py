@@ -42,8 +42,8 @@ def test_schema8_anchor6_epoch_status(tmp_path):
     st = json.loads((d / journal.STATE_NAME).read_text())
     an = json.loads(
         (d / journal.ANCHOR_NAME).read_text())
-    assert st["schema"] == "publish-journal-state/8"
-    assert an["schema"] == "publish-journal-anchor/6"
+    assert st["schema"] == "publish-journal-state/9"
+    assert an["schema"] == "publish-journal-anchor/7"
     assert st["repair_epoch"] == 0
     assert st["repair_epoch_anchor"] is None
     assert st["repair_chain_hashes"] == []

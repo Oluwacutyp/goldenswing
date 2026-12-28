@@ -410,6 +410,13 @@ def test_state_downgrade_launder_replay_refused(tmp_path):
                  state["repair_legacy_base_seen"],
              "pre7_pruned_keys_seen":
                  state["pre7_pruned_keys_seen"],
+             "append_witness_seen":
+                 state["append_witness_seen"],
+             "append_witness_migration_at_seq":
+                 state[
+                     "append_witness_migration_at_seq"],
+             "append_witness_loc_hash":
+                 state["append_witness_loc_hash"],
              "seen": []}
     path.write_text(json.dumps(state))
     (tmp_path / journal.JOURNAL_NAME).write_bytes(

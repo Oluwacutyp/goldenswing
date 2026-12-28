@@ -32,8 +32,8 @@ def test_schema7_anchor5_attestation_named(tmp_path):
     journal.publish_files(d, [("a.json", b"v1")])
     st = json.loads((d / journal.STATE_NAME).read_text())
     an = json.loads((d / journal.ANCHOR_NAME).read_text())
-    assert st["schema"] == "publish-journal-state/8"
-    assert an["schema"] == "publish-journal-anchor/6"
+    assert st["schema"] == "publish-journal-state/9"
+    assert an["schema"] == "publish-journal-anchor/7"
     assert st["bloom_repair_tombstone_keys"] == []
     assert an["bloom_repair_tombstone_keys"] == []
     status = journal.anchor_status(d)
@@ -235,7 +235,10 @@ def test_legacy6_migration_preserves_stamp(tmp_path):
                "repair_chain_base_count",
                "repair_chain_hashes",
                "repair_legacy_base_seen",
-               "pre7_pruned_keys_seen"):
+               "pre7_pruned_keys_seen",
+               "append_witness_seen",
+               "append_witness_migration_at_seq",
+              "append_witness_loc_hash"):
         st.pop(_k)
     st["ancestor_placement_at_seq"] = 1
     st["ancestor_placement_loc_hash"] = stamp_loc
@@ -252,7 +255,10 @@ def test_legacy6_migration_preserves_stamp(tmp_path):
                "repair_chain_base_count",
                "repair_chain_hashes",
                "repair_legacy_base_seen",
-               "pre7_pruned_keys_seen"):
+               "pre7_pruned_keys_seen",
+               "append_witness_seen",
+               "append_witness_migration_at_seq",
+              "append_witness_loc_hash"):
         an.pop(_k)
     an["ancestor_placement_at_seq"] = 1
     an["ancestor_placement_loc_hash"] = stamp_loc
@@ -266,7 +272,7 @@ def test_legacy6_migration_preserves_stamp(tmp_path):
     journal.publish_files(d, [("a.json", b"v2")])
     st2 = json.loads(
         (d / journal.STATE_NAME).read_text())
-    assert st2["schema"] == "publish-journal-state/8"
+    assert st2["schema"] == "publish-journal-state/9"
     assert st2["ancestor_placement_at_seq"] == 1
     assert st2["ancestor_placement_loc_hash"] == \
         stamp_loc
