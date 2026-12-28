@@ -665,7 +665,21 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "deploy_it", "release_it", "ship_today",
                       "launch_today", "production_launch",
                       "release_day", "launch_day", "go_public",
-                      "public_launch", "customer_launch"}
+                      "public_launch", "customer_launch",
+                      "cutover_complete", "traffic_cutover",
+                      "launch_complete", "deployment_done",
+                      "rollout_live", "release_complete",
+                      "customers_live", "world_live",
+                      "global_live", "planet_ready",
+                      "everyone_ready", "all_users_live",
+                      "cutover_done", "migration_complete",
+                      "switch_complete", "traffic_switched",
+                      "launch_done", "release_done",
+                      "live_for_everyone", "live_worldwide",
+                      "serving_everyone", "open_to_everyone",
+                      "public_access_live",
+                      "customer_access_live", "fully_launched",
+                      "fully_released"}
 
 
 def _claimed_key(key) -> bool:
@@ -732,7 +746,16 @@ def _claimed_truthy(item) -> bool:
                       "safe for release", "customer safe",
                       "user ready", "public ready", "market ready",
                       "rollout ready", "final approval",
-                      "final signoff", "world ready"):
+                      "final signoff", "world ready",
+                      "cutover complete", "traffic cutover",
+                      "launch complete", "deployment done",
+                      "rollout live", "release complete",
+                      "customers live", "world live",
+                      "global live", "planet ready",
+                      "everyone ready", "all users live",
+                      "migration complete", "traffic switched",
+                      "fully launched", "fully released",
+                      "users live", "public launch"):
             return True
         compact = item.strip().replace("\ufe0f", "").replace(" ", "")
         if compact and all(ch in "✓✔✅🟢🟩👍💚👌🆗💯🚀"
