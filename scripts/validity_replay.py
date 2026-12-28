@@ -42,6 +42,25 @@ from goldenswing.live.multitf import poi_for_direction
 
 EXP = Path.home() / "workspace/gs-mt5-export-20261211"
 SPREAD = 0.24
+
+# Row basis stamping (unstamped-replay audit): every
+# summary row names its audited spread + overlap basis.
+import importlib.util as _ilu_basis
+from pathlib import Path as _Path_basis
+_spec_basis = _ilu_basis.spec_from_file_location(
+    "_gs_spread_naming_basis",
+    _Path_basis(__file__).with_name("spread_naming.py"))
+_sn_basis = _ilu_basis.module_from_spec(_spec_basis)
+_spec_basis.loader.exec_module(_sn_basis)
+
+
+def _basis(row, source, rule, scope="population"):
+    return _sn_basis.basis_named_row(
+        row, source, overlap=(rule, scope),
+        charged=(0.24,) if source == _FLAT else ())
+
+
+_FLAT = _sn_basis.FLAT_SPREAD_SOURCE
 MAX_WAIT = 240          # outcome horizon (10 days of H1)
 MAX_HOLD = 96
 
@@ -384,7 +403,7 @@ def stats(rows):
     fills = [r for r in rows if r["filled"]]
     kills = [r for r in rows if r["kill"]]
     rs, _nf, _cen = _finite_rs([r.get("r") for r in fills])
-    return {
+    return _basis({
         "nonfinite": _nf, "censored_r": _cen,
         "setups": len(rows), "fills": len(fills),
         "kills": len(kills),
@@ -398,7 +417,8 @@ def stats(rows):
             [r["fill_age"] for r in fills])) if fills else None,
         "median_kill_age_bars": float(np.median(
             [r["kill_age"] for r in kills])) if kills else None,
-    }
+    }, _FLAT, "unspaced_all_candidates_v1",
+        "population_once_subsets_inherit")
 
 
 def main():

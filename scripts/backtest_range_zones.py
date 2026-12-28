@@ -92,7 +92,26 @@ def _h4_closed_at(h4, t):
               <= t + pd.Timedelta(hours=1)]
 
 
-def _r_stats(rs: list[float]) -> dict:
+
+# Row basis stamping (unstamped-replay audit).
+import importlib.util as _ilu_basis
+from pathlib import Path as _Path_basis
+_spec_basis = _ilu_basis.spec_from_file_location(
+    "_gs_spread_naming_basis",
+    _Path_basis(__file__).with_name("spread_naming.py"))
+_sn_basis = _ilu_basis.module_from_spec(_spec_basis)
+_spec_basis.loader.exec_module(_sn_basis)
+_PRODUCER = "producer_candidate_charge_not_proven_in_row"
+
+
+def _r_stats(rs):
+    return _sn_basis.basis_named_row(
+        _r_stats_raw(rs), _PRODUCER,
+        overlap=("producer_spacing_inherited_v1",
+                 "population"))
+
+
+def _r_stats_raw(rs: list[float]) -> dict:
     # Non-finite/lying/absurd R is not a trade result: NaN
     # poisoned totals, inf minted PF=inf, 1e308s overflowed.
     clean = [float(r) for r in rs
@@ -525,8 +544,13 @@ def main(argv=None) -> int:
         "range_stretches": len(range_stretches),
         "range_stretch_bars": sum(b - a + 1 for a, b in range_stretches),
         "per_playbook": per_pb,
-        "all_signals": _r_stats(all_rs),
-        "all_signals_gated": {
+        "all_signals": {
+            **_r_stats(all_rs),
+            "overlap_pool_playbooks": {
+                name: row["fills"]
+                for name, row in per_pb.items()},
+            "overlap_pool_kind": "pooled_multi_playbook"},
+        "all_signals_gated": _sn_basis.basis_named_row({
             "note": "gated = signal bar regime == range (live gate 0b); "
                     "see per_playbook[].gated for per-playbook gated stats",
             "gated_trades": sum(p["gated_signals"]
@@ -542,7 +566,9 @@ def main(argv=None) -> int:
                           for p in per_pb.values()), 4)
                 if sum(p["gated"]["trades"]
                        for p in per_pb.values()) else None),
-        },
+        }, _PRODUCER,
+            overlap=("producer_spacing_inherited_v1",
+                     "population")),
         "exit_reasons": dict(exit_reasons),
         "partial_taken": partials,
         "avg_hold_bars": round(sum(hold_bars) / len(hold_bars), 1)

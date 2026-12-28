@@ -7,6 +7,25 @@ from goldenswing.playbooks.chart_patterns import chart_pattern2_trades
 from goldenswing.playbooks.strategy_breadth import load, run_trades
 
 
+
+# Row basis stamping (unstamped-replay audit).
+import importlib.util as _ilu_basis
+from pathlib import Path as _Path_basis
+_spec_basis = _ilu_basis.spec_from_file_location(
+    "_gs_spread_naming_basis",
+    _Path_basis(__file__).with_name("spread_naming.py"))
+_sn_basis = _ilu_basis.module_from_spec(_spec_basis)
+_spec_basis.loader.exec_module(_sn_basis)
+
+
+def _basis(row, source, rule, scope="population"):
+    return _sn_basis.basis_named_row(
+        row, source, overlap=(rule, scope),
+        charged=(0.24,) if source == _FLAT else ())
+
+
+_FLAT = _sn_basis.FLAT_SPREAD_SOURCE
+
 def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
     (help swallows the rest) silently changed the run; refuse.
@@ -45,7 +64,7 @@ def main(argv=None):
     trades = chart_pattern2_trades(h1, h4)
     out = {}
     for name in sorted(trades):
-        out[name] = run_trades(h1, trades[name], timeout=48)
+        out[name] = _basis(run_trades(h1, trades[name], timeout=48), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket")
     print(json.dumps(out, indent=1, sort_keys=True, allow_nan=False))
     return out
 

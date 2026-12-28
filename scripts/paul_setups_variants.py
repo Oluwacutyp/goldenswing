@@ -409,10 +409,10 @@ def main(argv=None):
         results[name] = {
             "candidates": len(cands),
             "base": candidate_named_row(
-                summ(rs), candidate_outcomes_for(rs, ocs), overlap=("candidate_pool_producer_spacing_v1", "all_candidates")),
+                summ(rs), candidate_outcomes_for(rs, ocs), overlap=("candidate_pool_producer_spacing_v1", "per_playbook"), pool_playbooks={name: len(rs)}),
             "daily_bias": candidate_named_row(
                 summ(rs_daily),
-                candidate_outcomes_for(rs_daily, ocs_daily), overlap=("candidate_pool_producer_spacing_v1", "population_once_subsets_inherit"))}
+                candidate_outcomes_for(rs_daily, ocs_daily), overlap=("candidate_pool_producer_spacing_v1", "per_playbook"), pool_playbooks={name: len(rs_daily)})}
     print(json.dumps(results, indent=1, default=str, allow_nan=False))
     return results
 

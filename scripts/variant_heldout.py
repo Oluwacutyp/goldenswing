@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from spread_naming import (candidate_outcomes_for,
                            candidate_spread_fields)
+from overlap_semantics import overlap_fields
 
 from goldenswing.backtest.harness import book_metrics
 from goldenswing.confluence import ConfluenceEngine
@@ -384,6 +385,11 @@ def main(argv: list[str] | None = None) -> int:
         fr = frame(book, df, states)
         basis = candidate_spread_fields(candidate_outcomes_for(
             [o.r_net for o in book], list(book)))
+        # Greedy book: entry at the previous exit bar is
+        # allowed, which is NOT exit_bar_v1.
+        basis.update(overlap_fields(
+            "population",
+            "sequential_entry_at_or_after_exit_v1"))
         results[name] = (m, fr, basis)
         print(f"{name}: cands={n_cands} scoped={n_scoped} "
               f"trades={m['trades']} net={m['return_pct']:+.2f}% "

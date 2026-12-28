@@ -289,6 +289,7 @@ def population_with_accounting(tf, params):
             "overlap_dropped": 0, "kept": 0,
             **overlap_fields(
                 "population_once_subsets_inherit", "exit_bar_v1"),
+            "spread_price": 0.24, "spread_source": "hardcoded_flat_assumed_unbound_not_per_bar_measured",
             "subsets": subset_denominators(R, [], params)}
         assert accounting["touches"] == (
             filtered + sim_none), accounting
@@ -321,6 +322,7 @@ def population_with_accounting(tf, params):
         "overlap_dropped": len(rows) - len(keep),
         "kept": len(keep),
         **overlap_fields("population_once_subsets_inherit", "exit_bar_v1"),
+        "spread_price": 0.24, "spread_source": "hardcoded_flat_assumed_unbound_not_per_bar_measured",
         "subsets": subset_denominators(R, keep, params)}
     assert accounting["touches"] == (
         filtered + sim_none + len(rows)), accounting
@@ -436,6 +438,10 @@ def stats(R, label, subset=None):
 def main() -> int:
     total = 0
     print(f"population basis: {POPULATION_BASIS}")
+    print("spread basis: flat $0.24 hardcoded assumed "
+          "unbound not per-bar measured, charged once in "
+          "_simulate; overlap exit_bar_v1 population-once, "
+          "subsets inherit")
     print("rows measured before the single-charge fix are "
           "stale; this rerun supersedes them, never adjust.")
     for tf, params in (("M15", M15_PARAMS), ("M5", M5_PARAMS)):

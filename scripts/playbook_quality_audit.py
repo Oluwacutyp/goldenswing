@@ -167,7 +167,26 @@ def _idx_ok(i, n):
     v = _exact_int(i)
     return v is not None and type(n) is int and 0 <= v < n
 
+
+# Row basis stamping (unstamped-replay audit).
+import importlib.util as _ilu_basis
+from pathlib import Path as _Path_basis
+_spec_basis = _ilu_basis.spec_from_file_location(
+    "_gs_spread_naming_basis",
+    _Path_basis(__file__).with_name("spread_naming.py"))
+_sn_basis = _ilu_basis.module_from_spec(_spec_basis)
+_spec_basis.loader.exec_module(_sn_basis)
+_PRODUCER = "producer_candidate_charge_not_proven_in_row"
+
+
 def _summ(rs):
+    return _sn_basis.basis_named_row(
+        _summ_raw(rs), _PRODUCER,
+        overlap=("producer_spacing_inherited_v1",
+                 "per_playbook"))
+
+
+def _summ_raw(rs):
     rs, _nf, _cen = _finite_rs(rs)
     if not rs:
         # Same shape as the populated summary, stats None:

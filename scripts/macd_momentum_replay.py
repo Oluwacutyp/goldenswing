@@ -40,6 +40,25 @@ EXPORT = Path("~/workspace/gs-mt5-export-20261211").expanduser()
 OUT = None
 
 
+
+# Row basis stamping (unstamped-replay audit).
+import importlib.util as _ilu_basis
+from pathlib import Path as _Path_basis
+_spec_basis = _ilu_basis.spec_from_file_location(
+    "_gs_spread_naming_basis",
+    _Path_basis(__file__).with_name("spread_naming.py"))
+_sn_basis = _ilu_basis.module_from_spec(_spec_basis)
+_spec_basis.loader.exec_module(_sn_basis)
+
+
+def _basis(row, source, rule, scope="population"):
+    return _sn_basis.basis_named_row(
+        row, source, overlap=(rule, scope),
+        charged=(0.24,) if source == _FLAT else ())
+
+
+_FLAT = _sn_basis.FLAT_SPREAD_SOURCE
+
 def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
     (help swallows the rest) silently changed the run; refuse.
@@ -225,7 +244,7 @@ def cells(trades: list[dict]) -> dict:
         [t.get("r_net") for t in trades])
     n = len(_clean)
     if not n:
-        return {"n": 0, "nonfinite": _nf, "censored": _cen}
+        return _basis({"n": 0, "nonfinite": _nf, "censored": _cen}, _FLAT, "one_active_8bar_cooldown_v1", "population_once_subsets_inherit")
     r = np.array(_clean)
     wins = r[r > 0]
     losses = r[r <= 0]
@@ -239,7 +258,7 @@ def cells(trades: list[dict]) -> dict:
 
     _pf = (float(wins.sum() / abs(losses.sum()))
            if len(losses) and losses.sum() else None)
-    return {
+    return _basis({
         "n": n, "nonfinite": _nf, "censored": _cen,
         "win_rate": round(len(wins) / n, 3),
         "total_r": _stat(r.sum(), 2),
@@ -249,7 +268,8 @@ def cells(trades: list[dict]) -> dict:
         "avg_win": _stat(wins.mean(), 3) if len(wins) else None,
         "avg_loss": _stat(losses.mean(), 3)
         if len(losses) else None,
-    }
+    }, _FLAT, "one_active_8bar_cooldown_v1",
+        "population_once_subsets_inherit")
 
 
 def run_config(df, h1, m15, *, bias_on, retest_on, risk_model,

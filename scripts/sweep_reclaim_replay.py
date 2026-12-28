@@ -126,19 +126,39 @@ def _idx_ok(i, n):
     return ((type(i).__module__ in ("builtins", "numpy") and type(i).__name__ in ("int", "int64", "int32"))
             and 0 <= int(i) < n)
 
+# Row basis stamping (unstamped-replay audit): every
+# summary row names its audited spread + overlap basis.
+import importlib.util as _ilu_basis
+from pathlib import Path as _Path_basis
+_spec_basis = _ilu_basis.spec_from_file_location(
+    "_gs_spread_naming_basis",
+    _Path_basis(__file__).with_name("spread_naming.py"))
+_sn_basis = _ilu_basis.module_from_spec(_spec_basis)
+_spec_basis.loader.exec_module(_sn_basis)
+
+
+def _basis(row, source, rule, scope="population"):
+    return _sn_basis.basis_named_row(
+        row, source, overlap=(rule, scope),
+        charged=(0.24,) if source == _FLAT else ())
+
+
+_FLAT = _sn_basis.FLAT_SPREAD_SOURCE
+
 def stats(rs) -> dict:
+
     _clean, _nf, _cen = _finite_rs(list(rs) if rs is not None else [])
     rs = np.asarray(_clean, dtype=float)
     if len(rs) == 0:
-        return {"n": 0, "nonfinite": _nf, "censored": _cen}
+        return _basis({"n": 0, "nonfinite": _nf, "censored": _cen}, _FLAT, "cooldown_5_signal_suppression_v1", "population_once_subsets_inherit")
     gp, gl = rs[rs > 0].sum(), -rs[rs < 0].sum()
     half = len(rs) // 2
-    return {"n": len(rs), "nonfinite": _nf, "censored": _cen, "win": round(float((rs > 0).mean()), 3),
+    return _basis({"n": len(rs), "nonfinite": _nf, "censored": _cen, "win": round(float((rs > 0).mean()), 3),
             "exp": round(float(rs.mean()), 3),
             "pf": round(float(gp / gl), 2) if gl > 0 else None,
             "total": round(float(rs.sum()), 1),
             "h1": round(float(rs[:half].mean()), 3) if half else None,
-            "h2": round(float(rs[half:].mean()), 3)}
+            "h2": round(float(rs[half:].mean()), 3)}, _FLAT, "cooldown_5_signal_suppression_v1", "population_once_subsets_inherit")
 
 
 def main(argv=None) -> int:

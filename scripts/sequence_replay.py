@@ -19,6 +19,20 @@ _spec = _ilu.spec_from_file_location(
 _overlap = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(_overlap)
 stamp_overlap = _overlap.stamp_overlap
+
+# Spread basis: every row stamped here charged the flat
+# $0.24 (audited); stamp_overlap now names it per row.
+_spec_sn = _ilu.spec_from_file_location(
+    "_gs_spread_naming",
+    Path(__file__).with_name("spread_naming.py"))
+_sn = _ilu.module_from_spec(_spec_sn)
+_spec_sn.loader.exec_module(_sn)
+
+
+def stamp_overlap(row, scope, rule):
+    return _sn.basis_named_row(
+        row, _sn.FLAT_SPREAD_SOURCE, overlap=(rule, scope),
+        charged=(0.24,))
 overlap_fields = _overlap.overlap_fields
 
 from goldenswing.playbooks.market_maker import (

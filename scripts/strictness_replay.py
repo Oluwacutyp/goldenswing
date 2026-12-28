@@ -42,6 +42,25 @@ from goldenswing.reader.reader import MarketReader
 SPREAD = 0.24
 
 
+
+# Row basis stamping (unstamped-replay audit).
+import importlib.util as _ilu_basis
+from pathlib import Path as _Path_basis
+_spec_basis = _ilu_basis.spec_from_file_location(
+    "_gs_spread_naming_basis",
+    _Path_basis(__file__).with_name("spread_naming.py"))
+_sn_basis = _ilu_basis.module_from_spec(_spec_basis)
+_spec_basis.loader.exec_module(_sn_basis)
+
+
+def _basis(row, source, rule, scope="population"):
+    return _sn_basis.basis_named_row(
+        row, source, overlap=(rule, scope),
+        charged=(0.24,) if source == _FLAT else ())
+
+
+_FLAT = _sn_basis.FLAT_SPREAD_SOURCE
+
 def _indexed(df):
     return df.set_index(pd.DatetimeIndex(df["time"]))
 
@@ -87,6 +106,11 @@ def production_and_funnel(frames, months):
             cands = pb.candidates(ctx)
         except Exception as exc:  # noqa: BLE001 - audit records it
             row["error"] = f"{type(exc).__name__}: {exc}"[:160]
+            row = _basis(
+                row,
+                "producer_candidate_charge_not_proven_in_row",
+                "producer_spacing_inherited_v1",
+                "per_playbook")
             rows.append(row)
             print(row, flush=True)
             continue
@@ -125,6 +149,9 @@ def production_and_funnel(frames, months):
                          "floor_ok": floor_ok, "friction_ok": fric_ok,
                          "all_gates": cum,
                          "all_gates_per_month": round(cum / months, 2)}
+        row = _basis(
+            row, "producer_candidate_charge_not_proven_in_row",
+            "producer_spacing_inherited_v1", "per_playbook")
         row["secs"] = round(time.time() - t, 1)
         rows.append(row)
         print(f"{spec.name:32s} {spec.native_tf:4s} "
@@ -245,9 +272,10 @@ def bos_variants(raw, months):
                                       target_mode="liquidity_max")
                 summ = obd.summarize(df, trades)
                 cell[kind] = {
-                    "all": summ["all"], "h1": summ["h1"],
-                    "h2": summ["h2"],
-                    "score>=4": summ["score>=4"],
+                    "all": _basis(summ["all"], _FLAT, "sequential_formed_after_exit_v1", "population_once_subsets_inherit"),
+                    "h1": _basis(summ["h1"], _FLAT, "sequential_formed_after_exit_v1", "population_once_subsets_inherit"),
+                    "h2": _basis(summ["h2"], _FLAT, "sequential_formed_after_exit_v1", "population_once_subsets_inherit"),
+                    "score>=4": _basis(summ["score>=4"], _FLAT, "sequential_formed_after_exit_v1", "population_once_subsets_inherit"),
                     "trades_per_month": round(
                         summ["all"].get("n", 0) / months, 1),
                 }

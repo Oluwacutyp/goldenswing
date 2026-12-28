@@ -275,7 +275,7 @@ def main():
                 ("target1R", "target2R", "confirm_close",
                  "retest_mid") else candidate_named_row(
                      summ(v),
-                     candidate_outcomes_for(v, VO[k]), overlap=("candidate_pool_producer_spacing_v1", "per_subset_bucket")))
+                     candidate_outcomes_for(v, VO[k]), overlap=("candidate_pool_producer_spacing_v1", "per_playbook"), pool_playbooks={spec.name: len(v)}))
             for k, v in V.items()}
         print(spec.name, json.dumps(out[spec.name], allow_nan=False), flush=True)
     if not any(v["base"]["n"] for v in out.values()):
@@ -332,7 +332,7 @@ def main_multitf():
                     rs.append(cand.r_net)
                     ocs.append(cand.outcome)
             out[f"{spec.name}@{tf}"] = candidate_named_row(
-                summ(rs), candidate_outcomes_for(rs, ocs), overlap=("candidate_pool_producer_spacing_v1", "per_subset_bucket"))
+                summ(rs), candidate_outcomes_for(rs, ocs), overlap=("candidate_pool_producer_spacing_v1", "per_playbook"), pool_playbooks={spec.name: len(rs)})
             print(tf, spec.name, json.dumps(out[f"{spec.name}@{tf}"], allow_nan=False),
                   flush=True)
     if not any(v["n"] for v in out.values()):

@@ -168,7 +168,9 @@ def _cand_summ(sel_rows):
     rs = [r["r"] for r in sel_rows]
     return candidate_named_row(
         _summ(rs),
-        candidate_outcomes_for(rs, [r["oc"] for r in sel_rows]), overlap=("candidate_pool_producer_spacing_v1", "per_subset_bucket"))
+        candidate_outcomes_for(rs, [r["oc"] for r in sel_rows]), overlap=("candidate_pool_producer_spacing_v1", "per_subset_bucket"),
+        pool_playbooks={pb: sum(1 for r in sel_rows if r["pb"] == pb)
+                        for pb in {r["pb"] for r in sel_rows}})
 
 
 def _select_rows(rows, inv_f, tgt_f=1.00):

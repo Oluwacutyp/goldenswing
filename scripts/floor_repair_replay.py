@@ -69,6 +69,25 @@ INV_FLOOR, TGT_FLOOR, BUFFER, TARGET_R = 0.50, 1.00, 0.25, 1.5
 STRUCT_CAP_ATR = 2.00
 
 
+
+# Row basis stamping (unstamped-replay audit).
+import importlib.util as _ilu_basis
+from pathlib import Path as _Path_basis
+_spec_basis = _ilu_basis.spec_from_file_location(
+    "_gs_spread_naming_basis",
+    _Path_basis(__file__).with_name("spread_naming.py"))
+_sn_basis = _ilu_basis.module_from_spec(_spec_basis)
+_spec_basis.loader.exec_module(_sn_basis)
+
+
+def _basis(row, source, rule, scope="population"):
+    return _sn_basis.basis_named_row(
+        row, source, overlap=(rule, scope),
+        charged=(0.24,) if source == _FLAT else ())
+
+
+_FLAT = _sn_basis.FLAT_SPREAD_SOURCE
+
 def _indexed(df):
     return df.set_index(pd.DatetimeIndex(df["time"]))
 
@@ -386,16 +405,26 @@ def _idx_ok(i, n):
         return False
     return type(n) is int and 0 <= v < n
 
-def summarize(rs):
+def summarize(rs, source=None):
     rs, _nf, _cen = _finite_rs(rs)
     if not rs:
-        return {"n": 0, "nonfinite": _nf, "censored": _cen,
-                "exp": None, "pf": None, "total_r": 0.0}
+        return _basis({"n": 0, "nonfinite": _nf,
+                       "censored": _cen, "exp": None,
+                       "pf": None, "total_r": 0.0},
+                      source or _FLAT,
+                      "unspaced_all_candidates_v1",
+                      "population_once_subsets_inherit")
     wins = sum(r for r in rs if r > 0)
     losses = abs(sum(r for r in rs if r < 0))
-    return {"n": len(rs), "nonfinite": _nf, "censored": _cen, "exp": round(float(np.mean(rs)), 3),
-            "pf": round(wins / losses, 2) if losses else None,
-            "total_r": round(float(sum(rs)), 1)}
+    return _basis({"n": len(rs), "nonfinite": _nf,
+                   "censored": _cen,
+                   "exp": round(float(np.mean(rs)), 3),
+                   "pf": round(wins / losses, 2)
+                   if losses else None,
+                   "total_r": round(float(sum(rs)), 1)},
+                  source or _FLAT,
+                  "unspaced_all_candidates_v1",
+                  "population_once_subsets_inherit")
 
 
 class _OnceAction(argparse.Action):
@@ -546,9 +575,13 @@ def main() -> int:
                 continue
             rs_all.append(r)
             (h1 if g["t"] < mid else h2).append(r)
-        variants = {"orig_all": {"all": summarize(rs_all),
-                                 "h1": summarize(h1),
-                                 "h2": summarize(h2)}}
+        # Auction re-sim charges ExitConfig(cost=0.24)
+        # through v2: banked-scaled to $0.36, not flat.
+        _src = ("flat_cost_024_v2_banked_scaled_up_to_036"
+                if name in AUCTION else _FLAT)
+        variants = {"orig_all": {"all": summarize(rs_all, _src),
+                                 "h1": summarize(h1, _src),
+                                 "h2": summarize(h2, _src)}}
         for vname, slot in per_variant.items():
             label = "orig_floor_pass" if vname == "orig" else vname
             variants[label] = {
@@ -557,11 +590,11 @@ def main() -> int:
                 "unresolved": slot["unresolved"],
                 "median_inv_x": (round(float(np.median(
                     slot["inv_x"])), 3) if slot["inv_x"] else None),
-                "all": summarize(slot["rs"]),
+                "all": summarize(slot["rs"], _src),
                 "repaired_only": summarize(
-                    slot["rs_repaired_only"]),
-                "h1": summarize(slot["h1"]),
-                "h2": summarize(slot["h2"])}
+                    slot["rs_repaired_only"], _src),
+                "h1": summarize(slot["h1"], _src),
+                "h2": summarize(slot["h2"], _src)}
         pct = lambda xs, q: round(float(np.percentile(xs, q)), 3) \
             if xs else None
         result["playbooks"][name] = {

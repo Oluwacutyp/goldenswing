@@ -37,6 +37,29 @@ _spec = _ilu.spec_from_file_location(
 _overlap = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(_overlap)
 stamp_overlap = _overlap.stamp_overlap
+
+_spec_sn = _ilu.spec_from_file_location(
+    "_gs_spread_naming",
+    Path(__file__).with_name("spread_naming.py"))
+_sn = _ilu.module_from_spec(_spec_sn)
+_spec_sn.loader.exec_module(_sn)
+_stamp_overlap_raw = stamp_overlap
+
+
+def stamp_overlap(row, scope, rule, spread_source=None):
+    # Anchor rows charged flat $0.24 own-sim; producer
+    # candidate rows carry no proven per-row charge here
+    # (top-level "spread": 0.24 proves nothing) and must
+    # say so instead of inheriting the anchor basis.
+    if spread_source is None:
+        spread_source = (
+            "producer_candidate_charge_not_proven_in_row"
+            if rule == "producer_one_active_v1"
+            else _sn.FLAT_SPREAD_SOURCE)
+    return _sn.basis_named_row(
+        row, spread_source, overlap=(rule, scope),
+        charged=(0.24,) if spread_source
+        == _sn.FLAT_SPREAD_SOURCE else ())
 overlap_fields = _overlap.overlap_fields
 
 from owner_method_replay import (
@@ -129,7 +152,7 @@ def _cand_rows(cands) -> list[dict]:
     return rows
 
 
-def _nonoverlap(rows: list[dict]) -> dict:
+def _nonoverlap(rows: list[dict], spread_source=None) -> dict:
     rows = [r for r in rows if type(r.get("idx")) is int
             and r["idx"] >= 0 and type(r.get("exit")) is int
             and r["exit"] >= r["idx"]]
@@ -138,7 +161,7 @@ def _nonoverlap(rows: list[dict]) -> dict:
         if r["idx"] > until:
             taken.append(r)
             until = r["exit"]
-    return stamp_overlap(stats(taken), "population", "sequential_exit_bar_v1")
+    return stamp_overlap(stats(taken), "population", "sequential_exit_bar_v1", spread_source=spread_source)
 
 
 def main(argv=None) -> int:
@@ -199,7 +222,9 @@ def main(argv=None) -> int:
     #     slot — the overlap pool filtered before selection).
     desk_rows = [r for r in rows if r["floor_passed"]]
     floor_gated = _nonoverlap(
-        [r for r in overlap_rows if r["floor_passed"]])
+        [r for r in overlap_rows if r["floor_passed"]],
+        spread_source=
+        "producer_candidate_charge_not_proven_in_row")
 
     out = {
         "span": [str(m15["time"].iloc[0]),
@@ -209,7 +234,7 @@ def main(argv=None) -> int:
             _nonoverlap(anchor_rows),
         "anchor_all_align_all_kinds_overlap": stamp_overlap(stats(anchor_rows), "all_candidates", "unspaced_all_candidates_v1"),
         "producer_nonoverlap": stamp_overlap(stats(rows), "population", "producer_one_active_v1"),
-        "producer_overlap": stamp_overlap(stats(overlap_rows), "all_candidates", "unspaced_all_candidates_v1"),
+        "producer_overlap": stamp_overlap(stats(overlap_rows), "all_candidates", "unspaced_all_candidates_v1", spread_source="producer_candidate_charge_not_proven_in_row"),
         "producer_by_kind": {
             k: stamp_overlap(stats([r for r in rows if r["kind"] == k]), "population_once_subsets_inherit", "producer_one_active_v1")
             for k in ("break_retest", "breaker")},

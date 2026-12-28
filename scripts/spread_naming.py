@@ -91,6 +91,83 @@ def named_row(row, *charged, overlap=None):
     return stamp_overlap({**row, **fields}, scope, rule)
 
 
+# Closed spread-basis vocabulary for rows whose charge is
+# NOT the flat 0.24 and NOT proven from producer stamps.
+# Value = the single price charged, or None when no single
+# price exists (banked-scaled, per-symbol, gross, journal
+# unknown): the row states spread_price=None rather than
+# dressing a varying/unknown charge as one number.
+SPREAD_SOURCES = {
+    FLAT_SPREAD_SOURCE: FLAT_SPREAD_PRICE,
+    "harness_flat_cost_045_per_oz": 0.45,
+    "harness_cost_045_per_oz_v2_banked_scaled_up_to_0675":
+        None,
+    "flat_cost_024_v2_banked_scaled_up_to_036": None,
+    "gross_no_spread_charged": None,
+    "gross_minus_flat_002R_per_trade": None,
+    "measured_median_spread_per_symbol": None,
+    "measured_per_bar_spread_charged_once": None,
+    "candidate_reported_spread_half_adjusted_missing_"
+    "defaults_zero": None,
+    "journal_actuals_spread_basis_unknown": None,
+    "quoted_spread_not_charged_mid_fill": None,
+    "producer_candidate_charge_not_proven_in_row": None,
+    "flat_002_per_share_not_gold": 0.02,
+    "paper_executor_cost_basis_unproven_in_row": None,
+}
+
+
+def basis_named_row(row, spread_source, overlap=None,
+                    charged=()):
+    """Copy of a summary row naming its audited spread
+    basis and overlap spacing. Unknown/junk source or
+    spacing refuses by name; a conflicting existing basis
+    refuses (legacy rows re-run, never relabel). Producer
+    populations must use candidate_named_row, which proves
+    the charge from stamps instead of asserting it."""
+    if type(row) is not dict:
+        raise ValueError(
+            "summary row is not a plain dict: refusing "
+            "to name its spread basis")
+    if type(spread_source) is not str \
+            or spread_source not in SPREAD_SOURCES:
+        raise ValueError(
+            f"unknown spread source {spread_source!r}: "
+            "refusing to name the row basis")
+    scope, rule = _overlap_pair(overlap)
+    if spread_source == FLAT_SPREAD_SOURCE:
+        # Flat basis is proven, not asserted: charged
+        # values must be exactly the named flat price.
+        flat_spread_fields(*charged)
+    elif charged:
+        raise ValueError(
+            "charged values given for non-flat basis "
+            f"{spread_source!r}: refusing")
+    for key in ("spread_precharged_total",
+                "overlap_pool_playbooks",
+                "overlap_pool_kind"):
+        if key in row and row[key] is not None:
+            raise ValueError(
+                f"row already carries {key}={row[key]!r}: "
+                "refusing to dress it in another basis")
+    if "spacing_basis" in row and row["spacing_basis"] \
+            not in (None,):
+        raise ValueError(
+            "row carries spacing_basis "
+            f"{row['spacing_basis']!r}: refusing "
+            "contradictory basis stamp")
+    fields = {
+        "spread_price": SPREAD_SOURCES[spread_source],
+        "spread_source": spread_source,
+    }
+    for key, value in fields.items():
+        if key in row and row[key] != value:
+            raise ValueError(
+                f"row already names {key}={row[key]!r}, "
+                "not this basis: refusing to relabel")
+    return stamp_overlap({**row, **fields}, scope, rule)
+
+
 def _plain_finite(value):
     """Plain int/float finite value or None (bool, lying
     subclass, NaN/inf, huge int never prove a charge)."""
@@ -272,7 +349,8 @@ def candidate_spread_fields(outcomes, excluded_nonclean_n=0):
     }
 
 
-def candidate_named_row(row, outcomes, overlap=None):
+def candidate_named_row(row, outcomes, overlap=None,
+                        pool_playbooks=None):
     """Copy of a candidate summary row with its producer
     charge basis named from the exact outcomes the row
     summarizes. The row's n (when present) must equal
@@ -309,7 +387,64 @@ def candidate_named_row(row, outcomes, overlap=None):
                 "not the proven candidate basis: "
                 "refusing to relabel")
     scope, rule = _overlap_pair(overlap)
-    return stamp_overlap({**row, **fields}, scope, rule)
+    stamped = stamp_overlap({**row, **fields}, scope, rule)
+    if rule == "candidate_pool_producer_spacing_v1":
+        # Pool composition is part of the basis: a
+        # single-playbook pool and a pooled multi-playbook
+        # row never share a comparable group, and pooled
+        # rows name every playbook count they summarize.
+        if type(pool_playbooks) is not dict:
+            raise ValueError(
+                "candidate-pool row requires "
+                "pool_playbooks={name: count}: refusing "
+                "an unsplit pool label")
+        counts = {}
+        for name, count in pool_playbooks.items():
+            if type(name) is not str or not name \
+                    or type(count) is not int or count < 0:
+                raise ValueError(
+                    f"junk pool playbook count "
+                    f"{name!r}={count!r}: refusing")
+            if count:
+                counts[name] = count
+        total = sum(counts.values())
+        expected = len(outcomes) + fields[
+            "spread_excluded_nonclean_n"]
+        if total != expected:
+            raise ValueError(
+                f"pool playbook counts sum {total} != "
+                f"summarized population {expected}: "
+                "refusing to name a different pool")
+        counts = dict(sorted(counts.items()))
+        for key, value in (
+                ("overlap_pool_playbooks", counts),):
+            if key in row and row[key] != value:
+                raise ValueError(
+                    f"row already names {key}={row[key]!r}, "
+                    "not this pool: refusing to relabel")
+        single = len(counts) == 1
+        stamped["overlap_pool_playbooks"] = counts
+        stamped["overlap_pool_playbook_count"] = len(counts)
+        stamped["overlap_pool_kind"] = (
+            "single_playbook" if single
+            else "empty_pool" if not counts
+            else "pooled_multi_playbook")
+        if not counts:
+            stamped["overlap_comparable_group"] = (
+                f"{rule}:{scope}:empty_pool")
+        if single:
+            name = next(iter(counts))
+            stamped["overlap_comparable_group"] = (
+                f"{rule}:{scope}:single_playbook:{name}")
+        elif counts:
+            stamped["overlap_comparable_group"] = (
+                f"{rule}:{scope}:pooled:"
+                + "+".join(counts))
+    elif pool_playbooks is not None:
+        raise ValueError(
+            "pool_playbooks given for non-pool rule "
+            f"{rule!r}: refusing contradictory basis")
+    return stamped
 
 
 def _clean_r(value):

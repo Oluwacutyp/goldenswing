@@ -50,22 +50,22 @@ EXPECTED = {
     "session_variants": ("stride_8_forward_window_v1",
                          "population_once_subsets_inherit"),
     "families_hier_variants": ("candidate_pool_producer_spacing_v1",
-                               "per_subset_bucket"),
+                               "per_playbook"),
     "geometry_variants": ("candidate_pool_producer_spacing_v1",
                           "per_subset_bucket"),
     "invfloor_variants": ("candidate_pool_producer_spacing_v1",
                           "per_subset_bucket"),
     "qmlevels_hier_variants": ("candidate_pool_producer_spacing_v1",
-                               "per_subset_bucket"),
+                               "per_playbook"),
     "roster_hier_variants": (
         "candidate_pool_producer_spacing_v1",
-        "per_subset_bucket"),
+        "per_playbook"),
     "playbook_quality_variants": (
         "candidate_pool_producer_spacing_v1",
-        "per_subset_bucket"),
+        "per_playbook"),
     "weakest_variants": (
         "candidate_pool_producer_spacing_v1",
-        "per_subset_bucket"),
+        "per_playbook"),
 }
 
 
@@ -75,9 +75,10 @@ def test_unlike_spacing_never_shares_group():
             "overlap_comparable_group"]
         for rule, scope in EXPECTED.values()}
     # Busy scripts share one honest group; fixed/stride/
-    # unspaced are each distinct and none is exit_bar_v1.
+    # pool-per-playbook/pool-pooled are each distinct and
+    # none is exit_bar_v1.
     assert "exit_bar_v1:per_shape_variant" not in groups
-    assert len(groups) == 4
+    assert len(groups) == 5
     for rule, scopes in overlap._ALLOWED_SCOPES.items():
         for scope in scopes:
             fields = overlap.overlap_fields(scope, rule)

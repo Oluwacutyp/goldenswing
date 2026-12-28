@@ -217,7 +217,11 @@ def stats(trades, n_bars):
         for tr in trades])
     def agg(rows, denominator_kept=None):
         _clean, _nf, _cen = _finite_rs([x.get("r") for x in rows])
-        base = {"rows": len(rows), "nonfinite": _nf,
+        base = {"rows": len(rows), "spread_price": 0.24, "spread_source": "hardcoded_flat_assumed_unbound_not_per_bar_measured",
+                **overlap_fields(
+                    "population_once_subsets_inherit",
+                    "exit_bar_v1"),
+                "nonfinite": _nf,
                 "censored": _cen}
         if denominator_kept is not None:
             # Half n alone hid the kept population it was

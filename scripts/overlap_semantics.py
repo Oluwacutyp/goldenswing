@@ -88,6 +88,43 @@ RULES = {
         "producer_spacing_varies_by_playbook_some_one_"
         "active_some_unspaced_pool_not_respaced",
         "producer_candidate_order"),
+    "sequential_entry_at_or_after_exit_v1": (
+        "sequential_entry_at_or_after_previous_exit",
+        "next_entry_at_or_after_previous_exit_entry_at_"
+        "exit_bar_allowed_not_exit_bar_v1",
+        "sorted_by_entry_then_input_order"),
+    "producer_spacing_inherited_v1": (
+        "producer_spacing_inherited_not_respaced_here",
+        "producer_spacing_varies_by_playbook_not_respaced",
+        "producer_candidate_order"),
+    "engine_managed_spacing_unknown_v1": (
+        "engine_managed_position_spacing_unknown_rule",
+        "engine_position_and_risk_management_not_a_"
+        "simple_overlap_rule",
+        "engine_order"),
+    "busy_suppression_entry_plus_1_v1": (
+        "busy_suppression_through_entry_plus_1_only",
+        "next_entry_after_entry_plus_1_exits_may_overlap_"
+        "freely_not_nonoverlap",
+        "entry_iteration_order"),
+    "one_per_cluster_dedupe_v1": (
+        "one_per_cluster_or_bar_direction_dedupe",
+        "dedupe_only_not_exit_spaced",
+        "cluster_iteration_order"),
+    "one_active_8bar_cooldown_v1": (
+        "one_active_plus_8_bar_cooldown",
+        "next_entry_after_exit_and_8_bar_cooldown_from_"
+        "last_signal_bar_closed_this_bar_blocks",
+        "producer_candidate_order"),
+    "cooldown_5_signal_suppression_v1": (
+        "signal_cooldown_5_bars_suppression",
+        "signals_within_5_bars_of_previous_suppressed_"
+        "exits_may_overlap_not_unspaced",
+        "signal_iteration_order"),
+    "sequential_formed_after_exit_v1": (
+        "sequential_formed_bar_strictly_after_previous_exit",
+        "next_formed_bar_strictly_after_previous_exit",
+        "sorted_by_formed_bar_then_input_order"),
 }
 
 # Rule/scope combos that contradict themselves refuse:
@@ -103,7 +140,7 @@ _ALLOWED_SCOPES = {
         "population_once_subsets_inherit"},
     "unspaced_all_candidates_v1": {
         "all_candidates", "per_subset_bucket",
-        "population_once_subsets_inherit"},
+        "population_once_subsets_inherit", "population"},
     "producer_one_active_v1": {
         "population", "population_once_subsets_inherit",
         "per_playbook", "per_variant"},
@@ -113,7 +150,31 @@ _ALLOWED_SCOPES = {
     "sequential_setup_time_exit_bar_v1": {"per_variant"},
     "candidate_pool_producer_spacing_v1": {
         "all_candidates", "per_subset_bucket",
+        "population_once_subsets_inherit", "per_playbook"},
+    "sequential_entry_at_or_after_exit_v1": {
+        "population", "population_once_subsets_inherit",
+        "per_subset_bucket", "per_playbook", "per_variant"},
+    "producer_spacing_inherited_v1": {
+        "per_playbook", "population",
+        "population_once_subsets_inherit",
+        "per_subset_bucket", "all_candidates"},
+    "engine_managed_spacing_unknown_v1": {
+        "population", "per_playbook",
         "population_once_subsets_inherit"},
+    "busy_suppression_entry_plus_1_v1": {
+        "population", "population_once_subsets_inherit",
+        "per_subset_bucket"},
+    "one_per_cluster_dedupe_v1": {
+        "population", "per_subset_bucket"},
+    "one_active_8bar_cooldown_v1": {
+        "population", "population_once_subsets_inherit",
+        "per_subset_bucket"},
+    "sequential_formed_after_exit_v1": {
+        "population", "population_once_subsets_inherit",
+        "per_subset_bucket", "per_variant"},
+    "cooldown_5_signal_suppression_v1": {
+        "population", "population_once_subsets_inherit",
+        "per_subset_bucket"},
 }
 
 

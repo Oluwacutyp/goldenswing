@@ -28,6 +28,25 @@ from goldenswing.playbooks.strategy_breadth import (
 )
 
 
+
+# Row basis stamping (unstamped-replay audit).
+import importlib.util as _ilu_basis
+from pathlib import Path as _Path_basis
+_spec_basis = _ilu_basis.spec_from_file_location(
+    "_gs_spread_naming_basis",
+    _Path_basis(__file__).with_name("spread_naming.py"))
+_sn_basis = _ilu_basis.module_from_spec(_spec_basis)
+_spec_basis.loader.exec_module(_sn_basis)
+
+
+def _basis(row, source, rule, scope="population"):
+    return _sn_basis.basis_named_row(
+        row, source, overlap=(rule, scope),
+        charged=(0.24,) if source == _FLAT else ())
+
+
+_FLAT = _sn_basis.FLAT_SPREAD_SOURCE
+
 def _json_safe(obj, _seen=None, _depth=0):
     """Strict-JSON copy (scripts7a): exact stored types only —
     a lying float/dict, Decimal, huge int, cycle or int/str
@@ -570,30 +589,30 @@ def main(argv: list[str] | None = None) -> int:
     results = {}
 
     ich = ichimoku_trades(m15, h1, h4)
-    results["ichimoku"] = {k: run_trades(m15, v) for k, v in ich.items()}
+    results["ichimoku"] = {k: _basis(run_trades(m15, v), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket") for k, v in ich.items()}
     show("ICHIMOKU (M15 entries, H1 organ)",
          sorted(results["ichimoku"].items()))
 
     triggers = gen_triggers(m15)
     print(f"\nbase triggers: {len(triggers)}")
     by_fam, any_conf, same, all_trig = candle_marginal(m15, triggers)
-    results["candles"] = {k: run_trades(m15, v)
+    results["candles"] = {k: _basis(run_trades(m15, v), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket")
                           for k, v in sorted(by_fam.items())}
-    results["candles"]["ANY_CONFIRM"] = run_trades(m15, any_conf)
-    results["candles"]["TRIGGER_ONLY_SAME_SUBSET"] = run_trades(m15, same)
-    results["candles"]["TRIGGER_ONLY_ALL"] = run_trades(m15, all_trig)
+    results["candles"]["ANY_CONFIRM"] = _basis(run_trades(m15, any_conf), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket")
+    results["candles"]["TRIGGER_ONLY_SAME_SUBSET"] = _basis(run_trades(m15, same), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket")
+    results["candles"]["TRIGGER_ONLY_ALL"] = _basis(run_trades(m15, all_trig), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket")
     bias = _htf_sma_bias(m15, h1, h4)
     gated = [t for t in any_conf if bias[t[0]] == t[1]]
     gated_trig = [t for t in same if bias[t[0]] == t[1]]
-    results["candles"]["ANY_CONFIRM_HTFBIAS"] = run_trades(m15, gated)
-    results["candles"]["TRIGGER_ONLY_HTFBIAS"] = run_trades(m15, gated_trig)
+    results["candles"]["ANY_CONFIRM_HTFBIAS"] = _basis(run_trades(m15, gated), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket")
+    results["candles"]["TRIGGER_ONLY_HTFBIAS"] = _basis(run_trades(m15, gated_trig), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket")
     for fam, tr in sorted(by_fam.items()):
         g = [t for t in tr if bias[t[0]] == t[1]]
-        results["candles"][fam + "_htfbias"] = run_trades(m15, g)
+        results["candles"][fam + "_htfbias"] = _basis(run_trades(m15, g), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket")
     show("CANDLESTICK confirmation marginal", results["candles"].items())
 
     chart = chart_pattern_trades(h1, h4)
-    results["chart"] = {k: run_trades(h1, v, timeout=48)
+    results["chart"] = {k: _basis(run_trades(h1, v, timeout=48), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket")
                         for k, v in sorted(chart.items())}
     show("CHART PATTERNS (H1 breakout)", results["chart"].items())
 
@@ -616,15 +635,15 @@ def main(argv: list[str] | None = None) -> int:
         a = int(align[i]) * d
         groups.setdefault(f"fractal_align_{a:+d}", []).append(
             (i, d, stop, "align"))
-    results["structure"] = {k: run_trades(m15, v)
+    results["structure"] = {k: _basis(run_trades(m15, v), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket")
                             for k, v in sorted(groups.items())}
     show("INTERNAL/EXTERNAL structure read", results["structure"].items())
 
     # gate ablation: aligned-only vs all composed entries
     gated = [t for t in any_conf
              if internal[t[0]] == t[1] and ext[t[0]] == t[1]]
-    results["structure"]["GATE_aligned_only"] = run_trades(m15, gated)
-    results["structure"]["GATE_none_all"] = run_trades(m15, any_conf)
+    results["structure"]["GATE_aligned_only"] = _basis(run_trades(m15, gated), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket")
+    results["structure"]["GATE_none_all"] = _basis(run_trades(m15, any_conf), _FLAT, "busy_suppression_entry_plus_1_v1", "per_subset_bucket")
     show("STRUCTURE GATE ablation",
          [(k, results["structure"][k]) for k in
           ("GATE_none_all", "GATE_aligned_only")])

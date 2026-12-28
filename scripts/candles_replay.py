@@ -285,7 +285,7 @@ def stats(rows):
             [x[2] if type(x[2]) is str or hasattr(x[2], "year")
              else None for x in well_formed],
             errors="coerce"))
-        return {"n": 0, "rows": raw_rows,
+        return {"n": 0, "rows": raw_rows, "spread_price": 0.24, "spread_source": "hardcoded_flat_assumed_unbound_not_per_bar_measured",
                 "spacing_basis":
                     "unspaced_rows_no_overlap_rule_applied",
                 "invalid_rows": invalid_rows, "h1_n": 0,
@@ -302,7 +302,7 @@ def stats(rows):
     h2 = r[(ts >= mid).to_numpy()]
     pf = (r[r > 0].sum() / abs(r[r < 0].sum())
           if (r < 0).any() and r[r < 0].sum() != 0 else None)
-    return {"n": len(r), "rows": raw_rows,
+    return {"n": len(r), "rows": raw_rows, "spread_price": 0.24, "spread_source": "hardcoded_flat_assumed_unbound_not_per_bar_measured",
             "spacing_basis":
                 "unspaced_rows_no_overlap_rule_applied",
             "invalid_rows": invalid_rows,
@@ -376,6 +376,11 @@ def subset_stats(raw_rows_list, kept_rows_list,
             "exit_bar_v1 on another spacing")
     out = stats(kept_rows_list)
     out.update({
+        # stats() spacing_basis describes the raw rows;
+        # this row is the exit-bar kept subset, so the
+        # basis is overwritten, never contradictory.
+        "spacing_basis":
+            "exit_bar_strictly_after_previous_exit",
         "raw_rows": raw,
         "overlap_dropped": raw - kept,
         **overlap_fields("per_subset_bucket", "exit_bar_v1"),

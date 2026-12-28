@@ -92,13 +92,14 @@ def summ(rs):
             "h1":round(float(np.mean(rs[:h])),4) if h else None,
             "h2":round(float(np.mean(rs[h:])),4) if h else None}
 
-def cand_summ(pairs):
+def cand_summ(pairs, pb_name):
     """summ() row naming the candidate producer charge
     proven from the exact outcomes summarized."""
     rs = [r for r, _oc in pairs]
     return candidate_named_row(
         summ(rs),
-        candidate_outcomes_for(rs, [oc for _r, oc in pairs]), overlap=("candidate_pool_producer_spacing_v1", "per_subset_bucket"))
+        candidate_outcomes_for(rs, [oc for _r, oc in pairs]), overlap=("candidate_pool_producer_spacing_v1", "per_playbook"),
+        pool_playbooks={pb_name: len(pairs)})
 
 
 def ha_close(df):
@@ -155,10 +156,10 @@ def main():
         _seen=set(); rows=[r for r in rows if not (r[:3] in _seen or _seen.add(r[:3]))]
         results[s.name]={
           "dropped_out_of_range":dropped,
-          "base":cand_summ([(r,oc) for r,_,_,oc in rows]),
-          "hier":cand_summ([(r,oc) for r,d,t,oc in rows if aligned(t,d,d1,h4)]),
-          "hier_ha":cand_summ([(r,oc) for r,d,t,oc in rows if aligned(t,d,d1ha,h4ha)]),
-          "counter":cand_summ([(r,oc) for r,d,t,oc in rows if aligned(t,-d,d1,h4)]),
+          "base":cand_summ([(r,oc) for r,_,_,oc in rows],s.name),
+          "hier":cand_summ([(r,oc) for r,d,t,oc in rows if aligned(t,d,d1,h4)],s.name),
+          "hier_ha":cand_summ([(r,oc) for r,d,t,oc in rows if aligned(t,d,d1ha,h4ha)],s.name),
+          "counter":cand_summ([(r,oc) for r,d,t,oc in rows if aligned(t,-d,d1,h4)],s.name),
         }
         print(s.name,results[s.name],flush=True)
     if not sum(v.get("base", {}).get("n", 0) for v in results.values() if isinstance(v, dict)):

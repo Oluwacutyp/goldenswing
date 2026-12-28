@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from remeasure_m1bos import (
     _graded, load_frames, spread_fields, summarize)
+from overlap_semantics import overlap_fields
 
 from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
 from goldenswing.playbooks.base import EngineContext
@@ -73,6 +74,11 @@ def measure(spec, frames, approach):
     stats = getattr(pb, "_entry_stats", {})
     out.update({
         **spread_fields(pb),
+        # No respacing here: spacing is whatever the
+        # producer emitted, per playbook/approach.
+        **overlap_fields(
+            "per_playbook",
+            "producer_spacing_inherited_v1"),
         "name": spec.name,
         "approach": approach,
         "open": open_n,
