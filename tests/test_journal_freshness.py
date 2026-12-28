@@ -438,6 +438,11 @@ def test_state_downgrade_launder_replay_refused(tmp_path):
                  state["legacy_prefix_bound_entries"],
              "legacy_prefix_bound_hash":
                  state["legacy_prefix_bound_hash"],
+             "append_receipt_writes_anchored":
+                 state[
+                     "append_receipt_writes_anchored"],
+             "append_receipt_head_hash":
+                 state["append_receipt_head_hash"],
              "seen": []}
     path.write_text(json.dumps(state))
     (tmp_path / journal.JOURNAL_NAME).write_bytes(

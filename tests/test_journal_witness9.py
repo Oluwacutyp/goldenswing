@@ -220,12 +220,12 @@ def test_append_rotation_epoch_entry(
     journal.publish_files(d, [("a.json", b"v1")])
     st = json.loads(
         (d / journal.STATE_NAME).read_text())
-    assert st["schema"] == "publish-journal-state/11"
+    assert st["schema"] == "publish-journal-state/12"
     assert st["append_witness_seen"] is True
     anch = json.loads(
         (d / journal.ANCHOR_NAME).read_text())
     assert anch["schema"] == \
-        "publish-journal-anchor/9"
+        "publish-journal-anchor/10"
     assert anch["append_witness_seen"] is True
     derived, _ = journal._journal_key(KEY)
     token = journal.repair_epoch_rotate_token(

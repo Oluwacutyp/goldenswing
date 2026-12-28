@@ -57,11 +57,11 @@ def test_checkpoint_truncation_blocks_not_heals(
         "not_closed")
     doc = json.loads(
         (d / journal.STATE_NAME).read_text())
-    assert doc["schema"] == "publish-journal-state/11"
+    assert doc["schema"] == "publish-journal-state/12"
     anch = json.loads(
         (d / journal.ANCHOR_NAME).read_text())
     assert anch["schema"] == \
-        "publish-journal-anchor/9"
+        "publish-journal-anchor/10"
     # Truncate below checkpoint: blocked, no heal.
     lines = log.read_bytes().split(b"\n")
     log.write_bytes(b"\n".join(lines[:1]) + b"\n")
@@ -270,6 +270,8 @@ def test_breaker_anchor7_upgrade_and_fresh_log(
                   "append_receipt_at_seq",
                   "legacy_prefix_bound_entries",
                   "legacy_prefix_bound_hash",
+                  "append_receipt_writes_anchored",
+                  "append_receipt_head_hash",
                   "mac", "key_id"):
             doc.pop(k, None)
         doc["mac"] = journal._anchor_mac(derived, doc)

@@ -139,14 +139,13 @@ def test_receipt_v1_migration_and_gate(
     rec.write_text(json.dumps(
         doc1, sort_keys=True,
         separators=(",", ":")) + "\n")
+    # Witness13: /1 downgrade after writes are
+    # anchored in state/anchor blocks (genuine
+    # pre-anchor /1 migration covered in
+    # witness13 tests).
     st = journal.anchor_status(d)
-    assert st["append_receipt_chain"] == \
-        "legacy_v1_migration_named", st
-    assert st["append_receipt_writes"] is None
-    journal.publish_files(d, [("a.json", b"v4")])
-    doc2 = json.loads(rec.read_bytes())
-    assert doc2["schema"].endswith("/2")
-    assert doc2["writes"] >= 2
+    assert st["blocked"] and "rolled back" in \
+        st["blocked"], st
 
 
 def test_receipt_dir_identity_reset_blocks(
