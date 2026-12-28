@@ -18701,7 +18701,337 @@ def anchor_record_seq_check(pre, post, status,
     _finalize52()
     _finalize53()
     _finalize54()
+
+    # Witness56: coherence covered one
+    # hundred ninety relations only.
+    # Candidates assessed: crafted-legacy
+    # current ck0 and repair-head txid
+    # equality stay accepted named
+    # residuals; fabricated-distinct hashes
+    # undetectable beyond the distinctness
+    # matrix; count/alarm inflation bounds
+    # already exact; name-hash None order
+    # producer-genuine under clock skew --
+    # originated finer conjunctions built
+    # instead: witness blocked/owed/genesis
+    # checkpoint, witness current/behind
+    # checkpoint exact equivalence, receipt
+    # current/behind anchored and receipt
+    # owed beside unconfigured witness
+    # fields conjunctions. Name eight
+    # coherence trusts on every return.
+    # Raw producer values are inputs;
+    # fallback never manufactures coherence
+    # from junk/absent; incoherent named;
+    # evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void all
+    # eight. Display only; gates/refusal
+    # order unchanged.
+    def _finalize56():
+        def _coh56(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int56(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha56(_v):
+            return type(_v) is str and len(
+                _v) == 64 and all(
+                _c in "0123456789abcdef"
+                for _c in _v)
+        _wit56 = _raw("append_witness")
+        _rec56 = _raw("append_receipt")
+        _CUR56 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        def _pair56():
+            if not _has(
+                    "append_witness",
+                    "append_receipt") \
+                    or type(_wit56) is not str \
+                    or _wit56 not in \
+                    _APPEND_VALUES \
+                    or type(_rec56) is not str \
+                    or _rec56 not in \
+                    _RECEIPT_VALUES:
+                return None
+            return True
+        def _ckpt56():
+            _log = _raw(
+                "append_witness_log_entries")
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            _tail = _raw(
+                "append_witness_checkpoint_tail")
+            _exact = _raw(
+                "append_witness_checkpoint_"
+                "exact")
+            if not _has(
+                    "append_witness",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_"
+                    "tail",
+                    "append_witness_checkpoint_"
+                    "exact") \
+                    or type(_wit56) is not str \
+                    or _wit56 not in \
+                    _APPEND_VALUES \
+                    or not (_log is None
+                            or _int56(_log)) \
+                    or not _int56(_ck) \
+                    or not (_tail is None
+                            or _sha56(_tail)) \
+                    or type(_exact) is not bool:
+                return None
+            return (_log, _ck, _tail, _exact)
+        def _dichotomy56(_f):
+            return bool(
+                (_f[1] == 0 and _f[2] is None)
+                or (_int56(_f[1], 1)
+                    and _sha56(_f[2])))
+        def _exact_impl56(_f):
+            # Exact is computed from a read
+            # log: exact implies the
+            # retained checkpoint covers
+            # the whole read log; no read
+            # log is never exact.
+            return bool(
+                (not _f[3]
+                 or (_int56(_f[0], 1)
+                     and _f[1] == _f[0]
+                     and _sha56(_f[2])))
+                and (_f[0] is not None
+                     or _f[3] is False))
+        def _blocked_ckpt56():
+            _f = _ckpt56()
+            if _f is None:
+                return None
+            if _wit56 != "configured_blocked":
+                return True
+            return bool(
+                _dichotomy56(_f)
+                and _exact_impl56(_f))
+        def _owed_ckpt56():
+            _f = _ckpt56()
+            if _f is None:
+                return None
+            if _wit56 != (
+                    "unconfigured_named_owed"):
+                return True
+            # Owed witness read no log:
+            # checkpoint pair retained
+            # together or empty, never
+            # exact.
+            return bool(
+                _f[0] is None
+                and _f[3] is False
+                and _dichotomy56(_f))
+        def _genesis_ckpt56():
+            _f = _ckpt56()
+            if _f is None:
+                return None
+            if _wit56 != (
+                    "configured_genesis_"
+                    "unverified"):
+                return True
+            # Genesis checkpoint pair is
+            # retained together; ck may
+            # exceed a rewired read log
+            # (anchor-union retention
+            # beside seq0 genesis under
+            # allow_rollback, breaker
+            # witness56).
+            return bool(
+                _dichotomy56(_f)
+                and _exact_impl56(_f))
+        def _exact_equiv56(_vals):
+            _f = _ckpt56()
+            if _f is None:
+                return None
+            if _wit56 not in _vals:
+                return True
+            # Current/behind rides a read
+            # log; exact is exactly the
+            # retained checkpoint covering
+            # it (empty cell never exact).
+            return bool(
+                _int56(_f[0], 1)
+                and _f[3] == bool(
+                    _f[1] >= 1
+                    and _f[1] == _f[0]))
+        def _rec_fields56():
+            _writes = _raw(
+                "append_receipt_writes")
+            _lag = _raw(
+                "append_receipt_anchored_lag")
+            _chain = _raw(
+                "append_receipt_chain")
+            _anch = _raw(
+                "append_receipt_writes_"
+                "anchored")
+            _head = _raw(
+                "append_receipt_head_hash")
+            _at = _raw("append_receipt_at_seq")
+            _dom = _raw(
+                "append_receipt_domain")
+            if not _has(
+                    "append_receipt_writes",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_chain",
+                    "append_receipt_writes_"
+                    "anchored",
+                    "append_receipt_head_hash",
+                    "append_receipt_at_seq",
+                    "append_receipt_domain") \
+                    or not (_writes is None
+                            or _int56(_writes)) \
+                    or not (_lag is None
+                            or _int56(_lag)) \
+                    or type(_chain) is not str \
+                    or not _int56(_anch) \
+                    or not (_head is None
+                            or _sha56(_head)) \
+                    or not (_at is None
+                            or _int56(_at)) \
+                    or type(_dom) is not str:
+                return None
+            return (_writes, _lag, _chain,
+                    _anch, _head, _at, _dom)
+        def _doc_dichotomy56(_f):
+            # A read receipt document is
+            # either legacy (no writes/lag
+            # counters, legacy chain) or
+            # current-schema (counters and
+            # sha chain together).
+            return bool(
+                (_f[0] is None
+                 and _f[1] is None
+                 and _f[2] == (
+                     "legacy_v1_migration_"
+                     "named"))
+                or (_int56(_f[0])
+                    and _int56(_f[1])
+                    and _sha56(_f[2])))
+        def _current_anchored56():
+            if _pair56() is None:
+                return None
+            _f = _rec_fields56()
+            if _f is None:
+                return None
+            if _rec56 not in _CUR56:
+                return True
+            # Current receipt adopted any
+            # writes ahead of anchored:
+            # anchored covers writes, and
+            # a positive anchored count
+            # names its head.
+            return bool(
+                _doc_dichotomy56(_f)
+                and (_f[0] is None
+                     or _f[3] >= _f[0])
+                and (_f[3] == 0
+                     or _sha56(_f[4])))
+        def _behind_anchored56():
+            if _pair56() is None:
+                return None
+            _f = _rec_fields56()
+            if _f is None:
+                return None
+            if _rec56 != (
+                    "configured_behind_heal_"
+                    "owed"):
+                return True
+            # Behind receipt read a
+            # document (stale-domain cell
+            # may lag adoption, so no
+            # anchored>=writes claim); a
+            # positive anchored count
+            # names its head.
+            return bool(
+                _doc_dichotomy56(_f)
+                and (_f[3] == 0
+                     or _sha56(_f[4])))
+        def _owed_unconfigured56():
+            if _pair56() is None:
+                return None
+            _f = _rec_fields56()
+            if _f is None:
+                return None
+            if _rec56 != (
+                    "unconfigured_named_owed") \
+                    or _wit56 != (
+                        "unconfigured_named_"
+                        "owed"):
+                return True
+            # Owed receipt beside an owed
+            # witness was not read:
+            # counters/chain/domain/stamp
+            # owed, anchored/head may be
+            # retained.
+            return bool(
+                _f[0] is None
+                and _f[1] is None
+                and _f[2] == (
+                    "unconfigured_named_owed")
+                and _f[5] is None
+                and _f[6] == (
+                    "unconfigured_named_owed"))
+        for _tk56, _st56 in zip((
+                "witness_blocked_checkpoint_"
+                "conjunction_coherence_trust",
+                "witness_owed_checkpoint_"
+                "conjunction_coherence_trust",
+                "witness_genesis_checkpoint_"
+                "conjunction_coherence_trust",
+                "witness_current_checkpoint_"
+                "exact_conjunction_"
+                "coherence_trust",
+                "witness_behind_checkpoint_"
+                "exact_conjunction_"
+                "coherence_trust",
+                "receipt_current_anchored_"
+                "conjunction_coherence_trust",
+                "receipt_behind_anchored_"
+                "conjunction_coherence_trust",
+                "receipt_owed_unconfigured_"
+                "fields_conjunction_"
+                "coherence_trust"), (
+                _blocked_ckpt56(),
+                _owed_ckpt56(),
+                _genesis_ckpt56(),
+                _exact_equiv56(_CUR56),
+                _exact_equiv56(
+                    ("configured_behind_heal_"
+                     "owed",)),
+                _current_anchored56(),
+                _behind_anchored56(),
+                _owed_unconfigured56())):
+            _coh56(_tk56, _st56)
     _finalize55()
+    _finalize56()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
