@@ -253,12 +253,15 @@ def readiness(*, export=None, manifest=None, identity=None,
                     _ainfo.get("current_alarms") or \
                     _ainfo.get("state_auth") != \
                     "hmac-sha256" or \
-                    _ainfo.get("restore_scope") != \
-                    "operator_configured_external" or \
+                    _ainfo.get("restore_scope") not in (
+                        "operator_configured_external",
+                        "witness_external") or \
                     any(t in _mode for t in (
                         "optout", "genesis",
                         "migration_unverified",
-                        "in_dir_only", "unavailable")):
+                        "in_dir_only", "unavailable",
+                        "witness_unconfigured",
+                        "witness_missing")):
                 raise ValueError(
                     "gate verdict anchor honesty "
                     f"mode={_mode!r} restore_scope="
