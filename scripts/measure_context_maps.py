@@ -843,7 +843,10 @@ def load_context_maps(path, anchor_info=None,
                 (_status or {}).get("state_auth")
                 == "hmac-sha256",
                 require_current=_pol[0],
-                max_seq_lag=_pol[1],
+                max_seq_lag=(_pol[1]
+                             if _pol[1] is not None
+                             else False),  # resolved
+                # veto: None would re-read env lag
                 require_external_anchor=
                 require_external_anchor,
                 require_ancestor_bound=

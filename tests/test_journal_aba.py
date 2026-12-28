@@ -28,6 +28,24 @@ def _no_env(monkeypatch):
             monkeypatch.delenv(name, raising=False)
 
 
+def _seal16(st):
+    # Witness16: armed stale gates generation;
+    # reseal edited/minimal status fixtures.
+    doc = {k: None for k in
+           journal._STATUS_GENERATION_KEYS}
+    doc.update({"alarms": [], "seen_txids": [],
+                "seen_name_hashes": [],
+                "pruned_segments": [],
+                "status_generation_window": (
+                    "field_binding_consistency_"
+                    "recompute_forgery_named_not_"
+                    "authenticity")})
+    doc.update(st)
+    doc["status_generation"] = \
+        journal._status_generation_value(doc)
+    return doc
+
+
 def test_stream_lag_unrelated_vs_overlapping(tmp_path):
     d = tmp_path / "pub"
     d.mkdir()
@@ -237,9 +255,9 @@ def test_postbind_exclusion_not_laundered():
         head = "b" * 64
         digest = f"{4:064d}"
         head = journal.head_chain_next(head, digest, 4)
-        st = {"seq": 4, "head": head,
+        st = _seal16({"seq": 4, "head": head,
               "seen_txids": [digest],
-              "seen_name_hashes": [first]}
+              "seen_name_hashes": [first]})
         pre = {"anchor_seq": 2,
                "anchor_head": "a" * 64}
         post = {"publish_seq": 3,
@@ -293,11 +311,11 @@ def test_breaker_unauth_env_veto_and_weak_scope(
     rec = journal.name_hashes(["a.json", "a.side"])
     head = journal.head_chain_next(
         "b" * 64, f"{4:064d}", 4)
-    st = {"seq": 4, "head": head,
+    st = _seal16({"seq": 4, "head": head,
           "seen_txids": [f"{3:064d}", f"{4:064d}"],
           "seen_name_hashes": [
               journal.name_hashes(["never.json"]),
-              journal.name_hashes(["a.side"])]}
+              journal.name_hashes(["a.side"])]})
     _a, refusal, _i = journal.anchor_record_seq_check(
         {"anchor_seq": 2, "anchor_head": "a" * 64},
         {"publish_seq": 3, "publish_head": "b" * 64,

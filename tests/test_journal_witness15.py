@@ -108,7 +108,7 @@ def test_require_ancestor_fabricated_refuses(
     assert refusal and "generation" in refusal, refusal
 
 
-def test_armed_stale_named_not_gated(
+def test_armed_stale_gates_generation(
         tmp_path, monkeypatch):
     _d, pre, post, st = _setup(tmp_path, monkeypatch)
     _a, refusal, info = \
@@ -121,17 +121,16 @@ def test_armed_stale_named_not_gated(
         "generation" not in refusal, refusal
     assert info["status_generation_verified"] is True
     assert info["status_generation_window"] == WINDOW
-    # Armed stale policy alone does not gate
-    # generation (named residual): verified=False
-    # is exposed in info for the caller, and the
-    # weak-scope armed refusal still fires.
+    # Witness16: armed stale policy gates
+    # generation; fabricated status refuses on
+    # generation, never earns freshness.
     fake = dict(st, alarms=st["alarms"] + ["x"])
     _a, refusal, info = \
         journal.anchor_record_seq_check(
             pre, post, fake, keyed=True,
             authenticated=True, max_seq_lag=5)
     assert info["status_generation_verified"] is False
-    assert refusal and "generation" not in refusal, \
+    assert refusal and "generation" in refusal, \
         refusal
 
 

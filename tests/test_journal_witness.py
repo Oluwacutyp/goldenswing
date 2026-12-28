@@ -30,6 +30,24 @@ def _keyed(monkeypatch):
                        KEY.decode())
 
 
+def _seal16(st):
+    # Witness16: armed stale gates generation;
+    # reseal edited/minimal status fixtures.
+    doc = {k: None for k in
+           journal._STATUS_GENERATION_KEYS}
+    doc.update({"alarms": [], "seen_txids": [],
+                "seen_name_hashes": [],
+                "pruned_segments": [],
+                "status_generation_window": (
+                    "field_binding_consistency_"
+                    "recompute_forgery_named_not_"
+                    "authenticity")})
+    doc.update(st)
+    doc["status_generation"] = \
+        journal._status_generation_value(doc)
+    return doc
+
+
 def test_pre_marker_migration_sticky_post_earns(
         tmp_path, monkeypatch):
     _keyed(monkeypatch)
@@ -174,7 +192,7 @@ def test_pruned_non_boundary_ancestry(
                     for e in x["entries"]],
         "commit": "0" * 64}
     segs = journal._recommit_segments([merged])
-    st = dict(st, pruned_segments=segs)
+    st = _seal16(dict(st, pruned_segments=segs))
     seg = segs[0]
     assert len(seg["heads"]) == seg["count"]
     # A seq strictly inside the segment (not its

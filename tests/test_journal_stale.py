@@ -47,8 +47,27 @@ def _chain_status(pub_seq=3, cur=9):
         digest = f"{seq:064d}"
         seen.append(digest)
         head = journal.head_chain_next(head, digest, seq)
-    return {"seq": cur, "head": head,
-            "seen_txids": seen}
+    return _seal({"seq": cur, "head": head,
+                  "seen_txids": seen})
+
+
+def _seal(st):
+    # Witness16: armed stale gates generation, so
+    # fixtures carry a full sealed status shape
+    # (recompute consistency, not authenticity).
+    doc = {k: None for k in
+           journal._STATUS_GENERATION_KEYS}
+    doc.update({"alarms": [], "seen_txids": [],
+                "seen_name_hashes": [],
+                "pruned_segments": [],
+                "status_generation_window": (
+                    "field_binding_consistency_"
+                    "recompute_forgery_named_not_"
+                    "authenticity")})
+    doc.update(st)
+    doc["status_generation"] = \
+        journal._status_generation_value(doc)
+    return doc
 
 
 def test_stale_default_alarms_require_refuses():
@@ -163,11 +182,14 @@ def test_stale_policy_junk_fail_closed(monkeypatch):
 def test_require_refuses_legacy_preonly_unknown():
     for pre, post, st, frag in (
             ({"anchor_mode": "x"}, {"alarms": []},
-             {"seq": 5, "head": "c" * 64}, "legacy"),
-            (PRE, None, {"seq": 5, "head": "c" * 64},
+             _seal({"seq": 5, "head": "c" * 64}), "legacy"),
+            (PRE, None, _seal({"seq": 5, "head": "c" * 64}),
              "pre-only"),
+            # Witness16: unknown/missing status
+            # under armed policy refuses on
+            # generation (stronger than unknown).
             (PRE, POST, {},
-             "unknown")):
+             "generation")):
         alarms, refusal, _i = \
             journal.anchor_record_seq_check(
                 pre, post, st, require_current=True)
@@ -183,7 +205,8 @@ def test_require_refuses_ancestry_unverified():
     # Current seq but no seen ledger to chain.
     _a, refusal, info = \
         journal.anchor_record_seq_check(
-            PRE, POST, {"seq": 4, "head": "c" * 64},
+            PRE, POST, _seal({"seq": 4,
+                                "head": "c" * 64}),
             require_current=True)
     assert refusal and "ancestry unverified" in refusal
     assert info["seq_lag"] == 0

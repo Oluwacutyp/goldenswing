@@ -410,6 +410,13 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
+Witness16: armed stale policy (require_current/
+max_seq_lag, param or env) gates status_generation
+like require_external/ancestor/append: fabricated/
+edited status with stale/absent generation never
+earns freshness (recompute forgery named,
+consistency not authenticity); alarm-only
+policy stays named not gated (verified exposed).
 Witness15: status_generation covers alarms +
 status_generation_window and the exact status
 key set (extra/missing/edited-alarms status
@@ -9151,6 +9158,36 @@ def anchor_record_seq_check(pre, post, status,
                 else None),
             "status_generation_verified": (
                 _status_generation_ok(status)),
+            "status_generation_gate": (
+                "junk_policy_refuses_generation_"
+                "not_earned"
+                if _pref is not None else
+                "armed_stale_or_require_gate_"
+                "refuses_unverified"
+                if (_require
+                    or _max_lag is not None
+                    or require_external_anchor is True
+                    or require_ancestor_bound is True
+                    or (require_external_anchor is None
+                        and os.environ.get(
+                            "GS_PUBLISH_JOURNAL_"
+                            "REQUIRE_EXTERNAL_ANCHOR")
+                        == "1")
+                    or (require_ancestor_bound is None
+                        and os.environ.get(
+                            "GS_PUBLISH_JOURNAL_"
+                            "REQUIRE_ANCESTOR_BOUND")
+                        == "1")
+                    or os.environ.get(
+                        _REQUIRE_APPEND_ENV) == "1"
+                    or os.environ.get(
+                        _REQUIRE_APPEND_DOMAIN_ENV)
+                    == "1"
+                    or os.environ.get(
+                        _REQUIRE_APPEND_RECEIPT_ENV)
+                    == "1")
+                else "alarm_only_named_not_gated_"
+                "verified_exposed"),
             "status_generation_window": (
                 status.get(
                     "status_generation_window")
@@ -9261,15 +9298,17 @@ def anchor_record_seq_check(pre, post, status,
     else:
         _require_anc = require_ancestor_bound
     info["require_ancestor_bound"] = _require_anc
-    if (_require_ext or _require_anc) and not info.get(
+    if (_require_ext or _require_anc or _require
+            or _max_lag is not None) and not info.get(
             "status_generation_verified"):
         return alarms, (
             "anchor status generation missing/"
-            "stale under require_external/ancestor "
-            "(fabricated/edited "
+            "stale under require_external/ancestor/"
+            "armed stale policy "
+            f"{_policy} (fabricated/edited "
             "status fields, alarms included, never "
-            "earn external/ancestor/append require "
-            "gates; generation "
+            "earn external/ancestor/append/freshness "
+            "require gates; generation "
             "binds fields, consistency not "
             "authenticity); refusing"), info
     if _require_ext or _require_anc:

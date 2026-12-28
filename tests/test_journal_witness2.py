@@ -32,6 +32,24 @@ def _keyed(monkeypatch):
                        KEY.decode())
 
 
+def _seal16(st):
+    # Witness16: armed stale gates generation;
+    # reseal edited/minimal status fixtures.
+    doc = {k: None for k in
+           journal._STATUS_GENERATION_KEYS}
+    doc.update({"alarms": [], "seen_txids": [],
+                "seen_name_hashes": [],
+                "pruned_segments": [],
+                "status_generation_window": (
+                    "field_binding_consistency_"
+                    "recompute_forgery_named_not_"
+                    "authenticity")})
+    doc.update(st)
+    doc["status_generation"] = \
+        journal._status_generation_value(doc)
+    return doc
+
+
 def test_default_sibling_alarm_named(
         tmp_path, monkeypatch):
     _keyed(monkeypatch)
@@ -114,7 +132,7 @@ def test_segment_entries_replay_and_exact_lag(
                     for e in x["entries"]],
         "commit": "0" * 64}
     segs2 = journal._recommit_segments([merged])
-    st2 = dict(st, pruned_segments=segs2)
+    st2 = _seal16(dict(st, pruned_segments=segs2))
     head2 = merged["heads"][1]
     pre = {"anchor_seq": 1, "anchor_head": "a" * 64}
     post = {"publish_seq": 2, "publish_head": head2,
