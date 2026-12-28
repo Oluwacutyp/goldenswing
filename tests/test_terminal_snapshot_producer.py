@@ -670,6 +670,26 @@ def test_pair_owed_and_claimed_live_unproven():
             lambda r, m: m.update(**{"live allowed": True}),
             lambda r, m: r.update(claim={"a": {"b": {"c": {
                 "d": {"e": {"f": {"green": True}}}}}}}),
+            lambda r, m: r.update(ciGreen=True),
+            lambda r, m: m.update(liveProven=True),
+            lambda r, m: r.update(exactCiComplete=True),
+            lambda r, m: m.update(isGreen=True),
+            lambda r, m: r.update(allPassed=True),
+            lambda r, m: m.update(checksPassed=True),
+            lambda r, m: r.update(ciPassed=True),
+            lambda r, m: m.update(buildGreen=True),
+            lambda r, m: r.update(is_live=True),
+            lambda r, m: m.update(liveNow=True),
+            lambda r, m: r.update(shipReady=True),
+            lambda r, m: m.update(deployReady=True),
+            lambda r, m: r.update(green="t"),
+            lambda r, m: m.update(green="✓"),
+            lambda r, m: r.update(green="✔"),
+            lambda r, m: m.update(green="passed!"),
+            lambda r, m: r.update(green=b"true"),
+            lambda r, m: m.update(green="affirmative"),
+            lambda r, m: r.update(claim={"ciGreen": True}),
+            lambda r, m: m.update(claims={("ciGreen", True)}),
             lambda r, m: r.update(claims={("green", True)})):
         forged = produce(build_sha=full)
         mutate(forged["receipt"], forged["manifest"])
