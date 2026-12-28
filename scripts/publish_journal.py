@@ -13891,6 +13891,428 @@ def anchor_record_seq_check(pre, post, status,
                     break
         _coh40("pruned_bloom_entries_coherence_"
                "trust", _bl40_state)
+
+    # Witness41: coherence covered seventy
+    # relations only; domain stamp vs scope,
+    # repair epoch anchor vs chain base,
+    # seen/pruned vs repair markers, receipt
+    # stamp vs writes, checkpoint tail
+    # distinctness, weakened vs placement
+    # stamp order, pruned segment commit
+    # chain, and head vs repair head were
+    # per-field only. Name eight coherence
+    # trusts on every return. Raw status
+    # producer values are inputs; fallback
+    # never manufactures coherence from
+    # junk/absent; incoherent named; evil-eq
+    # never crashes. Junk knobs/blocked
+    # (incl. falsy) void all eight. Display
+    # only; gates/refusal order unchanged.
+    def _finalize41():
+        def _coh41(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        _seq41 = _raw("seq")
+        _head41 = _raw("head")
+        _wit41 = _raw("append_witness")
+        _dom41 = _raw("append_witness_domain")
+        _dst41 = _raw(
+            "append_witness_domain_at_seq")
+        _scope41 = _raw("restore_scope")
+        if not _has(
+                "seq", "append_witness",
+                "append_witness_domain",
+                "append_witness_domain_at_seq",
+                "restore_scope") \
+                or not _int(_seq41) \
+                or type(_wit41) is not str \
+                or _wit41 not in _APPEND_VALUES \
+                or not _domain_ok(_dom41) \
+                or not (_dst41 is None
+                        or _int(_dst41)) \
+                or type(_scope41) is not str \
+                or _scope41 not in _scope_values:
+            _ds_state = None
+        elif _dst41 is not None:
+            # A retained domain stamp is earned
+            # only on a configured witness at
+            # or before seq (read-time geometry
+            # may since weaken to disclosure,
+            # breaker w34); it never rides an
+            # unconfigured witness, a genesis
+            # scope past seq0, or unknown scope.
+            _ds_state = bool(
+                _dst41 <= _seq41
+                and not _wit41.startswith(
+                    "unconfigured_")
+                and _dom41 !=
+                "unconfigured_named_owed"
+                and _scope41 != "unknown_unverified")
+        else:
+            # No stamp: genesis/migration scope
+            # rides seq>0 while migration or
+            # relocation is pending (breaker);
+            # earned domain may be newly earned
+            # at read time (stamp owed at next
+            # write). Unknown scope never rides
+            # an unblocked producer doc.
+            _ds_state = (
+                _scope41 != "unknown_unverified")
+        _coh41("domain_stamp_scope_coherence_"
+               "trust", _ds_state)
+        _epoch41 = _raw("repair_epoch")
+        _eanch41 = _raw("repair_epoch_anchor")
+        _chain41 = _raw("repair_chain")
+        _rcount41 = _raw("repair_count")
+        _rhead41 = _raw("repair_head")
+        _rdig41 = _raw("repair_chain_digest")
+        if not _has(
+                "repair_epoch",
+                "repair_epoch_anchor",
+                "repair_chain", "repair_count",
+                "repair_head",
+                "repair_chain_digest", "seq") \
+                or not _int(_seq41) \
+                or not _int(_epoch41) \
+                or not (_eanch41 is None
+                        or _sha(_eanch41)) \
+                or type(_chain41) is not str \
+                or _chain41 not in (
+                    "legacy_base_unverified_named",
+                    "recomputed_current_epoch",
+                    "genesis_or_epoch_base") \
+                or not _int(_rcount41) \
+                or not (_rhead41 is None
+                        or _sha(_rhead41)) \
+                or not (_rdig41 is None
+                        or _sha(_rdig41)):
+            _cb_state = None
+        elif _epoch41 == 0:
+            # Epoch 0 has no epoch anchor and
+            # its chain base is genesis: a
+            # genesis-base chain beside repairs
+            # or a recomputed chain beside no
+            # repairs never rides (legacy base
+            # is the named exception).
+            _cb_state = bool(
+                _eanch41 is None
+                and (_chain41 ==
+                     "legacy_base_unverified_"
+                     "named"
+                     or (_chain41 ==
+                         "genesis_or_epoch_base")
+                     == (_rcount41 == 0)))
+        else:
+            # Rotation stamps the epoch anchor
+            # and resets the chain base at the
+            # then repair head/count (count 0
+            # when no repair yet, breaker):
+            # anchor owed, head/digest present.
+            _cb_state = bool(
+                _sha(_eanch41)
+                and _sha(_rhead41)
+                and _sha(_rdig41))
+        _coh41("repair_epoch_anchor_chain_base_"
+               "coherence_trust", _cb_state)
+        _seen41 = _raw("seen_txids")
+        _segs41 = _raw("pruned_segments")
+        _due41 = _raw("pre7_rotation_due")
+        _pre741 = _raw(
+            "pre7_pruned_tombstone_keys")
+        _brec41 = _raw("bloom_repair_receipts")
+        if not _has(
+                "seen_txids", "pruned_segments",
+                "pre7_rotation_due",
+                "pre7_pruned_tombstone_keys",
+                "bloom_repair_receipts", "seq") \
+                or not _int(_seq41) \
+                or type(_seen41) is not list \
+                or not all(_sha(_x)
+                           for _x in _seen41) \
+                or type(_segs41) is not list \
+                or type(_due41) is not bool \
+                or type(_pre741) is not str \
+                or _pre741 not in (
+                    "underivable_named",
+                    "none_or_searchable") \
+                or not _int(_brec41):
+            _mk_state = None
+        else:
+            # _status_doc derives due and the
+            # pre7 key naming from the same
+            # marker, so they agree exactly;
+            # retained bloom repair receipts
+            # are capped at 64 (home-repair
+            # receipts ride without segments,
+            # breaker), and an underivable
+            # marker never rides genesis seq0.
+            _mk_state = bool(
+                _due41 == (_pre741 ==
+                           "underivable_named")
+                and _brec41 <= 64
+                and (not _due41 or _seq41 >= 1))
+        _coh41("seen_pruned_repair_markers_"
+               "coherence_trust", _mk_state)
+        _rec41 = _raw("append_receipt")
+        _rst41 = _raw("append_receipt_at_seq")
+        _wr41 = _raw("append_receipt_writes")
+        _anch41 = _raw(
+            "append_receipt_writes_anchored")
+        _lag41 = _raw(
+            "append_receipt_anchored_lag")
+        if not _has(
+                "append_receipt",
+                "append_receipt_at_seq",
+                "append_receipt_writes",
+                "append_receipt_writes_anchored",
+                "append_receipt_anchored_lag",
+                "seq") \
+                or not _int(_seq41) \
+                or type(_rec41) is not str \
+                or _rec41 not in _RECEIPT_VALUES \
+                or not (_rst41 is None
+                        or _int(_rst41)) \
+                or not (_wr41 is None
+                        or _int(_wr41)) \
+                or not _int(_anch41) \
+                or not (_lag41 is None
+                        or _int(_lag41)):
+            _rw_state = None
+        elif _rec41 == "unconfigured_named_owed":
+            # Receipt check never ran: stamp,
+            # writes and lag owed, however
+            # many anchored writes a retained
+            # head remembers after unconfigure.
+            _rw_state = bool(
+                _rst41 is None and _wr41 is None
+                and _lag41 is None)
+        elif _rec41 == \
+                "configured_migration_unverified":
+            _rw_state = bool(
+                _rst41 is None and _wr41 is None
+                and _lag41 is None)
+        elif _rec41 == "configured_blocked":
+            _rw_state = False
+        else:
+            # Current/behind receipt: stamp at
+            # first wiring at-or-before seq,
+            # at least one write anchored, lag
+            # never past writes. Shared receipt
+            # writes may exceed anchored.
+            # Legacy v1 adoption is current
+            # with stamp only (writes/lag owed,
+            # anchored 0) until next publish
+            # (breaker).
+            _rw_state = bool(
+                _int(_rst41)
+                and _rst41 <= _seq41
+                and ((_wr41 is None
+                      and _anch41 == 0
+                      and _lag41 is None)
+                     or (_int(_wr41, 1)
+                         and _anch41 >= 1
+                         and _int(_lag41)
+                         and _lag41 <= _wr41)))
+        _coh41("receipt_stamp_writes_coherence_"
+               "trust", _rw_state)
+        _ck41 = _raw(
+            "append_witness_checkpoint_entries")
+        _tail41 = _raw(
+            "append_witness_checkpoint_tail")
+        _rchain41 = _raw("append_receipt_chain")
+        if not _has(
+                "append_witness_checkpoint_"
+                "entries",
+                "append_witness_checkpoint_tail",
+                "head", "seen_txids",
+                "repair_head",
+                "append_receipt_chain",
+                "append_receipt_head_hash") \
+                or not _int(_ck41) \
+                or not (_tail41 is None
+                        or _sha(_tail41)) \
+                or not (_head41 is None
+                        or _sha(_head41)) \
+                or type(_seen41) is not list \
+                or not all(_sha(_x)
+                           for _x in _seen41) \
+                or not (_rhead41 is None
+                        or _sha(_rhead41)) \
+                or type(_rchain41) is not str \
+                or not (_raw(
+                    "append_receipt_head_hash")
+                    is None or _sha(_raw(
+                        "append_receipt_head_"
+                        "hash"))):
+            _ct_state = None
+        else:
+            # Checkpoint tail is the sha of a
+            # whole log line, never itself the
+            # journal/repair head, a seen txid,
+            # or the receipt chain/head hash
+            # it indirectly binds; owed exactly
+            # when checkpoint entries exist.
+            _ct_state = bool(
+                (_ck41 > 0) == (_tail41 is not None)
+                and (_tail41 is None or (
+                    _tail41 != _head41
+                    and _tail41 != _rhead41
+                    and _tail41 not in _seen41
+                    and _tail41 != _rchain41
+                    and _tail41 != _raw(
+                        "append_receipt_head_"
+                        "hash"))))
+        _coh41("checkpoint_tail_distinct_"
+               "coherence_trust", _ct_state)
+        _pst41 = _raw("ancestor_placement_at_seq")
+        _pwk41 = _raw(
+            "ancestor_placement_weakened_at_seq")
+        _place41 = _raw(
+            "restore_ancestor_placement")
+        if not _has(
+                "ancestor_placement_at_seq",
+                "ancestor_placement_weakened_"
+                "at_seq",
+                "restore_ancestor_placement",
+                "seq") \
+                or not _int(_seq41) \
+                or not (_pst41 is None
+                        or _int(_pst41)) \
+                or not (_pwk41 is None
+                        or _int(_pwk41)) \
+                or type(_place41) is not str \
+                or _place41 not in (
+                    "earned_separate_mount_domain",
+                    "disclosure_only_same_tree",
+                    "none_weak_scope",
+                    "unverified"):
+            _wk_state = None
+        else:
+            # Weakening stamps only a prior
+            # placement stamp, at-or-after it
+            # and at-or-before seq; re-earning
+            # clears weakened. Earned placement
+            # never rides weakened at-or-after
+            # its stamp (w37), and weakened
+            # alone never earns.
+            _wk_state = bool(
+                (_pst41 is None
+                 or _pst41 <= _seq41)
+                and (_pwk41 is None or (
+                    _int(_pst41)
+                    and _pst41 <= _pwk41
+                    <= _seq41
+                    and _place41 !=
+                    "earned_separate_mount_"
+                    "domain")))
+        _coh41("ancestor_weakened_stamp_order_"
+               "coherence_trust", _wk_state)
+        if not _has("pruned_segments", "seq") \
+                or not _int(_seq41) \
+                or type(_segs41) is not list:
+            _sc_state = None
+        else:
+            # Producer segments validate exact
+            # shape and each commit recomputes
+            # over the previous segment commit
+            # (genesis for the first); a forged
+            # segment/commit/head/count never
+            # keeps the chain. Evil-eq keys or
+            # values name incoherent, never
+            # crash.
+            try:
+                _sc_state = bool(
+                    _valid_pruned_segments(
+                        _segs41, _seq41))
+                if _sc_state:
+                    _prev41 = None
+                    for _s41 in _segs41:
+                        if _s41["commit"] != \
+                                _segment_commit(
+                                    _prev41, _s41):
+                            _sc_state = False
+                            break
+                        _prev41 = _s41["commit"]
+            except Exception:
+                _sc_state = False
+        _coh41("pruned_segment_commit_chain_"
+               "coherence_trust", _sc_state)
+        if not _has(
+                "seq", "head", "repair_head",
+                "seen_txids", "pruned_segments") \
+                or not _int(_seq41) \
+                or not (_head41 is None
+                        or _sha(_head41)) \
+                or not (_rhead41 is None
+                        or _sha(_rhead41)) \
+                or type(_seen41) is not list \
+                or not all(_sha(_x)
+                           for _x in _seen41) \
+                or type(_segs41) is not list:
+            _hr_state = None
+        elif _head41 is None:
+            _hr_state = bool(
+                _seq41 == 0
+                and (_rhead41 is None
+                     or _sha(_rhead41)))
+        else:
+            # Past genesis the journal head
+            # chain and repair head chain are
+            # distinct hashes; repair head is
+            # never a seen/pruned txid either.
+            # Seq0 state may share the genesis
+            # head on both chains.
+            _entry41 = []
+            _entry_bad41 = False
+            for _s41 in _segs41:
+                if type(_s41) is not dict:
+                    _entry_bad41 = True
+                    break
+                _e41 = _s41.get("entries")
+                if _e41 is None:
+                    continue
+                if type(_e41) is list and all(
+                        type(_x) is dict
+                        and _sha(_x.get(
+                            "txid_sha256"))
+                        for _x in _e41):
+                    _entry41 += [
+                        _x["txid_sha256"]
+                        for _x in _e41]
+                else:
+                    _entry_bad41 = True
+                    break
+            _hr_state = bool(
+                not _entry_bad41
+                and (_seq41 == 0
+                     or _head41 != _rhead41)
+                and _rhead41 not in _seen41
+                and _rhead41 not in _entry41)
+        _coh41("head_repair_head_distinct_"
+               "coherence_trust", _hr_state)
     _finalize32()
     _finalize33()
     _finalize34()
@@ -13900,6 +14322,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize38()
     _finalize39()
     _finalize40()
+    _finalize41()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
