@@ -1120,12 +1120,12 @@ def validate_gate_basis_sidecar(out: Path,
                     _held)
             anchor_info["sandwich_final_window"] = \
                 ("named_post_final_swap_same_inode_"
-                 "same_tick_status_checked_before_"
-                 "third_identity_pass_post_lock_window"
+                 "same_tick_dir_pinned_content_after_"
+                 "status_post_lock_window"
                  if _status is not None else
                  "named_post_final_swap_same_inode_"
-                 "same_tick_status_not_rechecked_"
-                 "post_lock_window")
+                 "same_tick_dir_pinned_status_not_"
+                 "rechecked_post_lock_window")
         if type(anchor_info) is dict:
             anchor_info["verdict_sha256"] = \
                 _journal._sha(verdict_bytes)

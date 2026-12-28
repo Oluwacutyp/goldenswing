@@ -284,6 +284,26 @@ named already-receipted, never a fresh repair.
 require_ancestor_bound (param or
 GS_PUBLISH_JOURNAL_REQUIRE_ANCESTOR_BOUND=1)
 refuses disclosure-only/unauthenticated placement.
+Witness6: earned geometry additionally requires
+disjoint parent block devices (sysfs partition/
+slave identity; same-disk partitions with distinct
+attested labels stay disclosure), statfs f_type
+magic matching the mountinfo fstype on both sides
+(fake/bind /proc mismatch stays disclosure), and
+structured distinct attestation labels; attestation
+remains operator attestation, never restore-domain
+proof (coordinated snapshots named). Repair
+tombstones are searchable (state/7 + anchor/5
+bloom_repair_tombstone_keys, HMAC-anchor union
+only) so a pruned receipt still retires
+already-receipted idempotently, and the 320-repair
+capacity refuses by name instead of silently
+dropping the oldest tombstone/hash. Reader final
+recheck pins directory identity (create/unlink/
+rename inside the pinned dir during validation
+refuses) and re-reads content after the status
+pass; post-final swap and same-inode same-tick
+identical-content remain named, not closed.
 Witness migration honesty: a pre-marker snapshot
 restore plus witness-file deletion is indistinguishable
 from first witness wiring, so first wiring after
@@ -324,12 +344,14 @@ _SCHEMA = "publish-journal/5"
 _V4_SCHEMA = "publish-journal/4"
 _V3_SCHEMA = "publish-journal/3"
 _V2_SCHEMA = "publish-journal/2"
-_STATE_SCHEMA = "publish-journal-state/6"
+_STATE_SCHEMA = "publish-journal-state/7"
+_STATE_V6_SCHEMA = "publish-journal-state/6"
 _STATE_V5_SCHEMA = "publish-journal-state/5"
 _STATE_V4_SCHEMA = "publish-journal-state/4"
 _STATE_V3_SCHEMA = "publish-journal-state/3"
 _STATE_V2_SCHEMA = "publish-journal-state/2"
-_ANCHOR_SCHEMA = "publish-journal-anchor/4"
+_ANCHOR_SCHEMA = "publish-journal-anchor/5"
+_ANCHOR_V4_SCHEMA = "publish-journal-anchor/4"
 _ANCHOR_V3_SCHEMA = "publish-journal-anchor/3"
 _ANCHOR_V2_SCHEMA = "publish-journal-anchor/2"
 _ANCHOR_V1_SCHEMA = "publish-journal-anchor/1"
@@ -338,6 +360,7 @@ _FRESH_TTL_S = 30 * 24 * 3600
 _FUTURE_SKEW_S = 300
 _SEEN_CAP = 128
 _SEEN_HARD_CAP = 4096
+_REPAIR_CAP = 320
 _BLOOM_BITS = 16384
 _LEGACY_SCHEMA = "publish-journal/1"
 JOURNAL_KEY_ENV = "GS_PUBLISH_JOURNAL_KEY"
@@ -1027,7 +1050,8 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
             "allow_rollback=True") from exc
     if type(doc) is not dict \
             or doc.get("schema") not in (
-                _ANCHOR_SCHEMA, _ANCHOR_V3_SCHEMA,
+                _ANCHOR_SCHEMA, _ANCHOR_V4_SCHEMA,
+                _ANCHOR_V3_SCHEMA,
                 _ANCHOR_V2_SCHEMA,
                 _ANCHOR_V1_SCHEMA) \
             or type(doc.get("dir_id")) is not str \
@@ -1097,6 +1121,31 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                  "ancestor_placement_weakened_at_seq",
                  "bloom_repair_receipt_hashes",
                  "repair_head", "repair_count",
+                 "mac", "key_id"},
+                {"schema", "dir_id", "dir_binding", "seq",
+                 "head", "updated_at",
+                 "external_anchor_seen", "witness_seen",
+                 "witness_migration_at_seq",
+                 "witness_home_shared_seen",
+                 "witness_loc_hash",
+                 "ancestor_placement_at_seq",
+                 "ancestor_placement_loc_hash",
+                 "ancestor_placement_weakened_at_seq",
+                 "bloom_repair_receipt_hashes",
+                 "bloom_repair_tombstone_keys",
+                 "repair_head", "repair_count"},
+                {"schema", "dir_id", "dir_binding", "seq",
+                 "head", "updated_at",
+                 "external_anchor_seen", "witness_seen",
+                 "witness_migration_at_seq",
+                 "witness_home_shared_seen",
+                 "witness_loc_hash",
+                 "ancestor_placement_at_seq",
+                 "ancestor_placement_loc_hash",
+                 "ancestor_placement_weakened_at_seq",
+                 "bloom_repair_receipt_hashes",
+                 "bloom_repair_tombstone_keys",
+                 "repair_head", "repair_count",
                  "mac", "key_id"}):
         raise PublishRefused(
             "publish journal anchor schema junk; "
@@ -1104,8 +1153,10 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
             "then remove the anchor and recover with "
             "allow_rollback=True")
     if doc["schema"] in (_ANCHOR_SCHEMA,
+                          _ANCHOR_V4_SCHEMA,
                           _ANCHOR_V3_SCHEMA):
-        # /4: placement stamp + repair receipt hashes
+        # /5: + searchable tombstone keys; /4:
+        # placement stamp + repair receipt hashes
         # REQUIRED; /3 markers REQUIRED -- an old
         # writer refuses instead of dropping them.
         _mig = doc.get("witness_migration_at_seq")
@@ -1132,7 +1183,8 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                 "ancestor_placement_weakened_at_seq",
                 "bloom_repair_receipt_hashes",
                 "repair_head", "repair_count")
-        if doc["schema"] == _ANCHOR_SCHEMA:
+        if doc["schema"] in (_ANCHOR_SCHEMA,
+                              _ANCHOR_V4_SCHEMA):
             _ps = doc.get("ancestor_placement_at_seq")
             _pl = doc.get(
                 "ancestor_placement_loc_hash")
@@ -1154,7 +1206,16 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                     not _valid_hash_list(
                         doc.get(
                             "bloom_repair_receipt_hashes"),
-                        320) or \
+                        _REPAIR_CAP) or \
+                    (doc["schema"] == _ANCHOR_SCHEMA
+                     and not _valid_hash_list(
+                         doc.get(
+                             "bloom_repair_"
+                             "tombstone_keys"),
+                         _REPAIR_CAP)) or \
+                    (doc["schema"] == _ANCHOR_V4_SCHEMA
+                     and "bloom_repair_tombstone_keys"
+                     in doc) or \
                     type(doc.get("repair_head")) is not str \
                     or not _SHA_RE.fullmatch(
                         doc["repair_head"]) or \
@@ -1165,7 +1226,8 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                 raise PublishRefused(
                     "publish journal anchor placement/"
                     "receipt junk; refusing")
-        elif any(k in doc for k in _new):
+        elif any(k in doc for k in _new) or \
+                "bloom_repair_tombstone_keys" in doc:
             raise PublishRefused(
                 "publish journal anchor legacy "
                 "placement junk; refusing")
@@ -1230,6 +1292,7 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
     doc.setdefault(
         "ancestor_placement_weakened_at_seq", None)
     doc.setdefault("bloom_repair_receipt_hashes", [])
+    doc.setdefault("bloom_repair_tombstone_keys", [])
     doc.setdefault("repair_head", None)
     doc.setdefault("repair_count", 0)
     return doc
@@ -1822,7 +1885,17 @@ def _write_anchors(directory, state, derived_key,
         for r in state.get("bloom_repair_receipts")
         or []} | set(
             state.get("bloom_repair_tombstones")
-            or []))[-320:]
+            or []))
+    _tomb_keys = sorted(set(
+        state.get("bloom_repair_tombstone_keys")
+        or []))
+    if len(_receipt_hashes) > _REPAIR_CAP or \
+            len(_tomb_keys) > _REPAIR_CAP:
+        raise PublishRefused(
+            "publish journal repair receipt capacity "
+            "exhausted (320); refusing rather than "
+            "silently dropping tombstones -- operator "
+            "rotation of the publish directory owed")
     body = {"schema": _ANCHOR_SCHEMA,
             "dir_id": state["dir_id"],
             "dir_binding": _dir_binding(
@@ -1848,6 +1921,8 @@ def _write_anchors(directory, state, derived_key,
                     "weakened_at_seq"),
             "bloom_repair_receipt_hashes":
                 _receipt_hashes,
+            "bloom_repair_tombstone_keys":
+                _tomb_keys,
             "repair_head": state.get("repair_head")
             or _genesis_head(state["dir_id"]),
             "repair_count": int(
@@ -1915,10 +1990,11 @@ def _write_anchors(directory, state, derived_key,
 def _state_key_set_ok(doc):
     keys = set(doc)
     schema = doc.get("schema")
-    if schema == _STATE_SCHEMA:
-        # /6: placement stamp + repair receipts
-        # REQUIRED -- old writer refuses instead of
-        # dropping stamp/receipts.
+    if schema in (_STATE_SCHEMA, _STATE_V6_SCHEMA):
+        # /7: + searchable tombstone keys; /6:
+        # placement stamp + repair receipts REQUIRED
+        # -- old writer refuses instead of dropping
+        # stamp/receipts/keys.
         required = {"schema", "dir_id", "seen", "seq",
                     "head", "external_anchor_seen",
                     "witness_seen", "pruned_segments",
@@ -1931,6 +2007,9 @@ def _state_key_set_ok(doc):
                     "bloom_repair_receipts",
                     "bloom_repair_tombstones",
                     "repair_head", "repair_count"}
+        if schema == _STATE_SCHEMA:
+            required = required | {
+                "bloom_repair_tombstone_keys"}
         optional = {"dir_binding", "mac", "key_id"}
     elif schema == _STATE_V5_SCHEMA:
         required = {"schema", "dir_id", "seen", "seq",
@@ -2256,7 +2335,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "allow_unbound=True and "
             "allow_rollback=True") from exc
     if type(doc) is not dict or doc.get("schema") not in (
-            _STATE_SCHEMA, _STATE_V5_SCHEMA,
+            _STATE_SCHEMA, _STATE_V6_SCHEMA,
+            _STATE_V5_SCHEMA,
             _STATE_V4_SCHEMA,
             _STATE_V3_SCHEMA,
             _STATE_V2_SCHEMA, _STATE_V1_SCHEMA) \
@@ -2272,6 +2352,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             f"{STATE_NAME} and recover with "
             "allow_unbound=True")
     if doc["schema"] in (_STATE_SCHEMA,
+                          _STATE_V6_SCHEMA,
                           _STATE_V5_SCHEMA,
                           _STATE_V4_SCHEMA,
                           _STATE_V3_SCHEMA):
@@ -2292,6 +2373,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
         doc["seq"] = 0
         doc["head"] = _genesis_head(doc["dir_id"])
     if doc["schema"] in (_STATE_SCHEMA,
+                          _STATE_V6_SCHEMA,
                           _STATE_V5_SCHEMA,
                           _STATE_V4_SCHEMA,
                           _STATE_V3_SCHEMA) and \
@@ -2301,6 +2383,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "publish journal state seq0 head junk; "
             "refusing")
     if doc["schema"] in (_STATE_SCHEMA,
+                          _STATE_V6_SCHEMA,
                           _STATE_V5_SCHEMA,
                           _STATE_V4_SCHEMA):
         _mig = doc.get("witness_migration_at_seq")
@@ -2312,7 +2395,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                 _valid_pruned_segments(
                     doc["pruned_segments"], doc["seq"])) \
                 or (doc["schema"] in (
-                        _STATE_SCHEMA, _STATE_V5_SCHEMA)
+                        _STATE_SCHEMA, _STATE_V6_SCHEMA,
+                        _STATE_V5_SCHEMA)
                     and (type(doc.get("witness_seen"))
                          is not bool
                          or not _valid_pruned_segments(
@@ -2343,7 +2427,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                   "bloom_repair_receipts",
                   "bloom_repair_tombstones",
                   "repair_head", "repair_count")
-    if doc["schema"] == _STATE_SCHEMA:
+    if doc["schema"] in (_STATE_SCHEMA,
+                          _STATE_V6_SCHEMA):
         _ps = doc.get("ancestor_placement_at_seq")
         _pl = doc.get("ancestor_placement_loc_hash")
         _pw = doc.get(
@@ -2365,7 +2450,15 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                     doc["seq"]) or \
                 not _valid_hash_list(
                     doc.get("bloom_repair_tombstones"),
-                    256) or \
+                    _REPAIR_CAP) or \
+                (doc["schema"] == _STATE_SCHEMA
+                 and not _valid_hash_list(
+                     doc.get(
+                         "bloom_repair_tombstone_keys"),
+                     _REPAIR_CAP)) or \
+                (doc["schema"] == _STATE_V6_SCHEMA
+                 and "bloom_repair_tombstone_keys"
+                 in doc) or \
                 type(doc.get("repair_head")) is not str \
                 or not _SHA_RE.fullmatch(
                     doc["repair_head"]) or \
@@ -2375,7 +2468,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             raise PublishRefused(
                 "publish journal state placement/"
                 "receipt junk; refusing")
-    elif any(k in doc for k in _new_state):
+    elif any(k in doc for k in _new_state) or \
+            "bloom_repair_tombstone_keys" in doc:
         raise PublishRefused(
             "publish journal state legacy placement "
             "junk; refusing")
@@ -2413,9 +2507,16 @@ def _load_state(directory, derived_key=None, dir_fd=None,
         body = {k: doc[k] for k in doc
                 if k not in ("mac", "key_id",
                               "state_auth")}
-        if doc["schema"] != _STATE_SCHEMA:
+        if doc["schema"] == _STATE_V6_SCHEMA:
+            # /6 MAC covers stamp/receipts; only the
+            # /7 searchable keys are absent from it.
+            body.pop("bloom_repair_tombstone_keys",
+                     None)
+        elif doc["schema"] != _STATE_SCHEMA:
             # Legacy writer MAC'd without seq/head/
             # marker; injected fields are not in body.
+            body.pop("bloom_repair_tombstone_keys",
+                     None)
             body.pop("seq", None)
             body.pop("head", None)
             body.pop("external_anchor_seen", None)
@@ -2492,6 +2593,17 @@ def _load_state(directory, derived_key=None, dir_fd=None,
         "ancestor_placement_weakened_at_seq", None)
     doc.setdefault("bloom_repair_receipts", [])
     doc.setdefault("bloom_repair_tombstones", [])
+    if "bloom_repair_tombstone_keys" not in doc:
+        # Migration: derive searchable keys from
+        # receipts still present. Pre-/7 pruned
+        # tombstones cannot derive theirs (named
+        # residual); anchor head/count still consume
+        # the token.
+        doc["bloom_repair_tombstone_keys"] = sorted({
+            _repair_tombstone_key(
+                doc["dir_id"], r["action"],
+                r["txid_sha256"], r["journal_seq"])
+            for r in doc["bloom_repair_receipts"]})
     if not doc.get("repair_head"):
         doc["repair_head"] = _genesis_head(doc["dir_id"])
     doc.setdefault("repair_count", 0)
@@ -2538,12 +2650,18 @@ def _write_state(directory, state, derived_key, dir_fd):
                     "ancestor_placement_"
                     "weakened_at_seq")) is int
                 else None),
-            "bloom_repair_receipts": list(
-                state.get("bloom_repair_receipts")
-                or [])[-64:],
-            "bloom_repair_tombstones": list(
-                state.get("bloom_repair_tombstones")
-                or [])[-256:],
+            "bloom_repair_receipts": _cap_refuse(
+                list(state.get(
+                    "bloom_repair_receipts") or []),
+                64),
+            "bloom_repair_tombstones": _cap_refuse(
+                list(state.get(
+                    "bloom_repair_tombstones") or []),
+                _REPAIR_CAP),
+            "bloom_repair_tombstone_keys":
+                _cap_refuse(sorted(set(state.get(
+                    "bloom_repair_tombstone_keys")
+                    or [])), _REPAIR_CAP),
             "repair_head": state.get("repair_head")
             or _genesis_head(state["dir_id"]),
             "repair_count": int(
@@ -2592,7 +2710,8 @@ def _ensure_state(directory, derived_key, dir_fd,
     if state is None:
         state = {"schema": _STATE_SCHEMA,
                  "dir_id": secrets.token_hex(16),
-                 "seen": [], "seq": 0}
+                 "seen": [], "seq": 0,
+                 "bloom_repair_tombstone_keys": []}
         state["head"] = _genesis_head(state["dir_id"])
         _write_state(directory, state, derived_key, dir_fd)
         state["state_auth"] = "hmac-sha256" \
@@ -2613,7 +2732,8 @@ def _ensure_state(directory, derived_key, dir_fd,
         state["witness_migration_at_seq"] = max(
             _mig_vals)
     _legacy_anchor = any(
-        a.get("schema") != _ANCHOR_SCHEMA
+        a.get("schema") not in (
+            _ANCHOR_SCHEMA, _ANCHOR_V4_SCHEMA)
         and a.get("seq", 0) > 0
         and a.get("witness_seen")
         for _w, a in anchors if a is not None)
@@ -2658,6 +2778,21 @@ def _ensure_state(directory, derived_key, dir_fd,
                 max(_cur or 0, a[
                     "ancestor_placement_"
                     "weakened_at_seq"])
+        if (int(a.get("repair_count") or 0)
+                == int(state.get("repair_count")
+                       or 0) > 0
+                and a.get("anchor_auth")
+                == "hmac-sha256"
+                and a.get("repair_head")
+                and state.get("repair_head")
+                and a["repair_head"]
+                != state["repair_head"]):
+            raise PublishRefused(
+                "publish journal repair chain fork: "
+                "equal repair_count, different "
+                "repair_head in HMAC anchor vs state; "
+                "refusing rather than laundering "
+                "either fork")
         # Repair chain: higher count wins head;
         # receipt hashes union as tombstones so a
         # restored older state cannot re-arm token.
@@ -2667,6 +2802,12 @@ def _ensure_state(directory, derived_key, dir_fd,
                 "hmac-sha256":
             state["repair_count"] = a["repair_count"]
             state["repair_head"] = a.get("repair_head")
+        if a.get("anchor_auth") != "hmac-sha256":
+            # Forged/unauthenticated anchor must not
+            # poison tombstones (capacity brick) or
+            # searchable keys (already-receipted
+            # retire without a repair token).
+            continue
         _known = {
             _repair_receipt_key(
                 r["txid_sha256"], r["journal_seq"],
@@ -2683,12 +2824,32 @@ def _ensure_state(directory, derived_key, dir_fd,
                 state.setdefault(
                     "bloom_repair_tombstones",
                     []).append(_h)
-        state["bloom_repair_tombstones"] = list(
-            state.get("bloom_repair_tombstones")
-            or [])[-256:]
-    if state.get("_legacy_schema") and \
+        for _k in a.get(
+                "bloom_repair_tombstone_keys") or []:
+            if _k not in (state.get(
+                    "bloom_repair_tombstone_keys")
+                    or []):
+                state.setdefault(
+                    "bloom_repair_tombstone_keys",
+                    []).append(_k)
+        if len(state.get(
+                "bloom_repair_tombstones")
+                or []) > _REPAIR_CAP or len(
+                state.get(
+                    "bloom_repair_tombstone_keys")
+                or []) > _REPAIR_CAP:
+            raise PublishRefused(
+                "publish journal repair receipt "
+                "capacity exhausted (320) on anchor "
+                "union; refusing rather than dropping "
+                "tombstones -- operator rotation "
+                "owed")
+    if state.get("_legacy_schema") not in (
+            None, _STATE_V6_SCHEMA) and \
             state.get("seq", 0) > 0:
-        # /5->/6: placement never retroactive.
+        # pre-/6 -> current: placement never
+        # retroactive. /6 stamp/receipts were MAC'd
+        # and carry forward.
         state["ancestor_placement_at_seq"] = None
         state["ancestor_placement_loc_hash"] = None
         state["ancestor_placement_weakened_at_seq"] = \
@@ -2781,12 +2942,18 @@ def _record_seen(directory, txid, derived_key, dir_fd,
     _repair_env = os.environ.get(
         "GS_PUBLISH_JOURNAL_BLOOM_PROBABLE_REPAIR")
     _already_receipted = _seen_detail == \
-        "bloom_probable" and any(
+        "bloom_probable" and (any(
             r.get("action") == "bloom_probable"
             and r.get("txid_sha256") == digest
             and r.get("journal_seq") == (seq or 0)
             for r in state.get(
                 "bloom_repair_receipts") or [])
+            or _repair_tombstone_key(
+                state["dir_id"], "bloom_probable",
+                digest, seq or 0)
+            in (state.get(
+                "bloom_repair_tombstone_keys")
+                or []))
     _repair = _seen_detail == "bloom_probable" and \
         _probable_repair and not _already_receipted \
         and _bloom_probable_repair_ok(
@@ -3284,6 +3451,7 @@ def _load_journal(directory: Path, key=None,
     # is a binding mismatch, never silently unbound.
     state = None
     dir_id = None
+    anchors = []
     if not _skip_auth:
         # Every schema: seen-ledger replay check and
         # state validation before any swap.
@@ -3329,10 +3497,41 @@ def _load_journal(directory: Path, key=None,
             _txid_hash(txid), available,
             journal_seq=doc.get("seq")
             if seq_schema else None, state=state)
+    # Already-receipted (crash after receipt write,
+    # before journal unlink; identical copy back):
+    # searchable keys from state plus HMAC anchors
+    # only. Computed at load so the genuine
+    # seq<=state case retires instead of bricking;
+    # auth verdict deferred below so a downgrade
+    # override cannot launder forged keys.
+    _already_receipted = False
+    if _detail == "bloom_probable" and state \
+            is not None and not _skip_auth:
+        _digest = _txid_hash(txid)
+        _jseq = doc.get("seq") if seq_schema else 0
+        _keys = set(state.get(
+            "bloom_repair_tombstone_keys") or [])
+        for _w, _a in anchors or []:
+            if _a is not None and _a.get(
+                    "anchor_auth") == "hmac-sha256":
+                _keys |= set(_a.get(
+                    "bloom_repair_tombstone_keys")
+                    or [])
+        _already_receipted = any(
+            r.get("action") == "bloom_probable"
+            and r.get("txid_sha256") == _digest
+            and r.get("journal_seq") == (_jseq or 0)
+            for r in state.get(
+                "bloom_repair_receipts") or []) or \
+            _repair_tombstone_key(
+                state["dir_id"], "bloom_probable",
+                _digest, _jseq or 0) in _keys
+    doc["_already_receipted"] = _already_receipted
     if _detail == "bloom_probable" and not (
             seq_schema and doc["seq"] ==
             state.get("seq", 0) + 1) and \
-            not _probable_repair:
+            not _probable_repair and \
+            not _already_receipted:
         # All schemas, before any swap: legacy journal
         # probable replay must not roll forward then
         # refuse in cleanup. Seq==state+1 crash-before-
@@ -3354,6 +3553,7 @@ def _load_journal(directory: Path, key=None,
             "refusing before any swap")
     if seq_schema and state is not None and \
             doc["seq"] <= state.get("seq", 0) and \
+            not _already_receipted and \
             not _txid_seen(state, _txid_hash(txid)):
         raise PublishRefused(
             f"publish journal sequence replay: journal "
@@ -3361,7 +3561,8 @@ def _load_journal(directory: Path, key=None,
             f"{state.get('seq', 0)} with unseen txid; "
             "journal kept, refusing before any swap")
     doc["_seen_detail"] = _detail
-    doc["_seen"] = doc["_seen_detail"] == "exact"
+    doc["_seen"] = doc["_seen_detail"] == "exact" \
+        or _already_receipted
     if _skip_auth:
         doc["_anchor_mode"] = "unchecked_reader_skip"
         doc["auth_mode"] = mode
@@ -3482,6 +3683,22 @@ def _load_journal(directory: Path, key=None,
     else:
         doc["journal_age_s"] = None
         doc["freshness_mode"] = "unfresh-legacy"
+    if _already_receipted:
+        if available is not None and not (
+                mode == "hmac-sha256" and
+                doc.get("_state_auth") ==
+                "hmac-sha256"):
+            raise PublishRefused(
+                "txid_bloom_probable_replay: "
+                "already-receipted keys present but "
+                "journal/state not HMAC while a key "
+                "is available (forged keys under "
+                "downgrade override never retire); "
+                "journal kept, refusing")
+        mode = mode + \
+            "+bloom_probable_repair_already_receipted" \
+            + ("" if available is not None else
+               "_unauthenticated")
     if _probable_repair:
         # Repair earns only on MAC-valid journal;
         # unauthenticated/downgrade modes refuse.
@@ -3819,6 +4036,98 @@ _VOLATILE_FSTYPES = ("tmpfs", "ramfs", "nfs",
                      "overlay", "squashfs")
 
 
+_STATFS_MAGIC = {
+    "ext2": 0xEF53, "ext3": 0xEF53, "ext4": 0xEF53,
+    "xfs": 0x58465342, "btrfs": 0x9123683E,
+    "zfs": 0x2FC12FC1, "f2fs": 0xF2F52010,
+    "vfat": 0x4D44, "exfat": 0x2011BAB0,
+    "ntfs3": 0x7366746E}
+
+
+def _statfs_magic(path):
+    """statfs(2) f_type or None. Cross-checks
+    mountinfo fstype: a fake/bind-mounted /proc can
+    claim ext4 over tmpfs, but the kernel statfs
+    magic of the actual path cannot be relabelled
+    by proc contents."""
+    try:
+        import ctypes
+        class _Statfs(ctypes.Structure):
+            _fields_ = [("f_type", ctypes.c_long),
+                        ("f_bsize", ctypes.c_long),
+                        ("f_blocks", ctypes.c_ulong),
+                        ("f_bfree", ctypes.c_ulong),
+                        ("f_bavail", ctypes.c_ulong),
+                        ("f_files", ctypes.c_ulong),
+                        ("f_ffree", ctypes.c_ulong),
+                        ("f_fsid", ctypes.c_int * 2),
+                        ("f_namelen", ctypes.c_long),
+                        ("f_frsize", ctypes.c_long),
+                        ("f_flags", ctypes.c_long),
+                        ("f_spare", ctypes.c_long * 4)]
+        libc = ctypes.CDLL(None, use_errno=True)
+        buf = _Statfs()
+        if libc.statfs(str(path).encode(), ctypes.byref(buf)) != 0:
+            return None
+        return buf.f_type & 0xFFFFFFFF
+    except Exception:  # noqa: BLE001 - disclosure
+        return None
+
+
+def _block_parent_ids(major_minor):
+    """Set of parent block device maj:min identities
+    for a device, via sysfs: a partition resolves to
+    its parent disk, a dm/md device to itself plus
+    its slaves (recursively one level). None when
+    sysfs cannot verify -- earned geometry fails
+    closed to disclosure, because distinct attested
+    labels on same-disk partitions are exactly the
+    lie this check exists to catch."""
+    try:
+        base = Path("/sys/dev/block") / major_minor
+        if not base.exists():
+            return None
+        real = base.resolve()
+        ids = set()
+        if (real / "partition").exists():
+            dev = (real.parent / "dev").read_text(
+                encoding="ascii").strip()
+            if not re.fullmatch(r"[0-9]+:[0-9]+", dev):
+                return None
+            ids.add(dev)
+        else:
+            ids.add(major_minor)
+        if real.name.startswith("loop"):
+            # Loop image: parent is the backing
+            # file's host device; two images in one
+            # backup tree are one restore domain.
+            backing = (real / "loop" /
+                       "backing_file").read_text(
+                           encoding="utf-8").strip()
+            host = os.stat(backing).st_dev
+            host_mm = (f"{os.major(host)}:"
+                       f"{os.minor(host)}")
+            sub = _block_parent_ids(host_mm)
+            if not sub:
+                return None
+            ids |= sub
+        slaves = real / "slaves"
+        if slaves.is_dir():
+            for slave in slaves.iterdir():
+                sdev = (slave.resolve() / "dev") \
+                    .read_text(encoding="ascii").strip()
+                if not re.fullmatch(
+                        r"[0-9]+:[0-9]+", sdev):
+                    return None
+                ids.add(sdev)
+                sub = _block_parent_ids(sdev)
+                if sub:
+                    ids |= sub
+        return ids or None
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
 def _placement_geometry(directory, cand):
     """(earned_bool, loc_hash, domain_name) for a
     candidate anchor path (file or parent geometry).
@@ -3846,9 +4155,16 @@ def _placement_geometry(directory, cand):
         "GS_PUBLISH_JOURNAL_PLACEMENT_DOMAIN_PUBLISH")
     _att_cand = os.environ.get(
         "GS_PUBLISH_JOURNAL_PLACEMENT_DOMAIN_ANCHOR")
+    _pub_parents = _block_parent_ids(pm[4])
+    _cand_parents = _block_parent_ids(cm[4])
+    _pub_magic = _statfs_magic(pub)
+    _cand_magic = _statfs_magic(probe)
     loc = _sha(json.dumps(
         [str(real), dev, cm[0], cm[1], cm[3], cm[4],
-         cm[5], _att_pub, _att_cand],
+         cm[5], _att_pub, _att_cand,
+         sorted(_pub_parents or []),
+         sorted(_cand_parents or []),
+         _pub_magic, _cand_magic],
         separators=(",", ":")).encode())
     if common != os.sep:
         return False, loc, "not_root_separated"
@@ -3879,10 +4195,22 @@ def _placement_geometry(directory, cand):
         return False, loc, "mountinfo_st_dev_mismatch"
     if cm[5] != "/" or pm[5] != "/":
         return False, loc, "bind_mount_root_offset"
+    if _pub_parents is None or \
+            _cand_parents is None:
+        return False, loc, \
+            "block_parent_unverified_named_disclosure"
+    if _pub_parents & _cand_parents:
+        return False, loc, \
+            "same_parent_block_device_partitions_or_slaves"
+    if _pub_magic != _STATFS_MAGIC.get(pm[0]) or \
+            _cand_magic != _STATFS_MAGIC.get(cm[0]):
+        return False, loc, \
+            "statfs_magic_mountinfo_fstype_mismatch_named"
+    _label_re = r"[A-Za-z0-9][A-Za-z0-9._-]{7,127}"
     if not _att_pub or not _att_cand or \
-            _att_pub == _att_cand or \
-            len(_att_pub) > 128 or \
-            len(_att_cand) > 128:
+            not re.fullmatch(_label_re, _att_pub) or \
+            not re.fullmatch(_label_re, _att_cand) or \
+            _att_pub.casefold() == _att_cand.casefold():
         return False, loc, \
             "domain_attestation_missing_or_same_named_not_proof"
     return True, loc, \
@@ -3961,11 +4289,55 @@ def _repair_head_next(prev_head, receipt):
         separators=(",", ":")).encode())
 
 
+def _cap_refuse(val, cap):
+    if len(val) > cap:
+        raise PublishRefused(
+            "publish journal repair receipt capacity "
+            f"exhausted ({cap}); refusing rather "
+            "than silently dropping tombstones -- "
+            "operator rotation of the publish "
+            "directory owed")
+    return val
+
+
+def _repair_tombstone_key(dir_id, action, digest,
+                          journal_seq):
+    # Bound to the directory: foreign keys unioned
+    # under overrides cannot retire a transplant.
+    return _sha(json.dumps(
+        [dir_id, action, digest, journal_seq or 0],
+        separators=(",", ":")).encode())
+
+
 def _append_repair_receipt(state, receipt):
     receipts = list(
         state.get("bloom_repair_receipts") or [])
     tomb = list(
         state.get("bloom_repair_tombstones") or [])
+    _keys = list(state.get(
+        "bloom_repair_tombstone_keys") or [])
+    _new_key = _repair_tombstone_key(
+        state["dir_id"], receipt["action"],
+        receipt["txid_sha256"],
+        receipt["journal_seq"])
+    if _new_key in _keys:
+        # Duplicate append would self-brick on next
+        # load (duplicate receipts are junk); the
+        # repair is already receipted, noop.
+        return
+    if int(state.get("repair_count") or 0) >= \
+            _REPAIR_CAP or (
+            _new_key not in _keys
+            and len(_keys) >= _REPAIR_CAP):
+        raise PublishRefused(
+            "publish journal repair receipt capacity "
+            "exhausted (320); refusing rather than "
+            "silently dropping tombstones -- "
+            "operator rotation of the publish "
+            "directory owed")
+    if _new_key not in _keys:
+        _keys.append(_new_key)
+    state["bloom_repair_tombstone_keys"] = _keys
     receipts.append(receipt)
     while len(receipts) > 64:
         old = receipts.pop(0)
@@ -3974,7 +4346,8 @@ def _append_repair_receipt(state, receipt):
             old["state_seq"], old["state_head"],
             old["action"], old["token_hash"]))
     state["bloom_repair_receipts"] = receipts
-    state["bloom_repair_tombstones"] = tomb[-256:]
+    state["bloom_repair_tombstones"] = _cap_refuse(
+        tomb, _REPAIR_CAP)
     state["repair_head"] = _repair_head_next(
         state.get("repair_head")
         or _genesis_head(state["dir_id"]), receipt)
@@ -4095,6 +4468,12 @@ def _status_doc(mode, alarms, blocked, st,
            "restore_scope": scope or _restore_scope(mode),
            "restore_ancestor_placement":
                placement or "unverified",
+           "ancestor_placement_attestation": (
+               "operator_attested_labels_"
+               "not_restore_domain_proof"
+               if placement ==
+               "earned_separate_mount_domain"
+               else "none_or_disclosure_only"),
            "ancestor_placement_at_seq": (
                (st or {}).get(
                    "ancestor_placement_at_seq")
@@ -4126,6 +4505,7 @@ def _status_doc(mode, alarms, blocked, st,
             "witness_migration_at_seq",
             "restore_scope", "restore_scope_bound",
             "restore_ancestor_placement",
+            "ancestor_placement_attestation",
             "ancestor_placement_at_seq",
             "ancestor_placement_weakened_at_seq",
             "repair_count", "bloom_repair_receipts",
@@ -4676,12 +5056,20 @@ def anchor_record_seq_check(pre, post, status,
                 if type(status) is dict else None),
             "require_external_anchor": None,
             "require_ancestor_bound": None,
-            "restore_ancestor_placement": (
-                status.get(
-                    "restore_ancestor_placement")
-                if type(status) is dict
-                and status.get(
-                    "restore_ancestor_placement") in (
+            "ancestor_placement_attestation": (
+            status.get(
+                "ancestor_placement_attestation")
+            if type(status) is dict and status.get(
+                "ancestor_placement_attestation") in (
+                "operator_attested_labels_"
+                "not_restore_domain_proof",
+                "none_or_disclosure_only")
+            else "none_or_disclosure_only"),
+        "restore_ancestor_placement": (
+            status.get(
+                "restore_ancestor_placement")
+            if type(status) is dict and status.get(
+                "restore_ancestor_placement") in (
                     "earned_separate_mount_domain",
                     "disclosure_only_same_tree",
                     "none_weak_scope", "unverified")
@@ -4784,6 +5172,17 @@ def anchor_record_seq_check(pre, post, status,
                 "it; root-separated or different-"
                 "device clean anchor owed); "
                 "refusing"), info
+        if info.get(
+                "ancestor_placement_attestation") != (
+                "operator_attested_labels_not_"
+                "restore_domain_proof"):
+            return alarms, (
+                "anchor ancestor placement earned "
+                "without operator-attested domain "
+                "labels under require_ancestor_bound "
+                "(attestation is assertion, not "
+                "restore-domain proof, and the gate "
+                "consumes it explicitly); refusing"), info
         if not (keyed and authenticated) or \
                 info["state_auth"] != "hmac-sha256":
             return alarms, (
@@ -5270,6 +5669,7 @@ class _ReaderLock:
         self._legacy_dev = None
         self._parent_fd = None
         self._dir_name = None
+        self._dir_identity = None
     def __bool__(self):
         return True
 
@@ -5367,6 +5767,20 @@ def reader_lock_recheck(held):
                 return ("legacy publish lock replaced "
                         f"during read ({label}); "
                         "refusing")
+    _dir_id = getattr(held, "_dir_identity", None)
+    if _dir_id is not None and dir_fd is not None:
+        try:
+            _now = os.fstat(dir_fd)
+        except OSError as exc:
+            return (f"reader lock directory identity "
+                    f"unreadable during read: {exc}")
+        if (_now.st_dev, _now.st_ino,
+                _now.st_mtime_ns,
+                _now.st_nlink, _now.st_size) != _dir_id:
+            return ("reader lock directory identity "
+                    "drift during read (create/unlink/"
+                    "rename inside pinned directory); "
+                    "refusing")
     return None
 
 
@@ -5639,6 +6053,15 @@ def reader_lock(directory):
                 held.st_ino, legacy_ino)
             held_obj._dir_dev = held.st_dev
             held_obj._legacy_dev = legacy_dev
+            _pin_stat = os.fstat(fd)
+            # ctime excluded: rename away-and-back
+            # bumps ctime only and is the same
+            # directory (clean by contract); create/
+            # unlink/rename INSIDE bumps mtime.
+            held_obj._dir_identity = (
+                _pin_stat.st_dev, _pin_stat.st_ino,
+                _pin_stat.st_mtime_ns,
+                _pin_stat.st_nlink, _pin_stat.st_size)
             # Parent pin for name recheck (best effort:
             # failure alarms, path recheck still runs).
             try:
@@ -5705,6 +6128,7 @@ def reader_status_recheck(held, status, directory):
             "blocked", "state_auth", "restore_scope",
             "restore_scope_bound",
             "restore_ancestor_placement",
+            "ancestor_placement_attestation",
             "ancestor_placement_at_seq",
             "ancestor_placement_weakened_at_seq",
             "repair_count", "bloom_repair_receipts",
@@ -5890,6 +6314,35 @@ def reader_final_recheck(held, status=None,
                         f"{name} identity drift on "
                         "third pass (swap during "
                         "status recheck); refusing")
+        # Content pass AFTER status: in-place
+        # same-inode overwrite landing during the
+        # status read (dir identity unchanged) is
+        # caught by hash here, not only by identity.
+        for name, digest in _hashes.items():
+            try:
+                _raw = reader_read(held, name)
+            except (PublishRefused, OSError) as exc:
+                return (f"reader final recheck "
+                        f"{name} post-status re-read "
+                        f"refused: {exc}")
+            if _sha(_raw) != digest:
+                return (f"reader final recheck "
+                        f"{name} content drift after "
+                        "status recheck; refusing")
+        for name, identity in _ids.items():
+            try:
+                _now = _stat_at(held._dir_fd, name)
+            except OSError as exc:
+                return (f"reader final recheck "
+                        f"{name} vanished on fourth "
+                        f"pass: {exc}; refusing")
+            if _identity_of(_now, held._dir_fd,
+                            name) != identity:
+                return (f"reader final recheck "
+                        f"{name} identity drift on "
+                        "fourth pass (swap during "
+                        "post-status content pass); "
+                        "refusing")
     return reader_lock_recheck(held)
 
 

@@ -96,6 +96,9 @@ def test_ancestor_earned_root_and_hmac_gate(
     st["restore_ancestor_placement"] = \
         "earned_separate_mount_domain"
     st["ancestor_placement_at_seq"] = 0
+    st["ancestor_placement_attestation"] = (
+        "operator_attested_labels_not_"
+        "restore_domain_proof")
     pre = {"anchor_seq": 0, "anchor_head": None}
     post = {"publish_seq": st["seq"] - 1,
             "publish_head": "a" * 64,

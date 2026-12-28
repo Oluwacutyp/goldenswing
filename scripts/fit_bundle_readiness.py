@@ -293,9 +293,14 @@ def readiness(*, export=None, manifest=None, identity=None,
                         "ancestor_placement_at_seq"] or \
                     _ainfo.get("sandwich_final_window") \
                     != ("named_post_final_swap_same_" \
-                        "inode_same_tick_status_" \
-                        "checked_before_third_identity_" \
-                        "pass_post_lock_window") or \
+                        "inode_same_tick_dir_pinned_" \
+                        "content_after_status_post_" \
+                        "lock_window") or \
+                    _ainfo.get(
+                        "ancestor_placement_"
+                        "attestation") \
+                    != ("operator_attested_labels_"
+                        "not_restore_domain_proof") or \
                     _ainfo.get("identity_strength") \
                     != "btime" or \
                     any(t in _mode for t in (

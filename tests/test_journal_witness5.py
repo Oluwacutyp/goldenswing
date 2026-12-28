@@ -32,8 +32,8 @@ def test_schema6_anchor4_stamp_fields(tmp_path):
     journal.publish_files(d, [("a.json", b"v1")])
     st = json.loads((d / journal.STATE_NAME).read_text())
     an = json.loads((d / journal.ANCHOR_NAME).read_text())
-    assert st["schema"] == "publish-journal-state/6"
-    assert an["schema"] == "publish-journal-anchor/4"
+    assert st["schema"] == "publish-journal-state/7"
+    assert an["schema"] == "publish-journal-anchor/5"
     for k in ("ancestor_placement_at_seq",
               "ancestor_placement_loc_hash",
               "ancestor_placement_weakened_at_seq",
@@ -70,6 +70,7 @@ def test_legacy_migration_never_retroactive(
               "ancestor_placement_weakened_at_seq",
               "bloom_repair_receipts",
               "bloom_repair_tombstones",
+              "bloom_repair_tombstone_keys",
               "repair_head", "repair_count")),
             (journal.ANCHOR_NAME,
              "publish-journal-anchor/3",
@@ -77,6 +78,7 @@ def test_legacy_migration_never_retroactive(
               "ancestor_placement_loc_hash",
               "ancestor_placement_weakened_at_seq",
               "bloom_repair_receipt_hashes",
+              "bloom_repair_tombstone_keys",
               "repair_head", "repair_count"))):
         doc = json.loads((d / name).read_text())
         doc["schema"] = schema
@@ -85,7 +87,7 @@ def test_legacy_migration_never_retroactive(
         (d / name).write_text(json.dumps(doc))
     journal.publish_files(d, [("a.json", b"v3")])
     st = json.loads((d / journal.STATE_NAME).read_text())
-    assert st["schema"] == "publish-journal-state/6"
+    assert st["schema"] == "publish-journal-state/7"
     assert st["ancestor_placement_at_seq"] is None
     assert st["ancestor_placement_weakened_at_seq"] \
         is not None
@@ -105,6 +107,9 @@ def test_placement_stamp_post_seq_only(
     st["restore_ancestor_placement"] = \
         "earned_separate_mount_domain"
     st["ancestor_placement_at_seq"] = st["seq"]
+    st["ancestor_placement_attestation"] = (
+        "operator_attested_labels_not_"
+        "restore_domain_proof")
     pre = {"anchor_seq": 0, "anchor_head": None}
     post = {"publish_seq": st["seq"],
             "publish_head": st["head"],

@@ -393,6 +393,8 @@ def test_state_downgrade_launder_replay_refused(tmp_path):
                  state["bloom_repair_receipts"],
              "bloom_repair_tombstones":
                  state["bloom_repair_tombstones"],
+             "bloom_repair_tombstone_keys":
+                 state["bloom_repair_tombstone_keys"],
              "repair_head": state["repair_head"],
              "repair_count": state["repair_count"],
              "seen": []}
