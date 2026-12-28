@@ -15902,7 +15902,346 @@ def anchor_record_seq_check(pre, post, status,
     _finalize42()
     _finalize43()
     _finalize44()
+
+    # Witness46: coherence covered one
+    # hundred ten relations only; journal/
+    # repair head vs receipt chain/head
+    # hash, core-hash marker placement,
+    # genesis no-state conjunctions and
+    # epoch-positive seq conjunction were
+    # per-field only. Candidates assessed:
+    # seen magnitude beyond cap/legacy
+    # offset, attested vs weakened beyond
+    # stamp and name-hash None order
+    # (seen sorts by at, so clock skew
+    # puts present modern entries before
+    # owed legacy entries, breaker) are
+    # producer-genuine in named shapes;
+    # bloom entries-absent has no
+    # deterministic bound beyond popcount/
+    # estimate; domain vs receipt stamp
+    # order is producer-variable by wiring
+    # order -- originated equivalents
+    # built instead. Name eight coherence
+    # trusts on every return. Raw status
+    # producer values are inputs; fallback
+    # never manufactures coherence from
+    # junk/absent; incoherent named;
+    # evil-eq never crashes. Junk knobs/
+    # blocked (incl. falsy) void all
+    # eight. Display only; gates/refusal
+    # order unchanged.
+    def _finalize46():
+        def _coh46(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _sha(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        _markers46 = (
+            "unconfigured_named_owed",
+            "legacy_v1_migration_named")
+        def _pair46(_a, _b):
+            # Distinct hash domains; a marker
+            # or owed None on either side is
+            # producer shape, never equality.
+            # Junk/absent names missing.
+            if not _has(_a, _b):
+                return None
+            _va, _vb = _raw(_a), _raw(_b)
+            if not all(
+                    _v is None or _sha(_v) or (
+                        type(_v) is str
+                        and _v in _markers46)
+                    for _v in (_va, _vb)):
+                return None
+            try:
+                return bool(
+                    not (_sha(_va) and _sha(_vb))
+                    or _va != _vb)
+            except Exception:
+                return False
+        _core46 = (
+            "head", "repair_head",
+            "repair_chain_digest",
+            "repair_keys_hash",
+            "repair_epoch_anchor",
+            "append_receipt_chain",
+            "append_receipt_head_hash",
+            "append_witness_checkpoint_tail",
+            "status_generation")
+        if not _has(*_core46):
+            _marker_state = None
+        elif any(
+                type(_raw(_k)) is not str
+                and _raw(_k) is not None
+                for _k in _core46):
+            _marker_state = None
+        else:
+            # Markers ride only the receipt
+            # chain; every other core hash is
+            # a sha or owed None, and the
+            # generation is always a sha.
+            # A marker/junk string elsewhere
+            # is forged placement.
+            try:
+                _marker_state = bool(
+                    _sha(_raw("status_generation"))
+                    and all(
+                        _raw(_k) is None
+                        or _sha(_raw(_k))
+                        for _k in _core46
+                        if _k not in (
+                            "append_receipt_chain",
+                            "status_generation"))
+                    and (_sha(_raw(
+                        "append_receipt_chain"))
+                        or _raw(
+                            "append_receipt_chain")
+                        in _markers46))
+            except Exception:
+                _marker_state = False
+        def _int46(_v):
+            return type(_v) is int and _v >= 0
+        _seq46 = _raw("seq")
+        _head46 = _raw("head")
+        _genesis46 = bool(
+            _int46(_seq46) and _seq46 == 0
+            and _head46 is None)
+        def _genesis_seen46():
+            _seen = _raw("seen_txids")
+            _names = _raw("seen_name_hashes")
+            _segs = _raw("pruned_segments")
+            if not _has(
+                    "seq", "head", "seen_txids",
+                    "seen_name_hashes",
+                    "pruned_segments") \
+                    or not _int46(_seq46) \
+                    or not (_head46 is None
+                            or _sha(_head46)) \
+                    or type(_seen) is not list \
+                    or not all(
+                        _sha(_x) for _x in _seen) \
+                    or type(_names) is not list \
+                    or type(_segs) is not list:
+                return None
+            if not _genesis46:
+                return True
+            # No-state genesis doc: no seen
+            # entries, name hashes or pruned
+            # segments have ever existed.
+            return bool(
+                not _seen and not _names
+                and not _segs)
+        def _genesis_repair_append46():
+            _keys = (
+                "seq", "head", "repair_count",
+                "repair_epoch", "repair_chain",
+                "repair_head",
+                "repair_epoch_anchor",
+                "repair_chain_digest",
+                "repair_keys_hash",
+                "repair_capacity_remaining",
+                "bloom_repair_receipts",
+                "pre7_rotation_due",
+                "append_witness",
+                "append_witness_checkpoint_"
+                "entries",
+                "append_witness_checkpoint_tail",
+                "append_witness_log_entries",
+                "append_witness_checkpoint_exact",
+                "append_receipt",
+                "append_receipt_writes",
+                "append_receipt_writes_anchored",
+                "append_receipt_head_hash",
+                "append_receipt_chain",
+                "legacy_prefix_bound_entries",
+                "legacy_loc")
+            if not _has(*_keys) \
+                    or not _int46(_seq46) \
+                    or not (_head46 is None
+                            or _sha(_head46)) \
+                    or not all(
+                        _int46(_raw(_k))
+                        for _k in (
+                            "repair_count",
+                            "repair_epoch",
+                            "repair_capacity_"
+                            "remaining",
+                            "bloom_repair_receipts",
+                            "append_witness_"
+                            "checkpoint_entries",
+                            "append_receipt_writes_"
+                            "anchored",
+                            "legacy_prefix_bound_"
+                            "entries")) \
+                    or type(_raw(
+                        "pre7_rotation_due")) \
+                    is not bool \
+                    or type(_raw(
+                        "append_witness_checkpoint_"
+                        "exact")) is not bool:
+                return None
+            if not _genesis46:
+                return True
+            # No-state genesis doc: repair,
+            # append witness/receipt, legacy
+            # prefix and pre7 state are all
+            # untouched/owed, capacity full.
+            try:
+                return bool(
+                    _raw("repair_count") == 0
+                    and _raw("repair_epoch") == 0
+                    and _raw("repair_chain") == (
+                        "genesis_or_epoch_base")
+                    and _raw("repair_head") is None
+                    and _raw(
+                        "repair_epoch_anchor")
+                    is None
+                    and _raw(
+                        "repair_chain_digest")
+                    is None
+                    and _raw("repair_keys_hash")
+                    is None
+                    and _raw(
+                        "repair_capacity_"
+                        "remaining") == _REPAIR_CAP
+                    and _raw(
+                        "bloom_repair_receipts")
+                    == 0
+                    and _raw("pre7_rotation_due")
+                    is False
+                    and _raw("append_witness") in (
+                        "unconfigured_named_owed",
+                        "configured_genesis_"
+                        "unverified",
+                        # Legacy-log no-state is
+                        # migration, breaker.
+                        "configured_migration_"
+                        "unverified")
+                    and _raw(
+                        "append_witness_"
+                        "checkpoint_entries") == 0
+                    and _raw(
+                        "append_witness_"
+                        "checkpoint_tail") is None
+                    and _raw(
+                        "append_witness_log_"
+                        "entries") is None
+                    and _raw(
+                        "append_witness_"
+                        "checkpoint_exact") is False
+                    and _raw("append_receipt") in (
+                        "unconfigured_named_owed",
+                        "configured_migration_"
+                        "unverified")
+                    and _raw(
+                        "append_receipt_writes")
+                    is None
+                    and _raw(
+                        "append_receipt_writes_"
+                        "anchored") == 0
+                    and _raw(
+                        "append_receipt_head_hash")
+                    is None
+                    and _raw(
+                        "append_receipt_chain") == (
+                        "unconfigured_named_owed")
+                    and _raw(
+                        "legacy_prefix_bound_"
+                        "entries") == 0
+                    and _raw("legacy_loc") == (
+                        "no_legacy_prefix"))
+            except Exception:
+                return False
+        def _epoch_positive46():
+            _epoch = _raw("repair_epoch")
+            if not _has(
+                    "seq", "head", "repair_epoch",
+                    "repair_epoch_anchor",
+                    "repair_head",
+                    "repair_chain_digest",
+                    "repair_keys_hash") \
+                    or not _int46(_seq46) \
+                    or not _int46(_epoch) \
+                    or not all(
+                        _raw(_k) is None
+                        or _sha(_raw(_k))
+                        for _k in (
+                            "head", "repair_head",
+                            "repair_epoch_anchor",
+                            "repair_chain_digest",
+                            "repair_keys_hash")):
+                return None
+            if _epoch == 0:
+                return True
+            # Rotation is producer-allowed
+            # at seq0 state (breaker), so
+            # epoch-positive names only hash
+            # presence: head and every
+            # repair hash present.
+            return bool(
+                _sha(_head46)
+                and _sha(_raw(
+                    "repair_epoch_anchor"))
+                and _sha(_raw("repair_head"))
+                and _sha(_raw(
+                    "repair_chain_digest"))
+                and _sha(_raw(
+                    "repair_keys_hash")))
+        for _tk46, _st46 in zip((
+                "head_receipt_chain_distinct_"
+                "coherence_trust",
+                "head_receipt_head_hash_"
+                "distinct_coherence_trust",
+                "repair_head_receipt_chain_"
+                "distinct_coherence_trust",
+                "repair_head_receipt_head_hash_"
+                "distinct_coherence_trust",
+                "core_hash_marker_placement_"
+                "coherence_trust",
+                "genesis_no_state_seen_segments_"
+                "coherence_trust",
+                "genesis_no_state_repair_append_"
+                "coherence_trust",
+                "epoch_positive_hash_presence_"
+                "coherence_trust"), (
+                _pair46(
+                    "head", "append_receipt_chain"),
+                _pair46(
+                    "head",
+                    "append_receipt_head_hash"),
+                _pair46(
+                    "repair_head",
+                    "append_receipt_chain"),
+                _pair46(
+                    "repair_head",
+                    "append_receipt_head_hash"),
+                _marker_state,
+                _genesis_seen46(),
+                _genesis_repair_append46(),
+                _epoch_positive46())):
+            _coh46(_tk46, _st46)
     _finalize45()
+    _finalize46()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
