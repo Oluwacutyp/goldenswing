@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import publish_journal as _journal_mod  # noqa: E402
 import replay_basis_registry as reg  # noqa: E402
 from goldenswing.backtest.harness import Outcome  # noqa: E402
 from goldenswing.forecast import governance  # noqa: E402
@@ -28,6 +29,7 @@ def _extract(script, names, extra=None):
             if isinstance(n, ast.FunctionDef)
             and n.name in names]
     ns = {"json": json, "Path": Path, "_reg_basis": reg,
+          "_journal": _journal_mod,
           "os": os, "_stat": __import__("stat"), "tempfile": __import__("tempfile"),
           "governance": governance, "math": __import__("math"),
           "Outcome": Outcome}
@@ -393,7 +395,8 @@ def test_vertical_rollback_and_rollback_failure(
     assert "ROLLBACK FAILED" not in refusal
     monkeypatch.undo()
     after = {p.name: p.read_bytes()
-             for p in tmp_path.iterdir()}
+             for p in tmp_path.iterdir()
+             if p.name != ".publish-journal.lock"}
     assert after == before
     # Rollback itself failing is named distinctly.
     calls["n"] = 0
@@ -406,4 +409,13 @@ def test_vertical_rollback_and_rollback_failure(
 
     monkeypatch.setattr(os, "replace", flaky2)
     refusal = ns["_stamp_bundle"](tmp_path)
-    assert "ROLLBACK FAILED" in refusal
+    # Crash-journal recovery: no swap landed, so rollback
+    # is a verified no-op cleanup -- bytes identical to
+    # before, journal gone (stronger than the old
+    # ROLLBACK FAILED path).
+    assert "rolled back" in refusal
+    assert not (tmp_path / ".publish-journal.json").exists()
+    after = {p.name: p.read_bytes()
+             for p in tmp_path.iterdir()
+             if p.name != ".publish-journal.lock"}
+    assert after == before

@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Fit-bundle readiness operator.
+
+Names the exact missing pieces between here and a
+forecast gate that could pass on fresh blocks, without
+faking a PASS: this operator promotes nothing,
+live_allowed stays false, and readiness is not fit,
+not a gate verdict, and not capture authenticity.
+
+Pieces, each named present/missing/blocked:
+- mt5_export: export dir + ingest manifest + private
+  identity file + identity key, verified through
+  verify_export_bundle (fit_for_remeasure re-earned
+  from bundle bytes, never the manifest's claim);
+- identity_key: GS_TERMINAL_IDENTITY_KEY present and
+  >=32 bytes (presence only; the key is never echoed,
+  only its non-secret key_id fingerprint);
+- demo_first: terminal runbook verdict complete /
+  live_terminal with demo_first required+satisfied in
+  a mint-eligible scope (shape named; minting itself
+  stays with provenance, bound to evaluated frames);
+- fresh_gate: a gate verdict + basis sidecar that
+  revalidates, status PASS, live_allowed true -- the
+  only piece that could ever unblock, and only the
+  gate itself earns it.
+
+Exit 0 = every piece present (still BLOCKED until the
+gate passes on fresh blocks; readiness != PASS).
+Exit 3 = pieces missing/blocked, each named.
+Exit 2 = usage refusal (duplicate/blank/aliased flags).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+# Row basis stamping (counts policy: checklist, no rows).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
+_PIECES = ("mt5_export", "identity_key", "demo_first",
+           "fresh_gate")
+_DEMO_SCOPES = ("demo_bundle_reverified_bound",
+                "demo_bundle_reverified_"
+                "identity_change_declared")
+
+
+def _piece(status, detail):
+    return {"status": status, "detail": detail,
+            "row_basis_applies": False}
+
+
+def _strict_json(path):
+    """Strict JSON object: aliased/duplicate/NaN refuse."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file() \
+            or path.stat().st_nlink != 1:
+        raise ValueError(f"{path.name} missing/aliased")
+    def _no_dupes(pairs):
+        doc = {}
+        for k, v in pairs:
+            if k in doc:
+                raise ValueError(f"duplicate key {k!r}")
+            doc[k] = v
+        return doc
+
+    def _no_constant(name):
+        raise ValueError(f"non-finite constant {name}")
+
+    doc = json.loads(
+        path.read_bytes().decode("utf-8"),
+        object_pairs_hook=_no_dupes,
+        parse_constant=_no_constant)
+    if type(doc) is not dict:
+        raise ValueError("not a plain JSON object")
+    return doc
+
+
+def readiness(*, export=None, manifest=None, identity=None,
+              terminal_verdict=None, gate_verdict=None,
+              environ=None) -> dict:
+    """Pure readiness report; reads only named inputs.
+    environ defaults to os.environ (identity key
+    presence only, never echoed)."""
+    import os
+    env = os.environ if environ is None else environ
+    pieces = {}
+
+    # identity key: presence + fingerprint only.
+    from goldenswing.forecast.provenance import (
+        IDENTITY_KEY_ENV, identity_key_bytes,
+        identity_key_id)
+    key = env.get(IDENTITY_KEY_ENV)
+    if identity_key_bytes(key) is None:
+        pieces["identity_key"] = _piece(
+            "missing",
+            f"{IDENTITY_KEY_ENV} absent or <32 bytes; "
+            "export identity cannot bind and no verdict "
+            "can attest")
+    else:
+        pieces["identity_key"] = _piece(
+            "present",
+            f"key_id {identity_key_id(key)} "
+            "(fingerprint only, key never echoed)")
+
+    # MT5 export bundle, re-earned from bytes.
+    if export is None or manifest is None \
+            or identity is None:
+        missing = [name for name, value in (
+            ("--export", export),
+            ("--manifest", manifest),
+            ("--identity", identity)) if value is None]
+        pieces["mt5_export"] = _piece(
+            "missing",
+            "not supplied: " + ", ".join(missing)
+            + "; a real MT5 export bundle + ingest "
+            "manifest + private identity file are owed")
+    else:
+        try:
+            from goldenswing.forecast.export_verify import (
+                load_manifest, verify_export_bundle)
+            from goldenswing.forecast.ingest import (
+                load_export_identity)
+            report = verify_export_bundle(
+                Path(export), load_manifest(manifest),
+                identity=load_export_identity(identity),
+                identity_key=key)
+        except Exception as exc:  # noqa: BLE001 - named
+            pieces["mt5_export"] = _piece(
+                "blocked",
+                f"export verification could not run: "
+                f"{type(exc).__name__}: {exc}")
+        else:
+            if report.get("fit_for_remeasure") is True:
+                pieces["mt5_export"] = _piece(
+                    "present",
+                    "fit_for_remeasure re-earned from "
+                    "bundle bytes (fit is not a gate "
+                    "PASS; live_allowed stays false)")
+            else:
+                blockers = report.get("blockers") or []
+                pieces["mt5_export"] = _piece(
+                    "blocked",
+                    "export not fit; blockers: "
+                    + (", ".join(str(b) for b in blockers)
+                       or "unnamed"))
+
+    # Demo-first terminal verdict shape.
+    if terminal_verdict is None:
+        pieces["demo_first"] = _piece(
+            "missing",
+            "no terminal runbook verdict supplied; a "
+            "Windows demo-first capture (demo bundle "
+            "reverified + bound, then real) is owed")
+    else:
+        try:
+            verdict = _strict_json(terminal_verdict)
+        except Exception as exc:  # noqa: BLE001 - named
+            pieces["demo_first"] = _piece(
+                "blocked",
+                f"terminal verdict unreadable/aliased: "
+                f"{type(exc).__name__}: {exc}")
+        else:
+            # Mint-eligibility re-earned through provenance
+            # (demo shape/gap/binding, key generation,
+            # verdict HMAC); frame binding is the only
+            # later refusal and names present here.
+            import os as _os
+            from goldenswing.forecast.provenance import (
+                IDENTITY_KEY_ENV,
+                mint_live_provenance_diagnosed)
+            _saved = _os.environ.get(IDENTITY_KEY_ENV)
+            try:
+                if key is None:
+                    _os.environ.pop(IDENTITY_KEY_ENV, None)
+                else:
+                    _os.environ[IDENTITY_KEY_ENV] = key
+                _token, _reason = \
+                    mint_live_provenance_diagnosed(
+                        verdict, {},
+                        symbol=verdict.get("symbol"))
+            finally:
+                if _saved is None:
+                    _os.environ.pop(IDENTITY_KEY_ENV, None)
+                else:
+                    _os.environ[IDENTITY_KEY_ENV] = _saved
+            if _reason is not None and _reason.startswith(
+                    ("frame_", "tape_")):
+                pieces["demo_first"] = _piece(
+                    "present",
+                    "demo-first mint-eligible re-earned "
+                    "through provenance incl. verdict "
+                    "HMAC (frame binding at mint time "
+                    "still owed)")
+            else:
+                pieces["demo_first"] = _piece(
+                    "blocked",
+                    f"terminal verdict not mint-eligible: "
+                    f"{_reason}")
+
+    # Fresh gate verdict: only the gate earns PASS.
+    if gate_verdict is None:
+        pieces["fresh_gate"] = _piece(
+            "missing",
+            "no gate verdict supplied; >=1 complete "
+            "fresh block gate PASS + causal pass owed")
+    else:
+        try:
+            doc = _strict_json(gate_verdict)
+            import importlib.util as _ilu
+            _spec = _ilu.spec_from_file_location(
+                "_gs_gate_evaluation_readiness",
+                Path(__file__).with_name(
+                    "gate_evaluation.py"))
+            _gate_mod = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_gate_mod)
+            _gate_mod.validate_gate_basis_sidecar(
+                Path(gate_verdict))
+            from goldenswing.forecast import governance
+            _decision = governance.live_use_decision(doc)
+        except Exception as exc:  # noqa: BLE001 - named
+            pieces["fresh_gate"] = _piece(
+                "blocked",
+                f"gate verdict/sidecar does not "
+                f"revalidate: {type(exc).__name__}: {exc}")
+        else:
+            if doc.get("status") == "live" \
+                    and doc.get("live_allowed") is True \
+                    and doc.get("blockers") == [] \
+                    and _decision == "live":
+                pieces["fresh_gate"] = _piece(
+                    "present",
+                    "gate verdict live, sidecar "
+                    "revalidated, live_use_decision=live "
+                    "(readiness still promotes nothing)")
+            else:
+                pieces["fresh_gate"] = _piece(
+                    "blocked",
+                    f"gate status {doc.get('status')!r} "
+                    "is not live; forecast stays BLOCKED")
+
+    missing = [name for name in _PIECES
+               if pieces[name]["status"] != "present"]
+    return {
+        "schema": "fit-bundle-readiness/1",
+        "pieces": {name: pieces[name] for name in _PIECES},
+        "missing_or_blocked": missing,
+        "ready": not missing,
+        "forecast_status": "BLOCKED",
+        "live_allowed": False,
+        "promotion_authorized": False,
+        "scope": ("readiness checklist only; not fit, "
+                  "not a gate PASS, not capture "
+                  "authenticity; promotes nothing"),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    toks = list(sys.argv[1:] if argv is None else argv)
+    flags = ("--export", "--manifest", "--identity",
+             "--terminal-verdict", "--gate-verdict")
+    seen = set()
+    for tok in toks:
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                print(f"duplicate flag {name} — refusing",
+                      file=sys.stderr)
+                return 2
+            seen.add(name)
+    ap = argparse.ArgumentParser(
+        description=__doc__, allow_abbrev=False)
+    for flag in flags:
+        ap.add_argument(flag, default=None)
+    args = ap.parse_args(toks)
+    print(_reg_basis.basis_line("fit_bundle_readiness.py"))
+    for flag in flags:
+        value = getattr(args, flag[2:].replace("-", "_"))
+        if value is not None and value.strip() in ("", "-"):
+            print(f"{flag} must not be blank",
+                  file=sys.stderr)
+            return 2
+    report = readiness(
+        export=args.export, manifest=args.manifest,
+        identity=args.identity,
+        terminal_verdict=args.terminal_verdict,
+        gate_verdict=args.gate_verdict)
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report["ready"] else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

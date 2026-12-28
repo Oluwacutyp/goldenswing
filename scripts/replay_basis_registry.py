@@ -205,6 +205,11 @@ REGISTRY = {
         "genuine PASS); sha256 sidecar binds per-"
         "measured-subdict basis, friction cell carries "
         "its own spread_source"),
+    "fit_bundle_readiness.py": (
+        _JOURNAL, _ENGINE, "population",
+        "fit-bundle readiness checklist only, no trade "
+        "rows; pieces named present/missing/blocked, "
+        "promotes nothing"),
 }
 
 # Second bases in the same report (shadow/unspaced rows
@@ -472,6 +477,7 @@ COUNTS_ONLY = {
     "family_binding_probe.py", "store_trigger_replay.py",
     "experiment_failure_modes.py",
     "refusal_split_replay.py",
+    "fit_bundle_readiness.py",
 }
 
 # --- Row stamping -------------------------------------------------

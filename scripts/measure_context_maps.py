@@ -48,6 +48,44 @@ _spec_reg = _ilu_reg.spec_from_file_location(
         "replay_basis_registry.py"))
 _reg_basis = _ilu_reg.module_from_spec(_spec_reg)
 _spec_reg.loader.exec_module(_reg_basis)
+_spec_journal = _ilu_reg.spec_from_file_location(
+    "_gs_publish_journal",
+    _Path_reg(__file__).with_name("publish_journal.py"))
+_journal = _ilu_reg.module_from_spec(_spec_journal)
+_spec_journal.loader.exec_module(_journal)
+
+
+def publish_context_maps(out_path, all_maps) -> None:
+    """Validate serialized bytes, crash-journaled publish
+    (recover any crashed prior publish first), re-read
+    through the reader; a failed re-read restores the
+    prior map through the same journal. Raises ValueError
+    naming the refusal; never leaves a truncated map."""
+    out_path = Path(out_path)
+    _validate_context_maps(all_maps)
+    refusal = _out_refusal(out_path)
+    if refusal is not None:
+        raise ValueError(refusal)
+    text = json.dumps(all_maps, indent=1, allow_nan=False)
+    _validate_context_maps(json.loads(text))
+    _journal.recover_publish(out_path.parent)
+    prior = out_path.read_bytes() \
+        if out_path.is_file() else None
+    _journal.publish_files(
+        out_path.parent,
+        [(out_path.name, text.encode("utf-8"))])
+    try:
+        load_context_maps(out_path)
+    except (ValueError, OSError) as exc:
+        # Restore the prior map: a failed re-read must
+        # not leave the bad publish in place.
+        if prior is None:
+            out_path.unlink(missing_ok=True)
+        else:
+            _journal.publish_files(
+                out_path.parent, [(out_path.name, prior)])
+        raise ValueError(
+            f"context map re-read refused: {exc}") from exc
 
 def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
@@ -372,6 +410,11 @@ def load_context_maps(path) -> dict:
         raise ValueError(
             f"context map path junk: {type(path).__name__}")
     path = Path(path)
+    _blocked = _journal.journal_blocks(
+        path.parent, names=[path.name]) \
+        if path.parent.is_dir() else None
+    if _blocked is not None:
+        raise ValueError(f"context map {_blocked}")
     refusal = _out_refusal(path)
     if refusal is not None or not path.is_file():
         raise ValueError(
@@ -540,66 +583,11 @@ def main(argv: list[str] | None = None) -> int:
         print("INCONCLUSIVE: no trades for any playbook — "
               "maps not overwritten")
         return 3
-    # Loader contract: the stamped map doc revalidates
-    # under the registered basis before publish, is
-    # published atomically (temp + replace, never a
-    # truncated map), then re-read through the in-tree
-    # reader so what is on disk is what validated.
+    # Loader contract: validate, crash-journaled
+    # publish, re-read through the in-tree reader.
     try:
-        _validate_context_maps(all_maps)
+        publish_context_maps(out_path, all_maps)
     except (ValueError, KeyError, AttributeError) as exc:
-        print(f"context map basis refused: {exc}",
-              file=sys.stderr)
-        return 2
-    _refusal = _out_refusal(out_path)
-    if _refusal is not None:
-        print(_refusal, file=sys.stderr)
-        return 2
-    import os as _os_ctx
-    import tempfile as _tf_ctx
-    _text = json.dumps(all_maps, indent=1,
-                       allow_nan=False)
-    try:
-        _validate_context_maps(json.loads(_text))
-    except ValueError as exc:
-        print(f"context map basis refused: {exc}",
-              file=sys.stderr)
-        return 2
-    _prior = out_path.read_bytes() \
-        if out_path.is_file() else None
-    _fd, _tmp = _tf_ctx.mkstemp(
-        dir=str(out_path.parent), prefix=".context-maps-",
-        suffix=".tmp")
-    try:
-        with _os_ctx.fdopen(_fd, "w", encoding="utf-8",
-                            newline="\n") as _fh:
-            _fh.write(_text)
-            _fh.flush()
-            _os_ctx.fsync(_fh.fileno())
-        if _out_refusal(out_path) is not None:
-            raise ValueError(
-                f"refusing aliased report path {out_path}")
-        _os_ctx.replace(_tmp, out_path)
-    except (ValueError, OSError) as exc:
-        try:
-            _os_ctx.unlink(_tmp)
-        except OSError:
-            pass
-        print(f"context map publish refused: {exc}",
-              file=sys.stderr)
-        return 2
-    try:
-        load_context_maps(out_path)
-    except (ValueError, OSError) as exc:
-        # Restore the prior map: a failed re-read must
-        # not leave the bad publish in place.
-        try:
-            if _prior is None:
-                _os_ctx.unlink(out_path)
-            else:
-                out_path.write_bytes(_prior)
-        except OSError:
-            pass
         print(f"context map basis refused: {exc}",
               file=sys.stderr)
         return 2

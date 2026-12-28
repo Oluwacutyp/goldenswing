@@ -23,6 +23,7 @@ def _load(name):
 
 
 reg = _load("replay_basis_registry")
+_journal_mod = _load("publish_journal")
 
 _FIELDS = {"spread_price", "spread_source", "overlap_rule",
            "overlap_scope", "overlap_boundary",
@@ -229,7 +230,7 @@ def test_vertical_bundle_stamp_roundtrip(tmp_path):
     fn = [n for n in tree.body if isinstance(
         n, ast.FunctionDef) and n.name == "_stamp_bundle"]
     assert fn
-    ns = {"_reg_basis": reg}
+    ns = {"_reg_basis": reg, "_journal": _journal_mod}
     exec(compile(ast.Module(body=fn, type_ignores=[]),
                  "vertical_slice", "exec"), ns)
     (tmp_path / "bundle.json").write_text(

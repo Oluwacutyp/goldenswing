@@ -67,6 +67,11 @@ _spec_reg = _ilu_reg.spec_from_file_location(
         "replay_basis_registry.py"))
 _reg_basis = _ilu_reg.module_from_spec(_spec_reg)
 _spec_reg.loader.exec_module(_reg_basis)
+_spec_journal = _ilu_reg.spec_from_file_location(
+    "_gs_publish_journal",
+    _Path_reg(__file__).with_name("publish_journal.py"))
+_journal = _ilu_reg.module_from_spec(_spec_journal)
+_spec_journal.loader.exec_module(_journal)
 
 from goldenswing.backtest.mtf12 import resample_bars
 from goldenswing.forecast import governance
@@ -688,8 +693,18 @@ def _write_verdict_with_basis(out: Path, verdict,
         _gate_basis_sidecar(verdict, text.encode("utf-8"),
                             out.name, extras),
         indent=2, sort_keys=True, allow_nan=False) + "\n"
-    _write_verdict(out, verdict, text=text)
-    _write_verdict(sidecar, None, text=sidecar_text)
+    # Crash-journaled pair publish: recover any crashed
+    # prior publish, swap verdict then sidecar LAST as
+    # commit marker; a crash mid-swap recovers roll-
+    # forward iff the sidecar landed, else roll-back.
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if _out_refused(out, []) or _out_refused(sidecar, []):
+        raise ValueError(
+            f"refusing to write verdict/basis to {out}")
+    _journal.recover_publish(out.parent)
+    _journal.publish_files(out.parent, [
+        (out.name, text.encode("utf-8")),
+        (sidecar.name, sidecar_text.encode("utf-8"))])
     return sidecar
 
 
@@ -698,6 +713,11 @@ def validate_gate_basis_sidecar(out: Path) -> dict:
     over exact bytes, foreign basis, incoherent verdict,
     or measured subdicts that do not recompute."""
     sidecar = _basis_sidecar_path(out)
+    _blocked = _journal.journal_blocks(
+        out.parent, names=[out.name, sidecar.name]) \
+        if out.parent.is_dir() else None
+    if _blocked is not None:
+        raise ValueError(f"gate verdict/basis {_blocked}")
     for path in (out, sidecar):
         if _out_refused(path, []) or not path.is_file():
             raise ValueError(

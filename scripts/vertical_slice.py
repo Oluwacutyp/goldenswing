@@ -51,6 +51,11 @@ _spec_reg = _ilu_reg.spec_from_file_location(
         "replay_basis_registry.py"))
 _reg_basis = _ilu_reg.module_from_spec(_spec_reg)
 _spec_reg.loader.exec_module(_reg_basis)
+_spec_journal = _ilu_reg.spec_from_file_location(
+    "_gs_publish_journal",
+    _Path_reg(__file__).with_name("publish_journal.py"))
+_journal = _ilu_reg.module_from_spec(_spec_journal)
+_spec_journal.loader.exec_module(_journal)
 
 def _stamp_bundle(out_dir) -> str | None:
     """Stamp the published bundle files with the registered
@@ -76,6 +81,10 @@ def _stamp_bundle(out_dir) -> str | None:
     import tempfile as _tempfile
     if out_dir.is_symlink() or not out_dir.is_dir():
         return f"bundle dir missing/aliased: {out_dir}"
+    try:
+        _journal.recover_publish(out_dir)
+    except _journal.PublishRefused as exc:
+        return f"bundle publish recovery refused: {exc}"
     line = _reg_basis.basis_line(
         "vertical_slice.py", label="bundle_outcomes")
     comment = f"<!-- {line} -->"
@@ -256,83 +265,21 @@ def _stamp_bundle(out_dir) -> str | None:
          "manifest_sha256": manifest},
         indent=2, sort_keys=True, allow_nan=False) + "\n"))
 
-    # --- all validated: single-transaction publish ---
-    # Stage every write + copy-backup every original
-    # BEFORE any swap (targets never absent), preserve
-    # modes, swap sidecar LAST as commit marker, fsync
-    # dir. Any failure rolls back; a rollback failure is
-    # reported distinctly, never claimed rolled back.
-    # A crash mid-swap leaves a manifest sha mismatch
-    # the validator refuses (never half-stamped valid).
+    # --- all validated: crash-journaled publish ---
+    # Stage+backup+journal fsynced before any swap;
+    # sidecar swaps LAST as commit marker. A crash
+    # mid-swap is recovered by the next run (roll
+    # forward iff the sidecar landed, else roll back),
+    # never left as a half-stamped mix.
     writes.sort(key=lambda w: w[0].name == "row_basis.json")
-    staged = []
-    backups = []
     try:
-        for target, text in writes:
-            fd, tmp = _tempfile.mkstemp(
-                dir=str(out_dir), prefix=".basis-stamp-",
-                suffix=".tmp")
-            staged.append((target, tmp))
-            with _os.fdopen(fd, "wb") as fh:
-                fh.write(text.encode("utf-8"))
-                fh.flush()
-                _os.fsync(fh.fileno())
-            _os.chmod(tmp, target.stat().st_mode & 0o777
-                      if target.exists() else 0o644)
-        for target, _tmp in staged:
-            backup = None
-            if target.exists():
-                if not _regular(target):
-                    raise OSError(
-                        f"target aliased at swap: {target}")
-                fd, backup = _tempfile.mkstemp(
-                    dir=str(out_dir),
-                    prefix=".basis-backup-",
-                    suffix=".tmp")
-                with _os.fdopen(fd, "wb") as fh:
-                    fh.write(target.read_bytes())
-                    fh.flush()
-                    _os.fsync(fh.fileno())
-            backups.append((target, backup))
-        for target, tmp in staged:
-            _os.replace(tmp, target)
-        _dfd = _os.open(str(out_dir), _os.O_RDONLY)
-        try:
-            _os.fsync(_dfd)
-        finally:
-            _os.close(_dfd)
-    except (OSError, KeyboardInterrupt) as exc:
-        rollback_failures = []
-        for target, backup in reversed(backups):
-            try:
-                if backup is not None:
-                    _os.replace(backup, target)
-                elif target.exists():
-                    _os.unlink(target)
-            except OSError as rb_exc:
-                rollback_failures.append(
-                    f"{target.name}: {rb_exc}")
-        for _target, tmp in staged:
-            try:
-                _os.unlink(tmp)
-            except OSError:
-                pass
-        if rollback_failures:
-            return ("bundle stamp publish failed and "
-                    "ROLLBACK FAILED (bundle may be "
-                    "half-stamped; manifest validator "
-                    f"will refuse): {exc}; rollback: "
-                    + "; ".join(rollback_failures))
-        return (f"bundle stamp publish failed and "
-                f"rolled back: {exc}")
-    for _target, backup in backups:
-        if backup is not None:
-            try:
-                _os.unlink(backup)
-            except OSError:
-                pass
+        _journal.publish_files(
+            out_dir,
+            [(target.name, text.encode("utf-8"))
+             for target, text in writes])
+    except _journal.PublishRefused as exc:
+        return f"bundle stamp publish refused: {exc}"
     return None
-
 
 def _validate_stamped_bundle(out_dir) -> str | None:
     """Read-only revalidation: strict parse (dup/NaN
@@ -349,6 +296,9 @@ def _validate_stamped_bundle(out_dir) -> str | None:
         "vertical_slice.py", label="bundle_outcomes")
     if out_dir.is_symlink() or not out_dir.is_dir():
         return f"stamped bundle dir aliased: {out_dir}"
+    _blocked = _journal.journal_blocks(out_dir)
+    if _blocked is not None:
+        return f"stamped bundle {_blocked}"
 
     def _no_dupes(pairs):
         doc = {}

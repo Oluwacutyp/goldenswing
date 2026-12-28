@@ -23,6 +23,7 @@ def _load(name, base=SCRIPTS):
 
 
 reg = _load("replay_basis_registry")
+_journal_mod = _load("publish_journal")
 _FIELDS = {"spread_price", "spread_source", "overlap_rule",
            "overlap_scope", "overlap_boundary",
            "overlap_comparable_group", "overlap_tie_break"}
@@ -59,7 +60,7 @@ def test_hot_scalp_jsonl_bases_and_legacy_append(tmp_path):
         n, ast.FunctionDef)
         and n.name == "_refuse_legacy_append"]
     assert fn
-    ns = {"json": json, "_reg_basis": reg}
+    ns = {"json": json, "_reg_basis": reg, "_journal": _journal_mod}
     exec(compile(ast.Module(body=fn, type_ignores=[]),
                  "replay_hot_scalp", "exec"), ns)
     legacy = tmp_path / "old.jsonl"
@@ -152,7 +153,7 @@ def test_vertical_revalidate_and_hier_extracted(tmp_path):
         n, ast.FunctionDef) and n.name in (
             "_stamp_bundle", "_validate_stamped_bundle")]
     assert len(fns) == 2
-    ns = {"_reg_basis": reg}
+    ns = {"_reg_basis": reg, "_journal": _journal_mod}
     exec(compile(ast.Module(body=fns, type_ignores=[]),
                  "vertical_slice", "exec"), ns)
     (tmp_path / "bundle.json").write_text(
