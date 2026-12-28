@@ -593,21 +593,25 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
 
 def _claimed_live(value, depth=0, seen=None) -> bool:
     """Truthy/nested claimed green/live/ready, never echoed."""
-    if depth > 4 or not isinstance(value, dict):
+    if depth > 4 or not isinstance(value, (dict, list, tuple)):
         return False
     seen = seen or set()
     if id(value) in seen:
         return False
     seen.add(id(value))
+    if isinstance(value, (list, tuple)):
+        return any(_claimed_live(item, depth + 1, seen)
+                   for item in value[:100])
     for key, item in value.items():
         if key in _CLAIMED_LIVE_KEYS and (
                 item is True
                 or (type(item) is int and item == 1)
                 or (isinstance(item, str) and item.strip().lower()
-                    in ("true", "yes", "1"))):
+                    in ("true", "yes", "1", "on", "green",
+                        "live", "complete", "ready"))):
             return True
-        if isinstance(item, dict) and _claimed_live(
-                item, depth + 1, seen):
+        if isinstance(item, (dict, list, tuple)) \
+                and _claimed_live(item, depth + 1, seen):
             return True
     return False
 

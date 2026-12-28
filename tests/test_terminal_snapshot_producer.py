@@ -644,7 +644,13 @@ def test_pair_owed_and_claimed_live_unproven():
             lambda r, m: r.update(green="true"),
             lambda r, m: r.update(live_proven=1),
             lambda r, m: m.update(ready=True),
-            lambda r, m: m.update(claim={"green": True})):
+            lambda r, m: m.update(claim={"green": True}),
+            lambda r, m: r.update(claims=[{"ready": True}]),
+            lambda r, m: m.update(claims2=[{"green": True}]),
+            lambda r, m: r.update(green="on"),
+            lambda r, m: m.update(ready="on"),
+            lambda r, m: r.update(live_proven="on"),
+            lambda r, m: m.update(live="live")):
         forged = produce(build_sha=full)
         mutate(forged["receipt"], forged["manifest"])
         pair = verify_pair(
