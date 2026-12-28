@@ -36,7 +36,9 @@ def test_publish_and_recover_none(tmp_path):
     assert (tmp_path / "a.json").read_bytes() == b"new-a"
     assert (tmp_path / "b.json").read_bytes() == b"new-b"
     assert journal.recover_publish(tmp_path) == {
-        "action": "none", "files": []}
+        "action": "none", "files": [],
+        "auth_mode": "no_journal"}
+    assert not (tmp_path / journal.LOCK_NAME).exists()
     assert not list(tmp_path.glob(".journal-*"))
     assert not (tmp_path / journal.JOURNAL_NAME).exists()
 
