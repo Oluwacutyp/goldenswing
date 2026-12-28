@@ -49,6 +49,7 @@ M5 bars marked, non-overlap per shape+variant, halves by order.
 Wire rule: expectancy > 0 AND both halves > 0 AND n >= 30 AND
 expectancy > solo expectancy (hierarchy must beat the shape as
 already run; a duplicate that earns less is not wired).
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 
@@ -62,7 +63,9 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hierarchy_variants as _hier
 from hierarchy_variants import SPREAD, Frame, collect_setups, simulate_m5, summ
+from spread_naming import named_row
 
 from goldenswing.execution.friction_gate import assess_entry_friction
 from goldenswing.execution.geometry_floor import assess_geometry
@@ -403,7 +406,9 @@ def main(argv=None):
                     continue
                 res[v].append(r)
                 busy[v] = exit_t
-        out[shape] = {v: summ(res[v]) for v in VARIANTS}
+        out[shape] = {v: named_row(summ(res[v]), SPREAD,
+                               _hier.SPREAD)
+                  for v in VARIANTS}
         out[shape]["_setups"] = len(rows)
         out[shape]["_funnel"] = funnel
         earners = _earners(out[shape], VARIANTS)

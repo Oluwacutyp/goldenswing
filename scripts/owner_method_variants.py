@@ -26,6 +26,7 @@ wire rule exp>0, both halves>0, n>=30):
                      direction = EMA200 H1+M15 agree (his gold
                      direction) instead of SMA all-align
   owner_macd_filter  owner_shape + M15 MACD histogram sign agrees
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 
@@ -41,6 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from owner_method_replay import load
+from spread_naming import named_row
 
 from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.base import EngineContext
@@ -362,7 +364,7 @@ def main(argv=None):
                  + (c[j] - entry) * d / risk
                  * (3 - sum(reached))) / 3
         rows.append((t, r - SPREAD / risk))
-    res["macd_struct_sl"] = stats(rows)
+    res["macd_struct_sl"] = named_row(stats(rows), SPREAD)
 
     # owner_shape control + direction/filter variants
     pb = OwnerShapePlaybook()
@@ -434,7 +436,11 @@ def main(argv=None):
                     if np.isfinite(hist[x.entry_index])
                     and hist[x.entry_index]
                     * x.outcome.signal.direction > 0]
-        res[name] = stats(rows)
+        # owner_ema_dir is own-simulate at SPREAD;
+        # owner_macd_filter rows are candidate r_net,
+        # unnamed — producer charge not proven uniform.
+        res[name] = (named_row(stats(rows), SPREAD)
+                     if gate == "ema" else stats(rows))
 
     print(json.dumps(res, indent=1, default=str, allow_nan=False))
     return res

@@ -16,6 +16,7 @@ outside band), supertrend_flip (ATR10x3), donchian_break (20-bar),
 adx_trend_pullback (ADX14>25, close crosses EMA20 with trend).
 Stop 1xATR14 beyond entry unless level named. Reversal: rsi_cross,
 stoch_cross, cci_cross.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 
@@ -30,7 +31,9 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from deadcensus_variants import rsi14
+import hierarchy_variants as _hier
 from hierarchy_variants import Frame, simulate_m5, summ
+from spread_naming import named_row
 
 from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.owner_method import bos_events
@@ -253,7 +256,7 @@ def main(argv=None):
                 r,exit_t=simulate_m5(fr,idx,d,entry,stop)
                 if r is None: continue
                 res[v].append(r); busy[v]=exit_t
-        out[shape]={v:summ(res[v]) for v in variants}
+        out[shape]={v:named_row(summ(res[v]),_hier.SPREAD) for v in variants}
         out[shape]["_setups"]=len(rows)
         print(shape,json.dumps(out[shape], allow_nan=False),flush=True)
     if not sum(v.get("_setups", 0) for v in out.values()

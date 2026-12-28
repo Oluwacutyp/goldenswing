@@ -30,6 +30,7 @@ trade at a time per shape+variant; halves by trade order.
 Wire rule: exp>0 AND both halves>0 AND n>=30; among wiring
 variants the highest-exp variant registers (named selection).
 M1 frame starts 2026-09-01: m1 variants cover that window only.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 
@@ -42,6 +43,8 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from spread_naming import named_row
 from goldenswing.playbooks import ob_definitions as obd
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.hierarchy import _F, _norm
@@ -323,7 +326,7 @@ def main(argv=None):
                     continue  # truncated horizon unmeasured
                 active_until = int(sim["exit"])
                 rs.append(float(sim["r"]))
-            out[var] = summ(rs)
+            out[var] = named_row(summ(rs), SPREAD)
         return out
 
     shapes = {

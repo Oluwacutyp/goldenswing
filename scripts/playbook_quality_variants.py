@@ -5,6 +5,7 @@ base, target2R, target3R, htf_aligned (H4 EMA200), session_london_ny,
 confirm_close (close beyond entry-bar extreme within 3 bars),
 retest_mid (limit at entry/invalidation midpoint, 24-bar fill window).
 Stop-first, $0.24 spread cost as spread/risk, halves reported.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 
@@ -18,6 +19,8 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from spread_naming import named_row
 from goldenswing.execution.friction_gate import assess_entry_friction
 from goldenswing.execution.geometry_floor import assess_geometry
 from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
@@ -349,7 +352,13 @@ def main(argv=None) -> int:
                 if (d==1 and c[k]<inval) or (d==-1 and c[k]>inval): break
                 if (d==1 and l[k]<=mid) or (d==-1 and h[k]>=mid):
                     V["retest_mid"].append(simulate(d,mid,stop,inval,1.5,h,l,c,k)); break
-        out[spec.name]={k:summ(v) for k,v in V.items()}
+        # Own-simulate keys stamp the flat basis; candidate
+        # r_net keys (base/htf_aligned/session/long_only/
+        # short_only) stay unnamed — producer charge not
+        # proven uniform here.
+        out[spec.name]={k:(named_row(summ(v),SPREAD) if k in
+            ("target2R","target3R","confirm_close","retest_mid")
+            else summ(v)) for k,v in V.items()}
         print(spec.name, json.dumps(out[spec.name], allow_nan=False), flush=True)
     if not out or not sum(
             v.get("base", {}).get("n", 0)

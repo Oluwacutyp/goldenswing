@@ -12,15 +12,22 @@ Causality: the H4 bias for an M15 bar is the last H4 bar CLOSED
 by that M15 bar's close.  The original merge_asof on bar-open
 times read the forming H4 bar's close/EMA — up to 4h of
 lookahead in every hierarchy cell.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 
 import json
 import math
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from spread_naming import named_row
 
 import pandas as pd
 
 E = "/home/hatch/workspace/gs-mt5-export-20261211"
+SPREAD = 0.24
 
 
 def stat(x):
@@ -136,7 +143,7 @@ def main() -> int:
     m15["atr"] = tr
     m15["dir"] = (m15.close > m15.ema50).astype(int) * 2 - 1
     m15["fwd"] = m15.close.shift(-8) - m15.close
-    m15["r"] = (m15.dir * m15.fwd - 0.24) / m15.atr
+    m15["r"] = (m15.dir * m15.fwd - SPREAD) / m15.atr
     ny = m15.t.dt.tz_convert("America/New_York")
     m15["hh"] = ny.dt.hour + ny.dt.minute / 60
     m15["kz"] = ((m15.hh >= 2) & (m15.hh < 5)) | \
@@ -149,10 +156,11 @@ def main() -> int:
         return 3
     hier = d[d.dir == d.bias]
     out = {
-        "V1_killzone": stat(d[d.kz]), "V1_non_kz": stat(d[~d.kz]),
-        "V2_hier_kz": stat(hier[hier.kz]),
-        "V2_hier_non_kz": stat(hier[~hier.kz]),
-        "V3_hier_asia": stat(hier[hier.asia]),
+        "V1_killzone": named_row(stat(d[d.kz]), SPREAD),
+        "V1_non_kz": named_row(stat(d[~d.kz]), SPREAD),
+        "V2_hier_kz": named_row(stat(hier[hier.kz]), SPREAD),
+        "V2_hier_non_kz": named_row(stat(hier[~hier.kz]), SPREAD),
+        "V3_hier_asia": named_row(stat(hier[hier.asia]), SPREAD),
     }
     print(json.dumps(out, indent=1, allow_nan=False))
     return 0

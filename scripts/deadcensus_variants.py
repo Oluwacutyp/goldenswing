@@ -73,6 +73,7 @@ halves by trade order.  Real MT5 export, same frames as
 hierarchy lane.  Wire rule (hierarchy lane bar): expectancy
 > 0 AND both halves > 0 AND n >= 30.  Thin positive cells are
 watch, never wired, never called dead.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 
@@ -86,7 +87,9 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hierarchy_variants as _hier
 from hierarchy_variants import Frame, simulate_m5, summ
+from spread_naming import named_row
 
 from goldenswing.execution.friction_gate import assess_entry_friction
 from goldenswing.execution.geometry_floor import assess_geometry
@@ -952,7 +955,9 @@ def main():
                     continue
                 res[v].append(r)
                 busy[v] = exit_t
-        out[shape] = {v: summ(res[v]) for v in variants}
+        out[shape] = {v: named_row(summ(res[v]), SPREAD,
+                               _hier.SPREAD)
+                  for v in variants}
         out[shape]["_setups"] = len(rows)
         out[shape]["_funnel"] = funnel
         out[shape]["_producer"] = funnel0.get(shape)
@@ -1005,7 +1010,8 @@ def main():
                 continue
             res[v].append(r)
             busy[v] = exit_t
-    out["fib_ext_on_hier_m1"] = {v: summ(res[v]) for v in arms}
+    out["fib_ext_on_hier_m1"] = {
+        v: named_row(summ(res[v]), SPREAD) for v in arms}
     out["fib_ext_on_hier_m1"]["_setups"] = len(fib_rows)
     out["fib_ext_on_hier_m1"]["_funnel"] = funnel
     print("fib_ext_on_hier_m1", json.dumps(

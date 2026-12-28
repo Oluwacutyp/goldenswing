@@ -18,6 +18,7 @@ ao_zero (Awesome Oscillator 5/34 zero cross), macd_hist_flip
 inside 1/0), pivot_reclaim (prior-day pivot cross), obv_ema
 (OBV cross its EMA20). Stop 1xATR14 beyond entry unless level
 named. Reversal: williams_r, mfi_cross, bb_reversion.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 
@@ -31,7 +32,9 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hierarchy_variants as _hier
 from hierarchy_variants import Frame, simulate_m5, summ
+from spread_naming import named_row
 
 from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.owner_method import bos_events
@@ -370,7 +373,8 @@ def main(argv=None):
                     continue
                 res[v].append(r)
                 busy[v] = exit_t
-        out[shape] = {v: summ(res[v]) for v in variants}
+        out[shape] = {v: named_row(summ(res[v]), _hier.SPREAD)
+                  for v in variants}
         out[shape]["_setups"] = len(rows)
         print(shape, json.dumps(out[shape], allow_nan=False), flush=True)
     if not sum(v.get("_setups", 0) for v in out.values()

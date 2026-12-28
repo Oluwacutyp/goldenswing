@@ -12,6 +12,7 @@ Intrabar stop-first. Policies:
  G ladder_timestop: B + exit at 12 H1 bars (48 M15) if open
  H ladder_earlytp: 50%@0.75R+BE, 30%@1.5R, 20%@2R (late plan)
 Wire rule: variant beats B both halves, n>=100.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
 """
 import argparse
 import contextlib as _contextlib
@@ -22,6 +23,9 @@ import math
 import re as _re
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from spread_naming import named_row
 
 for _stream in (sys.stdout, sys.stderr):
     # No goldenswing import here, so no package console guard
@@ -344,7 +348,9 @@ def main(argv=None) -> int:
         print("INCONCLUSIVE: no breakout entries — report not "
               "overwritten")
         return 3
-    res = {p: _summarize(simulate(p, entries, H, L, C, atr))
+    res = {p: named_row(
+               _summarize(simulate(p, entries, H, L, C, atr)),
+               SPREAD)
            for p in POLICIES}
     print(json.dumps(res, indent=1, allow_nan=False))
     _refusal = _out_refusal(dest_file)

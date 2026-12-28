@@ -35,6 +35,7 @@ exp >= solo exp (hierarchy must not hurt the shape it wraps).
 Only hier / hier_m1 / hier_ha_both / hier_ha_bias /
 hier_ha_trig are wireable shapes (live pipeline kinds);
 solo/bias_only/trig_only/hier_pd are controls.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 
@@ -48,7 +49,9 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+import hierarchy_variants as _hier
 from hierarchy_variants import VARIANTS, Frame, simulate_m5, summ
+from spread_naming import named_row
 
 from goldenswing.execution.friction_gate import assess_entry_friction
 from goldenswing.execution.geometry_floor import assess_geometry
@@ -337,7 +340,9 @@ def main():
                     continue
                 res[v].append(r)
                 busy[v] = exit_t
-        out[shape] = {v: summ(res[v]) for v in VARIANTS}
+        out[shape] = {v: named_row(summ(res[v]), SPREAD,
+                               _hier.SPREAD)
+                  for v in VARIANTS}
         out[shape]["_setups"] = len(rows)
     if not sum(v.get("_setups", 0) for v in out.values()
                if isinstance(v, dict)):
