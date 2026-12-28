@@ -77,10 +77,54 @@ def publish_context_maps(out_path, all_maps) -> dict:
         _rec, where="context-recover")
     prior = out_path.read_bytes() \
         if out_path.is_file() else None
+    # Anchor trace companion: exact map schema carries no
+    # trace, so pre/post sealed records bind the map sha
+    # in <name>.anchor.json, same journal transaction
+    # (trace last = commit marker), post in a second
+    # journaled publish like gate/vertical.
+    _trace_path = out_path.with_name(
+        out_path.name + ".anchor.json")
+    _trace_refusal = _out_refusal(_trace_path)
+    if _trace_refusal is not None:
+        raise ValueError(_trace_refusal)
+    prior_trace = _trace_path.read_bytes() \
+        if _trace_path.is_file() else None
+    _pre = _journal.anchor_status(out_path.parent)
+    if _pre.get("blocked"):
+        raise ValueError(
+            "context map anchor blocked after "
+            f"recovery: {_pre['blocked']}")
+    _journal.surface_anchor(
+        _pre.get("anchor_mode"), where="context-pre")
+    _snap = _journal.anchor_key_snapshot()
+    _map_sha = _journal._sha(text.encode("utf-8"))
+    _cbind = _journal.anchor_bind(
+        "context-map", out_path.name, _map_sha,
+        _journal.dir_bind_token(out_path.parent))
+    try:
+        _trace = {
+            "schema": "context-anchor-trace/1",
+            "map_name": out_path.name,
+            "map_sha256": _map_sha,
+            "publish_anchor_pre":
+                _journal.seal_anchor_record({
+                    "anchor_mode":
+                        _pre.get("anchor_mode"),
+                    "alarms": _pre.get("alarms"),
+                    "blocked": _pre.get("blocked")},
+                    "context-pre", _cbind,
+                    key=_snap)}
+    except _journal.PublishRefused as exc:
+        raise ValueError(
+            f"context anchor pre seal refused: {exc}"
+        ) from exc
     try:
         _txid = _journal.publish_files(
             out_path.parent,
-            [(out_path.name, text.encode("utf-8"))])
+            [(out_path.name, text.encode("utf-8")),
+             (_trace_path.name, (json.dumps(
+                 _trace, indent=2, sort_keys=True,
+                 allow_nan=False) + "\n").encode())])
     except _journal.PublishRefused as exc:
         raise ValueError(
             f"context map publish refused: {exc}") from exc
@@ -88,17 +132,46 @@ def publish_context_maps(out_path, all_maps) -> dict:
         getattr(_txid, "anchor_mode", None),
         where="context-publish")
     try:
+        _trace["publish_anchor_post"] = \
+            _journal.seal_anchor_record({
+                "recover_anchor_mode":
+                    _rec.get("anchor_mode"),
+                "publish_anchor_mode": getattr(
+                    _txid, "anchor_mode", None),
+                "alarms": sorted(set(
+                    _rec_alarms + _alarms))},
+                "context-post", _journal.anchor_bind(
+                    "context-post-bind", _cbind,
+                    _trace["publish_anchor_pre"]),
+                key=_snap)
+        _ptxid = _journal.publish_files(
+            out_path.parent,
+            [(_trace_path.name, (json.dumps(
+                _trace, indent=2, sort_keys=True,
+                allow_nan=False) + "\n").encode())])
+    except _journal.PublishRefused as exc:
+        raise ValueError(
+            "context map published but anchor post-bind "
+            f"refused: {exc}") from exc
+    _journal.surface_anchor(
+        getattr(_ptxid, "anchor_mode", None),
+        where="context-postbind")
+    try:
         load_context_maps(out_path)
     except (ValueError, OSError) as exc:
         # Restore the prior map: a failed re-read must
         # not leave the bad publish in place.
         if prior is None:
             out_path.unlink(missing_ok=True)
+            _trace_path.unlink(missing_ok=True)
         else:
+            _restore = [(out_path.name, prior)]
+            if prior_trace is not None:
+                _restore.append(
+                    (_trace_path.name, prior_trace))
             try:
                 _rtxid = _journal.publish_files(
-                    out_path.parent,
-                    [(out_path.name, prior)])
+                    out_path.parent, _restore)
             except _journal.PublishRefused as rexc:
                 raise ValueError(
                     f"context map re-read refused: {exc}; "
@@ -433,61 +506,186 @@ def _validate_context_maps(all_maps) -> None:
 
 
 def load_context_maps(path) -> dict:
-    """Read + validate a published context-map document.
-    Missing/aliased/legacy/junk refuses by name."""
-    if type(path) is not str and not isinstance(path, Path):
-        raise ValueError(
-            f"context map path junk: {type(path).__name__}")
-    path = Path(path)
-    _blocked = _journal.journal_blocks(
-        path.parent, names=[path.name],
-        allow_rollback=False, allow_unbound=False) \
-        if path.parent.is_dir() else None
-    if _blocked is not None:
-        raise ValueError(f"context map {_blocked}")
-    _status = _journal.anchor_status(
-        path.parent, allow_rollback=False,
-        allow_unbound=False) \
-        if path.parent.is_dir() else None
-    if _status is not None:
-        if _status.get("blocked"):
+    with _journal.reader_lock(
+            path.parent if isinstance(path, (str, Path))
+            else '.') as _held:
+        if not _held:
             raise ValueError(
-                "context map anchor blocked: "
-                + str(_status["blocked"]))
-        _journal.surface_anchor(
-            _status.get("anchor_mode"),
-            where="context-read")
-    refusal = _out_refusal(path)
-    if refusal is not None or not path.is_file():
-        raise ValueError(
-            f"context map missing or aliased: {path} "
-            "(legacy unstamped maps are stale; re-run, "
-            "never relabel)")
-
-    def _no_dupes(pairs):
-        doc = {}
-        for k, v in pairs:
-            if k in doc:
+                "context map reader lock unavailable "
+                "(live publisher or unreadable dir); "
+                "refusing unlocked read")
+        """Read + validate a published context-map document.
+        Missing/aliased/legacy/junk refuses by name."""
+        if type(path) is not str and not isinstance(path, Path):
+            raise ValueError(
+                f"context map path junk: {type(path).__name__}")
+        path = Path(path)
+        _blocked = _journal.journal_blocks(
+            path.parent, names=[path.name],
+            allow_rollback=False, allow_unbound=False) \
+            if path.parent.is_dir() else None
+        if _blocked is not None:
+            raise ValueError(f"context map {_blocked}")
+        _status = _journal.anchor_status(
+            path.parent, allow_rollback=False,
+            allow_unbound=False) \
+            if path.parent.is_dir() else None
+        if _status is not None:
+            if _status.get("blocked"):
                 raise ValueError(
-                    f"duplicate JSON key {k!r}")
-            doc[k] = v
+                    "context map anchor blocked: "
+                    + str(_status["blocked"]))
+            _journal.surface_anchor(
+                _status.get("anchor_mode"),
+                where="context-read")
+        refusal = _out_refusal(path)
+        if refusal is not None or not path.is_file():
+            raise ValueError(
+                f"context map missing or aliased: {path} "
+                "(legacy unstamped maps are stale; re-run, "
+                "never relabel)")
+
+        def _no_dupes(pairs):
+            doc = {}
+            for k, v in pairs:
+                if k in doc:
+                    raise ValueError(
+                        f"duplicate JSON key {k!r}")
+                doc[k] = v
+            return doc
+
+        def _no_constant(name):
+            raise ValueError(
+                f"non-finite JSON constant {name}")
+
+        try:
+            doc = json.loads(
+                path.read_bytes().decode("utf-8"),
+                object_pairs_hook=_no_dupes,
+                parse_constant=_no_constant)
+        except RecursionError as exc:
+            raise ValueError(
+                "context map nested too deep") from exc
+        _validate_context_maps(doc)
+        _trace_path = path.with_name(
+            path.name + ".anchor.json")
+        _snap = _journal.anchor_key_snapshot()
+        if not _trace_path.is_file():
+            if _journal.key_available(_snap):
+                raise ValueError(
+                    "context anchor trace missing "
+                    "while a key is available "
+                    "(deletion downgrade); refusing "
+                    "-- republish")
+            _journal.surface_auth_alarms(
+                ["anchor_trace_missing_legacy"],
+                where="context-read")
+            return doc
+        if _out_refusal(_trace_path) is not None:
+            raise ValueError(
+                f"context anchor trace aliased: "
+                f"{_trace_path}")
+        try:
+            _trace = json.loads(
+                _trace_path.read_bytes().decode("utf-8"),
+                object_pairs_hook=_no_dupes,
+                parse_constant=_no_constant)
+        except (ValueError, UnicodeDecodeError,
+                RecursionError) as exc:
+            raise ValueError(
+                f"context anchor trace unreadable: {exc}"
+            ) from exc
+        _map_sha = _journal._sha(path.read_bytes())
+        if type(_trace) is not dict or \
+                set(_trace) not in (
+                    {"schema", "map_name", "map_sha256",
+                     "publish_anchor_pre"},
+                    {"schema", "map_name", "map_sha256",
+                     "publish_anchor_pre",
+                     "publish_anchor_post"}) or \
+                _trace.get("schema") != \
+                "context-anchor-trace/1" or \
+                _trace.get("map_name") != path.name or \
+                _trace.get("map_sha256") != _map_sha:
+            raise ValueError(
+                "context anchor trace junk/map mismatch: "
+                "refusing")
+        _cbind = _journal.anchor_bind(
+            "context-map", path.name, _map_sha,
+            _journal.dir_bind_token(path.parent))
+        _pre = _trace["publish_anchor_pre"]
+        if type(_pre) is not dict or \
+                set(_pre) not in (
+                    {"anchor_mode", "alarms", "blocked"},
+                    {"anchor_mode", "alarms", "blocked",
+                     "anchor_auth"}) or \
+                _pre.get("blocked") is not None or \
+                type(_pre.get("alarms")) is not list or \
+                not all(type(a) is str
+                        for a in _pre["alarms"]) or \
+                type(_pre.get("anchor_mode")) \
+                not in (str, type(None)) or \
+                _pre.get("alarms") != \
+                _journal.anchor_alarms(
+                    _pre.get("anchor_mode")):
+            raise ValueError(
+                "context anchor trace pre junk: refusing")
+        _journal.surface_anchor(
+            _pre.get("anchor_mode"),
+            where="context-trace-pre")
+        _post = _trace.get("publish_anchor_post")
+        if _post is None and _journal.key_available(
+                _snap):
+            raise ValueError(
+                "context anchor trace post missing "
+                "while a key is available (incomplete "
+                "publish); refusing -- republish")
+        if _post is None:
+            _journal.surface_auth_alarms(
+                ["anchor_post_missing"],
+                where="context-trace-post")
+        elif type(_post) is not dict or \
+                set(_post) not in (
+                    {"recover_anchor_mode",
+                     "publish_anchor_mode", "alarms"},
+                    {"recover_anchor_mode",
+                     "publish_anchor_mode", "alarms",
+                     "anchor_auth"}) or \
+                type(_post.get("alarms")) is not list or \
+                not all(type(a) is str
+                        for a in _post["alarms"]) or \
+                type(_post.get("recover_anchor_mode")) \
+                not in (str, type(None)) or \
+                type(_post.get("publish_anchor_mode")) \
+                not in (str, type(None)) or \
+                not (set(_journal.anchor_alarms(
+                    _post.get("recover_anchor_mode"))) |
+                    set(_journal.anchor_alarms(
+                        _post.get("publish_anchor_mode")))) \
+                <= set(_post["alarms"]):
+            raise ValueError(
+                "context anchor trace post junk: refusing")
+        else:
+            _journal.surface_anchor(
+                _post.get("publish_anchor_mode"),
+                where="context-trace-post")
+        for _label, _rec_doc, _bind in (
+                ("pre", _pre, _cbind),
+                ("post", _post, _journal.anchor_bind(
+                    "context-post-bind", _cbind, _pre))):
+            if _rec_doc is None:
+                continue
+            try:
+                _aa = _journal.verify_anchor_record(
+                    _rec_doc, f"context-{_label}", _bind,
+                key=_snap)
+            except _journal.PublishRefused as exc:
+                raise ValueError(
+                    f"context anchor trace {_label} auth "
+                    f"refused: {exc}") from exc
+            _journal.surface_auth_alarms(
+                _aa, where=f"context-trace-{_label}")
         return doc
-
-    def _no_constant(name):
-        raise ValueError(
-            f"non-finite JSON constant {name}")
-
-    try:
-        doc = json.loads(
-            path.read_bytes().decode("utf-8"),
-            object_pairs_hook=_no_dupes,
-            parse_constant=_no_constant)
-    except RecursionError as exc:
-        raise ValueError(
-            "context map nested too deep") from exc
-    _validate_context_maps(doc)
-    return doc
-
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(

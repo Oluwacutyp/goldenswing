@@ -205,6 +205,7 @@ path name itself, not on file placement.
 """
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import hmac
@@ -243,6 +244,7 @@ _AUTH_DOMAIN = b"gs-publish-journal/2\x00"
 _DIR_DOMAIN = b"gs-publish-journal-dir/1\x00"
 _STATE_DOMAIN = b"gs-publish-journal-state/1\x00"
 _ANCHOR_DOMAIN = b"gs-publish-journal-anchor/1\x00"
+_SIDECAR_DOMAIN = b"gs-publish-anchor-record/1\x00"
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]*")
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
 _TXID_RE = re.compile(r"[0-9a-f]{16}")
@@ -2097,6 +2099,246 @@ def anchor_status(directory, key=None,
     return {"anchor_mode": mode,
             "alarms": anchor_alarms(mode),
             "blocked": None}
+
+# --- sidecar anchor-record authentication ---
+# Pre/post records bound into gate/vertical sidecars (and
+# the context trace) were unauthenticated naming: a sidecar
+# writer could forge a plausible anchored mode. Sealing
+# MACs the record (minus its auth field) under the journal
+# key, domain-separated, bound to kind + artifact hash so
+# a record cannot transplant across artifacts/kinds. With
+# no key the record is named unauthenticated_no_key --
+# alarm, never dressed. Legacy records (no auth field)
+# alarm anchor_auth_missing; while a key IS available an
+# unauthenticated/legacy record is a downgrade and refuses,
+# mirroring journal auth. MAC proves key-holder authorship
+# of the naming, not that the mode was true at publish.
+def anchor_bind(*parts) -> str:
+    """Hash binding an anchor record to its artifact."""
+    try:
+        canon = json.dumps(list(parts), sort_keys=True,
+                           separators=(",", ":"),
+                           allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise PublishRefused(
+            f"anchor bind junk parts: {exc}") from exc
+    return hashlib.sha256(
+        _SIDECAR_DOMAIN + canon).hexdigest()
+
+
+def _record_canon(record: dict) -> bytes:
+    body = {k: v for k, v in record.items()
+            if k != "anchor_auth"}
+    try:
+        return json.dumps(body, sort_keys=True,
+                          separators=(",", ":"),
+                          allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise PublishRefused(
+            f"anchor record junk canon: {exc}") from exc
+
+
+def key_available(key=None) -> bool:
+    """True when a journal key is available (junk key
+    refuses via _journal_key, never silently False)."""
+    return _journal_key(key)[0] is not None
+
+
+def anchor_key_snapshot():
+    """Raw key material snapshot for one publish/validate
+    operation, so env rotation/removal between phases
+    cannot produce a mixed pre/post artifact. Returns
+    raw str/bytes or None; pass as key= to seal/verify.
+    Weak identity fallback snapshots as None, matching
+    _journal_key; weak dedicated key refuses there."""
+    if JOURNAL_KEY_ENV in os.environ:
+        return os.environ[JOURNAL_KEY_ENV]
+    ident = os.environ.get(_IDENTITY_KEY_ENV)
+    if ident and len(ident.encode(
+            "utf-8", "surrogatepass")) >= 32:
+        return ident
+    return None
+
+
+def dir_bind_token(directory) -> str:
+    """Directory identity hash for sidecar binds: a
+    sealed pair copied to another/recreated directory
+    fails MAC there. Path itself never stored."""
+    return _dir_binding(Path(directory))
+
+
+def seal_anchor_record(record, kind, bind, key=None):
+    """Copy of record + anchor_auth (MAC or named
+    unauthenticated_no_key). Junk record/kind/bind
+    refuses; key junk refuses via _journal_key."""
+    if type(record) is not dict or \
+            type(kind) is not str or not re.fullmatch(
+            r"[a-z0-9][a-z0-9-]*", kind or "") or \
+            type(bind) is not str or \
+            not _SHA_RE.fullmatch(bind):
+        raise PublishRefused(
+            "anchor record seal junk record/kind/bind; "
+            "refusing")
+    if "anchor_auth" in record:
+        raise PublishRefused(
+            "anchor record already carries anchor_auth; "
+            "refusing to reseal")
+    derived, _src = _journal_key(key)
+    out = dict(record)
+    if derived is None:
+        out["anchor_auth"] = {
+            "auth": "unauthenticated_no_key"}
+        return out
+    mac = hmac.new(
+        derived,
+        _SIDECAR_DOMAIN + kind.encode("utf-8") + b"\x00"
+        + bind.encode("ascii") + b"\x00"
+        + _record_canon(record),
+        hashlib.sha256).hexdigest()
+    out["anchor_auth"] = {
+        "auth": "hmac-sha256",
+        "key_id": _key_id(derived), "mac": mac}
+    return out
+
+
+def verify_anchor_record(record, kind, bind, key=None):
+    """Alarm list for a sealed/legacy anchor record.
+    Authenticated+valid -> []. Unauthenticated/legacy
+    with no key -> named alarm. Forgery, transplant,
+    downgrade (unauthenticated/legacy while key
+    available), authenticated without key, junk auth
+    -> PublishRefused."""
+    if type(record) is not dict or \
+            type(kind) is not str or not re.fullmatch(
+            r"[a-z0-9][a-z0-9-]*", kind or "") or \
+            type(bind) is not str or \
+            not _SHA_RE.fullmatch(bind):
+        raise PublishRefused(
+            "anchor record verify junk record/kind/bind; "
+            "refusing")
+    derived, _src = _journal_key(key)
+    if "anchor_auth" not in record:
+        auth = None
+    else:
+        auth = record["anchor_auth"]
+        if auth is None:
+            raise PublishRefused(
+                "anchor record anchor_auth null junk; "
+                "refusing")
+    if auth is None:
+        if derived is not None:
+            raise PublishRefused(
+                "anchor record legacy unauthenticated "
+                "while a key is available (downgrade); "
+                "refusing -- republish to seal")
+        return ["anchor_auth_missing"]
+    if type(auth) is not dict:
+        raise PublishRefused(
+            "anchor record anchor_auth junk; refusing")
+    if auth == {"auth": "unauthenticated_no_key"}:
+        if derived is not None:
+            raise PublishRefused(
+                "anchor record unauthenticated_no_key "
+                "while a key is available (downgrade); "
+                "refusing -- republish to seal")
+        return ["anchor_unauthenticated_no_key"]
+    if set(auth) != {"auth", "key_id", "mac"} or \
+            auth.get("auth") != "hmac-sha256" or \
+            type(auth.get("key_id")) is not str or \
+            type(auth.get("mac")) is not str or \
+            not _SHA_RE.fullmatch(auth["mac"]):
+        raise PublishRefused(
+            "anchor record anchor_auth junk; refusing")
+    if derived is None:
+        raise PublishRefused(
+            "anchor record authenticated but no key "
+            "available; refusing (never dressed)")
+    if auth["key_id"] != _key_id(derived):
+        raise PublishRefused(
+            "anchor record key_id mismatch (foreign "
+            "record or wrong key); refusing")
+    want = hmac.new(
+        derived,
+        _SIDECAR_DOMAIN + kind.encode("utf-8") + b"\x00"
+        + bind.encode("ascii") + b"\x00"
+        + _record_canon(record),
+        hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want, auth["mac"]):
+        raise PublishRefused(
+            "anchor record MAC mismatch (forged or "
+            "transplanted naming); refusing")
+    return []
+
+
+def surface_auth_alarms(alarms, where="sidecar",
+                        stream=None):
+    """ANCHOR-ALARM lines for auth alarms; non-raising."""
+    if type(alarms) is str:
+        alarms = [alarms]
+    alarms = list(alarms or [])
+    out = stream if stream is not None else sys.stderr
+    for token in alarms:
+        try:
+            print(f"ANCHOR-ALARM {where}: {token}; "
+                  "anchor naming not authenticated",
+                  file=out)
+        except OSError:
+            pass
+    return alarms
+
+
+@contextlib.contextmanager
+def reader_lock(directory):
+    """Shared locks held across a reader's status check +
+    artifact read: directory fd AND legacy lock file
+    (created if absent, never unlinked -- the same price
+    publishers pay, so an old-version publisher holding
+    only the legacy lock is excluded too). Non-blocking:
+    a live publisher yields False (caller refuses naming
+    it) instead of deadlocking, including same-process.
+    O_NOFOLLOW + identity re-check; any open/flock
+    failure yields False, never silently unlocked.
+    Creates only the legacy lock file."""
+    fds = []
+    ok = True
+    try:
+        fd = os.open(str(directory),
+                     os.O_RDONLY
+                     | getattr(os, "O_DIRECTORY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        fds.append(fd)
+        held = os.fstat(fd)
+        info = os.stat(str(directory))
+        if held.st_ino != info.st_ino:
+            ok = False
+        else:
+            fcntl.flock(fd, fcntl.LOCK_SH
+                        | fcntl.LOCK_NB)
+            legacy = Path(directory) / LOCK_NAME
+            lfd = os.open(
+                str(legacy),
+                os.O_RDWR | os.O_CREAT
+                | getattr(os, "O_NOFOLLOW", 0), 0o644)
+            fds.append(lfd)
+            if not _regular(legacy):
+                ok = False
+            else:
+                fcntl.flock(lfd, fcntl.LOCK_SH
+                            | fcntl.LOCK_NB)
+    except OSError:
+        ok = False
+    try:
+        yield ok
+    finally:
+        for fd in reversed(fds):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 def _acquire_lock(directory: Path):
     """Hold BOTH locks: flock on the directory fd and

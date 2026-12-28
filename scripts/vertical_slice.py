@@ -257,6 +257,18 @@ def _stamp_bundle(out_dir) -> str | None:
         if raw is None:
             raw = (out_dir / name).read_bytes()
         manifest[name] = _hashlib.sha256(raw).hexdigest()
+    _snap = _journal.anchor_key_snapshot()
+    _mbind = _journal.anchor_bind(
+        "vertical-manifest", manifest,
+        _journal.dir_bind_token(out_dir))
+    try:
+        _pre_rec = _journal.seal_anchor_record({
+            "anchor_mode": _pre.get("anchor_mode"),
+            "alarms": _pre.get("alarms"),
+            "blocked": _pre.get("blocked")},
+            "vertical-pre", _mbind, key=_snap)
+    except _journal.PublishRefused as exc:
+        return f"bundle anchor pre seal refused: {exc}"
     writes.append((sidecar, _json.dumps(
         {"schema": "vertical-bundle-basis/1",
          "row_basis": _reg_basis.registry_fields(
@@ -270,10 +282,7 @@ def _stamp_bundle(out_dir) -> str | None:
          "bundle_json_scope": (
              "geometry/thesis only, no outcome "
              "rows; unstamped by design"),
-         "publish_anchor_pre": {
-             "anchor_mode": _pre.get("anchor_mode"),
-             "alarms": _pre.get("alarms"),
-             "blocked": _pre.get("blocked")},
+         "publish_anchor_pre": _pre_rec,
          "manifest_sha256": manifest},
         indent=2, sort_keys=True, allow_nan=False) + "\n"))
 
@@ -298,13 +307,18 @@ def _stamp_bundle(out_dir) -> str | None:
         _side = _json.loads(
             (out_dir / "row_basis.json").read_text(
                 encoding="utf-8"))
-        _side["publish_anchor_post"] = {
-            "recover_anchor_mode":
-                _rec.get("anchor_mode"),
-            "publish_anchor_mode": getattr(
-                _txid, "anchor_mode", None),
-            "alarms": sorted(set(
-                _rec_alarms + _pub_alarms))}
+        _side["publish_anchor_post"] = \
+            _journal.seal_anchor_record({
+                "recover_anchor_mode":
+                    _rec.get("anchor_mode"),
+                "publish_anchor_mode": getattr(
+                    _txid, "anchor_mode", None),
+                "alarms": sorted(set(
+                    _rec_alarms + _pub_alarms))},
+                "vertical-post", _journal.anchor_bind(
+                    "vertical-post-bind", _mbind,
+                    _side.get("publish_anchor_pre")),
+                key=_snap)
         _post_txid = _journal.publish_files(
             out_dir, [("row_basis.json", _json.dumps(
                 _side, indent=2, sort_keys=True,
@@ -320,181 +334,254 @@ def _stamp_bundle(out_dir) -> str | None:
     return None
 
 def _validate_stamped_bundle(out_dir) -> str | None:
-    """Read-only revalidation: strict parse (dup/NaN
-    refuse), exact sidecar schema, manifest sha256 over
-    EVERY bundle file recomputed (cross-run mixes
-    refuse), outcomes coherent + idempotent, every
-    manifest page carries the basis line, chart/bundle
-    scope named. Returns refusal or None; writes
-    nothing."""
-    import hashlib as _hashlib
-    import json as _json
-    import re as _re
-    line = _reg_basis.basis_line(
-        "vertical_slice.py", label="bundle_outcomes")
-    if out_dir.is_symlink() or not out_dir.is_dir():
-        return f"stamped bundle dir aliased: {out_dir}"
-    _blocked = _journal.journal_blocks(
-        out_dir, allow_rollback=False,
-        allow_unbound=False)
-    if _blocked is not None:
-        return f"stamped bundle {_blocked}"
-    _status = _journal.anchor_status(
-        out_dir, allow_rollback=False,
-        allow_unbound=False)
-    if _status.get("blocked"):
-        return ("stamped bundle anchor blocked: "
-                + str(_status["blocked"]))
-    _journal.surface_anchor(
-        _status.get("anchor_mode"), where="bundle-read")
-
-    def _no_dupes(pairs):
-        doc = {}
-        for k, v in pairs:
-            if k in doc:
-                raise ValueError(
-                    f"duplicate JSON key {k!r}")
-            doc[k] = v
-        return doc
-
-    def _no_constant(name):
-        raise ValueError(
-            f"non-finite JSON constant {name}")
-
-    def _load(name):
-        return _json.loads(
-            (out_dir / name).read_bytes().decode("utf-8"),
-            object_pairs_hook=_no_dupes,
-            parse_constant=_no_constant)
-
-    try:
-        doc = _load("run_record.json")
-        sidecar = _load("row_basis.json")
-    except (OSError, ValueError) as exc:
-        return f"stamped bundle unreadable: {exc}"
-    if type(doc) is not dict or type(sidecar) is not dict:
-        return "stamped bundle doc/sidecar not plain dicts"
-    if set(sidecar) != {
-            "schema", "row_basis", "basis_line",
-            "chart_pages_row_basis_applies",
-            "chart_pages_scope",
-            "bundle_json_row_basis_applies",
-            "bundle_json_scope", "manifest_sha256",
-            "publish_anchor_pre",
-            "publish_anchor_post"} and \
-            set(sidecar) != {
-            "schema", "row_basis", "basis_line",
-            "chart_pages_row_basis_applies",
-            "chart_pages_scope",
-            "bundle_json_row_basis_applies",
-            "bundle_json_scope", "manifest_sha256"} or \
-            sidecar.get("schema") != \
-            "vertical-bundle-basis/1" or \
-            sidecar.get("basis_line") != line:
-        return "stamped bundle sidecar schema junk"
-    _pre = sidecar.get("publish_anchor_pre")
-    if _pre is None:
+    with _journal.reader_lock(out_dir) as _held:
+        if not _held:
+            return ("stamped bundle reader lock "
+                    "unavailable (live publisher or "
+                    "unreadable dir); refusing "
+                    "unlocked read")
+        """Read-only revalidation: strict parse (dup/NaN
+        refuse), exact sidecar schema, manifest sha256 over
+        EVERY bundle file recomputed (cross-run mixes
+        refuse), outcomes coherent + idempotent, every
+        manifest page carries the basis line, chart/bundle
+        scope named. Returns refusal or None; writes
+        nothing."""
+        import hashlib as _hashlib
+        import json as _json
+        import re as _re
+        line = _reg_basis.basis_line(
+            "vertical_slice.py", label="bundle_outcomes")
+        if out_dir.is_symlink() or not out_dir.is_dir():
+            return f"stamped bundle dir aliased: {out_dir}"
+        _blocked = _journal.journal_blocks(
+            out_dir, allow_rollback=False,
+            allow_unbound=False)
+        if _blocked is not None:
+            return f"stamped bundle {_blocked}"
+        _status = _journal.anchor_status(
+            out_dir, allow_rollback=False,
+            allow_unbound=False)
+        if _status.get("blocked"):
+            return ("stamped bundle anchor blocked: "
+                    + str(_status["blocked"]))
         _journal.surface_anchor(
-            None, where="bundle-sidecar-pre-legacy")
-    elif type(_pre) is not dict or set(_pre) != {
-            "anchor_mode", "alarms", "blocked"} or \
-            _pre.get("blocked") is not None or \
-            _pre.get("alarms") != _journal.anchor_alarms(
-                _pre.get("anchor_mode")):
-        return "stamped bundle publish_anchor_pre junk"
-    else:
-        _journal.surface_anchor(
-            _pre.get("anchor_mode"),
-            where="bundle-sidecar-pre")
-    _post = sidecar.get("publish_anchor_post")
-    if _post is None:
-        _journal.surface_anchor(
-            None, where="bundle-sidecar-post-legacy")
-    elif type(_post) is not dict or set(_post) != {
-            "recover_anchor_mode",
-            "publish_anchor_mode", "alarms"} or \
-            type(_post.get("alarms")) is not list or \
-            not (set(_journal.anchor_alarms(
-                _post.get("recover_anchor_mode"))) |
-                set(_journal.anchor_alarms(
-                    _post.get("publish_anchor_mode")))) \
-            <= set(_post["alarms"]):
-        return "stamped bundle publish_anchor_post junk"
-    else:
-        _journal.surface_anchor(
-            _post.get("publish_anchor_mode"),
-            where="bundle-sidecar-post")
-    fields = _reg_basis.registry_fields("vertical_slice.py")
-    if doc.get("row_basis") != fields or \
-            sidecar.get("row_basis") != fields:
-        return ("stamped bundle row_basis does not match "
-                "the registered basis: refusing")
-    if sidecar.get("chart_pages_row_basis_applies") \
-            is not False or sidecar.get(
-                "bundle_json_row_basis_applies") is not False:
-        return ("stamped bundle sidecar does not name "
-                "the chart/bundle-json non-row scope")
-    manifest = sidecar.get("manifest_sha256")
-    if type(manifest) is not dict or not manifest or \
-            "run_record.json" not in manifest or \
-            "bundle.json" not in manifest or \
-            "bundle.html" not in manifest:
-        return "stamped bundle manifest junk"
-    for name, sha in manifest.items():
-        if type(name) is not str or not _re.fullmatch(
-                r"[A-Za-z0-9_]+\.(?:json|html)", name) \
-                or type(sha) is not str or not _re.fullmatch(
-                    r"[0-9a-f]{64}", sha):
-            return f"stamped bundle manifest entry junk: {name!r}"
-        path = out_dir / name
-        if path.is_symlink() or not path.is_file() or \
-                path.stat().st_nlink != 1:
-            return f"stamped bundle file aliased: {name}"
-        if _hashlib.sha256(
-                path.read_bytes()).hexdigest() != sha:
-            return (f"stamped bundle manifest sha "
-                    f"mismatch: {name} (cross-run mix "
-                    "or half-stamped; refusing)")
-        if name.endswith(".html") and \
-                not name.startswith("chart_"):
-            if line not in path.read_text(
-                    encoding="utf-8", errors="replace"):
-                return (f"stamped bundle {name} lacks "
-                        "basis line")
-    setups = doc.get("setups")
-    if setups is not None and type(setups) is not list:
-        return "stamped bundle setups junk"
+            _status.get("anchor_mode"), where="bundle-read")
 
-    def _outcome_refusal(o):
-        if type(o) is not dict:
-            return "stamped outcome junk"
-        r = o.get("r_net")
-        if r is not None and (type(r) not in (int, float)
-                              or r != r
-                              or abs(r) == float("inf")):
-            return "stamped outcome r_net junk"
-        if _reg_basis.stamp_registry_row(
-                "vertical_slice.py", o) != o:
-            return "stamped outcome not idempotent"
-        return None
+        def _no_dupes(pairs):
+            doc = {}
+            for k, v in pairs:
+                if k in doc:
+                    raise ValueError(
+                        f"duplicate JSON key {k!r}")
+                doc[k] = v
+            return doc
 
-    try:
-        outcome = doc.get("simulated_outcome")
-        if outcome is not None:
-            refusal = _outcome_refusal(outcome)
-            if refusal:
-                return refusal
-        for rec in setups or []:
-            if type(rec) is not dict:
-                return "stamped bundle setup junk"
-            if rec.get("outcome") is not None:
-                refusal = _outcome_refusal(rec["outcome"])
+        def _no_constant(name):
+            raise ValueError(
+                f"non-finite JSON constant {name}")
+
+        def _load(name):
+            return _json.loads(
+                (out_dir / name).read_bytes().decode("utf-8"),
+                object_pairs_hook=_no_dupes,
+                parse_constant=_no_constant)
+
+        try:
+            doc = _load("run_record.json")
+            sidecar = _load("row_basis.json")
+        except (OSError, ValueError) as exc:
+            return f"stamped bundle unreadable: {exc}"
+        if type(doc) is not dict or type(sidecar) is not dict:
+            return "stamped bundle doc/sidecar not plain dicts"
+        if set(sidecar) != {
+                "schema", "row_basis", "basis_line",
+                "chart_pages_row_basis_applies",
+                "chart_pages_scope",
+                "bundle_json_row_basis_applies",
+                "bundle_json_scope", "manifest_sha256",
+                "publish_anchor_pre",
+                "publish_anchor_post"} and \
+                set(sidecar) != {
+                "schema", "row_basis", "basis_line",
+                "chart_pages_row_basis_applies",
+                "chart_pages_scope",
+                "bundle_json_row_basis_applies",
+                "bundle_json_scope", "manifest_sha256"} or \
+                sidecar.get("schema") != \
+                "vertical-bundle-basis/1" or \
+                sidecar.get("basis_line") != line:
+            return "stamped bundle sidecar schema junk"
+        _snap = _journal.anchor_key_snapshot()
+        if _journal.key_available(_snap) and (
+                sidecar.get("publish_anchor_pre")
+                is None or
+                sidecar.get("publish_anchor_post")
+                is None):
+            return ("stamped bundle anchor record "
+                    "missing while a key is available "
+                    "(deletion downgrade); refusing")
+        _pre = sidecar.get("publish_anchor_pre")
+        if _pre is None:
+            _journal.surface_anchor(
+                None, where="bundle-sidecar-pre-legacy")
+        elif type(_pre) is not dict or set(_pre) not in (
+                {"anchor_mode", "alarms", "blocked"},
+                {"anchor_mode", "alarms", "blocked",
+                 "anchor_auth"}) or \
+                _pre.get("blocked") is not None or \
+                type(_pre.get("alarms")) is not list or \
+                not all(type(a) is str
+                        for a in _pre["alarms"]) or \
+                type(_pre.get("anchor_mode")) \
+                not in (str, type(None)) or \
+                _pre.get("alarms") != _journal.anchor_alarms(
+                    _pre.get("anchor_mode")):
+            return "stamped bundle publish_anchor_pre junk"
+        else:
+            _journal.surface_anchor(
+                _pre.get("anchor_mode"),
+                where="bundle-sidecar-pre")
+        _post = sidecar.get("publish_anchor_post")
+        if _post is None:
+            _journal.surface_anchor(
+                None, where="bundle-sidecar-post-legacy")
+        elif type(_post) is not dict or set(_post) not in (
+                {"recover_anchor_mode",
+                 "publish_anchor_mode", "alarms"},
+                {"recover_anchor_mode",
+                 "publish_anchor_mode", "alarms",
+                 "anchor_auth"}) or \
+                type(_post.get("alarms")) is not list or \
+                not all(type(a) is str
+                        for a in _post["alarms"]) or \
+                type(_post.get("recover_anchor_mode")) \
+                not in (str, type(None)) or \
+                type(_post.get("publish_anchor_mode")) \
+                not in (str, type(None)) or \
+                not (set(_journal.anchor_alarms(
+                    _post.get("recover_anchor_mode"))) |
+                    set(_journal.anchor_alarms(
+                        _post.get("publish_anchor_mode")))) \
+                <= set(_post["alarms"]):
+            return "stamped bundle publish_anchor_post junk"
+        else:
+            _journal.surface_anchor(
+                _post.get("publish_anchor_mode"),
+                where="bundle-sidecar-post")
+        fields = _reg_basis.registry_fields("vertical_slice.py")
+        if doc.get("row_basis") != fields or \
+                sidecar.get("row_basis") != fields:
+            return ("stamped bundle row_basis does not match "
+                    "the registered basis: refusing")
+        if sidecar.get("chart_pages_row_basis_applies") \
+                is not False or sidecar.get(
+                    "bundle_json_row_basis_applies") is not False:
+            return ("stamped bundle sidecar does not name "
+                    "the chart/bundle-json non-row scope")
+        manifest = sidecar.get("manifest_sha256")
+        if type(manifest) is dict:
+            _mbind = _journal.anchor_bind(
+                "vertical-manifest", manifest,
+                _journal.dir_bind_token(out_dir))
+            for _label, _rec_doc, _bind in (
+                    ("pre", _pre, _mbind),
+                    ("post", _post, _journal.anchor_bind(
+                        "vertical-post-bind", _mbind, _pre)
+                     if _pre is not None else None)):
+                if _rec_doc is None:
+                    continue
+                if _bind is None:
+                    _auth = _rec_doc.get("anchor_auth")
+                    if not (type(_auth) is dict and
+                            _auth.get("auth") ==
+                            "hmac-sha256"):
+                        try:
+                            _aa = _journal.\
+                                verify_anchor_record(
+                                    _rec_doc,
+                                    "vertical-post",
+                                    _mbind, key=_snap)
+                        except _journal.PublishRefused \
+                                as exc:
+                            return (
+                                "stamped bundle "
+                                "publish_anchor_post auth "
+                                f"refused: {exc}")
+                        _journal.surface_auth_alarms(
+                            _aa,
+                            where="bundle-sidecar-post")
+                        continue
+                    return ("stamped bundle sealed "
+                            "publish_anchor_post without pre")
+                try:
+                    _aa = _journal.verify_anchor_record(
+                        _rec_doc, f"vertical-{_label}",
+                        _bind, key=_snap)
+                except _journal.PublishRefused as exc:
+                    return (f"stamped bundle publish_anchor_"
+                            f"{_label} auth refused: {exc}")
+                _journal.surface_auth_alarms(
+                    _aa, where=f"bundle-sidecar-{_label}")
+        if type(manifest) is not dict or not manifest or \
+                "run_record.json" not in manifest or \
+                "bundle.json" not in manifest or \
+                "bundle.html" not in manifest:
+            return "stamped bundle manifest junk"
+        for name, sha in manifest.items():
+            if type(name) is not str or not _re.fullmatch(
+                    r"[A-Za-z0-9_]+\.(?:json|html)", name) \
+                    or type(sha) is not str or not _re.fullmatch(
+                        r"[0-9a-f]{64}", sha):
+                return f"stamped bundle manifest entry junk: {name!r}"
+            path = out_dir / name
+            if path.is_symlink() or not path.is_file() or \
+                    path.stat().st_nlink != 1:
+                return f"stamped bundle file aliased: {name}"
+            if _hashlib.sha256(
+                    path.read_bytes()).hexdigest() != sha:
+                return (f"stamped bundle manifest sha "
+                        f"mismatch: {name} (cross-run mix "
+                        "or half-stamped; refusing)")
+            if name.endswith(".html") and \
+                    not name.startswith("chart_"):
+                if line not in path.read_text(
+                        encoding="utf-8", errors="replace"):
+                    return (f"stamped bundle {name} lacks "
+                            "basis line")
+        setups = doc.get("setups")
+        if setups is not None and type(setups) is not list:
+            return "stamped bundle setups junk"
+
+        def _outcome_refusal(o):
+            if type(o) is not dict:
+                return "stamped outcome junk"
+            r = o.get("r_net")
+            if r is not None and (type(r) not in (int, float)
+                                  or r != r
+                                  or abs(r) == float("inf")):
+                return "stamped outcome r_net junk"
+            if _reg_basis.stamp_registry_row(
+                    "vertical_slice.py", o) != o:
+                return "stamped outcome not idempotent"
+            return None
+
+        try:
+            outcome = doc.get("simulated_outcome")
+            if outcome is not None:
+                refusal = _outcome_refusal(outcome)
                 if refusal:
                     return refusal
-    except ValueError as exc:
-        return f"stamped bundle revalidation refused: {exc}"
-    return None
-
+            for rec in setups or []:
+                if type(rec) is not dict:
+                    return "stamped bundle setup junk"
+                if rec.get("outcome") is not None:
+                    refusal = _outcome_refusal(rec["outcome"])
+                    if refusal:
+                        return refusal
+        except ValueError as exc:
+            return f"stamped bundle revalidation refused: {exc}"
+        return None
 
 def _duplicate_flag(argv, flags):
     """Duplicate flags refuse: argparse last-wins silently

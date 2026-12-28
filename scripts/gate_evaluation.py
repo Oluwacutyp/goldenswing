@@ -723,10 +723,22 @@ def _write_verdict_with_basis(out: Path, verdict,
     _journal.surface_anchor(
         _pre.get("anchor_mode"), where="gate-pre")
     _side_doc = json.loads(sidecar_text)
-    _side_doc["publish_anchor_pre"] = {
-        "anchor_mode": _pre.get("anchor_mode"),
-        "alarms": _pre.get("alarms"),
-        "blocked": _pre.get("blocked")}
+    _snap = _journal.anchor_key_snapshot()
+    _vsha = _journal.anchor_bind(
+        "gate-verdict", out.name,
+        _journal._sha(text.encode("utf-8")),
+        _journal.dir_bind_token(out.parent))
+    try:
+        _side_doc["publish_anchor_pre"] = \
+            _journal.seal_anchor_record({
+                "anchor_mode": _pre.get("anchor_mode"),
+                "alarms": _pre.get("alarms"),
+                "blocked": _pre.get("blocked")},
+                "gate-pre", _vsha, key=_snap)
+    except _journal.PublishRefused as exc:
+        raise ValueError(
+            f"gate anchor pre seal refused: {exc}"
+        ) from exc
     sidecar_text = json.dumps(
         _side_doc, indent=2, sort_keys=True,
         allow_nan=False) + "\n"
@@ -741,12 +753,23 @@ def _write_verdict_with_basis(out: Path, verdict,
     _pub_alarms = _journal.surface_anchor(
         getattr(_txid, "anchor_mode", None),
         where="gate-publish")
-    _side_doc["publish_anchor_post"] = {
-        "recover_anchor_mode": _rec.get("anchor_mode"),
-        "publish_anchor_mode": getattr(
-            _txid, "anchor_mode", None),
-        "alarms": sorted(set(
-            _rec_alarms + _pub_alarms))}
+    try:
+        _side_doc["publish_anchor_post"] = \
+            _journal.seal_anchor_record({
+                "recover_anchor_mode":
+                    _rec.get("anchor_mode"),
+                "publish_anchor_mode": getattr(
+                    _txid, "anchor_mode", None),
+                "alarms": sorted(set(
+                    _rec_alarms + _pub_alarms))},
+                "gate-post", _journal.anchor_bind(
+                    "gate-post-bind", _vsha,
+                    _side_doc["publish_anchor_pre"]),
+                key=_snap)
+    except _journal.PublishRefused as exc:
+        raise ValueError(
+            f"gate anchor post seal refused: {exc}"
+        ) from exc
     try:
         _post_txid = _journal.publish_files(
             out.parent, [(sidecar.name, json.dumps(
@@ -763,124 +786,186 @@ def _write_verdict_with_basis(out: Path, verdict,
     return sidecar
 
 def validate_gate_basis_sidecar(out: Path) -> dict:
-    """Reader: refuse legacy (no sidecar), sha-mismatch
-    over exact bytes, foreign basis, incoherent verdict,
-    or measured subdicts that do not recompute."""
-    sidecar = _basis_sidecar_path(out)
-    _blocked = _journal.journal_blocks(
-        out.parent, names=[out.name, sidecar.name],
-        allow_rollback=False, allow_unbound=False) \
-        if out.parent.is_dir() else None
-    if _blocked is not None:
-        raise ValueError(f"gate verdict/basis {_blocked}")
-    _status = _journal.anchor_status(
-        out.parent, allow_rollback=False,
-        allow_unbound=False) \
-        if out.parent.is_dir() else None
-    if _status is not None:
-        if _status.get("blocked"):
+    with _journal.reader_lock(out.parent) as _held:
+        if not _held:
             raise ValueError(
-                "gate verdict/basis anchor blocked: "
-                + str(_status["blocked"]))
-        _journal.surface_anchor(
-            _status.get("anchor_mode"),
-            where="gate-read")
-    for path in (out, sidecar):
-        if _out_refused(path, []) or not path.is_file():
-            raise ValueError(
-                f"gate verdict/basis missing or aliased: "
-                f"{path} (legacy verdicts are stale; "
-                "re-run, never relabel)")
-
-    def _no_dupes(pairs):
-        doc = {}
-        for k, v in pairs:
-            if k in doc:
+                "gate verdict/basis reader lock "
+                "unavailable (live publisher or "
+                "unreadable dir); refusing unlocked "
+                "read")
+        """Reader: refuse legacy (no sidecar), sha-mismatch
+        over exact bytes, foreign basis, incoherent verdict,
+        or measured subdicts that do not recompute."""
+        sidecar = _basis_sidecar_path(out)
+        _blocked = _journal.journal_blocks(
+            out.parent, names=[out.name, sidecar.name],
+            allow_rollback=False, allow_unbound=False) \
+            if out.parent.is_dir() else None
+        if _blocked is not None:
+            raise ValueError(f"gate verdict/basis {_blocked}")
+        _status = _journal.anchor_status(
+            out.parent, allow_rollback=False,
+            allow_unbound=False) \
+            if out.parent.is_dir() else None
+        if _status is not None:
+            if _status.get("blocked"):
                 raise ValueError(
-                    f"duplicate JSON key {k!r}")
-            doc[k] = v
+                    "gate verdict/basis anchor blocked: "
+                    + str(_status["blocked"]))
+            _journal.surface_anchor(
+                _status.get("anchor_mode"),
+                where="gate-read")
+        for path in (out, sidecar):
+            if _out_refused(path, []) or not path.is_file():
+                raise ValueError(
+                    f"gate verdict/basis missing or aliased: "
+                    f"{path} (legacy verdicts are stale; "
+                    "re-run, never relabel)")
+
+        def _no_dupes(pairs):
+            doc = {}
+            for k, v in pairs:
+                if k in doc:
+                    raise ValueError(
+                        f"duplicate JSON key {k!r}")
+                doc[k] = v
+            return doc
+
+        def _no_constant(name):
+            raise ValueError(f"non-finite JSON constant {name}")
+
+        verdict_bytes = out.read_bytes()
+        try:
+            verdict = json.loads(
+                verdict_bytes.decode("utf-8"),
+                object_pairs_hook=_no_dupes,
+                parse_constant=_no_constant)
+            doc = json.loads(
+                sidecar.read_bytes().decode("utf-8"),
+                object_pairs_hook=_no_dupes,
+                parse_constant=_no_constant)
+        except (ValueError, UnicodeDecodeError,
+                RecursionError) as exc:
+            raise ValueError(
+                f"gate verdict/basis unreadable: {exc}"
+            ) from exc
+        if type(doc) is not dict:
+            raise ValueError("gate basis sidecar junk: "
+                             "refusing")
+        _pre = doc.pop("publish_anchor_pre", None)
+        _post = doc.pop("publish_anchor_post", None)
+        for _label, _rec_doc in (("pre", _pre),
+                                 ("post", _post)):
+            if _rec_doc is None:
+                _journal.surface_anchor(
+                    None,
+                    where=f"gate-sidecar-{_label}-legacy")
+                continue
+            if _label == "pre":
+                if type(_rec_doc) is not dict or \
+                        set(_rec_doc) not in (
+                            {"anchor_mode", "alarms",
+                             "blocked"},
+                            {"anchor_mode", "alarms",
+                             "blocked", "anchor_auth"}) or \
+                        type(_rec_doc.get("alarms")) is not list or \
+                        not all(type(a) is str for a in
+                                _rec_doc["alarms"]) or \
+                        type(_rec_doc.get("anchor_mode")) \
+                        not in (str, type(None)) or \
+                        _rec_doc.get("blocked") is not None or \
+                        _rec_doc.get("alarms") != \
+                        _journal.anchor_alarms(
+                            _rec_doc.get("anchor_mode")):
+                    raise ValueError(
+                        "gate basis publish_anchor_pre "
+                        "junk/blocked/alarms do not "
+                        "recompute: refusing")
+                _journal.surface_anchor(
+                    _rec_doc.get("anchor_mode"),
+                    where="gate-sidecar-pre")
+            else:
+                if type(_rec_doc) is not dict or \
+                        set(_rec_doc) not in (
+                            {"recover_anchor_mode",
+                             "publish_anchor_mode",
+                             "alarms"},
+                            {"recover_anchor_mode",
+                             "publish_anchor_mode",
+                             "alarms", "anchor_auth"}) or \
+                        type(_rec_doc.get("alarms")) is not list or \
+                        not all(type(a) is str for a in
+                                _rec_doc["alarms"]) or \
+                        type(_rec_doc.get(
+                            "recover_anchor_mode")) \
+                        not in (str, type(None)) or \
+                        type(_rec_doc.get(
+                            "publish_anchor_mode")) \
+                        not in (str, type(None)):
+                    raise ValueError(
+                        "gate basis publish_anchor_post "
+                        "junk: refusing")
+                _want = set(_journal.anchor_alarms(
+                    _rec_doc.get("recover_anchor_mode"))) | \
+                    set(_journal.anchor_alarms(
+                        _rec_doc.get("publish_anchor_mode")))
+                if not _want <= set(_rec_doc["alarms"]):
+                    raise ValueError(
+                        "gate basis publish_anchor_post "
+                        "alarms incomplete: refusing")
+                _journal.surface_anchor(
+                    _rec_doc.get("publish_anchor_mode"),
+                    where="gate-sidecar-post")
+        _snap = _journal.anchor_key_snapshot()
+        _keyed = _journal.key_available(_snap)
+        if _keyed and (_pre is None or _post is None):
+            raise ValueError(
+                "gate basis anchor record missing "
+                "while a key is available (deletion "
+                "downgrade); refusing -- republish")
+        _vsha = _journal.anchor_bind(
+            "gate-verdict", out.name,
+            _journal._sha(verdict_bytes),
+            _journal.dir_bind_token(out.parent))
+        for _label, _rec_doc, _bind in (
+                ("pre", _pre, _vsha),
+                ("post", _post, _journal.anchor_bind(
+                    "gate-post-bind", _vsha, _pre)
+                 if _pre is not None else None)):
+            if _rec_doc is None:
+                continue
+            if _bind is None:
+                if (_rec_doc.get("anchor_auth") or {}).get(
+                    "auth") != "hmac-sha256":
+                    _journal.surface_auth_alarms(
+                        ["anchor_auth_missing"],
+                        where="gate-sidecar-post")
+                    continue
+                raise ValueError(
+                    "gate basis sealed publish_anchor_post "
+                    "without pre: refusing")
+            try:
+                _auth_alarms = _journal.verify_anchor_record(
+                    _rec_doc, f"gate-{_label}", _bind,
+                key=_snap)
+            except _journal.PublishRefused as exc:
+                raise ValueError(
+                    f"gate basis publish_anchor_{_label} "
+                    f"auth refused: {exc}") from exc
+            _journal.surface_auth_alarms(
+                _auth_alarms,
+                where=f"gate-sidecar-{_label}")
+        expected = _gate_basis_sidecar(
+            verdict, verdict_bytes, out.name,
+            doc.get("verdict_extras"))
+        if doc != expected:
+            raise ValueError(
+                "gate basis sidecar does not match the "
+                "verdict sha256 / registered basis / "
+                "measured subdicts: refusing")
+        doc["publish_anchor_pre"] = _pre
+        doc["publish_anchor_post"] = _post
         return doc
-
-    def _no_constant(name):
-        raise ValueError(f"non-finite JSON constant {name}")
-
-    verdict_bytes = out.read_bytes()
-    try:
-        verdict = json.loads(
-            verdict_bytes.decode("utf-8"),
-            object_pairs_hook=_no_dupes,
-            parse_constant=_no_constant)
-        doc = json.loads(
-            sidecar.read_bytes().decode("utf-8"),
-            object_pairs_hook=_no_dupes,
-            parse_constant=_no_constant)
-    except (ValueError, UnicodeDecodeError,
-            RecursionError) as exc:
-        raise ValueError(
-            f"gate verdict/basis unreadable: {exc}"
-        ) from exc
-    if type(doc) is not dict:
-        raise ValueError("gate basis sidecar junk: "
-                         "refusing")
-    _pre = doc.pop("publish_anchor_pre", None)
-    _post = doc.pop("publish_anchor_post", None)
-    for _label, _rec_doc in (("pre", _pre),
-                             ("post", _post)):
-        if _rec_doc is None:
-            _journal.surface_anchor(
-                None,
-                where=f"gate-sidecar-{_label}-legacy")
-            continue
-        if _label == "pre":
-            if type(_rec_doc) is not dict or \
-                    set(_rec_doc) != {
-                        "anchor_mode", "alarms",
-                        "blocked"} or \
-                    type(_rec_doc.get("alarms")) is not list or \
-                    _rec_doc.get("blocked") is not None or \
-                    _rec_doc.get("alarms") != \
-                    _journal.anchor_alarms(
-                        _rec_doc.get("anchor_mode")):
-                raise ValueError(
-                    "gate basis publish_anchor_pre "
-                    "junk/blocked/alarms do not "
-                    "recompute: refusing")
-            _journal.surface_anchor(
-                _rec_doc.get("anchor_mode"),
-                where="gate-sidecar-pre")
-        else:
-            if type(_rec_doc) is not dict or \
-                    set(_rec_doc) != {
-                        "recover_anchor_mode",
-                        "publish_anchor_mode",
-                        "alarms"} or \
-                    type(_rec_doc.get("alarms")) is not list:
-                raise ValueError(
-                    "gate basis publish_anchor_post "
-                    "junk: refusing")
-            _want = set(_journal.anchor_alarms(
-                _rec_doc.get("recover_anchor_mode"))) | \
-                set(_journal.anchor_alarms(
-                    _rec_doc.get("publish_anchor_mode")))
-            if not _want <= set(_rec_doc["alarms"]):
-                raise ValueError(
-                    "gate basis publish_anchor_post "
-                    "alarms incomplete: refusing")
-            _journal.surface_anchor(
-                _rec_doc.get("publish_anchor_mode"),
-                where="gate-sidecar-post")
-    expected = _gate_basis_sidecar(
-        verdict, verdict_bytes, out.name,
-        doc.get("verdict_extras"))
-    if doc != expected:
-        raise ValueError(
-            "gate basis sidecar does not match the "
-            "verdict sha256 / registered basis / "
-            "measured subdicts: refusing")
-    doc["publish_anchor_pre"] = _pre
-    doc["publish_anchor_post"] = _post
-    return doc
-
 
 class _OnceAction(argparse.Action):
     """Duplicate flag refusal (scripts7a): argparse last-wins
