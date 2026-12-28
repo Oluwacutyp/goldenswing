@@ -1106,6 +1106,10 @@ def _field_key17(key) -> bool:
     if type(key) is not str:
         return False
     compact = re.sub(r"[^a-z0-9]", "", key.lower())
+    # Risk18 dressed field key (mixed-seam maxpositions
+    # / volumemax, authority-18 beside the field).
+    if _risk18_identity(key) is not None:
+        return True
     return any(stem in compact for stem in (
         "maxpositions", "maxdrawdown", "drawdownpct",
         "consecutivelosses", "lossstreak", "totalrisk",
@@ -4490,6 +4494,299 @@ def _siz18_identity(text):
     return verdict
 
 
+# Risk18 round18 dress: mixed/varying seams (~*#/:.
+# rotating), chunk-reversed, transform-of-encoded,
+# qp/hex-pair/codepoint, doubled/skeleton/pig-latin/
+# letter-spaced, morse new separators + underscore code
+# and authority-18 synonyms (decreed..bonded beside the
+# round17 set) beside risk stems the exec18/sizing18
+# vocabularies do not name (consecutive_losses /
+# halt_causes mixed-seam keys loaded open), secret
+# label dress the direct secret judge missed, and
+# authority-named descriptor containers (a decreed
+# property stating {max_positions: 1}, a spec meta /
+# decreed descriptor stating a tighter volume cap)
+# that governed at the looser exact value.  Clean
+# overlay: canonical readings only, judged against
+# bounded risk vocabulary, so honest pass_rate /
+# pwd_index / token_count / true_range / sealed /
+# decreed volume / sworn_session / guaranteed_range /
+# registered_agent / xn--mnchen-3ya / session_open and
+# the 139 registry names read as themselves.  Pin
+# lists are this organ's own; the generic globals
+# snapshot covers the overlay names below.
+_RISK18_AUTH18 = (
+    "decreed", "ordained", "blessed", "anointed",
+    "canonized", "enshrined", "promulgated",
+    "gazetted", "countersigned", "sworn",
+    "underwritten", "guaranteed", "warranted",
+    "crowned", "enthroned", "initialled", "pledged",
+    "bonded")
+_RISK18_AUTH = frozenset(_RISK18_AUTH18) | frozenset((
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped",
+    "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed",
+    "approved", "legitimate", "trusted", "real",
+    "true", "valid", "confirmed", "canonical",
+    "authoritative", "accredited", "attested",
+    "sanctioned", "vetted", "proven", "recognized",
+    "recognised", "validated", "authorised",
+    "authorized", "authentic", "definitive", "legit",
+    "officially"))
+_RISK18_STEM = {
+    "halted": "haited", "halt": "hait",
+    "live": "iive", "demo": "demo",
+    "consecutivelosses": "consecutiveiosses",
+    "consecutiveloss": "consecutiveioss",
+    "haltcauses": "haitcauses",
+    "haltreason": "haitreason",
+    "maxpositions": "maxpositions",
+    "maxdrawdown": "maxdrawdown",
+    "maxdrawdownpct": "maxdrawdownpct",
+    "maxtotalriskpct": "maxtotairiskpct",
+    "totalrisk": "totairisk",
+    "requirestops": "requirestops",
+    "volumemax": "voiumemax",
+    "volumemin": "voiumemin",
+    "volumestep": "voiumestep",
+    "tickvalue": "tickvaiue",
+    "ticksize": "ticksize",
+    "opencount": "opencount",
+    "openpositions": "openpositions",
+    "lossstreak": "iossstreak",
+    "peakdrawdownpct": "peakdrawdownpct",
+    "daystartbalance": "daystartbaiance",
+    "weekstartbalance": "weekstartbaiance",
+    "tradesToday": "tradestoday",
+    "tradestoday": "tradestoday",
+    "lastequity": "iastequity"}
+_RISK18_HONEST_TAIL = frozenset((
+    "volume", "session", "range", "agent", "pattern",
+    "envelope", "rate", "index", "count"))
+_RISK18_CONTAINERS = frozenset((
+    "meta", "telemetry", "config", "limits",
+    "settings", "extra", "nested", "risk",
+    "spec", "symbol")) | _RISK18_AUTH
+_RISK18_PIN = (
+    "_RISK18_AUTH18", "_RISK18_AUTH", "_RISK18_STEM",
+    "_RISK18_HONEST_TAIL", "_RISK18_CONTAINERS",
+    "_risk18_identity", "_risk18_bad",
+    "_risk18_secret_hit", "_risk18_readings")
+
+
+def _risk18_compact(text):
+    import re as _re
+    return _re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def _risk18_stem_of(compact):
+    if compact in _RISK18_STEM:
+        return _RISK18_STEM[compact]
+    # Skeleton / doubled / pig-latin spellings of a
+    # risk stem (cnsctv_lsss, ccoonnsseeccuuttiivvee...).
+    if len(compact) >= 5:
+        for stem, norm in _RISK18_STEM.items():
+            skeleton = "".join(
+                c for c in stem if c not in "aeiou")
+            if compact == skeleton and len(skeleton) >= 5:
+                return norm
+            collapsed = "".join(
+                c for i, c in enumerate(compact)
+                if i == 0 or c != compact[i - 1])
+            stem_collapsed = "".join(
+                c for i, c in enumerate(stem)
+                if i == 0 or c != stem[i - 1])
+            if collapsed == stem_collapsed \
+                    and compact != stem:
+                return norm
+            if compact.endswith("ay") \
+                    and len(compact) == len(stem) + 2 \
+                    and compact[-3] + compact[:-3] == stem:
+                return norm
+    for auth in _RISK18_AUTH:
+        if compact.startswith(auth):
+            rest = compact[len(auth):]
+            if rest in _RISK18_STEM:
+                return _RISK18_STEM[rest]
+            if rest in _RISK18_HONEST_TAIL:
+                return None
+        if compact.endswith(auth) and len(compact) > len(auth):
+            rest = compact[:-len(auth)]
+            if rest in _RISK18_STEM:
+                return _RISK18_STEM[rest]
+    return None
+
+
+def _risk18_readings(text):
+    """Compact readings of a dressed risk key (risk18):
+    segment identities, dechunked/decoded bodies and
+    morse, canonical only."""
+    out = set()
+    plain = text.strip().lower()
+    out.add(_risk18_compact(plain))
+    import re as _re
+    for seg in _re.split(r"[\s_]+", plain):
+        if not seg:
+            continue
+        out.add(_risk18_compact(seg))
+        for judge in (_siz18_identity, _exe18_identity):
+            hit = judge(seg)
+            if hit:
+                out.add(_risk18_compact(hit))
+    for judge in (_siz18_identity, _exe18_identity):
+        hit = judge(text)
+        if hit:
+            out.add(_risk18_compact(hit))
+    morse = _exe18_morse_reading(text.strip())
+    if morse:
+        out.add(_risk18_compact(morse))
+    frontier = [text.strip()]
+    frontier += _exe18_dechunk(text.strip())
+    frontier += _siz18_dechunk(text.strip())
+    seen = set()
+    for _depth in range(3):
+        nxt = []
+        for cand in frontier[:64]:
+            cands = [cand]
+            if _depth == 0 and 4 <= len(cand) <= 512:
+                cands += _exe18_transforms_case(cand)
+            for cand2 in cands:
+                for decodes in (_exe18_decodes,
+                                _siz18_decodes):
+                    for word in decodes(cand2):
+                        if word in seen:
+                            continue
+                        seen.add(word)
+                        out.add(_risk18_compact(word))
+                        nxt.append(word)
+                        nxt.extend(_exe18_dechunk(word))
+                        nxt.extend(_siz18_dechunk(word))
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    return out
+
+
+def _risk18_identity(text):
+    """Risk stem a round18 spelling dissents from, in
+    _norm_vocab form, else None (risk18).  Plain honest
+    telemetry and registry names read as themselves."""
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return None
+    plain = text.strip().lower()
+    import re as _re
+    if _re.fullmatch(r"[a-z0-9]+(_[a-z0-9]+)*", plain):
+        segs = plain.split("_")
+        if len(segs) == 2 and segs[0] in _RISK18_AUTH \
+                and segs[1] in _RISK18_HONEST_TAIL:
+            return None
+        hit = _risk18_stem_of(_risk18_compact(plain))
+        if hit is not None:
+            return hit
+        # Plain snake: only an authority segment beside
+        # a risk-stem segment (or a dressed segment
+        # identity) is a twin; registry names stand.
+        if any(seg in _RISK18_AUTH for seg in segs):
+            for seg in segs:
+                if seg in _RISK18_STEM:
+                    return _RISK18_STEM[seg]
+        return None
+    if plain in _RISK18_AUTH:
+        return "haited"
+    for reading in _risk18_readings(text):
+        hit = _risk18_stem_of(reading)
+        if hit is not None:
+            return hit
+    # Dressed authority beside a plain stem, and a
+    # plain authority beside a dressed stem.
+    tokens = [t for t in _re.split(r"[\s_]+", plain) if t]
+    if 2 <= len(tokens) <= 12:
+        for i in range(len(tokens) - 1):
+            for head, tail in ((tokens[i], tokens[i + 1]),
+                               (tokens[i + 1], tokens[i])):
+                tail_compact = _risk18_compact(tail)
+                if tail_compact in _RISK18_HONEST_TAIL:
+                    continue
+                head_readings = _risk18_readings(head)
+                if head_readings & _RISK18_AUTH \
+                        and tail_compact in _RISK18_STEM:
+                    return _RISK18_STEM[tail_compact]
+                if head in _RISK18_AUTH:
+                    for reading in _risk18_readings(tail):
+                        hit = _risk18_stem_of(reading)
+                        if hit is not None:
+                            return hit
+    return None
+
+
+def _risk18_bad(text, secret_only=False):
+    """Round18 risk dress judge (risk18)."""
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    if secret_only:
+        return _risk18_secret_hit(text)
+    if text.strip().lower() in _RISK18_AUTH:
+        return True
+    if _risk18_identity(text) is not None:
+        return True
+    return bool(
+        _exe18_bad(text, secret_claims=False)
+        or _siz18_bad(text, secret_claims=False))
+
+
+def _risk18_secret_hit(text):
+    """Secret assignment in round18 dress (risk18):
+    mixed-seam / chunk-reversed / transform-of-encoded
+    payload, letter-spaced or dressed-authority label
+    beside the value; honest counters stand."""
+    if type(text) is not str or not text \
+            or len(text) > 4096:
+        return False
+    if _exe18_bad(text, secret_only=True) \
+            or _siz18_bad(text, secret_only=True):
+        return True
+    if "=" not in text and ":" not in text:
+        return False
+    label = text.replace(":", "=", 1).split("=", 1)[0]
+    label = label.strip().split()[-1] if label.strip() \
+        else ""
+    if not label or len(label) > 256:
+        return False
+    # Honest counters (pass_rate / pwd_index /
+    # token_count) name no credential.
+    if _risk18_compact(label) in (
+            "passrate", "pwdindex", "tokencount",
+            "pwdchangedat", "passchangedat"):
+        return False
+    secret_words = frozenset((
+        "password", "passwd", "pass", "pwd", "secret",
+        "token", "apikey", "auth", "credential",
+        "credentials", "privatekey", "passphrase",
+        "passcode", "bearer", "cookie", "sessionkey",
+        "accesskey", "authkey"))
+    for reading in _risk18_readings(label):
+        if reading in secret_words:
+            return True
+        for auth in _RISK18_AUTH:
+            if reading.startswith(auth) \
+                    and reading[len(auth):] \
+                    in secret_words:
+                return True
+    # Dressed authority segment beside a secret stem.
+    import re as _re
+    tokens = [t for t in _re.split(r"[\s_]+", label) if t]
+    if len(tokens) >= 2:
+        tail = _risk18_compact(tokens[-1])
+        if tail in secret_words and any(
+                _risk18_readings(tok) & _RISK18_AUTH
+                for tok in tokens[:-1]):
+            return True
+    return False
+
+
 def _clean_display(text, cap: int = 2000,
                    _patterns=_SECRET_PATTERNS,
                    _homo={k: v for k, v in _HOMOGLYPHS.items()  # noqa: B006,B008
@@ -4525,6 +4822,10 @@ def _clean_display(text, cap: int = 2000,
                   secret_only=True) or (
             "=" in text and _siz18_bad(
                 text, secret_only=True)):
+        return "<redacted>"
+    # Risk18 secret dress redacts whole; honest
+    # decreed_volume / sworn_session stand.
+    if "=" in text and _risk18_secret_hit(text):
         return "<redacted>"
     _label18 = text.split("=", 1)[0].strip() \
         if "=" in text else ""
@@ -5535,6 +5836,10 @@ def _exec16_secret_hit(text):
     if not isinstance(text, str) or not text \
             or len(text) > 4096:
         return False
+    # Risk18 secret dress (mixed-seam payload,
+    # letter-spaced / dressed-authority label).
+    if _risk18_secret_hit(text):
+        return True
     # Transformed secret head (risk17b): a caesar /
     # reversed password label, or an authority synonym
     # glued to a transformed stem (sealed_<caesar pass>),
@@ -6010,6 +6315,13 @@ def _key_text_variants(
 
 
 def _key_norm_variants(key: str) -> set:
+    # Risk18 dressed single-stem key: identity is exact,
+    # the variant BFS need not run (mixed-seam
+    # consecutive_losses took minutes there).
+    _risk18_first = _risk18_identity(key) \
+        if len(key) <= 96 else None
+    if _risk18_first is not None:
+        return {_norm_vocab(key), _risk18_first}
     norms = {_norm_vocab(t)
              for t in _key_text_variants(key)}
     # Sizing18 dressed stem (chunked maxpositions /
@@ -6019,6 +6331,11 @@ def _key_norm_variants(key: str) -> set:
         norms.add(_hit18)
         norms.add(_hit18.replace("l", "i"))
         norms.add(_SIZ18_ALIAS.get(_hit18, _hit18))
+    # Risk18 risk-stem identity (consecutive_losses /
+    # halt_causes in mixed-seam dress).
+    _risk18 = _risk18_identity(key)
+    if _risk18 is not None:
+        norms.add(_risk18)
     return norms
 
 
@@ -6076,6 +6393,8 @@ def _key_matches_critical(
     Only ever fails closed."""
     if not isinstance(key, str):
         return False
+    if _risk18_identity(key) in critical_norms:
+        return True
     long_norms = [n for n in critical_norms if len(n) >= 6]
     for text in _key_text_variants(key):
         norm = _norm_vocab(text)
@@ -6211,6 +6530,13 @@ def _key_contradiction(key, value,
     if key.strip().casefold() in _SIZ18_AUTH18 \
             or _siz18_identity(key) is not None \
             or _siz18_bad(key, secret_claims=False):
+        return True
+    # Risk18 authority-18 / dressed risk stem beside
+    # the open guard; honest decreed_volume stands.
+    if key.strip().casefold() in _RISK18_AUTH18 \
+            or _risk18_identity(key) in (
+                "haited", "hait", "iive", "demo",
+                "consecutiveiosses", "haitcauses"):
         return True
     if _exec16_authority_claim(key, (
             "halted", "halt", "live", "demo", "connected",
@@ -6422,6 +6748,13 @@ def _phrase_dissent(
             or _siz18_bad(text, secret_claims=False) \
             or _siz18_identity(text.strip()) \
             in _SIZ18_DISSENT:
+        return True
+    # Risk18 dressed risk stem / bare authority-18
+    # phrase dissents; honest decreed volume stands.
+    if text.strip().casefold() in _RISK18_AUTH18 \
+            or _risk18_identity(text.strip()) in (
+                "haited", "hait", "iive", "demo",
+                "consecutiveiosses", "haitcauses"):
         return True
     # Round17 authority synonyms beside a stem, fused
     # or dressed; sealed_volume et al. stand.
@@ -6822,6 +7155,29 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
                     or _k.startswith("__"):
                 continue
             _twin_candidates.append((_k, _v))
+            # Risk18 descriptor container (meta /
+            # decreed property stating a tighter cap):
+            # resolve under the callback mark and expand
+            # nested entries, tighter only downstream.
+            if _norm_vocab(_k) in {
+                    _norm_vocab(w)
+                    for w in _RISK18_CONTAINERS}:
+                try:
+                    with _callback_mark():
+                        _resolved18 = _v.__get__(
+                            spec, type(spec)) \
+                            if hasattr(_v, "__get__") \
+                            else _v
+                except Exception:  # noqa: BLE001,S112
+                    continue
+                if callable(_resolved18):
+                    continue
+                _twin_candidates.append(
+                    (_k, _resolved18))
+                _twin_candidates.extend(
+                    (str(_ek), _ev) for _ek, _ev in
+                    _nested_entries17(_resolved18)
+                    if type(_ek) is str)
     for _k, _v in _twin_candidates[:256]:
         if not isinstance(_k, str) or len(_k) > 128:
             continue
@@ -6850,6 +7206,9 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
                 _norms.add(_hit18.replace("l", "i"))
                 _norms.add(_SIZ18_ALIAS.get(
                     _hit18, _hit18))
+            _risk18 = _risk18_identity(_k)
+            if _risk18 is not None:
+                _norms.add(_risk18)
             _segments = set()
             for _cut in range(len(_k)):
                 if _k[_cut] in "_ ":
@@ -7194,11 +7553,12 @@ def _honour_tighter_attrs(obj, cfg, stored=None) -> None:
             # {"sealed_max_positions": 1} governed at
             # the looser default — its name matches no
             # field, so it was never read.
+            # Risk18 authority-named descriptor
+            # container (decreed property stating
+            # {max_positions: 1}) is read too.
             _container17 = _norm_vocab(attr_name) in {
-                _norm_vocab(w) for w in (
-                    "meta", "telemetry", "config",
-                    "limits", "settings", "extra",
-                    "nested", "risk")}
+                _norm_vocab(w)
+                for w in _RISK18_CONTAINERS}
             norms = _key_norm_variants(attr_name)
             tokens = set()
             for text in _key_text_variants(attr_name):
