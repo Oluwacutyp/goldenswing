@@ -66,6 +66,37 @@ _spec_reg = _ilu_reg.spec_from_file_location(
 _reg_basis = _ilu_reg.module_from_spec(_spec_reg)
 _spec_reg.loader.exec_module(_reg_basis)
 
+class _BasisJournal(TradeJournal):
+    """Journal stamping R-bearing records with their
+    registered basis at append, before the hash chain
+    seals them: live closes carry the live-book basis,
+    shadow-candidate notes (every scored candidate,
+    unspaced -- not the greedy shadow book) carry
+    shadow_candidates. Opens/skips/other notes are
+    non-trade records and stay unstamped, never dressed
+    as book rows. Post-hoc stamping would break the
+    chain, so the stamp rides the append itself.
+    Charge/populations unchanged."""
+
+    def append(self, record):
+        if type(record) is not dict:
+            raise TypeError(
+                "journal record is not a plain dict: "
+                "refusing an unstamppable record")
+        if record.get("type") == "note" and \
+                record.get("type") == "note" and \
+                type(record.get("text")) is str and \
+                record["text"].startswith(
+                    "shadow candidate graded"):
+            record = _reg_basis.stamp_registry_row(
+                "run_confluence_book.py", record,
+                basis="shadow_candidates")
+        elif record.get("type") == "close":
+            record = _reg_basis.stamp_registry_row(
+                "run_confluence_book.py", record)
+        return super().append(record)
+
+
 def _close(a: float, b: float, tol: float = 0.005) -> bool:
     # Exact plain numbers only: bool/Decimal claiming the
     # canary numbers is not the anchor reproducing (9c).
@@ -197,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
         print(refusal, file=sys.stderr)
         return 2
     journal_path.unlink(missing_ok=True)
-    journal = TradeJournal(journal_path)
+    journal = _BasisJournal(journal_path)
     # Backtest risk state lives in /tmp — production state is untouched.
     risk = RiskGuards(Path(tempfile.mkdtemp()) / "risk_state.json")
 

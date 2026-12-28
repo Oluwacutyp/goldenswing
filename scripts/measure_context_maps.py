@@ -240,11 +240,20 @@ def main(argv: list[str] | None = None) -> int:
                     to_dict=dict)
         else:
             hg = derive_hunting_ground(m, overall)
+        # Nested map cells are rows too: stamp each cell,
+        # not only the playbook entry carrying them.
+        m = {dim: {level: _reg_basis.stamp_registry_row(
+                        "measure_context_maps.py", cell,
+                        basis="map_cells")
+                    for level, cell in levels.items()}
+             for dim, levels in m.items()}
         all_maps[pb.name] = _reg_basis.stamp_registry_row(
             "measure_context_maps.py", {
                 "n_trades": len(outs),
                 "overall_avg_r": overall,
                 "map": m,
+                # hunting_ground is bonuses/excluded,
+                # not an R row: unstamped (breaker).
                 "hunting_ground": hg.to_dict(),
             })
         overall_s = (f"{overall:+.3f}" if overall is not None

@@ -23,7 +23,8 @@ reg = _load("replay_basis_registry")
 sn = _load("spread_naming")
 
 _STAMP_CALLS = {"stamp_registry_row", "stamp_registry_rows",
-                "stamp_result_basis", "basis_line"}
+                "stamp_result_basis", "stamp_nested_basis",
+                "basis_line"}
 _OWN_STAMP_CALLS = {"basis_named_row", "named_row",
                     "candidate_named_row", "stamp_overlap",
                     "overlap_fields"}
@@ -52,26 +53,85 @@ def _calls(path):
     roots = [funcs[n] for n in reachable]
     roots += [n for n in tree.body
               if isinstance(n, ast.If)]  # __main__ block
+    # Journal-wrapper classes stamp in append methods
+    # the engine calls, not from main directly.
+    # Only classes referenced outside their own body
+    # (instantiated, subclassed, __class__ swap) count:
+    # a dead journal class stamps nothing.
+    referenced = {n.id for n in ast.walk(tree)
+                  if isinstance(n, ast.Name)
+                  and isinstance(n.ctx, ast.Load)}
+    roots += [m for n in tree.body
+              if isinstance(n, ast.ClassDef)
+              and n.name in referenced
+              for m in n.body
+              if isinstance(m, ast.FunctionDef)]
     discarded = set()
     for root in roots:
+        loaded = {n.id for n in ast.walk(root)
+                  if isinstance(n, ast.Name)
+                  and isinstance(n.ctx, ast.Load)}
         for node in ast.walk(root):
             if isinstance(node, ast.Expr) and isinstance(
                     node.value, ast.Call):
                 discarded.add(id(node.value))
+            elif isinstance(node, ast.Assign) and \
+                    isinstance(node.value, ast.Call) and \
+                    all(isinstance(t, ast.Name)
+                        and t.id not in loaded
+                        for t in node.targets):
+                discarded.add(id(node.value))
+            elif isinstance(node, (ast.List, ast.Tuple,
+                                   ast.Set, ast.BoolOp)):
+                for elt in getattr(node, "elts",
+                                   getattr(node, "values",
+                                           [])):
+                    if isinstance(elt, ast.Call):
+                        discarded.add(id(elt))
+    # Aliases of the registry module / stamp functions
+    # and getattr dispatch still count as stamp calls
+    # (breaker: alias invisibility).
+    mod_alias = {"_reg_basis"} | {
+        t.id for n in ast.walk(tree)
+        if isinstance(n, ast.Assign)
+        and isinstance(n.value, ast.Name)
+        and n.value.id == "_reg_basis"
+        for t in n.targets if isinstance(t, ast.Name)}
+    fn_alias = {
+        t.id: n.value.attr
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Assign)
+        and isinstance(n.value, ast.Attribute)
+        and isinstance(n.value.value, ast.Name)
+        and n.value.value.id in mod_alias
+        for t in n.targets if isinstance(t, ast.Name)}
     out = []
     for root in roots:
         for node in ast.walk(root):
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
-            if not (isinstance(func, ast.Attribute)
-                    and isinstance(func.value, ast.Name)
-                    and func.value.id == "_reg_basis"):
+            if isinstance(func, ast.Attribute) and \
+                    isinstance(func.value, ast.Name) and \
+                    func.value.id in mod_alias:
+                name = func.attr
+            elif isinstance(func, ast.Name) and \
+                    func.id in fn_alias:
+                name = fn_alias[func.id]
+            elif isinstance(func, ast.Call) and \
+                    isinstance(func.func, ast.Name) and \
+                    func.func.id == "getattr" and \
+                    len(func.args) >= 2 and \
+                    isinstance(func.args[0], ast.Name) and \
+                    func.args[0].id in mod_alias and \
+                    isinstance(func.args[1], ast.Constant):
+                name = func.args[1].value
+            else:
                 continue
-            name = func.attr
             if name not in _STAMP_CALLS:
                 continue
-            if name == "stamp_result_basis" and \
+            if name in ("stamp_result_basis",
+                        "stamp_nested_basis") and \
                     id(node) in discarded:
                 continue
             first = node.args[0].value if node.args and \
@@ -94,13 +154,21 @@ def test_registry_scripts_stamp_at_call_site():
         calls = _calls(SCRIPTS / name)
         stamps = [c for c in calls if c[0] in _STAMP_CALLS]
         assert stamps, f"{name} never stamps emitted rows"
-        assert all(c[1] == name for c in stamps), (
+        # print_report is shared: backtest_full_engine.py
+        # may name the mt5 basis for the mt5 caller, and
+        # only that one foreign basis.
+        allowed = {name} | (
+            {"backtest_mt5_full.py"}
+            if name == "backtest_full_engine.py" else set())
+        assert all(c[1] in allowed for c in stamps), (
             f"{name} stamps under another script's basis: "
             f"{stamps}")
         # stamp_result_basis stamps primary+secondary+
         # extra internally; that call covers all three.
         result_stamped = any(
-            c[0] == "stamp_result_basis" for c in stamps)
+            c[0] in ("stamp_result_basis",
+                     "stamp_nested_basis")
+            for c in stamps)
         if name in reg.SECONDARY:
             assert result_stamped or any(
                 c[2] is True or c[2] == "secondary"

@@ -433,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         print("no ticks to score against")
         return 2
     result.pop("scored")
-    result = _reg_basis.stamp_result_basis(
+    result = _reg_basis.stamp_nested_basis(
         "score_hot_scalp_replay.py", result)
     print(json.dumps(result, indent=2, sort_keys=True, default=str,
                      allow_nan=False))

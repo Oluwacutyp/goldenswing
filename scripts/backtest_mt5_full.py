@@ -102,7 +102,8 @@ from goldenswing.backtest.mt5_native_data import (  # noqa: E402
     ticks_from_m1,
 )
 from goldenswing.execution.executor import AccountState  # noqa: E402,F401
-from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig  # noqa: E402
+from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
+from goldenswing.execution.learning import TradeJournal  # noqa: E402
 from goldenswing.live.news import NewsCalendar  # noqa: E402
 
 
@@ -116,6 +117,37 @@ _spec_reg = _ilu_reg.spec_from_file_location(
         "replay_basis_registry.py"))
 _reg_basis = _ilu_reg.module_from_spec(_spec_reg)
 _spec_reg.loader.exec_module(_reg_basis)
+
+class _BasisJournal(TradeJournal):
+    """Engine journal stamping close records (the R rows)
+    with the registered basis at append, before the hash
+    chain seals them. Opens/notes/signals are non-trade
+    records and stay unstamped. Live run_mt5 journals
+    never get this class: replay provenance only."""
+
+    def append(self, record):
+        if type(record) is not dict:
+            # A dict subclass would bypass the stamp
+            # while TradeJournal accepts it: refuse.
+            raise TypeError(
+                "journal record is not a plain dict: "
+                "refusing an unstamppable record")
+        text = record.get("text")
+        if record.get("type") == "close" or (
+                record.get("type") == "note"
+                and type(text) is str and (
+                    " partial close " in text
+                    and "(banked " in text
+                    or text.startswith("mt5 close: ticket ")
+                    and text.rstrip().endswith("R)"))):
+            # Partial-close notes bank R that never
+            # appears in a close record; mt5 close
+            # notes carry (+xR): both are R rows.
+            record = _reg_basis.stamp_registry_row(
+                "backtest_mt5_full.py", record)
+        return super().append(record)
+
+
 
 def _resolve_window(args) -> tuple[pd.Timestamp, pd.Timestamp]:
     """The fetch window, validated.  Reversed/empty/future windows
@@ -350,6 +382,8 @@ def build_telegram_summary(report: dict) -> str:
     reg_line = reg_line or "n/a"
     return (
         "📊 GoldenSwing FULL-ENGINE BACKTEST — complete\n"
+        + _reg_basis.basis_line("backtest_mt5_full.py")
+        + "\n"
         "Full engine, full window, full ticks. Live code as-is: "
         "all playbooks, all gates, nothing disabled, nothing tuned.\n"
         f"Window: {w['start']} -> {w['end_open']}\n"
@@ -867,6 +901,13 @@ def main(argv: list[str] | None = None) -> int:
                         clock=lambda: clock.now_dt())
     runner = MT5Runner(cfg, feed=feed, executor=executor, senders=[],
                        news_calendar=news)
+    if type(runner.journal) is TradeJournal:
+        runner.journal.__class__ = _BasisJournal
+    elif type(runner.journal) is not _BasisJournal:
+        raise RuntimeError(
+            "runner journal is not the exact "
+            "TradeJournal: refusing to run with "
+            "unstamped close records")
     runner.guards._today_fn = clock.now_date  # noqa: SLF001 - driver
     real_time = time.time
     time.time = clock.now_ts
@@ -878,7 +919,7 @@ def main(argv: list[str] | None = None) -> int:
         time.time = real_time
     print(f"run: {elapsed:.1f}s wall | stats: {stats}")
 
-    report = _reg_basis.stamp_result_basis(
+    report = _reg_basis.stamp_nested_basis(
         "backtest_mt5_full.py",
         bfe.analyze(out / "mt5_journal.jsonl", runner, stats,
                          frames, broker, ticks))
@@ -910,7 +951,7 @@ def main(argv: list[str] | None = None) -> int:
         report["short_tick_window"] = False
     # Report + JSON to data/ (timestamped) as well as out/results.json.
     report["report_files"] = write_data_report(report, out)
-    bfe.print_report(report)
+    bfe.print_report(report, script="backtest_mt5_full.py")
 
     # TELEGRAM EXPORT (owner addendum): real-tick full runs only.
     # M1-proxy smoke runs never send — their numbers are not a

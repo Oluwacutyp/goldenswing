@@ -157,8 +157,11 @@ REGISTRY = {
         _JOURNAL, _ENGINE, "population",
         "armed/fires/orders only, no trade rows"),
     "vertical_slice.py": (
-        _JOURNAL, _ENGINE, "population",
-        "single simulated outcome, not summary rows"),
+        "gross_no_spread_charged", _UNSPACED,
+        "population_once_subsets_inherit",
+        "simulate_setup fills at entry, r_net is gross "
+        "R-multiple, no spread charged; every evaluated "
+        "setup simulated independently, unspaced"),
     "fx_pairs_replay.py": (
         "measured_median_spread_per_symbol", _UNSPACED,
         "population_once_subsets_inherit",
@@ -287,6 +290,40 @@ EXTRA = {
     "run_confluence_book.py": {
         "shadow_books": (_PRODUCER, _SEQ_AT_EXIT,
                          "per_playbook"),
+        "shadow_candidates": (_PRODUCER, _UNSPACED,
+                              "per_subset_bucket"),
+    },
+    "measure_evidence.py": {
+        "subsets": ("gross_no_spread_charged", _UNSPACED,
+                    "population_once_subsets_inherit"),
+    },
+    "score_hot_scalp_replay.py": {
+        "per_strategy": (
+            "candidate_reported_spread_half_adjusted_"
+            "missing_defaults_zero", _UNSPACED,
+            "per_subset_bucket"),
+    },
+    "store_trigger_replay.py": {
+    },
+    "measure_context_maps.py": {
+        # Cells are subsets of a per-playbook greedy book,
+        # not a population-once book: scope inherits the
+        # per-playbook comparable group (breaker NOT CLEAR).
+        "map_cells": (_PRODUCER, _SEQ_AT_EXIT,
+                      "per_playbook"),
+    },
+    "backtest_full_engine.py": {
+        "per_playbook": (
+            "quoted_spread_not_charged_mid_fill", _ENGINE,
+            "per_playbook"),
+        "subsets": (
+            "quoted_spread_not_charged_mid_fill", _ENGINE,
+            "population_once_subsets_inherit"),
+    },
+    "backtest_mt5_full.py": {
+        "per_playbook": (_JOURNAL, _ENGINE, "per_playbook"),
+        "subsets": (_JOURNAL, _ENGINE,
+                    "population_once_subsets_inherit"),
     },
     "experiment_trendline_claims.py": {
         "context_rows": (_HARNESS_BANKED, _UNSPACED,
@@ -307,6 +344,59 @@ for _halves_script, _halves_source in (
     EXTRA.setdefault(_halves_script, {})["halves"] = (
         _halves_source, _SEQ_AT_EXIT, _HALVES)
 
+
+
+# Nested rows inside stamped JSON results: an extracted
+# nested row must name its own basis, not borrow the
+# top-level row_basis of the document it was cut from.
+# script -> ((path, selector, mode, optional), ...)
+# path segments are dict keys, "*" expands dict values;
+# mode "rows" stamps each row in a list/dict-of-rows (or
+# each "*"-expanded dict), "self" stamps the dict itself,
+# "result" stamps row_basis[/secondary/extra] keys on a
+# container carrying more than one basis inside it.
+# selector is "primary"/"secondary"/an EXTRA name, or
+# "result" for result-mode containers. Optional paths are
+# populations a refused/thin run legitimately lacks;
+# a required path missing is structure drift: refuse.
+_NESTED_BACKTEST = (
+    (("trades",), "primary", "self", False),
+    (("per_playbook",), "per_playbook", "rows", False),
+    (("regime_breakdown",), "subsets", "rows", False),
+    (("tp_hit_rates",), "subsets", "rows", False),
+)
+NESTED = {
+    "fx_pairs_replay.py": (
+        (("symbols", "*"), "result", "result_rows", False),
+        (("symbols", "*", "by_kind_raw"),
+         "primary", "rows", True),
+        (("symbols", "*", "framework"),
+         "primary", "rows", True),
+        (("symbols", "*", "framework_confirm_struct"),
+         "primary", "rows", True),
+        (("symbols", "*", "nonoverlap"),
+         "secondary", "rows", True),
+    ),
+    # store_trigger_replay rows are count-only
+    # (armed/fires/orders, no trade rows): count maps are
+    # not stamped per-row anywhere (uniform count policy);
+    # the document basis names their source.
+    "measure_evidence.py": (
+        (("rows",), "primary", "rows", False),
+        (("per_direction",), "subsets", "rows", False),
+        (("per_category", "*", "*"),
+         "subsets", "rows", False),
+    ),
+    "score_hot_scalp_replay.py": (
+        (("totals",), "primary", "self", False),
+        (("per_strategy",), "per_strategy", "rows", False),
+    ),
+    "funnel_seam_replay.py": (
+        (("close_r_by_playbook",), "primary", "rows", False),
+    ),
+    "backtest_full_engine.py": _NESTED_BACKTEST,
+    "backtest_mt5_full.py": _NESTED_BACKTEST,
+}
 
 # --- Row stamping -------------------------------------------------
 # Registry scripts stamp their emitted rows at their own
@@ -477,3 +567,124 @@ def basis_line(script, secondary=False, charged=(),
         f"overlap_scope={fields['overlap_scope']} "
         "overlap_comparable_group="
         f"{fields['overlap_comparable_group']}")
+
+
+def stamp_nested_basis(script, result, charged=()):
+    """Copy of a whole-result dict with every declared
+    nested row stamped per-row (NESTED spec) plus the
+    top-level row_basis stamp. Input never mutated.
+    Junk structure, a missing required population, an
+    unaudited selector, or a conflicting existing basis
+    on any nested row refuses by name: extracted rows
+    are never relabelled and never borrow a basis."""
+    if type(script) is not str or script not in NESTED:
+        raise ValueError(
+            f"{script!r} has no audited nested-row spec: "
+            "refusing to guess which nested rows carry "
+            "which basis")
+    if type(result) is not dict:
+        raise ValueError(
+            "result is not a plain dict: refusing to "
+            "stamp its nested rows")
+
+    stamped_any = []
+
+    def stamp_one(node, selector, mode, path):
+        if mode in ("result", "result_rows"):
+            if selector != "result":
+                raise ValueError(
+                    f"nested spec {path} result mode with "
+                    f"selector {selector!r}: refusing")
+            if mode == "result_rows" and not (
+                    type(node) is dict and any(
+                        type(node.get(k)) in (dict, list)
+                        and len(node[k]) > 0 for k in (
+                            "by_kind_raw", "framework",
+                            "framework_confirm_struct",
+                            "nonoverlap"))):
+                # Refused/thin container carries no rows:
+                # stamping row_basis would overclaim.
+                return dict(node)
+            stamped_any.append(1)
+            return stamp_result_basis(
+                script, node, charged=charged)
+        if selector == "result":
+            raise ValueError(
+                f"nested spec {path} selector 'result' "
+                f"with mode {mode!r}: refusing")
+        if mode == "self":
+            stamped_any.append(1)
+            return stamp_registry_row(
+                script, node, charged=charged,
+                basis=selector)
+        if mode != "rows":
+            raise ValueError(
+                f"nested spec {path} mode {mode!r}: "
+                "refusing")
+        if type(node) is list:
+            if node:
+                stamped_any.append(1)
+            return stamp_registry_rows(
+                script, node, charged=charged,
+                basis=selector)
+        if type(node) is dict:
+            if node:
+                stamped_any.append(1)
+            return {k: stamp_registry_row(
+                        script, v, charged=charged,
+                        basis=selector)
+                    for k, v in node.items()}
+        raise ValueError(
+            f"nested population {path} is "
+            f"{type(node).__name__}, not rows: refusing "
+            "to stamp an unproven population")
+
+    def walk(node, path, selector, mode, optional, trail):
+        if not path:
+            return stamp_one(node, selector, mode, trail)
+        seg, rest = path[0], path[1:]
+        if seg == "*":
+            if type(node) is not dict:
+                raise ValueError(
+                    f"nested path {trail} expands a "
+                    f"{type(node).__name__}, not a dict: "
+                    "refusing")
+            if not rest:
+                # Each expanded dict is itself a row.
+                return {k: stamp_one(
+                            v, selector,
+                            "self" if mode == "rows"
+                            else mode, trail + ("*",))
+                        for k, v in node.items()}
+            return {k: walk(v, rest, selector, mode,
+                            optional, trail + ("*",))
+                    for k, v in node.items()}
+        if type(node) is not dict:
+            raise ValueError(
+                f"nested path {trail} walks into a "
+                f"{type(node).__name__}, not a dict: "
+                "refusing")
+        if seg not in node:
+            if optional:
+                return dict(node)
+            raise ValueError(
+                f"nested population {trail + (seg,)} "
+                "missing: structure drifted from the "
+                "audited spec, refusing to stamp")
+        out = dict(node)
+        out[seg] = walk(node[seg], rest, selector, mode,
+                        optional, trail + (seg,))
+        return out
+
+    out = result
+    for path, selector, mode, optional in NESTED[script]:
+        # Validate the selector before touching rows.
+        if selector != "result":
+            _entry(script, False, selector)
+        out = walk(out, path, selector, mode, optional, ())
+    if not stamped_any:
+        # No rows anywhere (all refused / empty
+        # populations): a document row_basis would
+        # overclaim rows that do not exist.
+        return dict(out)
+    return stamp_result_basis(script, out, charged=charged)

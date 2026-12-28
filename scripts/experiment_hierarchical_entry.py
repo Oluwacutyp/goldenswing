@@ -266,12 +266,24 @@ def main() -> int:
     m_a = book_metrics(base_out, years)
     m_b = book_metrics(hier_out, years)
 
+    # Basis sidecar path validated BEFORE any publish: a
+    # refused sidecar never leaves a fresh pickle/report
+    # beside a stale basis (breaker NOT CLEAR).
+    sidecar = pkl.with_name(
+        "hierarchical_outcomes.basis.json")
+    if sidecar.is_symlink() or (sidecar.exists() and (
+            not sidecar.is_file()
+            or sidecar.stat().st_nlink > 1)):
+        print(f"refusing aliased basis sidecar: {sidecar}")
+        return 2
     # persist outcomes so metric tweaks never require a re-run
     import pickle
     with open(pkl, "wb") as f:
         pickle.dump({"base": base_out, "hier": hier_out,
-                     "years": years}, f)
-
+                     "years": years,
+                     "row_basis": _reg_basis.registry_fields(
+                         "experiment_hierarchical_entry.py")},
+                    f)
     def row(m):
         if not m["trades"]:
             return "    0  INCONCLUSIVE (no sample)"
@@ -308,6 +320,30 @@ touched the zone (no trade — by design).
         raise SystemExit(f"refusing symlinked report path: {OUT}")
     if not _write_report(OUT, md):
         raise SystemExit(f"refusing aliased report: {OUT}")
+    # Basis sidecar beside the pickle, written LAST as the
+    # commit marker (atomic temp+replace). The container
+    # dict and sidecar name the basis; extracted base/hier
+    # lists or single Outcome objects alone do not --
+    # named residual, never relabel old pickles.
+    import json as _json
+    import os as _os
+    import tempfile as _tempfile
+    _fd, _tmp = _tempfile.mkstemp(
+        dir=str(sidecar.parent), prefix=".basis-",
+        suffix=".tmp")
+    with _os.fdopen(_fd, "w", encoding="utf-8",
+                    newline="\n") as _fh:
+        _fh.write(_json.dumps(
+        {"row_basis": _reg_basis.registry_fields(
+            "experiment_hierarchical_entry.py"),
+         "basis_line": _reg_basis.basis_line(
+             "experiment_hierarchical_entry.py"),
+         "pickle": pkl.name,
+         "base_outcomes": len(base_out),
+         "hier_outcomes": len(hier_out)},
+        indent=2, sort_keys=True, allow_nan=False) + "\n")
+    _os.replace(_tmp, sidecar)
+
     print(md)
     print(f"wrote {OUT}")
     return 0

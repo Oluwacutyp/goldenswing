@@ -138,7 +138,8 @@ import ast as _ast
 
 _REGISTRY_STAMP_CALLS = {"stamp_registry_row",
                          "stamp_registry_rows",
-                         "stamp_result_basis", "basis_line"}
+                         "stamp_result_basis", "stamp_nested_basis",
+                         "basis_line"}
 _OWN_STAMP_CALLS = {"basis_named_row", "named_row",
                     "candidate_named_row", "stamp_overlap",
                     "overlap_fields"}

@@ -52,6 +52,162 @@ _spec_reg = _ilu_reg.spec_from_file_location(
 _reg_basis = _ilu_reg.module_from_spec(_spec_reg)
 _spec_reg.loader.exec_module(_reg_basis)
 
+def _stamp_bundle(out_dir) -> str | None:
+    """Stamp the published bundle files with the registered
+    basis: per-outcome row_basis inside run_record.json, a
+    row_basis.json sidecar, and a visible basis line in the
+    manifest pages (bundle.html, each setup page named in
+    run_record, index.html when setups exist). bundle.json
+    carries geometry/thesis only and chart pages are
+    geometry only: both validated present/regular, neither
+    stamped (stamping would overclaim). Validate-all-then-
+    write: every file is read and checked before any write,
+    each write is temp-file + atomic replace, so a refusal
+    leaves the published bundle untouched. Stale pages from
+    prior runs are not in the manifest and never relabelled.
+    Legacy bundles are stale, re-run never relabel. Returns
+    a refusal reason or None."""
+    import json as _json
+    import os as _os
+    import re as _re
+    import tempfile as _tempfile
+    line = _reg_basis.basis_line(
+        "vertical_slice.py", label="bundle_outcomes")
+    comment = f"<!-- {line} -->"
+
+    def _regular(path):
+        return (path.is_file() and not path.is_symlink()
+                and path.stat().st_nlink == 1)
+
+    def _no_dupes(pairs):
+        doc = {}
+        for k, v in pairs:
+            if k in doc:
+                raise ValueError(
+                    f"duplicate JSON key {k!r}")
+            doc[k] = v
+        return doc
+
+    # --- validate everything before writing anything ---
+    path = out_dir / "run_record.json"
+    if not _regular(path):
+        return f"bundle run_record.json missing/aliased: {path}"
+    if not _regular(out_dir / "bundle.json"):
+        return "bundle bundle.json missing/aliased: " \
+            f"{out_dir / 'bundle.json'}"
+    try:
+        doc = _json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_no_dupes)
+        if type(doc) is not dict or not doc:
+            return "bundle run_record.json unstamppable: " \
+                "not a non-empty plain dict"
+        doc = dict(doc)
+        outcome = doc.get("simulated_outcome")
+        setups = doc.get("setups")
+        if outcome is None and not setups:
+            return "bundle run_record.json carries no " \
+                "outcome rows: refusing to stamp a basis " \
+                "over no rows"
+        if outcome is not None:
+            doc["simulated_outcome"] = \
+                _reg_basis.stamp_registry_row(
+                    "vertical_slice.py", outcome)
+        page_names = ["bundle.html"]
+        if setups is not None:
+            if type(setups) is not list:
+                return "bundle run_record.json " \
+                    "unstamppable: setups not a list"
+            stamped_setups = []
+            for rec in setups:
+                if type(rec) is not dict:
+                    return "bundle run_record.json " \
+                        "unstamppable: setup not a dict"
+                rec = dict(rec)
+                if rec.get("outcome") is not None:
+                    rec["outcome"] = \
+                        _reg_basis.stamp_registry_row(
+                            "vertical_slice.py",
+                            rec["outcome"])
+                page = rec.get("page")
+                if page is not None:
+                    if type(page) is not str or not \
+                            _re.fullmatch(
+                                r"setup_[A-Za-z0-9_]+\.html",
+                                page):
+                        return "bundle setup page name " \
+                            f"unstamppable: {page!r}"
+                    page_names.append(page)
+                stamped_setups.append(rec)
+            doc["setups"] = stamped_setups
+            if setups:
+                page_names.append("index.html")
+        charts = doc.get("charts")
+        if type(charts) is dict:
+            for tf in charts:
+                if type(tf) is str and _re.fullmatch(
+                        r"[A-Za-z0-9]+", tf):
+                    chart = out_dir / \
+                        f"chart_{tf.lower()}.html"
+                    if not _regular(chart):
+                        return "bundle chart page " \
+                            f"missing/aliased: {chart}"
+        stamped = _reg_basis.stamp_result_basis(
+            "vertical_slice.py", doc)
+    except (ValueError, OSError) as exc:
+        return f"bundle run_record.json unstamppable: {exc}"
+    writes = [(path, _json.dumps(
+        stamped, indent=2, sort_keys=True,
+        allow_nan=False) + "\n")]
+    sidecar = out_dir / "row_basis.json"
+    if sidecar.exists() and not _regular(sidecar):
+        return f"bundle row_basis.json aliased: {sidecar}"
+    writes.append((sidecar, _json.dumps(
+        {"row_basis": _reg_basis.registry_fields(
+            "vertical_slice.py"),
+         "basis_line": line},
+        indent=2, sort_keys=True, allow_nan=False) + "\n"))
+    for name in page_names:
+        page = out_dir / name
+        if not _regular(page):
+            return f"bundle page missing/aliased: {page}"
+        try:
+            text = page.read_text(encoding="utf-8")
+        except OSError as exc:
+            return f"bundle page unreadable: {page}: {exc}"
+        if comment in text:
+            continue
+        if "row_basis[" in text:
+            return (f"bundle page {page.name} already "
+                    "carries a different basis line: "
+                    "refusing to relabel")
+        visible = f"<p>{line}</p>\n{comment}\n"
+        if "</body>" in text:
+            text = text.replace(
+                "</body>", visible + "</body>", 1)
+        else:
+            text = text + "\n" + visible
+        writes.append((page, text))
+
+    # --- all validated: publish each write atomically ---
+    for target, text in writes:
+        fd, tmp = _tempfile.mkstemp(
+            dir=str(out_dir), prefix=".basis-stamp-",
+            suffix=".tmp")
+        try:
+            with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                _os.fsync(fh.fileno())
+            _os.replace(tmp, target)
+        except OSError as exc:
+            try:
+                _os.unlink(tmp)
+            except OSError:
+                pass
+            return f"bundle stamp write failed: {target}: {exc}"
+    return None
+
 def _duplicate_flag(argv, flags):
     """Duplicate flags refuse: argparse last-wins silently
     replaced the first stated value (scripts7c).  argv=None
@@ -87,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--m1-dir", default=None,
                     help="directory holding real Dukascopy bid M1 CSVs")
     args = ap.parse_args(argv)
-    print(_reg_basis.basis_line("vertical_slice.py", label="single_outcome_no_summary_rows"))
+    print(_reg_basis.basis_line("vertical_slice.py", label="bundle_outcomes"))
     for flag, value in (("--out-dir", args.out_dir),
                         ("--m1-dir", args.m1_dir)):
         if value is not None and value.strip() in ("", "-"):
@@ -216,6 +372,11 @@ def main(argv: list[str] | None = None) -> int:
                               m1_dir=args.m1_dir, results=results)
     except Exception as exc:  # noqa: BLE001 - named, not a crash
         print(f"bundle not built: {exc}", file=sys.stderr)
+        return 1
+    refusal = _stamp_bundle(out_dir)
+    if refusal is not None:
+        print(f"bundle basis not stamped: {refusal}",
+              file=sys.stderr)
         return 1
     setup = bundle.setup
     if type(setup.direction) is not int \

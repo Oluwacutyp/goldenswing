@@ -131,7 +131,8 @@ from goldenswing.execution.executor import (  # noqa: E402
     Position,
 )
 from goldenswing.execution.mt5_config import EXECUTE_PLAYBOOK_NAMES
-from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig  # noqa: E402
+from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
+from goldenswing.execution.learning import TradeJournal  # noqa: E402
 from goldenswing.execution.risk import gold_spec  # noqa: E402
 from goldenswing.live.macrotrend import compute_macrotrend  # noqa: E402
 from goldenswing.live.news import NewsCalendar  # noqa: E402
@@ -168,6 +169,37 @@ _spec_reg = _ilu_reg.spec_from_file_location(
         "replay_basis_registry.py"))
 _reg_basis = _ilu_reg.module_from_spec(_spec_reg)
 _spec_reg.loader.exec_module(_reg_basis)
+
+class _BasisJournal(TradeJournal):
+    """Engine journal stamping close records (the R rows)
+    with the registered basis at append, before the hash
+    chain seals them. Opens/notes/signals are non-trade
+    records and stay unstamped. Live run_mt5 journals
+    never get this class: replay provenance only."""
+
+    def append(self, record):
+        if type(record) is not dict:
+            # A dict subclass would bypass the stamp
+            # while TradeJournal accepts it: refuse.
+            raise TypeError(
+                "journal record is not a plain dict: "
+                "refusing an unstamppable record")
+        text = record.get("text")
+        if record.get("type") == "close" or (
+                record.get("type") == "note"
+                and type(text) is str and (
+                    " partial close " in text
+                    and "(banked " in text
+                    or text.startswith("mt5 close: ticket ")
+                    and text.rstrip().endswith("R)"))):
+            # Partial-close notes bank R that never
+            # appears in a close record; mt5 close
+            # notes carry (+xR): both are R rows.
+            record = _reg_basis.stamp_registry_row(
+                "backtest_full_engine.py", record)
+        return super().append(record)
+
+
 
 def missing_backtest_data(data_dir: Path | None = None) -> list[str]:
     """Names of backtest CSVs absent from ``data_dir`` (default DATA_DIR)."""
@@ -360,6 +392,7 @@ def format_notify_message(report: dict | None, out_dir, *, error=None,
     pb_txt = clean(window.get("only_playbook") or "all executing")
     lines = [
         "📊 Backtest done — whole engine",
+        _reg_basis.basis_line("backtest_full_engine.py"),
         "",
         (f"period: `{clean(window.get('start', '?'))}` → "
          f"`{clean(window.get('end_open', '?'))}` · "
@@ -564,7 +597,9 @@ def notify_telegram(report: dict | None, out_dir, *, error=None,
         days = (report.get("window", {}) or {}).get("days_requested", "?")
         closed = (report.get("trades", {}) or {}).get("closed", 0)
         caption = (f"📊 Backtest results — {days} days — {closed} closed "
-                   f"trades — drop back to Muse for review")
+                   f"trades — drop back to Muse for review\n"
+                   + _reg_basis.basis_line(
+                       "backtest_full_engine.py"))
         ok2, detail2 = send_telegram_document(token, chat_id, results,
                                                caption, opener=opener)
         if not ok2:
@@ -1305,6 +1340,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
                         clock=lambda: clock.now_dt())
     runner = MT5Runner(cfg, feed=feed, executor=executor, senders=[],
                        news_calendar=news)
+    if type(runner.journal) is TradeJournal:
+        runner.journal.__class__ = _BasisJournal
+    elif type(runner.journal) is not _BasisJournal:
+        raise RuntimeError(
+            "runner journal is not the exact "
+            "TradeJournal: refusing to run with "
+            "unstamped close records")
     # RiskGuards day/week windows follow SIM time, not wall time.
     runner.guards._today_fn = clock.now_date  # noqa: SLF001 - driver only
 
@@ -1319,7 +1361,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
     print(f"run: {elapsed:.1f}s wall | stats: {stats}")
 
     # -------------------------------------------------------- analysis
-    report = _reg_basis.stamp_result_basis(
+    report = _reg_basis.stamp_nested_basis(
         "backtest_full_engine.py",
         analyze(out / "mt5_journal.jsonl", runner, stats,
                      frames, broker, ticks))
@@ -1796,9 +1838,26 @@ def analyze(journal_path: Path, runner, stats: dict,
     }
 
 
-def print_report(report: dict) -> None:
+def print_report(report: dict,
+                 script: str = "backtest_full_engine.py") -> None:
     t = report["trades"]
+    stamped = report.get("row_basis")
+    if stamped is not None and stamped != \
+            _reg_basis.registry_fields(script):
+        raise ValueError(
+            "print_report script does not match the "
+            "report's stamped row_basis: refusing to "
+            "dress a foreign report")
     print("\n================ FULL-ENGINE BACKTEST ================")
+    if script == "backtest_mt5_full.py":
+        print(_reg_basis.basis_line("backtest_mt5_full.py"))
+    elif script == "backtest_full_engine.py":
+        print(_reg_basis.basis_line(
+            "backtest_full_engine.py"))
+    else:
+        raise ValueError(
+            f"print_report script {script!r} has no "
+            "audited basis: refusing to dress the report")
     print(f"window: {report['window']['start']} -> "
           f"{report['window']['end_open']} | "
           f"ticks {report['window']['ticks']:,}")

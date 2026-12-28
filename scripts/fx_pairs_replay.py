@@ -101,18 +101,20 @@ def main() -> int:
                      or (Path(args.out).exists() and not Path(args.out).is_file())):
         print(f"--out {args.out} is a symlink/directory — refusing")
         return 2
-    result = _reg_basis.stamp_result_basis(
-        "fx_pairs_replay.py", measure_export(args.path))
-    symbols = result.get("symbols") if type(result) is dict \
+    raw = measure_export(args.path)
+    symbols = raw.get("symbols") if type(raw) is dict \
         else None
     if (type(symbols) is not dict or not symbols
             or not all(type(k) is str and type(v) is dict
                        for k, v in symbols.items())):
         # Zero/forged symbols used to overwrite --out, then
         # return 3 over the destroyed previous report; a
-        # truthy string "symbols" returned 0.
+        # truthy string "symbols" returned 0. Validate
+        # before stamping so inconclusive stays rc=3.
         print("INCONCLUSIVE: export carried no measured symbols")
         return 3
+    result = _reg_basis.stamp_nested_basis(
+        "fx_pairs_replay.py", raw)
     try:
         text = json.dumps(result, indent=1, allow_nan=False)
     except (ValueError, TypeError):

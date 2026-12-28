@@ -433,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OSError, KeyError) as exc:
         print(f"cannot measure: {exc}", file=sys.stderr)
         return 2
-    result = _reg_basis.stamp_result_basis(
+    result = _reg_basis.stamp_nested_basis(
         "measure_evidence.py", result)
     summary = {k: v for k, v in result.items() if k != "rows"}
     print(json.dumps(summary, indent=2, sort_keys=True, default=str,
