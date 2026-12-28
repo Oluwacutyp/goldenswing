@@ -194,6 +194,23 @@ heal_forward_fork_unverified. Legacy /1-/4 journals
 and /1-/2 state migrate named unsequenced-legacy /
 seq 0.
 
+Stale-seq policy: anchor_record_seq_check alarms
+anchor_record_stale_seq by default (a legit historical
+artifact in a busy directory is also stale, so alarm
+fatigue is the honest default, never dressed current).
+Consumers that earn freshness pass require_current=True
+(or max_seq_lag=N; env GS_PUBLISH_JOURNAL_REQUIRE_
+CURRENT=1 / GS_PUBLISH_JOURNAL_MAX_SEQ_LAG=<digits>,
+tri-state: explicit wins, explicit False vetoes env
+named, junk env/param refuses fail-closed) and stale,
+legacy, pre-only, unknown-current, and ancestry-
+unverified records then refuse by name with seq_lag.
+Fit fresh_gate requires current explicitly. Reader
+reads are dir_fd-pinned (reader_read) under the reader
+lock, so rename+replace cannot swap bytes mid-read;
+recheck refuses a replaced name, and rename-back to
+the same inode is the same directory, named residual.
+
 Path-race narrowing: locked file operations
 (stage/backup/journal/target read, write, replace,
 unlink) are dir_fd-relative (openat-style), so they
@@ -2355,9 +2372,96 @@ def _head_field(record, name):
     return val, False
 
 
+def _stale_policy(require_current, max_seq_lag):
+    """Resolve (require, max_lag, policy, source,
+    refusal). Tri-state: explicit param wins over env;
+    explicit False/None-lag veto is named, never silent;
+    junk param or junk env refuses fail-closed (a
+    mis-set freshness gate must not degrade to alarm)."""
+    env_req = os.environ.get(
+        "GS_PUBLISH_JOURNAL_REQUIRE_CURRENT")
+    env_lag = os.environ.get(
+        "GS_PUBLISH_JOURNAL_MAX_SEQ_LAG")
+    if require_current is not None and \
+            type(require_current) is not bool:
+        return None, None, "junk", "explicit", (
+            "require_current junk (exact bool/None "
+            "only); refusing")
+    if max_seq_lag is not None and \
+            max_seq_lag is not False and (
+            type(max_seq_lag) is not int
+            or isinstance(max_seq_lag, bool)
+            or max_seq_lag < 0
+            or max_seq_lag > 1000000):
+        return None, None, "junk", "explicit", (
+            "max_seq_lag junk (exact int "
+            "0..1000000/None only); refusing")
+    source = "default_alarm"
+    require = require_current
+    if require is None:
+        if env_req is None or env_req == "0":
+            require = False
+            if env_req == "0":
+                source = "env_off"
+        elif env_req == "1":
+            require = True
+            source = "env_persistent"
+        else:
+            return None, None, "junk", "env", (
+                "GS_PUBLISH_JOURNAL_REQUIRE_CURRENT "
+                "junk (0/1 only); refusing "
+                "fail-closed")
+    elif require is False and env_req == "1":
+        source = "explicit_veto_env"
+    elif require is True:
+        source = "explicit"
+    # Per-knob matrix: an explicit knob ignores its
+    # env entirely (armed or junk, veto named when it
+    # overrides an armed env); an unset knob reads
+    # env and junk env refuses fail-closed. Explicit
+    # require_current=False does not swallow the lag
+    # knob, and vice versa.
+    lag = max_seq_lag
+    if lag is False:
+        # Explicit disarm: vetoes env lag, policy
+        # stays alarm (writer self-read exemption).
+        if env_lag is not None and source in (
+                "default_alarm", "env_off"):
+            source = "explicit_veto_env"
+        lag = None
+    elif lag is None:
+        if env_lag is not None:
+            if not re.fullmatch(r"[0-9]{1,7}",
+                                env_lag) or \
+                    int(env_lag) > 1000000:
+                return None, None, "junk", "env", (
+                    "GS_PUBLISH_JOURNAL_MAX_SEQ_LAG "
+                    "junk (ASCII digits, "
+                    "<=1000000 only); refusing "
+                    "fail-closed")
+            lag = int(env_lag)
+            if source in ("default_alarm", "env_off"):
+                source = "env_persistent"
+    elif env_lag is not None and source in (
+            "default_alarm", "env_off"):
+        source = "explicit_veto_env"
+    elif source in ("default_alarm", "env_off"):
+        source = "explicit"
+    if require:
+        policy = "require_current"
+    elif lag is not None:
+        policy = f"max_seq_lag_{lag}"
+    else:
+        policy = "alarm"
+    return require, lag, policy, source, None
+
+
 def anchor_record_seq_check(pre, post, status,
                             keyed=False,
-                            authenticated=False):
+                            authenticated=False,
+                            require_current=None,
+                            max_seq_lag=None,
+                            _stale_source=None):
     """Seq/head replay check for a sealed pre/post pair
     against current anchor_status. Returns (alarms,
     refusal|None, info). A byte-identical old artifact
@@ -2365,10 +2469,12 @@ def anchor_record_seq_check(pre, post, status,
     clean current anchor, but its publish_seq is far
     behind current seq: named anchor_record_stale_seq
     (superseded-or-replayed, indistinguishable from
-    seq alone -- alarm + info, never dressed current,
-    never refused: a legit historical artifact in a
-    busy directory is also stale; consumers that earn
-    anything from freshness must downgrade on it).
+    seq alone -- alarm + info, never dressed current;
+    refused only under require_current/max_seq_lag
+    policy: a legit historical artifact in a busy
+    directory is also stale, so the default stays
+    alarm; consumers that earn anything from
+    freshness require current or downgrade on it).
     Current seq behind the record, head mismatch at
     equal seq, post present without its postbind
     publish in state, incoherent ordering, junk/null
@@ -2384,12 +2490,24 @@ def anchor_record_seq_check(pre, post, status,
     not closed here."""
     alarms = []
     suffix = "" if authenticated else "_unauthenticated"
+    _require, _max_lag, _policy, _psource, _pref = \
+        _stale_policy(require_current, max_seq_lag)
     info = {"anchor_seq_status": "legacy_missing",
             "record_publish_seq": None,
             "current_seq": None, "current_head": None,
+            "seq_lag": None,
+            "stale_policy": _policy,
+            "stale_policy_source": (
+                _stale_source or _psource),
+            "current_anchor_mode": (status or {}).get(
+                "anchor_mode")
+            if type(status) is dict else None,
             "state_auth": (status or {}).get(
                 "state_auth")
             if type(status) is dict else None}
+    if _pref is not None:
+        return alarms, _pref, info
+    _armed = bool(_require) or _max_lag is not None
     if type(status) is not dict:
         return alarms, "anchor status junk; refusing", info
     cur_seq, cur_junk = _seq_field(status, "seq")
@@ -2423,6 +2541,13 @@ def anchor_record_seq_check(pre, post, status,
             alarms.append("anchor_post_missing")
             info["anchor_seq_status"] = \
                 "pre_only" + suffix
+            if _armed:
+                return alarms, (
+                    "anchor record pre-only (no "
+                    "postbind) under armed stale "
+                    f"policy {_policy} (lag "
+                    "unmeasurable); refusing -- "
+                    "republish"), info
         else:
             alarms.append("anchor_seq_missing")
             if keyed:
@@ -2430,6 +2555,13 @@ def anchor_record_seq_check(pre, post, status,
                     "anchor record seq missing while "
                     "a key is available (legacy "
                     "downgrade); refusing -- "
+                    "republish"), info
+            if _armed:
+                return alarms, (
+                    "anchor record seq missing "
+                    "(legacy) under armed stale "
+                    f"policy {_policy} (lag "
+                    "unmeasurable); refusing -- "
                     "republish"), info
         return alarms, None, info
     pub_seq, junk = _seq_field(post, "publish_seq")
@@ -2449,6 +2581,12 @@ def anchor_record_seq_check(pre, post, status,
             return alarms, (
                 "anchor record seq missing while a "
                 "key is available (legacy downgrade); "
+                "refusing -- republish"), info
+        if _armed:
+            return alarms, (
+                "anchor record seq missing (legacy) "
+                "under armed stale policy "
+                f"{_policy} (lag unmeasurable); "
                 "refusing -- republish"), info
         return alarms, None, info
     if pub_seq == 0 or not pub_head:
@@ -2479,7 +2617,13 @@ def anchor_record_seq_check(pre, post, status,
     if cur_seq is None:
         alarms.append("anchor_current_seq_unknown")
         info["anchor_seq_status"] = "unknown_current"
+        if _armed:
+            return alarms, (
+                "anchor current seq unknown under "
+                f"armed stale policy {_policy}; "
+                "refusing"), info
         return alarms, None, info
+    info["seq_lag"] = cur_seq - (pub_seq + 1)
     if cur_seq < pub_seq:
         return alarms, (
             f"anchor publish seq {pub_seq} ahead of "
@@ -2522,16 +2666,44 @@ def anchor_record_seq_check(pre, post, status,
         alarms.append(
             "anchor_head_ancestry_unverified")
         info["anchor_head_ancestry"] = "unverified"
+    info["seq_lag"] = cur_seq - (pub_seq + 1)
+    if _armed and info.get(
+            "anchor_head_ancestry") == "unverified":
+        info["anchor_seq_status"] = (
+            "current" if info["seq_lag"] == 0
+            else "stale_seq") + suffix
+        return alarms, (
+            "anchor head ancestry unverified under "
+            f"armed stale policy {_policy} (seen "
+            "ledger cannot chain publish head to "
+            "current head; pruned/forked ledger); "
+            "refusing -- republish"), info
     if cur_seq == pub_seq + 1:
         info["anchor_seq_status"] = "current" + suffix
         return alarms, None, info
     alarms.append("anchor_record_stale_seq")
     info["anchor_seq_status"] = "stale_seq" + suffix
+    if _require or (_max_lag is not None
+                    and info["seq_lag"] > _max_lag):
+        return alarms, (
+            f"anchor record stale seq (publish seq "
+            f"{pub_seq}, current seq {cur_seq}, "
+            f"seq_lag {info['seq_lag']}; superseded-"
+            "or-replayed) under "
+            f"{_policy} policy; refusing -- "
+            "republish in a dedicated directory "
+            "(lag is directory-global: any "
+            "intervening publish counts) or pass "
+            "require_current=False explicitly for "
+            "a historical read"), info
     return alarms, None, info
 
 class _ReaderLock:
     """Held reader lock: truthy, carries mode/alarms
-    so validators surface dir-only honesty in returns."""
+    so validators surface dir-only honesty in returns.
+    _dir_fd pins the locked directory inode: reader_
+    read opens names relative to it, so a rename+
+    replace of the path cannot swap bytes mid-read."""
     def __init__(self, directory, fds, mode,
                  alarms, dir_ino, legacy_ino):
         self.directory = directory
@@ -2540,47 +2712,182 @@ class _ReaderLock:
         self.alarms = alarms
         self._dir_ino = dir_ino
         self._dir_dev = None
+        self._dir_fd = fds[0] if fds else None
         self._legacy_ino = legacy_ino
+        self._legacy_dev = None
+        self._parent_fd = None
+        self._dir_name = None
     def __bool__(self):
         return True
 
 
+def _stat_at(fd, name):
+    return os.stat(name, dir_fd=fd,
+                   follow_symlinks=False)
+
+
 def reader_lock_recheck(held):
-    """Refusal string if the directory was renamed/
-    replaced or a legacy lock appeared during a
-    dir-only read (legacy publisher race), else None."""
+    """Refusal string if the directory name was
+    renamed/replaced, a legacy lock appeared/replaced/
+    vanished in the pinned directory inode, or the
+    parent-relative name no longer names the locked
+    inode, else None. Checks run against the pinned
+    dir_fd AND the path: bytes read via reader_read
+    came from the locked inode even under rename, so
+    a replaced name refuses instead of laundering a
+    different directory's artifact. Rename away and
+    back to the same inode is the same directory --
+    indistinguishable and honestly not refused."""
     if not held or type(held) is bool:
         return None
     try:
-        info = os.stat(str(held.directory))
+        info = os.stat(str(held.directory),
+                       follow_symlinks=False)
     except OSError as exc:
         return (f"reader lock directory vanished "
                 f"during read: {exc}")
-    if info.st_ino != held._dir_ino or (
+    if not _stat.S_ISDIR(info.st_mode) or \
+            info.st_ino != held._dir_ino or (
             getattr(held, "_dir_dev", None) is not None
             and info.st_dev != held._dir_dev):
         return ("reader lock directory renamed/replaced "
                 "during read; refusing")
-    legacy = Path(held.directory) / LOCK_NAME
+    if getattr(held, "_parent_fd", None) is not None \
+            and held._dir_name:
+        try:
+            pinfo = _stat_at(held._parent_fd,
+                             held._dir_name)
+        except OSError:
+            return ("reader lock directory name "
+                    "vanished from parent during "
+                    "read; refusing")
+        if pinfo.st_ino != held._dir_ino or (
+                held._dir_dev is not None
+                and pinfo.st_dev != held._dir_dev):
+            return ("reader lock directory renamed/"
+                    "replaced during read (parent "
+                    "check); refusing")
+    dir_fd = getattr(held, "_dir_fd", None)
     if held._legacy_ino is None:
-        if os.path.lexists(legacy):
+        appeared = False
+        if dir_fd is not None:
+            try:
+                _stat_at(dir_fd, LOCK_NAME)
+                appeared = True
+            except OSError as _exc:
+                if _exc.errno != errno.ENOENT:
+                    return ("legacy publish lock "
+                            "check failed during "
+                            f"dir-only read: {_exc}; "
+                            "refusing")
+                appeared = False
+        if appeared or os.path.lexists(
+                Path(held.directory) / LOCK_NAME):
             return ("legacy publish lock appeared "
                     "during dir-only read "
                     "(legacy publisher race); "
                     "refusing")
     else:
-        try:
-            linfo = os.stat(str(legacy))
-        except OSError:
-            return ("legacy publish lock vanished "
-                    "during read; refusing")
-        if linfo.st_ino != held._legacy_ino or (
-                getattr(held, "_legacy_dev", None)
-                is not None
-                and linfo.st_dev != held._legacy_dev):
-            return ("legacy publish lock replaced "
-                    "during read; refusing")
+        for label, getter in (
+                ("pinned", lambda: _stat_at(
+                    dir_fd, LOCK_NAME)
+                 if dir_fd is not None else None),
+                ("path", lambda: os.stat(
+                    str(Path(held.directory)
+                        / LOCK_NAME),
+                    follow_symlinks=False))):
+            try:
+                linfo = getter()
+            except OSError:
+                return ("legacy publish lock vanished "
+                        f"during read ({label}); "
+                        "refusing")
+            if linfo is None:
+                continue
+            if not _stat.S_ISREG(linfo.st_mode) or \
+                    linfo.st_nlink != 1 or \
+                    linfo.st_ino != held._legacy_ino or (
+                    getattr(held, "_legacy_dev", None)
+                    is not None
+                    and linfo.st_dev
+                    != held._legacy_dev):
+                return ("legacy publish lock replaced "
+                        f"during read ({label}); "
+                        "refusing")
     return None
+
+
+def reader_read(held, name):
+    """Read one plain file name from the pinned locked
+    directory inode (dir_fd-relative, O_NOFOLLOW,
+    regular, nlink 1, identity re-stat after read).
+    Raises PublishRefused on junk/aliased/swapped
+    names; OSError propagates for missing/unreadable.
+    This is the ABA narrowing: path rename+replace
+    cannot substitute another directory's bytes."""
+    if not held or type(held) is bool or \
+            getattr(held, "_dir_fd", None) is None:
+        raise PublishRefused(
+            "reader_read without a held reader lock; "
+            "refusing unlocked read")
+    if type(name) is not str or not name or \
+            "/" in name or "\\" in name or \
+            name in (".", "..") or "\x00" in name:
+        raise PublishRefused(
+            f"reader_read name junk: {name!r}")
+    pre = _stat_at(held._dir_fd, name)
+    if not _stat.S_ISREG(pre.st_mode) or \
+            pre.st_nlink != 1:
+        raise PublishRefused(
+            f"reader_read aliased file: {name}")
+    if pre.st_size > 64 * 1024 * 1024:
+        raise PublishRefused(
+            f"reader_read oversized file: {name} "
+            f"({pre.st_size} bytes > 64MiB cap)")
+    fd = os.open(name, os.O_RDONLY
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0),
+                 dir_fd=held._dir_fd)
+    try:
+        before = os.fstat(fd)
+        if not _stat.S_ISREG(before.st_mode) or \
+                before.st_nlink != 1:
+            raise PublishRefused(
+                f"reader_read aliased file: {name}")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(fd)
+        named = _stat_at(held._dir_fd, name)
+        if (before.st_dev, before.st_ino,
+                before.st_size, before.st_mtime_ns,
+                before.st_ctime_ns) != (
+                after.st_dev, after.st_ino,
+                after.st_size, after.st_mtime_ns,
+                after.st_ctime_ns) or (
+                pre.st_dev, pre.st_ino,
+                pre.st_mtime_ns, pre.st_ctime_ns) != (
+                before.st_dev, before.st_ino,
+                before.st_mtime_ns,
+                before.st_ctime_ns) or (
+                named.st_dev, named.st_ino,
+                named.st_mtime_ns,
+                named.st_ctime_ns) != (
+                before.st_dev, before.st_ino,
+                before.st_mtime_ns,
+                before.st_ctime_ns) or \
+                named.st_nlink != 1 or \
+                sum(len(c) for c in chunks) != \
+                before.st_size:
+            raise PublishRefused(
+                f"reader_read file swapped during "
+                f"read: {name}; refusing")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
@@ -2592,14 +2899,17 @@ def reader_lock(directory):
     only the legacy lock is excluded too). Non-blocking:
     a live publisher yields False (caller refuses naming
     it) instead of deadlocking, including same-process.
-    O_NOFOLLOW + identity re-check; flock failure yields
+    O_NOFOLLOW + dev/ino/nlink identity re-checks, legacy
+    opened dir_fd-relative in the pinned inode, parent
+    fd held for name recheck; flock failure yields
     False, never silently unlocked. Read-only dirs: an
     existing legacy lock opens O_RDONLY (shared flock
     needs no write); an absent legacy lock that cannot
     be created yields a dir-only lock named in mode/
     alarms (no legacy publisher can hold an absent
     lock; reader_lock_recheck refuses if one appears
-    during the read). Creates only the legacy lock."""
+    in the pinned inode during the read). Creates only
+    the legacy lock."""
     fds = []
     held_obj = False
     try:
@@ -2609,30 +2919,40 @@ def reader_lock(directory):
                      | getattr(os, "O_NOFOLLOW", 0))
         fds.append(fd)
         held = os.fstat(fd)
-        info = os.stat(str(directory))
-        if held.st_ino == info.st_ino:
+        info = os.stat(str(directory),
+                       follow_symlinks=False)
+        if (held.st_dev, held.st_ino) == \
+                (info.st_dev, info.st_ino) and \
+                _stat.S_ISDIR(held.st_mode):
             fcntl.flock(fd, fcntl.LOCK_SH
                         | fcntl.LOCK_NB)
             legacy = Path(directory) / LOCK_NAME
             mode = "dir_and_legacy"
             alarms = []
             legacy_ino = None
+            legacy_dev = None
             lfd = None
             try:
                 lfd = os.open(
-                    str(legacy),
+                    LOCK_NAME,
                     os.O_RDWR | os.O_CREAT
                     | getattr(os, "O_NOFOLLOW", 0),
-                    0o644)
+                    0o644, dir_fd=fd)
             except OSError as _exc:
-                if os.path.lexists(legacy):
+                try:
+                    _stat_at(fd, LOCK_NAME)
+                    _exists = True
+                except OSError:
+                    _exists = False
+                if _exists:
                     # Read-only file/dir: shared flock
                     # on an O_RDONLY fd still excludes
                     # an exclusive legacy publisher.
                     lfd = os.open(
-                        str(legacy),
+                        LOCK_NAME,
                         os.O_RDONLY
-                        | getattr(os, "O_NOFOLLOW", 0))
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=fd)
                 elif _exc.errno in (
                         errno.EACCES, errno.EPERM,
                         errno.EROFS):
@@ -2646,21 +2966,55 @@ def reader_lock(directory):
             if lfd is not None:
                 fds.append(lfd)
                 lst = os.fstat(lfd)
-                linfo = os.stat(str(legacy))
-                if lst.st_ino != linfo.st_ino or \
-                        not _regular(legacy):
+                linfo = _stat_at(fd, LOCK_NAME)
+                pinfo = os.stat(str(legacy),
+                                follow_symlinks=False)
+                if (lst.st_dev, lst.st_ino) != \
+                        (linfo.st_dev, linfo.st_ino) or \
+                        (lst.st_dev, lst.st_ino) != \
+                        (pinfo.st_dev, pinfo.st_ino) or \
+                        not _stat.S_ISREG(lst.st_mode) or \
+                        lst.st_nlink != 1:
                     raise OSError(
                         "legacy lock identity mismatch")
                 legacy_ino = lst.st_ino
+                legacy_dev = lst.st_dev
                 fcntl.flock(lfd, fcntl.LOCK_SH
                             | fcntl.LOCK_NB)
             held_obj = _ReaderLock(
                 directory, fds, mode, alarms,
                 held.st_ino, legacy_ino)
             held_obj._dir_dev = held.st_dev
-            held_obj._legacy_dev = (
-                os.fstat(lfd).st_dev
-                if lfd is not None else None)
+            held_obj._legacy_dev = legacy_dev
+            # Parent pin for name recheck (best effort:
+            # failure alarms, path recheck still runs).
+            try:
+                _dir_path = Path(directory)
+                if not _dir_path.name:
+                    held_obj.alarms = list(
+                        held_obj.alarms) + [
+                        "reader_lock_parent_unverified"]
+                if _dir_path.name:
+                    pfd = os.open(
+                        str(_dir_path.parent or "."),
+                        os.O_RDONLY
+                        | getattr(os, "O_DIRECTORY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0))
+                    fds.append(pfd)
+                    held_obj._parent_fd = pfd
+                    held_obj._dir_name = _dir_path.name
+                    _pin = _stat_at(pfd, _dir_path.name)
+                    if (_pin.st_dev, _pin.st_ino) != \
+                            (held.st_dev, held.st_ino):
+                        raise OSError(
+                            "parent name identity "
+                            "mismatch")
+            except OSError:
+                if held_obj._parent_fd is not None:
+                    raise
+                held_obj.alarms = list(
+                    held_obj.alarms) + [
+                    "reader_lock_parent_unverified"]
     except OSError:
         held_obj = False
     try:
@@ -2675,6 +3029,31 @@ def reader_lock(directory):
                 os.close(fd)
             except OSError:
                 pass
+
+
+def reader_status_recheck(held, status, directory):
+    """Refusal if re-read anchor_status differs from
+    the status the seq check trusted (seq/head/seen/
+    mode/blocked). Status reads are path-based while
+    artifact bytes are dir_fd-pinned; an ABA directory
+    swap during the first status read is caught when
+    the name is back to the locked inode at recheck
+    and the re-read disagrees. A swap sustained across
+    both reads is caught by reader_lock_recheck."""
+    if type(status) is not dict:
+        return None
+    again = anchor_status(
+        directory, allow_rollback=False,
+        allow_unbound=False)
+    keys = ("seq", "head", "seen_txids",
+            "anchor_mode", "blocked", "state_auth")
+    if any(again.get(k) != status.get(k)
+           for k in keys):
+        return ("anchor status changed during read "
+                "(directory swap or concurrent "
+                "publish); refusing")
+    return None
+
 
 def _acquire_lock(directory: Path):
     """Hold BOTH locks: flock on the directory fd and

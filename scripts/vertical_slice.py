@@ -356,7 +356,9 @@ def _stamp_bundle(out_dir, anchor_info=None) -> str | None:
     return None
 
 def _validate_stamped_bundle(out_dir,
-                             anchor_info=None) -> str | None:
+                             anchor_info=None,
+                             require_current=None,
+                             max_seq_lag=None) -> str | None:
     with _journal.reader_lock(out_dir) as _held:
         if not _held:
             return ("stamped bundle reader lock "
@@ -375,6 +377,11 @@ def _validate_stamped_bundle(out_dir,
         import re as _re
         line = _reg_basis.basis_line(
             "vertical_slice.py", label="bundle_outcomes")
+        _pol = _journal._stale_policy(
+            require_current, max_seq_lag)
+        _pref = _pol[4]
+        if _pref is not None:
+            return f"stamped bundle {_pref}"
         if out_dir.is_symlink() or not out_dir.is_dir():
             return f"stamped bundle dir aliased: {out_dir}"
         _blocked = _journal.journal_blocks(
@@ -406,7 +413,8 @@ def _validate_stamped_bundle(out_dir,
 
         def _load(name):
             return _json.loads(
-                (out_dir / name).read_bytes().decode("utf-8"),
+                _journal.reader_read(
+                    _held, name).decode("utf-8"),
                 object_pairs_hook=_no_dupes,
                 parse_constant=_no_constant)
 
@@ -584,15 +592,21 @@ def _validate_stamped_bundle(out_dir,
             if path.is_symlink() or not path.is_file() or \
                     path.stat().st_nlink != 1:
                 return f"stamped bundle file aliased: {name}"
+            try:
+                _raw = _journal.reader_read(_held, name)
+            except (_journal.PublishRefused,
+                    OSError) as exc:
+                return (f"stamped bundle pinned read "
+                        f"refused: {name}: {exc}")
             if _hashlib.sha256(
-                    path.read_bytes()).hexdigest() != sha:
+                    _raw).hexdigest() != sha:
                 return (f"stamped bundle manifest sha "
                         f"mismatch: {name} (cross-run mix "
                         "or half-stamped; refusing)")
             if name.endswith(".html") and \
                     not name.startswith("chart_"):
-                if line not in path.read_text(
-                        encoding="utf-8", errors="replace"):
+                if line not in _raw.decode(
+                        "utf-8", errors="replace"):
                     return (f"stamped bundle {name} lacks "
                             "basis line")
         setups = doc.get("setups")
@@ -632,7 +646,10 @@ def _validate_stamped_bundle(out_dir,
             _journal.anchor_record_seq_check(
                 _pre, _post, _status, keyed=_keyed,
                 authenticated=_keyed and not
-                _auth_alarms_all)
+                _auth_alarms_all,
+                require_current=_pol[0],
+                max_seq_lag=_pol[1],
+                _stale_source=_pol[3])
         _journal.surface_auth_alarms(
             _seq_alarms, where="bundle-sidecar-seq")
         if type(anchor_info) is dict:
@@ -651,6 +668,10 @@ def _validate_stamped_bundle(out_dir,
         _recheck = _journal.reader_lock_recheck(_held)
         if _recheck is not None:
             return f"stamped bundle {_recheck}"
+        _srecheck = _journal.reader_status_recheck(
+            _held, _status, out_dir)
+        if _srecheck is not None:
+            return f"stamped bundle {_srecheck}"
         if type(anchor_info) is dict:
             anchor_info.update({
                 "anchor_auth_alarms": sorted(set(
@@ -834,7 +855,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     _ainfo = {}
     refusal = _validate_stamped_bundle(
-        out_dir, anchor_info=_ainfo)
+        out_dir, anchor_info=_ainfo,
+        require_current=False,
+        max_seq_lag=False)
     if refusal is not None:
         print(f"stamped bundle invalid: {refusal}",
               file=sys.stderr)

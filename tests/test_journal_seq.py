@@ -30,7 +30,9 @@ def _no_env(monkeypatch):
                  "GS_PUBLISH_JOURNAL_ALLOW_UNBOUND",
                  "GS_PUBLISH_JOURNAL_ALLOW_STALE",
                  "GS_PUBLISH_JOURNAL_ALLOW_ROLLBACK",
-                 "GS_PUBLISH_JOURNAL_ANCHOR_PATH"):
+                 "GS_PUBLISH_JOURNAL_ANCHOR_PATH",
+                 "GS_PUBLISH_JOURNAL_REQUIRE_CURRENT",
+                 "GS_PUBLISH_JOURNAL_MAX_SEQ_LAG"):
         monkeypatch.delenv(name, raising=False)
 
 

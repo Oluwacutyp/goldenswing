@@ -797,7 +797,9 @@ def _write_verdict_with_basis(out: Path, verdict,
     return sidecar
 
 def validate_gate_basis_sidecar(out: Path,
-                               anchor_info=None) -> dict:
+                               anchor_info=None,
+                               require_current=None,
+                               max_seq_lag=None) -> dict:
     with _journal.reader_lock(out.parent) as _held:
         if not _held:
             raise ValueError(
@@ -808,6 +810,12 @@ def validate_gate_basis_sidecar(out: Path,
         """Reader: refuse legacy (no sidecar), sha-mismatch
         over exact bytes, foreign basis, incoherent verdict,
         or measured subdicts that do not recompute."""
+        _pol = _journal._stale_policy(
+            require_current, max_seq_lag)
+        _pref = _pol[4]
+        if _pref is not None:
+            raise ValueError(
+                f"gate verdict/basis {_pref}")
         sidecar = _basis_sidecar_path(out)
         _blocked = _journal.journal_blocks(
             out.parent, names=[out.name, sidecar.name],
@@ -846,14 +854,23 @@ def validate_gate_basis_sidecar(out: Path,
         def _no_constant(name):
             raise ValueError(f"non-finite JSON constant {name}")
 
-        verdict_bytes = out.read_bytes()
+        try:
+            verdict_bytes = _journal.reader_read(
+                _held, out.name)
+            sidecar_bytes = _journal.reader_read(
+                _held, sidecar.name)
+        except (_journal.PublishRefused,
+                OSError) as exc:
+            raise ValueError(
+                "gate verdict/basis pinned read "
+                f"refused: {exc}") from exc
         try:
             verdict = json.loads(
                 verdict_bytes.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
                 parse_constant=_no_constant)
             doc = json.loads(
-                sidecar.read_bytes().decode("utf-8"),
+                sidecar_bytes.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
                 parse_constant=_no_constant)
         except (ValueError, UnicodeDecodeError,
@@ -1012,9 +1029,25 @@ def validate_gate_basis_sidecar(out: Path,
                 {"seq": None, "head": None},
                 keyed=_keyed,
                 authenticated=_keyed and not
-                _auth_alarms_all)
+                _auth_alarms_all,
+                require_current=_pol[0],
+                max_seq_lag=_pol[1],
+                _stale_source=_pol[3])
         _journal.surface_auth_alarms(
             _seq_alarms, where="gate-sidecar-seq")
+        if type(anchor_info) is dict:
+            # Info before refusal: a stale refusal
+            # still names lag/policy to the caller.
+            anchor_info.update({
+                "anchor_auth_alarms": sorted(set(
+                    _auth_alarms_all)),
+                "anchor_seq_alarms": _seq_alarms,
+                "reader_lock_mode": getattr(
+                    _held, "mode", "unknown"),
+                "reader_lock_alarms": list(
+                    getattr(_held, "alarms", [])
+                    or []),
+                **_seq_info})
         if _seq_refusal is not None:
             raise ValueError(
                 "gate basis anchor seq replay "
@@ -1027,6 +1060,12 @@ def validate_gate_basis_sidecar(out: Path,
         if _recheck is not None:
             raise ValueError(
                 f"gate verdict/basis {_recheck}")
+        _srecheck = _journal.reader_status_recheck(
+            _held, _status, out.parent) \
+            if _status is not None else None
+        if _srecheck is not None:
+            raise ValueError(
+                f"gate verdict/basis {_srecheck}")
         doc["publish_anchor_pre"] = _pre
         doc["publish_anchor_post"] = _post
         if type(anchor_info) is dict:
@@ -1351,8 +1390,13 @@ def main(argv: list[str] | None = None) -> int:
         _sidecar = _write_verdict_with_basis(
             args.out, verdict, extras)
         _ainfo = {}
+        # Writer self-read: born-stale interleave in
+        # a shared dir must not report unwritten;
+        # freshness earning is fit's require_current.
         validate_gate_basis_sidecar(
-            args.out, anchor_info=_ainfo)
+            args.out, anchor_info=_ainfo,
+            require_current=False,
+            max_seq_lag=False)
         if _ainfo.get("anchor_seq_alarms") or \
                 _ainfo.get("anchor_auth_alarms"):
             print("anchor validation alarms: "

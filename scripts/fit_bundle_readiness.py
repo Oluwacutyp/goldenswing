@@ -215,7 +215,10 @@ def readiness(*, export=None, manifest=None, identity=None,
             "no gate verdict supplied; >=1 complete "
             "fresh block gate PASS + causal pass owed")
     else:
+        _ainfo = {}
         try:
+            _verdict_bytes = Path(
+                gate_verdict).read_bytes()
             doc = _strict_json(gate_verdict)
             import importlib.util as _ilu
             _spec = _ilu.spec_from_file_location(
@@ -224,9 +227,35 @@ def readiness(*, export=None, manifest=None, identity=None,
                     "gate_evaluation.py"))
             _gate_mod = _ilu.module_from_spec(_spec)
             _spec.loader.exec_module(_gate_mod)
-            _ainfo = {}
+            # fresh_gate earns freshness: stale/
+            # replayed verdict refuses, not alarms.
             _gate_mod.validate_gate_basis_sidecar(
-                Path(gate_verdict), anchor_info=_ainfo)
+                Path(gate_verdict), anchor_info=_ainfo,
+                require_current=True)
+            if Path(gate_verdict).read_bytes() != \
+                    _verdict_bytes:
+                raise ValueError(
+                    "gate verdict changed during "
+                    "validation (decided doc is not "
+                    "the validated doc); refusing")
+            _mode = str(_ainfo.get(
+                "current_anchor_mode") or "")
+            if _ainfo.get("reader_lock_alarms") or \
+                    any(t in _mode for t in (
+                        "optout", "genesis",
+                        "migration_unverified",
+                        "in_dir_only", "unavailable")):
+                raise ValueError(
+                    "gate verdict anchor honesty "
+                    f"mode={_mode!r} reader_lock="
+                    f"{_ainfo.get('reader_lock_alarms')} "
+                    "lag="
+                    f"{_ainfo.get('seq_lag')} policy="
+                    f"{_ainfo.get('stale_policy')} "
+                    "(whole-directory restore / "
+                    "dir-only read earns no "
+                    "fresh_gate; dedicated anchored "
+                    "directory owed)")
             if _ainfo.get("anchor_seq_alarms") or \
                     _ainfo.get("anchor_auth_alarms"):
                 raise ValueError(
@@ -244,7 +273,14 @@ def readiness(*, export=None, manifest=None, identity=None,
             pieces["fresh_gate"] = _piece(
                 "blocked",
                 f"gate verdict/sidecar does not "
-                f"revalidate: {type(exc).__name__}: {exc}")
+                f"revalidate: {type(exc).__name__}: "
+                f"{exc} seq_status="
+                f"{_ainfo.get('anchor_seq_status')} "
+                f"seq_lag={_ainfo.get('seq_lag')} "
+                f"policy={_ainfo.get('stale_policy')}/"
+                f"{_ainfo.get('stale_policy_source')} "
+                f"mode="
+                f"{_ainfo.get('current_anchor_mode')}")
         else:
             if doc.get("status") == "live" \
                     and doc.get("live_allowed") is True \

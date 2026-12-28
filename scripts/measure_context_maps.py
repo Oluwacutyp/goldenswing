@@ -169,8 +169,13 @@ def publish_context_maps(out_path, all_maps) -> dict:
         where="context-postbind")
     _reread_info = {}
     try:
+        # Writer self-read exempt from armed stale
+        # policy: interleave must not tombstone a
+        # fresh publish; alarms still surface.
         load_context_maps(
-            out_path, anchor_info=_reread_info)
+            out_path, anchor_info=_reread_info,
+            require_current=False,
+            max_seq_lag=False)
     except (ValueError, OSError) as exc:
         # Restore the prior map: a failed re-read must
         # not leave the bad publish in place.
@@ -556,7 +561,9 @@ def _validate_context_maps(all_maps) -> None:
                     "does not earn overall_avg_r")
 
 
-def load_context_maps(path, anchor_info=None) -> dict:
+def load_context_maps(path, anchor_info=None,
+                      require_current=None,
+                      max_seq_lag=None) -> dict:
     with _journal.reader_lock(
             path.parent if isinstance(path, (str, Path))
             else '.') as _held:
@@ -571,6 +578,11 @@ def load_context_maps(path, anchor_info=None) -> dict:
             raise ValueError(
                 f"context map path junk: {type(path).__name__}")
         path = Path(path)
+        _pol = _journal._stale_policy(
+            require_current, max_seq_lag)
+        _pref = _pol[4]
+        if _pref is not None:
+            raise ValueError(f"context map {_pref}")
         _blocked = _journal.journal_blocks(
             path.parent, names=[path.name],
             allow_rollback=False, allow_unbound=False) \
@@ -610,8 +622,16 @@ def load_context_maps(path, anchor_info=None) -> dict:
                 f"non-finite JSON constant {name}")
 
         try:
+            _map_bytes = _journal.reader_read(
+                _held, path.name)
+        except (_journal.PublishRefused,
+                OSError) as exc:
+            raise ValueError(
+                "context map pinned read refused: "
+                f"{exc}") from exc
+        try:
             doc = json.loads(
-                path.read_bytes().decode("utf-8"),
+                _map_bytes.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
                 parse_constant=_no_constant)
         except RecursionError as exc:
@@ -628,6 +648,13 @@ def load_context_maps(path, anchor_info=None) -> dict:
                     "while a key is available "
                     "(deletion downgrade); refusing "
                     "-- republish")
+            if _pol[0] or _pol[1] is not None:
+                raise ValueError(
+                    "context anchor trace missing "
+                    "(legacy) under armed stale "
+                    f"policy {_pol[2]} (lag "
+                    "unmeasurable); refusing -- "
+                    "republish")
             _journal.surface_auth_alarms(
                 ["anchor_trace_missing_legacy"],
                 where="context-read")
@@ -657,7 +684,9 @@ def load_context_maps(path, anchor_info=None) -> dict:
                 f"{_trace_path}")
         try:
             _trace = json.loads(
-                _trace_path.read_bytes().decode("utf-8"),
+                _journal.reader_read(
+                    _held, _trace_path.name
+                ).decode("utf-8"),
                 object_pairs_hook=_no_dupes,
                 parse_constant=_no_constant)
         except (ValueError, UnicodeDecodeError,
@@ -665,7 +694,7 @@ def load_context_maps(path, anchor_info=None) -> dict:
             raise ValueError(
                 f"context anchor trace unreadable: {exc}"
             ) from exc
-        _map_sha = _journal._sha(path.read_bytes())
+        _map_sha = _journal._sha(_map_bytes)
         if type(_trace) is not dict or \
                 set(_trace) not in (
                     {"schema", "map_name", "map_sha256",
@@ -784,9 +813,23 @@ def load_context_maps(path, anchor_info=None) -> dict:
                 {"seq": None, "head": None},
                 keyed=_keyed,
                 authenticated=_keyed and not
-                _auth_alarms_all)
+                _auth_alarms_all,
+                require_current=_pol[0],
+                max_seq_lag=_pol[1],
+                _stale_source=_pol[3])
         _journal.surface_auth_alarms(
             _seq_alarms, where="context-trace-seq")
+        if type(anchor_info) is dict:
+            anchor_info.update({
+                "anchor_auth_alarms": sorted(set(
+                    _auth_alarms_all)),
+                "anchor_seq_alarms": _seq_alarms,
+                "reader_lock_mode": getattr(
+                    _held, "mode", "unknown"),
+                "reader_lock_alarms": list(
+                    getattr(_held, "alarms", [])
+                    or []),
+                **_seq_info})
         if _seq_refusal is not None:
             raise ValueError(
                 "context anchor trace seq replay "
@@ -798,6 +841,12 @@ def load_context_maps(path, anchor_info=None) -> dict:
         _recheck = _journal.reader_lock_recheck(_held)
         if _recheck is not None:
             raise ValueError(f"context map {_recheck}")
+        _srecheck = _journal.reader_status_recheck(
+            _held, _status, path.parent) \
+            if _status is not None else None
+        if _srecheck is not None:
+            raise ValueError(
+                f"context map {_srecheck}")
         if type(anchor_info) is dict:
             anchor_info.update({
                 "anchor_auth_alarms": sorted(set(
