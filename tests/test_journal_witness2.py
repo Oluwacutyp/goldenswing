@@ -1,6 +1,8 @@
 """Witness2: default-sibling alarm, segment entries
 exact lag + pruned replay, home repair, sandwich
 final recheck."""
+import hashlib
+import json
 import os
 import shutil
 import sys
@@ -158,9 +160,27 @@ def test_home_repair_relocation_post_migration(
         "witness_weak_unprotected",
         "unverified_genesis_or_migration"), st
     assert "witness_home_shared" in st["alarms"]
+    # Bare 1 names available, never clears.
     monkeypatch.setenv(
         "GS_PUBLISH_JOURNAL_WITNESS_HOME_REPAIR", "1")
     journal.publish_files(d, [("a.json", b"v2")])
+    st = journal.anchor_status(d)
+    assert "witness_home_shared" in st["alarms"], st
+    _st = json.loads(
+        (d / journal.STATE_NAME).read_text())
+    _derived, _ = journal._journal_key(KEY)
+    _old_loc = _st["witness_loc_hash"]
+    _wit_file = next(wit_new.rglob("*.anchor"))
+    _new_loc = hashlib.sha256(
+        str(_wit_file).encode()).hexdigest()
+    monkeypatch.setenv(
+        "GS_PUBLISH_JOURNAL_WITNESS_HOME_REPAIR",
+        journal.witness_home_repair_token(
+            _derived, _st["dir_id"], _old_loc,
+            _new_loc, _st["seq"], _st["head"],
+            _st.get("repair_head"),
+            _st.get("repair_count") or 0))
+    journal.publish_files(d, [("a.json", b"v2b")])
     monkeypatch.delenv(
         "GS_PUBLISH_JOURNAL_WITNESS_HOME_REPAIR")
     journal.publish_files(d, [("a.json", b"v3")])

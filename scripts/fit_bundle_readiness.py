@@ -282,7 +282,15 @@ def readiness(*, export=None, manifest=None, identity=None,
                         "unprotected") or \
                     _ainfo.get(
                         "restore_ancestor_placement") \
-                    != "earned_different_device" or \
+                    != "earned_separate_mount_domain" or \
+                    type(_ainfo.get(
+                        "record_publish_seq")) is not int \
+                    or type(_ainfo.get(
+                        "ancestor_placement_at_seq")) \
+                    is not int \
+                    or _ainfo["record_publish_seq"] <= \
+                    _ainfo[
+                        "ancestor_placement_at_seq"] or \
                     _ainfo.get("sandwich_final_window") \
                     != ("named_post_final_swap_same_" \
                         "inode_same_tick_status_" \

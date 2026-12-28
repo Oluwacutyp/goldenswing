@@ -94,7 +94,8 @@ def test_ancestor_earned_root_and_hmac_gate(
         str(tmp_path / "wit"))
     st = journal.anchor_status(d)
     st["restore_ancestor_placement"] = \
-        "earned_different_device"
+        "earned_separate_mount_domain"
+    st["ancestor_placement_at_seq"] = 0
     pre = {"anchor_seq": 0, "anchor_head": None}
     post = {"publish_seq": st["seq"] - 1,
             "publish_head": "a" * 64,
@@ -164,7 +165,9 @@ def test_probable_repair_all_old(
     _derived, _ = journal._journal_key(KEY)
     _token = journal.bloom_probable_repair_token(
         _derived, _st["dir_id"], digest,
-        doc.get("seq"), _st["seq"], _st["head"])
+        doc.get("seq"), _st["seq"], _st["head"],
+        _st.get("repair_head"),
+        _st.get("repair_count") or 0)
     monkeypatch.setenv(
         "GS_PUBLISH_JOURNAL_BLOOM_PROBABLE_REPAIR",
         _token)
@@ -237,7 +240,9 @@ def test_probable_repair_mixed_refuses(
         "GS_PUBLISH_JOURNAL_BLOOM_PROBABLE_REPAIR",
         journal.bloom_probable_repair_token(
             _derived, _st["dir_id"], digest,
-            doc.get("seq"), _st["seq"], _st["head"]))
+            doc.get("seq"), _st["seq"], _st["head"],
+            _st.get("repair_head"),
+            _st.get("repair_count") or 0))
     with pytest.raises(journal.PublishRefused,
                        match="mixed"):
         journal.recover_publish(d, key=KEY)

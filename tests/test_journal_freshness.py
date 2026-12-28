@@ -383,6 +383,18 @@ def test_state_downgrade_launder_replay_refused(tmp_path):
                  state["witness_home_shared_seen"],
              "witness_loc_hash":
                  state["witness_loc_hash"],
+             "ancestor_placement_at_seq":
+                 state["ancestor_placement_at_seq"],
+             "ancestor_placement_loc_hash":
+                 state["ancestor_placement_loc_hash"],
+             "ancestor_placement_weakened_at_seq":
+                 state["ancestor_placement_weakened_at_seq"],
+             "bloom_repair_receipts":
+                 state["bloom_repair_receipts"],
+             "bloom_repair_tombstones":
+                 state["bloom_repair_tombstones"],
+             "repair_head": state["repair_head"],
+             "repair_count": state["repair_count"],
              "seen": []}
     path.write_text(json.dumps(state))
     (tmp_path / journal.JOURNAL_NAME).write_bytes(
