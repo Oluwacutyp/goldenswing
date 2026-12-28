@@ -410,6 +410,12 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
+Witness25: witness/receipt numeric diagnostics
+(anchored lag/head hash/writes anchored,
+checkpoint/log entries, legacy bound entries)
+carry adjacent trust naming on every return;
+missing/junk values named, never dressed by
+keyed/opt-in trust; junk/blocked void all.
 Witness23: numeric lag/current-seq diagnostics
 (seq_lag, stream_seq_lag, current_seq/head) are
 status-asserted; seq_lag_trust/current_seq_trust
@@ -9578,6 +9584,45 @@ def anchor_record_seq_check(pre, post, status,
         info["record_publish_seq_trust"] = (
             "record_unauthenticated_named_"
             "not_authenticity")
+    # Witness25: witness/receipt numerics read
+    # clean beside the lag/head trust names
+    # (anchored_lag=0, head hash, entry counts);
+    # name their trust on every return. Status-
+    # only dimension (like current_seq); missing
+    # or junk values are named, never dressed by
+    # keyed/opt-in trust; junk/blocked already
+    # void via current_seq_trust. Display only:
+    # witness21 nulling and gates unchanged.
+    for _tk, _vk, _kind in (
+            ("append_receipt_anchored_lag_trust",
+             "append_receipt_anchored_lag", "int"),
+            ("append_receipt_head_hash_trust",
+             "append_receipt_head_hash", "str"),
+            ("append_receipt_writes_anchored_trust",
+             "append_receipt_writes_anchored",
+             "int"),
+            ("append_witness_checkpoint_entries_"
+             "trust",
+             "append_witness_checkpoint_entries",
+             "int"),
+            ("append_witness_log_entries_trust",
+             "append_witness_log_entries", "int"),
+            ("legacy_prefix_bound_entries_trust",
+             "legacy_prefix_bound_entries", "int")):
+        _v = info.get(_vk)
+        _ok = (type(_v) is int and _v >= 0
+               if _kind == "int" else
+               type(_v) is str
+               and _SHA_RE.fullmatch(_v))
+        if info["current_seq_trust"].startswith(
+                "not_earned_junk_knob_or_blocked"):
+            info[_tk] = info["current_seq_trust"]
+        elif not _ok:
+            info[_tk] = (
+                _vk + "_missing_or_junk_named_"
+                "not_authenticity")
+        else:
+            info[_tk] = info["current_seq_trust"]
     # Gates read raw status-derived values (refusal
     # specificity/order preserved); downgrade below
     # is info-display only and never earns: every
