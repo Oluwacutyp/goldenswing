@@ -729,7 +729,31 @@ def test_pair_owed_and_claimed_live_unproven():
             lambda r, m: r.update(claims=[["green", True]]),
             lambda r, m: m.update(
                 claim=type("C", (), {"green": True})()),
-            lambda r, m: r.update(claim={"testsPassed": True})):
+            lambda r, m: r.update(claim={"testsPassed": True}),
+            lambda r, m: m.update(ci_passing=True),
+            lambda r, m: m.update(all_ok=True),
+            lambda r, m: m.update(everything_green=True),
+            lambda r, m: m.update(status_green=True),
+            lambda r, m: m.update(build_success=True),
+            lambda r, m: m.update(test_success=True),
+            lambda r, m: m.update(checks_success=True),
+            lambda r, m: m.update(workflow_passed=True),
+            lambda r, m: m.update(verified_live=True),
+            lambda r, m: m.update(proven_live=True),
+            lambda r, m: m.update(go_live=True),
+            lambda r, m: m.update(production_live=True),
+            lambda r, m: m.update(release_live=True),
+            lambda r, m: m.update(green="🟩🟩"),
+            lambda r, m: m.update(green="👌"),
+            lambda r, m: m.update(green="🆗"),
+            lambda r, m: m.update(green="💯"),
+            lambda r, m: m.update(green="🚀"),
+            lambda r, m: m.update(green="succeeded"),
+            lambda r, m: m.update(**{"gr\u0435en": True}),
+            lambda r, m: m.update(claim={"ciPassing": True}),
+            lambda r, m: m.update(claims=[["ci_passing", True]]),
+            lambda r, m: m.update(
+                claim=type("C", (), {"ci_passing": True})())):
         forged = produce(build_sha=full)
         mutate(forged["receipt"], forged["manifest"])
         pair = verify_pair(

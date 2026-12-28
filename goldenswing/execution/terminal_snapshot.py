@@ -606,7 +606,12 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "shippable", "deployable", "live_verified",
                       "exact_head_green", "all_passing",
                       "tests_green", "suite_passed",
-                      "pipeline_passed", "ci_ok"}
+                      "pipeline_passed", "ci_ok", "ci_passing",
+                      "all_ok", "everything_green", "status_green",
+                      "build_success", "test_success",
+                      "checks_success", "workflow_passed",
+                      "verified_live", "proven_live", "go_live",
+                      "production_live", "release_live"}
 
 
 def _claimed_key(key) -> bool:
@@ -619,6 +624,9 @@ def _claimed_key(key) -> bool:
         return False
     key = unicodedata.normalize("NFKC", key)
     key = re.sub(r"[\u200b-\u200d\ufeff]", "", key)
+    key = key.translate(str.maketrans(
+        "\u0430\u0435\u043e\u0440\u0441\u0445\u0443\u0456\u0458\u04bb\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425",
+        "aeopcxyijhABEKMHOPCTX"))
     camel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
     camel = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", camel)
     norm = re.sub(r"[^a-z0-9]+", "_", camel.lower())
@@ -640,8 +648,9 @@ def _claimed_truthy(item) -> bool:
                 in ("true", "yes", "1", "on", "green", "live",
                     "complete", "ready", "passed", "success",
                     "ok", "y", "t", "enabled", "verified",
-                    "done", "affirmative", "✓", "✔",
-                    "✅", "🟢", "🟩", "👍", "💚")))
+                    "done", "affirmative", "succeeded", "✓", "✔",
+                    "✅", "🟢", "🟩", "🟩🟩", "👍", "💚",
+                    "👌", "🆗", "💯", "🚀")))
 
 
 def _claimed_live(value, depth=0, seen=None) -> bool:
