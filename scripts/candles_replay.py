@@ -366,13 +366,18 @@ def measure_qm(tf):
     for t in range(len(df)):
         touches += eng.process(o, h, l, c, t, collect=True)
     rows, aligned, against = [], {}, {}
+    filtered = sim_none = 0
     for tc in touches:
         if (_fin(tc.target_r) is None or tc.target_r < 1.5
-                or _fin(tc.risk) is None or tc.risk <= 0):
+                or _fin(tc.risk) is None or tc.risk <= 0
+                or not _dir_ok(tc.direction)
+                or not _idx_ok(tc.touch_index, len(df))):
+            filtered += 1
             continue
         sim = _simulate(dataclasses.replace(tc, min_target_r=1.5),
                         o, h, l, c)
         if sim is None:
+            sim_none += 1
             continue
         r = sim[3]  # net: _simulate charged SPREAD/risk
         ti = tc.touch_index
@@ -393,8 +398,23 @@ def measure_qm(tf):
                 out.append((t, r, ts))
                 last = t + hold
         return out
-    base = stats(no(rows))
-    out = {"baseline_qm": base, "patterns": {}}
+    kept = no(rows)
+    base = stats(kept)
+    accounting = {
+        "touches": len(touches), "filtered": filtered,
+        "sim_none_censored": sim_none, "rows": len(rows),
+        "overlap_dropped": len(rows) - len(kept),
+        "kept": len(kept)}
+    assert accounting["touches"] == (
+        filtered + sim_none + len(rows)), accounting
+    out = {"baseline_qm": base, "patterns": {},
+           "population": accounting,
+           "population_basis": (
+               f"QM {tf} touches, clock params widened, "
+               "min_target_r=1.5, spread $0.24 charged once "
+               "inside _simulate, non-overlap by "
+               "max_hold_bars; pre-fix QM rows stale, "
+               "rerun supersedes, never adjust")}
     for name in sorted(set(aligned) | set(against)):
         a = stats(no(aligned.get(name, [])))
         ag = stats(no(against.get(name, [])))
@@ -462,6 +482,9 @@ def main():
         result[f"QM_{tf}"] = measure_qm(tf)
         b = result[f"QM_{tf}"]["baseline_qm"]
         print(f"\n=== QM {tf} baseline n={b['n']} exp={b.get('exp')}")
+        print(f"population QM_{tf}: "
+              f"{result[f'QM_{tf}']['population']}")
+        print(result[f"QM_{tf}"]["population_basis"])
         for name, v in result[f"QM_{tf}"]["patterns"].items():
             if v["aligned"]["n"] >= 10 or v["against"]["n"] >= 10:
                 print(f"  {name:32s} al n={v['aligned']['n']:4d} "
@@ -472,6 +495,14 @@ def main():
     if not sum(result[tf]["baseline_bias"]["n"] for tf in ("M5", "M15", "H1", "H4", "D1")):
         print("INCONCLUSIVE: zero measured sample — "
               "report not overwritten")
+        return 3
+    if not sum(result[f"QM_{tf}"]["baseline_qm"]["n"]
+               for tf in ("M5", "M15")):
+        # QM populations measured zero on both clocks: an
+        # exit-0 report would cite QM rows that do not
+        # exist.  Named inconclusive, report untouched.
+        print("INCONCLUSIVE: QM population zero on M5 and "
+              "M15 — report not overwritten")
         return 3
     out = Path.home() / "workspace/gs-candles-verify/replay.json"
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -77,17 +77,34 @@ def load(tf):
     return df.set_index("time")
 
 
+POPULATION_BASIS = (
+    "QM touches per timeframe under clock vs conviction "
+    "expiry, spread $0.24 charged once inside _simulate, "
+    "non-overlap by exit bar, halves by bar count; "
+    "sim-none censored and overlap drops counted, "
+    "never silent")
+
+
 def run(df, params):
+    trades, engine, _accounting = run_with_accounting(
+        df, params)
+    return trades, engine
+
+
+def run_with_accounting(df, params):
     o = df["open"].to_numpy(float)
     h = df["high"].to_numpy(float)
     low = df["low"].to_numpy(float)
     c = df["close"].to_numpy(float)
     engine = _QMEngine(params)
     trades = []
+    touches = sim_none = 0
     for t in range(len(df)):
         for touch in engine.process(o, h, low, c, t, collect=True):
+            touches += 1
             sim = _simulate(touch, o, h, low, c)
             if sim is None:
+                sim_none += 1
                 continue
             _entry, _stop, _target, r, exit_idx, reason = sim
             r_net = r  # net: _simulate charged SPREAD/risk
@@ -100,7 +117,11 @@ def run(df, params):
                 "conviction": getattr(touch, "validity_conviction",
                                       None),
             })
-    return trades, engine
+    accounting = {"touches": touches,
+                  "sim_none_censored": sim_none,
+                  "trades": len(trades)}
+    assert touches == sim_none + len(trades), accounting
+    return trades, engine, accounting
 
 
 
@@ -156,8 +177,10 @@ def stats(trades, n_bars):
     if type(n_bars).__name__ not in ("int", "int64", "int32") \
             or int(n_bars) <= 0:
         n_bars = 0
-    trades = [tr for tr in trades or []
-              if _idx_ok(tr.get("touch"), 10 ** 18)
+    _raw = list(trades or [])
+    trades = [tr for tr in _raw
+              if isinstance(tr, dict)
+              and _idx_ok(tr.get("touch"), 10 ** 18)
               and _idx_ok(tr.get("exit"), 10 ** 18)]
     # non-overlap: next touch strictly after previous exit
     kept, last_exit = [], -1
@@ -181,7 +204,10 @@ def stats(trades, n_bars):
     out = {"all": agg(kept),
            "half1": agg([x for x in kept if x["touch"] < mid]),
            "half2": agg([x for x in kept if x["touch"] >= mid]),
-           "raw_touches": len(trades)}
+           "valid_trades": len(trades),
+           "invalid_rows_dropped": len(_raw) - len(trades),
+           "kept_nonoverlap": len(kept),
+           "overlap_dropped": len(trades) - len(kept)}
     if kept:
         out["wait_retrace_max"] = max((x.get("wait_retrace") or 0) for x in kept)
         out["wait_pattern_max"] = max((x.get("wait_pattern") or 0) for x in kept)
@@ -194,7 +220,11 @@ def stats(trades, n_bars):
 
 
 def main():
-    result = {}
+    result = {"_population_basis": POPULATION_BASIS,
+              "_stale_basis": (
+                  "reports before the single-charge fix are "
+                  "overstated-cost; superseded by rerun, "
+                  "never adjusted")}
     for tf, params in (("M5", M5_PARAMS), ("M15", M15_PARAMS)):
         df = load(tf)
         for label, p in (
@@ -202,8 +232,10 @@ def main():
                                               clock_expiry=True)),
                 ("conviction", dataclasses.replace(
                     params, clock_expiry=False))):
-            trades, engine = run(df, p)
+            trades, engine, accounting = \
+                run_with_accounting(df, p)
             s = stats(trades, len(df))
+            s["population"] = accounting
             s["deaths"] = getattr(engine, "deaths_total", 0)
             death_reasons = {}
             for d in getattr(engine, "deaths", []):

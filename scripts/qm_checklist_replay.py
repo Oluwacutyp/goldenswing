@@ -110,7 +110,20 @@ def h4_level_near(df_h4, times, levels, dirs):
     return np.array(out)
 
 
+POPULATION_BASIS = (
+    "QM touches, clock-expiry params widened "
+    "(max_pattern/max_retrace=inf), min_target_r=1.5 floor, "
+    "spread $0.24 charged once inside _simulate, "
+    "non-overlap by max_hold_bars; filtered/sim-none/"
+    "overlap drops counted, never silent")
+
+
 def population(tf, params):
+    R, _accounting = population_with_accounting(tf, params)
+    return R
+
+
+def population_with_accounting(tf, params):
     df = load(tf)
     o, h, low, c = [df[x].to_numpy(float)
                     for x in ("open", "high", "low", "close")]
@@ -121,21 +134,36 @@ def population(tf, params):
     for t in range(len(df)):
         touches += eng.process(o, h, low, c, t, collect=True)
     rows = []
+    filtered = sim_none = 0
     for tc in touches:
         if (_fin(tc.target_r) is None or tc.target_r < 1.5
                 or _fin(tc.risk) is None or tc.risk <= 0
                 or not _dir_ok(tc.direction)):
+            filtered += 1
             continue
         sim = _simulate(dataclasses.replace(tc, min_target_r=1.5),
                         o, h, low, c)
         if sim is None:
+            # Censored (invalid/timeout/data-end): counted in
+            # the denominator story, never vanished.
+            sim_none += 1
             continue
         rows.append({"touch": tc.touch_index, "dir": tc.direction,
                          "time": df.index[tc.touch_index],
                          "r": sim[3],  # net: _simulate charged SPREAD/risk
                          "wait": tc.touch_index - tc.break_index,
                          "qm_level": tc.qm_level, "_tc": tc})
-    R = pd.DataFrame(rows)
+    R = pd.DataFrame(rows, columns=[
+        "touch", "dir", "time", "r", "wait", "qm_level",
+        "_tc", "conviction", "rej"])
+    if not len(R):
+        accounting = {
+            "touches": len(touches), "filtered": filtered,
+            "sim_none_censored": sim_none, "rows": 0,
+            "overlap_dropped": 0, "kept": 0}
+        assert accounting["touches"] == (
+            filtered + sim_none), accounting
+        return R, accounting
     h4b = htf_bias(load("H4"), R["time"])
     h1b = htf_bias(load("H1"), R["time"])
     agree = np.where((h4b == R.dir) & (h1b == R.dir), R.dir,
@@ -159,7 +187,16 @@ def population(tf, params):
         if row.touch > last:
             keep.append(i)
             last = row.touch + hold
-    return R.loc[keep]
+    accounting = {
+        "touches": len(touches), "filtered": filtered,
+        "sim_none_censored": sim_none, "rows": len(rows),
+        "overlap_dropped": len(rows) - len(keep),
+        "kept": len(keep)}
+    assert accounting["touches"] == (
+        filtered + sim_none + len(rows)), accounting
+    assert len(rows) == len(keep) + accounting[
+        "overlap_dropped"], accounting
+    return R.loc[keep], accounting
 
 
 
@@ -235,9 +272,13 @@ def stats(R, label):
 
 def main() -> int:
     total = 0
+    print(f"population basis: {POPULATION_BASIS}")
+    print("rows measured before the single-charge fix are "
+          "stale; this rerun supersedes them, never adjust.")
     for tf, params in (("M15", M15_PARAMS), ("M5", M5_PARAMS)):
-        R = population(tf, params)
+        R, accounting = population_with_accounting(tf, params)
         print(f"\n=== {tf} QM checklist (1.5R floor, non-overlap) ===")
+        print(f"population {tf}: {accounting}")
         total += stats(R, "ALL touches") or 0
         stats(R[R.wait <= params.max_retrace_bars], "current clock expiry")
         for th in (1, 2, 3, 4):
