@@ -620,7 +620,16 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "deployed", "green_light", "all_clear",
                       "clear_to_ship", "ready_to_ship",
                       "deployment_ready", "release_approved",
-                      "fully_green"}
+                      "fully_green", "ci_status_green",
+                      "all_systems_go", "launch_ready",
+                      "go_for_launch", "live_in_prod",
+                      "now_live", "is_deployed", "has_shipped",
+                      "build_is_green", "everything_passed",
+                      "all_tests_passed", "pipeline_complete",
+                      "deployment_complete", "in_prod",
+                      "prod_ready", "all_checks_ok",
+                      "deployment_success", "gone_live",
+                      "fully_live", "totally_green"}
 
 
 def _claimed_key(key) -> bool:
@@ -633,6 +642,8 @@ def _claimed_key(key) -> bool:
         return False
     key = unicodedata.normalize("NFKC", key)
     key = re.sub(r"[\u200b-\u200d\ufeff]", "", key)
+    alt = key.translate(str.maketrans(
+        "\u03bd\u03c1\u039d\u03a1", "nrNR"))
     key = key.translate(str.maketrans(
         "\u0430\u0435\u043e\u0440\u0441\u0445\u0443\u0456\u0458\u04bb\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425"
         "\u03b1\u03b5\u03b9\u03ba\u03bd\u03bf\u03c1\u03c4\u03c5\u03c7\u03f2\u03f3"
@@ -640,10 +651,14 @@ def _claimed_key(key) -> bool:
         "aeopcxyijhABEKMHOPCTX"
         "aeikvoptyxcj"
         "ABE HIKMNOPTXZ".replace(" ", "")))
-    camel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
-    camel = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", camel)
-    norm = re.sub(r"[^a-z0-9]+", "_", camel.lower())
-    return norm.strip("_") in _CLAIMED_LIVE_KEYS
+    for variant in (key, alt):
+        camel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_",
+                       variant.strip())
+        camel = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", camel)
+        norm = re.sub(r"[^a-z0-9]+", "_", camel.lower())
+        if norm.strip("_") in _CLAIMED_LIVE_KEYS:
+            return True
+    return False
 
 
 def _claimed_truthy(item) -> bool:
@@ -665,7 +680,8 @@ def _claimed_truthy(item) -> bool:
                       "green light", "all clear",
                       "clear to ship", "ready to ship",
                       "shipped", "deployed", "in production",
-                      "fully green", "deployment live"):
+                      "fully green", "deployment live",
+                      "all systems go", "live now"):
             return True
         compact = item.strip().replace("\ufe0f", "").replace(" ", "")
         if compact and all(ch in "✓✔✅🟢🟩👍💚👌🆗💯🚀"

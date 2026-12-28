@@ -781,7 +781,35 @@ def test_pair_owed_and_claimed_live_unproven():
             lambda r, m: m.update(claim={"ciIsGreen": True}),
             lambda r, m: m.update(claims=[["shipped", True]]),
             lambda r, m: m.update(
-                claim=type("C", (), {"shipped": True})())):
+                claim=type("C", (), {"shipped": True})()),
+            lambda r, m: r.update(ci_status_green=True),
+            lambda r, m: m.update(all_systems_go=True),
+            lambda r, m: r.update(launch_ready=True),
+            lambda r, m: m.update(go_for_launch=True),
+            lambda r, m: r.update(live_in_prod=True),
+            lambda r, m: m.update(now_live=True),
+            lambda r, m: r.update(is_deployed=True),
+            lambda r, m: m.update(has_shipped=True),
+            lambda r, m: r.update(build_is_green=True),
+            lambda r, m: m.update(everything_passed=True),
+            lambda r, m: r.update(all_tests_passed=True),
+            lambda r, m: m.update(pipeline_complete=True),
+            lambda r, m: r.update(deployment_complete=True),
+            lambda r, m: m.update(in_prod=True),
+            lambda r, m: r.update(prod_ready=True),
+            lambda r, m: m.update(all_checks_ok=True),
+            lambda r, m: r.update(deployment_success=True),
+            lambda r, m: m.update(gone_live=True),
+            lambda r, m: r.update(fully_live=True),
+            lambda r, m: m.update(totally_green=True),
+            lambda r, m: m.update(green="all systems go"),
+            lambda r, m: m.update(green="live now"),
+            lambda r, m: m.update(**{"gree\u03bd": True}),
+            lambda r, m: r.update(**{"g\u03c1een": True}),
+            lambda r, m: m.update(claim={"allSystemsGo": True}),
+            lambda r, m: r.update(claims=[["all_systems_go", True]]),
+            lambda r, m: m.update(
+                claim=type("C", (), {"all_systems_go": True})())):
         forged = produce(build_sha=full)
         mutate(forged["receipt"], forged["manifest"])
         pair = verify_pair(
