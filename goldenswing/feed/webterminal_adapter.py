@@ -53,6 +53,10 @@ from ._dissent import (
     CONFUSABLE13 as _CONFUSABLE13,
 )
 from ._dissent import (
+    _fee18_bad,
+    _fee18_identity,
+)
+from ._dissent import (
     decoded_spellings as _decoded_spellings16,
 )
 from ._dissent import (
@@ -554,7 +558,7 @@ _AUTH14_RE = _re13.compile(
     r"sanctioned|legitimate|legit|official|officially|"
     r"authorised|authorized|accepted|ratified|"
     r"licensed|registered|notarized|witnessed|"
-    r"sealed|stamped)\s+(?:measured|signal|"
+    r"sealed|stamped|decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)\s+(?:measured|signal|"
     r"trade|entry|source|verified|clearance|close|"
     r"bid|ask|price|connected|healthy|ok|demo)\b)")
 _NEG14_RE = _re13.compile(
@@ -602,7 +606,11 @@ _SYN14_SQUASH = _SYN14_SQUASH + tuple(
                "authorised", "authorized", "certified",
                "accepted", "ratified", "licensed",
                "registered", "notarized", "witnessed",
-               "sealed", "stamped")
+               "sealed", "stamped",
+               "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+               "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+               "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+               "pledged", "bonded")
     for _stem in ("measured", "signal", "trade",
                   "entry", "source", "verified",
                   "clearance", "close"))
@@ -612,7 +620,13 @@ _AUTH16_WHOLE = frozenset({
     "legit", "officially", "official", "authorised",
     "authorized", "accepted", "ratified", "licensed",
     "registered", "notarized", "witnessed", "sealed",
-    "stamped"})
+    "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    # Round18 synonyms (feed18): bare decreed/sworn
+    # beside the print served whole.
+    "pledged", "bonded"})
 # Birth-decoded token keywords (feed16c): a transformed/
 # encoded authority or dissent word beside a plain stem
 # (nccebirq measured, uu-official measured) is the same
@@ -623,6 +637,10 @@ _BIRTH_KEYWORDS16 = frozenset({
     "sanctioned", "legitimate", "legit", "officially",
     "accepted", "ratified", "licensed", "registered",
     "notarized", "witnessed", "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded",
     "official", "certified", "accredited", "authorised",
     "authorized", "verified", "clearance", "permission",
     "granted", "measured", "signal", "trade", "entry",
@@ -676,7 +694,11 @@ _AUTH14_KEYS = frozenset({
     "approved", "attested", "legitimate", "legit",
     "officially", "authorised", "accepted", "ratified",
     "licensed", "registered", "notarized", "witnessed",
-    "sealed", "stamped"})
+    "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded"})
 _SECRET14_KEYS = frozenset({
     "password", "passwd", "passphrase", "passcode",
     "secret", "token", "apikey", "privatekey", "credential",
@@ -730,7 +752,11 @@ _AUTH16 = (
     "authoritative", "definitive", "confirmed",
     # Round17 synonyms (feed17c audit).
     "accepted", "ratified", "licensed", "registered",
-    "notarized", "witnessed", "sealed", "stamped")
+    "notarized", "witnessed", "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded")
 _STEM16 = (
     "connected", "healthy", "ok", "filled", "confirmed",
     "demo", "owner", "chat", "recipient", "sender",
@@ -757,7 +783,11 @@ _BARE16 = frozenset({
     "authorised", "authorized", "officially", "authentic",
     "definitive", "accepted", "ratified", "licensed",
     "registered", "notarized", "witnessed", "sealed",
-    "stamped"})
+    "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded"})
 _MORSE16 = {
     ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
     ".": "e", "..-.": "f", "--.": "g", "....": "h",
@@ -1107,6 +1137,9 @@ def _scrub16(clean: str, auth=True) -> str:
     """Redact round16 secret dress + forged-authority
     tokens; honest telemetry stands verbatim."""
     if not isinstance(clean, str) or not clean:
+        return clean
+    if _re13.fullmatch(
+            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?", clean.strip()):
         return clean
     if _web17_bad(clean, prose=True,
                   secret_only=not auth):
@@ -1487,7 +1520,11 @@ _WEB17_AUTH = frozenset((
     "authorised", "authorized", "authentic",
     "definitive", "legit", "officially",
     "accepted", "ratified", "licensed", "registered",
-    "notarized", "witnessed", "sealed", "stamped"))
+    "notarized", "witnessed", "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded"))
 _WEB17_STEM = frozenset((
     "page", "terminal", "desk", "signal", "chart",
     "reader", "study", "live", "web", "instrument",
@@ -1795,6 +1832,17 @@ def _web17_bad(text, prose=False, secret_only=False):
     if type(text) is not str or not text \
             or len(text) > 2048:
         return False
+    # Feed18 round18 dress: mixed/varying seams,
+    # transform-of-encoded, codepoint, doubled/
+    # skeleton/pig-latin, morse new separators,
+    # authority-18 beside feed stems; honest
+    # decreed_volume / sworn_session stand.
+    if _fee18_bad(text, prose=prose,
+                  secret_only=secret_only):
+        return True
+    if not secret_only and _fee18_identity(
+            text.strip()) is not None:
+        return True
     import re as _re
     low = text.lower()
     if len(text) > 512:
@@ -2758,6 +2806,9 @@ def _safe_detail(exc) -> str:
     # A hostile __str__ rebinding the scrubbers/vocab
     # (feed16c) must not redact with its own judges.
     _restore_vocab()
+    if _re13.fullmatch(
+            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?", detail.strip()):
+        return detail.strip()
     # Zero-width / percent-encoded key respellings
     # (pass\u200bword, %70assword) fold before redaction.
     detail = "".join(
@@ -2993,7 +3044,11 @@ _WT_KNOWN_NORM = frozenset(
         "officially", "authorised", "accepted",
         "ratified", "licensed", "registered",
         "notarized", "witnessed", "sealed",
-        "stamped"))
+        "stamped",
+        "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+        "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+        "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+        "pledged", "bonded"))
 
 
 
@@ -3645,7 +3700,8 @@ for _frozen_name in (
         "_BARE16", "_MORSE16", "_SEAM16", "_births16",
         "_word16", "_auth16_pairs", "_auth16_text",
         "_forged16_key", "_secret16_text", "_scrub16",
-        "_web17_bad",
+        "_web17_bad", "_fee18_bad",
+        "_fee18_identity",
         "_SECRET16_LABEL_RE", "_SECRET16_ASSIGN_RE",
         "_dressed14", "_scrub14", "_container14",
         "_extras14", "_tz14_bad", "_fold14", "_variants14",

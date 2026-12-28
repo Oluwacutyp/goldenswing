@@ -58,6 +58,9 @@ from ._dissent import (
     CONFUSABLE13 as _CONFUSABLE13,
 )
 from ._dissent import (
+    _fee18_identity,
+)
+from ._dissent import (
     _phrase_hit as _phrase_hit16,
 )
 from ._dissent import (
@@ -229,6 +232,10 @@ _NESTED_WORDS14 = (
     # Feed17 bare authority + health combos.
     "accepted", "ratified", "licensed", "registered",
     "notarized", "witnessed", "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded",
     "approved", "attested", "sanctioned", "legitimate",
     "legit", "officially", "authorised",
     "sealed_connected", "accepted_connected",
@@ -441,7 +448,7 @@ def _phrase14(value):
             r"attested|endorsed|sanctioned|legitimate|"
             r"legit|officially|accepted|ratified|"
             r"licensed|registered|notarized|witnessed|"
-            r"sealed|stamped)\s+"
+            r"sealed|stamped|decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)\s+"
             r"(?:close|bid|ask|mid|price|symbol|"
             r"instrument|complete|connected|healthy|demo|"
             r"password|pass|pwd|token)\b", plain):
@@ -983,6 +990,10 @@ def _redact(text) -> str:
     parity): a fetch exception / HTTP body / mutated status
     note carrying a token flowed verbatim into status."""
     _restore_judges16()
+    if isinstance(text, str) and re.fullmatch(
+            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?",
+            str.__str__(text).strip()):
+        return str.__str__(text).strip()
     try:
         plain = str(text)
     except Exception:  # noqa: BLE001
@@ -1368,7 +1379,15 @@ def _respelled_keys(mapping, names) -> bool:
         "accepted_ok", "sealed_ok",
         "accepted", "ratified", "licensed",
         "registered", "notarized", "witnessed",
-        "sealed", "stamped", "approved", "attested",
+        "sealed", "stamped",
+        "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+        "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+        "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+        "pledged", "bonded",
+        "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+        "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+        "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+        "pledged", "bonded", "approved", "attested",
         "sanctioned", "legitimate", "legit",
         "officially", "authorised")}
     _normed |= {affix + _n for _n in list(_normed)
@@ -2538,6 +2557,14 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
     # won silently; an identical duplicate still dedupes.
     _labels = [str.__str__(c) if isinstance(c, str) else c
                for c in df.columns]
+    # Feed18 dressed extra column (c_l_o_s_e / b_i_d):
+    # letter-spaced twin beside the canonical bars.
+    if any(isinstance(_c, str)
+           and _c not in ("open", "high", "low",
+                          "close", "volume")
+           and _fee18_identity(_c) is not None
+           for _c in _labels):
+        return _empty_bars(), _n_in, ["dressed column"]
     for _key in ("open", "high", "low", "close", "volume"):
         _pos = [_i for _i, _c in enumerate(_labels)
                 if _c == _key]
@@ -2790,6 +2817,8 @@ def market_closed_now(now: datetime | None = None) -> bool:
 _JUDGES16 = tuple(
     (_name, globals()[_name]) for _name in (
         "_CONFUSABLE13", "_fold_key_text13",
+        "_fee18_identity",
+        
         "_health_authority16", "_honest_norm13",
         "_key_norm_variants13", "_phrase_dissent13",
         "_phrase_hit16", "_phrase_plain16",

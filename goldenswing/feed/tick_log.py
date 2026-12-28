@@ -63,6 +63,9 @@ from ._dissent import (
     CONFUSABLE13 as _CONFUSABLE13,
 )
 from ._dissent import (
+    _fee18_bad,
+)
+from ._dissent import (
     health_authority_key as _health_authority17,
 )
 from ._dissent import (
@@ -145,7 +148,11 @@ _AUTHORITY_SYMBOL16 = (
     "officially",
     # Round17 synonyms (feed17b audit).
     "accepted", "ratified", "licensed", "registered",
-    "notarized", "witnessed", "sealed", "stamped")
+    "notarized", "witnessed", "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded")
 
 
 def _dressed_symbol16(label: str) -> bool:
@@ -338,7 +345,15 @@ _KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS) | frozense
         # / registered_agent stay honest.
         "demo", "accepted", "ratified", "licensed",
         "registered", "notarized", "witnessed",
-        "sealed", "stamped", "approved", "attested",
+        "sealed", "stamped",
+        "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+        "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+        "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+        "pledged", "bonded",
+        "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+        "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+        "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+        "pledged", "bonded", "approved", "attested",
         "sanctioned", "legitimate", "legit",
         "officially", "authorised"))
 #: Row bound (data8b) for normalize_tick_frame.
@@ -399,6 +414,10 @@ _AUTHORITY15_LOCAL = frozenset((
     # Round17 synonyms (feed17b audit).
     "accepted", "ratified", "licensed", "registered",
     "notarized", "witnessed", "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded",
     "confirmed", "accredited", "vetted", "proven"))
 _STEMS15_LOCAL = frozenset((
     "open", "high", "low", "close", "opening", "closing",
@@ -659,6 +678,10 @@ def _text_dissent14(text: str, _phrase=_phrase_dissent13,
                     _vocab=_DUPKEY14_VOCAB) -> bool:
     plain = str.__str__(text)[:8192]
     if _phrase(plain):
+        return True
+    # Feed18 round18 note dress beside the print.
+    if _fee18_bad(plain.strip(),
+                  secret_claims=False):
         return True
     cleaned = _NEG14_RE.sub("current", plain)
     if _FRESH_PHRASE14_RE.search(cleaned):

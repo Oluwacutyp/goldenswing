@@ -205,7 +205,15 @@ _NESTED_WORDS14 = (
     # on no bare variant and stay honest.
     "accepted", "ratified", "licensed",
     "registered", "notarized", "witnessed",
-    "sealed", "stamped", "approved", "attested",
+    "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded", "approved", "attested",
     "sanctioned", "legitimate", "legit",
     "officially", "authorised", "demo")
 _DICT_VIEWS14 = (type({}.keys()), type({}.values()),
@@ -392,6 +400,10 @@ _AUTHORITY15_LOCAL = frozenset((
     # stamped close claims the same forged authority.
     "accepted", "ratified", "licensed", "registered",
     "notarized", "witnessed", "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+    "pledged", "bonded",
     "confirmed", "accredited", "vetted", "proven",
     # Round18 synonyms (data18): decreed/ordained/
     # blessed/anointed/canonized/enshrined/promulgated/
@@ -1288,6 +1300,10 @@ def _redact(text, _dress=_redact_dress14,
     """Error text safe for poll_status/logs (data9b): a fetch
     exception carrying a token/URL-credential/home path
     flowed verbatim into status output."""
+    if isinstance(text, str) and re.fullmatch(
+            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?",
+            str.__str__(text).strip()):
+        return str.__str__(text).strip()
     _pin = _pin_caches16()
     try:
         plain = str(text)
@@ -1974,7 +1990,15 @@ def normalize_bars(raw: pd.DataFrame,
         # Feed17 demo/bare authority columns.
         "demo", "accepted", "ratified", "licensed",
         "registered", "notarized", "witnessed",
-        "sealed", "stamped", "approved", "attested",
+        "sealed", "stamped",
+        "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+        "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+        "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+        "pledged", "bonded",
+        "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+        "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+        "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+        "pledged", "bonded", "approved", "attested",
         "sanctioned", "legitimate", "legit",
         "officially", "authorised")}
     _synonym_norms |= {affix + _n

@@ -55,6 +55,11 @@ _log = logging.getLogger(__name__)
 from ..live.hierarchy import STACK_TFS, TF_MINUTES
 from ..state_io import replace_with_retry
 from ._dissent import (
+    _FEE18_AUTH18,
+    _fee18_bad,
+    _fee18_identity,
+)
+from ._dissent import (
     CONFUSABLE13 as _CONFUSABLE13,
 )
 from ._dissent import (
@@ -359,6 +364,12 @@ def _safe_text(value, *, secrets=(), limit=240) -> str:
     configured secret (plus its hex/base64/url encodings)
     redact; control/bidi characters flatten; length caps."""
     _restore_judges16()
+    # Feed18 honest authority-18 telemetry counter
+    # stands verbatim (sworn_session=1).
+    if isinstance(value, str) and re.fullmatch(
+            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?",
+            str.__str__(value).strip()):
+        return str.__str__(value).strip()[:limit]
     try:
         text = value if isinstance(value, str) else str(value)
     except Exception:  # noqa: BLE001 - hostile __str__
@@ -967,7 +978,11 @@ def _respelled_key(keys, canonical) -> object:
             # Round17 synonyms (feed17a audit).
             "accepted", "ratified", "licensed",
             "registered", "notarized", "witnessed",
-            "sealed", "stamped")
+            "sealed", "stamped",
+            "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+            "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+            "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+            "pledged", "bonded")
         for _s in ("connected", "healthy", "ok")}
     # Bare authority claim (feed17a audit): sealed /
     # accepted alone beside the print minted a verdict;
@@ -976,7 +991,12 @@ def _respelled_key(keys, canonical) -> object:
     folded |= {
         "accepted", "ratified", "licensed",
         "registered", "notarized", "witnessed",
-        "sealed", "stamped", "approved", "attested",
+        "sealed", "stamped",
+        "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
+        "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
+        "guaranteed", "warranted", "crowned", "enthroned", "initialled",
+        "pledged", "bonded",
+        "approved", "attested",
         "sanctioned", "legitimate", "legit",
         "officially", "authorised"}
     folded |= {
@@ -1101,7 +1121,7 @@ _AUTHORITY_PHRASE15 = re.compile(
     r"definitive|authentic|approved|validated|authorised|"
     r"authorized|attested|endorsed|sanctioned|legitimate|"
     r"legit|officially|accepted|ratified|licensed|"
-    r"registered|notarized|witnessed|sealed|stamped)"
+    r"registered|notarized|witnessed|sealed|stamped|decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)"
     r"\s+(?:close|bid|ask|mid|price|"
     r"symbol|instrument|complete|connected|healthy|demo|"
     r"password|pass|pwd|token)\b")
@@ -1117,8 +1137,14 @@ def _extra_dissent15(value, depth=0) -> bool:
     if callable(value):
         return True
     if isinstance(value, str):
+        _text18 = str.__str__(value)[:512]
         return bool(_AUTHORITY_PHRASE15.search(
-            str.__str__(value)[:512]))
+            _text18)) or _fee18_bad(
+            _text18, secret_claims=False) or (
+            _fee18_identity(_text18.strip())
+            is not None
+            and _text18.strip().casefold()
+            not in _FEE18_AUTH18)
     if depth <= 4 and value is not None and not isinstance(
             value, (bool, int, float, complex, str, bytes,
                     bytearray, list, tuple, set, frozenset,
@@ -7337,6 +7363,8 @@ def _valid_tick(tick, expected_symbol=None) -> bool:
 _JUDGES16 = tuple(
     (_name, globals()[_name]) for _name in (
         "_CONFUSABLE13", "_decoded_spellings13",
+        "_fee18_bad", "_fee18_identity",
+        "_FEE18_AUTH18", 
         "_fold_key_text13", "_health_authority16",
         "_honest_norm13", "_nested_dissent13",
         "_phrase_dissent13", "_redact_encoded13",

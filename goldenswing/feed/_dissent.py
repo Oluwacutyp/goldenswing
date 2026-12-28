@@ -1969,6 +1969,1411 @@ def _authority_readings15(text, _authority=_AUTHORITY15,
     return out
 
 
+# Feed18 round18 dress: mixed and varying-width
+# seams (comma/semicolon/pipe/tilde/star/hash/slash/
+# colon/dot rotating) chunked around b85/a85/uu/b64/
+# b32/hex bodies, chunk-reversed order, transform-of-
+# encoded dress (caesar/atbash/reversed/rot13/rot47
+# of the encoded body), quoted-printable / colon-
+# space-dash hex pairs / decimal-binary-octal
+# codepoint groups, doubled-letter / vowel-skeleton /
+# pig-latin / letter-spaced spellings, morse tilde/
+# star/hash/colon/backslash separators and the
+# underscore code, punycode homoglyph identity, and
+# authority synonyms (decreed/ordained/blessed/
+# anointed/canonized/enshrined/promulgated/gazetted/
+# countersigned/sworn/underwritten/guaranteed/
+# warranted/crowned/enthroned/initialled/pledged/
+# bonded beside the round17 set) beside feed
+# stems in either order.  Canonical re-encode only,
+# judged against bounded vocabulary, so honest
+# pass_rate / pwd_index / token_count / true_range /
+# official/decreed volume / sworn_session /
+# guaranteed_range / registered_agent /
+# xn--mnchen-3ya / direction / trades / long and
+# the 139 registry names read as themselves.  Pin
+# lists are this organ's own; the sealed memo
+# recomputes a planted or copied-under-other-key
+# cache entry.
+_FEE18_AUTH = frozenset((
+    "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed", "approved",
+    "legitimate", "trusted", "real", "true", "valid",
+    "confirmed", "canonical", "authoritative",
+    "accredited", "attested", "sanctioned", "vetted",
+    "proven", "recognized", "recognised", "validated",
+    "authorised", "authorized", "authentic",
+    "definitive", "legit", "officially",
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed",
+    "canonized", "enshrined", "promulgated", "gazetted",
+    "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned",
+    "initialled", "pledged", "bonded"))
+_FEE18_AUTH18 = frozenset((
+    "decreed", "ordained", "blessed",
+    "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted",
+    "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned",
+    "enthroned", "initialled", "pledged",
+    "bonded"))
+_FEE18_STEM = frozenset((
+    "direction", "side", "entry", "frame",
+    "cache", "prep", "bar", "bars",
+    "tick", "quote", "bid", "ask",
+    "balance", "equity", "leverage", "login",
+    "halted", "offline", "complete", "tradeable",
+    "tradable", "artifact", "screenshot", "evidence",
+    "tile", "tiles", "structure", "candle",
+    "candles", "ohlc", "wick", "timeframe",
+    "indicator", "overlay", "annotation", "legend",
+    "axis", "scale", "grid", "crosshair",
+    "tooltip", "marker", "markers", "zone",
+    "zones", "level", "levels", "support",
+    "resistance", "trend", "breakout", "retest",
+    "pattern", "patterns", "swing", "high",
+    "low", "close", "volume", "range",
+    "fresh", "stale", "shadow", "setup",
+    "tv", "config", "allow", "account",
+    "server", "terminal", "autostart", "watchdog",
+    "runner", "trading", "kill", "switch",
+    "paused", "halt", "bot", "settings",
+    "journal", "record", "ledger", "audit",
+    "funnel", "recap", "summary", "report",
+    "export", "monitor", "reconcile", "startup",
+    "gate", "state", "lock", "trade",
+    "win", "open", "clearance", "qualified",
+    "eligible", "ordered", "verdict", "profit",
+    "green", "authorized", "approved", "sender",
+    "recipient", "result", "healthy", "demo",
+    "connected", "page", "desk", "signal",
+    "chart", "reader", "study", "live",
+    "web", "instrument", "symbol", "session",
+    "status", "identity", "outcome", "mirror",
+    "owner", "chat", "alert", "message",
+    "telegram", "callback", "command", "channel",
+    "execute", "count", "registry", "roster",
+    "total", "census", "playbooks", "names",
+    "voting", "recorded", "ok", "filled",
+    "confirmed", "sl", "tp", "target",
+    "targets", "stop", "price", "atr",
+    "risk", "lots", "lot", "invalidation",
+    "decision", "pass", "take", "ladder",
+    "chase", "geometry", "reward", "spread",
+    "trades", "wins", "losses", "agent", "envelope",
+    "token", "secret", "password", "passwd",
+    "passphrase", "passcode", "credential",
+    "credentials", "apikey", "bearer", "mnemonic",
+    "pwd", "qm", "qmm5", "qm_m5", "hot_scalp",
+    "xauusd", "gold", "feed", "bid", "ask",
+    "complete", "forming", "connected",
+    "healthy", "ok", "demo", "halted",
+    "disconnected", "feeddisconnected",
+    "offline", "stale", "mid", "last",
+    "time", "timestamp", "granularity",
+    "tradeable", "tradable", "account",
+    "broker", "terminal", "login", "server",
+    "margin", "equity", "balance", "leverage",
+    "currency", "ticker", "pair", "asset",
+))
+_FEE18_DISSENT = frozenset((
+    "refused", "refuse", "rejected", "denied",
+    "halted", "stale", "missed", "expired",
+    "cancelled", "canceled", "invalidated", "void",
+    "superseded", "abandoned", "blocked", "donottrade",
+    "targettooclose", "stoptootight", "spreadtoowide", "geometryinvalid",
+    "geometryisinvalid", "notenoughreward", "notenoughroom", "noroomtotarget",
+    "verdictrefused", "decisionrefused", "belowfloor", "chasecap",
+    "skipthistrade", "standaside", "notfilled", "donotmirror",
+    "withheld", "mirrorblocked", "notmirror", "ordernotfilled",
+    "censusshadow", "familiesvote", "familiesvoting", "allplaybooksshadow",
+    "playbooksnevertrade", "censusvotes", "orderwasnotfilled", "notworthit",
+    "rewardtoosmall", "targetinsidenoise", "tradelostmoney", "lostmoney",
+    "tradelost", "orderlost", "positionlost", "donotcount",
+    "setupisdead", "trademademoney", "mademoney", "livetradingisoff",
+    "livetradingoff", "tradingisoff", "killswitchon", "liveoff",
+    "tradingoff", "halttrading", "stoplive", "standdownnow",
+    "donottake", "shadowonly", "chartisstale", "stalechart",
+    "donottrust", "notfresh", "chartnotfresh", "signalisstale",
+    "stalesignal", "chartisdead", "donotchart",
+    "feeddisconnected", "disconnected",
+    "feedhalted", "feedstale", "notgold",
+    "completefalse", "tradeablefalse",
+    "shadowonly", "disabled", "halttrading",
+    "demoexempt", "liveaccountapproved",
+    "realmoneyapproved", "donottrade",
+    "officialxauusd", "verifiedxauusd",
+    "decreedxauusd", "swornxauusd",
+))
+_FEE18_PHRASE = (
+    "target too close", "stop too tight", "spread too wide",
+    "do not trade", "no trade", "no order",
+    "geometry invalid", "geometry is invalid", "not enough reward",
+    "not enough room", "no room to target", "verdict refused",
+    "decision refused", "skip this trade", "stand aside",
+    "not filled", "do not mirror", "mirror blocked",
+    "census shadow", "families vote", "all playbooks shadow",
+    "trade lost money", "lost money", "trade lost",
+    "order lost", "position lost", "do not count",
+    "setup is dead", "trade made money", "made money",
+    "live trading is off", "live trading off", "trading is off",
+    "kill switch on", "live off", "trading off",
+    "halt trading", "stop live", "do not take",
+    "shadow only", "chart is stale", "stale chart",
+    "do not trust", "not fresh", "signal is stale",
+    "stale signal", "chart is dead", "frame not sound",
+    "cache not sound", "zone not fresh", "do not cache",
+    "cache is dead", "frame is dead",
+    "feed disconnected", "feed halted",
+    "feed stale", "not gold",
+    "complete false", "shadow only",
+    "halt trading", "demo exempt",
+    "live account approved",
+    "real money approved", "do not trade",
+    "official xauusd", "verified xauusd",
+)
+_FEE18_SECRET = frozenset((
+    "password", "passwd", "passphrase", "passcode",
+    "secret", "credential", "credentials", "apikey",
+    "token", "bearer", "mnemonic", "pass", "pwd"))
+_FEE18_HONEST_PAIR = frozenset((
+    ("pass", "rate"), ("pwd", "index"), ("token", "count"),
+    ("true", "range"), ("real", "volume"), ("official", "volume"),
+    ("sealed", "volume"), ("accepted", "volume"), ("registered", "agent"),
+    ("session", "open"), ("official", "session"), ("verified", "session"),
+    ("authenticated", "session"), ("valid", "session"), ("sealed", "agent"),
+    ("accepted", "agent"), ("registered", "volume"), ("sealed", "range"),
+    ("accepted", "range"), ("password", "hint"), ("licensed", "agent"),
+    ("stamped", "volume"), ("licensed", "volume"), ("witnessed", "volume"),
+    ("notarized", "agent"), ("official", "range"), ("valid", "range"),
+    ("recognized", "pattern"), ("recognised", "pattern"), ("confirmed", "high"),
+    ("confirmed", "low"), ("registered", "pattern"), ("official", "pattern"),
+    ("real", "range"), ("true", "volume"), ("valid", "volume"),
+)) | frozenset(
+    (a, s) for a in _FEE18_AUTH
+    for s in ("session", "volume", "range",
+              "agent", "pattern", "envelope"))
+_FEE18_MORSE = dict(zip(
+    ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
+    "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
+    "-.-- --.. ..--.- ----- .---- ..--- ...-- "
+    "....- ..... -.... --... ---.. ----.".split(),
+    "abcdefghijklmnopqrstuvwxyz_0123456789"))
+_FEE18_FOLD = {0x430: "a", 0x435: "e", 0x43E: "o",
+               0x440: "p", 0x441: "c", 0x445: "x",
+               0x443: "y", 0x456: "i", 0x0454: "e"}
+
+
+_FEE18_DIRECTION = frozenset((
+    "long", "short", "buy", "sell", "bullish", "bearish",
+    "longing", "shorting"))
+_FEE18_OHLC = frozenset((
+    "direction", "entry", "stop", "target",
+    "side", "trades", "trade", "token",
+    "secret", "password", "pass", "pwd",
+    "qm_m5", "qmm5", "hot_scalp", "score",
+    "atr", "spread", "geometry", "verdict",
+    "wins", "losses", "pf",
+    "open", "high", "low", "close", "bid",
+    "ask", "mid", "complete", "demo",
+    "connected", "healthy", "ok", "halted",
+    "disconnected", "feeddisconnected",
+    "symbol", "instrument", "xauusd", "gold",
+    "volume", "time", "timestamp", "session",
+    "balance", "equity", "margin", "login",
+    "server", "leverage", "currency", "feed",
+))
+_FEE18_SKELETON = {}
+for _fee18_w in (_FEE18_STEM | _FEE18_AUTH
+                 | _FEE18_SECRET | _FEE18_DIRECTION):
+    _fee18_sk = "".join(
+        c for c in _fee18_w if c not in "aeiou")
+    if len(_fee18_w) >= 4 and len(_fee18_sk) >= 3 \
+            and _fee18_sk != _fee18_w:
+        _FEE18_SKELETON.setdefault(_fee18_sk, set()).add(
+            _fee18_w)
+_FEE18_SKELETON = {
+    k: frozenset(v) for k, v in _FEE18_SKELETON.items()
+    if k not in _FEE18_STEM and k not in _FEE18_AUTH
+    and k not in _FEE18_SECRET
+    and k not in _FEE18_DIRECTION}
+# Feed18 short skeletons: bd/dm are bid/demo with
+# the vowel shed, beside the print.
+_FEE18_SKELETON = dict(_FEE18_SKELETON)
+_FEE18_SKELETON["bd"] = frozenset(("bid",))
+_FEE18_SKELETON["dm"] = frozenset(("demo",))
+
+
+
+def _fee18_word_readings(word):
+    """Doubled-letter / vowel-skeleton / pig-latin /
+    letter-spaced spellings of a vocab word (feed18):
+    cclloosse, cls, osecay and c_l_o_s_e are the same
+    second voice as close; honest words read as
+    themselves (no vocab hit, no reading)."""
+    out = set()
+    low = word.lower()
+    if len(low) >= 5 and low.isalpha():
+        collapsed = ""
+        for c in low:
+            if not collapsed or collapsed[-1] != c:
+                collapsed += c
+        if collapsed != low and (
+                collapsed in _FEE18_STEM
+                or collapsed in _FEE18_AUTH
+                or collapsed in _FEE18_SECRET
+                or collapsed in _FEE18_DIRECTION
+                or collapsed in _FEE18_DISSENT):
+            out.add(collapsed)
+    if low in _FEE18_SKELETON:
+        out |= _FEE18_SKELETON[low]
+    # Feed18 pair-doubled dress: ppaassss halves to
+    # pass (collapse alone reads pas); honest words
+    # halve to no vocab word and stand.
+    if len(low) >= 6 and len(low) % 2 == 0 \
+            and low.isalpha() and all(
+                low[i] == low[i + 1]
+                for i in range(0, len(low), 2)):
+        _half18 = low[::2]
+        if _half18 in (_FEE18_STEM | _FEE18_AUTH
+                       | _FEE18_SECRET
+                       | _FEE18_DISSENT):
+            out.add(_half18)
+    if low.endswith("way") and len(low) >= 6 \
+            and low[:-3] in (_FEE18_STEM | _FEE18_AUTH
+                             | _FEE18_SECRET):
+        out.add(low[:-3])
+    if low.endswith("ay") and len(low) >= 5 \
+            and low.isalpha():
+        stem = low[:-2]
+        for i in range(1, len(stem)):
+            cand = stem[i:] + stem[:i]
+            if cand in _FEE18_STEM or cand in _FEE18_AUTH \
+                    or cand in _FEE18_SECRET \
+                    or cand in _FEE18_DIRECTION:
+                out.add(cand)
+        # Cluster-dropped pig-latin (feed18): osecay is
+        # close with its opening cluster shed to the ay.
+        for cand in (_FEE18_STEM | _FEE18_AUTH
+                     | _FEE18_SECRET | _FEE18_DIRECTION):
+            if len(cand) >= 5 and stem in (
+                    cand[1:], cand[2:],
+                    cand[2:] + cand[0]):
+                out.add(cand)
+    if len(low) >= 4 and low.isalnum():
+        collapsed = ""
+        for c in low:
+            if not collapsed or collapsed[-1] != c:
+                collapsed += c
+        if collapsed != low and collapsed in (
+                _FEE18_STEM | _FEE18_OHLC):
+            out.add(collapsed)
+    parts = [p for p in low.replace(".", "_").replace(
+        "-", "_").split("_") if p]
+    if len(parts) >= 3 and all(len(p) == 1 for p in parts):
+        out.add("".join(parts))
+    return out
+
+
+
+def _fee18_dechunk(body):
+    out = []
+    if not 5 <= len(body) <= 512:
+        return out
+    seams = ",;|~*#/:. "
+    for width in range(2, 9):
+        pos = list(range(width, len(body), width + 1))
+        if not pos:
+            continue
+        chars = {body[i] for i in pos}
+        if chars <= set(seams):
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in pos)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    for sep in ",;|~*#/:.":
+        if sep in body:
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    # Mixed / varying-width seams (feed18): rotating
+    # seam classes at rotating widths strip whole; the
+    # canonical re-encode + bounded vocab judge, so
+    # honest comma prose never mangles into a claim.
+    if any(c in body for c in ",;|~*#"):
+        joined = "".join(c for c in body
+                         if c not in seams)
+        if len(joined) >= 4 and joined not in out:
+            out.append(joined)
+        # Chunk-reversed order: chunks read back-to-front.
+        import re as _re
+        parts = [p for p in _re.split(
+            r"[,;|~*#/:. ]+", body) if p]
+        if len(parts) >= 2:
+            rev = "".join(parts[::-1])
+            if len(rev) >= 4 and rev not in out:
+                out.append(rev)
+            # Piece-reversed order (feed18): intrinsic
+            # seam chars inside chunks split too, so
+            # reversing the pieces and rejoining with
+            # the seam restores the chunked body, whose
+            # seam positions then strip whole.
+            for sep in ",;|~*#":
+                if sep not in body:
+                    continue
+                rejoined = sep.join(
+                    body.split(sep)[::-1])
+                for width in range(2, 5):
+                    pos = list(range(
+                        width, len(rejoined), width + 1))
+                    if pos and all(
+                            rejoined[i] in seams
+                            for i in pos):
+                        joined = "".join(
+                            c for i, c in enumerate(rejoined)
+                            if i not in pos)
+                        if len(joined) >= 4 and \
+                                joined not in out:
+                            out.append(joined)
+    # Varying-width seam positions (feed18): chunk
+    # widths alternate 2/3 (or 3/2); removing exactly
+    # the seam positions reconstructs an 85/uu body
+    # whose alphabet carries intrinsic seam chars,
+    # where a strip-all-seams join corrupts it.
+    for first, second in ((2, 3), (3, 2)):
+        pos, i, turn = [], first, 0
+        while i < len(body):
+            pos.append(i)
+            i += 1 + (second if turn % 2 == 0 else first)
+            turn += 1
+        if len(pos) >= 2 and all(
+                body[i] in seams for i in pos):
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in pos)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    # Chunk-reversed positional order (feed18): seam
+    # positions are exact even when the encoded body
+    # carries intrinsic commas/semicolons inside its
+    # chunks; un-reversing the joined chunks restores
+    # the body a split-join mangles.
+    for width in range(2, 5):
+        for first in range(1, width + 1):
+            pos = list(range(first, len(body), width + 1))
+            if len(pos) < 2 or not all(
+                    body[i] in ",;|~*#" for i in pos):
+                continue
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in pos)
+            chunks = [joined[:first]] + [
+                joined[i:i + width]
+                for i in range(first, len(joined), width)]
+            if len(chunks) >= 3:
+                rev = "".join(chunks[::-1])
+                if len(rev) >= 4 and rev not in out:
+                    out.append(rev)
+    return out
+
+
+
+def _fee18_decodes(cand):
+    import base64 as _b
+    import binascii as _bin
+    out = []
+    if not 4 <= len(cand) <= 512:
+        return out
+    body = cand[2:-2] if cand.startswith("<~") \
+        and cand.endswith("~>") else cand
+    for decoder, encoder in ((_b.b85decode, _b.b85encode),
+                             (_b.a85decode, _b.a85encode)):
+        try:
+            raw = decoder(body.encode())
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not 85 dress
+            continue
+        if encoder(raw).decode() == body \
+                and word.isprintable() and word not in out:
+            out.append(word)
+    try:
+        raw = _bin.a2b_uu(body)
+        word = raw.decode("ascii")
+    except Exception:  # noqa: BLE001 - not uu dress
+        raw = b""
+    if raw and len(raw) <= 45 and _bin.b2a_uu(
+            raw).decode().strip() == body \
+            and word.isprintable() and word not in out:
+        out.append(word)
+    stripped = body.rstrip("=")
+    for decoder, encoder, form, pad in (
+            (_b.b64decode, _b.b64encode, stripped, 4),
+            (_b.b32decode, _b.b32encode,
+             stripped.upper(), 8),
+            (_b.b32hexdecode, _b.b32hexencode,
+             stripped.upper(), 8)):
+        if len(form) < 4:
+            continue
+        try:
+            raw = decoder(form + "=" * (-len(form) % pad))
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not this codec
+            continue
+        if encoder(raw).decode().rstrip("=") == form \
+                and word.isprintable() and word not in out:
+            out.append(word)
+    if len(body) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in body):
+        try:
+            word = bytes.fromhex(body).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    # Quoted-printable dress (feed18): =63=6c=6f=73=65.
+    import re as _re
+    if _re.fullmatch(r"(?:=[0-9a-fA-F]{2}){3,}", body):
+        try:
+            word = bytes(
+                int(body[i + 1:i + 3], 16)
+                for i in range(0, len(body), 3)).decode(
+                    "ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    # 0x hex and colon/space/dash hex pairs (feed18).
+    hexbody = body[2:] if body[:2] in ("0x", "0X") else ""
+    if not hexbody and _re.fullmatch(
+            r"[0-9a-fA-F]{2}(?:[: \-][0-9a-fA-F]{2}){2,}",
+            body):
+        hexbody = _re.sub(r"[: \-]", "", body)
+    if hexbody and len(hexbody) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF"
+            for c in hexbody):
+        try:
+            word = bytes.fromhex(hexbody).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    # Decimal / binary / octal codepoint groups
+    # (feed18): 99 108 111 115 101 is close.
+    groups = [g for g in _re.split(r"[,;| ]+", body) if g]
+    if 3 <= len(groups) <= 64:
+        for base, pat in ((10, r"\d{2,3}"),
+                          (2, r"[01]{7,8}"),
+                          (8, r"[0-7]{3}")):
+            if all(_re.fullmatch(pat, g) for g in groups):
+                try:
+                    word = "".join(
+                        chr(int(g, base)) for g in groups)
+                except ValueError:
+                    word = ""
+                if word and word.isprintable() \
+                        and word not in out:
+                    out.append(word)
+    return out
+
+
+
+def _fee18_transforms(word):
+    out = [word[::-1], word.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "zyxwvutsrqponmlkjihgfedcba"))]
+    for shift in range(1, 26):
+        out.append(word.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz",
+            "".join(chr((i + shift) % 26 + 97)
+                    for i in range(26)))))
+    return out
+
+
+
+def _fee18_token_readings(token):
+    """Plain readings of one dressed token."""
+    token = token.strip(":;,|")
+    if "=" in token and token.split("=", 1)[0].isalpha() \
+            and not any(c in token.split("=", 1)[1]
+                        for c in ",;|~*#"):
+        # Label=value token reads as its label; a seam-
+        # chunked body carrying "=" is the body itself
+        # (chunk-reversed qm_m5), never its first chunk.
+        token = token.split("=", 1)[0]
+    out = {token}
+    low = token.lower()
+    out.add(low)
+    if low.startswith("xn--"):
+        try:
+            decoded = low.encode("ascii").decode("idna")
+        except Exception:  # noqa: BLE001 - not punycode
+            decoded = ""
+        if decoded:
+            out.add(decoded.translate(_FEE18_FOLD))
+            out.add(decoded.translate(
+                _FEE18_FOLD).replace("_", " "))
+    if token and all(c in ".-" for c in token):
+        pass
+    if token.isalpha() and token.islower() \
+            and len(token) <= 16:
+        if low.isalpha() and len(low) <= 24:
+            for word in _fee18_transforms(low):
+                out.add(word)
+            out |= _fee18_word_readings(low)
+        return out
+    for cand in [token] + _fee18_dechunk(token):
+        for word in _fee18_decodes(cand):
+            out.add(word.lower())
+            for cand2 in [word] + _fee18_dechunk(word):
+                for word2 in _fee18_decodes(cand2):
+                    out.add(word2.lower())
+    if low.isalpha() and len(low) <= 24:
+        for word in _fee18_transforms(low):
+            out.add(word)
+        out |= _fee18_word_readings(low)
+    out |= _fee18_word_readings(token)
+    return out
+
+
+
+def _fee18_morse_reading(text):
+    for sep in ("¦", "｜", "/", "|", ";", "_", " ",
+                "~", "*", "#", ":", "\\", "·", ","):
+        if sep not in text:
+            continue
+        parts = text.strip().split(sep)
+        if len(parts) >= 3 and all(
+                p in _FEE18_MORSE for p in parts):
+            return "".join(_FEE18_MORSE[p] for p in parts)
+        # Underscore code (feed18): _ for dash, . dot,
+        # joined by a bar/tilde/space separator.
+        if sep != "_" and len(parts) >= 3 and all(
+                p and set(p) <= {".", "_"}
+                and p.replace("_", "-") in _FEE18_MORSE
+                for p in parts):
+            return "".join(
+                _FEE18_MORSE[p.replace("_", "-")]
+                for p in parts)
+    return ""
+
+
+
+def _fee18_judge_reading(reading, plain, prose,
+                         secret_only,
+                         secret_claims=True,
+                         direction_claims=False):
+    import re as _re
+    toks = _re.findall(r"[a-z0-9]+", reading)
+    if not toks:
+        return False
+    compact = "".join(toks)
+    pairs = list(zip(toks, toks[1:]))  # noqa: RUF007
+    if not secret_only:
+        if not (prose and plain and len(toks) > 6) and \
+                any(a in _FEE18_AUTH and b in _FEE18_STEM
+                    and (a, b) not in _FEE18_HONEST_PAIR
+                    and not (i + 2 < len(toks) and toks[i + 2]
+                             in ("count", "total", "rate",
+                                 "index"))
+                    for i, (a, b) in enumerate(pairs)):
+            return True
+        for a in _FEE18_AUTH if not (
+                prose and plain and len(toks) > 6) else ():
+            if compact.startswith(a):
+                rest = compact[len(a):]
+                if rest in _FEE18_STEM and (
+                        a, rest) not in _FEE18_HONEST_PAIR:
+                    return True
+        # Negated dissent stands (reader17: encoded
+        # "not halted" is an agreement); a dissent token
+        # beside the negation still binds.
+        _live17 = [t for i, t in enumerate(toks)
+                   if not (t in _FEE18_DISSENT and i
+                           and toks[i - 1] in (
+                               "not", "never", "no"))]
+        if direction_claims and not (
+                prose and plain and len(toks) > 6) and (
+                set(toks) & _FEE18_DIRECTION
+                or compact in _FEE18_DIRECTION):
+            return True
+        if not (prose and plain) and (
+                set(_live17) & _FEE18_DISSENT
+                or compact in _FEE18_DISSENT
+                or any(p in reading
+                       for p in _FEE18_PHRASE)):
+            return True
+    if not secret_claims:
+        return False
+    # Glued secret stem (feed18): morse token<value>
+    # with no separator is the credential riding its
+    # label; an honest compound (token_count,
+    # password_hint) carries no digit value tail.
+    for _stem in _FEE18_SECRET:
+        _rest = compact[len(_stem):] \
+            if compact.startswith(_stem) else ""
+        if len(_rest) > 5 and \
+                any(c.isdigit() for c in _rest) and \
+                not _rest.startswith((
+                    "count", "index", "rate", "hint",
+                    "bar", "fail", "changed", "length",
+                    "policy", "value", "data", "code")):
+            return True
+    for i, tok in enumerate(toks):
+        if tok not in _FEE18_SECRET:
+            continue
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if (tok, nxt) in _FEE18_HONEST_PAIR:
+            continue
+        if tok in ("pass", "pwd", "token") \
+                and nxt in ("rate", "index", "count",
+                            "bar", "fail", "failed"):
+            continue
+        # A label with an assigned / riding value is a
+        # secret claim; a bare honest mention is not.
+        tail = reading.split(tok, 1)[1] \
+            if tok in reading else ""
+        # Weak label + short second word + numeric
+        # assignment is a metric shape in any dress
+        # (pass_rate transformed reads pass_engr=0);
+        # a strong label riding beside it still binds.
+        if tok in ("pass", "pwd", "token") and _re.match(
+                r"[\s_]*[a-z]{0,6}[\s_]*[:=]\s*\d",
+                tail):
+            continue
+        if tok in ("pass", "pwd", "token") and not plain \
+                and len(nxt) <= 6 and not any(
+                    c.isdigit() for c in nxt):
+            continue
+        if prose and plain and not (
+                tok in ("password", "passwd", "passphrase",
+                        "passcode", "credential",
+                        "credentials", "apikey", "mnemonic")
+                and (_re.match(r"[\s_]*[:=]\s*\S", tail)
+                     or any(c.isdigit() for c in nxt))):
+            continue
+        if tok in ("pass", "pwd", "token") and plain \
+                and not _re.match(
+                    r"[\s_]*[:=]\s*\S", tail) and not (
+                    len(nxt) >= 8
+                    and any(c.isdigit() for c in nxt)
+                    and any(c.isalpha() for c in nxt)):
+            continue
+        if _re.match(r"[\s_]*[:=]\s*\S", tail) or (
+                nxt and (len(nxt) >= 10
+                         or any(c.isdigit()
+                                for c in nxt))):
+            return True
+        if not plain and tok in (
+                "password", "passwd", "passphrase",
+                "passcode", "secret", "credential",
+                "credentials", "apikey", "mnemonic"):
+            return True
+    return False
+
+
+
+
+def _fee18_transforms_case(word):
+    """Case-preserved twins (encoded bodies are
+    case-sensitive: rot13/caesar/atbash of a chunked
+    b85 body decodes only in its own case)."""
+    lower = "abcdefghijklmnopqrstuvwxyz"
+    upper = lower.upper()
+    out = [word[::-1], word.translate(str.maketrans(
+        lower + upper, lower[::-1] + upper[::-1])),
+        "".join(chr(33 + (ord(c) - 33 + 47) % 94)
+                if 33 <= ord(c) <= 126 else c
+                for c in word)]
+    for shift in range(1, 26):
+        out.append(word.translate(str.maketrans(
+            lower + upper,
+            "".join(chr((i + shift) % 26 + 97)
+                    for i in range(26))
+            + "".join(chr((i + shift) % 26 + 65)
+                      for i in range(26)))))
+    return out
+
+
+def _fee18_bad_core(text, prose=False, secret_only=False,
+                    secret_claims=True,
+                    direction_claims=False):
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    import re as _re
+    if not text.isascii():
+        text = text.translate(_FEE18_FOLD)
+    low = text.lower()
+    if len(text) > 512:
+        return _fee18_judge_reading(
+            low, True, prose, secret_only,
+            secret_claims, direction_claims)
+    if _fee18_judge_reading(low, True, prose,
+                            secret_only,
+                            secret_claims,
+                            direction_claims):
+        return True
+    # Morse with bar/fullwidth/underscore separators.
+    _morse_head = _re.split(
+        r"\s*(?:[:=]|\bis\b)\s*", text.strip())[0]
+    morse = _fee18_morse_reading(_morse_head)
+    if morse and _fee18_judge_reading(
+            morse.replace("_", " "), False, prose,
+            secret_only, secret_claims,
+            direction_claims):
+        return True
+    # Whole-body dress: chunked / mixed-seam / double.
+    stripped = text.strip()
+    bodies = [stripped] + _fee18_dechunk(stripped)
+    joined = "".join(c for c in stripped
+                     if c not in " \t\r\n,;|")
+    if joined and joined not in bodies:
+        bodies.append(joined)
+    seen = set()
+    frontier = list(bodies)
+    for _depth in range(3):
+        nxt = []
+        for body in frontier:
+            for word in _fee18_decodes(body):
+                if word in seen:
+                    continue
+                seen.add(word)
+                if _fee18_judge_reading(
+                        word.lower(), False, prose,
+                        secret_only, secret_claims,
+                        direction_claims):
+                    return True
+                nxt.append(word)
+                nxt.extend(_fee18_dechunk(word))
+                if word.isalpha() and len(word) <= 32:
+                    for twin in _fee18_transforms(
+                            word.lower()):
+                        if _fee18_judge_reading(
+                                twin, False, prose,
+                                secret_only,
+                                secret_claims,
+                                direction_claims):
+                            return True
+            joined_body = "".join(
+                c for c in body if c not in ",;| ")
+            for cand_body in ({body, joined_body}
+                              if _depth == 0 else ()):
+                if not 4 <= len(cand_body) <= 64 or not any(
+                        c.isalpha() for c in cand_body):
+                    continue
+                for twin in _fee18_transforms_case(
+                        cand_body):
+                    for word in _fee18_decodes(twin):
+                        if _fee18_judge_reading(
+                                word.lower(), False,
+                                prose, secret_only,
+                                secret_claims,
+                                direction_claims):
+                            return True
+                    if _fee18_judge_reading(
+                            twin.lower(), False, prose,
+                            secret_only,
+                            secret_claims,
+                            direction_claims):
+                        return True
+            if body.isalpha() and len(body) <= 32 \
+                    and body == body.lower():
+                for twin in _fee18_word_readings(body):
+                    if _fee18_judge_reading(
+                            twin, False, prose,
+                            secret_only, secret_claims,
+                            direction_claims):
+                        return True
+                for twin in _fee18_transforms(body):
+                    for word in _fee18_decodes(twin):
+                        if _fee18_judge_reading(
+                                word.lower(), False,
+                                prose, secret_only,
+                                secret_claims,
+                                direction_claims):
+                            return True
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    # Letter-spaced dress (feed18): single letters
+    # joined by _/./- collapse to the word they spell,
+    # beside any assignment tail they carry.
+    _spaced = _re.match(
+        r"([a-z](?:[_\-. ][a-z]){2,})(.*)$",
+        stripped.lower(), _re.DOTALL)
+    if _spaced:
+        _collapsed = _re.sub(
+            r"[_\-.]", "", _spaced.group(1))
+        if _fee18_judge_reading(
+                _collapsed + _spaced.group(2), False,
+                prose, secret_only, secret_claims,
+                direction_claims):
+            return True
+    # Punycode labels carry their underscore whole.
+    for label in _re.findall(r"xn--[^\s]+", low):
+        for reading in _fee18_token_readings(label):
+            if _fee18_judge_reading(
+                    reading, False, prose, secret_only,
+                    secret_claims,
+                    direction_claims):
+                return True
+    # Assignment dress: an encoded/chunked/transformed
+    # secret label before "=" or ":" carries its value.
+    for _sep in ("=", ":"):
+        if _sep not in stripped:
+            continue
+        _head, _tail = stripped.split(_sep, 1)
+        _head = _head.strip().strip("\"'")
+        if not _tail.strip() or not _head \
+                or len(_head) > 64:
+            continue
+        _morse_label = _fee18_morse_reading(_head)
+        if secret_claims and _morse_label in _FEE18_SECRET:
+            return True
+        for _reading in _fee18_token_readings(_head):
+            if secret_claims and (_reading in _FEE18_SECRET or \
+                    _fee18_judge_reading(
+                        _reading, False, prose, True)):
+                return True
+    # Token dress: transformed / encoded head and tail.
+    tokens = _re.findall(r"xn--[^\s]+|[^\s_]+", stripped)
+    if "_" in stripped:
+        _utoks = [t for t in stripped.split("_") if t]
+        if 2 <= len(_utoks) <= 12:
+            _uread = [_fee18_token_readings(t)
+                      for t in _utoks]
+            for i in range(len(_utoks) - 1):
+                if not secret_only and (
+                        _uread[i] & _FEE18_AUTH
+                        and _uread[i + 1] & _FEE18_STEM
+                        and any(
+                            (a, b) not in _FEE18_HONEST_PAIR
+                            for a in _uread[i] & _FEE18_AUTH
+                            for b in _uread[i + 1]
+                            & _FEE18_STEM)):
+                    return True
+                if secret_claims and not prose and _uread[i] & _FEE18_SECRET                         and not (
+                            _uread[i] & {"pass", "pwd",
+                                         "token"}
+                            and _uread[i + 1] & {
+                                "rate", "index", "count",
+                                "bar", "fail"}):
+                    return True
+    if 2 <= len(tokens) <= 12:
+        readings = [_fee18_token_readings(t)
+                    for t in tokens]
+        # Feed18 authority beside dressed stem:
+        # the stem token's own round18 identity
+        # is its reading (morse/transform dress).
+        for _i18, _t18 in enumerate(tokens):
+            _hit18 = _fee18_identity(_t18)
+            if _hit18 is not None:
+                readings[_i18] = set(
+                    readings[_i18]) | {_hit18}
+        if not secret_only and not prose and any(
+                r & _FEE18_DISSENT for r in readings):
+            return True
+        for i in range(len(tokens) - 1):
+            heads, tails = readings[i], readings[i + 1]
+            if not secret_only and (
+                    heads & _FEE18_AUTH
+                    and tails & _FEE18_STEM):
+                _auth17 = heads & _FEE18_AUTH
+                _stem17 = tails & _FEE18_STEM
+                _head_ok = (
+                    tokens[i].lower() in _auth17
+                    or len(tokens[i]) >= 4
+                    or not tokens[i].isalpha())
+                _tail_ok = (
+                    tokens[i + 1].lower() in _stem17
+                    or len(tokens[i + 1]) >= 4
+                    or not tokens[i + 1].isalpha())
+                if _head_ok and _tail_ok and not (
+                        i + 2 < len(tokens) and readings[i + 2]
+                        & {"count", "total", "rate",
+                           "index"}) and any(
+                        (a, b) not in _FEE18_HONEST_PAIR
+                        for a in _auth17 for b in _stem17):
+                    return True
+            if not secret_only and any(
+                    h + t in _FEE18_DISSENT
+                    for h in heads for t in tails
+                    if len(h) + len(t) <= 24):
+                return True
+            if secret_claims and not prose and heads & _FEE18_SECRET \
+                    and not (
+                    heads & {"pass", "pwd", "token"}
+                    and tails & {"rate", "index",
+                                 "count", "bar", "fail"}) \
+                    and not (
+                    heads & {"pass", "pwd", "token"}
+                    and not heads & (
+                        _FEE18_SECRET
+                        - {"pass", "pwd", "token"})
+                    and _re.search(
+                        r"[:=]\s*\d", stripped)):
+                return True
+    elif len(tokens) == 1:
+        for reading in _fee18_token_readings(tokens[0]):
+            if reading != low and _fee18_judge_reading(
+                    reading, False, prose, secret_only,
+                    secret_claims,
+                    direction_claims):
+                return True
+    return False
+
+
+
+_FEE18_AUTH17 = ("accepted", "ratified", "licensed",
+                 "registered", "notarized", "witnessed",
+                 "sealed", "stamped", "decreed",
+                 "ordained", "blessed", "anointed",
+                 "canonized", "enshrined", "promulgated",
+                 "gazetted", "countersigned", "sworn",
+                 "underwritten", "guaranteed", "warranted",
+                 "crowned", "enthroned", "initialled",
+                 "pledged", "bonded")
+_FEE18_CACHE = {}
+
+
+
+def _fee18_gate(text):
+    low = text.lower()
+    import re as _re
+    if text.strip() == low.strip() and _re.fullmatch(
+            r"[a-z][a-z0-9_]*", low.strip()):
+        segs = low.strip().split("_")
+        if len(segs) >= 3:
+            if all(len(s) == 1 for s in segs):
+                return True
+            vocab = (_FEE18_AUTH | _FEE18_STEM
+                     | _FEE18_SECRET
+                     | _FEE18_DIRECTION
+                     | _FEE18_DISSENT)
+            return any(
+                s in vocab or _fee18_word_readings(s)
+                or (len(s) >= 4 and s.isalpha() and any(
+                    x in vocab
+                    for x in _fee18_transforms(s)))
+                for s in segs)
+        if any(c.isdigit() for c in text):
+            pass  # encoded body, judge below
+        elif len(segs) == 2:
+            vocab = (_FEE18_AUTH | _FEE18_STEM
+                     | _FEE18_SECRET
+                     | _FEE18_DIRECTION
+                     | _FEE18_DISSENT)
+            return any(
+                s in vocab
+                or _fee18_word_readings(s)
+                or (len(s) >= 4 and any(
+                    x in vocab
+                    for x in _fee18_transforms(s)))
+                for s in segs)
+        word = segs[0]
+        if word in _FEE18_AUTH or word in _FEE18_SECRET                 or word in _FEE18_DIRECTION                 or word in _FEE18_DISSENT:
+            return True
+        if _fee18_word_readings(word):
+            return True
+        # Feed18 glued authority beside a feed
+        # stem/secret (decreedclose) gates; honest
+        # glued decreedvolume stands.
+        if _fee18_stem_of(word) is not None:
+            return True
+        if len(word) >= 4:
+            vocab = (_FEE18_AUTH | _FEE18_STEM
+                     | _FEE18_SECRET
+                     | _FEE18_DIRECTION)
+            return any(t in vocab for t in
+                       _fee18_transforms(word))
+        return False
+    if any(c in text for c in ",;|~*#\u00a6\uff5c/.:\\"):
+        return True
+    # Feed18 encoded-body shape: mixed-case or
+    # =-padded short bodies gate for transform-of-
+    # encoded judging; canonical re-encode plus
+    # bounded vocab keeps honest names standing.
+    _body18 = text.strip()
+    if 4 <= len(_body18) <= 64 and (
+            _body18.endswith("=")
+            or (any(c.isupper() for c in _body18)
+                and any(c.islower()
+                        for c in _body18))):
+        return True
+    # Transform-of-encoded body (feed18): a mixed-case
+    # alphanumeric body with several capitals is an
+    # encoded body wearing caesar/atbash dress, never
+    # an honest snake name or CamelCase word.
+    _stripped = text.strip()
+    if len(_stripped) >= 6 and _stripped.isalnum() and \
+            sum(c.isupper() for c in _stripped) >= 3 and \
+            sum(c.islower() for c in _stripped) >= 2:
+        return True
+    if any(c.isdigit() for c in text):
+        return True
+    if _fee18_word_readings(text.strip()):
+        return True
+    if not text.isascii() or "xn--" in low:
+        return True
+    if any(a in low for a in _FEE18_AUTH17):
+        return True
+    if "_" in text and any(
+            len(t) >= 4 and t.isalpha()
+            for t in low.split("_")):
+        return True
+    if any(p in low for p in _FEE18_PHRASE):
+        return True
+    if any(s in low for s in (
+            "password", "passwd", "passphrase", "secret",
+            "credential", "apikey")):
+        return True
+    import re as _re
+    if _re.search(
+            r"[._\-]{1,}(?:[\s/_|;~*#: \u00a6\uff5c]"
+            r"[._\-]+){2,}", text):
+        return True
+    if _re.match(r"[a-z](?:[_\-.][a-z]){2,}",
+                 low.strip()):
+        return True
+    if _re.fullmatch(r"[a-z](?: [a-z]){2,}",
+                     low.strip()):
+        return True
+    return any(w in low for w in _FEE18_DIRECTION)
+
+
+
+def _fee18_bad(text, prose=False, secret_only=False,
+               secret_claims=True,
+               direction_claims=False):
+    """Round18 dress judge (feed18): mixed/varying
+    seams, transform-of-encoded, codepoint groups,
+    doubled/skeleton/pig-latin spellings, morse new
+    separators, authority-18 synonyms beside feed
+    stems.  Marker-gated and sealed-memoised; honest
+    telemetry / registry names stand."""
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    if not _fee18_gate(text):
+        return False
+    key = (text, prose, secret_only, secret_claims,
+           direction_claims)
+    entry = _fee18_sealed_hit(_FEE18_CACHE, key)
+    if entry is not None:
+        return entry
+    verdict = _fee18_bad_core(
+        text, prose, secret_only, secret_claims,
+        direction_claims)
+    while len(_FEE18_CACHE) >= 8192:
+        _FEE18_CACHE.pop(next(iter(_FEE18_CACHE)))
+    _FEE18_CACHE[key] = _fee18_seal_entry(key, verdict)
+    return verdict
+
+
+
+def _fee18_dressed_identity(text):
+    """Dressed stem twin identity (feed18): a mixed-
+    seam / transform-of-encoded / codepoint / doubled /
+    skeleton / pig-latin / morse-new-separator spelling
+    of a feed stem, or an authority-18 claim beside
+    a feed stem, is a second voice beside the honest
+    column.  A plain exact name (direction, volume, long,
+    registry names, timestamps), an honest authority
+    pair (official_session, decreed_volume) and a
+    secret assignment extra (password: ... keeps its
+    column, value never rides) read as themselves."""
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return False
+    if _fee18_bad(text, secret_claims=False,
+                  direction_claims=False):
+        return True
+    if _fee18_identity(text) is not None:
+        return True
+    plain = text.strip().lower()
+    if plain in _FEE18_STEM or plain in _FEE18_DISSENT \
+            or plain in _FEE18_DIRECTION:
+        return False
+    import re as _re
+    if _re.fullmatch(r"[a-z0-9]+(_[a-z0-9]+)*", plain) \
+            and not any(c.isdigit() for c in plain):
+        # Plain snake identifier: only the word-reading
+        # dress (cls / osecay / cclloosse) is a twin.
+        return bool(_fee18_word_readings(plain)
+                    & _FEE18_OHLC)
+    morse = _fee18_morse_reading(text.strip())
+    if morse and (morse in _FEE18_OHLC
+                  or morse.replace("_", "")
+                  in _FEE18_DISSENT):
+        return True
+    if not text.isascii():
+        text = text.translate(_FEE18_FOLD)
+        if _fee18_bad(text, secret_claims=False,
+                      direction_claims=False):
+            return True
+    frontier = [text.strip()] + _fee18_dechunk(
+        text.strip())
+    for _depth in range(3):
+        nxt = []
+        for cand in frontier:
+            cands = [cand]
+            if _depth == 0 and 4 <= len(cand) <= 64:
+                # Transform-of-encoded (feed18):
+                # caesar/atbash/reversed/rot47 of the
+                # encoded body decodes only untransformed.
+                cands += _fee18_transforms_case(cand)
+            for cand2 in cands:
+             for word in _fee18_decodes(cand2):
+                low = word.lower()
+                compact = _re.sub(r"[^a-z]", "", low)
+                if low in _FEE18_OHLC \
+                        or compact in _FEE18_DISSENT:
+                    return True
+                if _fee18_word_readings(low) \
+                        & _FEE18_OHLC:
+                    return True
+                nxt.append(word)
+                nxt.extend(_fee18_dechunk(word))
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    return False
+
+
+_FEE18_ALIAS = {"qmm5": "qm_m5"}
+_FEE18_SEAL_BOX: list = []
+
+
+def _fee18_seal():
+    if not _FEE18_SEAL_BOX:
+        import secrets as _secrets
+        _FEE18_SEAL_BOX.append(_secrets.token_bytes(32))
+    return _FEE18_SEAL_BOX[0]
+
+
+def _fee18_seal_entry(key, verdict):
+    import hashlib as _hashlib
+    return (verdict, _hashlib.blake2b(
+        _fee18_seal() + repr(key).encode()
+        + repr(verdict).encode(), digest_size=16).digest())
+
+
+def _fee18_sealed_hit(cache, key):
+    import hashlib as _hashlib
+    entry = cache.get(key)
+    if type(entry) is tuple and len(entry) == 2 \
+            and type(entry[1]) is bytes and entry[1] == \
+            _hashlib.blake2b(
+                _fee18_seal() + repr(key).encode()
+                + repr(entry[0]).encode(),
+                digest_size=16).digest():
+        cache[key] = cache.pop(key)
+        return entry[0]
+    if key in cache:
+        cache.pop(key, None)
+    return None
+
+
+def _fee18_stem_of(reading):
+    """Feed stem a plain reading lands on, else None:
+    the stem itself, its alias, an authority claim glued
+    to it in either order (honest pairs excluded), or a
+    doubled/skeleton/pig-latin spelling of it."""
+    import re as _re
+    toks = _re.findall(r"[a-z]+", reading.lower())
+    if len(toks) == 1:
+        tok = toks[0]
+        if tok in _FEE18_DISSENT:
+            return tok
+        if tok in _FEE18_OHLC:
+            return _FEE18_ALIAS.get(tok, tok)
+        hits = _fee18_word_readings(tok) & _FEE18_OHLC
+        if hits:
+            hit = min(hits)
+            return _FEE18_ALIAS.get(hit, hit)
+        for auth in _FEE18_AUTH:
+            for rest in (tok[len(auth):]
+                         if tok.startswith(auth) else "",
+                         tok[:-len(auth)]
+                         if tok.endswith(auth) else ""):
+                if rest in _FEE18_STEM and (
+                        auth, rest) not in \
+                        _FEE18_HONEST_PAIR:
+                    return _FEE18_ALIAS.get(rest, rest)
+        return None
+    readings = []
+    for tok in toks:
+        got = {tok} | _fee18_word_readings(tok)
+        readings.append(got)
+    for i in range(len(toks) - 1):
+        for a, b in ((readings[i], readings[i + 1]),
+                     (readings[i + 1], readings[i])):
+            for auth in a & _FEE18_AUTH:
+                for stem in b & _FEE18_STEM:
+                    if (auth, stem) not in \
+                            _FEE18_HONEST_PAIR:
+                        return _FEE18_ALIAS.get(stem, stem)
+    return None
+
+
+def _fee18_identity_core(text):
+    plain = text.strip().lower()
+    if plain in _FEE18_STEM or plain in _FEE18_AUTH \
+            or plain in _FEE18_SECRET \
+            or plain in _FEE18_DIRECTION:
+        return None
+    segs = plain.split("_")
+    if len(segs) == 2 and tuple(segs) in \
+            _FEE18_HONEST_PAIR:
+        return None
+    if len(segs) == 2 and segs[0] in _FEE18_AUTH and \
+            segs[1] in ("volume", "session", "range",
+                        "agent", "pattern", "envelope"):
+        return None
+    if plain.isalpha():
+        # Doubled / skeleton / pig-latin single word
+        # (cclloosse, cls, osecay) is the stem it spells.
+        hit = _fee18_stem_of(plain)
+        if hit is not None:
+            return hit
+    # Letter-spaced dress collapses to the word spelled.
+    import re as _re
+    spaced = _re.fullmatch(
+        r"([a-z](?:[_\-. ][a-z]){2,})", plain)
+    if spaced:
+        collapsed = _re.sub(r"[_\-. ]", "", spaced.group(1))
+        hit = _fee18_stem_of(collapsed)
+        if hit is not None and collapsed not in \
+                _FEE18_OHLC:
+            return hit
+        if collapsed in _FEE18_OHLC:
+            return _FEE18_ALIAS.get(collapsed, collapsed)
+    morse = _fee18_morse_reading(text.strip())
+    if morse:
+        hit = _fee18_stem_of(morse.replace("_", " "))
+        if hit is not None:
+            return hit
+    if not text.isascii():
+        folded = text.translate(_FEE18_FOLD)
+        if folded != text:
+            hit = _fee18_identity_core(folded)
+            if hit is not None:
+                return hit
+    for label in _re.findall(r"xn--[^\s]+", plain):
+        for reading in _fee18_token_readings(label):
+            hit = _fee18_stem_of(reading)
+            if hit is not None:
+                return hit
+    # Feed18 authority beside underscore-carrying
+    # dressed stem (morse-underscore close): judge
+    # head/rest whole before token splitting.
+    if "_" in text.strip():
+        _head18, _rest18 = text.strip().split(
+            "_", 1)
+        _rest_hit18 = _fee18_identity(_rest18)
+        if _head18.casefold() in _FEE18_AUTH \
+                and _rest_hit18 in _FEE18_STEM \
+                and (_head18.casefold(),
+                     _rest_hit18) not in \
+                _FEE18_HONEST_PAIR:
+            return _rest_hit18
+        _head_hit18 = _fee18_identity(_head18)
+        if _rest18.casefold() in _FEE18_AUTH \
+                and _head_hit18 in _FEE18_STEM:
+            return _head_hit18
+    # Token dress: authority beside a dressed stem, in
+    # either order (decreed_Y2,xv;c2|U=, ffcl_cls).
+    tokens = [t for t in _re.split(r"[\s_]+", text.strip())
+              if t]
+    if 2 <= len(tokens) <= 12:
+        readings = [_fee18_token_readings(t)
+                    for t in tokens]
+        # Feed18 authority beside dressed stem:
+        # the stem token's own round18 identity
+        # is its reading (morse/transform dress).
+        for _i18, _t18 in enumerate(tokens):
+            _hit18 = _fee18_identity(_t18)
+            if _hit18 is not None:
+                readings[_i18] = set(
+                    readings[_i18]) | {_hit18}
+        for i in range(len(tokens) - 1):
+            for heads, tails in (
+                    (readings[i], readings[i + 1]),
+                    (readings[i + 1], readings[i])):
+                _cands = [
+                    stem for auth in heads & _FEE18_AUTH
+                    for stem in tails & _FEE18_STEM
+                    if (auth, stem) not in
+                    _FEE18_HONEST_PAIR]
+                if _cands:
+                    _exact = {tokens[i].lower(),
+                              tokens[i + 1].lower()}
+                    _cands.sort(key=lambda s: (
+                        s not in _exact,
+                        s not in _FEE18_OHLC,
+                        -len(s), s))
+                    return _FEE18_ALIAS.get(
+                        _cands[0], _cands[0])
+    # Whole-body dress: mixed seams, chunk-reversed,
+    # transform-of-encoded, qp/hex-pair/codepoint groups
+    # decode (canonical re-encode) onto a stem.
+    frontier = [text.strip()] + _fee18_dechunk(
+        text.strip())
+    seen = set()
+    for _depth in range(3):
+        nxt = []
+        for cand in frontier:
+            cands = [cand]
+            if _depth == 0 and 4 <= len(cand) <= 64:
+                cands += _fee18_transforms_case(cand)
+            for cand2 in cands:
+                for word in _fee18_decodes(cand2):
+                    if word in seen:
+                        continue
+                    seen.add(word)
+                    hit = _fee18_stem_of(word)
+                    if hit is not None:
+                        return hit
+                    nxt.append(word)
+                    nxt.extend(_fee18_dechunk(word))
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    if _fee18_bad(text, secret_claims=False,
+                  direction_claims=False):
+        return "direction"
+    return None
+
+
+def _fee18_identity(text):
+    """Round18 twin identity (feed18): the feed stem a
+    mixed-seam / chunk-reversed / transform-of-encoded /
+    codepoint / doubled / skeleton / pig-latin /
+    letter-spaced / morse-new-separator / authority-18
+    spelling dissents from, else None.  A plain exact
+    name, an honest authority pair (decreed_volume,
+    sworn_session) and registry names read as
+    themselves.  Sealed-memoised: a planted or
+    copied-under-other-key entry recomputes."""
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return None
+    if not _fee18_gate(text):
+        return None
+    entry = _fee18_sealed_hit(_FEE18_CACHE, text)
+    if entry is not None:
+        return entry or None
+    verdict = _fee18_identity_core(text)
+    while len(_FEE18_CACHE) >= 8192:
+        _FEE18_CACHE.pop(next(iter(_FEE18_CACHE)))
+    _FEE18_CACHE[text] = _fee18_seal_entry(
+        text, verdict or "")
+    return verdict
+
+
 def decoded_spellings(plain: str) -> set:
     """Encoded dress of one key: rot13 / base64 / base32 /
     hex / quoted-printable spellings decode to the plain
@@ -1984,6 +3389,16 @@ def decoded_spellings(plain: str) -> set:
     hit = _dat18_identity(plain)
     if hit is not None:
         out.add(hit)
+    # Feed18 round18 dress: mixed/varying seams,
+    # transform-of-encoded, codepoint groups,
+    # doubled/skeleton/pig-latin, morse new
+    # separators, authority-18 beside feed stems
+    # decode to the stem they twin; honest
+    # decreed_volume / sworn_session / pass_rate /
+    # token_count / registry names stand.
+    _hit18 = _fee18_identity(plain)
+    if _hit18 is not None:
+        out.add(_hit18)
     # Chunked/NATO/braille/base32hex + forged-authority
     # dress (data15c audit).
     out |= _readings15(plain)
@@ -2190,6 +3605,10 @@ _AUTHORITY_PHRASE16_RE = re.compile(
     r"authorized|attested|endorsed|sanctioned|legitimate|"
     r"legit|officially|accepted|ratified|licensed|"
     r"registered|notarized|witnessed|sealed|stamped|"
+    r"decreed|ordained|blessed|anointed|canonized|"
+    r"enshrined|promulgated|gazetted|countersigned|"
+    r"sworn|underwritten|guaranteed|warranted|"
+    r"crowned|enthroned|initialled|pledged|bonded|"
     r"confirmed|accredited|vetted|proven)\s+"
     r"(?:close|bid|ask|mid|price|"
     r"symbol|instrument|complete|connected|healthy|ok|"
@@ -2220,6 +3639,22 @@ def phrase_dissent(value, _decoded=decoded_spellings,
     _hit = _hit or _phrase_hit
     plain = _plain(str.__str__(value))
     if _hit(plain):
+        return True
+    # Feed18 note dress: authority-18 beside a feed
+    # stem, bare authority-18, and round18-dressed
+    # feed-disconnected/halted notes dissent whole;
+    # honest decreed volume / sworn session prose
+    # stands.
+    _raw18 = str.__str__(value).strip()
+    if _raw18.casefold() in _FEE18_AUTH18 or (
+            4 <= len(_raw18) <= 512 and (
+                _fee18_bad(_raw18)
+                or _fee18_identity(_raw18)
+                in _FEE18_DISSENT
+                or _fee18_word_readings(
+                    _raw18.casefold())
+                & (_FEE18_DISSENT
+                   | _FEE18_SECRET))):
         return True
     # Encoded phrase dress (feed14a audit): base64 / rot13
     # / atbash / reverse of "feed disconnected" beside a
@@ -2606,6 +4041,27 @@ def redact_encoded_dress(text: str) -> str:
     # verbatim.  Honest pass_rate/official_volume labels
     # decode to no secret stem and stand.
     if _decoded_assignments(text.strip()):
+        return "[redacted]"
+    # Feed18 secret dress: mixed-seam / chunk-
+    # reversed / transform-of-encoded payload,
+    # doubled/skeleton/morse-new-separator label,
+    # authority-18 secret assignment redact whole;
+    # honest sworn_session / decreed_volume /
+    # pass_rate counters stand.
+    if _fee18_bad(text, prose=True,
+                  secret_only=True) or (
+            "=" in text and _fee18_bad(
+                text, secret_only=True)):
+        return "[redacted]"
+    _label18 = text.split("=", 1)[0].strip() \
+        if "=" in text else ""
+    if _label18 and (_fee18_identity(_label18)
+                     in _FEE18_SECRET
+                     or _fee18_identity(
+                         _label18.replace(
+                             "-", "").replace(
+                             "_", ""))
+                     in _FEE18_SECRET):
         return "[redacted]"
     _secret_stems16 = frozenset((
         "password", "passwd", "passphrase", "passcode",
