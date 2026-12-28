@@ -17344,10 +17344,234 @@ def anchor_record_seq_check(pre, post, status,
                 _wit_mig_log49(),
                 _rec_mig_writes49())):
             _coh49(_tk49, _st49)
+
+    # Witness50: coherence covered one
+    # hundred forty-two relations only.
+    # Candidates assessed: crafted-legacy
+    # current ck0 and repair-head txid
+    # equality stay accepted named
+    # residuals; fabricated-distinct hashes
+    # undetectable beyond the distinctness
+    # matrix; count/alarm inflation bounds
+    # already exact; name-hash None order
+    # producer-genuine under clock skew --
+    # originated finer conjunctions built
+    # instead: witness current/unconfigured
+    # receipt pairing, witness keyed and
+    # unauthenticated receipt auth, receipt
+    # keyed and unauthenticated witness
+    # auth, witness behind/migration
+    # receipt, and witness after-seen log
+    # conjunctions. Name eight coherence
+    # trusts on every return. Raw status
+    # producer values are inputs; fallback
+    # never manufactures coherence from
+    # junk/absent; incoherent named;
+    # evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void all
+    # eight. Display only; gates/refusal
+    # order unchanged.
+    def _finalize50():
+        def _coh50(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int50(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        _wit50 = _raw("append_witness")
+        _rec50 = _raw("append_receipt")
+        _CUR50 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        _KEY50 = _CUR50[:2]
+        def _pair50():
+            if not _has(
+                    "append_witness",
+                    "append_receipt") \
+                    or type(_wit50) is not str \
+                    or _wit50 not in \
+                    _APPEND_VALUES \
+                    or type(_rec50) is not str \
+                    or _rec50 not in \
+                    _RECEIPT_VALUES:
+                return None
+            return True
+        def _wit_current50():
+            if _pair50() is None:
+                return None
+            if _wit50 not in _CUR50:
+                return True
+            # Current witness tail equals
+            # state; a behind/migration
+            # receipt would demote it and a
+            # blocked receipt would block
+            # it. Witness-only owed receipt
+            # stays current (producer).
+            return _rec50 in (
+                ("unconfigured_named_owed",)
+                + _CUR50)
+        def _wit_unconf50():
+            if _pair50() is None:
+                return None
+            if _wit50 not in (
+                    "unconfigured_named_owed",
+                    "unconfigured_after_seen_"
+                    "named"):
+                return True
+            # Receipt check runs only inside
+            # a configured witness; an
+            # unconfigured witness never
+            # reads a receipt, owed cell.
+            return _rec50 == (
+                "unconfigured_named_owed")
+        def _wit_keyed50():
+            if _pair50() is None:
+                return None
+            if _wit50 not in _KEY50:
+                return True
+            # Keyed witness shares the
+            # derived key with any current
+            # receipt; owed witness-only
+            # cell retained.
+            return _rec50 in (
+                ("unconfigured_named_owed",)
+                + _KEY50)
+        def _wit_unauth50():
+            if _pair50() is None:
+                return None
+            if _wit50 != _CUR50[2]:
+                return True
+            return _rec50 in (
+                "unconfigured_named_owed",
+                _CUR50[2])
+        def _rec_keyed50():
+            if _pair50() is None:
+                return None
+            if _rec50 not in _KEY50:
+                return True
+            # Keyed receipt is read only
+            # inside a configured witness
+            # on present state; ahead/fork
+            # may still block the witness.
+            return _wit50 in (
+                ("configured_blocked",
+                 "configured_genesis_"
+                 "unverified",
+                 "configured_migration_"
+                 "unverified",
+                 "configured_behind_heal_"
+                 "owed") + _KEY50)
+        def _rec_unauth50():
+            if _pair50() is None:
+                return None
+            if _rec50 != _CUR50[2]:
+                return True
+            return _wit50 in (
+                "configured_blocked",
+                "configured_genesis_"
+                "unverified",
+                "configured_migration_"
+                "unverified",
+                "configured_behind_heal_owed",
+                _CUR50[2])
+        def _wit_behind_mig50():
+            if _pair50() is None:
+                return None
+            if _wit50 not in (
+                    "configured_behind_heal_"
+                    "owed",
+                    "configured_migration_"
+                    "unverified"):
+                return True
+            # A blocked receipt refusal
+            # forces a blocked witness,
+            # never behind/migration.
+            return _rec50 != (
+                "configured_blocked")
+        def _wit_after_seen50():
+            _log = _raw(
+                "append_witness_log_entries")
+            _exact = _raw(
+                "append_witness_checkpoint_"
+                "exact")
+            if not _has(
+                    "append_witness",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_"
+                    "exact") \
+                    or type(_wit50) is not str \
+                    or _wit50 not in \
+                    _APPEND_VALUES \
+                    or not (_log is None
+                            or _int50(_log)) \
+                    or type(_exact) is not bool:
+                return None
+            if _wit50 != (
+                    "unconfigured_after_seen_"
+                    "named"):
+                return True
+            # After-seen removal reads no
+            # log; checkpoint exactness is
+            # never earned unread.
+            return bool(
+                _log is None
+                and _exact is False)
+        for _tk50, _st50 in zip((
+                "witness_current_receipt_"
+                "pairing_conjunction_"
+                "coherence_trust",
+                "witness_unconfigured_"
+                "receipt_pairing_conjunction_"
+                "coherence_trust",
+                "witness_keyed_receipt_auth_"
+                "conjunction_coherence_trust",
+                "witness_unauthenticated_"
+                "receipt_auth_conjunction_"
+                "coherence_trust",
+                "receipt_keyed_witness_auth_"
+                "conjunction_coherence_trust",
+                "receipt_unauthenticated_"
+                "witness_auth_conjunction_"
+                "coherence_trust",
+                "witness_behind_migration_"
+                "receipt_conjunction_"
+                "coherence_trust",
+                "witness_after_seen_log_"
+                "conjunction_coherence_trust"), (
+                _wit_current50(),
+                _wit_unconf50(),
+                _wit_keyed50(),
+                _wit_unauth50(),
+                _rec_keyed50(),
+                _rec_unauth50(),
+                _wit_behind_mig50(),
+                _wit_after_seen50())):
+            _coh50(_tk50, _st50)
     _finalize46()
     _finalize47()
     _finalize48()
     _finalize49()
+    _finalize50()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
