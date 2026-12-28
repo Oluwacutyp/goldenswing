@@ -26,7 +26,7 @@ wire rule exp>0, both halves>0, n>=30):
                      direction = EMA200 H1+M15 agree (his gold
                      direction) instead of SMA all-align
   owner_macd_filter  owner_shape + M15 MACD histogram sign agrees
-Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows name the producer charge proven per population from the precharged stamp. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 
@@ -42,7 +42,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from owner_method_replay import load
-from spread_naming import named_row
+from spread_naming import (candidate_named_row,
+                           candidate_outcomes_for, named_row)
 
 from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.base import EngineContext
@@ -217,6 +218,15 @@ def stats(rows):
     }
 
 
+def cand_stats(rows):
+    """stats() over (time, r, cand) rows naming the
+    candidate producer charge proven per population."""
+    rs = [r for _t, r, _c in rows]
+    return candidate_named_row(
+        stats([(t, r) for t, r, _c in rows]),
+        candidate_outcomes_for(
+            rs, [c.outcome for _t, _r, c in rows]))
+
 def indexed(df):
     return df.set_index(pd.DatetimeIndex(df["time"]))
 
@@ -263,16 +273,16 @@ def main(argv=None):
     res = {}
 
     rows = macd_rows(MacdMomentumPlaybook(), m1, h1, m15)
-    res["macd_bias_retest"] = stats([(t, r) for t, r, _ in rows])
+    res["macd_bias_retest"] = cand_stats(rows)
     base_cands = rows
 
     rows = macd_rows(MacdMomentumPlaybook(use_bias_gate=False),
                      m1, h1, m15, bias=False)
-    res["macd_engine_only"] = stats([(t, r) for t, r, _ in rows])
+    res["macd_engine_only"] = cand_stats(rows)
 
     rows = macd_rows(MacdMomentumPlaybook(use_retest=False),
                      m1, h1, m15)
-    res["macd_bias_noretest"] = stats([(t, r) for t, r, _ in rows])
+    res["macd_bias_noretest"] = cand_stats(rows)
 
     # M5 BOS gate on the exact shape's candidates
     bos5 = bos_events(m5)
@@ -295,8 +305,8 @@ def main(argv=None):
             if dd == -d:
                 break
         if ok:
-            kept.append((t, r))
-    res["macd_bias_retest_m5bos"] = stats(kept)
+            kept.append((t, r, cand))
+    res["macd_bias_retest_m5bos"] = cand_stats(kept)
 
     # HA bias: rebuild bias frames with HA closes, same playbook
     def ha_frame(df):
@@ -306,7 +316,7 @@ def main(argv=None):
         return out
     rows = macd_rows(MacdMomentumPlaybook(), m1,
                      ha_frame(h1), ha_frame(m15))
-    res["macd_ha_bias"] = stats([(t, r) for t, r, _ in rows])
+    res["macd_ha_bias"] = cand_stats(rows)
 
     # Structural SL on exact-shape entries
     h = m1["high"].to_numpy(float)
@@ -373,9 +383,13 @@ def main(argv=None):
                         instrument="XAUUSD")
     cands = [x for x in pb.candidates(ctx)
              if x.outcome.exit_reason != "open"]
-    res["owner_shape"] = stats(
-        [(m15["time"].iloc[x.entry_index], x.r_net)
-         for x in cands])
+    _shape_rows = [(m15["time"].iloc[x.entry_index], x.r_net)
+                   for x in cands]
+    res["owner_shape"] = candidate_named_row(
+        stats(_shape_rows),
+        candidate_outcomes_for(
+            [r for _t, r in _shape_rows],
+            [x.outcome for x in cands]))
 
     # EMA200 H1+M15 direction on owner triggers
     def ema_side(df, minutes, query_end):
@@ -430,17 +444,23 @@ def main(argv=None):
                 continue
             active_until = int(sim["exit"])
             rows.append((m15["time"].iloc[i], float(sim["r"])))
+        _macd_ocs = []
         if gate == "macd":
+            _macd = [x for x in cands
+                     if np.isfinite(hist[x.entry_index])
+                     and hist[x.entry_index]
+                     * x.outcome.signal.direction > 0]
             rows = [(m15["time"].iloc[x.entry_index], x.r_net)
-                    for x in cands
-                    if np.isfinite(hist[x.entry_index])
-                    and hist[x.entry_index]
-                    * x.outcome.signal.direction > 0]
+                    for x in _macd]
+            _macd_ocs = [x.outcome for x in _macd]
         # owner_ema_dir is own-simulate at SPREAD;
-        # owner_macd_filter rows are candidate r_net,
-        # unnamed — producer charge not proven uniform.
+        # owner_macd_filter rows are candidate r_net and
+        # name the producer charge proven per population.
         res[name] = (named_row(stats(rows), SPREAD)
-                     if gate == "ema" else stats(rows))
+                     if gate == "ema" else candidate_named_row(
+                         stats(rows),
+                         candidate_outcomes_for(
+                             [r for _t, r in rows], _macd_ocs)))
 
     print(json.dumps(res, indent=1, default=str, allow_nan=False))
     return res

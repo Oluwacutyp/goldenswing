@@ -7,6 +7,9 @@ formation frame threaded via set_formation exactly as the runner's
 scheduled scan threads it (FORMATION_TF_UP ladders), set_htf_frame H4
 where defined, set_formation_tf = trigger clock where defined.
 Outcome = candidate outcome.r_net (playbook's own machinery).
+Rows name the candidate producer charge proven per population
+from the precharged stamp (spread_source/spread_price/counts);
+legacy rows unnamed: re-run, never relabel.
 Variants per playbook:
   base        all candidates
   hier        D1+H4 EMA200 bias aligned with candidate direction
@@ -26,6 +29,9 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from spread_naming import (candidate_named_row,
+                           candidate_outcomes_for)
 from math import isfinite as _isfinite
 
 from goldenswing.execution.playbook_registry import (
@@ -113,6 +119,15 @@ def summ(rs):
             "total": round(float(np.sum(rs)), 2),
             "h1": round(float(np.mean(rs[:h])), 4) if h else None,
             "h2": round(float(np.mean(rs[h:])), 4) if h else None}
+
+
+def cand_summ(pairs):
+    """summ() row naming the candidate producer charge
+    proven from the exact outcomes summarized."""
+    rs = [r for r, _oc in pairs]
+    return candidate_named_row(
+        summ(rs),
+        candidate_outcomes_for(rs, [oc for _r, oc in pairs]))
 
 
 def ha_close(df):
@@ -212,20 +227,20 @@ def main():
                 dropped += 1
                 continue
             t = frame.index[int(cd.signal_index)]
-            rows.append((cd.r_net, cd.direction, t))
+            rows.append((cd.r_net, cd.direction, t, cd.outcome))
         _seen = set()
         rows = [r for r in rows
-                if not (r in _seen or _seen.add(r))]
+                if not (r[:3] in _seen or _seen.add(r[:3]))]
         results[s.name] = {
             "dropped_out_of_range": dropped,
             "trigger": trig,
-            "base": summ([r for r, _, _ in rows]),
-            "hier": summ([r for r, d, t in rows
-                          if aligned(t, d, d1, h4)]),
-            "hier_ha": summ([r for r, d, t in rows
-                             if aligned(t, d, d1ha, h4ha)]),
-            "counter": summ([r for r, d, t in rows
-                             if aligned(t, -d, d1, h4)]),
+            "base": cand_summ([(r, oc) for r, _, _, oc in rows]),
+            "hier": cand_summ([(r, oc) for r, d, t, oc in rows
+                               if aligned(t, d, d1, h4)]),
+            "hier_ha": cand_summ([(r, oc) for r, d, t, oc in rows
+                                  if aligned(t, d, d1ha, h4ha)]),
+            "counter": cand_summ([(r, oc) for r, d, t, oc in rows
+                                  if aligned(t, -d, d1, h4)]),
         }
         print(s.name, results[s.name], flush=True)
     if not sum(v.get("base", {}).get("n", 0) for v in results.values() if isinstance(v, dict)):

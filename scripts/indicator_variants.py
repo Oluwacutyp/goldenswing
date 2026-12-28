@@ -16,7 +16,7 @@ outside band), supertrend_flip (ATR10x3), donchian_break (20-bar),
 adx_trend_pullback (ADX14>25, close crosses EMA20 with trend).
 Stop 1xATR14 beyond entry unless level named. Reversal: rsi_cross,
 stoch_cross, cci_cross.
-Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 

@@ -30,7 +30,7 @@ trade at a time per shape+variant; halves by trade order.
 Wire rule: exp>0 AND both halves>0 AND n>=30; among wiring
 variants the highest-exp variant registers (named selection).
 M1 frame starts 2026-09-01: m1 variants cover that window only.
-Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows name the producer charge proven per population from the precharged stamp. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 
@@ -44,7 +44,8 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from spread_naming import named_row
+from spread_naming import (candidate_named_row,
+                           candidate_outcomes_for, named_row)
 from goldenswing.playbooks import ob_definitions as obd
 from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.hierarchy import _F, _norm
@@ -388,9 +389,11 @@ def main(argv=None):
             _uniq.append(_c)
         cands = _uniq
         rs = [c.outcome.r_net for c in cands]
+        ocs = [c.outcome for c in cands]
         # causal daily-bias subset: bias from D1 bars completed
         # before candidate entry time
         rs_daily = []
+        ocs_daily = []
         for c in cands:
             t = fr[tf].end[c.entry_index] \
                 if 0 <= c.entry_index < len(fr[tf].c) else None
@@ -402,9 +405,14 @@ def main(argv=None):
                     and d1_bias_from_frame(sub) == int(
                         c.outcome.signal.direction):
                 rs_daily.append(c.outcome.r_net)
-        results[name] = {"candidates": len(cands),
-                         "base": summ(rs),
-                         "daily_bias": summ(rs_daily)}
+                ocs_daily.append(c.outcome)
+        results[name] = {
+            "candidates": len(cands),
+            "base": candidate_named_row(
+                summ(rs), candidate_outcomes_for(rs, ocs)),
+            "daily_bias": candidate_named_row(
+                summ(rs_daily),
+                candidate_outcomes_for(rs_daily, ocs_daily))}
     print(json.dumps(results, indent=1, default=str, allow_nan=False))
     return results
 

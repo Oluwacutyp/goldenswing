@@ -18,7 +18,7 @@ ao_zero (Awesome Oscillator 5/34 zero cross), macd_hist_flip
 inside 1/0), pivot_reclaim (prior-day pivot cross), obv_ema
 (OBV cross its EMA20). Stop 1xATR14 beyond entry unless level
 named. Reversal: williams_r, mfi_cross, bb_reversion.
-Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 

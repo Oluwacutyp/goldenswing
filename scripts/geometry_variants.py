@@ -3,7 +3,9 @@
 Declared BEFORE measuring. Population: every registry playbook's
 candidates on the real MT5 export, context+score gate only (the
 geometry/friction floors are the variable), outcome r_net as the
-candidate carries it ($0.24 spread cost model), halves by order.
+candidate carries it, halves by order. Rows name the
+candidate producer charge proven per population from the
+precharged stamp; legacy rows unnamed: re-run, never relabel.
 
 Variants (inv_floor, tgt_floor) in ATR units, tgt = NEAREST target
 ahead: current (0.50,1.00), loose (0.40,0.80), tight-inv
@@ -31,6 +33,9 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from spread_naming import (candidate_named_row,
+                           candidate_outcomes_for)
 
 from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
 from goldenswing.playbooks import ob_definitions as obd
@@ -155,6 +160,15 @@ def _summ(rs):
             "h1": round(float(np.mean(rs[:h])), 4) if h else None,
             "h2": round(float(np.mean(rs[h:])), 4) if h else None}
 
+
+
+def _cand_summ(sel_rows):
+    """_summ() row naming the candidate producer charge
+    proven from the exact outcomes summarized."""
+    rs = [r["r"] for r in sel_rows]
+    return candidate_named_row(
+        _summ(rs),
+        candidate_outcomes_for(rs, [r["oc"] for r in sel_rows]))
 
 
 def _select_rows(rows, inv_f, tgt_f=1.00):
@@ -380,39 +394,40 @@ def main(argv=None) -> int:
                          if r_net is not None else None,
                          "inv_x": inv_x, "tgt_x": tgt_x,
                          "first_x": first_x, "fric": fric,
-                         "min_gap_r": min(gaps) if gaps else None})
+                         "min_gap_r": min(gaps) if gaps else None,
+                         "oc": c.outcome})
         print(spec.name, len(rows), flush=True)
     out = {"population": len(rows), "errors": errors, "variants": {}}
     for name, (inv_f, tgt_f) in variants.items():
-        sel = [r["r"] for r in _select_rows(rows, inv_f, tgt_f)]
-        out["variants"][name] = _summ(sel)
+        out["variants"][name] = _cand_summ(
+            _select_rows(rows, inv_f, tgt_f))
     base = _select_rows(rows, 0.50, 1.00)
     out["inv_buckets"] = {
-        b: _summ([r["r"] for r in rows
+        b: _cand_summ([r for r in rows
                   if lo <= r["inv_x"] < hi
                   and (r["tgt_x"] is None or r["tgt_x"] >= 1.00)])
         for b, lo, hi in [("<0.30", -9, 0.30), ("0.30-0.50", 0.30, 0.50),
                           ("0.50-0.75", 0.50, 0.75),
                           ("0.75-1.00", 0.75, 1.00), (">=1.00", 1.00, 99)]}
     out["tgt_buckets"] = {
-        b: _summ([r["r"] for r in rows if r["inv_x"] >= 0.50
+        b: _cand_summ([r for r in rows if r["inv_x"] >= 0.50
                   and r["tgt_x"] is not None and lo <= r["tgt_x"] < hi])
         for b, lo, hi in [("<0.80", 0, 0.80), ("0.80-1.00", 0.80, 1.00),
                           ("1.00-1.50", 1.00, 1.50),
                           ("1.50-2.50", 1.50, 2.50), (">=2.50", 2.50, 99)]}
     out["fric_buckets"] = {
-        b: _summ([r["r"] for r in base if r["fric"] is not None
+        b: _cand_summ([r for r in base if r["fric"] is not None
                   and lo <= r["fric"] < hi])
         for b, lo, hi in [("<=0.05", 0, 0.05), ("0.05-0.10", 0.05, 0.10),
                           ("0.10-0.20", 0.10, 0.20), (">0.20", 0.20, 99)]}
     out["separation"] = {
-        "min_gap_lt_1r": _summ([r["r"] for r in base
+        "min_gap_lt_1r": _cand_summ([r for r in base
                                 if r["min_gap_r"] is not None
                                 and r["min_gap_r"] < 1.0]),
-        "min_gap_ge_1r": _summ([r["r"] for r in base
+        "min_gap_ge_1r": _cand_summ([r for r in base
                                 if r["min_gap_r"] is not None
                                 and r["min_gap_r"] >= 1.0]),
-        "single_target": _summ([r["r"] for r in base
+        "single_target": _cand_summ([r for r in base
                                 if r["min_gap_r"] is None])}
     disc = [r for r in rows if r["first_x"] is not None
             and r["tgt_x"] is not None

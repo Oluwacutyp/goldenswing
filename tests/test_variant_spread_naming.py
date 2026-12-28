@@ -5,7 +5,8 @@ hardcoded $0.24 price per trade and printed summary rows
 naming no friction basis. Stamped rows now state
 spread_price/spread_source (hardcoded flat assumed
 unbound, not per-bar measured), verified against the
-charged value(s); candidate r_net rows stay unnamed.
+charged value(s); candidate r_net rows name the producer
+stamp basis (test_candidate_spread_naming.py).
 Forecast BLOCKED, live_allowed=false; no gate change.
 """
 import ast
@@ -48,8 +49,9 @@ STAMPED = (
     "playbook_quality_variants", "weakest_variants",
     "paul_setups_variants", "owner_method_variants",
 )
-# Candidate-outcome variant scripts: producer charge not
-# proven uniform, must not stamp this basis.
+# Candidate-outcome variant scripts: producer charge is
+# proven per population from the precharged stamp
+# (candidate_named_row), never dressed in this flat basis.
 UNSTAMPED = (
     "families_hier_variants", "geometry_variants",
     "invfloor_variants", "qmlevels_hier_variants",
@@ -100,7 +102,15 @@ def test_population_pin():
     for name in UNSTAMPED:
         src = (ROOT / "scripts" / f"{name}.py").read_text(
             encoding="utf-8")
-        assert "spread_naming" not in src, name
+        tree = ast.parse(src)
+        calls = {node.func.id for node in ast.walk(tree)
+                 if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name)}
+        # Candidate rows name the producer stamp basis;
+        # the flat named_row must never dress them.
+        assert "named_row" not in calls, name
+        assert calls & {"candidate_named_row",
+                        "candidate_spread_fields"}, name
 
 
 def test_charged_spread_constants_are_flat():

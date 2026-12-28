@@ -17,7 +17,9 @@ serve H1 before ~Oct 2024: 730-day intraday wall). Silver peer XAG/USD
 from Dukascopy; dollar peer unavailable (graceful degradation).
 This window is SACRED held-out data: no tuning, no parameter changes.
 
-Writes experiments/VARIANT_HELDOUT.md.
+Writes experiments/VARIANT_HELDOUT.md. Each book names its
+candidate producer charge proven per population from the
+precharged stamp; legacy reports unnamed: re-run.
 """
 from __future__ import annotations
 
@@ -29,6 +31,9 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from spread_naming import (candidate_outcomes_for,
+                           candidate_spread_fields)
 
 from goldenswing.backtest.harness import book_metrics
 from goldenswing.confluence import ConfluenceEngine
@@ -377,7 +382,9 @@ def main(argv: list[str] | None = None) -> int:
         book, states, years, n_cands, n_scoped = build_book(df, peers, variant)
         m = book_metrics(book, years)
         fr = frame(book, df, states)
-        results[name] = (m, fr)
+        basis = candidate_spread_fields(candidate_outcomes_for(
+            [o.r_net for o in book], list(book)))
+        results[name] = (m, fr, basis)
         print(f"{name}: cands={n_cands} scoped={n_scoped} "
               f"trades={m['trades']} net={m['return_pct']:+.2f}% "
               f"PF={m['pf']:.2f} win={m['win_rate']:.1f}% "
@@ -408,13 +415,31 @@ def main(argv: list[str] | None = None) -> int:
     a("| Book | Trades | Net % | PF | Win% | Avg R | MaxDD% |")
     a("|---|---|---:|---:|---:|---:|---:|")
     for name in ("control", "variant"):
-        m, _ = results[name]
+        m, _, _basis = results[name]
         a(f"| {name} | {m['trades']} | {m['return_pct']:+.2f} | "
           f"{m['pf']:.2f} | {m['win_rate']:.1f} | {m['avg_r']:+.3f} | "
           f"{m['max_dd_pct']:.1f} |")
     a("")
+    a("")
     for name in ("control", "variant"):
-        m, fr = results[name]
+        _m, _fr, basis = results[name]
+        a(f"**{name} spread basis** (book-level clean-R outcomes, "
+          f"may exceed measurable trades; "
+          f"subsets below inherit this book, not a per-subset "
+          f"uniform claim): spread_precharged_total={basis['spread_precharged_total']} "
+          f"spread_source={basis['spread_source']} "
+          f"min={basis['spread_precharged_total_min']} "
+          f"max={basis['spread_precharged_total_max']} "
+          f"stamped={basis['spread_stamped_n']} "
+          f"unstamped={basis['spread_unstamped_n']} "
+          f"junk={basis['spread_junk_n']} "
+          f"incoherent={basis['spread_incoherent_n']} "
+          f"unverified={basis['spread_unverified_n']} "
+          f"open={basis['spread_open_mark_n']} "
+          f"data_end={basis['spread_data_end_mark_n']} "
+          f"excluded_nonclean={basis['spread_excluded_nonclean_n']}")
+    for name in ("control", "variant"):
+        m, fr, _basis = results[name]
         a(f"## {name} — by year")
         a("")
         a("| Year | Trades | Net R | Avg R | Win% |")
@@ -439,8 +464,8 @@ def main(argv: list[str] | None = None) -> int:
             a(f"| {ss} | {len(g)} | {g['r'].sum():+.1f} | "
               f"{g['r'].mean():+.3f} | {g['win'].mean()*100:.0f} |")
         a("")
-    m_v, fr_v = results["variant"]
-    m_c, fr_c = results["control"]
+    m_v, fr_v, _bv = results["variant"]
+    m_c, fr_c, _bc = results["control"]
     a("## Verdict")
     a("")
     if m_v["trades"] >= 50 and m_v["avg_r"] > 0 and m_v["pf"] > 1.2:

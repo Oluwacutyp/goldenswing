@@ -50,7 +50,7 @@ spread/risk, friction refusal spread/risk > 0.10, timeout 288
 M5 bars (24h) marked at close.  One trade at a time per
 shape+variant (non-overlap).  Halves by trade order.
 Wire rule: expectancy > 0 AND both halves > 0 AND n >= 30.
-Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 

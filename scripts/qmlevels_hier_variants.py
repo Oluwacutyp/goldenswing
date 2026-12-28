@@ -5,6 +5,8 @@ Population: candidates from the 6 QM/levels bespoke native playbooks
 qm_d1 D1, levels_h4_sup_buy M15+H4 formation, levels_qm M15+H4)
 on the real export, native frames/threading exactly as runner routes.
 Outcome = candidate outcome.r_net (own machinery, spread charged).
+Rows name the candidate producer charge proven per population
+from the precharged stamp; legacy rows unnamed: re-run.
 Variants per playbook:
   base        all candidates
   hier        D1+H4 EMA200 bias aligned with direction (causal asof
@@ -24,6 +26,9 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from spread_naming import (candidate_named_row,
+                           candidate_outcomes_for)
 from math import isfinite as _isfinite
 
 from goldenswing.playbooks import ob_definitions as obd
@@ -89,6 +94,15 @@ def summ(rs):
             "total":round(float(np.sum(rs)),2),
             "h1":round(float(np.mean(rs[:h])),4) if h else None,
             "h2":round(float(np.mean(rs[h:])),4) if h else None}
+def cand_summ(pairs):
+    """summ() row naming the candidate producer charge
+    proven from the exact outcomes summarized."""
+    rs = [r for r, _oc in pairs]
+    return candidate_named_row(
+        summ(rs),
+        candidate_outcomes_for(rs, [oc for _r, oc in pairs]))
+
+
 def ha_close(df):
     o,h,l,c=[df[x].to_numpy(float) for x in ("open","high","low","close")]
     return pd.Series((o+h+l+c)/4,index=df.index)
@@ -122,10 +136,10 @@ def main():
         except Exception as e:  # noqa: BLE001
             results[name]={"error":f"{type(e).__name__}: {e}"}; print(name,results[name],flush=True); continue
         rows=[(cd.r_net,cd.direction,df.index[int(cd.signal_index)],
-               _fin(cd.r_net) is not None) for cd in cands
+               _fin(cd.r_net) is not None,cd.outcome) for cd in cands
               if _idx_ok(cd.signal_index,len(df))
               and _dir_ok(cd.direction)]
-        _seen=set(); rows=[r for r in rows if not (r in _seen or _seen.add(r))]
+        _seen=set(); rows=[r for r in rows if not (r[:4] in _seen or _seen.add(r[:4]))]
         dropped=len(cands)-len(rows)
         if name=="qm_m15_daily":
             d1f=F["D1"]
@@ -136,12 +150,12 @@ def main():
             rows=[r for r in rows if bser.asof(r[2])==r[1]]
         results[name]={
           "dropped_out_of_range":dropped,
-          "base":summ([r for r,_,_,_ in rows]),
-          "hier":summ([r for r,d,t,_ in rows if aligned(t,d,d1,h4)]),
-          "hier_ha":summ([r for r,d,t,_ in rows if aligned(t,d,d1ha,h4ha)]),
-          "counter":summ([r for r,d,t,_ in rows if aligned(t,-d,d1,h4)]),
-          "nonfinite":sum(1 for *_,f in rows if not f),
-          "dirs":{str(k):int(v) for k,v in pd.Series([d for _,d,_,_ in rows]).value_counts().items()} if rows else {},
+          "base":cand_summ([(r,oc) for r,_,_,_,oc in rows]),
+          "hier":cand_summ([(r,oc) for r,d,t,_,oc in rows if aligned(t,d,d1,h4)]),
+          "hier_ha":cand_summ([(r,oc) for r,d,t,_,oc in rows if aligned(t,d,d1ha,h4ha)]),
+          "counter":cand_summ([(r,oc) for r,d,t,_,oc in rows if aligned(t,-d,d1,h4)]),
+          "nonfinite":sum(1 for r in rows if not r[3]),
+          "dirs":{str(k):int(v) for k,v in pd.Series([d for _,d,_,_,_ in rows]).value_counts().items()} if rows else {},
         }
         print(name,results[name],flush=True)
     if not sum(v.get("base", {}).get("n", 0) for v in results.values() if isinstance(v, dict)):

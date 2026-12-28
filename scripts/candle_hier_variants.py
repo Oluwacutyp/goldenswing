@@ -35,7 +35,7 @@ exp >= solo exp (hierarchy must not hurt the shape it wraps).
 Only hier / hier_m1 / hier_ha_both / hier_ha_bias /
 hier_ha_trig are wireable shapes (live pipeline kinds);
 solo/bias_only/trig_only/hier_pd are controls.
-Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 

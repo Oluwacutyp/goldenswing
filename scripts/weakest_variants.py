@@ -18,7 +18,7 @@ window) are NOT re-run. New angles only:
   long_only / short_only  asymmetry check
 Stop-first, $0.24 spread as spread/risk, halves reported.
 Wire rule: expectancy > 0 AND both halves > 0 AND n >= 30.
-Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows name the producer charge proven per population from the precharged stamp. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 
@@ -31,7 +31,8 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from spread_naming import named_row
+from spread_naming import (candidate_named_row,
+                           candidate_outcomes_for, named_row)
 from goldenswing.execution.friction_gate import assess_entry_friction
 from goldenswing.execution.geometry_floor import assess_geometry
 from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
@@ -203,6 +204,9 @@ def main():
                 "htf_counter", "session", "confirm_close",
                 "retest_mid", "long_only", "short_only")
         V = {k: [] for k in keys}
+        VO = {k: [] for k in ("base", "htf_aligned",
+                              "htf_counter", "session",
+                              "long_only", "short_only")}
         for cand in cands:
             sig = cand.outcome.signal
             try:
@@ -229,6 +233,7 @@ def main():
             stop = sig.broker_stop or sig.invalidation
             inval = sig.invalidation
             V["base"].append(cand.r_net)
+            VO["base"].append(cand.outcome)
             V["target1R"].append(
                 simulate(d, entry, stop, inval, 1.0, h, l, c, idx))
             V["target2R"].append(
@@ -236,12 +241,15 @@ def main():
             t = times[idx]
             aligned = _htf_aligned(h4, t, d)
             if aligned is not None:
-                V["htf_aligned" if aligned
-                  else "htf_counter"].append(cand.r_net)
+                _hk = "htf_aligned" if aligned else "htf_counter"
+                V[_hk].append(cand.r_net)
+                VO[_hk].append(cand.outcome)
             if 7 <= t.hour < 21:
                 V["session"].append(cand.r_net)
-            V["long_only" if d == 1 else "short_only"].append(
-                cand.r_net)
+                VO["session"].append(cand.outcome)
+            _lk = "long_only" if d == 1 else "short_only"
+            V[_lk].append(cand.r_net)
+            VO[_lk].append(cand.outcome)
             for k in range(idx + 1, min(idx + 4, len(c))):
                 if (d == 1 and c[k] > h[idx]) or \
                         (d == -1 and c[k] < l[idx]):
@@ -260,11 +268,14 @@ def main():
                         simulate(d, mid, stop, inval, 1.5, h, l, c, k))
                     break
         # Own-simulate keys stamp the flat basis; candidate
-        # r_net keys stay unnamed (see playbook_quality).
+        # r_net keys name the producer charge proven per
+        # population from the precharged stamp.
         out[spec.name] = {
             k: (named_row(summ(v), SPREAD) if k in
                 ("target1R", "target2R", "confirm_close",
-                 "retest_mid") else summ(v))
+                 "retest_mid") else candidate_named_row(
+                     summ(v),
+                     candidate_outcomes_for(v, VO[k])))
             for k, v in V.items()}
         print(spec.name, json.dumps(out[spec.name], allow_nan=False), flush=True)
     if not any(v["base"]["n"] for v in out.values()):
@@ -298,6 +309,7 @@ def main_multitf():
                                 years=months / 12,
                                 instrument="XAUUSD")
             rs = []
+            ocs = []
             for cand in pb.candidates(ctx):
                 sig = cand.outcome.signal
                 try:
@@ -318,7 +330,9 @@ def main_multitf():
                         and not geo.refused \
                         and not getattr(fric, "refused", False):
                     rs.append(cand.r_net)
-            out[f"{spec.name}@{tf}"] = summ(rs)
+                    ocs.append(cand.outcome)
+            out[f"{spec.name}@{tf}"] = candidate_named_row(
+                summ(rs), candidate_outcomes_for(rs, ocs))
             print(tf, spec.name, json.dumps(out[f"{spec.name}@{tf}"], allow_nan=False),
                   flush=True)
     if not any(v["n"] for v in out.values()):

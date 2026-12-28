@@ -8,8 +8,10 @@ This lane declares it now; no bucket curve-fitting beyond these.
 Variants (inv_floor, tgt_floor=1.00 fixed): current 0.50, 0.40,
 0.35, 0.30. Population identical to geometry_variants.py: every
 registry playbook's candidates on the real MT5 export,
-context+score gate only, friction <=0.10, outcome r_net ($0.24
-spread), halves by order, tgt = nearest target ahead.
+context+score gate only, friction <=0.10, outcome r_net,
+halves by order, tgt = nearest target ahead. Rows name the
+candidate producer charge proven per population from the
+precharged stamp; legacy rows unnamed: re-run.
 
 Wire rule (predeclared): a variant replaces current only if
 pooled expectancy AND total R both beat current, both halves
@@ -29,6 +31,9 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from spread_naming import (candidate_named_row,
+                           candidate_outcomes_for)
 
 from goldenswing.execution.playbook_registry import PLAYBOOK_REGISTRY
 from goldenswing.playbooks import ob_definitions as obd
@@ -200,16 +205,25 @@ def _select_rows(rows, inv_f, tgt_f=1.00):
             out.append(r)
     return out
 
+def _cand_summ(sel_rows):
+    """_summ() row naming the candidate producer charge
+    proven from the exact outcomes summarized."""
+    rs = [r["r"] for r in sel_rows]
+    return candidate_named_row(
+        _summ(rs),
+        candidate_outcomes_for(rs, [r["oc"] for r in sel_rows]))
+
+
 def _variant_summaries(rows):
     def sel(inv_f):
         return _select_rows(rows, inv_f, TGT_FLOOR)
 
-    cur = _summ([r["r"] for r in sel(0.50)])
+    cur = _cand_summ(sel(0.50))
     variants = {}
     for name_, inv_f in VARIANTS.items():
-        s = _summ([r["r"] for r in sel(inv_f)])
-        admitted = _summ([r["r"] for r in sel(inv_f)
-                          if r["inv_x"] < 0.50])
+        s = _cand_summ(sel(inv_f))
+        admitted = _cand_summ([r for r in sel(inv_f)
+                               if r["inv_x"] < 0.50])
         s["admitted"] = admitted
         # Thin verdicts refused: two admitted trades used to
         # loosen the invalidation floor.  Every leg n>=30.
@@ -326,7 +340,7 @@ def main(argv=None) -> int:
                     else None)
             rows.append({"pb": spec.name, "r": c.r_net,
                          "inv_x": inv_x, "tgt_x": tgt_x,
-                         "fric": fric})
+                         "fric": fric, "oc": c.outcome})
         print(spec.name, len(rows), flush=True)
 
     out = {"population": len(rows), "errors": errors,

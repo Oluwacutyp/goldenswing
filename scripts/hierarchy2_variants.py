@@ -49,7 +49,7 @@ M5 bars marked, non-overlap per shape+variant, halves by order.
 Wire rule: expectancy > 0 AND both halves > 0 AND n >= 30 AND
 expectancy > solo expectancy (hierarchy must beat the shape as
 already run; a duplicate that earns less is not wired).
-Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 

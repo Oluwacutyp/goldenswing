@@ -73,7 +73,7 @@ halves by trade order.  Real MT5 export, same frames as
 hierarchy lane.  Wire rule (hierarchy lane bar): expectancy
 > 0 AND both halves > 0 AND n >= 30.  Thin positive cells are
 watch, never wired, never called dead.
-Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 

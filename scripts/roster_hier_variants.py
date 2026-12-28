@@ -5,7 +5,9 @@ real export, native route frames (H1 roster on H1; range family on the
 H1 timebase per _run_range_family; narrative stack-threaded on the
 live-capped window FRAME_CAPS, its batch scan being bar-by-bar).
 Outcome = candidate outcome.r_net (playbook's own machinery, replay-
-parity spread charged in common.simulate_exit).
+parity spread charged in common.simulate_exit). Rows name
+the candidate producer charge proven per population from
+the precharged stamp; legacy rows unnamed: re-run.
 Variants per playbook:
   base        all candidates
   hier        D1+H4 EMA200 bias aligned with candidate direction
@@ -25,6 +27,9 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from spread_naming import (candidate_named_row,
+                           candidate_outcomes_for)
 from math import isfinite as _isfinite
 
 from goldenswing.execution.playbook_registry import ROSTER_SPECS
@@ -87,6 +92,15 @@ def summ(rs):
             "h1":round(float(np.mean(rs[:h])),4) if h else None,
             "h2":round(float(np.mean(rs[h:])),4) if h else None}
 
+def cand_summ(pairs):
+    """summ() row naming the candidate producer charge
+    proven from the exact outcomes summarized."""
+    rs = [r for r, _oc in pairs]
+    return candidate_named_row(
+        summ(rs),
+        candidate_outcomes_for(rs, [oc for _r, oc in pairs]))
+
+
 def ha_close(df):
     o,h,l,c=[df[x].to_numpy(float) for x in ("open","high","low","close")]
     hc=(o+h+l+c)/4; ho=np.empty_like(hc); ho[0]=(o[0]+c[0])/2
@@ -137,14 +151,14 @@ def main():
                     or not _dir_ok(cd.direction)):
                 dropped+=1; continue
             t=use_ctx.df.index[int(cd.signal_index)]
-            rows.append((cd.r_net,cd.direction,t))
-        _seen=set(); rows=[r for r in rows if not (r in _seen or _seen.add(r))]
+            rows.append((cd.r_net,cd.direction,t,cd.outcome))
+        _seen=set(); rows=[r for r in rows if not (r[:3] in _seen or _seen.add(r[:3]))]
         results[s.name]={
           "dropped_out_of_range":dropped,
-          "base":summ([r for r,_,_ in rows]),
-          "hier":summ([r for r,d,t in rows if aligned(t,d,d1,h4)]),
-          "hier_ha":summ([r for r,d,t in rows if aligned(t,d,d1ha,h4ha)]),
-          "counter":summ([r for r,d,t in rows if aligned(t,-d,d1,h4)]),
+          "base":cand_summ([(r,oc) for r,_,_,oc in rows]),
+          "hier":cand_summ([(r,oc) for r,d,t,oc in rows if aligned(t,d,d1,h4)]),
+          "hier_ha":cand_summ([(r,oc) for r,d,t,oc in rows if aligned(t,d,d1ha,h4ha)]),
+          "counter":cand_summ([(r,oc) for r,d,t,oc in rows if aligned(t,-d,d1,h4)]),
         }
         print(s.name,results[s.name],flush=True)
     if not sum(v.get("base", {}).get("n", 0) for v in results.values() if isinstance(v, dict)):

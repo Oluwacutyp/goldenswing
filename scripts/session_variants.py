@@ -12,7 +12,7 @@ Causality: the H4 bias for an M15 bar is the last H4 bar CLOSED
 by that M15 bar's close.  The original merge_asof on bar-open
 times read the forming H4 bar's close/EMA — up to 4h of
 lookahead in every hierarchy cell.
-Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured. Legacy rows: re-run, never relabel.
 """
 from __future__ import annotations
 

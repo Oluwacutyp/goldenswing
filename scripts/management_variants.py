@@ -12,7 +12,7 @@ Intrabar stop-first. Policies:
  G ladder_timestop: B + exit at 12 H1 bars (48 M15) if open
  H ladder_earlytp: 50%@0.75R+BE, 30%@1.5R, 20%@2R (late plan)
 Wire rule: variant beats B both halves, n>=100.
-Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured; candidate r_net rows, where present, stay unnamed. Legacy rows: re-run, never relabel.
+Rows charged in this script's own simulate name the basis spread_price=0.24 spread_source=hardcoded_flat_assumed_unbound_not_per_bar_measured. Legacy rows: re-run, never relabel.
 """
 import argparse
 import contextlib as _contextlib
