@@ -21249,12 +21249,319 @@ def anchor_record_seq_check(pre, post, status,
                     "recompute_forgery_named_"
                     "not_authenticity")))):
             _coh67(_tk67, _st67)
+    # Witness68: coherence covered two
+    # hundred eighty-six relations
+    # only; witness67 shape trusts
+    # accepted any producer token in
+    # any context. Candidates
+    # assessed: seen name-hash None
+    # prefix position, anchor_mode
+    # token grammar beyond charset,
+    # restore_scope/anchor_mode
+    # cross-relation and append
+    # checkpoint exact conjunction
+    # stay accepted named residuals
+    # -- originated cross-context
+    # conjunctions built instead:
+    # coordinated replay/append
+    # witness, generation auth/
+    # window, receipt migration
+    # window/receipt, restore scope
+    # bound/scope, legacy loc/
+    # entries, pre7 tombstone/
+    # rotation due, attestation/
+    # placement and receipt lag/
+    # writes conjunctions.
+    # Name eight coherence trusts
+    # on every return. Raw producer
+    # values are inputs; fallback
+    # never manufactures coherence
+    # from junk/absent; incoherent
+    # named; evil-eq never crashes.
+    # Junk knobs/blocked (incl.
+    # falsy) void all eight.
+    # Display only; gates/refusal
+    # order unchanged.
+    def _finalize68():
+        def _coh68(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq68 = _raw("seq")
+        def _seq_ok68():
+            return _has("seq") \
+                and type(_seq68) is int \
+                and _seq68 >= 0
+        def _is(_v, _tokens):
+            return type(_v) is str \
+                and _v in _tokens
+        def _replay68():
+            if not _seq_ok68() or not _has(
+                    "append_witness",
+                    "coordinated_snapshot_"
+                    "replay"):
+                return None
+            _a = _raw("append_witness")
+            if not _is(_a, _APPEND_VALUES):
+                return False
+            if _a == "configured_current_keyed" \
+                    and _blocked_raw is None:
+                _exp = (
+                    "append_witness_configured_"
+                    "current_keyed_snapshot_"
+                    "replay_refused")
+            elif _a == (
+                    "configured_current_"
+                    "unauthenticated_named"):
+                _exp = (
+                    "append_witness_configured_"
+                    "unauthenticated_named_"
+                    "not_proof")
+            else:
+                _exp = (
+                    "named_not_closed_external_"
+                    "append_only_witness_owed")
+            _v = _raw(
+                "coordinated_snapshot_replay")
+            return type(_v) is str and _v == _exp
+        def _gen68():
+            if not _seq_ok68() or not _has(
+                    "status_generation_auth",
+                    "status_generation_window"):
+                return None
+            _a = _raw("status_generation_auth")
+            _w = _raw("status_generation_window")
+            return bool(
+                type(_a) is str
+                and type(_w) is str
+                and (_a, _w) in (
+                    ("hmac-sha256",
+                     "hmac_key_holder_"
+                     "authenticity_unkeyed_"
+                     "recompute_forgery_named"),
+                    ("unkeyed_consistency_"
+                     "named_not_authenticity",
+                     "field_binding_consistency_"
+                     "recompute_forgery_named_"
+                     "not_authenticity"),
+                    ("junk_key_refused_"
+                     "generation_never_verifies",
+                     "junk_key_blocked_"
+                     "generation_named_never_"
+                     "verifies")))
+        def _mig68():
+            if not _seq_ok68() or not _has(
+                    "append_receipt_migration_"
+                    "window", "append_receipt",
+                    "append_receipt_writes_"
+                    "anchored", "head"):
+                return None
+            _m = _raw(
+                "append_receipt_migration_window")
+            _r = _raw("append_receipt")
+            _wa = _raw(
+                "append_receipt_writes_anchored")
+            if not _is(_m, (
+                    "pre_anchor_migration_"
+                    "receipt_rollback_named_"
+                    "until_first_anchored_"
+                    "publish_not_closed",
+                    "anchored_or_unconfigured_"
+                    "no_migration_window")) \
+                    or not _is(
+                        _r, _RECEIPT_VALUES) \
+                    or type(_wa) is not int \
+                    or _wa < 0:
+                return False
+            if _m.startswith("pre_anchor_"):
+                return bool(
+                    _r != "unconfigured_named_owed"
+                    or _raw("head") is None)
+            return bool(
+                _raw("head") is not None
+                and (_r == "unconfigured_"
+                     "named_owed" or _wa > 0))
+        def _bound68():
+            if not _seq_ok68() or not _has(
+                    "restore_scope",
+                    "restore_scope_bound"):
+                return None
+            _s = _raw("restore_scope")
+            if _is(_s, (
+                    "operator_configured_"
+                    "external",
+                    "witness_external")):
+                _exp = (
+                    "dir_and_parent_only_"
+                    "ancestor_restore_"
+                    "unprotected")
+            elif _is(_s, (
+                    "witness_external_post_"
+                    "migration",
+                    "operator_configured_"
+                    "external_post_migration")):
+                _exp = (
+                    "dir_and_parent_only_post_"
+                    "migration_ancestor_"
+                    "restore_unprotected")
+            elif _is(_s, (
+                    "unverified_genesis_or_"
+                    "migration",)):
+                _exp = "unverified_no_restore_bound"
+            elif _is(_s, (
+                    "unknown_unverified",
+                    "configured_sibling_parent_"
+                    "restore_unprotected",
+                    "configured_external_weak_"
+                    "unprotected",
+                    "witness_weak_unprotected",
+                    "witness_unconfigured_"
+                    "unprotected",
+                    "default_sibling_parent_"
+                    "restore_unprotected",
+                    "in_dir_only_restore_"
+                    "unprotected",
+                    "external_unavailable_"
+                    "unprotected")):
+                _exp = (
+                    "none_parent_restore_"
+                    "unprotected")
+            else:
+                return False
+            _v = _raw("restore_scope_bound")
+            return type(_v) is str and _v == _exp
+        def _legacy68():
+            if not _seq_ok68() or not _has(
+                    "legacy_loc",
+                    "legacy_prefix_bound_entries"):
+                return None
+            _n = _raw(
+                "legacy_prefix_bound_entries")
+            if type(_n) is not int:
+                return False
+            _exp = (
+                "loc_unproven_named_bound_"
+                "prefix_only" if _n > 0
+                else "no_legacy_prefix")
+            _v = _raw("legacy_loc")
+            return type(_v) is str and _v == _exp
+        def _pre768():
+            if not _seq_ok68() or not _has(
+                    "pre7_pruned_tombstone_keys",
+                    "pre7_rotation_due"):
+                return None
+            _v = _raw(
+                "pre7_pruned_tombstone_keys")
+            _d = _raw("pre7_rotation_due")
+            if not _is(_v, (
+                    "underivable_named",
+                    "none_or_searchable")) \
+                    or type(_d) is not bool:
+                return False
+            return bool(
+                (_v == "underivable_named")
+                == _d)
+        def _att68():
+            if not _seq_ok68() or not _has(
+                    "ancestor_placement_"
+                    "attestation",
+                    "restore_ancestor_"
+                    "placement"):
+                return None
+            _a = _raw(
+                "ancestor_placement_attestation")
+            _p = _raw(
+                "restore_ancestor_placement")
+            if not _is(_a, (
+                    "operator_attested_labels_"
+                    "not_restore_domain_proof",
+                    "serial_unavailable_"
+                    "attested_only_not_"
+                    "restore_domain_proof",
+                    "none_or_disclosure_only")) \
+                    or not _is(_p, (
+                        "earned_separate_mount_"
+                        "domain",
+                        "disclosure_only_same_"
+                        "tree",
+                        "none_weak_scope",
+                        "unverified")):
+                return False
+            return bool(
+                _a == "none_or_disclosure_only"
+                or _p == "earned_separate_"
+                "mount_domain")
+        def _lag68():
+            if not _seq_ok68() or not _has(
+                    "append_receipt_writes",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_writes_"
+                    "anchored"):
+                return None
+            _w = _raw("append_receipt_writes")
+            _lag = _raw(
+                "append_receipt_anchored_lag")
+            _wa = _raw(
+                "append_receipt_writes_anchored")
+            if type(_wa) is not int or _wa < 0:
+                return False
+            if _w is None:
+                return _lag is None
+            return bool(
+                type(_w) is int and _w >= 1
+                and type(_lag) is int
+                and _wa <= _w
+                and _w - _wa <= _lag <= _w)
+        for _tk68, _st68 in zip((
+                "coordinated_snapshot_replay_"
+                "append_witness_conjunction_"
+                "coherence_trust",
+                "status_generation_auth_"
+                "window_conjunction_"
+                "coherence_trust",
+                "append_receipt_migration_"
+                "window_receipt_conjunction_"
+                "coherence_trust",
+                "restore_scope_bound_scope_"
+                "conjunction_coherence_trust",
+                "legacy_loc_entries_"
+                "conjunction_coherence_trust",
+                "pre7_tombstone_rotation_due_"
+                "conjunction_coherence_trust",
+                "ancestor_attestation_"
+                "placement_conjunction_"
+                "coherence_trust",
+                "append_receipt_anchored_lag_"
+                "writes_conjunction_"
+                "coherence_trust"), (
+                _replay68(), _gen68(), _mig68(),
+                _bound68(), _legacy68(),
+                _pre768(), _att68(), _lag68())):
+            _coh68(_tk68, _st68)
     _finalize62()
     _finalize63()
     _finalize64()
     _finalize65()
     _finalize66()
     _finalize67()
+    _finalize68()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
