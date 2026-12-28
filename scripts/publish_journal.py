@@ -410,6 +410,12 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
+Witness27: bool/enum diagnostics (checkpoint
+exact, rotation due, markers present, legacy
+loc, migration window, tombstone keys, repair
+chain, coordinated replay) carry adjacent trust
+naming on every return; missing/junk named,
+never dressed by keyed/opt-in trust.
 Witness26: at_seq stamps, receipt writes/chain
 and bloom estimate carry adjacent trust naming
 on every return; missing/junk named, junk bloom
@@ -9666,6 +9672,80 @@ def anchor_record_seq_check(pre, post, status,
                type(_v) is float
                and 0.0 <= _v <= 1.0)
         if _kind == "float" and not _ok:
+            info[_vk] = None
+        if info["current_seq_trust"].startswith(
+                "not_earned_junk_knob_or_blocked"):
+            info[_tk] = info["current_seq_trust"]
+        elif not _ok:
+            info[_tk] = (
+                _vk + "_missing_or_junk_named_"
+                "not_authenticity")
+        else:
+            info[_tk] = info["current_seq_trust"]
+    # Witness27: bool/enum diagnostics read clean
+    # beside the witness25/26 trust names
+    # (checkpoint_exact, rotation not due, markers
+    # present, no legacy prefix, no migration
+    # window, tombstones searchable, genesis
+    # repair, replay refused); name their trust on
+    # every return. Status-only dimension (like
+    # current_seq); missing/junk values are named,
+    # never dressed by keyed/opt-in trust;
+    # junk/blocked void all eight. Warning values
+    # (exact=False, rotation due, loc unproven,
+    # migration named, underivable, legacy base,
+    # replay named) are present values carrying
+    # the trust dimension, not missing. Markers
+    # False means marker keys absent: named
+    # missing, never dressed. Enum subclass
+    # values read unknown (exact str only).
+    # Display only except junk subclass enum
+    # values fail closed in require gates that
+    # read info; witness20/21 nulling and refusal
+    # order otherwise unchanged.
+    for _tk, _vk, _valid in (
+            ("append_witness_checkpoint_exact_trust",
+             "append_witness_checkpoint_exact",
+             (True, False)),
+            ("pre7_rotation_due_trust",
+             "pre7_rotation_due", (True, False)),
+            ("append_witness_markers_present_trust",
+             "append_witness_markers_present",
+             (True,)),
+            ("legacy_loc_trust", "legacy_loc", (
+                "loc_unproven_named_bound_"
+                "prefix_only", "no_legacy_prefix")),
+            ("append_receipt_migration_window_"
+             "trust",
+             "append_receipt_migration_window", (
+                "pre_anchor_migration_receipt_"
+                "rollback_named_until_first_"
+                "anchored_publish_not_closed",
+                "anchored_or_unconfigured_"
+                "no_migration_window")),
+            ("pre7_pruned_tombstone_keys_trust",
+             "pre7_pruned_tombstone_keys", (
+                "underivable_named",
+                "none_or_searchable")),
+            ("repair_chain_trust", "repair_chain", (
+                "legacy_base_unverified_named",
+                "recomputed_current_epoch",
+                "genesis_or_epoch_base")),
+            ("coordinated_snapshot_replay_trust",
+             "coordinated_snapshot_replay", (
+                "named_not_closed_external_"
+                "append_only_witness_owed",
+                "append_witness_configured_"
+                "current_keyed_snapshot_"
+                "replay_refused",
+                "append_witness_configured_"
+                "unauthenticated_named_not_proof"))):
+        _v = info.get(_vk)
+        _ok = (type(_v) is bool and _v in _valid
+               if _valid[0] is True or
+               _valid[0] is False else
+               type(_v) is str and _v in _valid)
+        if isinstance(_v, str) and type(_v) is not str:
             info[_vk] = None
         if info["current_seq_trust"].startswith(
                 "not_earned_junk_knob_or_blocked"):
