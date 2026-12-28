@@ -186,7 +186,7 @@ def test_breaker_gate_naming_ext_append_junk(
             authenticated=True, max_seq_lag="5")
     assert refusal and "junk" in refusal
     assert info["status_generation_gate"].startswith(
-        "junk_policy")
+        "junk_require_knob")
 
 
 def test_breaker_consumer_veto_not_rearmed(

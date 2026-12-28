@@ -22,6 +22,11 @@ def _no_env(monkeypatch):
         if name.startswith("GS_PUBLISH_JOURNAL") or \
                 name == "GS_TERMINAL_IDENTITY_KEY":
             monkeypatch.delenv(name, raising=False)
+    # Witness18: these fixtures are unkeyed; armed
+    # gates earn unkeyed only under explicit opt-in.
+    monkeypatch.setenv(
+        "GS_PUBLISH_JOURNAL_ALLOW_UNKEYED_"
+        "REQUIRE_GATES", "1")
 
 
 def test_witness_catches_dir_parent_restore(

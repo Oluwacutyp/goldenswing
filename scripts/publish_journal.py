@@ -410,7 +410,16 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
-Witness17: status_generation is HMAC-keyed
+Witness18: armed/require gates (require_current/
+max_seq_lag, require_external/ancestor, require
+append/domain/receipt) earn only on HMAC-keyed
+status_generation: unkeyed consistency (genuine or
+sha-recompute fabricated) refuses under every
+require gate unless the operator explicitly opts
+in GS_PUBLISH_JOURNAL_ALLOW_UNKEYED_REQUIRE_GATES=1
+(named in info, junk fail-closed). Alarm-only
+unkeyed stays current_unauthenticated, never
+dressed clean. Witness17: status_generation is HMAC-keyed
 when a journal key is present
 (status_generation_auth=hmac-sha256; sha
 recompute forgery / unkeyed downgrade never
@@ -8915,6 +8924,26 @@ def _status_generation_ok(status, key=None):
     return hmac.compare_digest(calc, gen)
 
 
+_ALLOW_UNKEYED_REQUIRE_ENV = (
+    "GS_PUBLISH_JOURNAL_ALLOW_UNKEYED_REQUIRE_GATES")
+
+
+def _allow_unkeyed_require():
+    """(allowed, junk_refusal|None): explicit operator
+    opt-in for unkeyed consistency to earn require
+    gates. Default refuses: sha recompute forgery is
+    indistinguishable from genuine unkeyed status, so
+    require gates earn on HMAC generation only."""
+    env = os.environ.get(_ALLOW_UNKEYED_REQUIRE_ENV)
+    if env is None or env == "0":
+        return False, None
+    if env == "1":
+        return True, None
+    return False, (
+        "GS_PUBLISH_JOURNAL_ALLOW_UNKEYED_REQUIRE_"
+        "GATES junk (0/1 only); refusing fail-closed")
+
+
 def anchor_record_seq_check(pre, post, status,
                             keyed=False,
                             authenticated=False,
@@ -8952,11 +8981,60 @@ def anchor_record_seq_check(pre, post, status,
     not closed here."""
     alarms = []
     _gen_ok = _status_generation_ok(status, key)
+    _gen_keyed = bool(_gen_ok and type(status) is dict
+                      and status.get(
+                          "status_generation_auth")
+                      == "hmac-sha256")
+    _allow_unkeyed, _allow_junk = \
+        _allow_unkeyed_require()
+    # Generation earns a require gate only keyed, or
+    # unkeyed under explicit named operator opt-in.
+    _gen_earns = bool(_gen_ok and (_gen_keyed
+                                   or _allow_unkeyed))
     suffix = ("" if authenticated
               else "_unauthenticated") + (
         "" if _gen_ok else "_generation_unverified")
     _require, _max_lag, _policy, _psource, _pref = \
         _stale_policy(require_current, max_seq_lag)
+    def _knob(param, env_name):
+        if param is not None:
+            return (param is True,
+                    type(param) is not bool)
+        env = os.environ.get(env_name)
+        if env is None or env == "0":
+            return False, False
+        if env == "1":
+            return True, False
+        return False, True
+    def _env_knob(env_name):
+        env = os.environ.get(env_name)
+        if env is None or env == "0":
+            return False, False
+        if env == "1":
+            return True, False
+        return False, True
+    _ext_armed, _ext_junk = _knob(
+        require_external_anchor,
+        "GS_PUBLISH_JOURNAL_REQUIRE_EXTERNAL_ANCHOR")
+    _anc_armed, _anc_junk = _knob(
+        require_ancestor_bound,
+        "GS_PUBLISH_JOURNAL_REQUIRE_ANCESTOR_BOUND")
+    _app_armed, _app_junk = _env_knob(
+        _REQUIRE_APPEND_ENV)
+    _dom_armed, _dom_junk = _env_knob(
+        _REQUIRE_APPEND_DOMAIN_ENV)
+    _rec_armed, _rec_junk = _env_knob(
+        _REQUIRE_APPEND_RECEIPT_ENV)
+    _gate_junk = (_pref is not None or _ext_junk
+                  or _anc_junk or _app_junk
+                  or _dom_junk or _rec_junk
+                  or _allow_junk is not None
+                  or type(keyed) is not bool
+                  or type(authenticated) is not bool)
+    _gate_armed = (_require or _max_lag is not None
+                   or _ext_armed or _anc_armed
+                   or _app_armed or _dom_armed
+                   or _rec_armed)
     info = {"anchor_seq_status": "legacy_missing",
             "record_publish_seq": None,
             "current_seq": None, "current_head": None,
@@ -9243,6 +9321,10 @@ def anchor_record_seq_check(pre, post, status,
                     "no_migration_window")
                 else None),
             "status_generation_verified": _gen_ok,
+            "status_generation_keyed": _gen_keyed,
+            "allow_unkeyed_require_gates": (
+                _allow_unkeyed
+                if _allow_junk is None else None),
             "status_generation_auth": (
                 status.get("status_generation_auth")
                 if type(status) is dict and (
@@ -9264,33 +9346,13 @@ def anchor_record_seq_check(pre, post, status,
                      "named_never_verifies"))
                 else None),
             "status_generation_gate": (
-                "junk_policy_refuses_generation_"
-                "not_earned"
-                if _pref is not None else
+                "junk_require_knob_refuses_"
+                "generation_not_earned"
+                if _gate_junk else
                 "armed_stale_or_require_gate_"
-                "refuses_unverified"
-                if (_require
-                    or _max_lag is not None
-                    or require_external_anchor is True
-                    or require_ancestor_bound is True
-                    or (require_external_anchor is None
-                        and os.environ.get(
-                            "GS_PUBLISH_JOURNAL_"
-                            "REQUIRE_EXTERNAL_ANCHOR")
-                        == "1")
-                    or (require_ancestor_bound is None
-                        and os.environ.get(
-                            "GS_PUBLISH_JOURNAL_"
-                            "REQUIRE_ANCESTOR_BOUND")
-                        == "1")
-                    or os.environ.get(
-                        _REQUIRE_APPEND_ENV) == "1"
-                    or os.environ.get(
-                        _REQUIRE_APPEND_DOMAIN_ENV)
-                    == "1"
-                    or os.environ.get(
-                        _REQUIRE_APPEND_RECEIPT_ENV)
-                    == "1")
+                "refuses_unverified_or_unkeyed_"
+                "without_named_opt_in"
+                if _gate_armed
                 else "alarm_only_named_not_gated_"
                 "verified_exposed"),
             "status_generation_window": (
@@ -9333,7 +9395,15 @@ def anchor_record_seq_check(pre, post, status,
                     "append_witness_configured_"
                     "unauthenticated_named_not_proof")
                 else None),
-            "require_append_witness": None,
+            "require_append_witness": (
+                None if (_app_junk or _dom_junk
+                         or _rec_junk)
+                else bool(_app_armed or _dom_armed
+                          or _rec_armed)),
+            "require_append_domain": (
+                None if _dom_junk else _dom_armed),
+            "require_append_receipt": (
+                None if _rec_junk else _rec_armed),
             "current_alarms": (
                 list(status["alarms"])
                 if type(status) is dict
@@ -9345,6 +9415,14 @@ def anchor_record_seq_check(pre, post, status,
                 else [])}
     if _pref is not None:
         return alarms, _pref, info
+    if type(keyed) is not bool or \
+            type(authenticated) is not bool:
+        return alarms, (
+            "keyed/authenticated junk (exact bool "
+            "only; truthy caller assertions never "
+            "dress clean); refusing"), info
+    if _allow_junk is not None:
+        return alarms, _allow_junk, info
     if type(status) is dict and status.get("blocked"):
         return alarms, (
             "anchor status blocked under seq check "
@@ -9416,18 +9494,30 @@ def anchor_record_seq_check(pre, post, status,
         _require_anc = require_ancestor_bound
     info["require_ancestor_bound"] = _require_anc
     if (_require_ext or _require_anc or _require
-            or _max_lag is not None) and not info.get(
-            "status_generation_verified"):
-        return alarms, (
-            "anchor status generation missing/"
-            "stale under require_external/ancestor/"
-            "armed stale policy "
-            f"{_policy} (fabricated/edited "
-            "status fields, alarms included, never "
-            "earn external/ancestor/append/freshness "
-            "require gates; generation "
-            "binds fields, consistency not "
-            "authenticity); refusing"), info
+            or _max_lag is not None):
+        if not _gen_earns:
+            info["anchor_seq_status"] = (
+                "not_evaluated_generation_"
+                "require_refused")
+            if type(status) is dict and type(
+                    status.get("seq")) is int:
+                info["current_seq"] = status["seq"]
+            if type(status) is dict and type(
+                    status.get("head")) is str:
+                info["current_head"] = status["head"]
+            return alarms, (
+                "anchor status generation missing/"
+                "stale/unkeyed under require_external/"
+                "ancestor/armed stale policy "
+                f"{_policy} (fabricated/edited "
+                "status fields, alarms included, never "
+                "earn external/ancestor/append/freshness "
+                "require gates; unkeyed consistency is "
+                "sha-recompute forgeable and earns only "
+                "under explicit "
+                "GS_PUBLISH_JOURNAL_ALLOW_UNKEYED_"
+                "REQUIRE_GATES=1 opt-in, HMAC-keyed "
+                "generation owed); refusing"), info
     if _require_ext or _require_anc:
         # Markers consumed under either require flag
         # however resolved (param or env); missing/
@@ -9618,15 +9708,20 @@ def anchor_record_seq_check(pre, post, status,
                 "state unauthenticated under "
                 "require_append_witness; refusing"), \
                 info
-    if _require_app and not info.get(
-            "status_generation_verified"):
+    if _require_app and not _gen_earns:
+        info["anchor_seq_status"] = (
+            "not_evaluated_generation_"
+            "require_refused")
         return alarms, (
             "anchor status generation missing/"
-            "stale under require_append_witness "
-            "(fabricated/edited status fields "
-            "never earn; generation binds fields, "
-            "consistency not authenticity); "
-            "refusing"), info
+            "stale/unkeyed under require_append_"
+            "witness (fabricated/edited status "
+            "fields never earn; unkeyed consistency "
+            "is sha-recompute forgeable and earns "
+            "only under explicit "
+            "GS_PUBLISH_JOURNAL_ALLOW_UNKEYED_"
+            "REQUIRE_GATES=1 opt-in, HMAC-keyed "
+            "generation owed); refusing"), info
     if _require_app and (
             not info.get(
                 "append_witness_markers_present")

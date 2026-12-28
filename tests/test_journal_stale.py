@@ -37,6 +37,11 @@ def _no_env(monkeypatch):
                  "GS_PUBLISH_JOURNAL_REQUIRE_CURRENT",
                  "GS_PUBLISH_JOURNAL_MAX_SEQ_LAG"):
         monkeypatch.delenv(name, raising=False)
+    # Witness18: these fixtures are unkeyed; armed
+    # gates earn unkeyed only under explicit opt-in.
+    monkeypatch.setenv(
+        "GS_PUBLISH_JOURNAL_ALLOW_UNKEYED_"
+        "REQUIRE_GATES", "1")
 
 
 def _chain_status(pub_seq=3, cur=9):
