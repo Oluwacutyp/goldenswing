@@ -19031,7 +19031,328 @@ def anchor_record_seq_check(pre, post, status,
                 _owed_unconfigured56())):
             _coh56(_tk56, _st56)
     _finalize55()
+
+    # Witness57: coherence covered one
+    # hundred ninety-eight relations
+    # only. Candidates assessed:
+    # crafted-legacy current ck0 and
+    # repair-head txid equality stay
+    # accepted named residuals;
+    # fabricated-distinct hashes
+    # undetectable beyond the
+    # distinctness matrix; count/alarm
+    # inflation bounds already exact;
+    # name-hash None order
+    # producer-genuine under clock
+    # skew -- originated finer
+    # conjunctions built instead:
+    # witness migration checkpoint
+    # exact, receipt anchored/head
+    # dichotomy across current,
+    # behind, blocked, owed beside
+    # owed/after-seen, migration and
+    # genesis-witness cells. Name
+    # eight coherence trusts on every
+    # return. Raw producer values are
+    # inputs; fallback never
+    # manufactures coherence from
+    # junk/absent; incoherent named;
+    # evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void
+    # all eight. Display only;
+    # gates/refusal order unchanged.
+    def _finalize57():
+        def _coh57(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int57(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha57(_v):
+            return type(_v) is str and len(
+                _v) == 64 and all(
+                _c in "0123456789abcdef"
+                for _c in _v)
+        _wit57 = _raw("append_witness")
+        _rec57 = _raw("append_receipt")
+        _CUR57 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        def _pair57():
+            if not _has(
+                    "append_witness",
+                    "append_receipt") \
+                    or type(_wit57) is not str \
+                    or _wit57 not in \
+                    _APPEND_VALUES \
+                    or type(_rec57) is not str \
+                    or _rec57 not in \
+                    _RECEIPT_VALUES:
+                return None
+            return True
+        def _migration_ckpt_exact57():
+            _log = _raw(
+                "append_witness_log_entries")
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            _tail = _raw(
+                "append_witness_checkpoint_tail")
+            _exact = _raw(
+                "append_witness_checkpoint_"
+                "exact")
+            if not _has(
+                    "append_witness",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_"
+                    "tail",
+                    "append_witness_checkpoint_"
+                    "exact") \
+                    or type(_wit57) is not str \
+                    or _wit57 not in \
+                    _APPEND_VALUES \
+                    or not (_log is None
+                            or _int57(_log)) \
+                    or not _int57(_ck) \
+                    or not (_tail is None
+                            or _sha57(_tail)) \
+                    or type(_exact) is not bool:
+                return None
+            if _wit57 != (
+                    "configured_migration_"
+                    "unverified"):
+                return True
+            # Migration checkpoint pair is
+            # retained together and exact
+            # is computed from a read log
+            # it wholly covers; no read
+            # log is never exact.
+            return bool(
+                ((_ck == 0 and _tail is None)
+                 or (_int57(_ck, 1)
+                     and _sha57(_tail)))
+                and (not _exact
+                     or (_int57(_log, 1)
+                         and _ck == _log
+                         and _sha57(_tail)))
+                and (_log is not None
+                     or _exact is False))
+        def _rec_fields57():
+            _writes = _raw(
+                "append_receipt_writes")
+            _lag = _raw(
+                "append_receipt_anchored_lag")
+            _chain = _raw(
+                "append_receipt_chain")
+            _anch = _raw(
+                "append_receipt_writes_"
+                "anchored")
+            _head = _raw(
+                "append_receipt_head_hash")
+            _at = _raw("append_receipt_at_seq")
+            _dom = _raw(
+                "append_receipt_domain")
+            if not _has(
+                    "append_receipt_writes",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_chain",
+                    "append_receipt_writes_"
+                    "anchored",
+                    "append_receipt_head_hash",
+                    "append_receipt_at_seq",
+                    "append_receipt_domain") \
+                    or not (_writes is None
+                            or _int57(_writes)) \
+                    or not (_lag is None
+                            or _int57(_lag)) \
+                    or type(_chain) is not str \
+                    or not _int57(_anch) \
+                    or not (_head is None
+                            or _sha57(_head)) \
+                    or not (_at is None
+                            or _int57(_at)) \
+                    or type(_dom) is not str:
+                return None
+            return (_writes, _lag, _chain,
+                    _anch, _head, _at, _dom)
+        def _anch_head57(_f):
+            # Anchored count and its head
+            # are retained together: no
+            # anchored writes has no head,
+            # a retained head names a
+            # positive anchored count.
+            return bool(
+                (_f[3] == 0 and _f[4] is None)
+                or (_int57(_f[3], 1)
+                    and _sha57(_f[4])))
+        def _doc57(_f):
+            return bool(
+                (_f[0] is None
+                 and _f[1] is None
+                 and _f[2] == (
+                     "legacy_v1_migration_"
+                     "named"))
+                or (_int57(_f[0])
+                    and _int57(_f[1])
+                    and _sha57(_f[2])))
+        def _current57():
+            if _pair57() is None:
+                return None
+            _f = _rec_fields57()
+            if _f is None:
+                return None
+            if _rec57 not in _CUR57:
+                return True
+            return bool(
+                _doc57(_f)
+                and _anch_head57(_f)
+                and (_f[0] is None
+                     or _f[3] >= _f[0]))
+        def _behind57():
+            if _pair57() is None:
+                return None
+            _f = _rec_fields57()
+            if _f is None:
+                return None
+            if _rec57 != (
+                    "configured_behind_heal_"
+                    "owed"):
+                return True
+            return bool(
+                _doc57(_f)
+                and _anch_head57(_f))
+        def _blocked57():
+            if _pair57() is None:
+                return None
+            _f = _rec_fields57()
+            if _f is None:
+                return None
+            if _rec57 != "configured_blocked":
+                return True
+            return bool(
+                _f[0] is None
+                and _f[1] is None
+                and _f[2] == (
+                    "unconfigured_named_owed")
+                and _anch_head57(_f))
+        def _owed57(_wit):
+            if _pair57() is None:
+                return None
+            _f = _rec_fields57()
+            if _f is None:
+                return None
+            if _rec57 != (
+                    "unconfigured_named_owed") \
+                    or _wit57 != _wit:
+                return True
+            return bool(
+                _f[0] is None
+                and _f[1] is None
+                and _f[2] == (
+                    "unconfigured_named_owed")
+                and _f[5] is None
+                and _f[6] == (
+                    "unconfigured_named_owed")
+                and _anch_head57(_f))
+        def _migration57():
+            if _pair57() is None:
+                return None
+            _f = _rec_fields57()
+            if _f is None:
+                return None
+            if _rec57 != (
+                    "configured_migration_"
+                    "unverified"):
+                return True
+            return bool(
+                _f[0] is None
+                and _f[1] is None
+                and _f[2] == (
+                    "unconfigured_named_owed")
+                and _f[3] == 0
+                and _f[4] is None
+                and _f[5] is None
+                and _anch_head57(_f))
+        def _genesis57():
+            if _pair57() is None:
+                return None
+            _f = _rec_fields57()
+            if _f is None:
+                return None
+            if _wit57 != (
+                    "configured_genesis_"
+                    "unverified"):
+                return True
+            return bool(
+                _rec57 in (
+                    "unconfigured_named_owed",
+                    "configured_migration_"
+                    "unverified")
+                and _f[0] is None
+                and _f[1] is None
+                and _f[2] == (
+                    "unconfigured_named_owed")
+                and _f[3] == 0
+                and _f[4] is None
+                and _f[5] is None
+                and _anch_head57(_f))
+        for _tk57, _st57 in zip((
+                "witness_migration_checkpoint_"
+                "exact_conjunction_"
+                "coherence_trust",
+                "receipt_current_anchored_head_"
+                "conjunction_coherence_trust",
+                "receipt_behind_anchored_head_"
+                "conjunction_coherence_trust",
+                "receipt_blocked_anchored_head_"
+                "conjunction_coherence_trust",
+                "receipt_owed_unconfigured_"
+                "anchored_head_conjunction_"
+                "coherence_trust",
+                "receipt_owed_after_seen_"
+                "anchored_head_conjunction_"
+                "coherence_trust",
+                "receipt_migration_anchored_"
+                "head_conjunction_"
+                "coherence_trust",
+                "witness_genesis_anchored_head_"
+                "conjunction_coherence_trust"), (
+                _migration_ckpt_exact57(),
+                _current57(),
+                _behind57(),
+                _blocked57(),
+                _owed57(
+                    "unconfigured_named_owed"),
+                _owed57(
+                    "unconfigured_after_seen_"
+                    "named"),
+                _migration57(),
+                _genesis57())):
+            _coh57(_tk57, _st57)
     _finalize56()
+    _finalize57()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
