@@ -9271,6 +9271,12 @@ def anchor_record_seq_check(pre, post, status,
                 else _serial_armed),
             "anchor_head_ancestry": None,
             "pruned_segment_overlap": None,
+            # Witness32: union diagnostics resolved
+            # on every return (None unevaluated,
+            # never absent-as-clean).
+            "pruned_segment_union_undecidable":
+                None,
+            "pruned_segment_union_overlap": None,
             "restore_scope_disarmed_explicit":
                 None,
             "ancestor_placement_attestation": (
@@ -10631,6 +10637,173 @@ def anchor_record_seq_check(pre, post, status,
         info[_tk] = _void31_name if _void31 else (
             _vk + "_missing_or_junk_named_"
             "not_authenticity")
+    # Witness32: pruned union diagnostics were
+    # present-only-when-True without adjacent
+    # trust, and per-field trust never claimed
+    # cross-field coherence. Resolve union
+    # fields on every return and name eight
+    # trusts: union undecidable/overlap plus
+    # union, lag-basis, stream-lag, bound-alarm,
+    # append-gate and generation coherence.
+    # Warning True values carry record+status
+    # dimension; assuring False union values
+    # downgrade unknown when not earning (like
+    # pruned overlap False); unevaluated reads
+    # missing named; incoherent combinations
+    # name incoherent, never coherent-dressed.
+    # Junk knobs/blocked (incl. falsy) void all
+    # eight. Display only; gates unchanged.
+    def _finalize32(_pruned_evaluated=False,
+                    _seen_evaluated=False):
+        _u = info.get(
+            "pruned_segment_union_undecidable")
+        _o = info.get(
+            "pruned_segment_union_overlap")
+        _ov = info.get("pruned_segment_overlap")
+        if _seen_evaluated and _u is None \
+                and _o is None:
+            info["pruned_segment_union_"
+                 "undecidable_trust"] = (
+                _void31_name if _void31 else
+                "pruned_segment_union_undecidable_"
+                "not_applicable_named_"
+                "not_authenticity")
+            info["pruned_segment_union_"
+                 "overlap_trust"] = (
+                _void31_name if _void31 else
+                "pruned_segment_union_overlap_"
+                "not_applicable_named_"
+                "not_authenticity")
+        else:
+            for _tk, _vk, _v in (
+                    ("pruned_segment_union_"
+                     "undecidable_trust",
+                     "pruned_segment_union_"
+                     "undecidable", _u),
+                    ("pruned_segment_union_"
+                     "overlap_trust",
+                     "pruned_segment_union_"
+                     "overlap", _o)):
+                if _void31:
+                    info[_tk] = _void31_name
+                elif _v is True:
+                    info[_tk] = _dim31
+                elif _v is False and _info_earns:
+                    info[_tk] = _dim31
+                else:
+                    if _v is False:
+                        info[_vk] = None
+                    info[_tk] = (
+                        _vk + "_missing_or_junk_"
+                        "named_not_authenticity")
+            _u = info.get(
+                "pruned_segment_union_"
+                "undecidable")
+            _o = info.get(
+                "pruned_segment_union_overlap")
+        def _coh(_tk, _state, _dim):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" + _dim)
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        _union_state = None
+        if _u is True and _o is True:
+            _union_state = False
+        elif _o is True and _ov is not True:
+            _union_state = False
+        elif _u is True and _ov is True:
+            _union_state = False
+        elif _pruned_evaluated or _seen_evaluated \
+                or _u is True or _o is True \
+                or type(_ov) is bool:
+            _union_state = True
+        _coh("pruned_segment_union_coherence_"
+             "trust", _union_state, _dim31)
+        _basis = info.get("lag_basis")
+        _basis_state = None
+        if _pruned_evaluated:
+            _basis_state = type(_basis) is str \
+                and _basis.startswith(
+                    "stream_names_pruned_segment")
+        elif _seen_evaluated:
+            _basis_state = type(_basis) is str \
+                and _basis.startswith(
+                    "stream_names") \
+                and "pruned_segment" not in _basis
+        elif _u is True:
+            _basis_state = type(_basis) is str \
+                and _basis.startswith(
+                    "directory_global")
+        _coh("lag_basis_pruned_coherence_trust",
+             _basis_state, _dim31)
+        _sl = info.get("stream_seq_lag")
+        _stream_state = None
+        if _u is True:
+            _stream_state = _sl is None
+        elif _o is True or _ov is True:
+            _stream_state = type(_sl) is int \
+                and _sl >= 1
+        elif _ov is False:
+            _stream_state = _sl == 0
+        elif _pruned_evaluated or _seen_evaluated:
+            _stream_state = type(_sl) is int \
+                and _sl >= 0
+        _coh("stream_lag_pruned_coherence_trust",
+             _stream_state, _dim31)
+        _alarm = info.get(
+            "restore_scope_bound_alarm")
+        _bound = info.get("restore_scope_bound")
+        if not _scope_ok or type(_bound) is not str:
+            _bound_state = None
+        else:
+            _bound_state = (
+                (_alarm ==
+                 "ancestor_restore_unprotected_"
+                 "bound") ==
+                ("ancestor_restore_unprotected"
+                 in _bound))
+        _coh("restore_scope_bound_alarm_"
+             "coherence_trust", _bound_state,
+             info["current_seq_trust"])
+        _w = info.get("require_append_witness")
+        _d = info.get("require_append_domain")
+        _r = info.get("require_append_receipt")
+        if type(_w) is bool and type(_d) is bool \
+                and type(_r) is bool:
+            _app_state = not (_d or _r) or _w
+        else:
+            _app_state = None
+        _coh("append_gate_implication_"
+             "coherence_trust", _app_state,
+             "operator_config_named_not_status_"
+             "authenticity")
+        _gv = info.get(
+            "status_generation_verified")
+        _gk = info.get("status_generation_keyed")
+        _ga = info.get("status_generation_auth")
+        if type(_gv) is bool and type(_gk) is bool:
+            _gen_state = not (
+                (_gk and not _gv)
+                or (_ga == "hmac-sha256"
+                    and not _gk)
+                or (type(_ga) is str and _ga.
+                    startswith(
+                        "hmac_sha256_claimed")
+                    and _gk))
+        else:
+            _gen_state = None
+        _coh("status_generation_coherence_trust",
+             _gen_state, info["current_seq_trust"])
+    _finalize32()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
@@ -11439,6 +11612,16 @@ def anchor_record_seq_check(pre, post, status,
                         break
             if not _unknown:
                 _stream_lag = _overlap
+                # Witness32: evaluated union fields
+                # resolve False, never absent.
+                if info.get("pruned_segment_union_"
+                            "undecidable") is None:
+                    info["pruned_segment_union_"
+                         "undecidable"] = False
+                if info.get("pruned_segment_union_"
+                            "overlap") is None:
+                    info["pruned_segment_union_"
+                         "overlap"] = False
                 info["pruned_segment_overlap"] = \
                     _overlap > 0
                 info["pruned_segment_overlap_"
@@ -11481,6 +11664,27 @@ def anchor_record_seq_check(pre, post, status,
                 _void31_name if _void31 else
                 "pruned_segment_overlap_missing_"
                 "or_junk_named_not_authenticity")
+    # Witness32: late union/lag values final
+    # here; coherence trusts update where they
+    # land, void survives.
+    _finalize32(
+        _pruned_evaluated=bool(
+            info.get("pruned_segment_overlap")
+            is not None
+            or info.get("pruned_segment_union_"
+                        "overlap") is True
+            or (type(info.get("lag_basis")) is str
+                and "pruned_segment" in
+                info["lag_basis"])),
+        _seen_evaluated=bool(
+            info.get("stream_seq_lag") is not None
+            and info.get("pruned_segment_overlap")
+            is None
+            and info.get("pruned_segment_union_"
+                         "overlap") is not True
+            and not (type(info.get("lag_basis"))
+                     is str and "pruned_segment"
+                     in info["lag_basis"])))
     if _armed and info.get(
             "pruned_segment_union_undecidable"):
         alarms.append(
