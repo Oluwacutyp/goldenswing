@@ -704,7 +704,20 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "infinite_launch", "eternity_ready",
                       "forever_ready", "permanent_launch",
                       "irreversible_complete", "finality_complete",
-                      "multiverse_ready", "omniverse_live"}
+                      "multiverse_ready", "omniverse_live",
+                      "reality_live", "existence_ready",
+                      "dimension_live", "timeline_complete",
+                      "spacetime_live", "void_live",
+                      "quantum_live", "absolute_live",
+                      "ultimate_live", "supreme_live",
+                      "transcendent_live", "beyond_live",
+                      "meta_live", "hyper_live", "ultra_live",
+                      "reality_ready", "existence_live",
+                      "dimension_ready", "timeline_live",
+                      "spacetime_ready", "absolute_ready",
+                      "ultimate_ready", "supreme_ready",
+                      "transcendent_ready", "beyond_ready",
+                      "meta_ready", "hyper_ready", "ultra_ready"}
 
 
 def _claimed_key(key) -> bool:
@@ -797,7 +810,15 @@ def _claimed_truthy(item) -> bool:
                       "terminal complete", "end state live",
                       "steady state live", "equilibrium live",
                       "converged live", "settled live",
-                      "locked in live", "sealed live"):
+                      "locked in live", "sealed live",
+                      "reality live", "existence ready",
+                      "dimension live", "timeline complete",
+                      "spacetime live", "void live",
+                      "quantum live", "absolute live",
+                      "ultimate live", "supreme live",
+                      "transcendent live", "beyond live",
+                      "meta live", "hyper live", "ultra live",
+                      "reality ready"):
             return True
         compact = item.strip().replace("\ufe0f", "").replace(" ", "")
         if compact and all(ch in "✓✔✅🟢🟩👍💚👌🆗💯🚀"
