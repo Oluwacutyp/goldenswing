@@ -10803,7 +10803,272 @@ def anchor_record_seq_check(pre, post, status,
             _gen_state = None
         _coh("status_generation_coherence_trust",
              _gen_state, info["current_seq_trust"])
+    # Witness33: coherence covered six relations
+    # only; ancestry vs seq/head, disarm vs gate
+    # arming, scope vs placement/attestation/bound
+    # and require gates vs scope/placement were
+    # per-field only. Name eight coherence trusts
+    # on every return: ancestry-seq, ancestry-
+    # head/earning, disarm-gate, scope-placement,
+    # placement-attestation, scope-bound,
+    # require-external-scope and require-ancestor-
+    # placement. Raw status scope/placement/
+    # attestation are the coherence inputs (display
+    # downgrades never manufacture incoherence);
+    # dimension is status for those, record+status
+    # for ancestry, operator-config composite for
+    # disarm/require gates, never dressed clean.
+    # Unevaluated ancestry/disarm reads missing
+    # named; incoherent combinations name
+    # incoherent. Junk knobs/blocked (incl. falsy)
+    # void all eight. Display only; gates and
+    # refusal order unchanged.
+    def _finalize33():
+        def _coh33(_tk, _state, _dim):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" + _dim)
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        _anc = info.get("anchor_head_ancestry")
+        _cur = info.get("current_seq")
+        _rec = info.get("record_publish_seq")
+        _lag = info.get("seq_lag")
+        if _anc is None:
+            _anc_seq = None
+            _anc_head = None
+        elif _anc not in (
+                "verified", "unverified",
+                "verified_checkpoint_segment",
+                "verified_against_status_not_"
+                "keyed_generation_named",
+                "verified_checkpoint_segment_"
+                "against_status_not_keyed_"
+                "generation_named"):
+            _anc_seq = False
+            _anc_head = False
+        else:
+            _anc_seq = (
+                type(_cur) is int
+                and type(_rec) is int
+                and _cur > _rec >= 1
+                and type(_lag) is int
+                and _lag == _cur - _rec - 1)
+            _head = info.get("current_head")
+            _head_ok = (
+                type(_head) is str
+                and _SHA_RE.fullmatch(_head)
+                is not None)
+            if _anc in (
+                    "verified",
+                    "verified_checkpoint_segment"):
+                _anc_head = bool(
+                    _head_ok and _info_earns)
+            elif _anc == "unverified":
+                # Seq > publish >= 1 with no head
+                # is not a producer combination;
+                # missing head never coherent.
+                _anc_head = bool(_head_ok)
+            else:
+                _anc_head = bool(
+                    _head_ok and not _info_earns)
+        _coh33("anchor_head_ancestry_seq_"
+               "coherence_trust", _anc_seq, _dim31)
+        _coh33("anchor_head_ancestry_head_"
+               "coherence_trust", _anc_head, _dim31)
+        _raw_scope = _raw_gate.get("restore_scope")
+        _weak33 = type(_raw_scope) is not str \
+            or _raw_scope.startswith(
+                ("default_sibling_",
+                 "configured_sibling_",
+                 "in_dir_only_",
+                 "witness_unconfigured_",
+                 "external_unavailable_")) \
+            or _raw_scope.endswith(
+                "_weak_unprotected")
+        _disarm_cfg = (
+            require_external_anchor is False
+            or _env_snap[
+                "GS_PUBLISH_JOURNAL_REQUIRE_"
+                "EXTERNAL_ANCHOR"] == "0")
+        _armed33 = bool(_require) or \
+            _max_lag is not None
+        _dis = info.get(
+            "restore_scope_disarmed_explicit")
+        if type(_dis) is not bool:
+            _dis_state = None
+        elif _dis:
+            _dis_state = bool(
+                _armed33 and _weak33
+                and _disarm_cfg)
+        else:
+            _dis_state = not (
+                _armed33 and _weak33
+                and _disarm_cfg)
+        _coh33(
+            "restore_scope_disarm_gate_"
+            "coherence_trust", _dis_state,
+            "operator_config_disarm_named_"
+            + info["current_seq_trust"]
+            if _dis is True or (
+                _armed33 and _disarm_cfg) else
+            "operator_config_named_not_status_"
+            "authenticity")
+        _place = _raw_gate.get(
+            "restore_ancestor_placement")
+        # Fallback unverified placement never
+        # manufactures coherence from junk/absent
+        # status placement (breaker witness33):
+        # raw producer value owed in status.
+        _place_raw_ok = (
+            type(status) is dict
+            and type(status.get(
+                "restore_ancestor_placement"))
+            is str and status.get(
+                "restore_ancestor_placement") in (
+                "earned_separate_mount_domain",
+                "disclosure_only_same_tree",
+                "none_weak_scope", "unverified"))
+        _clean4 = (
+            "operator_configured_external",
+            "witness_external",
+            "witness_external_post_migration",
+            "operator_configured_external_"
+            "post_migration")
+        if not _scope_ok or not _place_raw_ok:
+            _sp_state = None
+        elif _raw_scope in _clean4 or \
+                _raw_scope == (
+                    "configured_sibling_parent_"
+                    "restore_unprotected"):
+            _sp_state = _place in (
+                "earned_separate_mount_domain",
+                "disclosure_only_same_tree")
+        elif _raw_scope == \
+                "unverified_genesis_or_migration":
+            _sp_state = _place == "unverified"
+        elif _raw_scope == "unknown_unverified":
+            _sp_state = _place in (
+                "none_weak_scope", "unverified")
+        else:
+            _sp_state = _place == "none_weak_scope"
+        _coh33("restore_scope_placement_"
+               "coherence_trust", _sp_state,
+               info["current_seq_trust"])
+        _att = _raw_gate.get(
+            "ancestor_placement_attestation")
+        # Fallback unverified/none values never
+        # manufacture coherence from junk status:
+        # raw producer values owed in status.
+        if type(status) is not dict or \
+                type(status.get(
+                    "restore_ancestor_placement")) \
+                is not str or status.get(
+                    "restore_ancestor_placement") \
+                not in (
+                    "earned_separate_mount_domain",
+                    "disclosure_only_same_tree",
+                    "none_weak_scope", "unverified") \
+                or type(status.get(
+                    "ancestor_placement_"
+                    "attestation")) is not str \
+                or status.get(
+                    "ancestor_placement_"
+                    "attestation") not in (
+                    "operator_attested_labels_not_"
+                    "restore_domain_proof",
+                    "serial_unavailable_attested_"
+                    "only_not_restore_domain_proof",
+                    "none_or_disclosure_only"):
+            _pa_state = None
+        elif _place == \
+                "earned_separate_mount_domain":
+            _pa_state = _att in (
+                "operator_attested_labels_not_"
+                "restore_domain_proof",
+                "serial_unavailable_attested_"
+                "only_not_restore_domain_proof")
+        else:
+            _pa_state = _att == \
+                "none_or_disclosure_only"
+        _coh33("ancestor_placement_attestation_"
+               "coherence_trust", _pa_state,
+               info["current_seq_trust"])
+        _bound33 = info.get("restore_scope_bound")
+        if type(_bound33) is not str or \
+                not _scope_ok:
+            _sb_state = None
+        elif not _info_earns:
+            _sb_state = _bound33 == (
+                "none_parent_restore_unprotected_"
+                "ancestor_restore_unprotected_"
+                "status_not_keyed_generation")
+        else:
+            _sb_state = _bound33 == \
+                _restore_scope_bound(_raw_scope)
+        _coh33("restore_scope_bound_scope_"
+               "coherence_trust", _sb_state,
+               info["current_seq_trust"])
+        _gate_dim = (
+            "operator_config_gate_named_"
+            + info["current_seq_trust"])
+        _req_ext = info.get(
+            "require_external_anchor")
+        if type(_req_ext) is not bool or \
+                not _scope_ok:
+            _re_state = None
+        elif _req_ext:
+            if _raw_scope in (
+                    "operator_configured_external",
+                    "witness_external"):
+                _re_state = True
+            elif _raw_scope in (
+                    "witness_external_"
+                    "post_migration",
+                    "operator_configured_external_"
+                    "post_migration"):
+                # Gate enforces record past the
+                # migration stamp; scope membership
+                # alone never coherent (breaker).
+                _mig33 = _raw_gate.get(
+                    "witness_migration_at_seq")
+                _peek33 = post.get("publish_seq") \
+                    if type(post) is dict else None
+                _re_state = bool(
+                    type(_mig33) is int
+                    and type(_peek33) is int
+                    and _peek33 > _mig33)
+            else:
+                _re_state = False
+        else:
+            _re_state = True
+        _coh33("require_external_scope_"
+               "coherence_trust", _re_state,
+               "operator_config_gate_named_"
+               + _dim31)
+        _req_anc = info.get(
+            "require_ancestor_bound")
+        if type(_req_anc) is not bool or \
+                not _place_raw_ok:
+            _ra_state = None
+        elif _req_anc:
+            _ra_state = _place == \
+                "earned_separate_mount_domain"
+        else:
+            _ra_state = True
+        _coh33("require_ancestor_placement_"
+               "coherence_trust", _ra_state,
+               _gate_dim)
     _finalize32()
+    _finalize33()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
@@ -11281,6 +11546,7 @@ def anchor_record_seq_check(pre, post, status,
         if info["restore_scope_disarmed_explicit"]
         else "operator_config_named_not_status_"
         "authenticity")
+    _finalize33()
     if _armed and _weak_scope and _disarm:
         alarms.append("restore_scope_disarmed_explicit")
     if _armed and _raw_gate["restore_scope"] == \
@@ -11441,6 +11707,7 @@ def anchor_record_seq_check(pre, post, status,
                 "unverified"
             info["anchor_head_ancestry_trust"] = (
                 _void31_name if _void31 else _dim31)
+            _finalize33()
             return alarms, (
                 "anchor head ancestry mismatch "
                 f"(publish seq {pub_seq} does not "
@@ -11469,6 +11736,7 @@ def anchor_record_seq_check(pre, post, status,
     # void survives late landing.
     info["anchor_head_ancestry_trust"] = (
         _void31_name if _void31 else _dim31)
+    _finalize33()
     info["seq_lag"] = cur_seq - (pub_seq + 1)
     # Stream-scoped lag: intervening publishes that
     # touched none of this record's names do not stale
@@ -11685,6 +11953,7 @@ def anchor_record_seq_check(pre, post, status,
             and not (type(info.get("lag_basis"))
                      is str and "pruned_segment"
                      in info["lag_basis"])))
+    _finalize33()
     if _armed and info.get(
             "pruned_segment_union_undecidable"):
         alarms.append(
