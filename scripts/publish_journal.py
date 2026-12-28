@@ -9686,6 +9686,13 @@ def anchor_record_seq_check(pre, post, status,
                 "legacy_prefix_bound_entries",
                 "pruned_bloom_fp_estimate"):
             info[_k] = None
+    # Witness22: bound alarm present on every
+    # return (early refusals included), never
+    # absent-as-clean; bound is final here.
+    info["restore_scope_bound_alarm"] = (
+        "ancestor_restore_unprotected_bound"
+        if "ancestor_restore_unprotected" in
+        info["restore_scope_bound"] else None)
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
@@ -10516,6 +10523,20 @@ def anchor_record_seq_check(pre, post, status,
         info["lag_basis"] = \
             "directory_global_legacy_names"
         _eff_lag = info["seq_lag"]
+    if not _info_earns:
+        # Witness22: stream-scoped lag basis and
+        # pruned no-overlap are assuring status-
+        # asserted claims; name/unknown them.
+        # _eff_lag already computed raw, gates
+        # unchanged.
+        if isinstance(info.get("lag_basis"), str) \
+                and info["lag_basis"].startswith(
+                    "stream_names"):
+            info["lag_basis"] += (
+                "_unauthenticated_named")
+        if info.get("pruned_segment_overlap") \
+                is False:
+            info["pruned_segment_overlap"] = None
     if _armed and info.get(
             "pruned_segment_union_undecidable"):
         alarms.append(
