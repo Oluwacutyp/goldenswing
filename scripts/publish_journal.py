@@ -12633,12 +12633,365 @@ def anchor_record_seq_check(pre, post, status,
                     set(status) == _want_keys
         _coh37("status_shape_generation_keys_"
                "coherence_trust", _shape_state)
+
+    # Witness38: coherence covered forty-six
+    # relations only; window conjunction,
+    # receipt migration window vs anchored,
+    # append/receipt domain geometry, state
+    # auth vs generation, and pre7/repair-
+    # legacy/segment-replay/legacy-schema mode
+    # segments vs their fields were per-field
+    # only. Name eight coherence trusts on
+    # every return. Raw status producer values
+    # are inputs; fallback never manufactures
+    # coherence from junk/absent; incoherent
+    # named; evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void all
+    # eight. Display only; gates/refusal
+    # order unchanged.
+    def _finalize38():
+        def _coh38(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        _win = (
+            ("identical_copy_window",
+             "same_inode_same_tick_identical_"
+             "content_named_not_closed"),
+            ("post_final_window",
+             "swap_after_final_recheck_named_"
+             "caller_window_not_closed"),
+            ("receipt_rollback_window",
+             "anchored_writes_head_in_state_"
+             "anchor_coordinated_restore_incl_"
+             "receipt_and_pre_anchor_migration_"
+             "rollback_named_not_closed"))
+        if not _has(*[_k for _k, _v in _win]) \
+                or not all(type(_raw(_k)) is str
+                           for _k, _v in _win):
+            _win_state = None
+        else:
+            # _status_doc emits all three window
+            # constants unconditionally; any
+            # crossed/softened window naming
+            # is forged, never coherent.
+            _win_state = all(
+                _raw(_k) == _v for _k, _v in _win)
+        _coh38("window_conjunction_coherence_"
+               "trust", _win_state)
+        _rec38 = _raw("append_receipt")
+        _anch38 = _raw(
+            "append_receipt_writes_anchored")
+        _migwin38 = _raw(
+            "append_receipt_migration_window")
+        _seq38 = _raw("seq")
+        _auth38 = _raw("state_auth")
+        _migwin_values = (
+            "pre_anchor_migration_receipt_"
+            "rollback_named_until_first_"
+            "anchored_publish_not_closed",
+            "anchored_or_unconfigured_"
+            "no_migration_window")
+        if not _has(
+                "append_receipt",
+                "append_receipt_writes_anchored",
+                "append_receipt_migration_window",
+                "seq", "state_auth") \
+                or type(_rec38) is not str \
+                or _rec38 not in _RECEIPT_VALUES \
+                or not _int(_anch38) \
+                or type(_migwin38) is not str \
+                or _migwin38 not in _migwin_values \
+                or not _int(_seq38) \
+                or not (_auth38 is None or (
+                    type(_auth38) is str and
+                    _auth38 in _state_auth_values)):
+            _mw_state = None
+        else:
+            # _status_doc formula, adoption-
+            # aware (breaker): pre-anchor
+            # window owed at anchored zero
+            # with configured receipt or state-
+            # absent genesis; unconfigured
+            # receipt on present state names
+            # no window.
+            _genesis38 = (
+                _seq38 == 0 and _auth38 is None)
+            if _rec38 == "unconfigured_named_owed":
+                _mw_state = _migwin38 == (
+                    _migwin_values[0] if (
+                        _genesis38 and _anch38 == 0)
+                    else _migwin_values[1])
+            elif _anch38 == 0:
+                _mw_state = _migwin38 == \
+                    _migwin_values[0]
+            else:
+                # Receipt adoption: window reads
+                # pre-adoption persisted writes,
+                # anchored field post-adoption,
+                # so pre-anchor window beside
+                # anchored>=1 is producer shape.
+                _mw_state = True
+        _coh38("receipt_migration_window_anchor_"
+               "coherence_trust", _mw_state)
+        _wit38 = _raw("append_witness")
+        _wdom38 = _raw("append_witness_domain")
+        _rdom38 = _raw("append_receipt_domain")
+        if not _has("append_witness",
+                    "append_witness_domain",
+                    "append_receipt",
+                    "append_receipt_domain",
+                    "seq", "state_auth") \
+                or type(_wit38) is not str \
+                or _wit38 not in _APPEND_VALUES \
+                or type(_rec38) is not str \
+                or _rec38 not in _RECEIPT_VALUES \
+                or not _domain_ok(_wdom38) \
+                or not _domain_ok(_rdom38) \
+                or not _int(_seq38) \
+                or not (_auth38 is None or (
+                    type(_auth38) is str and
+                    _auth38 in _state_auth_values)):
+            _dg_state = None
+        elif _wit38 in (
+                "unconfigured_named_owed",
+                "unconfigured_after_seen_named") or (
+                _wit38 in (
+                    "configured_genesis_"
+                    "unverified",
+                    "configured_migration_"
+                    "unverified")
+                and _auth38 is None):
+            # Receipt check runs only inside a
+            # configured witness on present
+            # state; unconfigured and state-
+            # absent genesis/migration (legacy
+            # log) read receipt and both
+            # domains owed. Present-state
+            # genesis/migration runs the
+            # receipt check and geometry.
+            _dg_state = bool(
+                _rec38 == "unconfigured_named_owed"
+                and _wdom38 ==
+                "unconfigured_named_owed"
+                and _rdom38 ==
+                "unconfigured_named_owed"
+                and (_auth38 is not None
+                     or _seq38 == 0))
+        elif _wit38 == "configured_blocked" \
+                or _rec38 == "configured_blocked":
+            # Blocked on either side blocks the
+            # status (void above); never rides
+            # an unblocked doc.
+            _dg_state = False
+        else:
+            # Configured witness domain is read-
+            # time geometry (earned/disclosure,
+            # never same-as-log/junk/unconfig-
+            # ured); receipt domain likewise,
+            # plus same-domain-as-log only
+            # beside a configured log, and owed
+            # exactly when receipt is owed.
+            _geo38 = lambda _d: bool(
+                _d.startswith(
+                    "earned_separate_mount_domain")
+                or (_d.startswith("disclosure_")
+                    and _d not in (
+                        "disclosure_junk_path_"
+                        "named",
+                        "disclosure_junk_path_"
+                        "named_not_proof")))
+            _dg_state = bool(
+                _geo38(_wdom38)
+                and _wdom38 != (
+                    "disclosure_same_domain_as_"
+                    "log_named_not_proof")
+                and ((_rec38 ==
+                      "unconfigured_named_owed")
+                     == (_rdom38 ==
+                         "unconfigured_named_"
+                         "owed"))
+                and (_rec38 ==
+                     "unconfigured_named_owed"
+                     or _geo38(_rdom38)))
+        _coh38("append_receipt_domain_geometry_"
+               "coherence_trust", _dg_state)
+        _gen38 = _raw("status_generation_auth")
+        _gen_values38 = (
+            "hmac-sha256",
+            "junk_key_refused_generation_"
+            "never_verifies",
+            "unkeyed_consistency_named_not_"
+            "authenticity")
+        if not _has("status_generation_auth",
+                    "seq", "state_auth") \
+                or type(_gen38) is not str \
+                or _gen38 not in _gen_values38 \
+                or not _int(_seq38) \
+                or not (_auth38 is None or (
+                    type(_auth38) is str and
+                    _auth38 in _state_auth_values)):
+            _sa_state = None
+        elif _auth38 is None:
+            # State-absent genesis only.
+            _sa_state = _seq38 == 0
+        elif _gen38 == "hmac-sha256":
+            # Key present: unauthenticated state
+            # loads only as downgrade override,
+            # never no_key.
+            _sa_state = not _auth38.startswith(
+                "unauthenticated_no_key")
+        elif _gen38 == _gen_values38[2]:
+            # No key: downgrade override (key-
+            # present shape) never rides; hmac
+            # state loads only unverified
+            # override.
+            _sa_state = bool(
+                _auth38.startswith(
+                    "unauthenticated_no_key")
+                or _auth38.startswith(
+                    "authenticated_unverified_"
+                    "override"))
+        else:
+            # Junk key generation rides only
+            # blocked docs (void above);
+            # unblocked junk-gen is forged.
+            _sa_state = False
+        _coh38("state_auth_generation_coherence_"
+               "trust", _sa_state)
+        _mode38 = _raw("anchor_mode")
+        _mode_ok38 = _mode_ok(_mode38)
+        _segs38 = _mode38.split("+") \
+            if _mode_ok38 else []
+        _due38 = _raw("pre7_rotation_due")
+        if not _has("anchor_mode",
+                    "pre7_rotation_due") \
+                or not _mode_ok38 \
+                or type(_due38) is not bool:
+            _p7_state = None
+        else:
+            # Segment from state/anchor marker;
+            # anchor-only marker on unkeyed
+            # anchors never unions into state
+            # (breaker), so segment beside
+            # due False is producer shape, and
+            # due beside no segment is anchor
+            # union after mode. Only duplicate
+            # segments name incoherent.
+            _p7_segs = _segs38.count(
+                "pre7_pruned_keys_underivable_"
+                "named")
+            _p7_state = _p7_segs <= 1
+        _coh38("pre7_mode_segment_due_coherence_"
+               "trust", _p7_state)
+        _chain38 = _raw("repair_chain")
+        _chain_values38 = (
+            "legacy_base_unverified_named",
+            "recomputed_current_epoch",
+            "genesis_or_epoch_base")
+        if not _has("anchor_mode",
+                    "repair_chain") \
+                or not _mode_ok38 \
+                or type(_chain38) is not str \
+                or _chain38 not in _chain_values38:
+            _rl_state = None
+        else:
+            # Anchor-only marker on unkeyed
+            # anchors never unions into state
+            # (breaker), so segment beside
+            # non-legacy chain is producer
+            # shape; legacy chain alone may be
+            # epoch0 base count. Only duplicate
+            # segments name incoherent.
+            _rl_segs = _segs38.count(
+                "repair_legacy_base_unverified_"
+                "named")
+            _rl_state = _rl_segs <= 1
+        _coh38("repair_legacy_mode_segment_chain_"
+               "coherence_trust", _rl_state)
+        _pruned38 = _raw("pruned_segments")
+        if not _has("anchor_mode",
+                    "pruned_segments") \
+                or not _mode_ok38 \
+                or type(_pruned38) is not list \
+                or not all(type(_s) is dict
+                           for _s in _pruned38):
+            _sr_state = None
+        else:
+            # Exact _check_anchor condition on
+            # present state; absent state has
+            # no segments and no segment.
+            _missing38 = any(
+                type(_s.get("entries")) is not list
+                and type(_s.get("txid_bloom"))
+                is not str for _s in _pruned38)
+            _sr_segs = _segs38.count(
+                "segment_replay_proof_missing")
+            _sr_state = bool(
+                _sr_segs <= 1
+                and (_sr_segs == 1) == _missing38)
+        _coh38("segment_replay_mode_segments_"
+               "coherence_trust", _sr_state)
+        if not _has("anchor_mode", "seq",
+                    "state_auth") \
+                or not _mode_ok38 \
+                or not _int(_seq38) \
+                or not (_auth38 is None or (
+                    type(_auth38) is str and
+                    _auth38 in _state_auth_values)):
+            _ls_state = None
+        else:
+            # Legacy-schema segment only on
+            # present state past seq0; hmac
+            # legacy state names legacy-fields
+            # unauthenticated, never plain
+            # hmac-sha256.
+            _ls_segs = _segs38.count(
+                "legacy_schema_migration_"
+                "unverified")
+            _ls_state = bool(
+                _ls_segs <= 1
+                and (_ls_segs == 0 or (
+                    _seq38 > 0
+                    and _auth38 is not None
+                    and _auth38 not in (
+                        "hmac-sha256",
+                        "hmac-sha256+state-"
+                        "transplant-override")))
+                and not (
+                    _ls_segs == 0 and _seq38 > 0
+                    and _auth38 is not None
+                    and _auth38.startswith(
+                        "hmac-sha256+legacy_fields_"
+                        "unauthenticated")))
+        _coh38("legacy_schema_mode_seq_auth_"
+               "coherence_trust", _ls_state)
     _finalize32()
     _finalize33()
     _finalize34()
     _finalize35()
     _finalize36()
     _finalize37()
+    _finalize38()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
