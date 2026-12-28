@@ -11440,9 +11440,389 @@ def anchor_record_seq_check(pre, post, status,
             _ca_state = False
         _coh34("checkpoint_ancestry_segments_"
                "coherence_trust", _ca_state, _dim31)
+    # Witness35: coherence covered twenty-two
+    # relations only; append migration stamp vs
+    # witness value, witness migration stamp vs
+    # scope, repair count/capacity/receipts/head/
+    # digest/keys/chain and markers-present vs
+    # marker values were per-field only. Name
+    # eight coherence trusts on every return.
+    # Raw status producer values are inputs;
+    # fallback never manufactures coherence from
+    # junk/absent; incoherent name incoherent;
+    # junk/blocked (incl. falsy) void all eight.
+    # Display only; gates/refusal order unchanged.
+    def _finalize35():
+        def _coh35(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        _seq = _raw("seq")
+        _seq_ok = _int(_seq)
+        _wit = _raw("append_witness")
+        _wit_ok = type(_wit) is str and \
+            _wit in _APPEND_VALUES
+        _amig = _raw(
+            "append_witness_migration_at_seq")
+        if not _has(
+                "append_witness",
+                "append_witness_migration_at_seq") \
+                or not _wit_ok or not _seq_ok \
+                or not (_amig is None or _int(_amig)):
+            _am_state = None
+        elif _wit == "unconfigured_named_owed":
+            # Never wired: no migration stamp can
+            # exist (after-seen is its own value).
+            _am_state = _amig is None
+        elif _wit == \
+                "configured_genesis_unverified":
+            _am_state = bool(
+                _seq == 0 and _amig is None)
+        elif _wit == \
+                "configured_migration_unverified":
+            # Status read before first wired
+            # publish stamps at wiring seq: stamp
+            # owed (None) or retained <= seq,
+            # never genesis seq, never future.
+            _am_state = bool(
+                _seq > 0 and (_amig is None or
+                              _amig <= _seq))
+        else:
+            _am_state = bool(
+                _amig is None or _amig <= _seq)
+        _coh35("append_migration_stamp_witness_"
+               "coherence_trust", _am_state)
+        _wmig = _raw("witness_migration_at_seq")
+        _scope35 = _raw("restore_scope")
+        if not _has("witness_migration_at_seq",
+                    "restore_scope") \
+                or not _seq_ok or not _scope_ok \
+                or type(_scope35) is not str \
+                or not (_wmig is None or _int(_wmig)):
+            _wm_state = None
+        elif _scope35 in (
+                "witness_external_post_migration",
+                "operator_configured_external_"
+                "post_migration"):
+            # Post-migration scope is earned only
+            # with a migration stamp in the past
+            # of current seq (mode segment).
+            _wm_state = bool(
+                _wmig is not None
+                and _wmig <= _seq)
+        elif _scope35 in (
+                "operator_configured_external",
+                "witness_external"):
+            # Clean external scope carries no
+            # witness-migrated segment; a stamp
+            # would have downgraded to
+            # post-migration.
+            _wm_state = _wmig is None
+        else:
+            _wm_state = bool(
+                _wmig is None or _wmig <= _seq)
+        _coh35("witness_migration_stamp_scope_"
+               "coherence_trust", _wm_state)
+        _rcount = _raw("repair_count")
+        _rcap = _raw("repair_capacity_remaining")
+        _rrec = _raw("bloom_repair_receipts")
+        _rchain = _raw("repair_chain")
+        _repoch = _raw("repair_epoch")
+        if not _has("repair_count", "repair_chain",
+                    "repair_capacity_remaining") \
+                or not _int(_rcount) \
+                or not _int(_rcap):
+            _cap_state = None
+        else:
+            # Capacity is cap minus epoch-local
+            # repairs/keys/tombstones, floored:
+            # never above cap; full capacity only
+            # when no epoch-local repair consumed
+            # it, so count 0 in epoch 0 is full,
+            # and capacity 0 needs a consumed
+            # epoch (count at/over cap or keys).
+            # Keys/tombstones invisible in status
+            # also consume capacity (breaker:
+            # union-overflow cap 0 at count 0 is
+            # genuine), so cap 0 names nothing.
+            # Legacy base sets base_count=count,
+            # so full capacity at epoch 0 with
+            # count>0 is genuine under legacy.
+            _cap_state = bool(
+                _rcap <= _REPAIR_CAP
+                and (_rcap < _REPAIR_CAP
+                     or _rcount == 0
+                     or (_int(_repoch)
+                         and _repoch > 0)
+                     or (type(_rchain) is str
+                         and _rchain ==
+                         "legacy_base_unverified_"
+                         "named")))
+        _coh35("repair_count_capacity_"
+               "coherence_trust", _cap_state)
+        if not _has("bloom_repair_receipts",
+                    "repair_count", "repair_chain",
+                    "repair_capacity_remaining") \
+                or not _int(_rrec) \
+                or not _int(_rcount) \
+                or not _int(_rcap):
+            _rec_state = None
+        else:
+            # Receipts retained are capped at 64
+            # (older fold to tombstones), each
+            # receipt is a repair in this epoch,
+            # and retained receipts consumed
+            # capacity.
+            # Legacy retained receipts need not
+            # each consume a distinct key/capacity
+            # unit (breaker); schema cap only.
+            _rec_state = bool(
+                _rrec <= 64
+                and ((type(_rchain) is str
+                      and _rchain ==
+                      "legacy_base_unverified_named")
+                     or (_rrec <= _rcount
+                         and _rcap <=
+                         _REPAIR_CAP - _rrec)))
+        _coh35("repair_receipts_count_capacity_"
+               "coherence_trust", _rec_state)
+        _rhead = _raw("repair_head")
+        _rdig = _raw("repair_chain_digest")
+        if not _has("repair_head",
+                    "repair_chain_digest") \
+                or not _seq_ok \
+                or not (_rhead is None or _sha(_rhead)) \
+                or not (_rdig is None or _sha(_rdig)):
+            _hd_state = None
+        elif _seq == 0:
+            # No state: both owed. Seq-0 state
+            # (crash before first publish, breaker)
+            # hashes both. Mixed stays incoherent.
+            _hd_state = bool(
+                (_rhead is None and _rdig is None)
+                or (_sha(_rhead) and _sha(_rdig)))
+        else:
+            _hd_state = bool(
+                _sha(_rhead) and _sha(_rdig))
+        _coh35("repair_head_digest_coherence_"
+               "trust", _hd_state)
+        _rkeys = _raw("repair_keys_hash")
+        if not _has("repair_keys_hash",
+                    "repair_head") \
+                or not _seq_ok \
+                or not (_rkeys is None or _sha(_rkeys)) \
+                or not (_rhead is None or _sha(_rhead)):
+            _keys_state = None
+        elif _seq == 0:
+            _keys_state = bool(
+                (_rkeys is None and _rhead is None)
+                or (_sha(_rkeys) and _sha(_rhead)))
+        else:
+            # State with dir_id always hashes its
+            # (possibly empty) repair key set.
+            _keys_state = bool(
+                _sha(_rkeys) and _sha(_rhead))
+        _coh35("repair_keys_hash_head_"
+               "coherence_trust", _keys_state)
+        if not _has("repair_chain", "repair_count",
+                    "repair_epoch") \
+                or type(_rchain) is not str \
+                or _rchain not in (
+                    "legacy_base_unverified_named",
+                    "recomputed_current_epoch",
+                    "genesis_or_epoch_base") \
+                or not _int(_rcount) \
+                or not _int(_repoch):
+            _chain_state = None
+        elif _rchain == "recomputed_current_epoch":
+            # Recomputed means chain hashes exist:
+            # at least one repair this epoch.
+            _chain_state = _rcount >= 1
+        elif _rchain == \
+                "legacy_base_unverified_named":
+            # Legacy base is pre-epoch history:
+            # epoch 0 base or legacy-seen marker;
+            # after rotation epoch>0 with legacy
+            # seen is still named, never genesis.
+            _chain_state = True
+        else:
+            # Genesis/epoch base: no chain hashes;
+            # epoch 0 implies no repairs yet
+            # (first repair creates hashes), later
+            # epochs reset base at rotation.
+            _chain_state = bool(
+                _repoch > 0 or _rcount == 0)
+        _coh35("repair_chain_count_epoch_"
+               "coherence_trust", _chain_state)
+        # Raw presence, not info: info markers
+        # downgrade to None unkeyed (witness20),
+        # which must not manufacture missing.
+        _markers = type(status) is dict and all(
+            _k in status for _k in (
+                "append_witness_migration_at_seq",
+                "append_witness_checkpoint_entries",
+                "append_witness_domain",
+                "append_witness_domain_at_seq",
+                "append_receipt",
+                "append_receipt_at_seq",
+                "append_receipt_domain",
+                "append_receipt_writes",
+                "append_receipt_chain",
+                "append_receipt_writes_anchored",
+                "append_receipt_head_hash",
+                "receipt_rollback_window",
+                "append_receipt_anchored_lag",
+                "legacy_prefix_bound_entries",
+                "legacy_loc",
+                "append_witness_log_entries",
+                "append_witness_checkpoint_exact",
+                "pre7_rotation_due",
+                "pre7_pruned_tombstone_keys"))
+        _marker_keys = (
+            "append_witness_migration_at_seq",
+            "append_witness_checkpoint_entries",
+            "append_witness_domain",
+            "append_witness_domain_at_seq",
+            "append_receipt",
+            "append_receipt_at_seq",
+            "append_receipt_domain",
+            "append_receipt_writes",
+            "append_receipt_chain",
+            "append_receipt_writes_anchored",
+            "append_receipt_head_hash",
+            "receipt_rollback_window",
+            "append_receipt_anchored_lag",
+            "legacy_prefix_bound_entries",
+            "legacy_loc",
+            "append_witness_log_entries",
+            "append_witness_checkpoint_exact",
+            "pre7_rotation_due",
+            "pre7_pruned_tombstone_keys")
+        if type(_markers) is not bool or \
+                type(status) is not dict:
+            _mk_state = None
+        elif not _markers:
+            # Absent marker keys: missing named,
+            # never coherent-dressed.
+            _mk_state = None
+        else:
+            # Present means keys exist; coherence
+            # additionally requires producer-typed
+            # values, junk values under present
+            # keys name incoherent.
+            _mk_state = bool(
+                all(_k in status
+                    for _k in _marker_keys)
+                and (_raw(
+                    "append_witness_migration_"
+                    "at_seq") is None or _int(_raw(
+                        "append_witness_migration_"
+                        "at_seq")))
+                and _int(_raw(
+                    "append_witness_checkpoint_"
+                    "entries"))
+                and _domain_ok(_raw(
+                    "append_witness_domain"))
+                and (_raw(
+                    "append_witness_domain_"
+                    "at_seq") is None or _int(_raw(
+                        "append_witness_domain_"
+                        "at_seq")))
+                and type(_raw("append_receipt"))
+                    is str
+                and _raw("append_receipt")
+                    in _RECEIPT_VALUES
+                and (_raw("append_receipt_at_seq")
+                     is None or _int(_raw(
+                         "append_receipt_at_seq")))
+                and _domain_ok(_raw(
+                    "append_receipt_domain"))
+                and (_raw("append_receipt_writes")
+                     is None or _int(
+                         _raw(
+                             "append_receipt_writes"),
+                         1))
+                and type(_raw("append_receipt_chain"))
+                    is str
+                and (_raw("append_receipt_chain") in (
+                    "unconfigured_named_owed",
+                    "legacy_v1_migration_named")
+                     or _sha(_raw(
+                         "append_receipt_chain")))
+                and (_raw(
+                    "append_receipt_writes_"
+                    "anchored") is not None
+                     and _int(_raw(
+                         "append_receipt_writes_"
+                         "anchored")))
+                and (_raw("append_receipt_head_hash")
+                     is None or _sha(_raw(
+                         "append_receipt_head_"
+                         "hash")))
+                and type(_raw(
+                    "receipt_rollback_window")) is str
+                and _raw("receipt_rollback_window")
+                    == ("anchored_writes_head_in_"
+                        "state_anchor_coordinated_"
+                        "restore_incl_receipt_and_"
+                        "pre_anchor_migration_"
+                        "rollback_named_not_closed")
+                and (_raw(
+                    "append_receipt_anchored_lag")
+                     is None or _int(_raw(
+                         "append_receipt_anchored_"
+                         "lag")))
+                and _int(_raw(
+                    "legacy_prefix_bound_entries"))
+                and type(_raw("legacy_loc")) is str
+                and _raw("legacy_loc") in (
+                    "loc_unproven_named_bound_"
+                    "prefix_only", "no_legacy_prefix")
+                and (_raw(
+                    "append_witness_log_entries")
+                     is None or _int(_raw(
+                         "append_witness_log_"
+                         "entries")))
+                and type(_raw(
+                    "append_witness_checkpoint_"
+                    "exact")) is bool
+                and type(_raw("pre7_rotation_due"))
+                    is bool
+                and type(_raw(
+                    "pre7_pruned_tombstone_keys"))
+                    is str
+                and _raw(
+                    "pre7_pruned_tombstone_keys")
+                    in ("underivable_named",
+                        "none_or_searchable"))
+        _coh35("markers_present_values_"
+               "coherence_trust", _mk_state)
     _finalize32()
     _finalize33()
     _finalize34()
+    _finalize35()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
