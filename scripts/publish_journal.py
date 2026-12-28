@@ -11067,8 +11067,382 @@ def anchor_record_seq_check(pre, post, status,
         _coh33("require_ancestor_placement_"
                "coherence_trust", _ra_state,
                _gate_dim)
+
+    # Witness34: coherence covered fourteen
+    # relations only; append domain/receipt vs
+    # stamps, checkpoint vs log/tail, repair
+    # epoch vs anchor, pre7/legacy markers and
+    # checkpoint-segment ancestry vs segments
+    # were per-field only. Name eight coherence
+    # trusts on every return. Raw status producer
+    # values are inputs (display downgrades never
+    # manufacture incoherence, fallback values
+    # never manufacture coherence from junk/
+    # absent status); dimension is status, plus
+    # record for checkpoint ancestry. Junk
+    # knobs/blocked (incl. falsy) void all eight.
+    # Display only; gates/refusal order unchanged.
+    def _finalize34():
+        def _coh34(_tk, _state, _dim=None):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" + (
+                        _dim or
+                        info["current_seq_trust"]))
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        _seq = _raw("seq")
+        _seq_ok = _int(_seq)
+        _wit = _raw("append_witness")
+        _wit_ok = type(_wit) is str and \
+            _wit in _APPEND_VALUES
+        _dom = _raw("append_witness_domain")
+        _dstamp = _raw(
+            "append_witness_domain_at_seq")
+        if not _has("append_witness",
+                    "append_witness_domain",
+                    "append_witness_domain_at_seq") \
+                or not _wit_ok or not _domain_ok(
+                    _dom) or not _seq_ok:
+            _wd_state = None
+        elif _wit.startswith("unconfigured_") or \
+                _wit == \
+                "configured_genesis_unverified":
+            _wd_state = (
+                _dom == "unconfigured_named_owed"
+                and _dstamp is None
+                and (_wit !=
+                     "configured_genesis_"
+                     "unverified" or _seq == 0))
+        else:
+            # Read-time geometry overwrite leaves
+            # stamp untouched (breaker): earned
+            # with stamp None (newly earned) and
+            # disclosure with retained stamp
+            # (weakened) are producer shapes.
+            _wd_state = bool(
+                (_dom.startswith(
+                    "earned_separate_mount_domain")
+                 or _dom.startswith("disclosure_"))
+                and (_dstamp is None or (
+                    _int(_dstamp)
+                    and _dstamp <= _seq)))
+        _coh34("append_witness_domain_stamp_"
+               "coherence_trust", _wd_state)
+        _ckn = _raw(
+            "append_witness_checkpoint_entries")
+        _logn = _raw("append_witness_log_entries")
+        _exact = _raw(
+            "append_witness_checkpoint_exact")
+        _tail = _raw(
+            "append_witness_checkpoint_tail")
+        if not _has(
+                "append_witness",
+                "append_witness_checkpoint_entries",
+                "append_witness_log_entries",
+                "append_witness_checkpoint_exact",
+                "append_witness_checkpoint_tail") \
+                or not _wit_ok or not _seq_ok \
+                or not _int(_ckn) \
+                or type(_exact) is not bool or not (
+                    _logn is None or _int(_logn)) \
+                or not (_tail is None or (
+                    type(_tail) is str and
+                    _SHA_RE.fullmatch(_tail))):
+            _ck_state = None
+        elif _wit == "unconfigured_named_owed" \
+                or _wit == \
+                "configured_genesis_unverified":
+            _ck_state = (
+                _ckn == 0 and _logn is None
+                and _exact is False
+                and _tail is None
+                and (_wit !=
+                     "configured_genesis_"
+                     "unverified" or _seq == 0))
+        elif _wit == \
+                "unconfigured_after_seen_named":
+            # Retained checkpoint survives
+            # unconfigure (breaker).
+            _ck_state = bool(
+                _logn is None and _exact is False
+                and (_ckn > 0) ==
+                (_tail is not None))
+        elif _wit == "configured_blocked":
+            _ck_state = bool(
+                (_ckn > 0) == (_tail is not None)
+                and (_logn is None or _exact ==
+                     bool(_ckn > 0
+                          and _logn == _ckn)))
+        elif _wit.startswith(
+                "configured_current"):
+            _ck_state = bool(
+                _logn is not None and _logn >= 1
+                and 1 <= _ckn <= _logn
+                and _tail is not None
+                and _exact == (_ckn == _logn))
+        else:
+            _ck_state = bool(
+                _logn is not None
+                and (_ckn > 0) ==
+                (_tail is not None)
+                and _ckn <= _logn
+                and _exact == bool(
+                    _ckn > 0 and _logn == _ckn))
+        _coh34("append_witness_checkpoint_"
+               "coherence_trust", _ck_state)
+        _rec = _raw("append_receipt")
+        _rec_ok = type(_rec) is str and \
+            _rec in _RECEIPT_VALUES
+        _rdom = _raw("append_receipt_domain")
+        _rstamp = _raw("append_receipt_at_seq")
+        if not _has("append_receipt",
+                    "append_receipt_domain",
+                    "append_receipt_at_seq") \
+                or not _rec_ok or not _domain_ok(
+                    _rdom) or not _seq_ok:
+            _rd_state = None
+        elif _rec == "unconfigured_named_owed":
+            _rd_state = (
+                _rdom == "unconfigured_named_owed"
+                and _rstamp is None)
+        elif _rec in (
+                "configured_current_keyed",
+                "configured_current_keyed_shared_"
+                "writable_named",
+                "configured_current_"
+                "unauthenticated_named",
+                "configured_behind_heal_owed"):
+            _rd_state = bool(
+                not _rdom.startswith(
+                    "unconfigured_")
+                and _int(_rstamp)
+                and _rstamp <= _seq)
+        elif _rec == \
+                "configured_migration_unverified":
+            _rd_state = bool(
+                _rstamp is None
+                and (_rdom.startswith(
+                    "earned_separate_mount_domain")
+                     or _rdom.startswith(
+                         "disclosure_")))
+        else:
+            # Blocked: stamp owed only when
+            # producer knows it; never future,
+            # never unconfigured domain dressed
+            # configured (except after-seen).
+            _rd_state = bool(
+                (_rstamp is None or (
+                    _int(_rstamp)
+                    and _rstamp <= _seq))
+                and _rdom !=
+                "unconfigured_named_owed")
+        _coh34("append_receipt_domain_stamp_"
+               "coherence_trust", _rd_state)
+        _wr = _raw("append_receipt_writes")
+        _anch = _raw(
+            "append_receipt_writes_anchored")
+        _lag34 = _raw("append_receipt_anchored_lag")
+        _chain = _raw("append_receipt_chain")
+        _head34 = _raw("append_receipt_head_hash")
+        _migwin = _raw(
+            "append_receipt_migration_window")
+        if not _has(
+                "append_receipt",
+                "append_receipt_writes",
+                "append_receipt_writes_anchored",
+                "append_receipt_anchored_lag",
+                "append_receipt_chain",
+                "append_receipt_head_hash",
+                "append_receipt_migration_window") \
+                or not _rec_ok or not _int(_anch) \
+                or not (_wr is None or _int(_wr, 1)) \
+                or not (_lag34 is None or
+                        _int(_lag34)) \
+                or type(_chain) is not str \
+                or not (_head34 is None or (
+                    type(_head34) is str and
+                    _SHA_RE.fullmatch(_head34))) \
+                or type(_migwin) is not str \
+                or _migwin not in (
+                    "pre_anchor_migration_receipt_"
+                    "rollback_named_until_first_"
+                    "anchored_publish_not_closed",
+                    "anchored_or_unconfigured_"
+                    "no_migration_window"):
+            _rw_state = None
+        elif _rec == "unconfigured_named_owed":
+            # Retained anchored/head survive
+            # unconfigure; genesis migwin is
+            # pre-anchor (breaker).
+            _rw_state = bool(
+                _wr is None and _lag34 is None
+                and _chain ==
+                "unconfigured_named_owed"
+                and (_anch > 0) ==
+                (_head34 is not None)
+                and (_migwin ==
+                     "anchored_or_unconfigured_"
+                     "no_migration_window"
+                     or _anch == 0))
+        elif _chain == \
+                "unconfigured_named_owed":
+            # Migration first-wiring fallback:
+            # writes/chain unset in producer.
+            _rw_state = bool(
+                _rec ==
+                "configured_migration_unverified"
+                and _wr is None and _anch == 0
+                and _lag34 is None
+                and _head34 is None
+                and _migwin ==
+                "pre_anchor_migration_receipt_"
+                "rollback_named_until_first_"
+                "anchored_publish_not_closed")
+        elif _chain == "legacy_v1_migration_named":
+            _rw_state = bool(
+                _rec in (
+                    "configured_current_keyed",
+                    "configured_current_keyed_"
+                    "shared_writable_named",
+                    "configured_current_"
+                    "unauthenticated_named",
+                    "configured_behind_heal_owed")
+                and _wr is None and _anch == 0
+                and _lag34 is None
+                and _head34 is None
+                and _migwin ==
+                "pre_anchor_migration_receipt_"
+                "rollback_named_until_first_"
+                "anchored_publish_not_closed")
+        elif type(_chain) is str and \
+                _SHA_RE.fullmatch(_chain):
+            # Lag is vs persisted anchored;
+            # adoption sets anchored=writes
+            # leaving lag>0 (breaker).
+            _rw_state = bool(
+                _rec != "unconfigured_named_owed"
+                and _int(_wr, 1)
+                and _anch <= _wr
+                and _lag34 is not None
+                and (_lag34 == _wr - _anch
+                     or (_anch == _wr
+                         and _lag34 <= _wr))
+                and (_anch > 0) ==
+                (_head34 is not None)
+                and ((_migwin ==
+                      "pre_anchor_migration_"
+                      "receipt_rollback_named_"
+                      "until_first_anchored_"
+                      "publish_not_closed")
+                     == (_lag34 == _wr)))
+        else:
+            _rw_state = False
+        _coh34("append_receipt_writes_chain_"
+               "coherence_trust", _rw_state)
+        _epoch = _raw("repair_epoch")
+        _eanchor = _raw("repair_epoch_anchor")
+        _rchain = _raw("repair_chain")
+        _rcount = _raw("repair_count")
+        if not _has("repair_epoch",
+                    "repair_epoch_anchor",
+                    "repair_chain", "repair_count") \
+                or not _int(_epoch) \
+                or not _int(_rcount) \
+                or type(_rchain) is not str \
+                or _rchain not in (
+                    "legacy_base_unverified_named",
+                    "recomputed_current_epoch",
+                    "genesis_or_epoch_base"):
+            _re_state = None
+        elif _epoch == 0:
+            _re_state = _eanchor is None
+        else:
+            _re_state = bool(
+                type(_eanchor) is str
+                and _SHA_RE.fullmatch(_eanchor))
+        _coh34("repair_chain_epoch_anchor_"
+               "coherence_trust", _re_state)
+        _pre7 = _raw("pre7_pruned_tombstone_keys")
+        _due = _raw("pre7_rotation_due")
+        if not _has("pre7_pruned_tombstone_keys",
+                    "pre7_rotation_due") \
+                or type(_pre7) is not str \
+                or _pre7 not in (
+                    "underivable_named",
+                    "none_or_searchable") \
+                or type(_due) is not bool:
+            _p7_state = None
+        else:
+            _p7_state = (
+                (_pre7 == "underivable_named")
+                == _due)
+        _coh34("pre7_marker_rotation_"
+               "coherence_trust", _p7_state)
+        _legn = _raw("legacy_prefix_bound_entries")
+        _legloc = _raw("legacy_loc")
+        if not _has("legacy_prefix_bound_entries",
+                    "legacy_loc") \
+                or not _int(_legn) \
+                or type(_legloc) is not str \
+                or _legloc not in (
+                    "loc_unproven_named_bound_"
+                    "prefix_only", "no_legacy_prefix"):
+            _leg_state = None
+        else:
+            _leg_state = (
+                (_legn > 0) == (
+                    _legloc ==
+                    "loc_unproven_named_bound_"
+                    "prefix_only"))
+        _coh34("legacy_loc_bound_coherence_"
+               "trust", _leg_state)
+        _anc34 = info.get("anchor_head_ancestry")
+        if _anc34 is None:
+            _ca_state = None
+        elif type(_anc34) is str and \
+                _anc34.startswith(
+                    "verified_checkpoint_segment"):
+            _segs = _raw("pruned_segments")
+            _ca_state = bool(
+                authenticated is True
+                and type(_segs) is list
+                and len(_segs) > 0
+                and all(type(_s) is dict
+                        and _int(_s.get("upto_seq"), 1)
+                        and type(_s.get("head"))
+                        is str
+                        and _SHA_RE.fullmatch(
+                            _s["head"])
+                        for _s in _segs))
+        elif _anc34 in (
+                "verified", "unverified",
+                "verified_against_status_not_"
+                "keyed_generation_named"):
+            _ca_state = True
+        else:
+            _ca_state = False
+        _coh34("checkpoint_ancestry_segments_"
+               "coherence_trust", _ca_state, _dim31)
     _finalize32()
     _finalize33()
+    _finalize34()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
@@ -11547,6 +11921,7 @@ def anchor_record_seq_check(pre, post, status,
         else "operator_config_named_not_status_"
         "authenticity")
     _finalize33()
+    _finalize34()
     if _armed and _weak_scope and _disarm:
         alarms.append("restore_scope_disarmed_explicit")
     if _armed and _raw_gate["restore_scope"] == \
@@ -11708,6 +12083,7 @@ def anchor_record_seq_check(pre, post, status,
             info["anchor_head_ancestry_trust"] = (
                 _void31_name if _void31 else _dim31)
             _finalize33()
+            _finalize34()
             return alarms, (
                 "anchor head ancestry mismatch "
                 f"(publish seq {pub_seq} does not "
@@ -11737,6 +12113,7 @@ def anchor_record_seq_check(pre, post, status,
     info["anchor_head_ancestry_trust"] = (
         _void31_name if _void31 else _dim31)
     _finalize33()
+    _finalize34()
     info["seq_lag"] = cur_seq - (pub_seq + 1)
     # Stream-scoped lag: intervening publishes that
     # touched none of this record's names do not stale
@@ -11954,6 +12331,7 @@ def anchor_record_seq_check(pre, post, status,
                      is str and "pruned_segment"
                      in info["lag_basis"])))
     _finalize33()
+    _finalize34()
     if _armed and info.get(
             "pruned_segment_union_undecidable"):
         alarms.append(
