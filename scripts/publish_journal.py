@@ -298,7 +298,31 @@ bloom_repair_tombstone_keys, HMAC-anchor union
 only) so a pruned receipt still retires
 already-receipted idempotently, and the 320-repair
 capacity refuses by name instead of silently
-dropping the oldest tombstone/hash. Reader final
+dropping the oldest tombstone/hash. Witness7: repair epoch rotation (state/8 +
+anchor/6 required repair_epoch/epoch_anchor/
+chain_base/chain_hashes; old writer refuses).
+Capacity is per-epoch: rotation only via HMAC
+token bound dir/epoch/head/count/keys-hash under
+the publish lock, archiving keys/hashes/tombstones
+into the epoch anchor hash; pre-epoch state vs
+HMAC post-epoch anchor refuses rollback (explicit
+allow_rollback adopts the anchor epoch, named).
+No-key rotation refuses -- unauthenticated epoch
+rollover would launder tombstone erasure. Repair
+chain recomputes at load from chain_base over
+ordered receipt hashes (head v2 binds receipt
+hash/epoch/count); legacy base named unverified.
+Geometry: btrfs anonymous st_dev resolves parents
+via mount source device + sysfs member devices
+(multi-device union; unverifiable stays disclosure),
+zfs dataset source stays disclosure (vdevs
+unverified), attestation labels must embed the
+disk serial/WWN hash prefix when sysfs exposes it
+(fake sysfs still named, attestation not proof).
+Reader identity is one fd statx (AT_EMPTY_PATH)
+instead of stat+statx splice. Pre-/7 pruned keys
+remain underivable, surfaced in status.
+Reader final
 recheck pins directory identity (create/unlink/
 rename inside the pinned dir during validation
 refuses) and re-reads content after the status
@@ -344,13 +368,15 @@ _SCHEMA = "publish-journal/5"
 _V4_SCHEMA = "publish-journal/4"
 _V3_SCHEMA = "publish-journal/3"
 _V2_SCHEMA = "publish-journal/2"
-_STATE_SCHEMA = "publish-journal-state/7"
+_STATE_SCHEMA = "publish-journal-state/8"
+_STATE_V7_SCHEMA = "publish-journal-state/7"
 _STATE_V6_SCHEMA = "publish-journal-state/6"
 _STATE_V5_SCHEMA = "publish-journal-state/5"
 _STATE_V4_SCHEMA = "publish-journal-state/4"
 _STATE_V3_SCHEMA = "publish-journal-state/3"
 _STATE_V2_SCHEMA = "publish-journal-state/2"
-_ANCHOR_SCHEMA = "publish-journal-anchor/5"
+_ANCHOR_SCHEMA = "publish-journal-anchor/6"
+_ANCHOR_V5_SCHEMA = "publish-journal-anchor/5"
 _ANCHOR_V4_SCHEMA = "publish-journal-anchor/4"
 _ANCHOR_V3_SCHEMA = "publish-journal-anchor/3"
 _ANCHOR_V2_SCHEMA = "publish-journal-anchor/2"
@@ -1050,7 +1076,8 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
             "allow_rollback=True") from exc
     if type(doc) is not dict \
             or doc.get("schema") not in (
-                _ANCHOR_SCHEMA, _ANCHOR_V4_SCHEMA,
+                _ANCHOR_SCHEMA, _ANCHOR_V5_SCHEMA,
+                _ANCHOR_V4_SCHEMA,
                 _ANCHOR_V3_SCHEMA,
                 _ANCHOR_V2_SCHEMA,
                 _ANCHOR_V1_SCHEMA) \
@@ -1146,6 +1173,43 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                  "bloom_repair_receipt_hashes",
                  "bloom_repair_tombstone_keys",
                  "repair_head", "repair_count",
+                 "mac", "key_id"},
+                {"schema", "dir_id", "dir_binding", "seq",
+                 "head", "updated_at",
+                 "external_anchor_seen", "witness_seen",
+                 "witness_migration_at_seq",
+                 "witness_home_shared_seen",
+                 "witness_loc_hash",
+                 "ancestor_placement_at_seq",
+                 "ancestor_placement_loc_hash",
+                 "ancestor_placement_weakened_at_seq",
+                 "bloom_repair_receipt_hashes",
+                 "bloom_repair_tombstone_keys",
+                 "repair_head", "repair_count",
+                 "repair_epoch", "repair_epoch_anchor",
+                 "repair_chain_base",
+                 "repair_chain_base_count",
+                 "repair_chain_hashes",
+                 "repair_legacy_base_seen",
+                 "pre7_pruned_keys_seen"},
+                {"schema", "dir_id", "dir_binding", "seq",
+                 "head", "updated_at",
+                 "external_anchor_seen", "witness_seen",
+                 "witness_migration_at_seq",
+                 "witness_home_shared_seen",
+                 "witness_loc_hash",
+                 "ancestor_placement_at_seq",
+                 "ancestor_placement_loc_hash",
+                 "ancestor_placement_weakened_at_seq",
+                 "bloom_repair_receipt_hashes",
+                 "bloom_repair_tombstone_keys",
+                 "repair_head", "repair_count",
+                 "repair_epoch", "repair_epoch_anchor",
+                 "repair_chain_base",
+                 "repair_chain_base_count",
+                 "repair_chain_hashes",
+                 "repair_legacy_base_seen",
+                 "pre7_pruned_keys_seen",
                  "mac", "key_id"}):
         raise PublishRefused(
             "publish journal anchor schema junk; "
@@ -1153,6 +1217,7 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
             "then remove the anchor and recover with "
             "allow_rollback=True")
     if doc["schema"] in (_ANCHOR_SCHEMA,
+                          _ANCHOR_V5_SCHEMA,
                           _ANCHOR_V4_SCHEMA,
                           _ANCHOR_V3_SCHEMA):
         # /5: + searchable tombstone keys; /4:
@@ -1184,6 +1249,7 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                 "bloom_repair_receipt_hashes",
                 "repair_head", "repair_count")
         if doc["schema"] in (_ANCHOR_SCHEMA,
+                              _ANCHOR_V5_SCHEMA,
                               _ANCHOR_V4_SCHEMA):
             _ps = doc.get("ancestor_placement_at_seq")
             _pl = doc.get(
@@ -1207,7 +1273,9 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                         doc.get(
                             "bloom_repair_receipt_hashes"),
                         _REPAIR_CAP) or \
-                    (doc["schema"] == _ANCHOR_SCHEMA
+                    (doc["schema"] in (
+                         _ANCHOR_SCHEMA,
+                         _ANCHOR_V5_SCHEMA)
                      and not _valid_hash_list(
                          doc.get(
                              "bloom_repair_"
@@ -1216,6 +1284,10 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                     (doc["schema"] == _ANCHOR_V4_SCHEMA
                      and "bloom_repair_tombstone_keys"
                      in doc) or \
+                    (doc["schema"] == _ANCHOR_SCHEMA
+                     and not _valid_repair_epoch(doc)) or \
+                    (doc["schema"] != _ANCHOR_SCHEMA
+                     and "repair_epoch" in doc) or \
                     type(doc.get("repair_head")) is not str \
                     or not _SHA_RE.fullmatch(
                         doc["repair_head"]) or \
@@ -1227,7 +1299,8 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                     "publish journal anchor placement/"
                     "receipt junk; refusing")
         elif any(k in doc for k in _new) or \
-                "bloom_repair_tombstone_keys" in doc:
+                "bloom_repair_tombstone_keys" in doc or \
+                "repair_epoch" in doc:
             raise PublishRefused(
                 "publish journal anchor legacy "
                 "placement junk; refusing")
@@ -1295,6 +1368,23 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
     doc.setdefault("bloom_repair_tombstone_keys", [])
     doc.setdefault("repair_head", None)
     doc.setdefault("repair_count", 0)
+    doc.setdefault("repair_epoch", 0)
+    doc.setdefault("repair_epoch_anchor", None)
+    doc.setdefault("repair_legacy_base_seen", False)
+    doc.setdefault("pre7_pruned_keys_seen", False)
+    if doc["schema"] == _ANCHOR_SCHEMA and \
+            not _repair_chain_recomputes(doc):
+        raise PublishRefused(
+            "publish journal anchor repair chain "
+            "recomputation mismatch; refusing")
+    if "repair_chain_base" not in doc:
+        doc["repair_chain_base"] = \
+            doc.get("repair_head")
+        doc["repair_chain_base_count"] = int(
+            doc.get("repair_count") or 0)
+        doc["repair_chain_hashes"] = []
+        doc["_repair_chain_legacy_base"] = \
+            doc["repair_chain_base_count"] > 0
     return doc
 
 
@@ -1381,18 +1471,21 @@ def _load_anchors(directory, derived_key, dir_fd,
 def witness_home_repair_token(
         derived_key, dir_id, old_loc_hash,
         new_loc_hash, seq, head, repair_head=None,
-        repair_count=0):
+        repair_count=0, repair_epoch=0,
+        repair_epoch_anchor=None):
     if derived_key is None:
         return None
     msg = b"\x00".join((
-        b"witness-home-repair-v1",
+        b"witness-home-repair-v2",
         str(dir_id).encode(),
         str(old_loc_hash or "").encode(),
         str(new_loc_hash or "").encode(),
         str(seq or 0).encode(),
         str(head or "").encode(),
         str(repair_head or "").encode(),
-        str(repair_count or 0).encode()))
+        str(repair_count or 0).encode(),
+        str(repair_epoch or 0).encode(),
+        str(repair_epoch_anchor or "").encode()))
     return hmac.new(derived_key, msg,
                     hashlib.sha256).hexdigest()
 
@@ -1677,7 +1770,9 @@ def _check_anchor(directory, state, anchors,
                 state.get("seq", 0),
                 state.get("head"),
                 state.get("repair_head"),
-                state.get("repair_count") or 0)
+                state.get("repair_count") or 0,
+                int(state.get("repair_epoch") or 0),
+                state.get("repair_epoch_anchor"))
             _home_token_ok = _want is not None and \
                 hmac.compare_digest(
                     _repair_env, _want)
@@ -1927,7 +2022,31 @@ def _write_anchors(directory, state, derived_key,
             or _genesis_head(state["dir_id"]),
             "repair_count": int(
                 state.get("repair_count") or 0),
+            "repair_epoch": int(
+                state.get("repair_epoch") or 0),
+            "repair_epoch_anchor":
+                state.get("repair_epoch_anchor"),
+            "repair_chain_base":
+                state.get("repair_chain_base")
+                or state.get("repair_head")
+                or _genesis_head(state["dir_id"]),
+            "repair_chain_base_count": int(
+                state.get(
+                    "repair_chain_base_count") or 0),
+            "repair_chain_hashes": list(
+                state.get("repair_chain_hashes")
+                or []),
+            "repair_legacy_base_seen": bool(
+                state.get("repair_legacy_base_seen")),
+            "pre7_pruned_keys_seen": bool(
+                state.get("pre7_pruned_keys_seen")),
             "updated_at": int(time.time())}
+    if not _valid_repair_epoch(body) or \
+            not _repair_chain_recomputes(body):
+        raise PublishRefused(
+            "publish journal anchor repair chain "
+            "invalid on write; refusing to persist "
+            "a bricked epoch/chain")
     doc = dict(body)
     if derived_key is not None:
         doc["key_id"] = _key_id(derived_key)
@@ -1990,7 +2109,8 @@ def _write_anchors(directory, state, derived_key,
 def _state_key_set_ok(doc):
     keys = set(doc)
     schema = doc.get("schema")
-    if schema in (_STATE_SCHEMA, _STATE_V6_SCHEMA):
+    if schema in (_STATE_SCHEMA, _STATE_V7_SCHEMA,
+                  _STATE_V6_SCHEMA):
         # /7: + searchable tombstone keys; /6:
         # placement stamp + repair receipts REQUIRED
         # -- old writer refuses instead of dropping
@@ -2007,9 +2127,19 @@ def _state_key_set_ok(doc):
                     "bloom_repair_receipts",
                     "bloom_repair_tombstones",
                     "repair_head", "repair_count"}
-        if schema == _STATE_SCHEMA:
+        if schema in (_STATE_SCHEMA,
+                      _STATE_V7_SCHEMA):
             required = required | {
                 "bloom_repair_tombstone_keys"}
+        if schema == _STATE_SCHEMA:
+            required = required | {
+                "repair_epoch",
+                "repair_epoch_anchor",
+                "repair_chain_base",
+                "repair_chain_base_count",
+                "repair_chain_hashes",
+                "repair_legacy_base_seen",
+                "pre7_pruned_keys_seen"}
         optional = {"dir_binding", "mac", "key_id"}
     elif schema == _STATE_V5_SCHEMA:
         required = {"schema", "dir_id", "seen", "seq",
@@ -2335,8 +2465,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "allow_unbound=True and "
             "allow_rollback=True") from exc
     if type(doc) is not dict or doc.get("schema") not in (
-            _STATE_SCHEMA, _STATE_V6_SCHEMA,
-            _STATE_V5_SCHEMA,
+            _STATE_SCHEMA, _STATE_V7_SCHEMA,
+            _STATE_V6_SCHEMA, _STATE_V5_SCHEMA,
             _STATE_V4_SCHEMA,
             _STATE_V3_SCHEMA,
             _STATE_V2_SCHEMA, _STATE_V1_SCHEMA) \
@@ -2352,6 +2482,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             f"{STATE_NAME} and recover with "
             "allow_unbound=True")
     if doc["schema"] in (_STATE_SCHEMA,
+                          _STATE_V7_SCHEMA,
                           _STATE_V6_SCHEMA,
                           _STATE_V5_SCHEMA,
                           _STATE_V4_SCHEMA,
@@ -2373,6 +2504,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
         doc["seq"] = 0
         doc["head"] = _genesis_head(doc["dir_id"])
     if doc["schema"] in (_STATE_SCHEMA,
+                          _STATE_V7_SCHEMA,
                           _STATE_V6_SCHEMA,
                           _STATE_V5_SCHEMA,
                           _STATE_V4_SCHEMA,
@@ -2383,6 +2515,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "publish journal state seq0 head junk; "
             "refusing")
     if doc["schema"] in (_STATE_SCHEMA,
+                          _STATE_V7_SCHEMA,
                           _STATE_V6_SCHEMA,
                           _STATE_V5_SCHEMA,
                           _STATE_V4_SCHEMA):
@@ -2395,7 +2528,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                 _valid_pruned_segments(
                     doc["pruned_segments"], doc["seq"])) \
                 or (doc["schema"] in (
-                        _STATE_SCHEMA, _STATE_V6_SCHEMA,
+                        _STATE_SCHEMA, _STATE_V7_SCHEMA,
+                        _STATE_V6_SCHEMA,
                         _STATE_V5_SCHEMA)
                     and (type(doc.get("witness_seen"))
                          is not bool
@@ -2428,6 +2562,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                   "bloom_repair_tombstones",
                   "repair_head", "repair_count")
     if doc["schema"] in (_STATE_SCHEMA,
+                          _STATE_V7_SCHEMA,
                           _STATE_V6_SCHEMA):
         _ps = doc.get("ancestor_placement_at_seq")
         _pl = doc.get("ancestor_placement_loc_hash")
@@ -2451,7 +2586,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                 not _valid_hash_list(
                     doc.get("bloom_repair_tombstones"),
                     _REPAIR_CAP) or \
-                (doc["schema"] == _STATE_SCHEMA
+                (doc["schema"] in (
+                     _STATE_SCHEMA, _STATE_V7_SCHEMA)
                  and not _valid_hash_list(
                      doc.get(
                          "bloom_repair_tombstone_keys"),
@@ -2459,6 +2595,10 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                 (doc["schema"] == _STATE_V6_SCHEMA
                  and "bloom_repair_tombstone_keys"
                  in doc) or \
+                (doc["schema"] == _STATE_SCHEMA
+                 and not _valid_repair_epoch(doc)) or \
+                (doc["schema"] != _STATE_SCHEMA
+                 and "repair_epoch" in doc) or \
                 type(doc.get("repair_head")) is not str \
                 or not _SHA_RE.fullmatch(
                     doc["repair_head"]) or \
@@ -2469,7 +2609,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                 "publish journal state placement/"
                 "receipt junk; refusing")
     elif any(k in doc for k in _new_state) or \
-            "bloom_repair_tombstone_keys" in doc:
+            "bloom_repair_tombstone_keys" in doc or \
+            "repair_epoch" in doc:
         raise PublishRefused(
             "publish journal state legacy placement "
             "junk; refusing")
@@ -2507,11 +2648,23 @@ def _load_state(directory, derived_key=None, dir_fd=None,
         body = {k: doc[k] for k in doc
                 if k not in ("mac", "key_id",
                               "state_auth")}
-        if doc["schema"] == _STATE_V6_SCHEMA:
-            # /6 MAC covers stamp/receipts; only the
-            # /7 searchable keys are absent from it.
-            body.pop("bloom_repair_tombstone_keys",
-                     None)
+        if doc["schema"] in (_STATE_V7_SCHEMA,
+                             _STATE_V6_SCHEMA):
+            # /7 MAC covers searchable keys; /6 stamp/
+            # receipts. Only /8 epoch/chain fields
+            # (and /6 keys) are absent from it.
+            if doc["schema"] == _STATE_V6_SCHEMA:
+                body.pop(
+                    "bloom_repair_tombstone_keys",
+                    None)
+            for _k in ("repair_epoch",
+                       "repair_epoch_anchor",
+                       "repair_chain_base",
+                       "repair_chain_base_count",
+                       "repair_chain_hashes",
+                       "repair_legacy_base_seen",
+                       "pre7_pruned_keys_seen"):
+                body.pop(_k, None)
         elif doc["schema"] != _STATE_SCHEMA:
             # Legacy writer MAC'd without seq/head/
             # marker; injected fields are not in body.
@@ -2535,6 +2688,14 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             body.pop("bloom_repair_tombstones", None)
             body.pop("repair_head", None)
             body.pop("repair_count", None)
+            for _k in ("repair_epoch",
+                       "repair_epoch_anchor",
+                       "repair_chain_base",
+                       "repair_chain_base_count",
+                       "repair_chain_hashes",
+                       "repair_legacy_base_seen",
+                       "pre7_pruned_keys_seen"):
+                body.pop(_k, None)
         verified = derived_key is not None and \
             doc["key_id"] == _key_id(derived_key) and \
             type(doc["mac"]) is str and \
@@ -2607,6 +2768,32 @@ def _load_state(directory, derived_key=None, dir_fd=None,
     if not doc.get("repair_head"):
         doc["repair_head"] = _genesis_head(doc["dir_id"])
     doc.setdefault("repair_count", 0)
+    doc.setdefault("repair_epoch", 0)
+    doc.setdefault("repair_epoch_anchor", None)
+    if doc.get("_pre7_pruned_keys_underivable"):
+        doc["pre7_pruned_keys_seen"] = True
+    doc.setdefault("pre7_pruned_keys_seen", False)
+    doc.setdefault("repair_legacy_base_seen", False)
+    if "repair_chain_base" not in doc:
+        doc["repair_chain_base"] = doc["repair_head"]
+        doc["repair_chain_base_count"] = int(
+            doc.get("repair_count") or 0)
+        doc["repair_chain_hashes"] = []
+        doc["_repair_chain_legacy_base"] = \
+            doc["repair_chain_base_count"] > 0
+        if doc["_repair_chain_legacy_base"]:
+            doc["repair_legacy_base_seen"] = True
+    if doc["schema"] == _STATE_SCHEMA and \
+            not _repair_chain_recomputes(doc):
+        raise PublishRefused(
+            "publish journal repair chain "
+            "recomputation mismatch (head does not "
+            "recompute from chain base over ordered "
+            "receipt hashes); refusing")
+    if doc["schema"] not in (_STATE_SCHEMA,
+                             _STATE_V7_SCHEMA) and \
+            doc.get("bloom_repair_tombstones"):
+        doc["_pre7_pruned_keys_underivable"] = True
     if doc["schema"] != _STATE_SCHEMA:
         doc["_legacy_schema"] = doc["schema"]
     return doc
@@ -2666,7 +2853,32 @@ def _write_state(directory, state, derived_key, dir_fd):
             or _genesis_head(state["dir_id"]),
             "repair_count": int(
                 state.get("repair_count") or 0),
+            "repair_epoch": int(
+                state.get("repair_epoch") or 0),
+            "repair_epoch_anchor":
+                state.get("repair_epoch_anchor"),
+            "repair_chain_base":
+                state.get("repair_chain_base")
+                or state.get("repair_head")
+                or _genesis_head(state["dir_id"]),
+            "repair_chain_base_count": int(
+                state.get(
+                    "repair_chain_base_count") or 0),
+            "repair_chain_hashes": _cap_refuse(
+                list(state.get(
+                    "repair_chain_hashes") or []),
+                _REPAIR_CAP),
+            "repair_legacy_base_seen": bool(
+                state.get("repair_legacy_base_seen")),
+            "pre7_pruned_keys_seen": bool(
+                state.get("pre7_pruned_keys_seen")),
             "seen": state["seen"][-_SEEN_HARD_CAP:]}
+    if not _valid_repair_epoch(body) or \
+            not _repair_chain_recomputes(body):
+        raise PublishRefused(
+            "publish journal state repair chain "
+            "invalid on write; refusing to persist "
+            "a bricked epoch/chain")
     doc = dict(body)
     if derived_key is not None:
         doc["key_id"] = _key_id(derived_key)
@@ -2682,7 +2894,8 @@ def _write_state(directory, state, derived_key, dir_fd):
 def _ensure_state(directory, derived_key, dir_fd,
                   allow_unauthenticated=None,
                   allow_unbound=None,
-                  allow_rollback=None, anchor_path=None):
+                  allow_rollback=None, anchor_path=None,
+                  _for_rotation=False):
     _preflight_external(directory, anchor_path)
     state = _load_state(directory, derived_key, dir_fd,
                         allow_unauthenticated,
@@ -2733,7 +2946,8 @@ def _ensure_state(directory, derived_key, dir_fd,
             _mig_vals)
     _legacy_anchor = any(
         a.get("schema") not in (
-            _ANCHOR_SCHEMA, _ANCHOR_V4_SCHEMA)
+            _ANCHOR_SCHEMA, _ANCHOR_V5_SCHEMA,
+            _ANCHOR_V4_SCHEMA)
         and a.get("seq", 0) > 0
         and a.get("witness_seen")
         for _w, a in anchors if a is not None)
@@ -2755,6 +2969,14 @@ def _ensure_state(directory, derived_key, dir_fd,
     for _w, a in anchors:
         if a is None:
             continue
+        if a.get("dir_id") != state.get("dir_id"):
+            # Foreign anchor: never adopt epoch/chain/
+            # stamp or union keys from another dir.
+            continue
+        if a.get("repair_legacy_base_seen"):
+            state["repair_legacy_base_seen"] = True
+        if a.get("pre7_pruned_keys_seen"):
+            state["pre7_pruned_keys_seen"] = True
         if a.get("anchor_auth") == "hmac-sha256" \
                 and type(a.get(
                     "ancestor_placement_at_seq")) is int \
@@ -2778,6 +3000,90 @@ def _ensure_state(directory, derived_key, dir_fd,
                 max(_cur or 0, a[
                     "ancestor_placement_"
                     "weakened_at_seq"])
+        _a_epoch = int(a.get("repair_epoch") or 0)
+        _s_epoch = int(state.get("repair_epoch") or 0)
+        if a.get("anchor_auth") != "hmac-sha256" \
+                and _a_epoch > _s_epoch:
+            if not allow_rollback:
+                raise PublishRefused(
+                    "publish journal repair epoch "
+                    "unverified: unauthenticated anchor "
+                    f"epoch {_a_epoch} ahead of state "
+                    f"epoch {_s_epoch}; refusing silent "
+                    "epoch downgrade -- operator may "
+                    "pass allow_rollback=True to adopt")
+            state["_epoch_adopted_unverified"] = True
+        if a.get("anchor_auth") != "hmac-sha256" \
+                and _a_epoch < _s_epoch:
+            state["_epoch_anchor_behind_unverified"] \
+                = True
+        if _a_epoch > _s_epoch:
+            if not allow_rollback:
+                raise PublishRefused(
+                    "publish journal repair epoch "
+                    "rollback: HMAC anchor epoch "
+                    f"{_a_epoch} ahead of state epoch "
+                    f"{_s_epoch} (pre-rotation state "
+                    "restored); refusing -- operator "
+                    "may pass allow_rollback=True to "
+                    "adopt the anchor epoch")
+            state["repair_epoch"] = _a_epoch
+            state["repair_epoch_anchor"] = a.get(
+                "repair_epoch_anchor")
+            state["repair_chain_base"] = a.get(
+                "repair_chain_base")
+            state["repair_chain_base_count"] = int(
+                a.get("repair_chain_base_count")
+                or 0)
+            state["repair_chain_hashes"] = list(
+                a.get("repair_chain_hashes") or [])
+            state["repair_head"] = a.get(
+                "repair_head")
+            state["repair_count"] = int(
+                a.get("repair_count") or 0)
+            state["bloom_repair_receipts"] = []
+            state["bloom_repair_tombstones"] = []
+            state["bloom_repair_tombstone_keys"] = []
+            state["_epoch_adopted"] = True
+            _s_epoch = _a_epoch
+        if a.get("anchor_auth") == "hmac-sha256" \
+                and _a_epoch == _s_epoch > 0 \
+                and a.get("repair_epoch_anchor") \
+                != state.get("repair_epoch_anchor"):
+            raise PublishRefused(
+                "publish journal repair epoch fork: "
+                "same epoch, different epoch anchor "
+                "in HMAC anchor vs state; refusing")
+        if a.get("anchor_auth") == "hmac-sha256" \
+                and _a_epoch == _s_epoch:
+            _a_count = int(a.get("repair_count") or 0)
+            _s_count = int(
+                state.get("repair_count") or 0)
+            _anc = None
+            if _a_count >= _s_count:
+                _anc = _chain_head_at(
+                    a.get("repair_chain_base"),
+                    a.get("repair_chain_hashes"),
+                    _a_epoch,
+                    int(a.get(
+                        "repair_chain_base_count")
+                        or 0), _s_count)
+                _want = state.get("repair_head")
+            else:
+                _anc = _chain_head_at(
+                    state.get("repair_chain_base"),
+                    state.get("repair_chain_hashes"),
+                    _s_epoch,
+                    int(state.get(
+                        "repair_chain_base_count")
+                        or 0), _a_count)
+                _want = a.get("repair_head")
+            if _anc is not None and _anc != _want:
+                raise PublishRefused(
+                    "publish journal repair chain "
+                    "fork: anchor/state heads are not "
+                    "ancestor-related at comparable "
+                    "count; refusing")
         if (int(a.get("repair_count") or 0)
                 == int(state.get("repair_count")
                        or 0) > 0
@@ -2802,6 +3108,20 @@ def _ensure_state(directory, derived_key, dir_fd,
                 "hmac-sha256":
             state["repair_count"] = a["repair_count"]
             state["repair_head"] = a.get("repair_head")
+            if _a_epoch == _s_epoch:
+                state["repair_chain_hashes"] = list(
+                    a.get("repair_chain_hashes") or [])
+                state["repair_chain_base"] = a.get(
+                    "repair_chain_base")
+                state["repair_chain_base_count"] = \
+                    int(a.get(
+                        "repair_chain_base_count")
+                        or 0)
+        if _a_epoch < _s_epoch:
+            # Pre-rotation anchor: its keys/hashes
+            # were archived into the epoch anchor;
+            # unioning them would re-poison capacity.
+            continue
         if a.get("anchor_auth") != "hmac-sha256":
             # Forged/unauthenticated anchor must not
             # poison tombstones (capacity brick) or
@@ -2832,12 +3152,13 @@ def _ensure_state(directory, derived_key, dir_fd,
                 state.setdefault(
                     "bloom_repair_tombstone_keys",
                     []).append(_k)
-        if len(state.get(
-                "bloom_repair_tombstones")
-                or []) > _REPAIR_CAP or len(
-                state.get(
-                    "bloom_repair_tombstone_keys")
-                or []) > _REPAIR_CAP:
+        if not _for_rotation and (
+                len(state.get(
+                    "bloom_repair_tombstones")
+                    or []) > _REPAIR_CAP or len(
+                    state.get(
+                        "bloom_repair_tombstone_keys")
+                    or []) > _REPAIR_CAP):
             raise PublishRefused(
                 "publish journal repair receipt "
                 "capacity exhausted (320) on anchor "
@@ -2845,7 +3166,8 @@ def _ensure_state(directory, derived_key, dir_fd,
                 "tombstones -- operator rotation "
                 "owed")
     if state.get("_legacy_schema") not in (
-            None, _STATE_V6_SCHEMA) and \
+            None, _STATE_V7_SCHEMA,
+            _STATE_V6_SCHEMA) and \
             state.get("seq", 0) > 0:
         # pre-/6 -> current: placement never
         # retroactive. /6 stamp/receipts were MAC'd
@@ -2854,6 +3176,17 @@ def _ensure_state(directory, derived_key, dir_fd,
         state["ancestor_placement_loc_hash"] = None
         state["ancestor_placement_weakened_at_seq"] = \
             state.get("seq", 0)
+    if state.get("_epoch_adopted"):
+        mode += "+repair_epoch_adopted_override" \
+            "_migration_unverified"
+        state["witness_migration_at_seq"] = max(
+            state.get("witness_migration_at_seq")
+            or 0, state.get("seq", 0))
+    if state.get("_epoch_adopted_unverified"):
+        mode += "+repair_epoch_unverified_adopted"
+    if state.get("_epoch_anchor_behind_unverified"):
+        mode += "+repair_epoch_anchor_behind" \
+            "_unverified_named"
     state["anchor_mode"] = mode
     if "state-transplant-override" in \
             state.get("state_auth", ""):
@@ -2876,7 +3209,8 @@ def _ensure_state(directory, derived_key, dir_fd,
 def bloom_probable_repair_token(
         derived_key, dir_id, digest, journal_seq,
         state_seq, state_head, repair_head=None,
-        repair_count=0):
+        repair_count=0, repair_epoch=0,
+        repair_epoch_anchor=None):
     """Operator repair token: HMAC under journal key
     over dir/txid/journal-seq/state-seq/head. Bare
     txid hash never repairs; token for another
@@ -2885,13 +3219,15 @@ def bloom_probable_repair_token(
     if derived_key is None:
         return None
     msg = b"\x00".join((
-        b"bloom-probable-repair-v2",
+        b"bloom-probable-repair-v3",
         str(dir_id).encode(), digest.encode(),
         str(journal_seq or 0).encode(),
         str(state_seq or 0).encode(),
         str(state_head or "").encode(),
         str(repair_head or "").encode(),
-        str(repair_count or 0).encode()))
+        str(repair_count or 0).encode(),
+        str(repair_epoch or 0).encode(),
+        str(repair_epoch_anchor or "").encode()))
     return hmac.new(derived_key, msg,
                     hashlib.sha256).hexdigest()
 
@@ -2916,7 +3252,9 @@ def _bloom_probable_repair_ok(digest, derived_key,
         digest, journal_seq, state.get("seq", 0),
         state.get("head"),
         state.get("repair_head"),
-        state.get("repair_count") or 0)
+        state.get("repair_count") or 0,
+        int(state.get("repair_epoch") or 0),
+        state.get("repair_epoch_anchor"))
     return want is not None and \
         hmac.compare_digest(env, want)
 
@@ -4020,7 +4358,7 @@ def _mount_info(path):
                     "\\134", "\\")
                 if target == mnt or target.startswith(
                         mnt.rstrip("/") + "/"):
-                    if best is None or len(mnt) > len(
+                    if best is None or len(mnt) >= len(
                             best[2]):
                         best = (parts[sep + 1],
                                 parts[sep + 2], mnt,
@@ -4111,20 +4449,114 @@ def _block_parent_ids(major_minor):
             if not sub:
                 return None
             ids |= sub
-        slaves = real / "slaves"
-        if slaves.is_dir():
+        _dirs = [real]
+        if (real / "partition").exists():
+            _dirs.append(real.parent)
+        for _d in _dirs:
+          slaves = _d / "slaves"
+          if slaves.is_dir():
             for slave in slaves.iterdir():
                 sdev = (slave.resolve() / "dev") \
                     .read_text(encoding="ascii").strip()
                 if not re.fullmatch(
                         r"[0-9]+:[0-9]+", sdev):
                     return None
-                ids.add(sdev)
-                sub = _block_parent_ids(sdev)
-                if sub:
-                    ids |= sub
+                if sdev not in ids:
+                    ids.add(sdev)
+                    sub = _block_parent_ids(sdev)
+                    if sub:
+                        ids |= sub
         return ids or None
     except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _disk_serial_hash(parents):
+    """Hash of parent disk serial/WWN from sysfs, or
+    None when unavailable (named weaker attestation).
+    Fake sysfs can lie -- binding label to the read
+    serial catches label reuse across disks, it is
+    not restore-domain proof."""
+    try:
+        vals = []
+        for mm in sorted(parents or []):
+            real = (Path("/sys/dev/block") / mm).resolve()
+            found = None
+            for cand in (real / "device" / "serial",
+                         real / "device" / "wwn",
+                         real / "wwid"):
+                try:
+                    v = cand.read_text(
+                        encoding="ascii").strip()
+                except OSError:
+                    continue
+                if v:
+                    found = v
+                    break
+            if found is None:
+                return None
+            vals.append(found)
+        if not vals:
+            return None
+        return _sha(json.dumps(
+            vals, separators=(",", ":")).encode())
+    except (OSError, ValueError):
+        return None
+
+
+def _source_block_parents(mount):
+    """Parents via mount source device (btrfs/zfs
+    anonymous st_dev): source /dev/... rdev ->
+    sysfs parents. Btrfs multi-device: union all
+    member devices from /sys/fs/btrfs; membership
+    unverifiable -> None (disclosure). ZFS dataset
+    source is not a device -> None (vdevs
+    unverified, named by caller)."""
+    try:
+        fstype, source = mount[0], mount[1]
+        if not source.startswith("/dev/"):
+            return None
+        info = os.stat(source)
+        if not _stat.S_ISBLK(info.st_mode):
+            return None
+        mm = f"{os.major(info.st_rdev)}:" \
+            f"{os.minor(info.st_rdev)}"
+        parents = _block_parent_ids(mm)
+        if not parents:
+            return None
+        if fstype == "btrfs":
+            base = Path("/sys/fs/btrfs")
+            members = None
+            if base.is_dir():
+                for uuid_dir in base.iterdir():
+                    devs = uuid_dir / "devices"
+                    if not devs.is_dir():
+                        continue
+                    mms = []
+                    for d in devs.iterdir():
+                        try:
+                            mms.append((d / "dev")
+                                       .read_text(
+                                           encoding="ascii")
+                                       .strip())
+                        except OSError:
+                            mms = None
+                            break
+                    if mms and mm in mms:
+                        if members is not None and \
+                                sorted(members) != \
+                                sorted(mms):
+                            return None
+                        members = mms
+            if members is None:
+                return None
+            for m in members:
+                sub = _block_parent_ids(m)
+                if not sub:
+                    return None
+                parents |= sub
+        return parents
+    except (OSError, ValueError):
         return None
 
 
@@ -4155,8 +4587,20 @@ def _placement_geometry(directory, cand):
         "GS_PUBLISH_JOURNAL_PLACEMENT_DOMAIN_PUBLISH")
     _att_cand = os.environ.get(
         "GS_PUBLISH_JOURNAL_PLACEMENT_DOMAIN_ANCHOR")
-    _pub_parents = _block_parent_ids(pm[4])
-    _cand_parents = _block_parent_ids(cm[4])
+    if "zfs" in (pm[0], cm[0]):
+        return False, loc if False else _sha(
+            json.dumps([str(real), cm[0], cm[1]],
+                       separators=(",", ":"))
+            .encode()), \
+            "zfs_vdev_unverified_named_disclosure"
+    _pub_parents = _source_block_parents(pm) \
+        if pm[0] == "btrfs" else \
+        _block_parent_ids(pm[4])
+    _cand_parents = _source_block_parents(cm) \
+        if cm[0] == "btrfs" else \
+        _block_parent_ids(cm[4])
+    _pub_serial = _disk_serial_hash(_pub_parents)
+    _cand_serial = _disk_serial_hash(_cand_parents)
     _pub_magic = _statfs_magic(pub)
     _cand_magic = _statfs_magic(probe)
     loc = _sha(json.dumps(
@@ -4164,7 +4608,8 @@ def _placement_geometry(directory, cand):
          cm[5], _att_pub, _att_cand,
          sorted(_pub_parents or []),
          sorted(_cand_parents or []),
-         _pub_magic, _cand_magic],
+         _pub_magic, _cand_magic,
+         _pub_serial, _cand_serial],
         separators=(",", ":")).encode())
     if common != os.sep:
         return False, loc, "not_root_separated"
@@ -4190,13 +4635,29 @@ def _placement_geometry(directory, cand):
                 int(mnr) == os.minor(d)
         except (ValueError, AttributeError):
             return False
-    if not _mm_ok(cm[4], dev) or \
-            not _mm_ok(pm[4], pub_dev):
+    def _anon_ok(mount, parents):
+        # btrfs/zfs anonymous st_dev (major 0):
+        # mountinfo mm cannot match st_dev; parents
+        # must instead verify via source device.
+        # Parents None falls through to the named
+        # btrfs/zfs unverified disclosure below.
+        return mount[0] in ("btrfs", "zfs") \
+            and mount[4].startswith("0:")
+    if not (_mm_ok(cm[4], dev)
+            or _anon_ok(cm, _cand_parents)) or \
+            not (_mm_ok(pm[4], pub_dev)
+                 or _anon_ok(pm, _pub_parents)):
         return False, loc, "mountinfo_st_dev_mismatch"
     if cm[5] != "/" or pm[5] != "/":
         return False, loc, "bind_mount_root_offset"
     if _pub_parents is None or \
             _cand_parents is None:
+        if "zfs" in (pm[0], cm[0]):
+            return False, loc, \
+                "zfs_vdev_unverified_named_disclosure"
+        if "btrfs" in (pm[0], cm[0]):
+            return False, loc, \
+                "btrfs_member_devices_unverified_named_disclosure"
         return False, loc, \
             "block_parent_unverified_named_disclosure"
     if _pub_parents & _cand_parents:
@@ -4213,8 +4674,126 @@ def _placement_geometry(directory, cand):
             _att_pub.casefold() == _att_cand.casefold():
         return False, loc, \
             "domain_attestation_missing_or_same_named_not_proof"
+    if _pub_serial is not None and \
+            _pub_serial == _cand_serial:
+        return False, loc, \
+            "same_disk_serial_named_disclosure"
+    if (_pub_serial is None) != \
+            (_cand_serial is None):
+        return False, loc, \
+            "serial_partial_exposure_named_disclosure"
+    for _att, _serial, _peer in (
+            (_att_pub, _pub_serial, _cand_serial),
+            (_att_cand, _cand_serial, _pub_serial)):
+        if _serial is not None and \
+                _serial[:12] not in _att.casefold():
+            return False, loc, \
+                "attestation_label_not_serial_bound_named_not_proof"
+        if _peer is not None and \
+                _peer[:12] in _att.casefold():
+            return False, loc, \
+                "attestation_label_contains_peer_serial_named_not_proof"
     return True, loc, \
         "different_mount_source_attested_domain_not_restore_domain_proof"
+
+
+def _valid_repair_epoch(doc):
+    """state/8 + anchor/6 epoch/chain field junk."""
+    epoch = doc.get("repair_epoch")
+    anchor = doc.get("repair_epoch_anchor")
+    base = doc.get("repair_chain_base")
+    base_count = doc.get("repair_chain_base_count")
+    hashes = doc.get("repair_chain_hashes")
+    count = doc.get("repair_count")
+    return type(epoch) is int \
+        and not isinstance(epoch, bool) \
+        and epoch >= 0 \
+        and ((epoch == 0 and anchor is None) or
+             (epoch > 0 and type(anchor) is str
+              and _SHA_RE.fullmatch(anchor))) \
+        and type(base) is str \
+        and bool(_SHA_RE.fullmatch(base)) \
+        and type(base_count) is int \
+        and not isinstance(base_count, bool) \
+        and type(count) is int \
+        and not isinstance(count, bool) \
+        and 0 <= base_count <= count \
+        and _valid_hash_list(hashes, _REPAIR_CAP) \
+        and len(hashes) == count - base_count \
+        and type(doc.get(
+            "repair_legacy_base_seen")) is bool \
+        and type(doc.get(
+            "pre7_pruned_keys_seen")) is bool
+
+
+def _repair_head_next2(prev_head, receipt_hash,
+                       epoch, count):
+    return _sha(json.dumps(
+        ["repair-chain/2", prev_head, receipt_hash,
+         epoch, count], separators=(",", ":")).encode())
+
+
+def _repair_chain_recomputes(doc):
+    head = doc.get("repair_chain_base")
+    base_count = int(
+        doc.get("repair_chain_base_count") or 0)
+    for i, h in enumerate(
+            doc.get("repair_chain_hashes") or []):
+        head = _repair_head_next2(
+            head, h,
+            int(doc.get("repair_epoch") or 0),
+            base_count + i + 1)
+    return head == doc.get("repair_head")
+
+
+def _chain_head_at(base, hashes, epoch,
+                   base_count, count):
+    """Head after (count-base_count) hashes, or None
+    when count is outside the comparable range."""
+    if count < base_count or \
+            count - base_count > len(hashes or []):
+        return None
+    head = base
+    for i in range(count - base_count):
+        head = _repair_head_next2(
+            head, hashes[i], epoch,
+            base_count + i + 1)
+    return head
+
+
+def _repair_keys_hash(state):
+    return _sha(json.dumps(
+        [sorted(state.get(
+            "bloom_repair_tombstone_keys") or []),
+         list(state.get("repair_chain_hashes")
+              or []),
+         sorted(state.get(
+             "bloom_repair_tombstones") or [])],
+        separators=(",", ":")).encode())
+
+
+def repair_epoch_rotate_token(
+        derived_key, dir_id, epoch, repair_head,
+        repair_count, keys_hash, seq=0, head=None,
+        epoch_anchor=None):
+    """Operator rotation token: HMAC over dir/epoch/
+    head/count/keys-hash. Bare env 1 never rotates;
+    no key never rotates (unauthenticated rollover
+    would launder tombstone erasure)."""
+    if derived_key is None:
+        return None
+    msg = b"\x00".join((
+        b"repair-epoch-rotate-v1",
+        str(dir_id).encode(),
+        str(epoch or 0).encode(),
+        str(repair_head or "").encode(),
+        str(repair_count or 0).encode(),
+        str(keys_hash or "").encode(),
+        str(seq or 0).encode(),
+        str(head or "").encode(),
+        str(epoch_anchor or "").encode()))
+    return hmac.new(derived_key, msg,
+                    hashlib.sha256).hexdigest()
 
 
 def _valid_repair_receipts(val, seq):
@@ -4325,16 +4904,20 @@ def _append_repair_receipt(state, receipt):
         # load (duplicate receipts are junk); the
         # repair is already receipted, noop.
         return
-    if int(state.get("repair_count") or 0) >= \
-            _REPAIR_CAP or (
+    _epoch_local = int(
+        state.get("repair_count") or 0) - int(
+        state.get("repair_chain_base_count") or 0)
+    if _epoch_local >= _REPAIR_CAP or (
             _new_key not in _keys
             and len(_keys) >= _REPAIR_CAP):
         raise PublishRefused(
             "publish journal repair receipt capacity "
-            "exhausted (320); refusing rather than "
-            "silently dropping tombstones -- "
-            "operator rotation of the publish "
-            "directory owed")
+            "exhausted (320 this epoch); refusing "
+            "rather than silently dropping "
+            "tombstones -- operator repair epoch "
+            "rotation owed (HMAC token via "
+            "GS_PUBLISH_JOURNAL_REPAIR_ROTATE, "
+            "rotate_repair_epoch)")
     if _new_key not in _keys:
         _keys.append(_new_key)
     state["bloom_repair_tombstone_keys"] = _keys
@@ -4348,11 +4931,24 @@ def _append_repair_receipt(state, receipt):
     state["bloom_repair_receipts"] = receipts
     state["bloom_repair_tombstones"] = _cap_refuse(
         tomb, _REPAIR_CAP)
-    state["repair_head"] = _repair_head_next(
-        state.get("repair_head")
-        or _genesis_head(state["dir_id"]), receipt)
+    _rh = _repair_receipt_hash(receipt)
+    _hashes = list(
+        state.get("repair_chain_hashes") or [])
+    if "repair_chain_base" not in state:
+        state["repair_chain_base"] = \
+            state.get("repair_head") or \
+            _genesis_head(state["dir_id"])
+        state["repair_chain_base_count"] = int(
+            state.get("repair_count") or 0)
+    _hashes.append(_rh)
+    state["repair_chain_hashes"] = _hashes
     state["repair_count"] = int(
         state.get("repair_count") or 0) + 1
+    state["repair_head"] = _repair_head_next2(
+        state.get("repair_head")
+        or _genesis_head(state["dir_id"]), _rh,
+        int(state.get("repair_epoch") or 0),
+        state["repair_count"])
 
 
 def _ancestor_placement(directory, scope,
@@ -4490,6 +5086,57 @@ def _status_doc(mode, alarms, blocked, st,
                else None),
            "repair_count": int(
                (st or {}).get("repair_count") or 0),
+           "repair_epoch": int(
+               (st or {}).get("repair_epoch") or 0),
+           "repair_chain": (
+               "legacy_base_unverified_named"
+               if (st or {}).get(
+                   "_repair_chain_legacy_base")
+               or (st or {}).get(
+                   "repair_legacy_base_seen")
+               or (int((st or {}).get(
+                       "repair_epoch") or 0) == 0
+                   and int((st or {}).get(
+                       "repair_chain_base_count")
+                       or 0) > 0)
+               else "recomputed_current_epoch"
+               if (st or {}).get(
+                   "repair_chain_hashes")
+               else "genesis_or_epoch_base"),
+           "repair_head": (st or {}).get(
+               "repair_head"),
+           "repair_epoch_anchor": (st or {}).get(
+               "repair_epoch_anchor"),
+           "repair_chain_digest": _sha(json.dumps(
+               [(st or {}).get("repair_chain_base"),
+                int((st or {}).get(
+                    "repair_chain_base_count") or 0),
+                list((st or {}).get(
+                    "repair_chain_hashes") or [])],
+               separators=(",", ":")).encode())
+               if st else None,
+           "repair_keys_hash": _repair_keys_hash(st)
+               if st and st.get("dir_id") else None,
+           "repair_capacity_remaining": max(0, min(
+               _REPAIR_CAP - (
+                   int((st or {}).get(
+                       "repair_count") or 0)
+                   - int((st or {}).get(
+                       "repair_chain_base_count")
+                       or 0)),
+               _REPAIR_CAP - len((st or {}).get(
+                   "bloom_repair_tombstone_keys")
+                   or []),
+               _REPAIR_CAP - len((st or {}).get(
+                   "bloom_repair_tombstones")
+                   or []))),
+           "pre7_pruned_tombstone_keys": (
+               "underivable_named"
+               if (st or {}).get(
+                   "_pre7_pruned_keys_underivable")
+               or (st or {}).get(
+                   "pre7_pruned_keys_seen")
+               else "none_or_searchable"),
            "bloom_repair_receipts": len(
                (st or {}).get(
                    "bloom_repair_receipts") or []),
@@ -4509,6 +5156,12 @@ def _status_doc(mode, alarms, blocked, st,
             "ancestor_placement_at_seq",
             "ancestor_placement_weakened_at_seq",
             "repair_count", "bloom_repair_receipts",
+            "repair_epoch", "repair_chain",
+            "repair_head", "repair_epoch_anchor",
+            "repair_chain_digest",
+            "repair_keys_hash",
+            "repair_capacity_remaining",
+            "pre7_pruned_tombstone_keys",
             "pruned_bloom_fp_estimate")},
         sort_keys=True, separators=(",", ":"),
         allow_nan=False).encode("utf-8"))
@@ -4583,6 +5236,91 @@ def anchor_status(directory, key=None,
         return _status_doc(
             None, ["anchor_unreadable"],
             f"anchor status unreadable: {exc}", None)
+    # Epoch/chain status must match publish: readers
+    # never earn on a state publish would refuse.
+    _epoch_blocked = None
+    if st is not None:
+        _s_epoch = int(st.get("repair_epoch") or 0)
+        for _w, _a in anchors:
+            if _a is None or _a.get("dir_id") != \
+                    st.get("dir_id"):
+                continue
+            _a_epoch = int(
+                _a.get("repair_epoch") or 0)
+            if _a_epoch > _s_epoch:
+                _epoch_blocked = (
+                    "publish journal repair epoch "
+                    "rollback/unverified: anchor "
+                    f"epoch {_a_epoch} ahead of "
+                    f"state epoch {_s_epoch}; "
+                    "recovery/rotation owed")
+                break
+            if _a.get("anchor_auth") == \
+                    "hmac-sha256" and \
+                    _a_epoch == _s_epoch:
+                if _s_epoch > 0 and _a.get(
+                        "repair_epoch_anchor") != \
+                        st.get("repair_epoch_anchor"):
+                    _epoch_blocked = (
+                        "publish journal repair "
+                        "epoch fork in status; "
+                        "refusing")
+                    break
+                _a_count = int(
+                    _a.get("repair_count") or 0)
+                _s_count = int(
+                    st.get("repair_count") or 0)
+                if _a_count >= _s_count:
+                    _anc = _chain_head_at(
+                        _a.get("repair_chain_base"),
+                        _a.get("repair_chain_hashes"),
+                        _a_epoch,
+                        int(_a.get(
+                            "repair_chain_base_count")
+                            or 0), _s_count)
+                    _want = st.get("repair_head")
+                else:
+                    _anc = _chain_head_at(
+                        st.get("repair_chain_base"),
+                        st.get("repair_chain_hashes"),
+                        _s_epoch,
+                        int(st.get(
+                            "repair_chain_base_count")
+                            or 0), _a_count)
+                    _want = _a.get("repair_head")
+                if _anc is not None and \
+                        _anc != _want:
+                    _epoch_blocked = (
+                        "publish journal repair "
+                        "chain fork in status; "
+                        "refusing")
+                    break
+                # Union-adjusted capacity/keys-hash:
+                # status must not promise room the
+                # anchor union would brick.
+                _keys = set(st.get(
+                    "bloom_repair_tombstone_keys")
+                    or []) | set(_a.get(
+                        "bloom_repair_tombstone_keys")
+                        or [])
+                st["bloom_repair_tombstone_keys"] = \
+                    sorted(_keys)
+                _tomb = set(st.get(
+                    "bloom_repair_tombstones")
+                    or []) | set(_a.get(
+                        "bloom_repair_receipt_hashes")
+                        or [])
+                st["bloom_repair_tombstones"] = \
+                    sorted(_tomb)
+    if _epoch_blocked is not None:
+        return _status_doc(
+            mode, anchor_alarms(mode) + [
+                "repair_epoch_blocked"],
+            _epoch_blocked, st, seq_default=0,
+            scope=_restore_scope(mode),
+            placement=_ancestor_placement(
+                directory, _restore_scope(mode),
+                anchor_path, st, anchors=anchors))
     _scope = _restore_scope(mode)
     if _scope in ("operator_configured_external",
                   "operator_configured_external_"
@@ -5837,6 +6575,92 @@ def _statx_btime_ns(dir_fd, name):
         return None
 
 
+def _statx_fd_identity(fd):
+    """One statx(2) on the open fd (AT_EMPTY_PATH):
+    every identity field from a single kernel call,
+    no stat+statx splice where a swap between the
+    two calls mixes two files' fields. None when
+    statx unavailable (caller falls back named)."""
+    try:
+        import ctypes
+        class _Ts(ctypes.Structure):
+            _fields_ = [("sec", ctypes.c_int64),
+                        ("nsec", ctypes.c_uint32),
+                        ("res", ctypes.c_int32)]
+        class _Statx(ctypes.Structure):
+            _fields_ = [
+                ("mask", ctypes.c_uint32),
+                ("blksize", ctypes.c_uint32),
+                ("attributes", ctypes.c_uint64),
+                ("nlink", ctypes.c_uint32),
+                ("uid", ctypes.c_uint32),
+                ("gid", ctypes.c_uint32),
+                ("mode", ctypes.c_uint16),
+                ("spare0", ctypes.c_uint16),
+                ("ino", ctypes.c_uint64),
+                ("size", ctypes.c_uint64),
+                ("blocks", ctypes.c_uint64),
+                ("attr_mask", ctypes.c_uint64),
+                ("atime", _Ts), ("btime", _Ts),
+                ("ctime", _Ts), ("mtime", _Ts),
+                ("rdev_major", ctypes.c_uint32),
+                ("rdev_minor", ctypes.c_uint32),
+                ("dev_major", ctypes.c_uint32),
+                ("dev_minor", ctypes.c_uint32),
+                ("mnt_id", ctypes.c_uint64),
+                ("dio_mem", ctypes.c_uint32),
+                ("dio_off", ctypes.c_uint32),
+                ("spare", ctypes.c_uint64 * 12)]
+        libc = ctypes.CDLL(None, use_errno=True)
+        buf = _Statx()
+        # AT_EMPTY_PATH=0x1000, mask all basic+btime
+        rc = libc.statx(fd, b"", 0x1000, 0xFFF,
+                        ctypes.byref(buf))
+        if rc != 0 or buf.mask & 0x7FF != 0x7FF:
+            # Partial mask: zero fields could collide
+            # across swaps; named fallback instead.
+            return None
+        def _ns(ts, bit):
+            if not buf.mask & bit:
+                return None
+            v = ts.sec * 10**9 + ts.nsec
+            return v or None
+        return ("statx-fd", buf.dev_major,
+                buf.dev_minor, buf.ino, buf.size,
+                _ns(buf.mtime, 0x40),
+                _ns(buf.ctime, 0x80), buf.mode,
+                buf.uid, buf.gid, buf.nlink,
+                buf.blocks, buf.rdev_major,
+                buf.rdev_minor,
+                _ns(buf.btime, 0x800), buf.mnt_id,
+                buf.attributes)
+    except Exception:  # noqa: BLE001 - fallback named
+        return None
+
+
+def _identity_at(dir_fd, name):
+    """Identity via open fd + single statx; fallback
+    stat+statx splice named by tuple form. Raises
+    OSError/PublishRefused like reader_read."""
+    try:
+        fd = os.open(name, os.O_RDONLY
+                     | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0),
+                     dir_fd=dir_fd)
+    except OSError as exc:
+        # Sentinel never equals a pinned identity:
+        # verify/final refuse by drift, not crash.
+        return ("identity-unreadable", str(exc))
+    try:
+        ident = _statx_fd_identity(fd)
+        if ident is not None:
+            return ident
+        return ("stat-splice-fallback",) + \
+            _identity_of(os.fstat(fd), dir_fd, name)
+    finally:
+        os.close(fd)
+
+
 def _identity_of(info, dir_fd, name):
     return (info.st_dev, info.st_ino, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns,
@@ -5892,8 +6716,9 @@ def reader_read(held, name):
             chunks.append(chunk)
         after = os.fstat(fd)
         named = _stat_at(held._dir_fd, name)
-        identity = _identity_of(
-            before, held._dir_fd, name)
+        identity = _statx_fd_identity(fd) or (
+            ("stat-splice-fallback",) + _identity_of(
+                before, held._dir_fd, name))
         if (before.st_dev, before.st_ino,
                 before.st_size, before.st_mtime_ns,
                 before.st_ctime_ns) != (
@@ -5944,8 +6769,13 @@ def reader_read(held, name):
                 "on re-read under same lock; "
                 "refusing")
         _hashes.setdefault(name, _digest)
-        _sx = identity[-1]
-        if _sx is None or _sx[0] is None:
+        if identity[0] == "statx-fd":
+            _btime_missing = identity[14] is None
+        else:
+            _sx = identity[-1]
+            _btime_missing = _sx is None or \
+                _sx[0] is None
+        if _btime_missing:
             _al = list(getattr(held, "alarms", []))
             if "reader_identity_btime_unavailable" \
                     not in _al:
@@ -6132,6 +6962,12 @@ def reader_status_recheck(held, status, directory):
             "ancestor_placement_at_seq",
             "ancestor_placement_weakened_at_seq",
             "repair_count", "bloom_repair_receipts",
+            "repair_epoch", "repair_chain",
+            "repair_head", "repair_epoch_anchor",
+            "repair_chain_digest",
+            "repair_keys_hash",
+            "repair_capacity_remaining",
+            "pre7_pruned_tombstone_keys",
             "pruned_bloom_fp_estimate",
             "status_generation")
     if any(again.get(k) != status.get(k)
@@ -6198,8 +7034,7 @@ def reader_verify_unchanged(held, pairs):
         except OSError as exc:
             return (f"reader sandwich re-read refused "
                     f"{name}: {exc}")
-        if _identity_of(_now, held._dir_fd,
-                        name) != _ids[name]:
+        if _identity_at(held._dir_fd, name) != _ids[name]:
             return (f"reader sandwich {name} identity "
                     "drift during validation (byte-"
                     "identical restore via rewrite/"
@@ -6247,8 +7082,7 @@ def reader_final_recheck(held, status=None,
         except OSError as exc:
             return (f"reader final recheck {name} "
                     f"vanished: {exc}; refusing")
-        if _identity_of(_now, held._dir_fd,
-                        name) != identity:
+        if _identity_at(held._dir_fd, name) != identity:
             return (f"reader final recheck {name} "
                     "identity drift after verify "
                     "(swap-after-verify); refusing")
@@ -6284,8 +7118,7 @@ def reader_final_recheck(held, status=None,
             return (f"reader final recheck {name} "
                     f"vanished on second pass: {exc}; "
                     "refusing")
-        if _identity_of(_now, held._dir_fd,
-                        name) != identity:
+        if _identity_at(held._dir_fd, name) != identity:
             return (f"reader final recheck {name} "
                     "identity drift on second pass "
                     "(swap during final recheck); "
@@ -6308,8 +7141,7 @@ def reader_final_recheck(held, status=None,
                 return (f"reader final recheck "
                         f"{name} vanished on third "
                         f"pass: {exc}; refusing")
-            if _identity_of(_now, held._dir_fd,
-                            name) != identity:
+            if _identity_at(held._dir_fd, name) != identity:
                 return (f"reader final recheck "
                         f"{name} identity drift on "
                         "third pass (swap during "
@@ -6336,8 +7168,7 @@ def reader_final_recheck(held, status=None,
                 return (f"reader final recheck "
                         f"{name} vanished on fourth "
                         f"pass: {exc}; refusing")
-            if _identity_of(_now, held._dir_fd,
-                            name) != identity:
+            if _identity_at(held._dir_fd, name) != identity:
                 return (f"reader final recheck "
                         f"{name} identity drift on "
                         "fourth pass (swap during "
@@ -6925,6 +7756,107 @@ def _recover_locked(directory: Path, key=None,
             "anchor_mode": anchor_mode,
             "anchor_seq": _cseq,
             "anchor_head": _chead}
+
+
+def rotate_repair_epoch(directory, key=None,
+                        anchor_path=None,
+                        allow_unauthenticated=None,
+                        allow_unbound=None):
+    """Operator repair-epoch rotation: archive the
+    current epoch's searchable keys/hashes/tombstones
+    into the epoch anchor hash and start a fresh
+    epoch (capacity is per-epoch). Requires journal
+    key + env GS_PUBLISH_JOURNAL_REPAIR_ROTATE =
+    repair_epoch_rotate_token(...) bound to current
+    epoch/head/count/keys-hash; bare 1 / junk / no
+    key refuses fail-closed. Journal present refuses
+    (recovery first). Returns epoch summary."""
+    directory = _check_dir(directory)
+    derived, _src = _journal_key(key)
+    env = os.environ.get(
+        "GS_PUBLISH_JOURNAL_REPAIR_ROTATE")
+    if env is None or not _SHA_RE.fullmatch(env or ""):
+        raise PublishRefused(
+            "GS_PUBLISH_JOURNAL_REPAIR_ROTATE junk/"
+            "absent (HMAC rotation token hex only; "
+            "bare 1 never rotates); refusing")
+    if derived is None:
+        raise PublishRefused(
+            "repair epoch rotation without journal "
+            "key refused: unauthenticated rollover "
+            "would launder tombstone erasure")
+    if os.path.lexists(_journal_path(directory)):
+        raise PublishRefused(
+            "publish journal present; recovery owed "
+            "before repair epoch rotation")
+    lock = _acquire_lock(directory)
+    try:
+        dir_fd = lock[0]
+        if _exists_at(dir_fd, JOURNAL_NAME):
+            raise PublishRefused(
+                "publish journal appeared under lock; "
+                "recovery owed before rotation")
+        state = _ensure_state(
+            directory, derived, dir_fd,
+            allow_unauthenticated,
+            allow_unbound=allow_unbound,
+            anchor_path=anchor_path,
+            _for_rotation=True)
+        want = repair_epoch_rotate_token(
+            derived, state["dir_id"],
+            int(state.get("repair_epoch") or 0),
+            state.get("repair_head"),
+            int(state.get("repair_count") or 0),
+            _repair_keys_hash(state),
+            int(state.get("seq") or 0),
+            state.get("head"),
+            state.get("repair_epoch_anchor"))
+        if want is None or not hmac.compare_digest(
+                env, want):
+            raise PublishRefused(
+                "repair epoch rotation token mismatch "
+                "(bound dir/epoch/head/count/keys); "
+                "refusing")
+        epoch_anchor = _sha(json.dumps(
+            [state.get("repair_epoch_anchor"),
+             int(state.get("repair_epoch") or 0),
+             _repair_keys_hash(state),
+             state.get("repair_head"),
+             int(state.get("repair_count") or 0),
+             bool(state.get(
+                 "repair_legacy_base_seen")),
+             bool(state.get(
+                 "pre7_pruned_keys_seen")),
+             _sha(env.encode())],
+            separators=(",", ":")).encode())
+        state["repair_epoch"] = int(
+            state.get("repair_epoch") or 0) + 1
+        state["repair_epoch_anchor"] = epoch_anchor
+        state["repair_chain_base"] = state.get(
+            "repair_head") or _genesis_head(
+            state["dir_id"])
+        state["repair_chain_base_count"] = int(
+            state.get("repair_count") or 0)
+        state["repair_chain_hashes"] = []
+        state["bloom_repair_receipts"] = []
+        state["bloom_repair_tombstones"] = []
+        state["bloom_repair_tombstone_keys"] = []
+        state.pop("_repair_chain_legacy_base", None)
+        state["repair_legacy_base_seen"] = False
+        state["pre7_pruned_keys_seen"] = False
+        _write_state(directory, state, derived,
+                     dir_fd)
+        _write_anchors(directory, state, derived,
+                       dir_fd, anchor_path)
+        return {"repair_epoch":
+                state["repair_epoch"],
+                "repair_epoch_anchor": epoch_anchor,
+                "repair_count": int(
+                    state.get("repair_count") or 0),
+                "repair_capacity_remaining":
+                _REPAIR_CAP}
+    finally:
+        _release_lock(lock)
 
 
 class _Txid(str):

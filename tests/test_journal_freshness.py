@@ -397,6 +397,19 @@ def test_state_downgrade_launder_replay_refused(tmp_path):
                  state["bloom_repair_tombstone_keys"],
              "repair_head": state["repair_head"],
              "repair_count": state["repair_count"],
+             "repair_epoch": state["repair_epoch"],
+             "repair_epoch_anchor":
+                 state["repair_epoch_anchor"],
+             "repair_chain_base":
+                 state["repair_chain_base"],
+             "repair_chain_base_count":
+                 state["repair_chain_base_count"],
+             "repair_chain_hashes":
+                 state["repair_chain_hashes"],
+             "repair_legacy_base_seen":
+                 state["repair_legacy_base_seen"],
+             "pre7_pruned_keys_seen":
+                 state["pre7_pruned_keys_seen"],
              "seen": []}
     path.write_text(json.dumps(state))
     (tmp_path / journal.JOURNAL_NAME).write_bytes(

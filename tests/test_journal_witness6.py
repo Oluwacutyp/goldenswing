@@ -32,8 +32,8 @@ def test_schema7_anchor5_attestation_named(tmp_path):
     journal.publish_files(d, [("a.json", b"v1")])
     st = json.loads((d / journal.STATE_NAME).read_text())
     an = json.loads((d / journal.ANCHOR_NAME).read_text())
-    assert st["schema"] == "publish-journal-state/7"
-    assert an["schema"] == "publish-journal-anchor/5"
+    assert st["schema"] == "publish-journal-state/8"
+    assert an["schema"] == "publish-journal-anchor/6"
     assert st["bloom_repair_tombstone_keys"] == []
     assert an["bloom_repair_tombstone_keys"] == []
     status = journal.anchor_status(d)
@@ -119,6 +119,9 @@ def _geometry(monkeypatch, parents, magic,
         lambda mm: parents.get(mm))
     monkeypatch.setattr(
         journal, "_statfs_magic", lambda p: magic)
+    monkeypatch.setattr(
+        journal, "_disk_serial_hash",
+        lambda parents: None)
     monkeypatch.setenv(
         "GS_PUBLISH_JOURNAL_PLACEMENT_DOMAIN_PUBLISH",
         labels[0])
@@ -204,6 +207,7 @@ def test_forged_anchor_keys_not_unioned(
         doc = json.loads(path.read_text())
         doc["bloom_repair_tombstone_keys"] = [forged]
         doc["repair_count"] = 99
+        doc["repair_chain_base_count"] = 99
         path.write_text(json.dumps(doc))
     journal.publish_files(d, [("a.json", b"v2")])
     st = json.loads((d / journal.STATE_NAME).read_text())
@@ -223,6 +227,13 @@ def test_legacy6_migration_preserves_stamp(tmp_path):
     st = json.loads((d / journal.STATE_NAME).read_text())
     st["schema"] = "publish-journal-state/6"
     st.pop("bloom_repair_tombstone_keys")
+    for _k in ("repair_epoch", "repair_epoch_anchor",
+               "repair_chain_base",
+               "repair_chain_base_count",
+               "repair_chain_hashes",
+               "repair_legacy_base_seen",
+               "pre7_pruned_keys_seen"):
+        st.pop(_k)
     st["ancestor_placement_at_seq"] = 1
     st["ancestor_placement_loc_hash"] = stamp_loc
     body = {k: v for k, v in st.items()
@@ -233,6 +244,13 @@ def test_legacy6_migration_preserves_stamp(tmp_path):
     an = json.loads((d / journal.ANCHOR_NAME).read_text())
     an["schema"] = "publish-journal-anchor/4"
     an.pop("bloom_repair_tombstone_keys")
+    for _k in ("repair_epoch", "repair_epoch_anchor",
+               "repair_chain_base",
+               "repair_chain_base_count",
+               "repair_chain_hashes",
+               "repair_legacy_base_seen",
+               "pre7_pruned_keys_seen"):
+        an.pop(_k)
     an["ancestor_placement_at_seq"] = 1
     an["ancestor_placement_loc_hash"] = stamp_loc
     body = {k: v for k, v in an.items()
@@ -245,7 +263,7 @@ def test_legacy6_migration_preserves_stamp(tmp_path):
     journal.publish_files(d, [("a.json", b"v2")])
     st2 = json.loads(
         (d / journal.STATE_NAME).read_text())
-    assert st2["schema"] == "publish-journal-state/7"
+    assert st2["schema"] == "publish-journal-state/8"
     assert st2["ancestor_placement_at_seq"] == 1
     assert st2["ancestor_placement_loc_hash"] == \
         stamp_loc

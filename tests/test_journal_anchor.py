@@ -50,7 +50,7 @@ def test_seq_head_anchor_advance(tmp_path):
     d = tmp_path / "pub"
     _pub(d, key=KEY)
     st, an = _state(d), _anchor(d)
-    assert st["schema"] == "publish-journal-state/7"
+    assert st["schema"] == "publish-journal-state/8"
     assert st["seq"] == an["seq"] == 1
     assert st["head"] == an["head"]
     assert an["dir_id"] == st["dir_id"]
