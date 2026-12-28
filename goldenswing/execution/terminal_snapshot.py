@@ -733,7 +733,9 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "nirvana_ready", "enlightened_live",
                       "awakened_ready", "celestial_live",
                       "divine_ready", "godmode_live",
-                      "omnipotent_ready", "omniscient_live"}
+                      "omnipotent_ready", "omniscient_live",
+                      "genesis_live", "phoenix_ready", "resurrection_complete", "rebirth_live", "utopia_ready", "paradise_live", "elysium_ready", "valhalla_live", "olympus_ready", "asgard_live", "heaven_ready", "eden_live", "arcadia_ready", "liberation_live", "salvation_ready", "redemption_live", "dawn_ready", "sunrise_live",
+                      "genesis_ready", "phoenix_live", "resurrection_live", "rebirth_ready", "utopia_live", "paradise_ready", "elysium_live", "valhalla_ready", "olympus_live", "asgard_ready", "heaven_live", "eden_ready", "arcadia_live", "liberation_ready", "salvation_live", "redemption_ready", "dawn_live", "sunrise_ready"}
 
 
 def _claimed_key(key) -> bool:
@@ -841,7 +843,8 @@ def _claimed_truthy(item) -> bool:
                       "nirvana live", "enlightened ready",
                       "awakened live", "celestial ready",
                       "divine live", "godmode ready",
-                      "omnipotent live", "omniscient ready"):
+                      "omnipotent live", "omniscient ready",
+                      "genesis live", "phoenix ready", "resurrection complete", "rebirth live", "utopia ready", "paradise live", "elysium ready", "valhalla live", "olympus ready", "asgard live", "heaven ready", "eden live", "arcadia ready", "liberation live", "salvation ready", "redemption live", "dawn ready", "sunrise live"):
             return True
         compact = item.strip().replace("\ufe0f", "").replace(" ", "")
         if compact and all(ch in "✓✔✅🟢🟩👍💚👌🆗💯🚀"
