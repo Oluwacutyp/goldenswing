@@ -16241,7 +16241,441 @@ def anchor_record_seq_check(pre, post, status,
                 _epoch_positive46())):
             _coh46(_tk46, _st46)
     _finalize45()
+
+    # Witness47: coherence covered one
+    # hundred eighteen relations only.
+    # Candidates assessed: fabricated-
+    # distinct hashes are undetectable
+    # beyond the distinctness matrix
+    # (repair head vs seen/entry txids
+    # was its last unnamed cell); count/
+    # alarm inflation bounds (seen cap,
+    # segment/receipt caps, capacity,
+    # alarm exactness) and name-hash
+    # None order under clock skew are
+    # already exact or producer-genuine
+    # in named shapes -- originated
+    # finer conjunctions built instead:
+    # current-witness log/checkpoint
+    # positivity, append migration stamp
+    # bound (legacy-log genesis wiring
+    # stamps 0, breaker),
+    # behind-witness log/checkpoint
+    # positivity, receipt behind/
+    # migration witness pairing, earned
+    # domain configured pairing, earned
+    # placement conjunction, post-
+    # migration scope conjunction and
+    # genesis witness conjunction. Name
+    # eight coherence trusts on every
+    # return. Raw status producer values
+    # are inputs; fallback never
+    # manufactures coherence from junk/
+    # absent; incoherent named; evil-eq
+    # never crashes. Junk knobs/blocked
+    # (incl. falsy) void all eight.
+    # Display only; gates/refusal order
+    # unchanged.
+    def _finalize47():
+        def _coh47(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int47(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        _seq47 = _raw("seq")
+        _wit47 = _raw("append_witness")
+        _rec47 = _raw("append_receipt")
+        def _current47():
+            _log = _raw(
+                "append_witness_log_entries")
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            _exact = _raw(
+                "append_witness_checkpoint_exact")
+            if not _has(
+                    "append_witness",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_"
+                    "exact") \
+                    or type(_wit47) is not str \
+                    or _wit47 not in _APPEND_VALUES \
+                    or not (_log is None
+                            or _int47(_log)) \
+                    or not _int47(_ck) \
+                    or type(_exact) is not bool:
+                return None
+            if not _wit47.startswith(
+                    "configured_current"):
+                return True
+            # Current rides a read log with a
+            # retained checkpoint inside it;
+            # exact exactly at full cover.
+            # (Repair-head vs seen/entry txid
+            # equality is crafted-legacy
+            # accepted, breaker, so that
+            # distinctness cell stays named
+            # residual, not a trust.)
+            return bool(
+                _int47(_log, 1)
+                and 1 <= _ck <= _log
+                and _exact == (_ck == _log))
+        def _mig_stamp47():
+            _stamp = _raw(
+                "append_witness_migration_at_seq")
+            if not _has(
+                    "seq",
+                    "append_witness_migration_"
+                    "at_seq") \
+                    or not _int47(_seq47) \
+                    or not (_stamp is None
+                            or _int47(_stamp)):
+                return None
+            # Migration stamp bound: legacy-
+            # log genesis wiring stamps 0
+            # (breaker), retained after
+            # publish; never future.
+            return bool(
+                _stamp is None
+                or _stamp <= _seq47)
+        def _behind47():
+            _log = _raw(
+                "append_witness_log_entries")
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            if not _has(
+                    "append_witness",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_"
+                    "entries") \
+                    or type(_wit47) is not str \
+                    or _wit47 not in _APPEND_VALUES \
+                    or not (_log is None
+                            or _int47(_log)) \
+                    or not _int47(_ck):
+                return None
+            if _wit47 != \
+                    "configured_behind_heal_owed":
+                return True
+            # Behind rides a read log with a
+            # retained checkpoint inside it.
+            return bool(
+                _int47(_log, 1)
+                and 1 <= _ck <= _log)
+        def _receipt_pair47():
+            if not _has(
+                    "append_witness",
+                    "append_receipt") \
+                    or type(_wit47) is not str \
+                    or _wit47 not in _APPEND_VALUES \
+                    or type(_rec47) is not str \
+                    or _rec47 not in _RECEIPT_VALUES:
+                return None
+            if _rec47 not in (
+                    "configured_behind_heal_owed",
+                    "configured_migration_"
+                    "unverified"):
+                return True
+            # Behind/migration receipt forces
+            # the witness behind/migration/
+            # genesis, never current or
+            # unconfigured (receipt check
+            # runs only inside a configured
+            # witness on present state).
+            return _wit47 in (
+                "configured_genesis_unverified",
+                "configured_migration_"
+                "unverified",
+                "configured_behind_heal_owed")
+        def _earned_domain47():
+            _wdom = _raw("append_witness_domain")
+            _rdom = _raw("append_receipt_domain")
+            if not _has(
+                    "append_witness",
+                    "append_receipt",
+                    "append_witness_domain",
+                    "append_receipt_domain") \
+                    or type(_wit47) is not str \
+                    or _wit47 not in _APPEND_VALUES \
+                    or type(_rec47) is not str \
+                    or _rec47 not in _RECEIPT_VALUES \
+                    or not _domain_ok(_wdom) \
+                    or not _domain_ok(_rdom):
+                return None
+            try:
+                # Earned geometry is read only
+                # for a configured witness
+                # (state-present genesis on
+                # earned geometry included,
+                # breaker) and a configured
+                # receipt; unconfigured/owed
+                # domains are never earned.
+                return bool(
+                    (not _wdom.startswith(
+                        "earned_separate_mount_"
+                        "domain")
+                     or _wit47 in (
+                         "configured_genesis_"
+                         "unverified",
+                         "configured_migration_"
+                         "unverified",
+                         "configured_behind_"
+                         "heal_owed",
+                         "configured_current_keyed",
+                         "configured_current_keyed_"
+                         "shared_writable_named",
+                         "configured_current_"
+                         "unauthenticated_named"))
+                    and (not _rdom.startswith(
+                        "earned_separate_mount_"
+                        "domain")
+                        or _rec47 not in (
+                            "unconfigured_named_"
+                            "owed",
+                            "configured_blocked")))
+            except Exception:
+                return False
+        def _earned_place47():
+            _place = _raw(
+                "restore_ancestor_placement")
+            _scope = _raw("restore_scope")
+            _att = _raw(
+                "ancestor_placement_attestation")
+            _stamp = _raw(
+                "ancestor_placement_at_seq")
+            _weak = _raw(
+                "ancestor_placement_weakened_"
+                "at_seq")
+            _gen = _raw("status_generation_auth")
+            if not _has(
+                    "seq", "restore_scope",
+                    "restore_ancestor_placement",
+                    "ancestor_placement_"
+                    "attestation",
+                    "ancestor_placement_at_seq",
+                    "ancestor_placement_weakened_"
+                    "at_seq",
+                    "status_generation_auth") \
+                    or not _int47(_seq47) \
+                    or type(_place) is not str \
+                    or _place not in (
+                        "earned_separate_mount_"
+                        "domain",
+                        "disclosure_only_same_tree",
+                        "none_weak_scope",
+                        "unverified") \
+                    or type(_scope) is not str \
+                    or type(_att) is not str \
+                    or not (_stamp is None
+                            or _int47(_stamp)) \
+                    or not (_weak is None
+                            or _int47(_weak)) \
+                    or type(_gen) is not str:
+                return None
+            if _place != \
+                    "earned_separate_mount_domain":
+                return True
+            # Earned placement conjunction:
+            # clean scope, attested, stamped
+            # at-or-before seq unweakened,
+            # keyed generation.
+            return bool(
+                _scope in (
+                    "operator_configured_external",
+                    "witness_external",
+                    "witness_external_"
+                    "post_migration",
+                    "operator_configured_"
+                    "external_post_migration")
+                and _att in (
+                    "operator_attested_labels_"
+                    "not_restore_domain_proof",
+                    "serial_unavailable_"
+                    "attested_only_not_restore_"
+                    "domain_proof")
+                and _int47(_stamp)
+                and _stamp <= _seq47
+                and (_weak is None
+                     or _weak < _stamp)
+                and _gen == "hmac-sha256")
+        def _post_mig47():
+            _scope = _raw("restore_scope")
+            _stamp = _raw(
+                "witness_migration_at_seq")
+            _mode = _raw("anchor_mode")
+            _place = _raw(
+                "restore_ancestor_placement")
+            if not _has(
+                    "seq", "restore_scope",
+                    "witness_migration_at_seq",
+                    "anchor_mode",
+                    "restore_ancestor_placement") \
+                    or not _int47(_seq47) \
+                    or type(_scope) is not str \
+                    or not (_stamp is None
+                            or _int47(_stamp)) \
+                    or type(_mode) is not str \
+                    or type(_place) is not str:
+                return None
+            if _scope not in (
+                    "witness_external_"
+                    "post_migration",
+                    "operator_configured_"
+                    "external_post_migration"):
+                return True
+            try:
+                _segs = [
+                    _s for _s in _mode.split("+")
+                    if _s.startswith(
+                        "witness_migrated_at_seq_")]
+                if len(_segs) != 1:
+                    return False
+                _digits = _segs[0][len(
+                    "witness_migrated_at_seq_"):]
+                if not _digits.isdigit() or (
+                        len(_digits) > 1
+                        and _digits.startswith("0")):
+                    return False
+                # Post-migration scope rides a
+                # stamp at-or-before seq, the
+                # mode segment naming it (anchor
+                # stamp may exceed state stamp),
+                # placement earned/disclosure.
+                return bool(
+                    _int47(_stamp)
+                    and _stamp <= _seq47
+                    and _stamp <= int(_digits)
+                    and _place in (
+                        "earned_separate_mount_"
+                        "domain",
+                        "disclosure_only_"
+                        "same_tree"))
+            except Exception:
+                return False
+        def _genesis_wit47():
+            _dom = _raw("append_witness_domain")
+            _dstamp = _raw(
+                "append_witness_domain_at_seq")
+            _mig = _raw(
+                "append_witness_migration_at_seq")
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            _tail = _raw(
+                "append_witness_checkpoint_tail")
+            _exact = _raw(
+                "append_witness_checkpoint_exact")
+            _leg = _raw(
+                "legacy_prefix_bound_entries")
+            if not _has(
+                    "seq", "append_witness",
+                    "append_receipt",
+                    "append_witness_domain",
+                    "append_witness_domain_at_seq",
+                    "append_witness_migration_"
+                    "at_seq",
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_"
+                    "tail",
+                    "append_witness_checkpoint_"
+                    "exact",
+                    "legacy_prefix_bound_"
+                    "entries") \
+                    or not _int47(_seq47) \
+                    or type(_wit47) is not str \
+                    or _wit47 not in _APPEND_VALUES \
+                    or type(_rec47) is not str \
+                    or _rec47 not in _RECEIPT_VALUES \
+                    or not _domain_ok(_dom) \
+                    or not (_dstamp is None
+                            or _int47(_dstamp)) \
+                    or not (_mig is None
+                            or _int47(_mig)) \
+                    or not _int47(_ck) \
+                    or not (_tail is None
+                            or _sha(_tail)) \
+                    or type(_exact) is not bool \
+                    or not _int47(_leg):
+                return None
+            if _wit47 != \
+                    "configured_genesis_unverified":
+                return True
+            # Genesis witness conjunction:
+            # seq0, owed/disclosure/earned
+            # domain (state-present genesis
+            # reads geometry, breaker), owed
+            # domain stamp, retained migration
+            # stamp names nothing, no
+            # checkpoint/legacy bound, and a
+            # non-blocked receipt pairing.
+            return bool(
+                _seq47 == 0
+                and (_dom
+                     == "unconfigured_named_owed"
+                     or _dom.startswith(
+                         "disclosure_")
+                     or _dom.startswith(
+                         "earned_separate_mount_"
+                         "domain"))
+                and _dstamp is None
+                and _ck == 0
+                and _tail is None
+                and _exact is False
+                and _leg == 0
+                and _rec47 != "configured_blocked")
+        for _tk47, _st47 in zip((
+                "witness_current_log_checkpoint_"
+                "positive_coherence_trust",
+                "append_migration_stamp_bound_"
+                "coherence_trust",
+                "witness_behind_log_checkpoint_"
+                "positive_coherence_trust",
+                "receipt_behind_migration_"
+                "witness_pairing_coherence_trust",
+                "earned_domain_configured_"
+                "pairing_coherence_trust",
+                "placement_earned_conjunction_"
+                "coherence_trust",
+                "scope_post_migration_"
+                "conjunction_coherence_trust",
+                "genesis_witness_conjunction_"
+                "coherence_trust"), (
+                _current47(),
+                _mig_stamp47(),
+                _behind47(),
+                _receipt_pair47(),
+                _earned_domain47(),
+                _earned_place47(),
+                _post_mig47(),
+                _genesis_wit47())):
+            _coh47(_tk47, _st47)
     _finalize46()
+    _finalize47()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
