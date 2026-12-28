@@ -410,6 +410,10 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
+Witness26: at_seq stamps, receipt writes/chain
+and bloom estimate carry adjacent trust naming
+on every return; missing/junk named, junk bloom
+reads unknown on early returns too.
 Witness25: witness/receipt numeric diagnostics
 (anchored lag/head hash/writes anchored,
 checkpoint/log entries, legacy bound entries)
@@ -9614,6 +9618,55 @@ def anchor_record_seq_check(pre, post, status,
                if _kind == "int" else
                type(_v) is str
                and _SHA_RE.fullmatch(_v))
+        if info["current_seq_trust"].startswith(
+                "not_earned_junk_knob_or_blocked"):
+            info[_tk] = info["current_seq_trust"]
+        elif not _ok:
+            info[_tk] = (
+                _vk + "_missing_or_junk_named_"
+                "not_authenticity")
+        else:
+            info[_tk] = info["current_seq_trust"]
+    # Witness26: at_seq stamps, receipt writes/
+    # chain and bloom estimate read clean beside
+    # the witness25 trust names (a stamp reads
+    # post-migration earned, chain a hash, bloom
+    # 0.0 no false positives); name their trust
+    # on every return. Status-only dimension;
+    # missing/junk named, never dressed by
+    # keyed/opt-in trust; junk/blocked void all.
+    # Junk bloom also reads unknown here, not
+    # only on late returns. Display only:
+    # witness21 nulling and gates unchanged.
+    for _tk, _vk, _kind in (
+            ("ancestor_placement_at_seq_trust",
+             "ancestor_placement_at_seq", "int"),
+            ("witness_migration_at_seq_trust",
+             "witness_migration_at_seq", "int"),
+            ("append_witness_migration_at_seq_"
+             "trust",
+             "append_witness_migration_at_seq",
+             "int"),
+            ("append_witness_domain_at_seq_trust",
+             "append_witness_domain_at_seq", "int"),
+            ("append_receipt_at_seq_trust",
+             "append_receipt_at_seq", "int"),
+            ("append_receipt_writes_trust",
+             "append_receipt_writes", "int"),
+            ("append_receipt_chain_trust",
+             "append_receipt_chain", "str"),
+            ("pruned_bloom_fp_estimate_trust",
+             "pruned_bloom_fp_estimate", "float")):
+        _v = info.get(_vk)
+        _ok = (type(_v) is int and _v >= 0
+               if _kind == "int" else
+               type(_v) is str
+               and _SHA_RE.fullmatch(_v)
+               if _kind == "str" else
+               type(_v) is float
+               and 0.0 <= _v <= 1.0)
+        if _kind == "float" and not _ok:
+            info[_vk] = None
         if info["current_seq_trust"].startswith(
                 "not_earned_junk_knob_or_blocked"):
             info[_tk] = info["current_seq_trust"]
