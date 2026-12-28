@@ -654,7 +654,18 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "production_signoff", "release_signoff",
                       "customer_ready", "users_live",
                       "traffic_serving", "accepting_traffic",
-                      "accepting_customers"}
+                      "accepting_customers", "ship_now",
+                      "launch_now", "deploy_now", "release_now",
+                      "go_for_release", "approved_for_release",
+                      "ready_to_deploy", "safe_for_release",
+                      "customer_safe", "user_ready", "public_ready",
+                      "market_ready", "rollout_ready",
+                      "final_approval", "final_signoff",
+                      "world_ready", "go_now", "launch_it",
+                      "deploy_it", "release_it", "ship_today",
+                      "launch_today", "production_launch",
+                      "release_day", "launch_day", "go_public",
+                      "public_launch", "customer_launch"}
 
 
 def _claimed_key(key) -> bool:
@@ -714,7 +725,14 @@ def _claimed_truthy(item) -> bool:
                       "open for business", "generally available",
                       "serving customers", "zero issues",
                       "qa passed", "signed off",
-                      "ready for production", "release cleared"):
+                      "ready for production", "release cleared",
+                      "ship now", "launch now", "deploy now",
+                      "release now", "go for release",
+                      "approved for release", "ready to deploy",
+                      "safe for release", "customer safe",
+                      "user ready", "public ready", "market ready",
+                      "rollout ready", "final approval",
+                      "final signoff", "world ready"):
             return True
         compact = item.strip().replace("\ufe0f", "").replace(" ", "")
         if compact and all(ch in "✓✔✅🟢🟩👍💚👌🆗💯🚀"
