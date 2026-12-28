@@ -8694,16 +8694,23 @@ def _head_field(record, name):
     return val, False
 
 
-def _stale_policy(require_current, max_seq_lag):
+def _stale_policy(require_current, max_seq_lag,
+                  _env_req=None, _env_lag=None,
+                  _env_snap=False):
     """Resolve (require, max_lag, policy, source,
     refusal). Tri-state: explicit param wins over env;
     explicit False/None-lag veto is named, never silent;
     junk param or junk env refuses fail-closed (a
     mis-set freshness gate must not degrade to alarm)."""
-    env_req = os.environ.get(
-        "GS_PUBLISH_JOURNAL_REQUIRE_CURRENT")
-    env_lag = os.environ.get(
-        "GS_PUBLISH_JOURNAL_MAX_SEQ_LAG")
+    # Witness31 breaker: caller may pass a
+    # pre-status-access env snapshot; evil status
+    # keys must never flip policy mid-call.
+    env_req = _env_req if _env_snap else \
+        os.environ.get(
+            "GS_PUBLISH_JOURNAL_REQUIRE_CURRENT")
+    env_lag = _env_lag if _env_snap else \
+        os.environ.get(
+            "GS_PUBLISH_JOURNAL_MAX_SEQ_LAG")
     if require_current is not None and \
             type(require_current) is not bool:
         return None, None, "junk", "explicit", (
@@ -8933,7 +8940,8 @@ def _status_generation_value(status, gen_key=None):
     return _sha(canon)
 
 
-def _status_generation_ok(status, key=None):
+def _status_generation_ok(status, key=None,
+                          _key_snap=False):
     """True iff status_generation verifies over
     the exact generation key set. Keyed status
     (auth=hmac-sha256) verifies only under the
@@ -8979,7 +8987,12 @@ def _status_generation_ok(status, key=None):
                 "pruned_segments")) is not list:
         return False
     try:
-        _checker = _journal_key(key)[0]
+        # Snapshot-none is a checker holding no
+        # key, never a live env re-read.
+        _checker = (_journal_key(key)[0]
+                    if key is not None
+                    else None) if _key_snap else \
+            _journal_key(key)[0]
     except Exception:
         return False
     if _auth == "hmac-sha256" and not _checker:
@@ -9003,13 +9016,15 @@ _ALLOW_UNKEYED_REQUIRE_ENV = (
     "GS_PUBLISH_JOURNAL_ALLOW_UNKEYED_REQUIRE_GATES")
 
 
-def _allow_unkeyed_require():
+def _allow_unkeyed_require(_env=None,
+                           _env_snap=False):
     """(allowed, junk_refusal|None): explicit operator
     opt-in for unkeyed consistency to earn require
     gates. Default refuses: sha recompute forgery is
     indistinguishable from genuine unkeyed status, so
     require gates earn on HMAC generation only."""
-    env = os.environ.get(_ALLOW_UNKEYED_REQUIRE_ENV)
+    env = _env if _env_snap else os.environ.get(
+        _ALLOW_UNKEYED_REQUIRE_ENV)
     if env is None or env == "0":
         return False, None
     if env == "1":
@@ -9070,7 +9085,17 @@ def anchor_record_seq_check(pre, post, status,
                      _REQUIRE_APPEND_DOMAIN_ENV,
                      _REQUIRE_APPEND_RECEIPT_ENV,
                      "GS_PUBLISH_JOURNAL_PLACEMENT_"
-                     "SERIAL_UNAVAILABLE_ATTESTED")}
+                     "SERIAL_UNAVAILABLE_ATTESTED",
+                     _ALLOW_UNKEYED_REQUIRE_ENV,
+                     "GS_PUBLISH_JOURNAL_REQUIRE_"
+                     "CURRENT",
+                     "GS_PUBLISH_JOURNAL_MAX_SEQ_LAG")}
+    # Witness31 breaker: key material snapshot
+    # before any status access too; an evil
+    # status key mutating env mid-call must
+    # never dress generation as HMAC/opt-in.
+    _key_snap = key if key is not None else \
+        anchor_key_snapshot()
     # Blocked state type-first once: evil/subclass
     # blocked never truthiness-tested, never
     # crashes; any present blocked (exact str,
@@ -9103,7 +9128,8 @@ def anchor_record_seq_check(pre, post, status,
         _blocked_truthy = len(_blocked_raw) > 0
     else:
         _blocked_truthy = True
-    _gen_ok = _status_generation_ok(status, key)
+    _gen_ok = _status_generation_ok(
+        status, _key_snap, _key_snap=True)
     _gen_keyed = bool(_gen_ok and type(status) is dict
                       and type(status.get(
                           "status_generation_auth")) is str
@@ -9111,7 +9137,9 @@ def anchor_record_seq_check(pre, post, status,
                           "status_generation_auth")
                       == "hmac-sha256")
     _allow_unkeyed, _allow_junk = \
-        _allow_unkeyed_require()
+        _allow_unkeyed_require(
+            _env_snap[_ALLOW_UNKEYED_REQUIRE_ENV],
+            _env_snap=True)
     # Generation earns a require gate only keyed, or
     # unkeyed under explicit named operator opt-in.
     _gen_earns = bool(_gen_ok and (_gen_keyed
@@ -9126,7 +9154,13 @@ def anchor_record_seq_check(pre, post, status,
               else "_unauthenticated") + (
         "" if _gen_ok else "_generation_unverified")
     _require, _max_lag, _policy, _psource, _pref = \
-        _stale_policy(require_current, max_seq_lag)
+        _stale_policy(
+            require_current, max_seq_lag,
+            _env_snap[
+                "GS_PUBLISH_JOURNAL_REQUIRE_CURRENT"],
+            _env_snap[
+                "GS_PUBLISH_JOURNAL_MAX_SEQ_LAG"],
+            _env_snap=True)
     def _knob(param, env_name):
         if param is not None:
             return (param is True,
@@ -9227,6 +9261,18 @@ def anchor_record_seq_check(pre, post, status,
                 None if _ext_junk else _ext_armed),
             "require_ancestor_bound": (
                 None if _anc_junk else _anc_armed),
+            # Witness31: serial-attested knob and
+            # late-finalized diagnostics resolved
+            # on every return (None/False initial,
+            # never absent-as-clean beside trust).
+            "placement_serial_unavailable_"
+            "attested": (
+                None if _serial_junk
+                else _serial_armed),
+            "anchor_head_ancestry": None,
+            "pruned_segment_overlap": None,
+            "restore_scope_disarmed_explicit":
+                None,
             "ancestor_placement_attestation": (
             status.get(
                 "ancestor_placement_attestation")
@@ -10334,9 +10380,13 @@ def anchor_record_seq_check(pre, post, status,
         # unconditionally, exact-str or not.
         _raw_gate["append_witness"] = \
             "configured_blocked"
+    # Witness31 breaker: any present blocked
+    # (falsy junk included) downgrades display;
+    # clean late values never land beside void
+    # trust. Gates read raw values, unchanged.
     _info_earns = bool(
         _gen_earns and not _gate_junk
-        and not _blocked_truthy)
+        and _blocked_raw is None)
     if not _info_earns:
         # Earning-looking info values are status-
         # asserted; without keyed generation (or
@@ -10500,6 +10550,87 @@ def anchor_record_seq_check(pre, post, status,
         "ancestor_restore_unprotected_bound"
         if "ancestor_restore_unprotected" in
         info["restore_scope_bound"] else None)
+    # Witness31: require-append/serial knobs,
+    # bound alarm, head ancestry, pruned overlap
+    # and explicit disarm read clean beside the
+    # witness25-30 trust names (append gates
+    # armed, serial attested, alarm absent,
+    # ancestry verified, no pruned overlap,
+    # disarmed); name their trust on every
+    # return. Knobs/disarm are operator config,
+    # never status authenticity, never dressed
+    # by keyed generation or opt-in. Bound
+    # alarm present carries the status
+    # dimension; alarm absent means the bound
+    # is weaker than dir+parent (or scope junk),
+    # named never clean. Ancestry/overlap span
+    # record + status (seq-lag dimension, incl.
+    # record-authentication suffix); both are
+    # finalized late, so trust updates where
+    # the value lands and unknown downgrades
+    # rename trust. Junk knobs/blocked (incl.
+    # falsy junk blocked) void all eight.
+    # Display only; gates/refusal order
+    # unchanged.
+    _void31 = info["current_seq_trust"].startswith(
+        "not_earned_junk_knob_or_blocked") \
+        or _blocked_raw is not None
+    _void31_name = (
+        "not_earned_junk_knob_or_blocked_"
+        "named_not_authenticity")
+    _dim31 = _lag_trust + (
+        "_record_unauthenticated_named"
+        if authenticated is not True
+        and "record_unauthenticated" not in
+        _lag_trust else "")
+    for _tk, _vk in (
+            ("require_append_witness_trust",
+             "require_append_witness"),
+            ("require_append_domain_trust",
+             "require_append_domain"),
+            ("require_append_receipt_trust",
+             "require_append_receipt"),
+            ("placement_serial_unavailable_"
+             "attested_trust",
+             "placement_serial_unavailable_"
+             "attested"),
+            ("restore_scope_disarmed_explicit_"
+             "trust",
+             "restore_scope_disarmed_explicit")):
+        if _void31:
+            info[_tk] = _void31_name
+        elif type(info.get(_vk)) is not bool:
+            info[_tk] = (
+                _vk + "_missing_or_junk_named_"
+                "not_authenticity")
+        else:
+            info[_tk] = (
+                "operator_config_named_not_status_"
+                "authenticity")
+    if _void31:
+        info["restore_scope_bound_alarm_trust"] = \
+            _void31_name
+    elif not _scope_ok:
+        info["restore_scope_bound_alarm_trust"] = (
+            "restore_scope_bound_alarm_missing_"
+            "or_junk_named_not_authenticity")
+    elif info["restore_scope_bound_alarm"] == (
+            "ancestor_restore_unprotected_bound"):
+        info["restore_scope_bound_alarm_trust"] = \
+            info["current_seq_trust"]
+    else:
+        info["restore_scope_bound_alarm_trust"] = (
+            "restore_scope_bound_alarm_absent_"
+            "weaker_bound_named_not_clean_"
+            + info["current_seq_trust"])
+    for _tk, _vk in (
+            ("anchor_head_ancestry_trust",
+             "anchor_head_ancestry"),
+            ("pruned_segment_overlap_trust",
+             "pruned_segment_overlap")):
+        info[_tk] = _void31_name if _void31 else (
+            _vk + "_missing_or_junk_named_"
+            "not_authenticity")
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
@@ -10964,8 +11095,20 @@ def anchor_record_seq_check(pre, post, status,
             "owed, or explicit "
             "require_external_anchor=False named "
             "disarm); refusing"), info
-    if _armed and _weak_scope:
-        info["restore_scope_disarmed_explicit"] = True
+    # Witness31 breaker: disarm evaluated only
+    # here; early returns read None/missing
+    # named, never False config truth. True is
+    # config + weak-scope status, composite.
+    info["restore_scope_disarmed_explicit"] = bool(
+        _armed and _weak_scope and _disarm)
+    info["restore_scope_disarmed_explicit_trust"] = (
+        _void31_name if _void31 else
+        "operator_config_disarm_named_"
+        + info["current_seq_trust"]
+        if info["restore_scope_disarmed_explicit"]
+        else "operator_config_named_not_status_"
+        "authenticity")
+    if _armed and _weak_scope and _disarm:
         alarms.append("restore_scope_disarmed_explicit")
     if _armed and _raw_gate["restore_scope"] == \
             "witness_unconfigured_unprotected":
@@ -11121,6 +11264,10 @@ def anchor_record_seq_check(pre, post, status,
             head = head_chain_next(
                 head, digest, pub_seq + i + 1)
         if head != cur_head:
+            info["anchor_head_ancestry"] = \
+                "unverified"
+            info["anchor_head_ancestry_trust"] = (
+                _void31_name if _void31 else _dim31)
             return alarms, (
                 "anchor head ancestry mismatch "
                 f"(publish seq {pub_seq} does not "
@@ -11144,6 +11291,11 @@ def anchor_record_seq_check(pre, post, status,
         alarms.append(
             "anchor_head_ancestry_unverified")
         info["anchor_head_ancestry"] = "unverified"
+    # Witness31: ancestry value final here;
+    # trust carries record+status dimension,
+    # void survives late landing.
+    info["anchor_head_ancestry_trust"] = (
+        _void31_name if _void31 else _dim31)
     info["seq_lag"] = cur_seq - (pub_seq + 1)
     # Stream-scoped lag: intervening publishes that
     # touched none of this record's names do not stale
@@ -11289,12 +11441,24 @@ def anchor_record_seq_check(pre, post, status,
                 _stream_lag = _overlap
                 info["pruned_segment_overlap"] = \
                     _overlap > 0
+                info["pruned_segment_overlap_"
+                     "trust"] = (
+                    _void31_name if _void31
+                    else _dim31)
     if _stream_lag is not None:
         info["stream_seq_lag"] = _stream_lag
         info["lag_basis"] = "stream_names" if \
-            "pruned_segment_overlap" not in info else \
+            info.get("pruned_segment_overlap") \
+            is None else \
             "stream_names_pruned_segment"
         _eff_lag = _stream_lag
+        if info.get("pruned_segment_overlap") \
+                is None and not info.get(
+                    "pruned_segment_union_overlap"):
+            info["pruned_segment_overlap_trust"] = (
+                _void31_name if _void31 else
+                "pruned_segment_overlap_not_"
+                "applicable_named_not_authenticity")
     else:
         info["lag_basis"] = \
             "directory_global_legacy_names"
@@ -11313,6 +11477,10 @@ def anchor_record_seq_check(pre, post, status,
         if info.get("pruned_segment_overlap") \
                 is False:
             info["pruned_segment_overlap"] = None
+            info["pruned_segment_overlap_trust"] = (
+                _void31_name if _void31 else
+                "pruned_segment_overlap_missing_"
+                "or_junk_named_not_authenticity")
     if _armed and info.get(
             "pruned_segment_union_undecidable"):
         alarms.append(
