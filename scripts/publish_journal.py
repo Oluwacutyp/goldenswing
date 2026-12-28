@@ -21838,6 +21838,280 @@ def anchor_record_seq_check(pre, post, status,
                 _ckpt69(), _tail69(), _scope69(),
                 _names69(), _place69())):
             _coh69(_tk69, _st69)
+    def _finalize70():
+        def _coh70(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq70 = _raw("seq")
+        def _seq_ok70():
+            return _has("seq") \
+                and type(_seq70) is int \
+                and _seq70 >= 0
+        def _sha64(_v):
+            return type(_v) is str and len(_v) == 64 \
+                and all(_c in "0123456789abcdef"
+                        for _c in _v)
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        _CHAINS = (
+            "legacy_base_unverified_named",
+            "recomputed_current_epoch",
+            "genesis_or_epoch_base")
+        def _rep70():
+            if not _seq_ok70() or not _has(
+                    "repair_epoch", "repair_count",
+                    "repair_capacity_remaining",
+                    "repair_chain"):
+                return None
+            _e = _raw("repair_epoch")
+            _n = _raw("repair_count")
+            _cap = _raw(
+                "repair_capacity_remaining")
+            _ch = _raw("repair_chain")
+            if not _nat(_e) or not _nat(_n) \
+                    or not _nat(_cap) \
+                    or type(_ch) is not str \
+                    or _ch not in _CHAINS:
+                return False
+            if _cap > _REPAIR_CAP:
+                return False
+            if _cap == _REPAIR_CAP and not (
+                    _n == 0 or _e > 0 or _ch ==
+                    "legacy_base_unverified_named"):
+                return False
+            if _ch == "recomputed_current_epoch":
+                return bool(
+                    _n >= 1
+                    and _cap < _REPAIR_CAP)
+            if _ch == "genesis_or_epoch_base" \
+                    and _e == 0:
+                return _n == 0
+            return True
+        def _rec70():
+            if not _seq_ok70() or not _has(
+                    "bloom_repair_receipts",
+                    "repair_epoch", "repair_count",
+                    "repair_capacity_remaining",
+                    "repair_chain"):
+                return None
+            _r = _raw("bloom_repair_receipts")
+            _e = _raw("repair_epoch")
+            _n = _raw("repair_count")
+            _cap = _raw(
+                "repair_capacity_remaining")
+            _ch = _raw("repair_chain")
+            if not _nat(_r) or not _nat(_e) \
+                    or not _nat(_n) \
+                    or not _nat(_cap) \
+                    or type(_ch) is not str \
+                    or _ch not in _CHAINS:
+                return False
+            if _r > 64 or _cap > _REPAIR_CAP:
+                return False
+            if _ch == \
+                    "legacy_base_unverified_named":
+                return True
+            if _ch == "recomputed_current_epoch" \
+                    and _cap >= _REPAIR_CAP:
+                return False
+            return bool(
+                _r <= _n
+                and _cap <= _REPAIR_CAP - _r)
+        def _dig70():
+            if not _seq_ok70() or not _has(
+                    "repair_chain",
+                    "repair_chain_digest",
+                    "repair_keys_hash",
+                    "repair_head"):
+                return None
+            _ch = _raw("repair_chain")
+            _vals = (
+                _raw("repair_chain_digest"),
+                _raw("repair_keys_hash"),
+                _raw("repair_head"))
+            if type(_ch) is not str \
+                    or _ch not in _CHAINS:
+                return False
+            if _seq70 == 0:
+                return bool(
+                    all(_v is None for _v in _vals)
+                    or all(_sha64(_v)
+                           for _v in _vals))
+            return all(_sha64(_v) for _v in _vals)
+        def _mig70():
+            if not _seq_ok70() or not _has(
+                    "witness_migration_at_seq",
+                    "append_witness_migration_"
+                    "at_seq"):
+                return None
+            for _k in (
+                    "witness_migration_at_seq",
+                    "append_witness_migration_"
+                    "at_seq"):
+                _v = _raw(_k)
+                if _v is not None and not (
+                        type(_v) is int
+                        and 0 <= _v <= _seq70):
+                    return False
+            return True
+        def _win70():
+            if not _seq_ok70() or not _has(
+                    "append_receipt_migration_"
+                    "window", "append_receipt",
+                    "append_receipt_writes_"
+                    "anchored"):
+                return None
+            _w = _raw(
+                "append_receipt_migration_window")
+            _r = _raw("append_receipt")
+            _a = _raw(
+                "append_receipt_writes_anchored")
+            if type(_w) is not str or _w not in (
+                    "pre_anchor_migration_"
+                    "receipt_rollback_named_"
+                    "until_first_anchored_"
+                    "publish_not_closed",
+                    "anchored_or_unconfigured_"
+                    "no_migration_window") \
+                    or type(_r) is not str \
+                    or _r not in _RECEIPT_VALUES \
+                    or not _nat(_a):
+                return False
+            # Window keys off persisted anchored
+            # writes; status anchored is
+            # post-adoption, so pre_anchor may
+            # carry anchored>0 (breaker genuine
+            # lag adoption). Seq0 state may name
+            # either window.
+            if _w.startswith("pre_anchor_"):
+                return bool(
+                    _seq70 == 0 or _r !=
+                    "unconfigured_named_owed")
+            return bool(
+                _r == "unconfigured_named_owed"
+                or _a > 0)
+        def _leg70():
+            if not _seq_ok70() or not _has(
+                    "legacy_loc",
+                    "legacy_prefix_bound_entries",
+                    "append_witness_log_entries"):
+                return None
+            _loc = _raw("legacy_loc")
+            _b = _raw(
+                "legacy_prefix_bound_entries")
+            _log = _raw(
+                "append_witness_log_entries")
+            if type(_loc) is not str or _loc not in (
+                    "loc_unproven_named_bound_"
+                    "prefix_only",
+                    "no_legacy_prefix") \
+                    or not _nat(_b):
+                return False
+            if (_b > 0) != (_loc ==
+                    "loc_unproven_named_bound_"
+                    "prefix_only"):
+                return False
+            if _log is not None and not (
+                    _nat(_log) and _b <= _log):
+                return False
+            return True
+        def _bloom70():
+            if not _seq_ok70() or not _has(
+                    "pruned_bloom_fp_estimate",
+                    "pruned_segments",
+                    "bloom_repair_receipts"):
+                return None
+            _est = _raw(
+                "pruned_bloom_fp_estimate")
+            _segs = _raw("pruned_segments")
+            _r = _raw("bloom_repair_receipts")
+            if type(_segs) is not list \
+                    or not _nat(_r) or _r > 64:
+                return False
+            def _bloom_only(_s):
+                if type(_s) is not dict \
+                        or type(_s.get(
+                            "txid_bloom")) is not str:
+                    return False
+                if type(_s.get("entries")) is list \
+                        and type(_s.get("count")) \
+                        is int \
+                        and len(_s["entries"]) \
+                        >= _s["count"]:
+                    return False
+                try:
+                    int(_s["txid_bloom"], 16)
+                except ValueError:
+                    return False
+                return True
+            if _est is None:
+                return not any(
+                    _bloom_only(_s) for _s in _segs)
+            if type(_est) is not float \
+                    or not (0.0 <= _est <= 1.0):
+                return False
+            return any(
+                _bloom_only(_s) for _s in _segs)
+        def _head70():
+            if not _seq_ok70() or not _has(
+                    "head", "seen_txids",
+                    "seen_name_hashes"):
+                return None
+            _h = _raw("head")
+            _tx = _raw("seen_txids")
+            _nh = _raw("seen_name_hashes")
+            if type(_tx) is not list \
+                    or type(_nh) is not list \
+                    or len(_tx) != len(_nh) \
+                    or not all(_sha64(_x)
+                               for _x in _tx):
+                return False
+            if _seq70 == 0:
+                return bool(
+                    (_h is None or _sha64(_h))
+                    and not _tx)
+            return bool(
+                _sha64(_h) and len(_tx) <= _seq70)
+        for _tk70, _st70 in zip((
+                "repair_epoch_count_capacity_"
+                "conjunction_coherence_trust",
+                "repair_receipts_epoch_capacity_"
+                "conjunction_coherence_trust",
+                "repair_chain_digest_keys_head_"
+                "conjunction_coherence_trust",
+                "witness_append_migration_stamps_"
+                "conjunction_coherence_trust",
+                "receipt_migration_window_receipt_"
+                "anchored_conjunction_"
+                "coherence_trust",
+                "legacy_loc_bound_entries_"
+                "conjunction_coherence_trust",
+                "bloom_estimate_segments_receipts_"
+                "conjunction_coherence_trust",
+                "head_seq_seen_conjunction_"
+                "coherence_trust"), (
+                _rep70(), _rec70(), _dig70(),
+                _mig70(), _win70(), _leg70(),
+                _bloom70(), _head70())):
+            _coh70(_tk70, _st70)
     _finalize62()
     _finalize63()
     _finalize64()
@@ -21846,6 +22120,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize67()
     _finalize68()
     _finalize69()
+    _finalize70()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
