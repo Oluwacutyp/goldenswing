@@ -247,12 +247,19 @@ identity. Sandwich re-read pins file identity
 via rewrite/rename drifts identity and refuses;
 same-inode restore preserving every timestamp is
 the remaining indistinguishable case, named.
-Witness residuals, named: pre-marker snapshot
-restore plus witness-file deletion re-migrates
-(marker lives in restored tree; deletion erases
-evidence), home/XDG restore takes witness too,
-old-version writer drops marker/segments, and
-allow_rollback heal reads clean next time. Clean
+Witness migration honesty: a pre-marker snapshot
+restore plus witness-file deletion is indistinguishable
+from first witness wiring, so first wiring after
+completions records witness_migration_at_seq sticky in
+state/anchor (schema state/5 + anchor/3, required
+fields; an old-version writer refuses the new schema
+instead of dropping marker/segments). Records at or
+before that seq never earn require_external/fit;
+post-migration records earn witness_external_post_
+migration only with clean HMAC witness. A witness dir
+sharing the home restore domain with the publish dir
+(XDG/home) is named witness_home_shared and downgrades
+scope -- home restore takes both. Clean
 witness_external requires HMAC witness auth.
 """
 from __future__ import annotations
@@ -280,10 +287,12 @@ _SCHEMA = "publish-journal/5"
 _V4_SCHEMA = "publish-journal/4"
 _V3_SCHEMA = "publish-journal/3"
 _V2_SCHEMA = "publish-journal/2"
-_STATE_SCHEMA = "publish-journal-state/4"
+_STATE_SCHEMA = "publish-journal-state/5"
+_STATE_V4_SCHEMA = "publish-journal-state/4"
 _STATE_V3_SCHEMA = "publish-journal-state/3"
 _STATE_V2_SCHEMA = "publish-journal-state/2"
-_ANCHOR_SCHEMA = "publish-journal-anchor/2"
+_ANCHOR_SCHEMA = "publish-journal-anchor/3"
+_ANCHOR_V2_SCHEMA = "publish-journal-anchor/2"
 _ANCHOR_V1_SCHEMA = "publish-journal-anchor/1"
 _STATE_V1_SCHEMA = "publish-journal-state/1"
 _FRESH_TTL_S = 30 * 24 * 3600
@@ -835,6 +844,32 @@ def _witness_path(directory, dir_id):
         + ".anchor"), source
 
 
+def _witness_home_shared(directory, wdir):
+    """True iff witness and publish dir share the home
+    restore domain: restoring home takes both, so the
+    witness earns no whole-restore scope there."""
+    if directory is None or wdir is None:
+        return False
+    homes = set()
+    try:
+        homes.add(os.path.realpath(str(Path.home())))
+    except (RuntimeError, OSError):
+        pass
+    try:
+        import pwd as _pwd
+        homes.add(os.path.realpath(
+            _pwd.getpwuid(os.getuid()).pw_dir))
+    except Exception:
+        pass
+    homes.discard(os.sep)
+    def _under(path, home):
+        real = os.path.realpath(str(path))
+        return real == home or real.startswith(
+            home + os.sep)
+    return any(_under(directory, h)
+               and _under(wdir, h) for h in homes)
+
+
 def _heal_ancestry_verified(state, anchor):
     """True iff the last (seq delta) seen-ledger hashes
     chain anchor head -> state head in some order
@@ -845,10 +880,40 @@ def _heal_ancestry_verified(state, anchor):
     seen = state.get("seen") or []
     if delta <= 0:
         return False
-    if len(seen) < delta:
+    if len(seen) < delta and \
+            not state.get("_legacy_schema"):
         # Prune checkpoint boundary: anchor head is a
         # segment head chaining via kept digests.
+        _prev_upto = 0
         for seg in state.get("pruned_segments") or []:
+            _heads = seg.get("heads")
+            if type(_heads) is list and \
+                    _prev_upto < anchor["seq"] <= \
+                    seg.get("upto_seq", 0) and \
+                    len(_heads) == seg.get("count") and \
+                    _heads[anchor["seq"]
+                           - _prev_upto - 1] == \
+                    anchor["head"]:
+                # Non-boundary pruned ancestry: per-entry
+                # heads chain anchor -> segment head ->
+                # kept digests -> current head.
+                head = anchor["head"]
+                for _h in _heads[anchor["seq"]
+                                 - _prev_upto:]:
+                    head = _h
+                if head != seg.get("head"):
+                    return False
+                kept = seen[-(state.get("seq", 0)
+                               - seg["upto_seq"]):] \
+                    if state.get("seq", 0) > \
+                    seg["upto_seq"] else []
+                for i, e in enumerate(kept):
+                    head = head_chain_next(
+                        head, e["txid_sha256"],
+                        seg["upto_seq"] + i + 1)
+                if head == state.get("head"):
+                    return True
+            _prev_upto = seg.get("upto_seq", _prev_upto)
             if seg.get("upto_seq") == anchor["seq"] \
                     and seg.get("head") == anchor["head"]:
                 kept = seen[-(state.get("seq", 0)
@@ -922,7 +987,8 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
             "allow_rollback=True") from exc
     if type(doc) is not dict \
             or doc.get("schema") not in (
-                _ANCHOR_SCHEMA, _ANCHOR_V1_SCHEMA) \
+                _ANCHOR_SCHEMA, _ANCHOR_V2_SCHEMA,
+                _ANCHOR_V1_SCHEMA) \
             or type(doc.get("dir_id")) is not str \
             or not re.fullmatch(r"[0-9a-f]{32}",
                                 doc["dir_id"]) \
@@ -954,6 +1020,19 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                 {"schema", "dir_id", "dir_binding", "seq",
                  "head", "updated_at",
                  "external_anchor_seen", "witness_seen",
+                 "mac", "key_id"},
+                {"schema", "dir_id", "dir_binding", "seq",
+                 "head", "updated_at",
+                 "external_anchor_seen", "witness_seen",
+                 "witness_migration_at_seq",
+                 "witness_home_shared_seen",
+                 "witness_loc_hash"},
+                {"schema", "dir_id", "dir_binding", "seq",
+                 "head", "updated_at",
+                 "external_anchor_seen", "witness_seen",
+                 "witness_migration_at_seq",
+                 "witness_home_shared_seen",
+                 "witness_loc_hash",
                  "mac", "key_id"}):
         raise PublishRefused(
             "publish journal anchor schema junk; "
@@ -961,15 +1040,44 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
             "then remove the anchor and recover with "
             "allow_rollback=True")
     if doc["schema"] == _ANCHOR_SCHEMA:
+        # /3: markers + migration seq REQUIRED -- an
+        # old writer refuses this schema instead of
+        # dropping them.
+        _mig = doc.get("witness_migration_at_seq")
+        _loc = doc.get("witness_loc_hash")
+        if "witness_migration_at_seq" not in doc \
+                or type(doc.get("external_anchor_seen")) \
+                is not bool or type(
+                    doc.get("witness_seen")) is not bool \
+                or type(doc.get(
+                    "witness_home_shared_seen")) \
+                is not bool \
+                or not (_loc is None or (
+                    type(_loc) is str
+                    and _SHA_RE.fullmatch(_loc))) \
+                or not (_mig is None or (
+                    type(_mig) is int
+                    and not isinstance(_mig, bool)
+                    and 0 <= _mig <= doc["seq"])):
+            raise PublishRefused(
+                "publish journal anchor marker junk; "
+                "refusing")
+    elif doc["schema"] == _ANCHOR_V2_SCHEMA:
         if type(doc.get("external_anchor_seen")) \
                 is not bool or (
                 "witness_seen" in doc and type(
-                    doc["witness_seen"]) is not bool):
+                    doc["witness_seen"]) is not bool) or \
+                "witness_migration_at_seq" in doc or \
+                "witness_home_shared_seen" in doc or \
+                "witness_loc_hash" in doc:
             raise PublishRefused(
                 "publish journal anchor marker junk; "
                 "refusing")
     elif "external_anchor_seen" in doc or \
-            "witness_seen" in doc:
+            "witness_seen" in doc or \
+            "witness_migration_at_seq" in doc or \
+            "witness_home_shared_seen" in doc or \
+            "witness_loc_hash" in doc:
         raise PublishRefused(
             "publish journal anchor legacy marker junk; "
             "refusing")
@@ -1005,6 +1113,7 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
         doc["anchor_auth"] = "unauthenticated_no_key"
     doc.setdefault("external_anchor_seen", False)
     doc.setdefault("witness_seen", False)
+    doc.setdefault("witness_migration_at_seq", None)
     return doc
 
 
@@ -1128,6 +1237,13 @@ def _check_anchor(directory, state, anchors,
     witness_marker = bool(state and state.get(
         "witness_seen")) or any(
             a.get("witness_seen") for _w, a in real)
+    _mig_vals = [v for v in (
+        [(state or {}).get(
+            "witness_migration_at_seq")]
+        + [a.get("witness_migration_at_seq")
+           for _w, a in real]) if type(v) is int]
+    witness_migration_at = max(_mig_vals) \
+        if _mig_vals else None
     def _agreeing(where):
         return state is not None and any(
             w == where and a is not None
@@ -1163,6 +1279,17 @@ def _check_anchor(directory, state, anchors,
                     _agreeing("in_dir"):
                 modes.append(
                     "witness_migration_unverified")
+                if state is not None:
+                    # Sticky: first wiring after
+                    # completions is indistinguishable
+                    # from pre-marker restore + witness
+                    # deletion. Records <= this seq
+                    # never earn external scope.
+                    _cur = state.get(
+                        "witness_migration_at_seq")
+                    state["witness_migration_at_seq"] = \
+                        max(_cur or 0,
+                            state.get("seq", 0))
             elif state is not None and \
                     state.get("seq", 0) > 0 and \
                     where == "external_missing" and \
@@ -1315,9 +1442,55 @@ def _check_anchor(directory, state, anchors,
     if _wdir is not None:
         _wp, _ = _witness_path(
             directory, (state or {}).get("dir_id"))
+        _home_shared = _witness_home_shared(
+            directory, _wdir) or bool(
+                (state or {}).get(
+                    "witness_home_shared_seen"))
+        if _home_shared and state is not None:
+            # Sticky: HOME env change at validation
+            # must not upgrade a home-shared witness.
+            state["witness_home_shared_seen"] = True
+        _loc_now = hashlib.sha256(
+            str(_wp).encode()).hexdigest() \
+            if _wp is not None else None
+        _loc_seen = (state or {}).get(
+            "witness_loc_hash")
+        if _loc_now is not None and \
+                _loc_seen is not None and \
+                _loc_now != _loc_seen:
+            modes.append(
+                "witness_relocated_"
+                "migration_unverified")
+        elif _loc_now is not None and state is not None:
+            state["witness_loc_hash"] = _loc_now
         modes.append(_wsrc + (
             _shared_suffix(_wp) if _wp is not None
-            else ""))
+            else "") + (
+            "_witness_home_shared"
+            if _home_shared else ""))
+    if state is not None and \
+            state.get("_legacy_schema") and \
+            state.get("seq", 0) > 0:
+        modes.append(
+            "legacy_schema_migration_unverified")
+    if state is not None and any(
+            "override" in m
+            or "migration_unverified" in m
+            for m in modes):
+        # An override heal (rollback/fork/missing
+        # anchor) does not read clean next time:
+        # history to here is migration-unverified,
+        # only post-heal records can earn.
+        state["witness_migration_at_seq"] = max(
+            state.get("witness_migration_at_seq")
+            or 0, state.get("seq", 0))
+        witness_migration_at = state[
+            "witness_migration_at_seq"]
+    if witness_migration_at is not None and \
+            "witness_migration_unverified" not in modes:
+        modes.append(
+            f"witness_migrated_at_seq_"
+            f"{witness_migration_at}")
     return "+".join(modes) + armed
 
 
@@ -1333,6 +1506,10 @@ def _write_anchors(directory, state, derived_key,
     wseen = bool(state.get("witness_seen")
                  or wpath is not None)
     state["witness_seen"] = wseen
+    _mig = state.get("witness_migration_at_seq")
+    if type(_mig) is not int:
+        _mig = None
+    state["witness_migration_at_seq"] = _mig
     body = {"schema": _ANCHOR_SCHEMA,
             "dir_id": state["dir_id"],
             "dir_binding": _dir_binding(
@@ -1342,6 +1519,11 @@ def _write_anchors(directory, state, derived_key,
                 "head", _genesis_head(state["dir_id"])),
             "external_anchor_seen": seen,
             "witness_seen": wseen,
+            "witness_migration_at_seq": _mig,
+            "witness_home_shared_seen": bool(
+                state.get("witness_home_shared_seen")),
+            "witness_loc_hash":
+                state.get("witness_loc_hash"),
             "updated_at": int(time.time())}
     doc = dict(body)
     if derived_key is not None:
@@ -1406,6 +1588,16 @@ def _state_key_set_ok(doc):
     keys = set(doc)
     schema = doc.get("schema")
     if schema == _STATE_SCHEMA:
+        # /5: witness/segments/migration REQUIRED --
+        # old writer refuses instead of dropping.
+        required = {"schema", "dir_id", "seen", "seq",
+                    "head", "external_anchor_seen",
+                    "witness_seen", "pruned_segments",
+                    "witness_migration_at_seq",
+                    "witness_home_shared_seen",
+                    "witness_loc_hash"}
+        optional = {"dir_binding", "mac", "key_id"}
+    elif schema == _STATE_V4_SCHEMA:
         required = {"schema", "dir_id", "seen", "seq",
                     "head", "external_anchor_seen"}
         optional = {"dir_binding", "mac", "key_id",
@@ -1428,9 +1620,11 @@ def _valid_pruned_segments(val, seq):
         return False
     prev = 0
     for seg in val:
-        if type(seg) is not dict or set(seg) != {
-                "upto_seq", "head", "count",
-                "name_hashes", "commit"} \
+        if type(seg) is not dict or set(seg) not in (
+                {"upto_seq", "head", "count",
+                 "name_hashes", "commit"},
+                {"upto_seq", "head", "count",
+                 "name_hashes", "commit", "heads"}) \
                 or type(seg["commit"]) is not str \
                 or not _SHA_RE.fullmatch(seg["commit"]) \
                 or type(seg["upto_seq"]) is not int \
@@ -1438,13 +1632,23 @@ def _valid_pruned_segments(val, seq):
                 or not prev < seg["upto_seq"] <= seq \
                 or type(seg["count"]) is not int \
                 or isinstance(seg["count"], bool) \
-                or seg["count"] <= 0 \
+                or seg["count"] != seg["upto_seq"] - prev \
                 or not (seg["head"] is None or (
                     type(seg["head"]) is str
                     and _SHA_RE.fullmatch(seg["head"]))) \
                 or not (seg["name_hashes"] is None or
                         _valid_name_hashes(
-                            seg["name_hashes"])):
+                            seg["name_hashes"])) or \
+                not (seg.get("heads") is None or (
+                    type(seg["heads"]) is list
+                    and len(seg["heads"])
+                    == seg["count"]
+                    and all(type(h) is str
+                            and _SHA_RE.fullmatch(h)
+                            for h in seg["heads"])
+                    and (seg["head"] is None
+                         or seg["heads"][-1]
+                         == seg["head"]))):
             return False
         prev = seg["upto_seq"]
     return True
@@ -1459,7 +1663,11 @@ def _segment_commit(prev_commit, seg):
         + (seg.get("head") or "null").encode() + b"\x00"
         + str(seg["count"]).encode() + b"\x00"
         + (",".join(union) if union else "null")
-        .encode()).hexdigest()
+        .encode()
+        + (b"\x00heads\x00" + ",".join(
+            seg["heads"]).encode()
+           if type(seg.get("heads")) is list
+           else b"")).hexdigest()
 
 
 def _recommit_segments(segs):
@@ -1511,7 +1719,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "allow_unbound=True and "
             "allow_rollback=True") from exc
     if type(doc) is not dict or doc.get("schema") not in (
-            _STATE_SCHEMA, _STATE_V3_SCHEMA,
+            _STATE_SCHEMA, _STATE_V4_SCHEMA,
+            _STATE_V3_SCHEMA,
             _STATE_V2_SCHEMA, _STATE_V1_SCHEMA) \
             or type(doc.get("dir_id")) is not str \
             or not re.fullmatch(r"[0-9a-f]{32}",
@@ -1524,7 +1733,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "-- operator repair: remove "
             f"{STATE_NAME} and recover with "
             "allow_unbound=True")
-    if doc["schema"] in (_STATE_SCHEMA, _STATE_V3_SCHEMA):
+    if doc["schema"] in (_STATE_SCHEMA, _STATE_V4_SCHEMA,
+                          _STATE_V3_SCHEMA):
         if set(doc) & {"seq", "head"} != {"seq", "head"} \
                 or type(doc["seq"]) is not int \
                 or isinstance(doc["seq"], bool) \
@@ -1541,27 +1751,45 @@ def _load_state(directory, derived_key=None, dir_fd=None,
     else:
         doc["seq"] = 0
         doc["head"] = _genesis_head(doc["dir_id"])
-    if doc["schema"] in (_STATE_SCHEMA,
+    if doc["schema"] in (_STATE_SCHEMA, _STATE_V4_SCHEMA,
                           _STATE_V3_SCHEMA) and \
             doc["seq"] == 0 and \
             doc["head"] != _genesis_head(doc["dir_id"]):
         raise PublishRefused(
             "publish journal state seq0 head junk; "
             "refusing")
-    if doc["schema"] == _STATE_SCHEMA:
+    if doc["schema"] in (_STATE_SCHEMA,
+                          _STATE_V4_SCHEMA):
+        _mig = doc.get("witness_migration_at_seq")
         if type(doc.get("external_anchor_seen")) \
                 is not bool or (
                 "witness_seen" in doc and type(
                     doc["witness_seen"]) is not bool) or (
                 "pruned_segments" in doc and not
                 _valid_pruned_segments(
-                    doc["pruned_segments"], doc["seq"])):
+                    doc["pruned_segments"], doc["seq"])) \
+                or (doc["schema"] == _STATE_SCHEMA
+                    and (type(doc.get("witness_seen"))
+                         is not bool
+                         or not _valid_pruned_segments(
+                             doc.get("pruned_segments"),
+                             doc["seq"])
+                         or not (_mig is None or (
+                             type(_mig) is int
+                             and not isinstance(
+                                 _mig, bool)
+                             and 0 <= _mig
+                             <= doc["seq"])))) \
+                or (doc["schema"] == _STATE_V4_SCHEMA
+                    and "witness_migration_at_seq"
+                    in doc):
             raise PublishRefused(
                 "publish journal state marker junk; "
                 "refusing")
     elif "external_anchor_seen" in doc or \
             "witness_seen" in doc or \
-            "pruned_segments" in doc:
+            "pruned_segments" in doc or \
+            "witness_migration_at_seq" in doc:
         raise PublishRefused(
             "publish journal state legacy marker junk; "
             "refusing")
@@ -1607,6 +1835,9 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             body.pop("external_anchor_seen", None)
             body.pop("witness_seen", None)
             body.pop("pruned_segments", None)
+            body.pop("witness_migration_at_seq", None)
+            body.pop("witness_home_shared_seen", None)
+            body.pop("witness_loc_hash", None)
         verified = derived_key is not None and \
             doc["key_id"] == _key_id(derived_key) and \
             type(doc["mac"]) is str and \
@@ -1626,7 +1857,10 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             doc["state_auth"] = \
                 "authenticated_unverified_override"
         else:
-            doc["state_auth"] = "hmac-sha256"
+            doc["state_auth"] = "hmac-sha256" + (
+                "+legacy_fields_unauthenticated"
+                if doc["schema"] != _STATE_SCHEMA
+                else "")
     elif derived_key is not None:
         if not allow_unauthenticated:
             raise PublishRefused(
@@ -1653,6 +1887,11 @@ def _load_state(directory, derived_key=None, dir_fd=None,
     doc.setdefault("external_anchor_seen", False)
     doc.setdefault("witness_seen", False)
     doc.setdefault("pruned_segments", [])
+    doc.setdefault("witness_migration_at_seq", None)
+    doc.setdefault("witness_home_shared_seen", False)
+    doc.setdefault("witness_loc_hash", None)
+    if doc["schema"] != _STATE_SCHEMA:
+        doc["_legacy_schema"] = doc["schema"]
     return doc
 
 
@@ -1669,6 +1908,15 @@ def _write_state(directory, state, derived_key, dir_fd):
                 state.get("witness_seen")),
             "pruned_segments": list(
                 state.get("pruned_segments") or []),
+            "witness_migration_at_seq": (
+                state.get("witness_migration_at_seq")
+                if type(state.get(
+                    "witness_migration_at_seq")) is int
+                else None),
+            "witness_home_shared_seen": bool(
+                state.get("witness_home_shared_seen")),
+            "witness_loc_hash":
+                state.get("witness_loc_hash"),
             "seen": state["seen"][-_SEEN_HARD_CAP:]}
     doc = dict(body)
     if derived_key is not None:
@@ -1712,6 +1960,31 @@ def _ensure_state(directory, derived_key, dir_fd,
     if any(a.get("witness_seen")
            for _w, a in anchors if a is not None):
         state["witness_seen"] = True
+    _mig_vals = [v for v in (
+        [state.get("witness_migration_at_seq")]
+        + [a.get("witness_migration_at_seq")
+           for _w, a in anchors if a is not None])
+        if type(v) is int]
+    if _mig_vals:
+        state["witness_migration_at_seq"] = max(
+            _mig_vals)
+    _legacy_anchor = any(
+        a.get("schema") != _ANCHOR_SCHEMA
+        and a.get("seq", 0) > 0
+        and a.get("witness_seen")
+        for _w, a in anchors if a is not None)
+    if (state.get("_legacy_schema")
+            or _legacy_anchor) and \
+            state.get("seq", 0) > 0 and (
+                state.get("witness_seen")
+                or state.get("pruned_segments")
+                or _resolve_witness_dir(
+                    directory)[0] is not None):
+        # Pre-/5 writer could drop witness/segments:
+        # history to here is migration-unverified.
+        state["witness_migration_at_seq"] = max(
+            state.get("witness_migration_at_seq")
+            or 0, state.get("seq", 0))
     state["anchor_mode"] = mode
     if "state-transplant-override" in \
             state.get("state_auth", ""):
@@ -1795,15 +2068,18 @@ def _record_seen(directory, txid, derived_key, dir_fd,
                 - len(_seen_before) + 1
             _upto = _first_seq + _dropped_n - 1
             _head = None
+            _heads = None
             if _first_seq == _prev_upto + 1 and \
                     _upto > _prev_upto:
                 _head = _segs[-1]["head"] if _segs \
                     else _genesis_head(state["dir_id"])
                 if _head is not None:
+                    _heads = []
                     for _i, _e in enumerate(_dropped):
                         _head = head_chain_next(
                             _head, _e["txid_sha256"],
                             _first_seq + _i)
+                        _heads.append(_head)
             _union = set()
             _union_ok = True
             for _e in _dropped:
@@ -1826,6 +2102,7 @@ def _record_seen(directory, txid, derived_key, dir_fd,
                         _upto + _i + 1)
                 if _chain != state.get("head"):
                     _head = None
+                    _heads = None
                     _union_ok = False
             if _upto > _prev_upto:
                 _segs.append({
@@ -1833,6 +2110,7 @@ def _record_seen(directory, txid, derived_key, dir_fd,
                     "count": _dropped_n,
                     "name_hashes": sorted(_union)
                     if _union_ok and _union else None,
+                    "heads": _heads,
                     "commit": "0" * 64})
                 while len(_segs) > 64:
                     _a, _b = _segs[0], _segs[1]
@@ -1844,12 +2122,20 @@ def _record_seen(directory, txid, derived_key, dir_fd,
                             set(_b["name_hashes"])
                         _u = sorted(_uu) \
                             if len(_uu) <= 512 else None
+                    _mh = None
+                    if type(_a.get("heads")) is list \
+                            and type(_b.get(
+                                "heads")) is list and \
+                            len(_a["heads"]) + len(
+                                _b["heads"]) <= 4096:
+                        _mh = _a["heads"] + _b["heads"]
                     _segs = [{
                         "upto_seq": _b["upto_seq"],
                         "head": _b["head"],
                         "count": _a["count"]
                         + _b["count"],
                         "name_hashes": _u,
+                        "heads": _mh,
                         "commit": "0" * 64}] + _segs[2:]
                 state["pruned_segments"] = \
                     _recommit_segments(_segs)
@@ -2402,6 +2688,7 @@ _ALARM_TOKENS = (
     "unauthenticated",
     "witness_unconfigured_after_seen",
     "witness_missing",
+    "witness_home_shared",
 )
 
 
@@ -2492,12 +2779,15 @@ def _restore_scope(mode):
             "allow_rollback_env_armed",
             "witness_unconfigured_after_seen",
             "witness_missing", "witness_genesis",
-            "witness_migration")
+            "witness_migration", "witness_home_shared")
     if "external_configured" in mode:
         if any(w in mode for w in weak) or \
                 "external_anchored" not in mode:
             return ("configured_external_weak_"
                     "unprotected")
+        if "witness_migrated_at_seq_" in mode:
+            return ("operator_configured_external_"
+                    "post_migration")
         return "operator_configured_external"
     if "witness_anchored" in mode and \
             "witness_configured" in mode:
@@ -2522,6 +2812,11 @@ def _restore_scope(mode):
                         "fork_unverified"))
                 for x in _segs):
             return "witness_weak_unprotected"
+        if "witness_migrated_at_seq_" in mode:
+            # Clean witness, but pre-migration history
+            # unverified: only records after the
+            # migration seq earn (seq check enforces).
+            return "witness_external_post_migration"
         return "witness_external"
     if "witness_unconfigured_after_seen" in mode:
         return "witness_unconfigured_unprotected"
@@ -2550,12 +2845,19 @@ def _status_doc(mode, alarms, blocked, st,
            "pruned_segments": list(
                (st or {}).get("pruned_segments")
                or []),
+           "witness_migration_at_seq": (
+               (st or {}).get(
+                   "witness_migration_at_seq")
+               if type((st or {}).get(
+                   "witness_migration_at_seq")) is int
+               else None),
            "restore_scope": scope or _restore_scope(mode)}
     doc["status_generation"] = _sha(json.dumps(
         {k: doc[k] for k in (
             "anchor_mode", "blocked", "seq", "head",
             "state_auth", "seen_txids",
             "seen_name_hashes", "pruned_segments",
+            "witness_migration_at_seq",
             "restore_scope")},
         sort_keys=True, separators=(",", ":"),
         allow_nan=False).encode("utf-8"))
@@ -2631,7 +2933,9 @@ def anchor_status(directory, key=None,
             None, ["anchor_unreadable"],
             f"anchor status unreadable: {exc}", None)
     _scope = _restore_scope(mode)
-    if _scope == "operator_configured_external":
+    if _scope in ("operator_configured_external",
+                  "operator_configured_external_"
+                  "post_migration"):
         _ext, _src = _resolve_external_anchor(
             anchor_path, directory)
         if _ext is not None and Path(_ext).parent == \
@@ -2991,6 +3295,17 @@ def _checkpoint_ancestry(status, pub_seq, pub_head,
         if upto == pub_seq and \
                 seg.get("head") == pub_head:
             boundary = True
+        elif prev < pub_seq < upto:
+            # Non-boundary pruned ancestry via
+            # per-entry heads (commit-covered, keyed
+            # state authenticated above).
+            _heads = seg.get("heads")
+            if type(_heads) is list and \
+                    len(_heads) == count and \
+                    _heads[pub_seq - prev - 1] == \
+                    pub_head and \
+                    _heads[-1] == seg.get("head"):
+                boundary = True
         prev = upto
     if not boundary:
         return False
@@ -3064,6 +3379,12 @@ def anchor_record_seq_check(pre, post, status,
             if type(status) is dict else
             "unknown_unverified",
             "require_external_anchor": None,
+            "witness_migration_at_seq": (
+                status.get("witness_migration_at_seq")
+                if type(status) is dict and type(
+                    status.get(
+                        "witness_migration_at_seq"))
+                is int else None),
             "current_alarms": list(
                 (status or {}).get("alarms") or [])
             if type(status) is dict else []}
@@ -3089,9 +3410,20 @@ def anchor_record_seq_check(pre, post, status,
     else:
         _require_ext = require_external_anchor
     info["require_external_anchor"] = _require_ext
+    _post_mig_ok = False
+    if info["restore_scope"] in (
+            "witness_external_post_migration",
+            "operator_configured_external_"
+            "post_migration"):
+        _peek = post.get("publish_seq") \
+            if type(post) is dict else None
+        _post_mig_ok = type(_peek) is int and \
+            info["witness_migration_at_seq"] \
+            is not None and _peek > \
+            info["witness_migration_at_seq"]
     if _require_ext and info["restore_scope"] not in (
             "operator_configured_external",
-            "witness_external"):
+            "witness_external") and not _post_mig_ok:
         return alarms, (
             "anchor restore scope "
             f"{info['restore_scope']} under "
@@ -3569,6 +3901,64 @@ def reader_lock_recheck(held):
     return None
 
 
+def _statx_btime_ns(dir_fd, name):
+    """Birth time via statx(2) or None when the fs/libc
+    does not provide it (named weaker identity, never
+    fabricated). Same-inode rewrite preserves btime;
+    rename/recreate restore changes it even when every
+    settable timestamp is restored."""
+    try:
+        import ctypes
+        class _Ts(ctypes.Structure):
+            _fields_ = [("sec", ctypes.c_int64),
+                        ("nsec", ctypes.c_uint32),
+                        ("res", ctypes.c_int32)]
+        class _Statx(ctypes.Structure):
+            _fields_ = [
+                ("mask", ctypes.c_uint32),
+                ("blksize", ctypes.c_uint32),
+                ("attributes", ctypes.c_uint64),
+                ("nlink", ctypes.c_uint32),
+                ("uid", ctypes.c_uint32),
+                ("gid", ctypes.c_uint32),
+                ("mode", ctypes.c_uint16),
+                ("spare0", ctypes.c_uint16),
+                ("ino", ctypes.c_uint64),
+                ("size", ctypes.c_uint64),
+                ("blocks", ctypes.c_uint64),
+                ("attr_mask", ctypes.c_uint64),
+                ("atime", _Ts), ("btime", _Ts),
+                ("ctime", _Ts), ("mtime", _Ts),
+                ("rdev_major", ctypes.c_uint32),
+                ("rdev_minor", ctypes.c_uint32),
+                ("dev_major", ctypes.c_uint32),
+                ("dev_minor", ctypes.c_uint32),
+                ("mnt_id", ctypes.c_uint64),
+                ("dio_mem", ctypes.c_uint32),
+                ("dio_off", ctypes.c_uint32),
+                ("spare", ctypes.c_uint64 * 12)]
+        libc = ctypes.CDLL(None, use_errno=True)
+        buf = _Statx()
+        # AT_SYMLINK_NOFOLLOW=0x100, STATX_BTIME=0x800
+        rc = libc.statx(dir_fd, name.encode(), 0x100,
+                        0x800, ctypes.byref(buf))
+        if rc != 0 or not (buf.mask & 0x800):
+            return None
+        return buf.btime.sec * 10**9 + buf.btime.nsec
+    except Exception:  # noqa: BLE001 - weaker named
+        return None
+
+
+def _identity_of(info, dir_fd, name):
+    return (info.st_dev, info.st_ino, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns,
+            info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink,
+            getattr(info, "st_blocks", None),
+            getattr(info, "st_rdev", None),
+            _statx_btime_ns(dir_fd, name))
+
+
 def reader_read(held, name):
     """Read one plain file name from the pinned locked
     directory inode (dir_fd-relative, O_NOFOLLOW,
@@ -3614,11 +4004,8 @@ def reader_read(held, name):
             chunks.append(chunk)
         after = os.fstat(fd)
         named = _stat_at(held._dir_fd, name)
-        identity = (before.st_dev, before.st_ino,
-                    before.st_size, before.st_mtime_ns,
-                    before.st_ctime_ns,
-                    before.st_mode, before.st_uid,
-                    before.st_gid, before.st_nlink)
+        identity = _identity_of(
+            before, held._dir_fd, name)
         if (before.st_dev, before.st_ino,
                 before.st_size, before.st_mtime_ns,
                 before.st_ctime_ns) != (
@@ -3818,6 +4205,7 @@ def reader_status_recheck(held, status, directory):
         allow_unbound=False)
     keys = ("seq", "head", "seen_txids",
             "seen_name_hashes", "pruned_segments",
+            "witness_migration_at_seq",
             "anchor_mode",
             "blocked", "state_auth", "restore_scope",
             "status_generation")
@@ -3880,10 +4268,8 @@ def reader_verify_unchanged(held, pairs):
         except OSError as exc:
             return (f"reader sandwich re-read refused "
                     f"{name}: {exc}")
-        if (_now.st_dev, _now.st_ino, _now.st_size,
-                _now.st_mtime_ns, _now.st_ctime_ns,
-                _now.st_mode, _now.st_uid,
-                _now.st_gid, _now.st_nlink) != _ids[name]:
+        if _identity_of(_now, held._dir_fd,
+                        name) != _ids[name]:
             return (f"reader sandwich {name} identity "
                     "drift during validation (byte-"
                     "identical restore via rewrite/"

@@ -253,9 +253,26 @@ def readiness(*, export=None, manifest=None, identity=None,
                     _ainfo.get("current_alarms") or \
                     _ainfo.get("state_auth") != \
                     "hmac-sha256" or \
-                    _ainfo.get("restore_scope") not in (
-                        "operator_configured_external",
-                        "witness_external") or \
+                    not (
+                        _ainfo.get("restore_scope") in (
+                            "operator_configured_external",
+                            "witness_external")
+                        or (_ainfo.get("restore_scope")
+                            in ("witness_external_"
+                                "post_migration",
+                                "operator_configured_"
+                                "external_post_migration")
+                            and type(_ainfo.get(
+                                "record_publish_seq"))
+                            is int
+                            and type(_ainfo.get(
+                                "witness_migration_at_seq"))
+                            is int
+                            and _ainfo[
+                                "record_publish_seq"]
+                            > _ainfo[
+                                "witness_migration_at_seq"])
+                    ) or \
                     any(t in _mode for t in (
                         "optout", "genesis",
                         "migration_unverified",

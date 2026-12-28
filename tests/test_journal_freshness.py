@@ -374,6 +374,15 @@ def test_state_downgrade_launder_replay_refused(tmp_path):
              "seq": state["seq"], "head": state["head"],
              "external_anchor_seen":
                  state["external_anchor_seen"],
+             "witness_seen": state["witness_seen"],
+             "pruned_segments":
+                 state["pruned_segments"],
+             "witness_migration_at_seq":
+                 state["witness_migration_at_seq"],
+             "witness_home_shared_seen":
+                 state["witness_home_shared_seen"],
+             "witness_loc_hash":
+                 state["witness_loc_hash"],
              "seen": []}
     path.write_text(json.dumps(state))
     (tmp_path / journal.JOURNAL_NAME).write_bytes(
