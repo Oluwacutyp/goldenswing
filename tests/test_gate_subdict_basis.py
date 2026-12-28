@@ -384,9 +384,11 @@ def test_vertical_rollback_and_rollback_failure(
     calls = {"n": 0}
 
     def flaky(src, dst, **kw):
-        # Fail the first target swap (journal/state
-        # dotfile replaces are not swaps).
-        if not str(dst).startswith("."):
+        # Fail the first target swap (journal/state/
+        # anchor dotfile replaces are not swaps; the
+        # default sibling anchor dst is a full path
+        # whose basename is a dotfile).
+        if not Path(dst).name.startswith("."):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise OSError("injected swap failure")
@@ -407,7 +409,7 @@ def test_vertical_rollback_and_rollback_failure(
     calls["n"] = 0
 
     def flaky2(src, dst, **kw):
-        if not str(dst).startswith("."):
+        if not Path(dst).name.startswith("."):
             calls["n"] += 1
             if calls["n"] >= 1:
                 raise OSError("injected failure")

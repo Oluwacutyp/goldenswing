@@ -50,7 +50,7 @@ def test_seq_head_anchor_advance(tmp_path):
     d = tmp_path / "pub"
     _pub(d, key=KEY)
     st, an = _state(d), _anchor(d)
-    assert st["schema"] == "publish-journal-state/3"
+    assert st["schema"] == "publish-journal-state/4"
     assert st["seq"] == an["seq"] == 1
     assert st["head"] == an["head"]
     assert an["dir_id"] == st["dir_id"]
@@ -249,8 +249,16 @@ def test_unauthenticated_anchor_not_dressed(tmp_path):
     d = tmp_path / "pub"
     _pub(d)
     res = journal.recover_publish(d)
-    assert "in_dir_only" in res["anchor_mode"]
+    # Default sibling external anchor, named as such;
+    # unauthenticated never dressed as authenticated.
+    assert "external_default_sibling" in \
+        res["anchor_mode"]
+    assert "unauthenticated_no_key" in \
+        res["anchor_mode"]
     assert "mac" not in _anchor(d)
+    ext = journal.default_external_anchor_path(d)
+    assert ext.exists() and "mac" not in json.loads(
+        ext.read_text())
 
 
 def test_reserved_names_refused(tmp_path):
@@ -374,7 +382,8 @@ def test_external_anchor_deleted_refused(tmp_path):
 def test_override_named_with_journal_and_publish(tmp_path):
     d = tmp_path / "pub"
     tx = _pub(d, key=KEY)
-    assert "in_dir_only" in tx.anchor_mode
+    assert "external_default_sibling" in tx.anchor_mode
+    assert "genesis_unverified" in tx.anchor_mode
     assert tx.seq == 1
     snap = (d / journal.STATE_NAME).read_bytes()
     _pub(d, b"v2", key=KEY)

@@ -40,7 +40,7 @@ def test_publish_and_recover_none(tmp_path):
         "auth_mode": "no_journal",
         "freshness_mode": "no_journal",
         "journal_age_s": None,
-        "anchor_mode": "in_dir_anchored[unauthenticated_no_key]+in_dir_only"}
+        "anchor_mode": "in_dir_anchored[unauthenticated_no_key]+external_anchored[unauthenticated_no_key]+external_default_sibling"}
     # Legacy lock persists by design: mixed-version
     # exclusion (never unlinked).
     assert (tmp_path / journal.LOCK_NAME).exists()

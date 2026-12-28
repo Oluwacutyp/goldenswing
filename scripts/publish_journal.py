@@ -145,11 +145,54 @@ GS_PUBLISH_JOURNAL_ANCHOR_PATH (or anchor_path=)
 to a file outside the publish directory and the
 same monotonic record is written there too, so a
 whole-directory snapshot restore mismatches it.
-With no external anchor configured anchor_mode
-names in_dir_only and whole-directory restore
-remains outside protection, never dressed as
-anchored. Legacy /1-/4 journals and /1-/2 state
-migrate named unsequenced-legacy / seq 0.
+External anchor default wiring: with no configured
+path, a default sibling anchor is derived in the
+publish directory's parent
+(.<name>.publish-journal.<path-hash>.anchor), so
+every caller (gate verdict, context maps, vertical
+bundle) is externally anchored without wiring a
+path, and deleting state+in-dir anchor -- or the
+whole directory, recreated at the same path -- is
+caught by the surviving sibling. The sibling is
+named external_default_sibling, never dressed as an
+operator-configured external anchor: restoring the
+parent too, or deleting the sibling, remains
+outside protection. A world-writable or unwritable
+parent makes the default unavailable by name
+(external_default_unavailable_*_in_dir_only);
+explicit opt-out is anchor_path=False or
+GS_PUBLISH_JOURNAL_ANCHOR_PATH=none|off, named
+external_optout_in_dir_only. Legacy directories
+published before default wiring (state+in-dir anchor
+present and agreeing, no default sibling yet)
+migrate named external_default_sibling_migration_
+unverified and heal the sibling. State schema /4
+and anchor schema /2 record external_anchor_seen
+once an external anchor has been written, so a
+post-wiring snapshot restore plus sibling deletion
+refuses external_missing instead of re-migrating;
+only pre-marker legacy snapshots migrate, named.
+Opt-out with a surviving sibling still checks it
+(ahead/fork refuses). Anchor-behind heal with
+unverifiable ancestry refuses unless allow_rollback
+(heal_forward_fork_unverified is a gate, not just
+a name). Newly-configured external anchor migrates
+named when in-dir/default anchors agree; configured
+deletion after marker refuses. External anchor
+writability is preflighted before staging/swap. Genesis honesty: no
+state and no anchor anywhere is named
+anchor_genesis_unverified -- indistinguishable from
+state+anchors all deleted, never dressed as proven
+first use. A persistently-set ALLOW_ROLLBACK env is
+named allow_rollback_env_armed on every mode (and
+*_override_env_persistent when it fires; explicit
+False vetoes it, named env_vetoed). Anchor-behind
+heal-forward verifies ancestry when the seen ledger
+chains anchor head -> state head
+(heal_forward_ancestry_verified), else remains
+heal_forward_fork_unverified. Legacy /1-/4 journals
+and /1-/2 state migrate named unsequenced-legacy /
+seq 0.
 
 Path-race narrowing: locked file operations
 (stage/backup/journal/target read, write, replace,
@@ -170,6 +213,7 @@ import os
 import re
 import secrets
 import time
+from itertools import permutations
 import stat as _stat
 from pathlib import Path
 
@@ -181,9 +225,11 @@ _SCHEMA = "publish-journal/5"
 _V4_SCHEMA = "publish-journal/4"
 _V3_SCHEMA = "publish-journal/3"
 _V2_SCHEMA = "publish-journal/2"
-_STATE_SCHEMA = "publish-journal-state/3"
+_STATE_SCHEMA = "publish-journal-state/4"
+_STATE_V3_SCHEMA = "publish-journal-state/3"
 _STATE_V2_SCHEMA = "publish-journal-state/2"
-_ANCHOR_SCHEMA = "publish-journal-anchor/1"
+_ANCHOR_SCHEMA = "publish-journal-anchor/2"
+_ANCHOR_V1_SCHEMA = "publish-journal-anchor/1"
 _STATE_V1_SCHEMA = "publish-journal-state/1"
 _FRESH_TTL_S = 30 * 24 * 3600
 _FUTURE_SKEW_S = 300
@@ -450,26 +496,33 @@ def _anchor_mac(key, body) -> str:
                     hashlib.sha256).hexdigest()
 
 
-def _external_anchor_path(anchor_path=None,
-                          directory=None):
-    raw = anchor_path if anchor_path is not None else \
-        os.environ.get(
-            "GS_PUBLISH_JOURNAL_ANCHOR_PATH")
-    if raw is None:
+_ANCHOR_PATH_ENV = "GS_PUBLISH_JOURNAL_ANCHOR_PATH"
+
+
+def default_external_anchor_path(directory):
+    """Derived sibling anchor path, or None at root.
+    Hash of the canonical publish path (path itself
+    never stored in the anchor) distinguishes
+    same-basename directories and survives whole-
+    directory deletion/recreation at the same path."""
+    if directory is None:
         return None
-    if type(raw) is not str and not isinstance(raw, Path):
-        raise PublishRefused("anchor_path junk")
-    raw = str(raw)
-    if raw.strip() and not os.path.isabs(raw):
-        raise PublishRefused(
-            "publish journal external anchor path must "
-            "be absolute (relative is cwd-dependent); "
-            "refusing")
-    if not raw.strip():
-        raise PublishRefused(
-            "GS_PUBLISH_JOURNAL_ANCHOR_PATH empty; "
-            "refusing (never silently unanchored)")
-    path = Path(os.path.abspath(raw))
+    directory = Path(os.path.abspath(str(directory)))
+    parent, name = directory.parent, directory.name
+    if not name or parent == directory:
+        return None
+    digest = hashlib.sha256(
+        _ANCHOR_DOMAIN + b"default\x00"
+        + os.path.realpath(str(directory)).encode(
+            "utf-8", "surrogateescape")).hexdigest()[:16]
+    short = name.encode(
+        "utf-8", "surrogateescape")[:80].decode(
+            "utf-8", "ignore")
+    return parent / (
+        f".{short}.publish-journal.{digest}.anchor")
+
+
+def _validate_external_path(path, directory):
     if path.is_symlink() or path.is_dir() \
             or not path.parent.is_dir() \
             or path.parent.is_symlink() \
@@ -496,6 +549,174 @@ def _external_anchor_path(anchor_path=None,
     return path
 
 
+def _shared_suffix(path):
+    """Naming for group/world-writable anchor parent,
+    ancestors, or anchor file. Naming only for
+    configured/existing anchors; a non-sticky
+    world-writable parent still makes a new default
+    unavailable (sticky deletion-protected is named
+    and allowed)."""
+    tags = []
+    try:
+        parent_mode = os.stat(path.parent).st_mode
+    except OSError:
+        parent_mode = 0
+    if parent_mode & 0o002 and parent_mode & 0o1000:
+        tags.append("sticky_shared_parent")
+    elif parent_mode & 0o002:
+        tags.append("shared_parent")
+    elif parent_mode & 0o020:
+        tags.append("group_writable_parent")
+    for anc in path.parent.parents:
+        try:
+            mode = os.stat(anc).st_mode
+        except OSError:
+            continue
+        if mode & 0o002 and not mode & 0o1000:
+            tags.append("shared_ancestor")
+            break
+    if os.path.lexists(path):
+        try:
+            if os.stat(path).st_mode & 0o022:
+                tags.append("anchor_writable_by_others")
+        except OSError:
+            pass
+    return "".join("_" + t for t in tags)
+
+
+def _resolve_external_anchor(anchor_path=None,
+                             directory=None):
+    """(path|None, source). Explicit arg wins, then
+    env, then the derived default sibling. False /
+    env none|off is explicit opt-out, named -- never
+    silently unanchored. A default whose parent is
+    world-writable/unwritable/aliased is unavailable
+    by name; an existing default anchor is always
+    loaded (chmod cannot launder its deletion)."""
+    if anchor_path is False:
+        return None, "external_optout_explicit"
+    if type(anchor_path) is bool:
+        raise PublishRefused("anchor_path junk")
+    raw = anchor_path if anchor_path is not None else \
+        os.environ.get(_ANCHOR_PATH_ENV)
+    if raw is not None:
+        if type(raw) is not str and \
+                not isinstance(raw, Path):
+            raise PublishRefused("anchor_path junk")
+        raw = str(raw)
+        if raw.strip().lower() in ("none", "off"):
+            return None, (
+                "external_optout_explicit"
+                if anchor_path is not None
+                else "external_optout_env")
+        if raw.strip() and not os.path.isabs(raw):
+            raise PublishRefused(
+                "publish journal external anchor path must "
+                "be absolute (relative is cwd-dependent); "
+                "refusing")
+        if not raw.strip():
+            raise PublishRefused(
+                "GS_PUBLISH_JOURNAL_ANCHOR_PATH empty; "
+                "refusing (never silently unanchored)")
+        path = Path(os.path.abspath(raw))
+        return _validate_external_path(path, directory), (
+            "external_configured_explicit"
+            if anchor_path is not None
+            else "external_configured_env") \
+            + _shared_suffix(path)
+    default = default_external_anchor_path(directory)
+    if default is None:
+        return None, "external_default_unavailable_root"
+    if os.path.lexists(default):
+        return _validate_external_path(
+            default, directory), \
+            "external_default_sibling" \
+            + _shared_suffix(default)
+    parent = default.parent
+    try:
+        info = os.stat(parent)
+    except OSError:
+        return None, \
+            "external_default_unavailable_missing_parent"
+    if parent.is_symlink() or any(
+            q.is_symlink() for q in parent.parents):
+        return None, \
+            "external_default_unavailable_aliased_parent"
+    if info.st_mode & 0o002 and not info.st_mode & 0o1000:
+        return None, \
+            "external_default_unavailable_shared_parent"
+    if not os.access(parent, os.W_OK | os.X_OK):
+        return None, \
+            "external_default_unavailable_unwritable_parent"
+    return default, "external_default_sibling" \
+        + _shared_suffix(default)
+
+
+def _external_anchor_path(anchor_path=None,
+                          directory=None):
+    return _resolve_external_anchor(
+        anchor_path, directory)[0]
+
+
+def _anchor_source_suffix(source):
+    if source.startswith("external_configured"):
+        return source
+    if source.startswith("external_default_sibling"):
+        return source
+    if source.startswith("external_optout"):
+        return "external_optout_in_dir_only"
+    return source + "_in_dir_only"
+
+
+def _heal_ancestry_verified(state, anchor):
+    """True iff the last (seq delta) seen-ledger hashes
+    chain anchor head -> state head in some order
+    (stored order tried first; permutations bounded).
+    Proves ancestry of the heal, not authorship --
+    anchor_auth naming still applies."""
+    delta = state.get("seq", 0) - anchor["seq"]
+    seen = state.get("seen") or []
+    if delta <= 0 or len(seen) < delta:
+        return False
+    hashes = [e["txid_sha256"] for e in seen[-delta:]]
+    orders = [tuple(hashes)]
+    if 1 < delta <= 6:
+        orders += [o for o in permutations(hashes)
+                   if o != orders[0]]
+    for order in orders:
+        head = anchor["head"]
+        for i, digest in enumerate(order):
+            head = hashlib.sha256(
+                _ANCHOR_DOMAIN + head.encode() + b"\x00"
+                + digest.encode() + b"\x00"
+                + str(anchor["seq"] + i + 1).encode()
+            ).hexdigest()
+        if head == state.get("head"):
+            return True
+    return False
+
+
+def _preflight_external(directory, anchor_path=None):
+    """Refuse before staging/swap when the external
+    anchor cannot be written (parent/file permission),
+    instead of failing at completion after the swap.
+    ENOSPC-class failures cannot be probed and remain
+    journal-kept recovery-owed at completion."""
+    ext, source = _resolve_external_anchor(
+        anchor_path, directory)
+    if ext is None:
+        return
+    if not os.access(ext.parent, os.W_OK | os.X_OK) \
+            or (os.path.lexists(ext)
+                and not os.access(ext, os.W_OK)):
+        raise PublishRefused(
+            f"publish journal external anchor not "
+            f"writable preflight ({source}: {ext}); "
+            "refusing before any swap -- repair the "
+            "anchor path or explicitly opt out with "
+            "GS_PUBLISH_JOURNAL_ANCHOR_PATH=none")
+
+
 def _parse_anchor(raw, derived_key, allow_unauthenticated):
     def _no_dupes(pairs):
         doc = {}
@@ -515,7 +736,8 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
             "then remove the anchor and recover with "
             "allow_rollback=True") from exc
     if type(doc) is not dict \
-            or doc.get("schema") != _ANCHOR_SCHEMA \
+            or doc.get("schema") not in (
+                _ANCHOR_SCHEMA, _ANCHOR_V1_SCHEMA) \
             or type(doc.get("dir_id")) is not str \
             or not re.fullmatch(r"[0-9a-f]{32}",
                                 doc["dir_id"]) \
@@ -533,15 +755,33 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
                 {"schema", "dir_id", "dir_binding", "seq",
                  "head", "updated_at"},
                 {"schema", "dir_id", "dir_binding", "seq",
-                 "head", "updated_at", "mac", "key_id"}):
+                 "head", "updated_at", "mac", "key_id"},
+                {"schema", "dir_id", "dir_binding", "seq",
+                 "head", "updated_at",
+                 "external_anchor_seen"},
+                {"schema", "dir_id", "dir_binding", "seq",
+                 "head", "updated_at",
+                 "external_anchor_seen",
+                 "mac", "key_id"}):
         raise PublishRefused(
             "publish journal anchor schema junk; "
             "refusing -- operator repair: verify state, "
             "then remove the anchor and recover with "
             "allow_rollback=True")
+    if doc["schema"] == _ANCHOR_SCHEMA:
+        if type(doc.get("external_anchor_seen")) \
+                is not bool:
+            raise PublishRefused(
+                "publish journal anchor marker junk; "
+                "refusing")
+    elif "external_anchor_seen" in doc:
+        raise PublishRefused(
+            "publish journal anchor legacy marker junk; "
+            "refusing")
     if "mac" in doc:
         body = {k: doc[k] for k in doc
-                if k not in ("mac", "key_id")}
+                if k not in ("mac", "key_id",
+                             "anchor_auth")}
         verified = derived_key is not None and \
             doc["key_id"] == _key_id(derived_key) and \
             type(doc["mac"]) is str and \
@@ -568,6 +808,7 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
             "unauthenticated_downgrade_override"
     else:
         doc["anchor_auth"] = "unauthenticated_no_key"
+    doc.setdefault("external_anchor_seen", False)
     return doc
 
 
@@ -598,7 +839,8 @@ def _load_anchors(directory, derived_key, dir_fd,
             derived_key, allow_unauthenticated)))
     if not any(w == "in_dir" for w, _ in out):
         out.append(("in_dir_missing", None))
-    ext = _external_anchor_path(anchor_path, directory)
+    ext, source = _resolve_external_anchor(
+        anchor_path, directory)
     if ext is not None:
         if os.path.lexists(ext):
             out.append(("external", _parse_anchor(
@@ -606,6 +848,28 @@ def _load_anchors(directory, derived_key, dir_fd,
                 allow_unauthenticated)))
         else:
             out.append(("external_missing", None))
+    elif source.startswith(
+            "external_default_unavailable"):
+        # Unavailable default after completions must not
+        # launder a deleted default anchor: missing
+        # entry refuses at seq>0 like any deletion.
+        out.append(("external_missing", None))
+    if source.startswith("external_optout") or (
+            ext is not None
+            and source.startswith("external_configured")
+            and not os.path.lexists(ext)):
+        # Surviving default sibling is still checked
+        # under opt-out (ahead/fork refuses) and proves
+        # configured-anchor migration vs deletion.
+        default = default_external_anchor_path(directory)
+        if default is not None and os.path.lexists(
+                default) and default != ext:
+            _validate_external_path(default, directory)
+            out.append((
+                "external_default_sibling_present",
+                _parse_anchor(
+                    default.read_bytes(), derived_key,
+                    allow_unauthenticated)))
     return out
 
 
@@ -622,15 +886,44 @@ def _check_anchor(directory, state, anchors,
             type(allow_rollback) is not bool:
         raise PublishRefused(
             "allow_rollback junk (exact bool only)")
+    rollback_env = os.environ.get(
+        "GS_PUBLISH_JOURNAL_ALLOW_ROLLBACK") == "1"
+    rollback_source = "explicit"
     if allow_rollback is None:
-        allow_rollback = os.environ.get(
-            "GS_PUBLISH_JOURNAL_ALLOW_ROLLBACK") == "1"
+        allow_rollback = rollback_env
+        rollback_source = "env_persistent"
     if allow_unbound is None:
         allow_unbound = os.environ.get(
             "GS_PUBLISH_JOURNAL_ALLOW_UNBOUND") == "1"
+    _ext, source = _resolve_external_anchor(
+        anchor_path, directory)
+    suffix = _anchor_source_suffix(source)
+    armed = ""
+    if rollback_env and allow_rollback:
+        armed = "+allow_rollback_env_armed"
+    elif rollback_env and not allow_rollback:
+        armed = "+allow_rollback_env_vetoed"
+    def _ovr(name):
+        return f"{name}_override_{rollback_source}"
     real = [(w, a) for w, a in anchors if a is not None]
+    marker_seen = bool(state and state.get(
+        "external_anchor_seen")) or any(
+            a.get("external_anchor_seen")
+            for _w, a in real)
+    def _agreeing(where):
+        return state is not None and any(
+            w == where and a is not None
+            and a["dir_id"] == state["dir_id"]
+            and a["seq"] <= state.get("seq", 0)
+            and (a["head"] == state.get("head")
+                 if a["seq"] == state.get("seq", 0)
+                 else _heal_ancestry_verified(state, a))
+            for w, a in anchors)
     if not real and state is None:
-        return "anchor_genesis"
+        # Genesis honesty: no state, no anchor anywhere
+        # is indistinguishable from all deleted.
+        return ("anchor_genesis_unverified+" + suffix
+                + armed)
     modes = []
     for where, anchor in anchors:
         if anchor is None:
@@ -639,6 +932,52 @@ def _check_anchor(directory, state, anchors,
             # after completions absence is deletion
             # evidence and refuses unless override.
             if state is not None and \
+                    state.get("seq", 0) > 0 and \
+                    where == "external_missing" and \
+                    source.startswith(
+                        "external_default_sibling") and \
+                    not marker_seen and \
+                    "state-transplant-override" not in \
+                    state.get("state_auth", "") and \
+                    _agreeing("in_dir"):
+                # Pre-marker legacy migration (see
+                # docstring): named unverified, sibling
+                # healed on completion/recovery. Once
+                # the marker exists, missing sibling is
+                # deletion and refuses below.
+                modes.append(
+                    "external_default_sibling_"
+                    "migration_unverified")
+            elif state is not None and \
+                    state.get("seq", 0) > 0 and \
+                    where == "external_missing" and \
+                    source.startswith(
+                        "external_configured") and \
+                    _agreeing("in_dir") and (
+                        not marker_seen or _agreeing(
+                            "external_default_sibling_"
+                            "present")):
+                # Newly-configured anchor wiring upgrade,
+                # not deletion: in-dir (and surviving
+                # default sibling when marker exists)
+                # agree with state. Named unverified.
+                modes.append(
+                    "external_configured_"
+                    "migration_unverified")
+            elif state is not None and \
+                    state.get("seq", 0) > 0 and \
+                    where == "external_missing" and \
+                    allow_unbound and \
+                    "state-transplant-override" in \
+                    state.get("state_auth", ""):
+                # Moved directory under explicit
+                # allow_unbound: default sibling anchor
+                # legitimately absent at the new path;
+                # completion writes it there. Named,
+                # never silent.
+                modes.append(
+                    "external_missing_moved_dir_override")
+            elif state is not None and \
                     state.get("seq", 0) > 0:
                 if not allow_rollback:
                     raise PublishRefused(
@@ -648,21 +987,24 @@ def _check_anchor(directory, state, anchors,
                         "(anchor deleted); refusing -- "
                         "operator may pass "
                         "allow_rollback=True")
-                modes.append(f"{where}_override")
+                modes.append(_ovr(where))
             else:
-                modes.append(f"{where}_genesis")
+                modes.append(
+                    f"{where}_genesis_unverified")
             continue
         if state is None:
             if not allow_rollback:
                 raise PublishRefused(
                     f"publish journal state missing but "
                     f"{where} anchor present at seq "
-                    f"{anchor['seq']} (state deleted; "
+                    f"{anchor['seq']} (state deleted or "
+                    "shared external anchor across "
+                    "directories; "
                     "allow_unbound alone does not launder "
                     "this); refusing -- operator may pass "
                     "allow_rollback=True or set "
                     "GS_PUBLISH_JOURNAL_ALLOW_ROLLBACK=1")
-            modes.append(f"{where}_state_missing_override")
+            modes.append(_ovr(f"{where}_state_missing"))
             continue
         if anchor["dir_id"] != state["dir_id"]:
             if not allow_rollback:
@@ -673,10 +1015,12 @@ def _check_anchor(directory, state, anchors,
                     "across directories); refusing -- "
                     "operator may pass "
                     "allow_rollback=True")
-            modes.append(f"{where}_dir_mismatch_override")
+            modes.append(_ovr(f"{where}_dir_mismatch"))
             continue
+        binding_mismatch = False
         if anchor["dir_binding"] != _dir_binding(
                 directory, dir_fd):
+            binding_mismatch = True
             if not (allow_rollback or allow_unbound):
                 raise PublishRefused(
                     f"publish journal {where} anchor "
@@ -698,7 +1042,7 @@ def _check_anchor(directory, state, anchors,
                     "operator may pass "
                     "allow_rollback=True or set "
                     "GS_PUBLISH_JOURNAL_ALLOW_ROLLBACK=1")
-            modes.append(f"{where}_rollback_override")
+            modes.append(_ovr(f"{where}_rollback"))
         elif anchor["seq"] == state.get("seq", 0) and \
                 anchor["head"] != state.get("head"):
             if not allow_rollback:
@@ -708,23 +1052,43 @@ def _check_anchor(directory, state, anchors,
                     f"{anchor['seq']}; refusing -- "
                     "operator may pass "
                     "allow_rollback=True")
-            modes.append(f"{where}_fork_override")
+            modes.append(_ovr(f"{where}_fork"))
         elif anchor["seq"] < state.get("seq", 0):
-            modes.append(
-                f"{where}_heal_forward_fork_unverified"
-                f"[{anchor.get('anchor_auth')}]")
-        else:
+            if _heal_ancestry_verified(state, anchor):
+                if not binding_mismatch:
+                    modes.append(
+                        f"{where}_heal_forward_"
+                        "ancestry_verified"
+                        f"[{anchor.get('anchor_auth')}]")
+            elif not allow_rollback:
+                raise PublishRefused(
+                    f"publish journal {where} anchor "
+                    f"behind state (seq {anchor['seq']} "
+                    f"< {state.get('seq', 0)}) with "
+                    "unverifiable ancestry (fork, "
+                    "restore+opt-out surpass, or pruned "
+                    "seen ledger); refusing -- operator "
+                    "may pass allow_rollback=True")
+            else:
+                modes.append(
+                    _ovr(f"{where}_heal_forward_"
+                         "fork_unverified")
+                    + f"[{anchor.get('anchor_auth')}]")
+        elif not binding_mismatch:
             modes.append(
                 f"{where}_anchored"
                 f"[{anchor.get('anchor_auth')}]")
-    ext = _external_anchor_path(anchor_path, directory)
-    if ext is None:
-        modes.append("in_dir_only")
-    return "+".join(modes)
+    modes.append(suffix)
+    return "+".join(modes) + armed
 
 
 def _write_anchors(directory, state, derived_key,
                    dir_fd, anchor_path=None):
+    ext, source = _resolve_external_anchor(
+        anchor_path, directory)
+    seen = bool(state.get("external_anchor_seen")
+                or ext is not None)
+    state["external_anchor_seen"] = seen
     body = {"schema": _ANCHOR_SCHEMA,
             "dir_id": state["dir_id"],
             "dir_binding": _dir_binding(
@@ -732,6 +1096,7 @@ def _write_anchors(directory, state, derived_key,
             "seq": state.get("seq", 0),
             "head": state.get(
                 "head", _genesis_head(state["dir_id"])),
+            "external_anchor_seen": seen,
             "updated_at": int(time.time())}
     doc = dict(body)
     if derived_key is not None:
@@ -743,15 +1108,26 @@ def _write_anchors(directory, state, derived_key,
     _write_fsync_at(dir_fd, tmp, raw, 0o600)
     _replace_at(dir_fd, tmp, ANCHOR_NAME)
     os.fsync(dir_fd)
-    ext = _external_anchor_path(anchor_path, directory)
     if ext is not None:
         etmp = ext.parent / (
             f".journal-anchor-tmp-{secrets.token_hex(8)}")
-        _write_fsync(etmp, raw, 0o600)
-        os.replace(etmp, ext)
-        _fsync_dir(ext.parent)
-    return "external_anchored" if ext is not None \
-        else "in_dir_only"
+        try:
+            _write_fsync(etmp, raw, 0o600)
+            os.replace(etmp, ext)
+            _fsync_dir(ext.parent)
+        except OSError as exc:
+            raise PublishRefused(
+                f"publish journal external anchor write "
+                f"failed ({source}: {exc}); journal kept "
+                "where present, recovery owed -- repair "
+                "the anchor path or explicitly opt out "
+                "with GS_PUBLISH_JOURNAL_ANCHOR_PATH=none"
+            ) from exc
+        return ("external_anchored"
+                if source.startswith(
+                    "external_configured")
+                else "external_default_sibling_anchored")
+    return _anchor_source_suffix(source)
 
 
 def _load_state(directory, derived_key=None, dir_fd=None,
@@ -795,8 +1171,8 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             "allow_unbound=True and "
             "allow_rollback=True") from exc
     if type(doc) is not dict or doc.get("schema") not in (
-            _STATE_SCHEMA, _STATE_V2_SCHEMA,
-            _STATE_V1_SCHEMA) \
+            _STATE_SCHEMA, _STATE_V3_SCHEMA,
+            _STATE_V2_SCHEMA, _STATE_V1_SCHEMA) \
             or type(doc.get("dir_id")) is not str \
             or not re.fullmatch(r"[0-9a-f]{32}",
                                 doc["dir_id"]) \
@@ -814,13 +1190,24 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                 {"schema", "dir_id", "seen", "seq", "head",
                  "mac", "key_id"},
                 {"schema", "dir_id", "seen", "seq", "head",
+                 "dir_binding", "mac", "key_id"},
+                {"schema", "dir_id", "seen", "seq", "head",
+                 "external_anchor_seen"},
+                {"schema", "dir_id", "seen", "seq", "head",
+                 "external_anchor_seen",
+                 "dir_binding"},
+                {"schema", "dir_id", "seen", "seq", "head",
+                 "external_anchor_seen",
+                 "mac", "key_id"},
+                {"schema", "dir_id", "seen", "seq", "head",
+                 "external_anchor_seen",
                  "dir_binding", "mac", "key_id"}):
         raise PublishRefused(
             "publish journal state schema junk; refusing "
             "-- operator repair: remove "
             f"{STATE_NAME} and recover with "
             "allow_unbound=True")
-    if doc["schema"] == _STATE_SCHEMA:
+    if doc["schema"] in (_STATE_SCHEMA, _STATE_V3_SCHEMA):
         if set(doc) & {"seq", "head"} != {"seq", "head"} \
                 or type(doc["seq"]) is not int \
                 or isinstance(doc["seq"], bool) \
@@ -837,11 +1224,22 @@ def _load_state(directory, derived_key=None, dir_fd=None,
     else:
         doc["seq"] = 0
         doc["head"] = _genesis_head(doc["dir_id"])
-    if doc["schema"] == _STATE_SCHEMA and \
+    if doc["schema"] in (_STATE_SCHEMA,
+                          _STATE_V3_SCHEMA) and \
             doc["seq"] == 0 and \
             doc["head"] != _genesis_head(doc["dir_id"]):
         raise PublishRefused(
             "publish journal state seq0 head junk; "
+            "refusing")
+    if doc["schema"] == _STATE_SCHEMA:
+        if type(doc.get("external_anchor_seen")) \
+                is not bool:
+            raise PublishRefused(
+                "publish journal state marker junk; "
+                "refusing")
+    elif "external_anchor_seen" in doc:
+        raise PublishRefused(
+            "publish journal state legacy marker junk; "
             "refusing")
     for entry in doc["seen"]:
         if type(entry) is not dict or set(entry) != {
@@ -875,10 +1273,11 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                 if k not in ("mac", "key_id",
                               "state_auth")}
         if doc["schema"] != _STATE_SCHEMA:
-            # Legacy writer MAC'd without seq/head;
-            # injected migration fields are not in body.
+            # Legacy writer MAC'd without seq/head/
+            # marker; injected fields are not in body.
             body.pop("seq", None)
             body.pop("head", None)
+            body.pop("external_anchor_seen", None)
         verified = derived_key is not None and \
             doc["key_id"] == _key_id(derived_key) and \
             type(doc["mac"]) is str and \
@@ -922,6 +1321,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
                 "operator may pass allow_unbound=True or set "
                 "GS_PUBLISH_JOURNAL_ALLOW_UNBOUND=1")
         doc["state_auth"] += "+state-transplant-override"
+    doc.setdefault("external_anchor_seen", False)
     return doc
 
 
@@ -932,6 +1332,8 @@ def _write_state(directory, state, derived_key, dir_fd):
             "seq": state.get("seq", 0),
             "head": state.get(
                 "head", _genesis_head(state["dir_id"])),
+            "external_anchor_seen": bool(
+                state.get("external_anchor_seen")),
             "seen": state["seen"][-_SEEN_HARD_CAP:]}
     doc = dict(body)
     if derived_key is not None:
@@ -949,6 +1351,7 @@ def _ensure_state(directory, derived_key, dir_fd,
                   allow_unauthenticated=None,
                   allow_unbound=None,
                   allow_rollback=None, anchor_path=None):
+    _preflight_external(directory, anchor_path)
     state = _load_state(directory, derived_key, dir_fd,
                         allow_unauthenticated,
                         allow_unbound)
@@ -967,6 +1370,9 @@ def _ensure_state(directory, derived_key, dir_fd,
         state["state_auth"] = "hmac-sha256" \
             if derived_key is not None else \
             "unauthenticated_no_key"
+    if any(a.get("external_anchor_seen")
+           for _w, a in anchors if a is not None):
+        state["external_anchor_seen"] = True
     state["anchor_mode"] = mode
     if "state-transplant-override" in \
             state.get("state_auth", ""):
@@ -974,7 +1380,8 @@ def _ensure_state(directory, derived_key, dir_fd,
         # publishes do not need a permanent env override.
         _write_state(directory, state, derived_key,
                      dir_fd)
-    if "heal_forward" in mode or "genesis" in mode:
+    if "heal_forward" in mode or "genesis" in mode \
+            or "migration_unverified" in mode:
         # Safe heals only. Override modes are NOT
         # consumed here: anchor lowering waits for
         # completion (_record_seen), so a crash after
@@ -998,6 +1405,8 @@ def _record_seen(directory, txid, derived_key, dir_fd,
         allow_unauthenticated, allow_unbound,
         allow_rollback, anchor_path)
     digest = _txid_hash(txid)
+    genesis_first = state.get("seq", 0) == 0 and \
+        not state["seen"]
     already = digest in [e["txid_sha256"]
                          for e in state["seen"]]
     if not already:
@@ -1031,11 +1440,16 @@ def _record_seen(directory, txid, derived_key, dir_fd,
     if len(state["seen"]) > _SEEN_HARD_CAP:
         pruned = len(state["seen"]) - _SEEN_HARD_CAP
         state["seen"] = state["seen"][-_SEEN_HARD_CAP:]
+    if _resolve_external_anchor(
+            anchor_path, directory)[0] is not None:
+        state["external_anchor_seen"] = True
     _write_state(directory, state, derived_key, dir_fd)
     written = _write_anchors(
         directory, state, derived_key, dir_fd,
         anchor_path)
     return pruned, state.get("anchor_mode", "") \
+        + ("+genesis_unverified_first_completion"
+           if genesis_first and not already else "") \
         + "->" + written
 
 
@@ -1650,7 +2064,7 @@ def _cleanup(directory: Path, doc: dict,
              derived_key=None, dir_fd=None,
              allow_unauthenticated=None,
              allow_unbound=None, allow_rollback=None,
-             anchor_path=None):
+             anchor_path=None, _mode_note=None):
     # Seen-ledger first: a crash after this point leaves
     # journal+seen with all targets new, which recovery
     # rolls forward as a no-op; a journal copied back
@@ -1664,6 +2078,17 @@ def _cleanup(directory: Path, doc: dict,
                 allow_unbound, seq=doc.get("seq"),
                 allow_rollback=allow_rollback,
                 anchor_path=anchor_path)
+            # Preserve pre-completion naming that the
+            # ensure-state heal would otherwise erase
+            # (migration/heal/genesis modes).
+            for _tok in ("migration_unverified",
+                         "heal_forward",
+                         "genesis_unverified",
+                         "moved_dir_override"):
+                if _mode_note and _tok in _mode_note \
+                        and _tok not in anchor_mode:
+                    anchor_mode += f"+pre:{_mode_note}"
+                    break
         except OSError as exc:
             raise PublishRefused(
                 f"publish cleanup: seen-ledger write "
@@ -1825,7 +2250,8 @@ def _recover_locked(directory: Path, key=None,
                 "override" in _amode
                 or (_st is not None
                     and "genesis" in _amode)
-                or "heal_forward" in _amode):
+                or "heal_forward" in _amode
+                or "migration_unverified" in _amode):
             # Operator-authorized rollback / crash-window
             # heal: re-anchor to current state (creating
             # fresh state when it was deleted under
@@ -1874,6 +2300,7 @@ def _recover_locked(directory: Path, key=None,
                 "journal_age_s": None,
                 "anchor_mode": _amode}
 
+    _preflight_external(directory, anchor_path)
     entries = doc["files"]
     _expected = doc["auth"].get("dir_binding") \
         if type(doc.get("auth")) is dict else None
@@ -1927,7 +2354,8 @@ def _recover_locked(directory: Path, key=None,
             pruned, anchor_mode = _cleanup(
                 directory, doc, derived, dir_fd,
                 allow_unauthenticated, allow_unbound,
-                allow_rollback, anchor_path)
+                allow_rollback, anchor_path,
+                _mode_note=doc.get("_anchor_mode"))
             return {"action": "rolled_forward",
                     "files": [e["name"] for e in entries],
                     "auth_mode": doc["auth_mode"],
@@ -1941,7 +2369,8 @@ def _recover_locked(directory: Path, key=None,
             pruned, anchor_mode = _cleanup(
                 directory, doc, derived, dir_fd,
                 allow_unauthenticated, allow_unbound,
-                allow_rollback, anchor_path)
+                allow_rollback, anchor_path,
+                _mode_note=doc.get("_anchor_mode"))
             return {"action": "rolled_back",
                     "files": [e["name"] for e in entries],
                     "auth_mode": doc["auth_mode"],
@@ -2002,7 +2431,8 @@ def _recover_locked(directory: Path, key=None,
         pruned, anchor_mode = _cleanup(
             directory, doc, derived, dir_fd,
             allow_unauthenticated, allow_unbound,
-            allow_rollback, anchor_path)
+            allow_rollback, anchor_path,
+            _mode_note=doc.get("_anchor_mode"))
         return {"action": "rolled_forward",
                 "files": [e["name"] for e in entries],
                 "auth_mode": doc["auth_mode"],
@@ -2057,7 +2487,8 @@ def _recover_locked(directory: Path, key=None,
     pruned, anchor_mode = _cleanup(
         directory, doc, derived, dir_fd,
         allow_unauthenticated, allow_unbound,
-        allow_rollback, anchor_path)
+        allow_rollback, anchor_path,
+        _mode_note=doc.get("_anchor_mode"))
     return {"action": "rolled_back",
             "files": [e["name"] for e in entries],
             "auth_mode": doc["auth_mode"],
@@ -2253,7 +2684,8 @@ def publish_files(directory, writes, *,
             allow_unauthenticated,
             allow_unbound=allow_unbound,
             allow_rollback=allow_rollback,
-            anchor_path=anchor_path)
+            anchor_path=anchor_path,
+            _mode_note=state.get("anchor_mode"))
     except SimulatedCrash:
         raise
     except PublishRefused:
