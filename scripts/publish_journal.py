@@ -11819,10 +11819,410 @@ def anchor_record_seq_check(pre, post, status,
                         "none_or_searchable"))
         _coh35("markers_present_values_"
                "coherence_trust", _mk_state)
+
+    def _finalize36():
+        def _coh36(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        def _names_ok(_v):
+            # _valid_name_hashes sorts/sets before
+            # element checks; raw nested/mixed
+            # junk must name, never crash.
+            return type(_v) is list and \
+                0 < len(_v) <= 512 and all(
+                    _sha(_x) for _x in _v) and \
+                _v == sorted(set(_v))
+        _seq = _raw("seq")
+        _seq_ok = _int(_seq)
+        _seen = _raw("seen_txids")
+        _seen_ok = type(_seen) is list and all(
+            _sha(_x) for _x in _seen)
+        if not _has("seq", "seen_txids") \
+                or not _seq_ok or not _seen_ok:
+            _sc_state = None
+        else:
+            # Each kept entry is a distinct
+            # publish, hard cap 4096. Legacy
+            # /1-/2 state loads seq 0 with kept
+            # seen and the offset never heals
+            # (+1 seq/+1 seen), so seen may
+            # exceed seq producer-genuinely;
+            # cap/uniqueness are the relation.
+            _sc_state = bool(
+                len(_seen) <= _SEEN_HARD_CAP
+                and len(set(_seen)) == len(_seen))
+        _coh36("seen_count_seq_coherence_trust",
+               _sc_state)
+        _names = _raw("seen_name_hashes")
+        if not _has("seen_txids",
+                    "seen_name_hashes") \
+                or not _seen_ok \
+                or type(_names) is not list:
+            _sn_state = None
+        else:
+            _sn_state = bool(
+                len(_names) == len(_seen)
+                and all(
+                    _n is None
+                    or _names_ok(_n)
+                    for _n in _names))
+        _coh36("seen_names_length_coherence_"
+               "trust", _sn_state)
+        _segs = _raw("pruned_segments")
+        _segs_list = type(_segs) is list
+        _upto = 0
+        _counts_ok = _segs_list and len(_segs) <= 64
+        if _counts_ok:
+            _prev = 0
+            for _seg in _segs:
+                if type(_seg) is not dict \
+                        or not _int(
+                            _seg.get("upto_seq"), 1) \
+                        or not _int(
+                            _seg.get("count"), 1) \
+                        or not _prev < _seg[
+                            "upto_seq"] \
+                        or _seg["count"] != _seg[
+                            "upto_seq"] - _prev:
+                    _counts_ok = False
+                    break
+                _prev = _seg["upto_seq"]
+            _upto = _prev
+        if not _has("seq", "pruned_segments") \
+                or not _seq_ok or not _segs_list:
+            _pc_state = None
+        else:
+            _pc_state = bool(
+                _counts_ok and _upto <= _seq)
+        _coh36("pruned_counts_seq_coherence_"
+               "trust", _pc_state)
+        if not _has("seq", "seen_txids",
+                    "pruned_segments") \
+                or not _seq_ok or not _seen_ok \
+                or not _segs_list:
+            _pp_state = None
+        else:
+            # Pruned entries and kept seen
+            # partition distinct txids: no
+            # overlap, no duplicates within or
+            # across segments (legacy offset
+            # breaks upto+seen<=seq arithmetic,
+            # disjointness does not). Segments
+            # without entries name via shape.
+            _entry_txids = []
+            _entries_ok = True
+            for _seg in _segs:
+                if type(_seg) is not dict:
+                    _entries_ok = False
+                    break
+                _entries = _seg.get("entries")
+                if _entries is None:
+                    continue
+                if type(_entries) is not list or \
+                        not all(
+                            type(_e) is dict
+                            and _sha(_e.get(
+                                "txid_sha256"))
+                            for _e in _entries):
+                    _entries_ok = False
+                    break
+                _entry_txids += [
+                    _e["txid_sha256"]
+                    for _e in _entries]
+            _pp_state = bool(
+                _counts_ok and _upto <= _seq
+                and _entries_ok
+                and len(set(_entry_txids))
+                == len(_entry_txids)
+                and not set(_entry_txids)
+                & set(_seen))
+        _coh36("pruned_seen_partition_"
+               "coherence_trust", _pp_state)
+        if not _has("pruned_segments") \
+                or not _segs_list:
+            _eh_state = None
+        else:
+            _eh_state = True
+            _seg_key_sets = (
+                {"upto_seq", "head", "count",
+                 "name_hashes", "commit"},
+                {"upto_seq", "head", "count",
+                 "name_hashes", "commit", "heads"},
+                {"upto_seq", "head", "count",
+                 "name_hashes", "commit", "heads",
+                 "entries"},
+                {"upto_seq", "head", "count",
+                 "name_hashes", "commit", "heads",
+                 "entries", "txid_bloom"},
+                {"upto_seq", "head", "count",
+                 "name_hashes", "commit", "heads",
+                 "txid_bloom"})
+            for _seg in _segs:
+                if type(_seg) is not dict \
+                        or not all(
+                            type(_k) is str
+                            for _k in _seg) \
+                        or set(_seg) not in \
+                        _seg_key_sets \
+                        or not _int(
+                            _seg.get("count"), 1) \
+                        or not _sha(
+                            _seg.get("commit")) \
+                        or not (
+                            _seg.get("head") is None
+                            or _sha(_seg.get(
+                                "head"))) \
+                        or not (
+                            _seg.get("name_hashes")
+                            is None
+                            or _names_ok(
+                                _seg.get(
+                                    "name_hashes"))):
+                    _eh_state = False
+                    break
+                _entries = _seg.get("entries")
+                if "entries" in _seg and \
+                        _entries is None:
+                    _eh_state = False
+                    break
+                if _entries is not None and not (
+                        type(_entries) is list
+                        and len(_entries)
+                        == _seg["count"]
+                        and all(
+                            type(_e) is dict
+                            and all(
+                                type(_k) is str
+                                for _k in _e)
+                            and set(_e) == {
+                                "txid_sha256",
+                                "name_hashes"}
+                            and _sha(_e.get(
+                                "txid_sha256"))
+                            and (_e.get(
+                                "name_hashes") is None
+                                or _names_ok(
+                                    _e.get(
+                                        "name_hashes")))
+                            for _e in _entries)):
+                    _eh_state = False
+                    break
+                if type(_entries) is list and \
+                        len(set(
+                            _e["txid_sha256"]
+                            for _e in _entries
+                            if type(_e) is dict
+                            and _sha(_e.get(
+                                "txid_sha256")))) \
+                        != len(_entries):
+                    _eh_state = False
+                    break
+                if type(_entries) is list:
+                    # Segment union is the sorted
+                    # entry-name union, None when
+                    # any entry names owed, union
+                    # empty, or over 512.
+                    _union = set()
+                    _union_ok = True
+                    for _e in _entries:
+                        if not _names_ok(
+                                _e.get("name_hashes")):
+                            _union_ok = False
+                            break
+                        _union |= set(
+                            _e["name_hashes"])
+                        if len(_union) > 512:
+                            _union_ok = False
+                            break
+                    _expected = sorted(_union) \
+                        if _union_ok and _union \
+                        else None
+                    if _seg.get("name_hashes") \
+                            != _expected:
+                        _eh_state = False
+                        break
+                _heads = _seg.get("heads")
+                if _heads is not None and not (
+                        type(_heads) is list
+                        and len(_heads)
+                        == _seg["count"]
+                        and all(_sha(_h)
+                                for _h in _heads)
+                        and len(set(_heads))
+                        == len(_heads)
+                        and (_seg.get("head")
+                             is None
+                             or _heads[-1]
+                             == _seg["head"])):
+                    _eh_state = False
+                    break
+                _bloom = _seg.get("txid_bloom")
+                if "txid_bloom" in _seg and \
+                        _bloom is None:
+                    _eh_state = False
+                    break
+                if _bloom is not None and not (
+                        type(_bloom) is str
+                        and len(_bloom)
+                        == _BLOOM_BITS // 4
+                        and all(
+                            _c in "0123456789abcdef"
+                            for _c in _bloom)):
+                    _eh_state = False
+                    break
+        _coh36("pruned_segment_entries_heads_"
+               "coherence_trust", _eh_state)
+        _est = _raw("pruned_bloom_fp_estimate")
+        if not _has("pruned_segments",
+                    "pruned_bloom_fp_estimate") \
+                or not _segs_list \
+                or not (_est is None
+                        or type(_est) is float):
+            _be_state = None
+        else:
+            # Recompute producer estimate from
+            # raw segment popcounts, bloom-only
+            # segments only (entries-complete
+            # answer exact, excluded).
+            _survive = 1.0
+            _any = False
+            for _seg in _segs:
+                if type(_seg) is not dict:
+                    continue
+                _bloom = _seg.get("txid_bloom")
+                if type(_bloom) is not str:
+                    continue
+                _entries = _seg.get("entries")
+                if type(_entries) is list \
+                        and _int(_seg.get("count")) \
+                        and len(_entries) >= _seg[
+                            "count"]:
+                    continue
+                if len(_bloom) != _BLOOM_BITS // 4 \
+                        or not all(
+                            _c in "0123456789abcdef"
+                            for _c in _bloom):
+                    continue
+                _bits = bin(int(
+                    _bloom, 16)).count("1")
+                _any = True
+                _survive *= 1.0 - (
+                    _bits / _BLOOM_BITS) ** _BLOOM_K
+            if not _any:
+                _be_state = _est is None
+            else:
+                _be_state = bool(
+                    type(_est) is float
+                    and 0.0 <= _est <= 1.0
+                    and abs(_est - (1.0 - _survive))
+                    <= 1e-12)
+        _coh36("bloom_estimate_segments_"
+               "coherence_trust", _be_state)
+        _head = _raw("head")
+        _auth = _raw("state_auth")
+        _auth_ok = type(_auth) is str and _auth in (
+            "hmac-sha256",
+            "hmac-sha256+legacy_fields_"
+            "unauthenticated",
+            "authenticated_unverified_override",
+            "unauthenticated_downgrade_override",
+            "unauthenticated_no_key",
+            "hmac-sha256+state-transplant-"
+            "override",
+            "hmac-sha256+legacy_fields_"
+            "unauthenticated+state-transplant-"
+            "override",
+            "authenticated_unverified_override"
+            "+state-transplant-override",
+            "unauthenticated_downgrade_override"
+            "+state-transplant-override",
+            "unauthenticated_no_key"
+            "+state-transplant-override")
+        if not _has("seq", "head", "state_auth") \
+                or not _seq_ok \
+                or not (_head is None
+                        or type(_head) is str) \
+                or not (_auth is None
+                        or type(_auth) is str):
+            _sh_state = None
+        elif _seq == 0:
+            # No state: both owed. Seq-0 state:
+            # genesis head + auth both present.
+            _sh_state = bool(
+                (_head is None and _auth is None)
+                or (_sha(_head) and _auth_ok))
+        else:
+            _sh_state = bool(
+                _sha(_head) and _auth_ok)
+        _coh36("seq_head_auth_coherence_trust",
+               _sh_state)
+        _alarms = _raw("alarms")
+        _blocked = _raw("blocked")
+        if not _has("alarms", "blocked") \
+                or type(_alarms) is not list:
+            _ab_state = None
+        else:
+            # Blocked non-None voids above; a
+            # coherent unblocked status carries
+            # producer alarm tokens only
+            # (anchor_alarms + extra alarms).
+            _alarm_ok = _ALARM_TOKENS + (
+                "anchor_mode_missing",
+                "anchor_mode_unknown",
+                "journal_present", "anchor_refused",
+                "anchor_unreadable",
+                "reader_lock_missing",
+                "unauthenticated_anchor_fork_named",
+                "pre_rotation_predecessor_verified",
+                "repair_epoch_blocked")
+            # Duplicates only where an extra
+            # alarm can repeat a mode token.
+            _dup_ok = (
+                "append_witness_unconfigured_"
+                "after_seen",
+                "append_witness_migration_"
+                "unverified",
+                "append_witness_behind_heal_owed",
+                "append_witness_unauthenticated")
+            _ab_state = bool(
+                _blocked is None
+                and len(_alarms) <= 40
+                and all(type(_a) is str
+                        and _a in _alarm_ok
+                        and _alarms.count(_a) <= (
+                            2 if _a in _dup_ok
+                            else 1)
+                        for _a in _alarms))
+        _coh36("alarms_blocked_coherence_trust",
+               _ab_state)
     _finalize32()
     _finalize33()
     _finalize34()
     _finalize35()
+    _finalize36()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
