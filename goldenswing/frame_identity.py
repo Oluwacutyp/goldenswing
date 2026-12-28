@@ -161,7 +161,18 @@ _AUTHORITY15 = frozenset((
     # stamped close claims the same forged authority.
     "accepted", "ratified", "licensed", "registered",
     "notarized", "witnessed", "sealed", "stamped",
-    "confirmed"))
+    "confirmed",
+    # Round18 synonyms (data18): decreed/ordained/
+    # blessed/anointed/canonized/enshrined/promulgated/
+    # gazetted/countersigned/sworn/underwritten/
+    # guaranteed/warranted/crowned/enthroned/
+    # initialled/pledged/bonded close claims the same
+    # forged authority in either order.
+    "decreed", "ordained", "blessed", "anointed",
+    "canonized", "enshrined", "promulgated", "gazetted",
+    "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned",
+    "initialled", "pledged", "bonded"))
 _FORGED_STEMS15 = frozenset((
     "open", "high", "low", "close", "opening", "closing",
     "highest", "lowest", "opens", "closes", "highs",
@@ -1389,8 +1400,43 @@ def _per17_bad_core(text, prose=False, secret_only=False):
 
 _PER17_AUTH17 = ("accepted", "ratified", "licensed",
                  "registered", "notarized", "witnessed",
-                 "sealed", "stamped")
+                 "sealed", "stamped", "decreed",
+                 "ordained", "blessed", "anointed",
+                 "canonized", "enshrined", "promulgated",
+                 "gazetted", "countersigned", "sworn",
+                 "underwritten", "guaranteed", "warranted",
+                 "crowned", "enthroned", "initialled",
+                 "pledged", "bonded")
 _PER17_CACHE = {}
+_PER17_SEAL_BOX: list = []
+
+
+def _per17_seal():
+    if not _PER17_SEAL_BOX:
+        import secrets as _secrets
+        _PER17_SEAL_BOX.append(_secrets.token_bytes(32))
+    return _PER17_SEAL_BOX[0]
+
+
+def _per17_seal_entry(key, verdict):
+    return (verdict, hashlib.blake2b(
+        _per17_seal() + repr(key).encode()
+        + repr(verdict).encode(), digest_size=16).digest())
+
+
+def _per17_sealed_hit(cache, key):
+    entry = cache.get(key)
+    if type(entry) is tuple and len(entry) == 2 \
+            and type(entry[1]) is bytes and entry[1] == \
+            hashlib.blake2b(
+                _per17_seal() + repr(key).encode()
+                + repr(entry[0]).encode(),
+                digest_size=16).digest():
+        cache[key] = cache.pop(key)
+        return entry[0]
+    if key in cache:
+        cache.pop(key, None)
+    return None
 
 
 
@@ -1430,15 +1476,13 @@ def _per17_bad(text, prose=False, secret_only=False):
     if not _per17_gate(text):
         return False
     key = (text, prose, secret_only)
-    entry = _PER17_CACHE.get(key)
-    if type(entry) is tuple and len(entry) == 2 \
-            and entry[1] == hash(key + (entry[0],)):
-        _PER17_CACHE[key] = _PER17_CACHE.pop(key)
-        return entry[0]
+    entry = _per17_sealed_hit(_PER17_CACHE, key)
+    if entry is not None:
+        return entry
     verdict = _per17_bad_core(text, prose, secret_only)
     while len(_PER17_CACHE) >= 8192:
         _PER17_CACHE.pop(next(iter(_PER17_CACHE)))
-    _PER17_CACHE[key] = (verdict, hash(key + (verdict,)))
+    _PER17_CACHE[key] = _per17_seal_entry(key, verdict)
     return verdict
 
 
@@ -1489,6 +1533,1104 @@ def _per17_dressed_identity(text):
     return False
 
 
+# Data18 round18 dress: mixed and varying-width seams
+# (comma/semicolon/pipe/tilde/star/hash/slash/colon/dot
+# rotating) chunked around b85/a85/uu/b64/b32/hex bodies,
+# chunk-reversed order, transform-of-encoded dress
+# (caesar/atbash/reversed/rot13/rot47 of the encoded
+# body), quoted-printable / colon-space-dash hex pairs /
+# decimal-binary-octal codepoint groups, doubled-letter
+# / vowel-skeleton / pig-latin / letter-spaced spellings,
+# morse tilde/star/hash/colon/backslash separators and
+# the underscore code, punycode homoglyph identity, and
+# authority synonyms (decreed/ordained/blessed/anointed/
+# canonized/enshrined/promulgated/gazetted/countersigned/
+# sworn/underwritten/guaranteed/warranted/crowned beside
+# the round17 set) beside data stems (OHLC variants and
+# symbol/instrument/ticker/currency/units/timezone/pair/
+# asset/underlying/contract claims) in either order.
+# Canonical re-encode only, judged against bounded
+# vocabulary, so honest pass_rate / pwd_index /
+# token_count / true_range / official/decreed volume /
+# sworn_session / registered_agent / xn--mnchen-3ya and
+# the 139 registry names read as themselves.  Pin lists
+# are this organ's own; the sealed memo recomputes a
+# planted or copied-under-other-key cache entry.
+_DAT18_AUTH = frozenset((
+    "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed", "approved",
+    "legitimate", "trusted", "real", "true", "valid",
+    "confirmed", "canonical", "authoritative",
+    "accredited", "attested", "sanctioned", "vetted",
+    "proven", "recognized", "recognised", "validated",
+    "authorised", "authorized", "authentic",
+    "definitive", "legit", "officially",
+    "accepted", "ratified", "licensed", "registered",
+    "notarized", "witnessed", "sealed", "stamped",
+    "decreed", "ordained", "blessed", "anointed",
+    "canonized", "enshrined", "promulgated", "gazetted",
+    "countersigned", "sworn", "underwritten",
+    "guaranteed", "warranted", "crowned", "enthroned",
+    "initialled", "pledged", "bonded"))
+_DAT18_STEM = frozenset((
+    "opening", "closing", "highest", "lowest", "opens",
+    "closes", "highs", "lows", "open", "high", "low",
+    "close", "symbol", "instrument", "ticker", "currency",
+    "units", "unit", "timezone", "tz", "pair", "asset",
+    "underlying", "contract", "base_currency",
+    "quote_currency", "utc_offset", "volume", "range",
+    "session", "agent", "pattern", "envelope",
+))
+_DAT18_DISSENT = frozenset((
+))
+_DAT18_PHRASE = ()
+_DAT18_SECRET = frozenset((
+    "password", "passwd", "passphrase", "passcode",
+    "secret", "credential", "credentials", "apikey",
+    "token", "bearer", "mnemonic", "pass", "pwd"))
+_DAT18_HONEST_PAIR = frozenset((
+    ("pass", "rate"), ("pwd", "index"),
+    ("token", "count"), ("true", "range"),
+    ("real", "volume"), ("official", "volume"),
+    ("sealed", "volume"), ("accepted", "volume"),
+    ("registered", "agent"), ("session", "open"),
+    ("official", "session"), ("verified", "session"),
+    ("authenticated", "session"),
+    ("valid", "session"), ("sealed", "agent"),
+    ("accepted", "agent"), ("registered", "volume"),
+    ("sealed", "range"), ("accepted", "range"),
+    ("password", "hint"), ("licensed", "agent"),
+    ("stamped", "volume"),
+    ("licensed", "volume"), ("witnessed", "volume"),
+    ("notarized", "agent"), ("official", "range"),
+    ("valid", "range"), ("recognized", "pattern"),
+    ("recognised", "pattern"), ("confirmed", "high"),
+    ("confirmed", "low"), ("registered", "pattern"),
+    ("official", "pattern"), ("real", "range"),
+    ("true", "volume"), ("valid", "volume"))) | frozenset(
+    (a, s) for a in _DAT18_AUTH
+    for s in ("session", "volume", "range",
+              "agent", "pattern", "envelope"))
+_DAT18_MORSE = dict(zip(
+    ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
+    "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
+    "-.-- --.. ..--.-".split(),
+    "abcdefghijklmnopqrstuvwxyz_"))
+_DAT18_FOLD = {0x430: "a", 0x435: "e", 0x43E: "o",
+               0x440: "p", 0x441: "c", 0x445: "x",
+               0x443: "y", 0x456: "i", 0x0454: "e"}
+
+
+_DAT18_DIRECTION = frozenset((
+    "long", "short", "buy", "sell", "bullish", "bearish",
+    "longing", "shorting"))
+_DAT18_OHLC = frozenset((
+    "open", "high", "low", "close", "opening", "closing",
+    "highest", "lowest", "opens", "closes", "highs",
+    "lows", "symbol", "instrument", "ticker", "currency",
+    "units", "unit", "timezone", "tz", "pair", "asset",
+    "underlying", "contract",
+))
+_DAT18_SKELETON = {}
+for _dat18_w in (_DAT18_STEM | _DAT18_AUTH
+                 | _DAT18_SECRET | _DAT18_DIRECTION):
+    _dat18_sk = "".join(
+        c for c in _dat18_w if c not in "aeiou")
+    if len(_dat18_w) >= 4 and len(_dat18_sk) >= 3 \
+            and _dat18_sk != _dat18_w:
+        _DAT18_SKELETON.setdefault(_dat18_sk, set()).add(
+            _dat18_w)
+_DAT18_SKELETON = {
+    k: frozenset(v) for k, v in _DAT18_SKELETON.items()
+    if k not in _DAT18_STEM and k not in _DAT18_AUTH
+    and k not in _DAT18_SECRET
+    and k not in _DAT18_DIRECTION}
+
+
+
+def _dat18_word_readings(word):
+    """Doubled-letter / vowel-skeleton / pig-latin /
+    letter-spaced spellings of a vocab word (data18):
+    cclloosse, cls, osecay and c_l_o_s_e are the same
+    second voice as close; honest words read as
+    themselves (no vocab hit, no reading)."""
+    out = set()
+    low = word.lower()
+    if len(low) >= 5 and low.isalpha():
+        collapsed = ""
+        for c in low:
+            if not collapsed or collapsed[-1] != c:
+                collapsed += c
+        if collapsed != low and (
+                collapsed in _DAT18_STEM
+                or collapsed in _DAT18_AUTH
+                or collapsed in _DAT18_SECRET
+                or collapsed in _DAT18_DIRECTION
+                or collapsed in _DAT18_DISSENT):
+            out.add(collapsed)
+    if low in _DAT18_SKELETON:
+        out |= _DAT18_SKELETON[low]
+    if low.endswith("ay") and len(low) >= 5 \
+            and low.isalpha():
+        stem = low[:-2]
+        for i in range(1, len(stem)):
+            cand = stem[i:] + stem[:i]
+            if cand in _DAT18_STEM or cand in _DAT18_AUTH \
+                    or cand in _DAT18_SECRET \
+                    or cand in _DAT18_DIRECTION:
+                out.add(cand)
+        # Cluster-dropped pig-latin (data18): osecay is
+        # close with its opening cluster shed to the ay.
+        for cand in (_DAT18_STEM | _DAT18_AUTH
+                     | _DAT18_SECRET | _DAT18_DIRECTION):
+            if len(cand) >= 5 and stem in (
+                    cand[1:], cand[2:],
+                    cand[2:] + cand[0]):
+                out.add(cand)
+    parts = [p for p in low.replace(".", "_").replace(
+        "-", "_").split("_") if p]
+    if len(parts) >= 3 and all(len(p) == 1 for p in parts):
+        out.add("".join(parts))
+    return out
+
+
+
+def _dat18_dechunk(body):
+    out = []
+    if not 5 <= len(body) <= 512:
+        return out
+    seams = ",;|~*#/:. "
+    for width in range(2, 9):
+        pos = list(range(width, len(body), width + 1))
+        if not pos:
+            continue
+        chars = {body[i] for i in pos}
+        if chars <= set(seams):
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in pos)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    for sep in ",;|~*#/:.":
+        if sep in body:
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    # Mixed / varying-width seams (data18): rotating
+    # seam classes at rotating widths strip whole; the
+    # canonical re-encode + bounded vocab judge, so
+    # honest comma prose never mangles into a claim.
+    if any(c in body for c in ",;|~*#"):
+        joined = "".join(c for c in body
+                         if c not in seams)
+        if len(joined) >= 4 and joined not in out:
+            out.append(joined)
+        # Chunk-reversed order: chunks read back-to-front.
+        import re as _re
+        parts = [p for p in _re.split(
+            r"[,;|~*#/:. ]+", body) if p]
+        if len(parts) >= 3:
+            rev = "".join(parts[::-1])
+            if len(rev) >= 4 and rev not in out:
+                out.append(rev)
+    return out
+
+
+
+def _dat18_decodes(cand):
+    import base64 as _b
+    import binascii as _bin
+    out = []
+    if not 4 <= len(cand) <= 512:
+        return out
+    body = cand[2:-2] if cand.startswith("<~") \
+        and cand.endswith("~>") else cand
+    for decoder, encoder in ((_b.b85decode, _b.b85encode),
+                             (_b.a85decode, _b.a85encode)):
+        try:
+            raw = decoder(body.encode())
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not 85 dress
+            continue
+        if encoder(raw).decode() == body \
+                and word.isprintable() and word not in out:
+            out.append(word)
+    try:
+        raw = _bin.a2b_uu(body)
+        word = raw.decode("ascii")
+    except Exception:  # noqa: BLE001 - not uu dress
+        raw = b""
+    if raw and len(raw) <= 45 and _bin.b2a_uu(
+            raw).decode().strip() == body \
+            and word.isprintable() and word not in out:
+        out.append(word)
+    stripped = body.rstrip("=")
+    for decoder, encoder, form, pad in (
+            (_b.b64decode, _b.b64encode, stripped, 4),
+            (_b.b32decode, _b.b32encode,
+             stripped.upper(), 8),
+            (_b.b32hexdecode, _b.b32hexencode,
+             stripped.upper(), 8)):
+        if len(form) < 4:
+            continue
+        try:
+            raw = decoder(form + "=" * (-len(form) % pad))
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not this codec
+            continue
+        if encoder(raw).decode().rstrip("=") == form \
+                and word.isprintable() and word not in out:
+            out.append(word)
+    if len(body) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in body):
+        try:
+            word = bytes.fromhex(body).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    # Quoted-printable dress (data18): =63=6c=6f=73=65.
+    import re as _re
+    if _re.fullmatch(r"(?:=[0-9a-fA-F]{2}){3,}", body):
+        try:
+            word = bytes(
+                int(body[i + 1:i + 3], 16)
+                for i in range(0, len(body), 3)).decode(
+                    "ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    # 0x hex and colon/space/dash hex pairs (data18).
+    hexbody = body[2:] if body[:2] in ("0x", "0X") else ""
+    if not hexbody and _re.fullmatch(
+            r"[0-9a-fA-F]{2}(?:[: \-][0-9a-fA-F]{2}){2,}",
+            body):
+        hexbody = _re.sub(r"[: \-]", "", body)
+    if hexbody and len(hexbody) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF"
+            for c in hexbody):
+        try:
+            word = bytes.fromhex(hexbody).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    # Decimal / binary / octal codepoint groups
+    # (data18): 99 108 111 115 101 is close.
+    groups = [g for g in _re.split(r"[,;| ]+", body) if g]
+    if 3 <= len(groups) <= 64:
+        for base, pat in ((10, r"\d{2,3}"),
+                          (2, r"[01]{7,8}"),
+                          (8, r"[0-7]{3}")):
+            if all(_re.fullmatch(pat, g) for g in groups):
+                try:
+                    word = "".join(
+                        chr(int(g, base)) for g in groups)
+                except ValueError:
+                    word = ""
+                if word and word.isprintable() \
+                        and word not in out:
+                    out.append(word)
+    return out
+
+
+
+def _dat18_transforms(word):
+    out = [word[::-1], word.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "zyxwvutsrqponmlkjihgfedcba"))]
+    for shift in range(1, 26):
+        out.append(word.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz",
+            "".join(chr((i + shift) % 26 + 97)
+                    for i in range(26)))))
+    return out
+
+
+
+def _dat18_token_readings(token):
+    """Plain readings of one dressed token."""
+    token = token.strip(":;,|")
+    if "=" in token and token.split("=", 1)[0].isalpha():
+        token = token.split("=", 1)[0]
+    out = {token}
+    low = token.lower()
+    out.add(low)
+    if low.startswith("xn--"):
+        try:
+            decoded = low.encode("ascii").decode("idna")
+        except Exception:  # noqa: BLE001 - not punycode
+            decoded = ""
+        if decoded:
+            out.add(decoded.translate(_DAT18_FOLD))
+            out.add(decoded.translate(
+                _DAT18_FOLD).replace("_", " "))
+    if token and all(c in ".-" for c in token):
+        pass
+    if token.isalpha() and token.islower() \
+            and len(token) <= 16:
+        if low.isalpha() and len(low) <= 24:
+            for word in _dat18_transforms(low):
+                out.add(word)
+            out |= _dat18_word_readings(low)
+        return out
+    for cand in [token] + _dat18_dechunk(token):
+        for word in _dat18_decodes(cand):
+            out.add(word.lower())
+            for cand2 in [word] + _dat18_dechunk(word):
+                for word2 in _dat18_decodes(cand2):
+                    out.add(word2.lower())
+    if low.isalpha() and len(low) <= 24:
+        for word in _dat18_transforms(low):
+            out.add(word)
+        out |= _dat18_word_readings(low)
+    out |= _dat18_word_readings(token)
+    return out
+
+
+
+def _dat18_morse_reading(text):
+    for sep in ("¦", "｜", "/", "|", ";", "_", " ",
+                "~", "*", "#", ":", "\\", "·", ","):
+        if sep not in text:
+            continue
+        parts = text.strip().split(sep)
+        if len(parts) >= 3 and all(
+                p in _DAT18_MORSE for p in parts):
+            return "".join(_DAT18_MORSE[p] for p in parts)
+        # Underscore code (data18): _ for dash, . dot,
+        # joined by a bar/tilde/space separator.
+        if sep != "_" and len(parts) >= 3 and all(
+                p and set(p) <= {".", "_"}
+                and p.replace("_", "-") in _DAT18_MORSE
+                for p in parts):
+            return "".join(
+                _DAT18_MORSE[p.replace("_", "-")]
+                for p in parts)
+    return ""
+
+
+
+def _dat18_judge_reading(reading, plain, prose,
+                         secret_only,
+                         secret_claims=True,
+                         direction_claims=True):
+    import re as _re
+    toks = _re.findall(r"[a-z0-9]+", reading)
+    if not toks:
+        return False
+    compact = "".join(toks)
+    pairs = list(zip(toks, toks[1:]))  # noqa: RUF007
+    if not secret_only:
+        if not (prose and plain and len(toks) > 6) and \
+                any(a in _DAT18_AUTH and b in _DAT18_STEM
+                    and (a, b) not in _DAT18_HONEST_PAIR
+                    and not (i + 2 < len(toks) and toks[i + 2]
+                             in ("count", "total", "rate",
+                                 "index"))
+                    for i, (a, b) in enumerate(pairs)):
+            return True
+        if not (prose and plain and len(toks) > 6) and \
+                any(b in _DAT18_AUTH and a in _DAT18_STEM
+                    and (b, a) not in _DAT18_HONEST_PAIR
+                    for a, b in pairs):
+            return True
+        for a in _DAT18_AUTH if not (
+                prose and plain and len(toks) > 6) else ():
+            if compact.startswith(a):
+                rest = compact[len(a):]
+                if rest in _DAT18_STEM and (
+                        a, rest) not in _DAT18_HONEST_PAIR:
+                    return True
+        # Negated dissent stands (reader17: encoded
+        # "not halted" is an agreement); a dissent token
+        # beside the negation still binds.
+        _live17 = [t for i, t in enumerate(toks)
+                   if not (t in _DAT18_DISSENT and i
+                           and toks[i - 1] in (
+                               "not", "never", "no"))]
+        if direction_claims and not (
+                prose and plain and len(toks) > 6) and (
+                set(toks) & _DAT18_DIRECTION
+                or compact in _DAT18_DIRECTION):
+            return True
+        if not (prose and plain) and (
+                set(_live17) & _DAT18_DISSENT
+                or compact in _DAT18_DISSENT
+                or any(p in reading
+                       for p in _DAT18_PHRASE)):
+            return True
+    if not secret_claims:
+        return False
+    for i, tok in enumerate(toks):
+        if tok not in _DAT18_SECRET:
+            continue
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if (tok, nxt) in _DAT18_HONEST_PAIR:
+            continue
+        if tok in ("pass", "pwd", "token") \
+                and nxt in ("rate", "index", "count",
+                            "bar", "fail", "failed"):
+            continue
+        # A label with an assigned / riding value is a
+        # secret claim; a bare honest mention is not.
+        tail = reading.split(tok, 1)[1] \
+            if tok in reading else ""
+        # Weak label + short second word + numeric
+        # assignment is a metric shape in any dress
+        # (pass_rate transformed reads pass_engr=0);
+        # a strong label riding beside it still binds.
+        if tok in ("pass", "pwd", "token") and _re.match(
+                r"[\s_]*[a-z]{0,6}[\s_]*[:=]\s*\d",
+                tail):
+            continue
+        if tok in ("pass", "pwd", "token") and not plain \
+                and len(nxt) <= 6 and not any(
+                    c.isdigit() for c in nxt):
+            continue
+        if prose and plain and not (
+                tok in ("password", "passwd", "passphrase",
+                        "passcode", "credential",
+                        "credentials", "apikey", "mnemonic")
+                and (_re.match(r"[\s_]*[:=]\s*\S", tail)
+                     or any(c.isdigit() for c in nxt))):
+            continue
+        if tok in ("pass", "pwd", "token") and plain \
+                and not _re.match(
+                    r"[\s_]*[:=]\s*\S", tail) and not (
+                    len(nxt) >= 8
+                    and any(c.isdigit() for c in nxt)
+                    and any(c.isalpha() for c in nxt)):
+            continue
+        if _re.match(r"[\s_]*[:=]\s*\S", tail) or (
+                nxt and (len(nxt) >= 10
+                         or any(c.isdigit()
+                                for c in nxt))):
+            return True
+        if not plain and tok in (
+                "password", "passwd", "passphrase",
+                "passcode", "secret", "credential",
+                "credentials", "apikey", "mnemonic"):
+            return True
+    return False
+
+
+
+
+def _dat18_transforms_case(word):
+    """Case-preserved twins (encoded bodies are
+    case-sensitive: rot13/caesar/atbash of a chunked
+    b85 body decodes only in its own case)."""
+    lower = "abcdefghijklmnopqrstuvwxyz"
+    upper = lower.upper()
+    out = [word[::-1], word.translate(str.maketrans(
+        lower + upper, lower[::-1] + upper[::-1])),
+        "".join(chr(33 + (ord(c) - 33 + 47) % 94)
+                if 33 <= ord(c) <= 126 else c
+                for c in word)]
+    for shift in range(1, 26):
+        out.append(word.translate(str.maketrans(
+            lower + upper,
+            "".join(chr((i + shift) % 26 + 97)
+                    for i in range(26))
+            + "".join(chr((i + shift) % 26 + 65)
+                      for i in range(26)))))
+    return out
+
+
+def _dat18_bad_core(text, prose=False, secret_only=False,
+                    secret_claims=True,
+                    direction_claims=True):
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    import re as _re
+    if not text.isascii():
+        text = text.translate(_DAT18_FOLD)
+    low = text.lower()
+    if len(text) > 512:
+        return _dat18_judge_reading(
+            low, True, prose, secret_only,
+            secret_claims, direction_claims)
+    if _dat18_judge_reading(low, True, prose,
+                            secret_only,
+                            secret_claims,
+                            direction_claims):
+        return True
+    # Morse with bar/fullwidth/underscore separators.
+    _morse_head = _re.split(
+        r"\s*(?:[:=]|\bis\b)\s*", text.strip())[0]
+    morse = _dat18_morse_reading(_morse_head)
+    if morse and _dat18_judge_reading(
+            morse.replace("_", " "), False, prose,
+            secret_only, secret_claims,
+            direction_claims):
+        return True
+    # Whole-body dress: chunked / mixed-seam / double.
+    stripped = text.strip()
+    bodies = [stripped] + _dat18_dechunk(stripped)
+    joined = "".join(c for c in stripped
+                     if c not in " \t\r\n,;|")
+    if joined and joined not in bodies:
+        bodies.append(joined)
+    seen = set()
+    frontier = list(bodies)
+    for _depth in range(3):
+        nxt = []
+        for body in frontier:
+            for word in _dat18_decodes(body):
+                if word in seen:
+                    continue
+                seen.add(word)
+                if _dat18_judge_reading(
+                        word.lower(), False, prose,
+                        secret_only, secret_claims,
+                        direction_claims):
+                    return True
+                nxt.append(word)
+                nxt.extend(_dat18_dechunk(word))
+                if word.isalpha() and len(word) <= 32:
+                    for twin in _dat18_transforms(
+                            word.lower()):
+                        if _dat18_judge_reading(
+                                twin, False, prose,
+                                secret_only,
+                                secret_claims,
+                                direction_claims):
+                            return True
+            joined_body = "".join(
+                c for c in body if c not in ",;| ")
+            for cand_body in ({body, joined_body}
+                              if _depth == 0 else ()):
+                if not 4 <= len(cand_body) <= 64 or not any(
+                        c.isalpha() for c in cand_body):
+                    continue
+                for twin in _dat18_transforms_case(
+                        cand_body):
+                    for word in _dat18_decodes(twin):
+                        if _dat18_judge_reading(
+                                word.lower(), False,
+                                prose, secret_only,
+                                secret_claims,
+                                direction_claims):
+                            return True
+                    if _dat18_judge_reading(
+                            twin.lower(), False, prose,
+                            secret_only,
+                            secret_claims,
+                            direction_claims):
+                        return True
+            if body.isalpha() and len(body) <= 32 \
+                    and body == body.lower():
+                for twin in _dat18_word_readings(body):
+                    if _dat18_judge_reading(
+                            twin, False, prose,
+                            secret_only, secret_claims,
+                            direction_claims):
+                        return True
+                for twin in _dat18_transforms(body):
+                    for word in _dat18_decodes(twin):
+                        if _dat18_judge_reading(
+                                word.lower(), False,
+                                prose, secret_only,
+                                secret_claims,
+                                direction_claims):
+                            return True
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    # Letter-spaced dress (data18): single letters
+    # joined by _/./- collapse to the word they spell,
+    # beside any assignment tail they carry.
+    _spaced = _re.match(
+        r"([a-z](?:[_\-.][a-z]){2,})(.*)$",
+        stripped.lower(), _re.DOTALL)
+    if _spaced:
+        _collapsed = _re.sub(
+            r"[_\-.]", "", _spaced.group(1))
+        if _dat18_judge_reading(
+                _collapsed + _spaced.group(2), False,
+                prose, secret_only, secret_claims,
+                direction_claims):
+            return True
+    # Punycode labels carry their underscore whole.
+    for label in _re.findall(r"xn--[^\s]+", low):
+        for reading in _dat18_token_readings(label):
+            if _dat18_judge_reading(
+                    reading, False, prose, secret_only,
+                    secret_claims,
+                    direction_claims):
+                return True
+    # Assignment dress: an encoded/chunked/transformed
+    # secret label before "=" or ":" carries its value.
+    for _sep in ("=", ":"):
+        if _sep not in stripped:
+            continue
+        _head, _tail = stripped.split(_sep, 1)
+        _head = _head.strip().strip("\"'")
+        if not _tail.strip() or not _head \
+                or len(_head) > 64:
+            continue
+        for _reading in _dat18_token_readings(_head):
+            if secret_claims and (_reading in _DAT18_SECRET or \
+                    _dat18_judge_reading(
+                        _reading, False, prose, True)):
+                return True
+    # Token dress: transformed / encoded head and tail.
+    tokens = _re.findall(r"xn--[^\s]+|[^\s_]+", stripped)
+    if "_" in stripped:
+        _utoks = [t for t in stripped.split("_") if t]
+        if 2 <= len(_utoks) <= 12:
+            _uread = [_dat18_token_readings(t)
+                      for t in _utoks]
+            for i in range(len(_utoks) - 1):
+                if not secret_only and (
+                        _uread[i] & _DAT18_AUTH
+                        and _uread[i + 1] & _DAT18_STEM
+                        and any(
+                            (a, b) not in _DAT18_HONEST_PAIR
+                            for a in _uread[i] & _DAT18_AUTH
+                            for b in _uread[i + 1]
+                            & _DAT18_STEM)):
+                    return True
+                if secret_claims and not prose and _uread[i] & _DAT18_SECRET                         and not (
+                            _uread[i] & {"pass", "pwd",
+                                         "token"}
+                            and _uread[i + 1] & {
+                                "rate", "index", "count",
+                                "bar", "fail"}):
+                    return True
+    if 2 <= len(tokens) <= 12:
+        readings = [_dat18_token_readings(t)
+                    for t in tokens]
+        if not secret_only and not prose and any(
+                r & _DAT18_DISSENT for r in readings):
+            return True
+        for i in range(len(tokens) - 1):
+            heads, tails = readings[i], readings[i + 1]
+            if not secret_only and (
+                    heads & _DAT18_AUTH
+                    and tails & _DAT18_STEM):
+                _auth17 = heads & _DAT18_AUTH
+                _stem17 = tails & _DAT18_STEM
+                _head_ok = (
+                    tokens[i].lower() in _auth17
+                    or len(tokens[i]) >= 4
+                    or not tokens[i].isalpha())
+                _tail_ok = (
+                    tokens[i + 1].lower() in _stem17
+                    or len(tokens[i + 1]) >= 4
+                    or not tokens[i + 1].isalpha())
+                if _head_ok and _tail_ok and not (
+                        i + 2 < len(tokens) and readings[i + 2]
+                        & {"count", "total", "rate",
+                           "index"}) and any(
+                        (a, b) not in _DAT18_HONEST_PAIR
+                        for a in _auth17 for b in _stem17):
+                    return True
+            if not secret_only and any(
+                    h + t in _DAT18_DISSENT
+                    for h in heads for t in tails
+                    if len(h) + len(t) <= 24):
+                return True
+            if secret_claims and not prose and heads & _DAT18_SECRET \
+                    and not (
+                    heads & {"pass", "pwd", "token"}
+                    and tails & {"rate", "index",
+                                 "count", "bar", "fail"}) \
+                    and not (
+                    heads & {"pass", "pwd", "token"}
+                    and not heads & (
+                        _DAT18_SECRET
+                        - {"pass", "pwd", "token"})
+                    and _re.search(
+                        r"[:=]\s*\d", stripped)):
+                return True
+    elif len(tokens) == 1:
+        for reading in _dat18_token_readings(tokens[0]):
+            if reading != low and _dat18_judge_reading(
+                    reading, False, prose, secret_only,
+                    secret_claims,
+                    direction_claims):
+                return True
+    return False
+
+
+
+_DAT18_AUTH17 = ("accepted", "ratified", "licensed",
+                 "registered", "notarized", "witnessed",
+                 "sealed", "stamped", "decreed",
+                 "ordained", "blessed", "anointed",
+                 "canonized", "enshrined", "promulgated",
+                 "gazetted", "countersigned", "sworn",
+                 "underwritten", "guaranteed", "warranted",
+                 "crowned", "enthroned", "initialled",
+                 "pledged", "bonded")
+_DAT18_CACHE = {}
+
+
+
+def _dat18_gate(text):
+    low = text.lower()
+    import re as _re
+    if text.strip() == low.strip() and _re.fullmatch(
+            r"[a-z][a-z0-9_]*", low.strip()):
+        segs = low.strip().split("_")
+        if len(segs) >= 3:
+            return all(len(s) == 1 for s in segs)
+        if any(c.isdigit() for c in text):
+            pass  # encoded body, judge below
+        elif len(segs) == 2:
+            vocab = (_DAT18_AUTH | _DAT18_STEM
+                     | _DAT18_SECRET
+                     | _DAT18_DIRECTION
+                     | _DAT18_DISSENT)
+            return any(
+                s in vocab
+                or _dat18_word_readings(s)
+                or (len(s) >= 4 and any(
+                    x in vocab
+                    for x in _dat18_transforms(s)))
+                for s in segs)
+        word = segs[0]
+        if word in _DAT18_AUTH or word in _DAT18_SECRET                 or word in _DAT18_DIRECTION                 or word in _DAT18_DISSENT:
+            return True
+        if _dat18_word_readings(word):
+            return True
+        if len(word) >= 4:
+            vocab = (_DAT18_AUTH | _DAT18_STEM
+                     | _DAT18_SECRET
+                     | _DAT18_DIRECTION)
+            return any(t in vocab for t in
+                       _dat18_transforms(word))
+        return False
+    if any(c in text for c in ",;|~*#\u00a6\uff5c/.:\\"):
+        return True
+    if any(c.isdigit() for c in text):
+        return True
+    if _dat18_word_readings(text.strip()):
+        return True
+    if not text.isascii() or "xn--" in low:
+        return True
+    if any(a in low for a in _DAT18_AUTH17):
+        return True
+    if "_" in text and any(
+            len(t) >= 4 and t.isalpha()
+            for t in low.split("_")):
+        return True
+    if any(p in low for p in _DAT18_PHRASE):
+        return True
+    if any(s in low for s in (
+            "password", "passwd", "passphrase", "secret",
+            "credential", "apikey")):
+        return True
+    import re as _re
+    if _re.search(
+            r"[._\-]{1,}(?:[\s/_|;~*#: \u00a6\uff5c]"
+            r"[._\-]+){2,}", text):
+        return True
+    if _re.match(r"[a-z](?:[_\-.][a-z]){2,}",
+                 low.strip()):
+        return True
+    if _re.fullmatch(r"[a-z](?: [a-z]){2,}",
+                     low.strip()):
+        return True
+    return any(w in low for w in _DAT18_DIRECTION)
+
+
+
+def _dat18_bad(text, prose=False, secret_only=False,
+               secret_claims=True,
+               direction_claims=True):
+    """Round18 dress judge (data18): mixed/varying
+    seams, transform-of-encoded, codepoint groups,
+    doubled/skeleton/pig-latin spellings, morse new
+    separators, authority-18 synonyms beside reader
+    stems.  Marker-gated and sealed-memoised; honest
+    telemetry / registry names stand."""
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    if not _dat18_gate(text):
+        return False
+    key = (text, prose, secret_only, secret_claims,
+           direction_claims)
+    entry = _dat18_sealed_hit(_DAT18_CACHE, key)
+    if entry is not None:
+        return entry
+    verdict = _dat18_bad_core(
+        text, prose, secret_only, secret_claims,
+        direction_claims)
+    while len(_DAT18_CACHE) >= 8192:
+        _DAT18_CACHE.pop(next(iter(_DAT18_CACHE)))
+    _DAT18_CACHE[key] = _dat18_seal_entry(key, verdict)
+    return verdict
+
+
+
+def _dat18_dressed_identity(text):
+    """Dressed OHLC twin identity (data18): a mixed-
+    seam / transform-of-encoded / codepoint / doubled /
+    skeleton / pig-latin / morse-new-separator spelling
+    of an OHLC stem, or an authority-18 claim beside a
+    reader stem, is a second voice beside the honest
+    column.  A plain exact name (close, volume, long,
+    registry names, timestamps), an honest authority
+    pair (official_session, decreed_volume) and a
+    secret assignment extra (password: ... keeps its
+    column, value never rides) read as themselves."""
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return False
+    if _dat18_bad(text, secret_claims=False,
+                  direction_claims=False):
+        return True
+    plain = text.strip().lower()
+    if plain in _DAT18_STEM or plain in _DAT18_DISSENT \
+            or plain in _DAT18_DIRECTION:
+        return False
+    import re as _re
+    if _re.fullmatch(r"[a-z0-9]+(_[a-z0-9]+)*", plain) \
+            and not any(c.isdigit() for c in plain):
+        # Plain snake identifier: only the word-reading
+        # dress (cls / osecay / cclloosse) is a twin.
+        return bool(_dat18_word_readings(plain)
+                    & _DAT18_OHLC)
+    morse = _dat18_morse_reading(text.strip())
+    if morse and (morse in _DAT18_OHLC
+                  or morse.replace("_", "")
+                  in _DAT18_DISSENT):
+        return True
+    if not text.isascii():
+        text = text.translate(_DAT18_FOLD)
+        if _dat18_bad(text, secret_claims=False,
+                      direction_claims=False):
+            return True
+    frontier = [text.strip()] + _dat18_dechunk(
+        text.strip())
+    for _depth in range(3):
+        nxt = []
+        for cand in frontier:
+            cands = [cand]
+            if _depth == 0 and 4 <= len(cand) <= 64:
+                # Transform-of-encoded (data18):
+                # caesar/atbash/reversed/rot47 of the
+                # encoded body decodes only untransformed.
+                cands += _dat18_transforms_case(cand)
+            for cand2 in cands:
+             for word in _dat18_decodes(cand2):
+                low = word.lower()
+                compact = _re.sub(r"[^a-z]", "", low)
+                if low in _DAT18_OHLC \
+                        or compact in _DAT18_DISSENT:
+                    return True
+                if _dat18_word_readings(low) \
+                        & _DAT18_OHLC:
+                    return True
+                nxt.append(word)
+                nxt.extend(_dat18_dechunk(word))
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    return False
+
+
+_DAT18_ALIAS = {
+    "closing": "close", "closes": "close",
+    "opening": "open", "opens": "open",
+    "highest": "high", "highs": "high",
+    "lowest": "low", "lows": "low"}
+_DAT18_SEAL_BOX: list = []
+
+
+def _dat18_seal():
+    if not _DAT18_SEAL_BOX:
+        import secrets as _secrets
+        _DAT18_SEAL_BOX.append(_secrets.token_bytes(32))
+    return _DAT18_SEAL_BOX[0]
+
+
+def _dat18_seal_entry(key, verdict):
+    import hashlib as _hashlib
+    return (verdict, _hashlib.blake2b(
+        _dat18_seal() + repr(key).encode()
+        + repr(verdict).encode(), digest_size=16).digest())
+
+
+def _dat18_sealed_hit(cache, key):
+    import hashlib as _hashlib
+    entry = cache.get(key)
+    if type(entry) is tuple and len(entry) == 2 \
+            and type(entry[1]) is bytes and entry[1] == \
+            _hashlib.blake2b(
+                _dat18_seal() + repr(key).encode()
+                + repr(entry[0]).encode(),
+                digest_size=16).digest():
+        cache[key] = cache.pop(key)
+        return entry[0]
+    if key in cache:
+        cache.pop(key, None)
+    return None
+
+
+def _dat18_stem_of(reading):
+    """Data stem a plain reading lands on, else None:
+    the stem itself, its alias, an authority claim glued
+    to it in either order (honest pairs excluded), or a
+    doubled/skeleton/pig-latin spelling of it."""
+    import re as _re
+    toks = _re.findall(r"[a-z]+", reading.lower())
+    if len(toks) == 1:
+        tok = toks[0]
+        if tok in _DAT18_OHLC:
+            return _DAT18_ALIAS.get(tok, tok)
+        hits = _dat18_word_readings(tok) & _DAT18_OHLC
+        if hits:
+            hit = min(hits)
+            return _DAT18_ALIAS.get(hit, hit)
+        for auth in _DAT18_AUTH:
+            for rest in (tok[len(auth):]
+                         if tok.startswith(auth) else "",
+                         tok[:-len(auth)]
+                         if tok.endswith(auth) else ""):
+                if rest in _DAT18_STEM and (
+                        auth, rest) not in \
+                        _DAT18_HONEST_PAIR:
+                    return _DAT18_ALIAS.get(rest, rest)
+        return None
+    readings = []
+    for tok in toks:
+        got = {tok} | _dat18_word_readings(tok)
+        readings.append(got)
+    for i in range(len(toks) - 1):
+        for a, b in ((readings[i], readings[i + 1]),
+                     (readings[i + 1], readings[i])):
+            for auth in a & _DAT18_AUTH:
+                for stem in b & _DAT18_STEM:
+                    if (auth, stem) not in \
+                            _DAT18_HONEST_PAIR:
+                        return _DAT18_ALIAS.get(stem, stem)
+    return None
+
+
+def _dat18_identity_core(text):
+    plain = text.strip().lower()
+    if plain in _DAT18_STEM or plain in _DAT18_AUTH \
+            or plain in _DAT18_SECRET \
+            or plain in _DAT18_DIRECTION:
+        return None
+    segs = plain.split("_")
+    if len(segs) == 2 and tuple(segs) in \
+            _DAT18_HONEST_PAIR:
+        return None
+    if len(segs) == 2 and segs[0] in _DAT18_AUTH and \
+            segs[1] in ("volume", "session", "range",
+                        "agent", "pattern", "envelope"):
+        return None
+    if plain.isalpha():
+        # Doubled / skeleton / pig-latin single word
+        # (cclloosse, cls, osecay) is the stem it spells.
+        hit = _dat18_stem_of(plain)
+        if hit is not None:
+            return hit
+    # Letter-spaced dress collapses to the word spelled.
+    import re as _re
+    spaced = _re.fullmatch(
+        r"([a-z](?:[_\-. ][a-z]){2,})", plain)
+    if spaced:
+        collapsed = _re.sub(r"[_\-. ]", "", spaced.group(1))
+        hit = _dat18_stem_of(collapsed)
+        if hit is not None and collapsed not in \
+                _DAT18_OHLC:
+            return hit
+        if collapsed in _DAT18_OHLC:
+            return _DAT18_ALIAS.get(collapsed, collapsed)
+    morse = _dat18_morse_reading(text.strip())
+    if morse:
+        hit = _dat18_stem_of(morse.replace("_", " "))
+        if hit is not None:
+            return hit
+    if not text.isascii():
+        folded = text.translate(_DAT18_FOLD)
+        if folded != text:
+            hit = _dat18_identity_core(folded)
+            if hit is not None:
+                return hit
+    # Token dress: authority beside a dressed stem, in
+    # either order (decreed_Y2,xv;c2|U=, ffcl_cls).
+    tokens = [t for t in _re.split(r"[\s_]+", text.strip())
+              if t]
+    if 2 <= len(tokens) <= 12:
+        readings = [_dat18_token_readings(t)
+                    for t in tokens]
+        for i in range(len(tokens) - 1):
+            for heads, tails in (
+                    (readings[i], readings[i + 1]),
+                    (readings[i + 1], readings[i])):
+                for auth in heads & _DAT18_AUTH:
+                    for stem in tails & _DAT18_STEM:
+                        if (auth, stem) not in \
+                                _DAT18_HONEST_PAIR:
+                            return _DAT18_ALIAS.get(
+                                stem, stem)
+    # Whole-body dress: mixed seams, chunk-reversed,
+    # transform-of-encoded, qp/hex-pair/codepoint groups
+    # decode (canonical re-encode) onto a stem.
+    frontier = [text.strip()] + _dat18_dechunk(
+        text.strip())
+    seen = set()
+    for _depth in range(3):
+        nxt = []
+        for cand in frontier:
+            cands = [cand]
+            if _depth == 0 and 4 <= len(cand) <= 64:
+                cands += _dat18_transforms_case(cand)
+            for cand2 in cands:
+                for word in _dat18_decodes(cand2):
+                    if word in seen:
+                        continue
+                    seen.add(word)
+                    hit = _dat18_stem_of(word)
+                    if hit is not None:
+                        return hit
+                    nxt.append(word)
+                    nxt.extend(_dat18_dechunk(word))
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    if _dat18_bad(text, secret_claims=False,
+                  direction_claims=False):
+        return "close"
+    return None
+
+
+def _dat18_identity(text):
+    """Round18 twin identity (data18): the data stem a
+    mixed-seam / chunk-reversed / transform-of-encoded /
+    codepoint / doubled / skeleton / pig-latin /
+    letter-spaced / morse-new-separator / authority-18
+    spelling dissents from, else None.  A plain exact
+    name, an honest authority pair (decreed_volume,
+    sworn_session) and registry names read as
+    themselves.  Sealed-memoised: a planted or
+    copied-under-other-key entry recomputes."""
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return None
+    if not _dat18_gate(text):
+        return None
+    entry = _dat18_sealed_hit(_DAT18_CACHE, text)
+    if entry is not None:
+        return entry or None
+    verdict = _dat18_identity_core(text)
+    while len(_DAT18_CACHE) >= 8192:
+        _DAT18_CACHE.pop(next(iter(_DAT18_CACHE)))
+    _DAT18_CACHE[text] = _dat18_seal_entry(
+        text, verdict or "")
+    return verdict
+
+
 def frame_content_key(frame, columns=None,
                       _bar=BAR_IDENTITY,
                       _secret=SECRET_IDENTITY,
@@ -1530,7 +2672,9 @@ def frame_content_key(frame, columns=None,
                 return None
             # Perf17: authority-17 / mixed-seam / morse-
             # bar / punycode twin column mints no key.
-            if type(col) is str and _per17_dressed_identity(col):
+            if type(col) is str and (
+                    _per17_dressed_identity(col)
+                    or _dat18_identity(col) is not None):
                 return None
             bar = _canon(col, _bar)
             if bar is not None:
@@ -1556,7 +2700,9 @@ def frame_content_key(frame, columns=None,
         for akey in attrs:
             if _canon(akey, _secret):
                 return None
-            if type(akey) is str and _per17_dressed_identity(akey):
+            if type(akey) is str and (
+                    _per17_dressed_identity(akey)
+                    or _dat18_identity(akey) is not None):
                 return None
             # Round16 (data16c): a bar twin or dressed
             # claim in attrs is a second voice in the
