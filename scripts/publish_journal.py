@@ -410,6 +410,12 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
+Witness28: scope/domain diagnostics (restore
+scope/bound, ancestor placement/attestation,
+append witness/domain, append receipt/domain)
+carry adjacent trust naming on every return;
+missing/junk named, never dressed by
+keyed/opt-in trust; subclass values unknown.
 Witness27: bool/enum diagnostics (checkpoint
 exact, rotation due, markers present, legacy
 loc, migration window, tombstone keys, repair
@@ -9163,8 +9169,7 @@ def anchor_record_seq_check(pre, post, status,
             "ancestor_placement_attestation": (
             status.get(
                 "ancestor_placement_attestation")
-            if type(status) is dict and status.get(
-                "ancestor_placement_attestation") in (
+            if type(status) is dict and type(status.get("ancestor_placement_attestation")) is str and status.get("ancestor_placement_attestation") in (
                 "operator_attested_labels_"
                 "not_restore_domain_proof",
                 "serial_unavailable_attested_"
@@ -9174,8 +9179,7 @@ def anchor_record_seq_check(pre, post, status,
         "restore_ancestor_placement": (
             status.get(
                 "restore_ancestor_placement")
-            if type(status) is dict and status.get(
-                "restore_ancestor_placement") in (
+            if type(status) is dict and type(status.get("restore_ancestor_placement")) is str and status.get("restore_ancestor_placement") in (
                     "earned_separate_mount_domain",
                     "disclosure_only_same_tree",
                     "none_weak_scope", "unverified")
@@ -9200,8 +9204,9 @@ def anchor_record_seq_check(pre, post, status,
                 else None),
             "repair_chain": (
                 status.get("repair_chain")
-                if type(status) is dict and
-                status.get("repair_chain") in (
+                if type(status) is dict and type(
+                    status.get("repair_chain")) is str
+                and status.get("repair_chain") in (
                     "legacy_base_unverified_named",
                     "recomputed_current_epoch",
                     "genesis_or_epoch_base")
@@ -9209,16 +9214,17 @@ def anchor_record_seq_check(pre, post, status,
             "pre7_pruned_tombstone_keys": (
                 status.get(
                     "pre7_pruned_tombstone_keys")
-                if type(status) is dict and
-                status.get(
+                if type(status) is dict and type(
+                    status.get(
+                        "pre7_pruned_tombstone_keys"))
+                is str and status.get(
                     "pre7_pruned_tombstone_keys") in (
                     "underivable_named",
                     "none_or_searchable")
                 else None),
             "append_witness": (
                 status.get("append_witness")
-                if type(status) is dict and status.get(
-                    "append_witness") in _APPEND_VALUES
+                if type(status) is dict and type(status.get("append_witness")) is str and status.get("append_witness") in _APPEND_VALUES
                 else None),
             "append_witness_migration_at_seq": (
                 status.get(
@@ -9258,8 +9264,7 @@ def anchor_record_seq_check(pre, post, status,
                     bool) else None),
             "append_receipt": (
                 status.get("append_receipt")
-                if type(status) is dict and status.get(
-                    "append_receipt")
+                if type(status) is dict and type(status.get("append_receipt")) is str and status.get("append_receipt")
                 in _RECEIPT_VALUES else None),
             "append_receipt_at_seq": (
                 status.get("append_receipt_at_seq")
@@ -9321,8 +9326,7 @@ def anchor_record_seq_check(pre, post, status,
             "receipt_rollback_window": (
                 status.get(
                     "receipt_rollback_window")
-                if type(status) is dict and status.get(
-                    "receipt_rollback_window") == (
+                if type(status) is dict and type(status.get("receipt_rollback_window")) is str and status.get("receipt_rollback_window") == (
                     "anchored_writes_head_in_state_"
                     "anchor_coordinated_restore_"
                     "incl_receipt_and_pre_anchor_"
@@ -9341,8 +9345,7 @@ def anchor_record_seq_check(pre, post, status,
                     bool) else None),
             "legacy_loc": (
                 status.get("legacy_loc")
-                if type(status) is dict and status.get(
-                    "legacy_loc") in (
+                if type(status) is dict and type(status.get("legacy_loc")) is str and status.get("legacy_loc") in (
                     "loc_unproven_named_bound_"
                     "prefix_only",
                     "no_legacy_prefix") else None),
@@ -9402,7 +9405,11 @@ def anchor_record_seq_check(pre, post, status,
                 status.get(
                     "append_receipt_migration_"
                     "window")
-                if type(status) is dict and status.get(
+                if type(status) is dict and type(
+                    status.get(
+                        "append_receipt_migration_"
+                        "window")) is str
+                and status.get(
                     "append_receipt_migration_"
                     "window") in (
                     "pre_anchor_migration_receipt_"
@@ -9418,7 +9425,12 @@ def anchor_record_seq_check(pre, post, status,
                 if _allow_junk is None else None),
             "status_generation_auth": (
                 status.get("status_generation_auth")
-                if type(status) is dict and (
+                if type(status) is dict and type(
+                    status.get(
+                        "status_generation_auth")) is str
+                and type(status.get(
+                        "status_generation_window"))
+                is str and (
                     status.get(
                         "status_generation_auth"),
                     status.get(
@@ -9449,7 +9461,12 @@ def anchor_record_seq_check(pre, post, status,
             "status_generation_window": (
                 status.get(
                     "status_generation_window")
-                if type(status) is dict and (
+                if type(status) is dict and type(
+                    status.get(
+                        "status_generation_auth")) is str
+                and type(status.get(
+                        "status_generation_window"))
+                is str and (
                     status.get(
                         "status_generation_auth"),
                     status.get(
@@ -9476,8 +9493,7 @@ def anchor_record_seq_check(pre, post, status,
             "coordinated_snapshot_replay": (
                 status.get(
                     "coordinated_snapshot_replay")
-                if type(status) is dict and status.get(
-                    "coordinated_snapshot_replay") in (
+                if type(status) is dict and type(status.get("coordinated_snapshot_replay")) is str and status.get("coordinated_snapshot_replay") in (
                     "named_not_closed_external_"
                     "append_only_witness_owed",
                     "append_witness_configured_"
@@ -9756,6 +9772,202 @@ def anchor_record_seq_check(pre, post, status,
                 "not_authenticity")
         else:
             info[_tk] = info["current_seq_trust"]
+    # Witness28: scope/domain diagnostics read
+    # clean beside the witness25-27 trust names
+    # (external scope, dir+parent bound, earned
+    # placement/domain, configured-current
+    # witness/receipt); name their trust on every
+    # return. Status-only dimension (like
+    # current_seq); missing/junk values are named,
+    # never dressed by keyed/opt-in trust;
+    # junk/blocked void all eight. Placement/
+    # attestation info defaults (unverified/none)
+    # never mask raw junk/missing. Arbitrary
+    # clean variants and earned-domain variants
+    # are junk; disclosure domains are warning
+    # values carrying the dimension. Enum/domain
+    # str-subclass values read unknown (exact str
+    # only), fail-closed in gates reading info.
+    # Display only apart from subclass/junk-scope
+    # fail-closed; witness20/21 nulling, gates
+    # and refusal order otherwise unchanged.
+    def _domain_ok(_v):
+        # Exact producer disclosure set (geometry
+        # names + fstype interpolation only);
+        # arbitrary disclosure_clean variants junk.
+        if type(_v) is not str:
+            return False
+        if _v in ("earned_separate_mount_domain_"
+                  "attested_not_restore_domain_proof",
+                  "unconfigured_named_owed",
+                  "unconfigured_after_seen_named",
+                  "disclosure_geometry_unreadable_"
+                  "named",
+                  "disclosure_junk_path_named",
+                  "disclosure_junk_path_named_"
+                  "not_proof",
+                  "disclosure_same_domain_as_log_"
+                  "named_not_proof"):
+            return True
+        if re.fullmatch(
+                r"disclosure_(volatile_or_remote_"
+                r"fstype|fstype_not_persistent_"
+                r"local_allowlist)_[A-Za-z0-9_.\-]+"
+                r"_named_not_proof", _v):
+            return True
+        return _v in tuple(
+            "disclosure_" + _n + "_named_not_proof"
+            for _n in (
+                "same_tree", "unreadable",
+                "mountinfo_unreadable_named",
+                "zfs_vdev_unverified_named_"
+                "disclosure",
+                "same_disk_serial_partial_"
+                "coverage_named_disclosure",
+                "serial_unavailable_attested_env_"
+                "junk_named_disclosure",
+                "not_root_separated", "same_device",
+                "same_mount_source_bind_or_"
+                "remount", "same_mount_id",
+                "mountinfo_st_dev_mismatch",
+                "bind_mount_root_offset",
+                "btrfs_member_devices_unverified_"
+                "named_disclosure",
+                "block_parent_unverified_named_"
+                "disclosure",
+                "same_parent_block_device_"
+                "partitions_or_slaves",
+                "statfs_magic_mountinfo_fstype_"
+                "mismatch_named",
+                "domain_attestation_missing_or_"
+                "same_named_not_proof",
+                "same_disk_serial_named_"
+                "disclosure",
+                "serial_partial_exposure_named_"
+                "disclosure",
+                "attestation_label_not_serial_"
+                "bound_named_not_proof",
+                "attestation_label_contains_peer_"
+                "serial_named_not_proof",
+                "serial_unavailable_both_sides_"
+                "named_disclosure"))
+    _scope_values = (
+            "unknown_unverified",
+            "unverified_genesis_or_migration",
+            "configured_sibling_parent_restore_"
+            "unprotected",
+            "configured_external_weak_unprotected",
+            "operator_configured_external_"
+            "post_migration",
+            "operator_configured_external",
+            "witness_weak_unprotected",
+            "witness_external_post_migration",
+            "witness_external",
+            "witness_unconfigured_unprotected",
+            "default_sibling_parent_restore_"
+            "unprotected",
+            "in_dir_only_restore_unprotected",
+            "external_unavailable_unprotected")
+    # Raw junk/subclass scope never masks via
+    # anchor_mode derivation; absent scope derives
+    # only to a known non-unknown value.
+    _scope_ok = type(info.get("restore_scope")) \
+        is str and info["restore_scope"] in \
+        _scope_values and (
+            type(status) is dict
+            and "restore_scope" in status
+            and type(status["restore_scope"]) is str
+            and status["restore_scope"]
+            in _scope_values
+            or type(status) is dict
+            and "restore_scope" not in status
+            and info["restore_scope"]
+            != "unknown_unverified")
+    for _tk, _vk, _ok in (
+            ("restore_scope_trust", "restore_scope",
+             _scope_ok),
+            ("restore_scope_bound_trust",
+             "restore_scope_bound",
+             _scope_ok and type(info.get(
+                 "restore_scope_bound")) is str
+             and info["restore_scope_bound"] in (
+                 "dir_and_parent_only_ancestor_"
+                 "restore_unprotected",
+                 "dir_and_parent_only_post_"
+                 "migration_ancestor_restore_"
+                 "unprotected",
+                 "unverified_no_restore_bound",
+                 "none_parent_restore_"
+                 "unprotected")),
+            ("restore_ancestor_placement_trust",
+             "restore_ancestor_placement",
+             type(status) is dict and type(status.get(
+                 "restore_ancestor_placement")) is str
+             and status[
+                 "restore_ancestor_placement"] in (
+                     "earned_separate_mount_domain",
+                     "disclosure_only_same_tree",
+                     "none_weak_scope", "unverified")),
+            ("ancestor_placement_attestation_trust",
+             "ancestor_placement_attestation",
+             type(status) is dict and type(status.get(
+                 "ancestor_placement_attestation"))
+             is str and status[
+                 "ancestor_placement_attestation"]
+             in ("operator_attested_labels_"
+                 "not_restore_domain_proof",
+                 "serial_unavailable_attested_"
+                 "only_not_restore_domain_proof",
+                 "none_or_disclosure_only")),
+            ("append_witness_trust", "append_witness",
+             type(info.get("append_witness")) is str
+             and info["append_witness"]
+             in _APPEND_VALUES),
+            ("append_witness_domain_trust",
+             "append_witness_domain",
+             _domain_ok(info.get(
+                 "append_witness_domain"))),
+            ("append_receipt_trust", "append_receipt",
+             type(info.get("append_receipt")) is str
+             and info["append_receipt"]
+             in _RECEIPT_VALUES),
+            ("append_receipt_domain_trust",
+             "append_receipt_domain",
+             _domain_ok(info.get(
+                 "append_receipt_domain")))):
+        _v = info.get(_vk)
+        if isinstance(_v, str) and type(_v) is not str:
+            info[_vk] = None
+        if info["current_seq_trust"].startswith(
+                "not_earned_junk_knob_or_blocked") \
+                or (type(status) is dict
+                    and "blocked" in status
+                    and status["blocked"] is not None
+                    and type(status["blocked"])
+                    is not str):
+            info[_tk] = (
+                "not_earned_junk_knob_or_blocked_"
+                "named_not_authenticity")
+        elif not _ok:
+            info[_tk] = (
+                _vk + "_missing_or_junk_named_"
+                "not_authenticity")
+        else:
+            info[_tk] = info["current_seq_trust"]
+    if not _scope_ok:
+        # Junk scope never derives a clean bound
+        # in info; bound reads unprotected. The
+        # junk value stays diagnostic in info
+        # (witness20 suffix naming when generation
+        # does not earn); gates read it as unknown
+        # via _raw_gate below, fail-closed.
+        info["restore_scope_bound"] = (
+            "none_parent_restore_unprotected")
+        if type(status) is dict and \
+                "restore_scope" in status and type(
+                    status["restore_scope"]) is not str:
+            info["restore_scope"] = \
+                "unknown_unverified"
     # Gates read raw status-derived values (refusal
     # specificity/order preserved); downgrade below
     # is info-display only and never earns: every
@@ -9773,6 +9985,16 @@ def anchor_record_seq_check(pre, post, status,
         "append_witness_domain_at_seq",
         "append_receipt_at_seq",
         "receipt_rollback_window")}
+    if not _scope_ok:
+        _raw_gate["restore_scope"] = None
+    if type(status) is dict and isinstance(
+            status.get("append_witness"), str) and \
+            str.__eq__(status["append_witness"],
+                       "configured_blocked"):
+        # Subclass/evil blocked content refuses
+        # unconditionally, exact-str or not.
+        _raw_gate["append_witness"] = \
+            "configured_blocked"
     _info_earns = bool(
         _gen_earns and not _gate_junk
         and not (type(status) is dict
@@ -10344,22 +10566,17 @@ def anchor_record_seq_check(pre, post, status,
                 or info.get(
                     "append_receipt_anchored_lag")
                 != 0
-                or not (
-                    _raw_gate.get("append_receipt_domain")
-                    == "earned_separate_mount_"
-                    "domain_attested_not_restore_"
-                    "domain_proof"
-                    or (type(info.get(
+                or not (_domain_ok(info.get(
                         "append_receipt_domain"))
-                        is str
-                        and info[
-                            "append_receipt_domain"]
-                        .startswith("disclosure_")
-                        and info[
-                            "append_receipt_domain"]
-                        .endswith(
-                            ("_named_not_proof",
-                             "_named"))))
+                    and info.get(
+                        "append_receipt_domain")
+                    not in ("unconfigured_named_owed",
+                            "unconfigured_after_seen_"
+                            "named",
+                            "disclosure_junk_path_"
+                            "named",
+                            "disclosure_junk_path_"
+                            "named_not_proof"))
                 or info.get(
                     "append_receipt_head_hash")
                 != info.get("append_receipt_chain")
@@ -10415,7 +10632,9 @@ def anchor_record_seq_check(pre, post, status,
                 0.0 <= info[
                     "pruned_bloom_fp_estimate"] <= 1.0):
         info["pruned_bloom_fp_estimate"] = None
-    _weak_scope = _raw_gate["restore_scope"].startswith(
+    _weak_scope = type(_raw_gate["restore_scope"]) \
+        is not str or _raw_gate[
+            "restore_scope"].startswith(
         ("default_sibling_", "configured_sibling_",
          "in_dir_only_", "witness_unconfigured_",
          "external_unavailable_")) or \
