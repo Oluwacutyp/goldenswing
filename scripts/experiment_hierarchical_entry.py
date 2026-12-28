@@ -38,7 +38,8 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from goldenswing.backtest.harness import book_metrics, simulate_signal_v2
+from goldenswing.backtest.harness import (
+    Outcome, book_metrics, simulate_signal_v2)
 from goldenswing.backtest.mtf_data import fetch_ltf_window, load_oanda
 from goldenswing.features.engine import read_and_featurize
 from goldenswing.playbooks import SweepReversalPlaybook
@@ -67,176 +68,93 @@ _spec_reg = _ilu_reg.spec_from_file_location(
 _reg_basis = _ilu_reg.module_from_spec(_spec_reg)
 _spec_reg.loader.exec_module(_reg_basis)
 
-def stamp_extracted_arm(container, arm):
-    """Verify-then-name an extracted arm: container must
-    already carry the registered row_basis (a legacy
-    pickle / junk list never mints a basis here).
-    Returns (outcomes, fields) with arm+count bound."""
-    if arm not in ("base", "hier"):
+def stamp_extracted_arm(container, arm: str):
+    """Verify-then-name one extracted arm: the container
+    must already carry the registered row_basis AND the
+    arm's own *_row_basis (arm + outcome count matching
+    the stored list) or refuse (legacy containers are
+    stale; re-run, never relabel)."""
+    if type(arm) is not str or arm not in ("base", "hier"):
         raise ValueError(
-            f"unknown hierarchical arm {arm!r}: "
-            "refusing to name its basis")
-    fields = _reg_basis.registry_fields(
-        "experiment_hierarchical_entry.py")
-    if type(container) is not dict or \
-            container.get("row_basis") != fields:
+            f"hierarchical arm junk: {arm!r}")
+    if type(container) is not dict or any(
+            container.get(k) != v for k, v in
+            _reg_basis.registry_fields(
+                "experiment_hierarchical_entry.py").items()):
         raise ValueError(
-            "extracted arm container does not carry "
-            "the registered row_basis: refusing to "
-            "relabel legacy/junk outcomes")
-    outcomes = container.get(arm)
-    if type(outcomes) not in (list, tuple):
+            "hierarchical container carries no registered "
+            "row_basis: refusing to stamp extracted arm "
+            "(legacy stale; re-run, never relabel)")
+    outcomes = container.get(f"{arm}_outcomes")
+    if type(outcomes) is not list:
         raise ValueError(
-            "extracted arm is not a plain list/tuple: "
-            "refusing to name its basis")
-    return list(outcomes), {**fields, "arm": arm,
-                             "outcomes": len(outcomes)}
+            f"hierarchical {arm}_outcomes junk: refusing")
+    arm_basis = container.get(f"{arm}_row_basis")
+    want = {**_reg_basis.registry_fields(
+        "experiment_hierarchical_entry.py"),
+        "arm": arm, "outcomes": len(outcomes)}
+    if type(arm_basis) is not dict or arm_basis != want:
+        raise ValueError(
+            f"hierarchical {arm}_row_basis does not "
+            "match arm/outcome count: refusing")
+    return outcomes, want
 
 
-def simulate_hierarchical(sig, df_h1) -> object | None:
-    """M5 patient entry for one H1 signal. None if no zone touch."""
-    d = sig.direction
-    # Junk direction/zone/ATR used to fall through: direction 0
-    # scored as a short, NaN zone compared False everywhere, and
-    # NaN ATR silently became a zero buffer (fabricated stop).
-    if isinstance(d, bool) or d not in (1, -1):
-        return None
-    try:
-        zone = [float(v) for v in sig.entry_zone]
-    except (TypeError, ValueError):
-        return None
-    if len(zone) != 2 or not isinstance(
-            sig.entry_zone, (list, tuple)) or not all(
-            type(v) in (int, float) and math.isfinite(v)
-            and 50 <= v <= 20000 for v in sig.entry_zone):
-        # scripts9b: Decimal/string zone claims, foreign
-        # scale, and epsilon ATR (stop inside the spread).
-        return None
-    atr = sig.atr
-    if isinstance(atr, bool) or not isinstance(atr, (int, float)) \
-            or not math.isfinite(float(atr)) or atr <= 0.24:
-        return None
-    if isinstance(sig.index, bool) \
-            or not isinstance(sig.index, int) \
-            or not 0 <= sig.index < len(df_h1):
-        return None
-    z_lo, z_hi = sorted(zone)
-    if z_hi - z_lo < 0.01:
-        return None
-    t_sig = df_h1.index[sig.index]
-    # the signal is known at the CLOSE of its H1 bar
-    search_start = t_sig + pd.Timedelta(hours=1)
-    # scripts9b: pre-bars give a causal ATR at an early touch.
-    m5 = fetch_ltf_window(t_sig + pd.Timedelta(hours=1), "M5",
-                          bars_before=14,
-                          bars_after=MAX_WAIT_H1 * 12 + 12)
-    if len(m5) < 3:
-        return None
-    _start_pos = int(m5.index.searchsorted(search_start))
-    if len(m5) - _start_pos < 3:
-        return None
-    # scripts9b: the M5 tape itself — duplicate/unsorted
-    # stamps, NaN/impossible/foreign-scale bars, wrong
-    # spacing, or bars past the declared 24h wait fabricate
-    # the patient entry.
-    if (not isinstance(m5.index, pd.DatetimeIndex)
-            or m5.index.has_duplicates
-            or not m5.index.is_monotonic_increasing
-            or m5.index.max() > search_start
-            + pd.Timedelta(hours=MAX_WAIT_H1 + 1)):
-        return None
-    _steps = sorted(
-        v / 60.0 for v in m5.index.to_series().diff(
-        ).dt.total_seconds().dropna())
-    if len(_steps) >= 19 and (_steps[0] < 5 or (
-            _steps[len(_steps) // 2] if len(_steps) % 2 else
-            (_steps[len(_steps) // 2 - 1]
-             + _steps[len(_steps) // 2]) / 2) != 5):
-        return None
-    try:
-        _o = m5["open"].to_numpy(float)
-        _h = m5["high"].to_numpy(float)
-        _l = m5["low"].to_numpy(float)
-        _c = m5["close"].to_numpy(float)
-    except (KeyError, TypeError, ValueError):
-        return None
-    if not (np.isfinite(_o).all() and np.isfinite(_h).all()
-            and np.isfinite(_l).all() and np.isfinite(_c).all()
-            and (_c >= 50).all() and (_c <= 20000).all()
-            and (_h >= _c).all() and (_l <= _c).all()
-            and (_h >= _l).all() and (_o >= _l).all()
-            and (_o <= _h).all()):
-        return None
-
-    low = m5["low"].to_numpy()
-    high = m5["high"].to_numpy()
-    # First M5 bar whose range INTERSECTS the zone
-    # (scripts9b: one-sided low <= zone_hi "touched" a zone
-    # far above price on bar one — a fill that never traded).
-    touch = None
-    for i in range(_start_pos, len(m5)):
-        if low[i] <= z_hi and high[i] >= z_lo:
-            touch = i
-            break
-    if touch is None or touch + 1 >= len(m5):
-        return None  # never came back — discipline: no trade
-
-    entry_idx = touch + 1
-    buf = ZONE_BUFFER_ATR * float(sig.atr)
-    inv = (z_lo - buf) if d == 1 else (z_hi + buf)
-
-    # same exit machinery, run on the M5 tape with the LTF entry
-    sig2 = copy.copy(sig)
-    sig2.index = entry_idx
-    sig2.invalidation = inv
-    # M5 ATR for the stop buffer inside simulate_signal_v2
-    h, l, c = high, low, m5["close"].to_numpy()
-    tr = np.maximum(h - l, np.maximum(abs(h - np.roll(c, 1)),
-                                      abs(l - np.roll(c, 1))))
-    tr[0] = h[0] - l[0]
-    # scripts9b: ATR known at entry only — iloc[-1] read
-    # M5 bars up to 24h AFTER the entry (lookahead stop
-    # buffer).  Bars through the touch bar are known.
-    if touch < 13:
-        return None  # <14 M5 bars: ATR undefined, not a trade
-    sig2.atr = float(pd.Series(tr).rolling(14).mean().iloc[touch])
-    if not math.isfinite(sig2.atr) or sig2.atr <= 0.24:
-        return None
-    return simulate_signal_v2(m5, sig2)
+_EXIT_REASONS = {"target", "stop", "timeout", "trail"}
 
 
-def _write_report(path, text) -> bool:
-    """Report write that cannot write through an alias
-    (scripts7a): the pre-compute symlink check left hardlink
-    truncation, ancestor-symlink and swap-to-symlink during
-    the long measurement open.  O_NOFOLLOW + fstat nlink on
-    the OPEN fd closes all three; False = refused, victim
-    untouched."""
-    import os as _os
-    import stat as _stat
-    p = Path(path)
-    try:
-        absolute = p if p.is_absolute() else Path.cwd() / p
-        if p.is_symlink() or any(
-                a.is_symlink() for a in absolute.parents):
-            return False
-        fd = _os.open(p, _os.O_WRONLY | _os.O_CREAT
-                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0), 0o644)
-    except OSError:
-        return False
-    try:
-        st = _os.fstat(fd)
-        if not _stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
-            return False
-        _os.ftruncate(fd, 0)
-        view = memoryview(text.encode())
-        while view:
-            view = view[_os.write(fd, view):]
-        return True
-    except OSError:
-        return False
-    finally:
-        _os.close(fd)
+def stamp_single_outcome(container, arm: str, index: int):
+    """Verify-then-name ONE extracted Outcome: exact
+    harness Outcome type, fields snapshotted from the
+    stored __dict__ (lying properties never read),
+    closed exit vocabulary, bounded indices, signal
+    index/direction bound. Returned fields are the
+    snapshot; mutating the object later cannot rewrite
+    them. Legacy/junk refuses."""
+    outcomes, fields = stamp_extracted_arm(container, arm)
+    if type(index) is not int or \
+            not 0 <= index < len(outcomes):
+        raise ValueError(
+            f"hierarchical outcome index junk: {index!r}")
+    outcome = outcomes[index]
+    if type(outcome) is not Outcome:
+        raise ValueError(
+            "hierarchical extracted object is not an "
+            "exact harness Outcome: refusing")
+    stored = outcome.__dict__
+    r_net = stored.get("r_net")
+    reason = stored.get("exit_reason")
+    entry = stored.get("entry_index")
+    exit_ = stored.get("exit_index")
+    if type(r_net) not in (int, float) or \
+            not math.isfinite(r_net) or abs(r_net) > 1e6 \
+            or reason not in _EXIT_REASONS \
+            or type(entry) is not int or \
+            type(exit_) is not int or \
+            not 0 <= entry <= exit_ <= 10 ** 7:
+        raise ValueError(
+            "hierarchical outcome fields junk: refusing "
+            "to stamp")
+    signal = stored.get("signal")
+    sig_stored = getattr(signal, "__dict__", None)
+    if type(sig_stored) is not dict:
+        raise ValueError(
+            "hierarchical outcome signal junk: refusing")
+    sig_index = sig_stored.get("index")
+    direction = sig_stored.get("direction")
+    if type(sig_index) is not int or \
+            not 0 <= sig_index <= 10 ** 7 or \
+            type(direction) is not int or \
+            direction not in (1, -1):
+        raise ValueError(
+            "hierarchical outcome signal junk: refusing")
+    return outcome, {**fields, "index": index,
+                     "r_net": float(r_net),
+                     "exit_reason": reason,
+                     "entry_index": entry,
+                     "exit_index": exit_,
+                     "signal_index": sig_index,
+                     "direction": direction}
 
 
 def main() -> int:
@@ -372,8 +290,9 @@ touched the zone (no trade — by design).
     # commit marker (atomic temp+replace). The container
     # dict and sidecar name the basis; extracted base/hier
     # lists or single Outcome objects alone do not --
-    # stamp_extracted_arm names an extracted arm's
-    # basis; never relabel old pickles.
+    # stamp_extracted_arm / stamp_single_outcome name
+    # an extracted arm's / single Outcome's basis;
+    # never relabel old pickles.
     import json as _json
     import os as _os
     import tempfile as _tempfile

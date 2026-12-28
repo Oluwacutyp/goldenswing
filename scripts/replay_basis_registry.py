@@ -202,8 +202,9 @@ REGISTRY = {
         "population",
         "forecast gate verdict is exact-schema and "
         "never stamped inside (stamp would block a "
-        "genuine PASS); basis_line only, friction cell "
-        "carries its own spread_source"),
+        "genuine PASS); sha256 sidecar binds per-"
+        "measured-subdict basis, friction cell carries "
+        "its own spread_source"),
 }
 
 # Second bases in the same report (shadow/unspaced rows

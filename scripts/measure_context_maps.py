@@ -163,6 +163,247 @@ def _overall_avg_r(outs) -> float | None:
     return mean if math.isfinite(mean) else None
 
 
+_BASIS_KEYS = {"spread_price", "spread_source",
+               "overlap_rule", "overlap_scope",
+               "overlap_boundary",
+               "overlap_comparable_group",
+               "overlap_tie_break"}
+
+
+_PLAYBOOKS = {"sweep_reversal", "fvg_midline",
+              "trendline_retest"}
+_CELL_CORE = {"n", "wins", "win_rate", "avg_r", "total_r",
+              "half1_n", "half1_avg_r", "half2_n",
+              "half2_avg_r"}
+
+
+def _validate_context_maps(all_maps) -> None:
+    """In-tree reader contract: exact playbook/entry/
+    cell/hunting-ground schema, registered basis, and
+    arithmetic coherence (wins/avg/halves/per-dimension
+    partition sums/overall) or refuse by name. Legacy
+    unstamped, foreign basis, zero-trade dressed, junk
+    and incoherent maps all refuse; re-run, never
+    relabel."""
+    if type(all_maps) is not dict or \
+            set(all_maps) != _PLAYBOOKS:
+        raise ValueError(
+            "context map playbooks are not the exact "
+            f"measured set {sorted(_PLAYBOOKS)}")
+    fields = _reg_basis.registry_fields(
+        "measure_context_maps.py")
+    cell_fields = _reg_basis.registry_fields(
+        "measure_context_maps.py", basis="map_cells")
+    for pb, entry in all_maps.items():
+        if type(entry) is not dict:
+            raise ValueError(
+                f"context map {pb!r} entry junk")
+        n_trades = entry.get("n_trades")
+        if type(n_trades) is not int or n_trades < 0:
+            raise ValueError(
+                f"context map {pb!r} n_trades junk")
+        core = {"n_trades", "overall_avg_r", "map",
+                "hunting_ground"}
+        if n_trades == 0:
+            if set(entry) != core | {"row_basis_applies"} \
+                    or entry.get("row_basis_applies") \
+                    is not False \
+                    or entry.get("overall_avg_r") is not None:
+                raise ValueError(
+                    f"context map {pb!r} zero-trade "
+                    "entry dressed in a basis")
+        else:
+            if set(entry) != core | _BASIS_KEYS or any(
+                    entry.get(k) != v
+                    for k, v in fields.items()):
+                raise ValueError(
+                    f"context map {pb!r} entry basis "
+                    "does not match the registered basis")
+            overall = entry.get("overall_avg_r")
+            if type(overall) not in (int, float) or \
+                    not math.isfinite(overall) or \
+                    abs(overall) > 1e6:
+                raise ValueError(
+                    f"context map {pb!r} overall_avg_r "
+                    "junk")
+        hg = entry.get("hunting_ground")
+        if type(hg) is not dict or set(hg) != {
+                "excluded", "bonuses"} or \
+                type(hg["excluded"]) is not list or \
+                type(hg["bonuses"]) is not dict or \
+                any(type(x) is not str or
+                    x.partition(":")[0] not in DIMENSIONS
+                    or not x.partition(":")[2]
+                    for x in hg["excluded"]) or \
+                any(type(k) is not str or
+                    k.partition(":")[0] not in DIMENSIONS
+                    or not k.partition(":")[2]
+                    or type(v) not in (int, float)
+                    or not math.isfinite(v)
+                    or not 0.0 <= v <= 100.0
+                    for k, v in hg["bonuses"].items()):
+            raise ValueError(
+                f"context map {pb!r} hunting_ground "
+                "junk")
+        if n_trades == 0 and (hg["excluded"] or
+                              hg["bonuses"]):
+            raise ValueError(
+                f"context map {pb!r} zero-trade "
+                "hunting ground dressed")
+        cmap = entry.get("map")
+        if type(cmap) is not dict or \
+                set(cmap) != set(DIMENSIONS):
+            raise ValueError(
+                f"context map {pb!r} map dimensions "
+                "do not match DIMENSIONS")
+        for dim, levels in cmap.items():
+            if type(levels) is not dict or \
+                    (n_trades > 0 and not levels):
+                raise ValueError(
+                    f"context map {pb!r} {dim} levels "
+                    "junk")
+            dim_n = 0
+            dim_total = 0.0
+            for lvl, cell in levels.items():
+                if type(lvl) is not str or not lvl or \
+                        type(cell) is not dict:
+                    raise ValueError(
+                        f"context map {pb!r} cell "
+                        f"{dim}/{lvl} junk")
+                want = _CELL_CORE | (
+                    {"row_basis_applies"}
+                    if n_trades == 0 else _BASIS_KEYS)
+                if set(cell) != want:
+                    raise ValueError(
+                        f"context map {pb!r} cell "
+                        f"{dim}/{lvl} schema junk")
+                if n_trades == 0:
+                    if cell.get("row_basis_applies") \
+                            is not False:
+                        raise ValueError(
+                            f"context map {pb!r} cell "
+                            f"{dim}/{lvl} zero-trade "
+                            "cell dressed in a basis")
+                elif any(cell.get(k) != v for k, v
+                         in cell_fields.items()):
+                    raise ValueError(
+                        f"context map {pb!r} cell "
+                        f"{dim}/{lvl} basis does "
+                        "not match map_cells basis")
+                n = cell["n"]
+                wins = cell["wins"]
+                if type(n) is not int or n < 0 or \
+                        type(wins) is not int or \
+                        not 0 <= wins <= n:
+                    raise ValueError(
+                        f"context map {pb!r} cell "
+                        f"{dim}/{lvl} n/wins junk")
+                for key in ("avg_r", "total_r",
+                            "win_rate"):
+                    v = cell[key]
+                    if type(v) not in (int, float) or \
+                            not math.isfinite(v) or \
+                            abs(v) > 1e6:
+                        raise ValueError(
+                            f"context map {pb!r} cell "
+                            f"{dim}/{lvl} {key} junk")
+                h1n, h2n = cell["half1_n"], cell["half2_n"]
+                if type(h1n) is not int or \
+                        type(h2n) is not int or \
+                        h1n < 0 or h2n < 0 or \
+                        h1n + h2n != n:
+                    raise ValueError(
+                        f"context map {pb!r} cell "
+                        f"{dim}/{lvl} halves junk")
+                half_total = 0.0
+                for hn, key in ((h1n, "half1_avg_r"),
+                                (h2n, "half2_avg_r")):
+                    hv = cell[key]
+                    if hn == 0:
+                        if hv is not None:
+                            raise ValueError(
+                                f"context map {pb!r} "
+                                f"cell {dim}/{lvl} "
+                                f"{key} junk")
+                    elif type(hv) not in (int, float) \
+                            or not math.isfinite(hv):
+                        raise ValueError(
+                            f"context map {pb!r} cell "
+                            f"{dim}/{lvl} {key} junk")
+                    else:
+                        half_total += hn * hv
+                if n == 0:
+                    if wins or cell["win_rate"] != 0.0 \
+                            or cell["avg_r"] != 0.0 \
+                            or cell["total_r"] != 0.0:
+                        raise ValueError(
+                            f"context map {pb!r} cell "
+                            f"{dim}/{lvl} zero cell "
+                            "dressed")
+                elif abs(cell["win_rate"] - wins / n) \
+                        > 1e-9 or abs(
+                            cell["avg_r"]
+                            - cell["total_r"] / n) > 1e-9 \
+                        or abs(half_total
+                               - cell["total_r"]) > 1e-6:
+                    raise ValueError(
+                        f"context map {pb!r} cell "
+                        f"{dim}/{lvl} incoherent "
+                        "wins/avg/halves")
+                dim_n += n
+                dim_total += cell["total_r"]
+            if dim_n != n_trades:
+                raise ValueError(
+                    f"context map {pb!r} {dim} level "
+                    f"n sums {dim_n} != n_trades "
+                    f"{n_trades}: incoherent partition")
+            if n_trades and abs(
+                    dim_total / n_trades
+                    - entry["overall_avg_r"]) > 1e-9:
+                raise ValueError(
+                    f"context map {pb!r} {dim} total "
+                    "does not earn overall_avg_r")
+
+
+def load_context_maps(path) -> dict:
+    """Read + validate a published context-map document.
+    Missing/aliased/legacy/junk refuses by name."""
+    if type(path) is not str and not isinstance(path, Path):
+        raise ValueError(
+            f"context map path junk: {type(path).__name__}")
+    path = Path(path)
+    refusal = _out_refusal(path)
+    if refusal is not None or not path.is_file():
+        raise ValueError(
+            f"context map missing or aliased: {path} "
+            "(legacy unstamped maps are stale; re-run, "
+            "never relabel)")
+
+    def _no_dupes(pairs):
+        doc = {}
+        for k, v in pairs:
+            if k in doc:
+                raise ValueError(
+                    f"duplicate JSON key {k!r}")
+            doc[k] = v
+        return doc
+
+    def _no_constant(name):
+        raise ValueError(
+            f"non-finite JSON constant {name}")
+
+    try:
+        doc = json.loads(
+            path.read_bytes().decode("utf-8"),
+            object_pairs_hook=_no_dupes,
+            parse_constant=_no_constant)
+    except RecursionError as exc:
+        raise ValueError(
+            "context map nested too deep") from exc
+    _validate_context_maps(doc)
+    return doc
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="context-performance maps", allow_abbrev=False)
@@ -237,7 +478,8 @@ def main(argv: list[str] | None = None) -> int:
         # computed against a fabricated 0.0.
         if overall is None:
             hg = NS(excluded=set(), bonuses={},
-                    to_dict=dict)
+                    to_dict=lambda: {"excluded": [],
+                                     "bonuses": {}})
         else:
             hg = derive_hunting_ground(m, overall)
         # Nested map cells are rows too: stamp each cell,
@@ -298,46 +540,13 @@ def main(argv: list[str] | None = None) -> int:
         print("INCONCLUSIVE: no trades for any playbook — "
               "maps not overwritten")
         return 3
-    # Loader contract: a stamped map doc must revalidate
-    # under the registered basis before publish, so a
-    # future reader can refuse foreign/junk maps by name
-    # instead of tolerating them silently.
+    # Loader contract: the stamped map doc revalidates
+    # under the registered basis before publish, is
+    # published atomically (temp + replace, never a
+    # truncated map), then re-read through the in-tree
+    # reader so what is on disk is what validated.
     try:
-        _fields = _reg_basis.registry_fields(
-            "measure_context_maps.py")
-        _cell_fields = _reg_basis.registry_fields(
-            "measure_context_maps.py", basis="map_cells")
-        for _pb, _entry in all_maps.items():
-            if type(_entry) is not dict:
-                raise ValueError(
-                    f"context map {_pb!r} entry junk")
-            if _entry.get("n_trades") == 0:
-                if _entry.get("row_basis_applies") \
-                        is not False or \
-                        "spread_source" in _entry:
-                    raise ValueError(
-                        f"context map {_pb!r} zero-trade "
-                        "entry dressed in a basis")
-                continue
-            if any(_entry.get(k) != v
-                   for k, v in _fields.items()):
-                raise ValueError(
-                    f"context map {_pb!r} entry basis "
-                    "does not match the registered basis")
-            if type(_entry.get("hunting_ground")) \
-                    is not dict:
-                raise ValueError(
-                    f"context map {_pb!r} hunting_ground "
-                    "is not a plain dict")
-            for _dim, _levels in _entry["map"].items():
-                for _lvl, _cell in _levels.items():
-                    if type(_cell) is not dict or any(
-                            _cell.get(k) != v for k, v
-                            in _cell_fields.items()):
-                        raise ValueError(
-                            f"context map {_pb!r} cell "
-                            f"{_dim}/{_lvl} basis does "
-                            "not match map_cells basis")
+        _validate_context_maps(all_maps)
     except (ValueError, KeyError, AttributeError) as exc:
         print(f"context map basis refused: {exc}",
               file=sys.stderr)
@@ -346,8 +555,54 @@ def main(argv: list[str] | None = None) -> int:
     if _refusal is not None:
         print(_refusal, file=sys.stderr)
         return 2
-    out_path.write_text(json.dumps(all_maps, indent=1,
-                                   allow_nan=False), encoding="utf-8", newline="\n")
+    import os as _os_ctx
+    import tempfile as _tf_ctx
+    _text = json.dumps(all_maps, indent=1,
+                       allow_nan=False)
+    try:
+        _validate_context_maps(json.loads(_text))
+    except ValueError as exc:
+        print(f"context map basis refused: {exc}",
+              file=sys.stderr)
+        return 2
+    _prior = out_path.read_bytes() \
+        if out_path.is_file() else None
+    _fd, _tmp = _tf_ctx.mkstemp(
+        dir=str(out_path.parent), prefix=".context-maps-",
+        suffix=".tmp")
+    try:
+        with _os_ctx.fdopen(_fd, "w", encoding="utf-8",
+                            newline="\n") as _fh:
+            _fh.write(_text)
+            _fh.flush()
+            _os_ctx.fsync(_fh.fileno())
+        if _out_refusal(out_path) is not None:
+            raise ValueError(
+                f"refusing aliased report path {out_path}")
+        _os_ctx.replace(_tmp, out_path)
+    except (ValueError, OSError) as exc:
+        try:
+            _os_ctx.unlink(_tmp)
+        except OSError:
+            pass
+        print(f"context map publish refused: {exc}",
+              file=sys.stderr)
+        return 2
+    try:
+        load_context_maps(out_path)
+    except (ValueError, OSError) as exc:
+        # Restore the prior map: a failed re-read must
+        # not leave the bad publish in place.
+        try:
+            if _prior is None:
+                _os_ctx.unlink(out_path)
+            else:
+                out_path.write_bytes(_prior)
+        except OSError:
+            pass
+        print(f"context map basis refused: {exc}",
+              file=sys.stderr)
+        return 2
     print(f"\nmaps saved to {args.out}")
     return 0
 

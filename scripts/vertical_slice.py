@@ -62,8 +62,11 @@ def _stamp_bundle(out_dir) -> str | None:
     geometry only: both validated present/regular, neither
     stamped (stamping would overclaim). Validate-all-then-
     write: every file is read and checked before any write,
-    each write is temp-file + atomic replace, so a refusal
-    leaves the published bundle untouched. Stale pages from
+    then a single-transaction publish (stage all,
+    swap with backups, sidecar last as commit marker,
+    rollback on any failure), so a refusal or a failed
+    swap leaves the published bundle untouched, never
+    half-stamped. Stale pages from
     prior runs are not in the manifest and never relabelled.
     Legacy bundles are stale, re-run never relabel. Returns
     a refusal reason or None."""
@@ -71,6 +74,8 @@ def _stamp_bundle(out_dir) -> str | None:
     import os as _os
     import re as _re
     import tempfile as _tempfile
+    if out_dir.is_symlink() or not out_dir.is_dir():
+        return f"bundle dir missing/aliased: {out_dir}"
     line = _reg_basis.basis_line(
         "vertical_slice.py", label="bundle_outcomes")
     comment = f"<!-- {line} -->"
@@ -175,6 +180,7 @@ def _stamp_bundle(out_dir) -> str | None:
                 if not _regular(chart):
                     return "bundle chart page " \
                         f"missing/aliased: {chart}"
+                page_names.append(chart.name)
                 if "row_basis[" in chart.read_text(
                         encoding="utf-8", errors="replace"):
                     return "bundle chart page carries a " \
@@ -195,20 +201,10 @@ def _stamp_bundle(out_dir) -> str | None:
     sidecar = out_dir / "row_basis.json"
     if sidecar.exists() and not _regular(sidecar):
         return f"bundle row_basis.json aliased: {sidecar}"
-    writes.append((sidecar, _json.dumps(
-        {"row_basis": _reg_basis.registry_fields(
-            "vertical_slice.py"),
-         "basis_line": line,
-         "chart_pages_row_basis_applies": False,
-         "chart_pages_scope": (
-             "geometry only, no outcome rows; "
-             "unstamped by design"),
-         "bundle_json_row_basis_applies": False,
-         "bundle_json_scope": (
-             "geometry/thesis only, no outcome "
-             "rows; unstamped by design")},
-        indent=2, sort_keys=True, allow_nan=False) + "\n"))
+    page_names = list(dict.fromkeys(page_names))
     for name in page_names:
+        if name.startswith("chart_"):
+            continue
         page = out_dir / name
         if not _regular(page):
             return f"bundle page missing/aliased: {page}"
@@ -230,47 +226,166 @@ def _stamp_bundle(out_dir) -> str | None:
             text = text + "\n" + visible
         writes.append((page, text))
 
-    # --- all validated: publish each write atomically ---
-    for target, text in writes:
-        fd, tmp = _tempfile.mkstemp(
-            dir=str(out_dir), prefix=".basis-stamp-",
-            suffix=".tmp")
-        try:
-            with _os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(text)
+    # Manifest: sha256 of every bundle file's FINAL
+    # bytes (written or untouched), so the sidecar
+    # commit marker distinguishes this transaction from
+    # any cross-run mix; validator recomputes all.
+    import hashlib as _hashlib
+    _write_bytes = {t.name: text.encode("utf-8")
+                    for t, text in writes}
+    manifest = {}
+    for name in ["run_record.json", "bundle.json",
+                 *page_names]:
+        raw = _write_bytes.get(name)
+        if raw is None:
+            raw = (out_dir / name).read_bytes()
+        manifest[name] = _hashlib.sha256(raw).hexdigest()
+    writes.append((sidecar, _json.dumps(
+        {"schema": "vertical-bundle-basis/1",
+         "row_basis": _reg_basis.registry_fields(
+             "vertical_slice.py"),
+         "basis_line": line,
+         "chart_pages_row_basis_applies": False,
+         "chart_pages_scope": (
+             "geometry only, no outcome rows; "
+             "unstamped by design"),
+         "bundle_json_row_basis_applies": False,
+         "bundle_json_scope": (
+             "geometry/thesis only, no outcome "
+             "rows; unstamped by design"),
+         "manifest_sha256": manifest},
+        indent=2, sort_keys=True, allow_nan=False) + "\n"))
+
+    # --- all validated: single-transaction publish ---
+    # Stage every write + copy-backup every original
+    # BEFORE any swap (targets never absent), preserve
+    # modes, swap sidecar LAST as commit marker, fsync
+    # dir. Any failure rolls back; a rollback failure is
+    # reported distinctly, never claimed rolled back.
+    # A crash mid-swap leaves a manifest sha mismatch
+    # the validator refuses (never half-stamped valid).
+    writes.sort(key=lambda w: w[0].name == "row_basis.json")
+    staged = []
+    backups = []
+    try:
+        for target, text in writes:
+            fd, tmp = _tempfile.mkstemp(
+                dir=str(out_dir), prefix=".basis-stamp-",
+                suffix=".tmp")
+            staged.append((target, tmp))
+            with _os.fdopen(fd, "wb") as fh:
+                fh.write(text.encode("utf-8"))
                 fh.flush()
                 _os.fsync(fh.fileno())
+            _os.chmod(tmp, target.stat().st_mode & 0o777
+                      if target.exists() else 0o644)
+        for target, _tmp in staged:
+            backup = None
+            if target.exists():
+                if not _regular(target):
+                    raise OSError(
+                        f"target aliased at swap: {target}")
+                fd, backup = _tempfile.mkstemp(
+                    dir=str(out_dir),
+                    prefix=".basis-backup-",
+                    suffix=".tmp")
+                with _os.fdopen(fd, "wb") as fh:
+                    fh.write(target.read_bytes())
+                    fh.flush()
+                    _os.fsync(fh.fileno())
+            backups.append((target, backup))
+        for target, tmp in staged:
             _os.replace(tmp, target)
-        except OSError as exc:
+        _dfd = _os.open(str(out_dir), _os.O_RDONLY)
+        try:
+            _os.fsync(_dfd)
+        finally:
+            _os.close(_dfd)
+    except (OSError, KeyboardInterrupt) as exc:
+        rollback_failures = []
+        for target, backup in reversed(backups):
+            try:
+                if backup is not None:
+                    _os.replace(backup, target)
+                elif target.exists():
+                    _os.unlink(target)
+            except OSError as rb_exc:
+                rollback_failures.append(
+                    f"{target.name}: {rb_exc}")
+        for _target, tmp in staged:
             try:
                 _os.unlink(tmp)
             except OSError:
                 pass
-            return f"bundle stamp write failed: {target}: {exc}"
+        if rollback_failures:
+            return ("bundle stamp publish failed and "
+                    "ROLLBACK FAILED (bundle may be "
+                    "half-stamped; manifest validator "
+                    f"will refuse): {exc}; rollback: "
+                    + "; ".join(rollback_failures))
+        return (f"bundle stamp publish failed and "
+                f"rolled back: {exc}")
+    for _target, backup in backups:
+        if backup is not None:
+            try:
+                _os.unlink(backup)
+            except OSError:
+                pass
     return None
 
+
 def _validate_stamped_bundle(out_dir) -> str | None:
-    """Read-only revalidation of a stamped bundle: the
-    stamped run_record must re-stamp idempotently under
-    the registered basis (foreign/conflicting basis
-    refuses), the sidecar must name the same basis and
-    the chart/bundle-json non-row scope, and manifest
-    pages must carry the basis line. Returns a refusal
-    reason or None; writes nothing."""
+    """Read-only revalidation: strict parse (dup/NaN
+    refuse), exact sidecar schema, manifest sha256 over
+    EVERY bundle file recomputed (cross-run mixes
+    refuse), outcomes coherent + idempotent, every
+    manifest page carries the basis line, chart/bundle
+    scope named. Returns refusal or None; writes
+    nothing."""
+    import hashlib as _hashlib
     import json as _json
+    import re as _re
     line = _reg_basis.basis_line(
         "vertical_slice.py", label="bundle_outcomes")
+    if out_dir.is_symlink() or not out_dir.is_dir():
+        return f"stamped bundle dir aliased: {out_dir}"
+
+    def _no_dupes(pairs):
+        doc = {}
+        for k, v in pairs:
+            if k in doc:
+                raise ValueError(
+                    f"duplicate JSON key {k!r}")
+            doc[k] = v
+        return doc
+
+    def _no_constant(name):
+        raise ValueError(
+            f"non-finite JSON constant {name}")
+
+    def _load(name):
+        return _json.loads(
+            (out_dir / name).read_bytes().decode("utf-8"),
+            object_pairs_hook=_no_dupes,
+            parse_constant=_no_constant)
+
     try:
-        doc = _json.loads(
-            (out_dir / "run_record.json").read_text(
-                encoding="utf-8"))
-        sidecar = _json.loads(
-            (out_dir / "row_basis.json").read_text(
-                encoding="utf-8"))
+        doc = _load("run_record.json")
+        sidecar = _load("row_basis.json")
     except (OSError, ValueError) as exc:
         return f"stamped bundle unreadable: {exc}"
     if type(doc) is not dict or type(sidecar) is not dict:
         return "stamped bundle doc/sidecar not plain dicts"
+    if set(sidecar) != {
+            "schema", "row_basis", "basis_line",
+            "chart_pages_row_basis_applies",
+            "chart_pages_scope",
+            "bundle_json_row_basis_applies",
+            "bundle_json_scope", "manifest_sha256"} or \
+            sidecar.get("schema") != \
+            "vertical-bundle-basis/1" or \
+            sidecar.get("basis_line") != line:
+        return "stamped bundle sidecar schema junk"
     fields = _reg_basis.registry_fields("vertical_slice.py")
     if doc.get("row_basis") != fields or \
             sidecar.get("row_basis") != fields:
@@ -281,29 +396,65 @@ def _validate_stamped_bundle(out_dir) -> str | None:
                 "bundle_json_row_basis_applies") is not False:
         return ("stamped bundle sidecar does not name "
                 "the chart/bundle-json non-row scope")
+    manifest = sidecar.get("manifest_sha256")
+    if type(manifest) is not dict or not manifest or \
+            "run_record.json" not in manifest or \
+            "bundle.json" not in manifest or \
+            "bundle.html" not in manifest:
+        return "stamped bundle manifest junk"
+    for name, sha in manifest.items():
+        if type(name) is not str or not _re.fullmatch(
+                r"[A-Za-z0-9_]+\.(?:json|html)", name) \
+                or type(sha) is not str or not _re.fullmatch(
+                    r"[0-9a-f]{64}", sha):
+            return f"stamped bundle manifest entry junk: {name!r}"
+        path = out_dir / name
+        if path.is_symlink() or not path.is_file() or \
+                path.stat().st_nlink != 1:
+            return f"stamped bundle file aliased: {name}"
+        if _hashlib.sha256(
+                path.read_bytes()).hexdigest() != sha:
+            return (f"stamped bundle manifest sha "
+                    f"mismatch: {name} (cross-run mix "
+                    "or half-stamped; refusing)")
+        if name.endswith(".html") and \
+                not name.startswith("chart_"):
+            if line not in path.read_text(
+                    encoding="utf-8", errors="replace"):
+                return (f"stamped bundle {name} lacks "
+                        "basis line")
+    setups = doc.get("setups")
+    if setups is not None and type(setups) is not list:
+        return "stamped bundle setups junk"
+
+    def _outcome_refusal(o):
+        if type(o) is not dict:
+            return "stamped outcome junk"
+        r = o.get("r_net")
+        if r is not None and (type(r) not in (int, float)
+                              or r != r
+                              or abs(r) == float("inf")):
+            return "stamped outcome r_net junk"
+        if _reg_basis.stamp_registry_row(
+                "vertical_slice.py", o) != o:
+            return "stamped outcome not idempotent"
+        return None
+
     try:
         outcome = doc.get("simulated_outcome")
-        if outcome is not None and \
-                _reg_basis.stamp_registry_row(
-                    "vertical_slice.py", outcome) != outcome:
-            return "stamped outcome not idempotent"
-        for rec in doc.get("setups") or []:
-            if type(rec) is dict and \
-                    rec.get("outcome") is not None and \
-                    _reg_basis.stamp_registry_row(
-                        "vertical_slice.py",
-                        rec["outcome"]) != rec["outcome"]:
-                return "stamped setup outcome not idempotent"
+        if outcome is not None:
+            refusal = _outcome_refusal(outcome)
+            if refusal:
+                return refusal
+        for rec in setups or []:
+            if type(rec) is not dict:
+                return "stamped bundle setup junk"
+            if rec.get("outcome") is not None:
+                refusal = _outcome_refusal(rec["outcome"])
+                if refusal:
+                    return refusal
     except ValueError as exc:
         return f"stamped bundle revalidation refused: {exc}"
-    for name in ("bundle.html",):
-        try:
-            text = (out_dir / name).read_text(
-                encoding="utf-8")
-        except OSError as exc:
-            return f"stamped bundle page unreadable: {exc}"
-        if line not in text:
-            return f"stamped bundle {name} lacks basis line"
     return None
 
 

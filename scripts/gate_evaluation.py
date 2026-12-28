@@ -404,13 +404,14 @@ def _out_refused(out: Path, inputs) -> bool:
     return False
 
 
-def _write_verdict(out: Path, verdict) -> None:
+def _write_verdict(out: Path, verdict, text=None) -> None:
     """Atomic strict-JSON verdict, never through a symlink
     (target or ancestor) and never replacing a FIFO/device."""
     if _out_refused(out, []):
         raise ValueError(f"refusing to write verdict to {out}")
-    text = json.dumps(verdict, indent=2, default=str,
-                      allow_nan=False)
+    if text is None:
+        text = json.dumps(verdict, indent=2,
+                          allow_nan=False)
     out.parent.mkdir(parents=True, exist_ok=True)
     if _out_refused(out, []):
         raise ValueError(f"refusing to write verdict to {out}")
@@ -430,6 +431,319 @@ def _write_verdict(out: Path, verdict) -> None:
         except OSError:
             pass
         raise
+
+
+def _basis_sidecar_path(out: Path) -> Path:
+    return out.with_name(out.name + ".basis.json")
+
+
+_GATE_NAMES = ("out_of_sample", "calibration", "friction",
+               "stability")
+_VERDICT_KEYS = {"system", "gate_set_version", "gates",
+                 "live_allowed", "status", "blockers"}
+_EXTRA_KEYS = {"friction_coverage", "look_ahead_guard",
+               "rows", "split", "as_of"}
+_FRICTION_SOURCES = {
+    "h1_bar_spread_points_x_bound_symbol_point",
+    "h1_bar_spread_points_x_fixture_default_point",
+    "h1_bar_spread_absent_refused_at_friction_gate",
+    "caller_supplied_price_spread_unverified",
+    "tick_median_hourly_price_spread",
+    "h1_bar_spread_points_x_hardcoded_xauusdm_point",
+    "mixed_tick_median_and_h1_bar_spread_points_"
+    "x_hardcoded_xauusdm_point", "unbound_legacy"}
+
+
+def _finite_tree(value, path="verdict"):
+    """Exact stored JSON types, finite floats only:
+    NaN/Infinity/bool-as-number/subclass junk refuse."""
+    if value is None or type(value) in (str, bool):
+        return
+    if type(value) is int:
+        if abs(value) > 10 ** 15:
+            raise ValueError(f"{path} count junk")
+        return
+    if type(value) is float:
+        if value != value or abs(value) == float("inf"):
+            raise ValueError(f"{path} non-finite")
+        return
+    if type(value) is list:
+        for i, item in enumerate(value):
+            _finite_tree(item, f"{path}[{i}]")
+        return
+    if type(value) is dict:
+        for k, item in value.items():
+            if type(k) is not str:
+                raise ValueError(f"{path} key junk")
+            _finite_tree(item, f"{path}.{k}")
+        return
+    raise ValueError(f"{path} junk type "
+                     f"{type(value).__name__}")
+
+
+def _validate_gate_verdict(verdict) -> None:
+    """Coherence, not pair-consistency: exact core
+    schema, closed vocabularies, and the measured
+    subdicts must re-earn the stated gate verdicts /
+    blockers / live_allowed under governance. A
+    hand-authored PASS over junk measurements refuses."""
+    if type(verdict) is not dict or \
+            set(verdict) != _VERDICT_KEYS:
+        raise ValueError(
+            "gate verdict is not the exact core schema "
+            f"{sorted(_VERDICT_KEYS)}: refusing (extras "
+            "belong in the basis sidecar)")
+    _finite_tree(verdict)
+    if type(verdict["system"]) is not str or \
+            not verdict["system"] or \
+            len(verdict["system"]) > 128 or \
+            verdict["gate_set_version"] != "p5-gates-v1" \
+            or type(verdict["live_allowed"]) is not bool \
+            or verdict["status"] not in ("live", "blocked") \
+            or (verdict["status"] == "live") is not \
+            verdict["live_allowed"] or \
+            type(verdict["blockers"]) is not list or \
+            any(type(b) is not str
+                for b in verdict["blockers"]):
+        raise ValueError("gate verdict header incoherent: "
+                         "refusing")
+    gates = verdict["gates"]
+    if type(gates) is not dict or set(gates) != set(
+            _GATE_NAMES):
+        raise ValueError("gate verdict gates are not the "
+                         "four predeclared gates: refusing")
+    for name in _GATE_NAMES:
+        gate = gates[name]
+        if type(gate) is not dict or set(gate) != {
+                "verdict", "detail", "measured"} or \
+                gate["verdict"] not in (
+                    "PASS", "FAIL", "UNMEASURED") or \
+                type(gate["detail"]) is not str or \
+                len(gate["detail"]) > 512 or \
+                type(gate["measured"]) is not dict:
+            raise ValueError(
+                f"gate {name} is not exact-schema: "
+                "refusing")
+        measured = gate["measured"]
+        if any(k.startswith("row_basis") or k in (
+                "spread_price", "overlap_rule",
+                "overlap_scope", "overlap_boundary",
+                "overlap_comparable_group",
+                "overlap_tie_break")
+                or (k == "spread_source"
+                    and name != "friction")
+                for k in measured):
+            raise ValueError(
+                f"gate {name} measured carries a basis "
+                "claim inside the exact-schema verdict: "
+                "refusing to relabel")
+    friction = gates["friction"]["measured"]
+    if friction.get("spread_source") not in \
+            _FRICTION_SOURCES:
+        raise ValueError(
+            "friction measured spread_source is not the "
+            "governance closed vocabulary: refusing")
+    reproduced = governance.evaluate_gates(
+        system=verdict["system"],
+        oos=gates["out_of_sample"]["measured"],
+        calibration=gates["calibration"]["measured"],
+        friction=friction,
+        stability=gates["stability"]["measured"])
+    if reproduced["live_allowed"] is not \
+            verdict["live_allowed"] or \
+            reproduced["status"] != verdict["status"] or \
+            reproduced["blockers"] != verdict["blockers"] \
+            or any(reproduced["gates"][n]["verdict"]
+                   != gates[n]["verdict"]
+                   for n in _GATE_NAMES):
+        raise ValueError(
+            "gate verdict does not re-earn its stated "
+            "verdicts/blockers/live_allowed from its "
+            "measured subdicts: refusing")
+    if verdict["live_allowed"] and \
+            governance.live_use_decision(verdict) != "live":
+        raise ValueError(
+            "live gate verdict fails live_use_decision: "
+            "refusing")
+
+
+def _validate_gate_extras(extras) -> dict:
+    if extras is None:
+        return {}
+    if type(extras) is not dict or \
+            set(extras) - _EXTRA_KEYS:
+        raise ValueError(
+            "gate verdict extras carry unknown "
+            "populations: refusing")
+    _finite_tree(extras, "extras")
+    coverage = extras.get("friction_coverage")
+    if coverage is not None and (
+            type(coverage) is not dict or
+            coverage.get("spread_source") not in
+            _FRICTION_SOURCES):
+        raise ValueError(
+            "friction_coverage spread_source is not the "
+            "closed vocabulary: refusing")
+    if extras.get("look_ahead_guard") not in (
+            None, "refused", "FAILED"):
+        raise ValueError("look_ahead_guard junk: refusing")
+    return extras
+
+
+def _gate_measured_basis(verdict, extras=None) -> dict:
+    """Per-measured-subdict basis for the sidecar. The
+    verdict itself is exact-schema and is NEVER stamped
+    inside; the sidecar names each measured subdict's
+    basis instead. Only the friction cell is
+    spread-charged; AUC/ECE/stability cells are forecast
+    statistics, named applies=false."""
+    _validate_gate_verdict(verdict)
+    extras = _validate_gate_extras(extras)
+    fields = _reg_basis.registry_fields("gate_evaluation.py")
+    entries = {}
+    for name in _GATE_NAMES:
+        path = f"gates.{name}.measured"
+        if name == "friction":
+            entries[path] = {
+                "row_basis_applies": True,
+                "row_basis": fields,
+                "scope": ("fired signals measured against "
+                          "per-bar spread charged once; "
+                          "cell spread_source names the "
+                          "tick/bar coverage mix")}
+        else:
+            entries[path] = {
+                "row_basis_applies": False,
+                "row_basis": None,
+                "scope": ("forecast statistic over the "
+                          "holdout; no spread charged "
+                          "in this cell")}
+    chunks = verdict["gates"]["stability"]["measured"].get(
+        "chunks")
+    if type(chunks) is list:
+        for i in range(len(chunks)):
+            entries[f"gates.stability.measured."
+                    f"chunks[{i}]"] = {
+                "row_basis_applies": False,
+                "row_basis": None,
+                "scope": ("stability chunk AUC statistic; "
+                          "no spread charged")}
+    for key, scope in (
+            ("friction_coverage",
+             "coverage counts; carries its own "
+             "spread_source, not a trade row"),
+            ("rows", "row counts, not trade rows"),
+            ("split", "split procedure, not trade rows")):
+        if key in extras:
+            entries[key] = {"row_basis_applies": False,
+                            "row_basis": None,
+                            "scope": scope}
+    return entries
+
+
+def _gate_basis_sidecar(verdict, verdict_bytes: bytes,
+                        out_name: str, extras=None) -> dict:
+    import hashlib as _hashlib
+    extras = _validate_gate_extras(extras)
+    return {
+        "schema": "gate-verdict-basis/1",
+        "verdict_file": out_name,
+        "verdict_sha256": _hashlib.sha256(
+            verdict_bytes).hexdigest(),
+        "verdict_stamped_inside": False,
+        "verdict_stamp_scope": (
+            "exact-schema verdict never stamped inside; "
+            "basis bound by this sha256 sidecar only"),
+        "row_basis": _reg_basis.registry_fields(
+            "gate_evaluation.py"),
+        "basis_line": _reg_basis.basis_line(
+            "gate_evaluation.py"),
+        "measured_subdicts": _gate_measured_basis(
+            verdict, extras),
+        "verdict_extras": extras,
+    }
+
+
+def _write_verdict_with_basis(out: Path, verdict,
+                              extras=None) -> Path:
+    """Write core verdict + sha-bound basis sidecar
+    (extras live in the sidecar, so the written verdict
+    keeps the exact schema live_use_decision requires
+    and a genuine PASS reads live). Both documents are
+    validated/serialized before any write; sidecar
+    replaces LAST as commit marker. Legacy verdicts
+    without a sidecar are stale: re-run, never relabel."""
+    sidecar = _basis_sidecar_path(out)
+    if sidecar == out or _out_refused(out, []) or \
+            _out_refused(sidecar, []):
+        raise ValueError(
+            f"refusing to write verdict/basis to {out}")
+    try:
+        text = json.dumps(verdict, indent=2,
+                          allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"gate verdict not strict JSON: {exc}") from exc
+    sidecar_text = json.dumps(
+        _gate_basis_sidecar(verdict, text.encode("utf-8"),
+                            out.name, extras),
+        indent=2, sort_keys=True, allow_nan=False) + "\n"
+    _write_verdict(out, verdict, text=text)
+    _write_verdict(sidecar, None, text=sidecar_text)
+    return sidecar
+
+
+def validate_gate_basis_sidecar(out: Path) -> dict:
+    """Reader: refuse legacy (no sidecar), sha-mismatch
+    over exact bytes, foreign basis, incoherent verdict,
+    or measured subdicts that do not recompute."""
+    sidecar = _basis_sidecar_path(out)
+    for path in (out, sidecar):
+        if _out_refused(path, []) or not path.is_file():
+            raise ValueError(
+                f"gate verdict/basis missing or aliased: "
+                f"{path} (legacy verdicts are stale; "
+                "re-run, never relabel)")
+
+    def _no_dupes(pairs):
+        doc = {}
+        for k, v in pairs:
+            if k in doc:
+                raise ValueError(
+                    f"duplicate JSON key {k!r}")
+            doc[k] = v
+        return doc
+
+    def _no_constant(name):
+        raise ValueError(f"non-finite JSON constant {name}")
+
+    verdict_bytes = out.read_bytes()
+    try:
+        verdict = json.loads(
+            verdict_bytes.decode("utf-8"),
+            object_pairs_hook=_no_dupes,
+            parse_constant=_no_constant)
+        doc = json.loads(
+            sidecar.read_bytes().decode("utf-8"),
+            object_pairs_hook=_no_dupes,
+            parse_constant=_no_constant)
+    except (ValueError, UnicodeDecodeError,
+            RecursionError) as exc:
+        raise ValueError(
+            f"gate verdict/basis unreadable: {exc}"
+        ) from exc
+    if type(doc) is not dict:
+        raise ValueError("gate basis sidecar junk: "
+                         "refusing")
+    expected = _gate_basis_sidecar(
+        verdict, verdict_bytes, out.name,
+        doc.get("verdict_extras"))
+    if doc != expected:
+        raise ValueError(
+            "gate basis sidecar does not match the "
+            "verdict sha256 / registered basis / "
+            "measured subdicts: refusing")
+    return doc
 
 
 class _OnceAction(argparse.Action):
@@ -494,7 +808,10 @@ def main(argv: list[str] | None = None) -> int:
                   f"refusing", file=sys.stderr)
             return 2
     if _out_refused(args.out,
-                    [*args.tick_file, args.bar_spread_file]):
+                    [*args.tick_file, args.bar_spread_file]) or \
+            _out_refused(_basis_sidecar_path(args.out),
+                         [*args.tick_file,
+                          args.bar_spread_file, args.out]):
         print(f"--out {args.out} is a symlink/directory/input "
               "file (or under a symlinked directory) — refusing",
               file=sys.stderr)
@@ -687,7 +1004,8 @@ def main(argv: list[str] | None = None) -> int:
     verdict = evaluate_gates(system="forecast-mtf-v1", oos=oos,
                              calibration=calibration, friction=friction,
                              stability=stability)
-    verdict["friction_coverage"] = {
+    extras = {}
+    extras["friction_coverage"] = {
         "n_fired": friction["n_fired"],
         "n_dropped_no_coverage": friction["n_dropped_no_coverage"],
         # Coverage hours beside the fired-set mix that
@@ -700,12 +1018,12 @@ def main(argv: list[str] | None = None) -> int:
         "bar_spread_hours": len(bar_spreads),
         "merged_hours": len(spreads),
     }
-    verdict["look_ahead_guard"] = "refused" if guard_ok else "FAILED"
-    verdict["rows"] = {"mtf_usable": len(X),
+    extras["look_ahead_guard"] = "refused" if guard_ok else "FAILED"
+    extras["rows"] = {"mtf_usable": len(X),
                        "labelled": int(known.sum()),
                        "n_train": int(train_mask.sum()),
                        "n_holdout": int(hold_mask.sum())}
-    verdict["split"] = {
+    extras["split"] = {
         "procedure": "anchored fixed window",
         "train_m1_start": str(TRAIN_START),
         "holdout_start": str(HOLDOUT_START),
@@ -715,12 +1033,12 @@ def main(argv: list[str] | None = None) -> int:
                    "train only, so the holdout is a fixed window "
                    "rather than 20% of a larger set"),
     }
-    verdict["as_of"] = str(as_of)
+    extras["as_of"] = str(as_of)
     # Verdict shape is exact-schema (live_use_decision
-    # requires gate dicts {verdict,detail,measured}):
-    # stamping inside the verdict would block a genuine
-    # PASS. Basis is named by line only; friction cell
-    # already carries closed-vocab spread_source.
+    # requires the exact core keys + gate dicts
+    # {verdict,detail,measured}): extras and basis live
+    # in the sha256 sidecar, never inside the verdict,
+    # so a genuine PASS reads live.
     print(_reg_basis.basis_line("gate_evaluation.py"))
 
     print()
@@ -736,11 +1054,14 @@ def main(argv: list[str] | None = None) -> int:
           f"{governance.live_use_decision(verdict)}")
 
     try:
-        _write_verdict(args.out, verdict)
+        _sidecar = _write_verdict_with_basis(
+            args.out, verdict, extras)
+        validate_gate_basis_sidecar(args.out)
     except (ValueError, OSError) as exc:
         print(f"verdict not written: {exc}", file=sys.stderr)
         return 1
     print(f"verdict written to {args.out}")
+    print(f"basis sidecar written to {_sidecar}")
     # A FAILED look-ahead guard is a failed gate run even when
     # the gates themselves read live_allowed: rc0 there told
     # automation the forecast was proven on leaked data.
