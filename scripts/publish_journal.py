@@ -9055,6 +9055,54 @@ def anchor_record_seq_check(pre, post, status,
     remains indistinguishable and is named residual,
     not closed here."""
     alarms = []
+    # Witness30 breaker: single-read knob env
+    # snapshot before any status access; late
+    # gates consume it, never re-read env (env
+    # mutation mid-call cannot desync gate,
+    # trust, value and refusal).
+    _env_snap = {name: os.environ.get(name)
+                 for name in (
+                     "GS_PUBLISH_JOURNAL_REQUIRE_"
+                     "EXTERNAL_ANCHOR",
+                     "GS_PUBLISH_JOURNAL_REQUIRE_"
+                     "ANCESTOR_BOUND",
+                     _REQUIRE_APPEND_ENV,
+                     _REQUIRE_APPEND_DOMAIN_ENV,
+                     _REQUIRE_APPEND_RECEIPT_ENV,
+                     "GS_PUBLISH_JOURNAL_PLACEMENT_"
+                     "SERIAL_UNAVAILABLE_ATTESTED")}
+    # Blocked state type-first once: evil/subclass
+    # blocked never truthiness-tested, never
+    # crashes; any present blocked (exact str,
+    # empty, or junk) voids trust naming.
+    _blocked_raw = (status.get("blocked")
+                    if type(status) is dict else None)
+    _blocked_str = (_blocked_raw
+                    if type(_blocked_raw) is str
+                    else None)
+    # Prior truthiness semantics, type-first:
+    # falsy junk blocked voids witness28-30
+    # trust naming but never refused and never
+    # downgraded info (refusal order preserved);
+    # truthy blocked refuses. Exact builtin
+    # lengths only; other objects count truthy
+    # without calling their __bool__.
+    if _blocked_raw is None:
+        _blocked_truthy = False
+    elif type(_blocked_raw) in (str, bool, int,
+                                float):
+        _blocked_truthy = bool(_blocked_raw)
+    elif isinstance(_blocked_raw, str):
+        _blocked_truthy = str.__len__(
+            _blocked_raw) > 0
+    elif isinstance(_blocked_raw, list):
+        _blocked_truthy = list.__len__(
+            _blocked_raw) > 0
+    elif isinstance(_blocked_raw, (tuple, dict,
+                                   set)):
+        _blocked_truthy = len(_blocked_raw) > 0
+    else:
+        _blocked_truthy = True
     _gen_ok = _status_generation_ok(status, key)
     _gen_keyed = bool(_gen_ok and type(status) is dict
                       and type(status.get(
@@ -9083,14 +9131,14 @@ def anchor_record_seq_check(pre, post, status,
         if param is not None:
             return (param is True,
                     type(param) is not bool)
-        env = os.environ.get(env_name)
+        env = _env_snap[env_name]
         if env is None or env == "0":
             return False, False
         if env == "1":
             return True, False
         return False, True
     def _env_knob(env_name):
-        env = os.environ.get(env_name)
+        env = _env_snap[env_name]
         if env is None or env == "0":
             return False, False
         if env == "1":
@@ -9127,8 +9175,12 @@ def anchor_record_seq_check(pre, post, status,
             "current_seq": None, "current_head": None,
             "seq_lag": None,
             "stale_policy": _policy,
+            # Witness30: falsy junk source never
+            # masks via producer source fallback.
             "stale_policy_source": (
-                _stale_source or _psource),
+                _stale_source
+                if _stale_source is not None
+                else _psource),
             "current_anchor_mode": (
                 status.get("anchor_mode")
                 if type(status) is dict and type(
@@ -9168,8 +9220,13 @@ def anchor_record_seq_check(pre, post, status,
             "pruned_bloom_fp_estimate": (
                 status.get("pruned_bloom_fp_estimate")
                 if type(status) is dict else None),
-            "require_external_anchor": None,
-            "require_ancestor_bound": None,
+            # Witness30: resolved knob values on
+            # every return (None only when junk),
+            # never None-until-late beside trust.
+            "require_external_anchor": (
+                None if _ext_junk else _ext_armed),
+            "require_ancestor_bound": (
+                None if _anc_junk else _anc_armed),
             "ancestor_placement_attestation": (
             status.get(
                 "ancestor_placement_attestation")
@@ -9562,8 +9619,7 @@ def anchor_record_seq_check(pre, post, status,
     # carries the record-authentication dimension
     # (publish_seq/name hashes are record-side).
     _lag_trust = info["current_alarms_trust"]
-    if _gate_junk or (type(status) is dict
-                      and status.get("blocked")):
+    if _gate_junk or _blocked_truthy:
         _lag_trust = (
             "not_earned_junk_knob_or_blocked_"
             "named_not_authenticity")
@@ -9589,8 +9645,7 @@ def anchor_record_seq_check(pre, post, status,
     info["current_head_trust"] = \
         info["current_seq_trust"]
     info["anchor_seq_status_trust"] = _lag_trust
-    if _gate_junk or (type(status) is dict
-                      and status.get("blocked")):
+    if _gate_junk or _blocked_truthy:
         info["record_publish_seq_trust"] = (
             "not_earned_junk_knob_or_blocked_"
             "named_not_authenticity")
@@ -9944,12 +9999,7 @@ def anchor_record_seq_check(pre, post, status,
             info[_vk] = None
         if info["current_seq_trust"].startswith(
                 "not_earned_junk_knob_or_blocked") \
-                or (type(status) is dict
-                    and "blocked" in status
-                    and status["blocked"] is not None
-                    and (type(status["blocked"])
-                         is not str
-                         or status["blocked"] == "")):
+                or _blocked_raw is not None:
             info[_tk] = (
                 "not_earned_junk_knob_or_blocked_"
                 "named_not_authenticity")
@@ -10145,12 +10195,7 @@ def anchor_record_seq_check(pre, post, status,
                  "caller_window_not_closed"))):
         if info["current_seq_trust"].startswith(
                 "not_earned_junk_knob_or_blocked") \
-                or (type(status) is dict
-                    and "blocked" in status
-                    and status["blocked"] is not None
-                    and (type(status["blocked"])
-                         is not str
-                         or status["blocked"] == "")):
+                or _blocked_raw is not None:
             info[_tk] = (
                 "not_earned_junk_knob_or_blocked_"
                 "named_not_authenticity")
@@ -10158,6 +10203,108 @@ def anchor_record_seq_check(pre, post, status,
             info[_tk] = (
                 _vk + "_missing_or_junk_named_"
                 "not_authenticity")
+        else:
+            info[_tk] = info["current_seq_trust"]
+    # Witness30: policy/generation/knob
+    # diagnostics read clean beside the
+    # witness25-29 trust names (require_current
+    # policy, explicit source, generation
+    # verified/keyed, armed gate, allow-unkeyed
+    # opt-in, require external/ancestor knobs);
+    # name their trust on every return.
+    # Operator/config fields are caller/env
+    # assertions, never status authenticity:
+    # valid values name operator-config, keyed
+    # generation and opt-in never dress them.
+    # Generation verified/keyed/gate carry the
+    # status-only dimension (like current_seq).
+    # Missing/junk values (incl. arbitrary or
+    # subclass stale source, junk policy lag,
+    # junk allow/require knobs) are named;
+    # junk/blocked (incl. falsy junk blocked)
+    # void all eight. Per-field trust only:
+    # cross-field coherence not claimed.
+    # Display only; gates/refusal order
+    # unchanged.
+    def _policy_ok(_v):
+        if type(_v) is not str:
+            return False
+        if _v in ("alarm", "require_current"):
+            return True
+        return bool(re.fullmatch(
+            r"max_seq_lag_(?:0|[1-9][0-9]{0,6})",
+            _v)) and int(_v[12:]) <= 1000000
+    for _tk, _vk, _ok, _dim in (
+            ("stale_policy_trust", "stale_policy",
+             _policy_ok(info.get("stale_policy"))
+             and _pref is None, "config"),
+            ("stale_policy_source_trust",
+             "stale_policy_source",
+             type(info.get("stale_policy_source"))
+             is str and _pref is None and (
+                 info["stale_policy_source"] in (
+                     "default_alarm", "env_off",
+                     "explicit_veto_env")
+                 if info.get("stale_policy") == "alarm"
+                 else info["stale_policy_source"] in (
+                     "env_persistent", "explicit")
+                 if info.get("stale_policy")
+                 == "require_current"
+                 else info["stale_policy_source"] in (
+                     "env_persistent", "explicit",
+                     "explicit_veto_env")
+                 if _policy_ok(
+                     info.get("stale_policy"))
+                 else False), "config"),
+            ("status_generation_verified_trust",
+             "status_generation_verified",
+             type(info.get(
+                 "status_generation_verified"))
+             is bool, "status"),
+            ("status_generation_keyed_trust",
+             "status_generation_keyed",
+             type(info.get(
+                 "status_generation_keyed"))
+             is bool, "status"),
+            ("status_generation_gate_trust",
+             "status_generation_gate",
+             type(info.get("status_generation_gate"))
+             is str and info[
+                 "status_generation_gate"] in (
+                 "junk_require_knob_refuses_"
+                 "generation_not_earned",
+                 "armed_stale_or_require_gate_"
+                 "refuses_unverified_or_unkeyed_"
+                 "without_named_opt_in",
+                 "alarm_only_named_not_gated_"
+                 "verified_exposed"), "status"),
+            ("allow_unkeyed_require_gates_trust",
+             "allow_unkeyed_require_gates",
+             type(info.get(
+                 "allow_unkeyed_require_gates"))
+             is bool, "config"),
+            ("require_external_anchor_trust",
+             "require_external_anchor",
+             type(info.get("require_external_anchor"))
+             is bool, "config"),
+            ("require_ancestor_bound_trust",
+             "require_ancestor_bound",
+             type(info.get("require_ancestor_bound"))
+             is bool, "config")):
+        if info["current_seq_trust"].startswith(
+                "not_earned_junk_knob_or_blocked") \
+                or _blocked_raw is not None:
+            info[_tk] = (
+                "not_earned_junk_knob_or_blocked_"
+                "named_not_authenticity")
+        elif not _ok:
+            info[_tk] = (
+                _vk + "_missing_or_junk_named_"
+                "not_authenticity")
+        elif _dim == "config":
+            info[_tk] = (
+                "operator_config_named_not_status_"
+                "authenticity")
         else:
             info[_tk] = info["current_seq_trust"]
     # Gates read raw status-derived values (refusal
@@ -10189,8 +10336,7 @@ def anchor_record_seq_check(pre, post, status,
             "configured_blocked"
     _info_earns = bool(
         _gen_earns and not _gate_junk
-        and not (type(status) is dict
-                 and status.get("blocked")))
+        and not _blocked_truthy)
     if not _info_earns:
         # Earning-looking info values are status-
         # asserted; without keyed generation (or
@@ -10372,30 +10518,24 @@ def anchor_record_seq_check(pre, post, status,
             "GS_PUBLISH_JOURNAL_PLACEMENT_"
             "SERIAL_UNAVAILABLE_ATTESTED junk "
             "(0/1 only); refusing fail-closed"), info
-    if type(status) is dict and status.get("blocked"):
+    if _blocked_truthy:
         return alarms, (
             "anchor status blocked under seq check "
-            f"({status.get('blocked')}); refusing"), \
-            info
-    _ext_env = os.environ.get(
-        "GS_PUBLISH_JOURNAL_REQUIRE_EXTERNAL_ANCHOR")
+            f"({_blocked_str if _blocked_str else 'junk_blocked_named'}); "
+            "refusing"), info
+    _ext_env = _env_snap[
+        "GS_PUBLISH_JOURNAL_REQUIRE_EXTERNAL_ANCHOR"]
     if require_external_anchor is not None and \
             type(require_external_anchor) is not bool:
         return alarms, (
             "require_external_anchor junk (exact "
             "bool/None only); refusing"), info
-    if require_external_anchor is None:
-        if _ext_env is None or _ext_env == "0":
-            _require_ext = False
-        elif _ext_env == "1":
-            _require_ext = True
-        else:
-            return alarms, (
-                "GS_PUBLISH_JOURNAL_REQUIRE_EXTERNAL_"
-                "ANCHOR junk (0/1 only); refusing "
-                "fail-closed"), info
-    else:
-        _require_ext = require_external_anchor
+    if require_external_anchor is None and _ext_junk:
+        return alarms, (
+            "GS_PUBLISH_JOURNAL_REQUIRE_EXTERNAL_"
+            "ANCHOR junk (0/1 only); refusing "
+            "fail-closed"), info
+    _require_ext = _ext_armed
     info["require_external_anchor"] = _require_ext
     _post_mig_ok = False
     if _raw_gate["restore_scope"] in (
@@ -10422,25 +10562,17 @@ def anchor_record_seq_check(pre, post, status,
             "dir+parent, ancestor restore "
             "unprotected); "
             "refusing"), info
-    _anc_env = os.environ.get(
-        "GS_PUBLISH_JOURNAL_REQUIRE_ANCESTOR_BOUND")
     if require_ancestor_bound is not None and \
             type(require_ancestor_bound) is not bool:
         return alarms, (
             "require_ancestor_bound junk (exact "
             "bool/None only); refusing"), info
-    if require_ancestor_bound is None:
-        if _anc_env is None or _anc_env == "0":
-            _require_anc = False
-        elif _anc_env == "1":
-            _require_anc = True
-        else:
-            return alarms, (
-                "GS_PUBLISH_JOURNAL_REQUIRE_ANCESTOR_"
-                "BOUND junk (0/1 only); refusing "
-                "fail-closed"), info
-    else:
-        _require_anc = require_ancestor_bound
+    if require_ancestor_bound is None and _anc_junk:
+        return alarms, (
+            "GS_PUBLISH_JOURNAL_REQUIRE_ANCESTOR_"
+            "BOUND junk (0/1 only); refusing "
+            "fail-closed"), info
+    _require_anc = _anc_armed
     info["require_ancestor_bound"] = _require_anc
     if (_require_ext or _require_anc or _require
             or _max_lag is not None):
@@ -10520,9 +10652,9 @@ def anchor_record_seq_check(pre, post, status,
                 "refusing"), info
         _att = _raw_gate.get(
             "ancestor_placement_attestation")
-        _serial_env = os.environ.get(
+        _serial_env = _env_snap[
             "GS_PUBLISH_JOURNAL_PLACEMENT_SERIAL_"
-            "UNAVAILABLE_ATTESTED")
+            "UNAVAILABLE_ATTESTED"]
         if _serial_env not in (None, "0", "1"):
             return alarms, (
                 "GS_PUBLISH_JOURNAL_PLACEMENT_"
@@ -10579,39 +10711,25 @@ def anchor_record_seq_check(pre, post, status,
                 f"{info['restore_scope']} not clean "
                 "under require_ancestor_bound; "
                 "refusing"), info
-    _app_env = os.environ.get(_REQUIRE_APPEND_ENV)
-    if _app_env is None or _app_env == "0":
-        _require_app = False
-    elif _app_env == "1":
-        _require_app = True
-    else:
+    if _app_junk:
         return alarms, (
             "GS_PUBLISH_JOURNAL_REQUIRE_APPEND_"
             "WITNESS junk (0/1 only); refusing "
             "fail-closed"), info
-    _dom_env = os.environ.get(
-        _REQUIRE_APPEND_DOMAIN_ENV)
-    if _dom_env is None or _dom_env == "0":
-        _require_dom = False
-    elif _dom_env == "1":
-        _require_dom = True
-    else:
+    _require_app = _app_armed
+    if _dom_junk:
         return alarms, (
             "GS_PUBLISH_JOURNAL_REQUIRE_APPEND_"
             "DOMAIN junk (0/1 only); refusing "
             "fail-closed"), info
+    _require_dom = _dom_armed
     info["require_append_domain"] = _require_dom
-    _rec_env = os.environ.get(
-        _REQUIRE_APPEND_RECEIPT_ENV)
-    if _rec_env is None or _rec_env == "0":
-        _require_rec = False
-    elif _rec_env == "1":
-        _require_rec = True
-    else:
+    if _rec_junk:
         return alarms, (
             "GS_PUBLISH_JOURNAL_REQUIRE_APPEND_"
             "RECEIPT junk (0/1 only); refusing "
             "fail-closed"), info
+    _require_rec = _rec_armed
     info["require_append_receipt"] = _require_rec
     # Domain/receipt gates imply every append
     # condition: never standalone/unauthenticated/
