@@ -20,8 +20,9 @@ outcome (its flat spread precharge undone — see
 side of entry for the direction, and the entry bar's measured
 spread.  A signal stamped after its entry bar is lookahead and is
 skipped, as is any candidate whose geometry cannot price friction
-(zero/wrong-side risk); skips are counted in the return's second
-element — never silently zero-costed.
+(zero/wrong-side risk); skips are counted per reason
+(``samples_from_candidates_detailed``) — never silently
+zero-costed, never one indistinguishable aggregate.
 """
 from __future__ import annotations
 
@@ -649,19 +650,54 @@ def load_mt5_export(export_dir: str | Path, timeframe: str) -> pd.DataFrame:
     return df
 
 
-def samples_from_candidates(
+# Closed skip-reason vocabulary for
+# samples_from_candidates_detailed: every skipped
+# candidate increments exactly one reason (first match
+# in check order), so sum(reasons.values()) is the
+# aggregate skip count and no skip is unaccounted.
+# Bars-level causes (foreign_bars / ambiguous_spread)
+# count once per readable candidate they block.
+# Unreadable/aliased candidates count junk_candidate /
+# duplicate_object even on bad bars: property reads and
+# identity dedupe precede the bars checks.
+CANDIDATE_SKIP_REASONS = (
+    "duplicate_object",
+    "foreign_bars",
+    "ambiguous_spread",
+    "invalid_candidate",
+    "wrong_side_stop",
+    "invalid_risk",
+    "open_mark",
+    "data_end_mark",
+    "unstamped",
+    "partial_or_junk_stamp",
+    "incoherent_stamp",
+    "invalid_gross",
+    "invalid_signal_index",
+    "invalid_spread",
+    "duplicate_sample_id",
+    "junk_candidate",
+)
+
+
+def samples_from_candidates_detailed(
         candidates, bars: pd.DataFrame,
-        ) -> tuple[list[TradeSample], int]:
+        _vocab=CANDIDATE_SKIP_REASONS,
+        ) -> tuple[list[TradeSample], dict[str, int]]:
     """Adapt playbook candidates to TradeSamples.
 
-    Returns ``(samples, skipped)``.  ``bars`` is the frame the
-    candidates were scanned on (entry/exit indices address it).
-    Junk candidates are skipped and counted — one corrupt
-    candidate never aborts the batch, a negative index never
-    wraps to the last bar, and a negative measured spread
-    never fabricates a profitable r_net.  Skips are one
-    aggregate count (open/unstamped/incoherent/geometry
-    indistinguishable — declared limitation).
+    Returns ``(samples, skip_reasons)`` where
+    ``skip_reasons`` maps every name in
+    ``CANDIDATE_SKIP_REASONS`` to its count (zero when
+    none).  ``bars`` is the frame the candidates were
+    scanned on (entry/exit indices address it).
+    Junk candidates are skipped and counted by reason —
+    one corrupt candidate never aborts the batch, a
+    negative index never wraps to the last bar, and a
+    negative measured spread never fabricates a
+    profitable r_net.  A candidate failing several
+    checks counts once, under the first check it fails
+    (check order is the precedence order).
 
     ``outcome.r_net`` is NET, not gross: playbook
     simulators already charged their own friction (QM
@@ -748,7 +784,11 @@ def samples_from_candidates(
                 foreign = True
                 break
     samples: list[TradeSample] = []
-    skipped = 0
+    # _vocab is captured at def time, never re-read
+    # from module globals: a candidate property
+    # rebinding CANDIDATE_SKIP_REASONS mid-scan
+    # cannot shrink the next call's dict.
+    skip_reasons = {r: 0 for r in _vocab}
     seen_ids: set[str] = set()
     seen_objects: set[int] = set()
     has_spread = spread_values is not None
@@ -765,7 +805,7 @@ def samples_from_candidates(
             # One aliased candidate object xN is one sample,
             # however its flipping properties respell it
             # (journal9c).
-            skipped += 1
+            skip_reasons["duplicate_object"] += 1
             continue
         seen_objects.add(id(cand))
         try:
@@ -797,10 +837,21 @@ def samples_from_candidates(
             # flipping exit_reason must not validate closed
             # and export open (or the reverse).
             exit_reason_raw = outcome.exit_reason
+            if isinstance(exit_reason_raw, str):
+                # Plain value, like playbook: a str subclass
+                # with a lying __eq__ must not mint an open
+                # mark as a closed sample (or vice versa).
+                exit_reason_raw = str.__str__(exit_reason_raw)
             playbook = cand.playbook
             if isinstance(playbook, str):
                 playbook = str.__str__(playbook)
-            if foreign or entry_i is None or exit_i is None \
+            if foreign:
+                skip_reasons["foreign_bars"] += 1
+                continue
+            if ambiguous_spread:
+                skip_reasons["ambiguous_spread"] += 1
+                continue
+            if entry_i is None or exit_i is None \
                     or not (0 <= entry_i <= exit_i < len(stamps)) \
                     or direction not in (1, -1) \
                     or entry_ref is None \
@@ -809,7 +860,9 @@ def samples_from_candidates(
                     or invalidation is None \
                     or not _GOLD_PRICE_MIN <= invalidation \
                     <= _GOLD_PRICE_MAX \
-                    or r_net_in is None or abs(r_net_in) > 1e6 \
+                    or r_net_in is None \
+                    or not math.isfinite(r_net_in) \
+                    or abs(r_net_in) > 1e6 \
                     or not isinstance(playbook, str) \
                     or not playbook.strip() \
                     or len(playbook) > 200 \
@@ -817,11 +870,10 @@ def samples_from_candidates(
                     or any(not ch.isprintable()
                            or ch in "\u2028\u2029|<>()[]`"
                            for ch in playbook) \
-                    or ambiguous_spread \
                     or (isinstance(playbook, str)
                         and _redact_secrets(playbook)
                         != playbook):
-                skipped += 1
+                skip_reasons["invalid_candidate"] += 1
                 continue
             # Stop side: a long's invalidation sits BELOW entry,
             # a short's ABOVE.  abs() priced a wrong-side stop as
@@ -829,30 +881,47 @@ def samples_from_candidates(
             if (direction == 1 and not invalidation < entry_ref) \
                     or (direction == -1
                         and not invalidation > entry_ref):
-                skipped += 1
+                skip_reasons["wrong_side_stop"] += 1
                 continue
             risk = abs(entry_ref - invalidation)
             # Sub-point risk (epsilon) prices friction at
             # spread/epsilon — a fabricated sample, not a trade.
             if risk < 0.001 or not math.isfinite(risk) \
                     or risk > 1e7 or risk > 0.5 * entry_ref:
-                skipped += 1
+                skip_reasons["invalid_risk"] += 1
                 continue
             # Restore gross so TradeSample.r_net charges
             # the measured/bundle friction exactly once.
-            if exit_reason_raw in ("open", "data_end"):
+            # Equality captured once per name: a non-str
+            # exit_reason with a flipping __eq__ cannot
+            # validate as one mark and attribute as the
+            # other (or raise on the second comparison).
+            _is_open = bool(exit_reason_raw == "open")
+            _is_data_end = not _is_open and bool(
+                exit_reason_raw == "data_end")
+            if _is_open or _is_data_end:
                 # Never exited: a mark, not a closed sample,
                 # however honest its stamp.
-                skipped += 1
+                skip_reasons[
+                    "open_mark" if _is_open
+                    else "data_end_mark"] += 1
                 continue
             if not stamped:
                 # Gross unknown: never restore a guessed
                 # universal charge ($0.24 is QM parity only).
-                skipped += 1
+                skip_reasons["unstamped"] += 1
                 continue
             if prod_gross is None or prod_risk is None \
                     or prod_pre is None \
-                    or abs(prod_gross) > 1e6 \
+                    or not math.isfinite(prod_gross) \
+                    or not math.isfinite(prod_risk) \
+                    or not math.isfinite(prod_pre):
+                # Stamp present but incomplete or non-plain
+                # (bool/NaN/junk type): distinct from a
+                # complete stamp that fails coherence.
+                skip_reasons["partial_or_junk_stamp"] += 1
+                continue
+            if abs(prod_gross) > 1e6 \
                     or not 0.001 <= prod_risk <= entry_ref \
                     or not 0 <= prod_pre <= 100.0 \
                     or abs(prod_gross * prod_risk) \
@@ -866,14 +935,14 @@ def samples_from_candidates(
                 # Junk/incoherent stamp (precharge cap 100
                 # stated: costlier producers skip, counted):
                 # corrupt facts skip, never guessed over.
-                skipped += 1
+                skip_reasons["incoherent_stamp"] += 1
                 continue
             # Gross move (USD/oz) is denominator-free;
             # re-express on the adapter risk exactly.
             r_gross = prod_gross * prod_risk / risk
             if not math.isfinite(r_gross) or abs(r_gross) > 1e6 \
                     or (r_gross != 0 and abs(r_gross) < 1e-12):
-                skipped += 1
+                skip_reasons["invalid_gross"] += 1
                 continue
             # Signal causality + decision_ts: the decision was
             # made at the signal bar.  A signal index after the
@@ -884,7 +953,7 @@ def samples_from_candidates(
             if hasattr(sig, "index"):
                 sig_i = _plain_int(sig.index)
                 if sig_i is None or not 0 <= sig_i <= entry_i:
-                    skipped += 1
+                    skip_reasons["invalid_signal_index"] += 1
                     continue
                 decision_i = sig_i
             spread = None
@@ -897,11 +966,11 @@ def samples_from_candidates(
                 # gold spread is cents-to-dollars, never
                 # hundreds of dollars an ounce.
                 if spread is None or not 0 < spread <= 50.0:
-                    skipped += 1
+                    skip_reasons["invalid_spread"] += 1
                     continue
             sample_id = f"{re.sub(r'[^a-z0-9]', '', _canon_label(playbook))}-{entry_i}"
             if sample_id in seen_ids:
-                skipped += 1
+                skip_reasons["duplicate_sample_id"] += 1
                 continue
             sample = TradeSample(
                 sample_id=sample_id,
@@ -917,12 +986,31 @@ def samples_from_candidates(
                 if isinstance(exit_reason_raw, str) else "",
                 spread_usd=spread)
         except Exception:  # noqa: BLE001 - junk candidate = skip
-            skipped += 1
+            skip_reasons["junk_candidate"] += 1
             continue
         seen_ids.add(sample.sample_id)
         samples.append(sample)
     samples.sort(key=lambda s: (s.decision_ts, s.sample_id))
-    return samples, skipped
+    return samples, skip_reasons
+
+
+def samples_from_candidates(
+        candidates, bars: pd.DataFrame,
+        ) -> tuple[list[TradeSample], int]:
+    """Aggregate-count wrapper over the detailed adapter.
+
+    Returns ``(samples, skipped)`` with ``skipped`` the
+    plain-int sum of the per-reason counts — the
+    historical contract, unchanged.  Callers that need
+    to know WHY candidates dropped (unstamped producer
+    vs open marks vs junk) use
+    ``samples_from_candidates_detailed``; an aggregate
+    alone cannot tell a wiped population from a clean
+    one.
+    """
+    samples, skip_reasons = samples_from_candidates_detailed(
+        candidates, bars)
+    return samples, sum(skip_reasons.values())
 
 
 # Canonical snapshot (jrnl13b) for _restore_canonical:

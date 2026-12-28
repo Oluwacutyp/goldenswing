@@ -30,7 +30,12 @@ from .leakage import (
                       validate_no_oos_contamination,
 )
 from .metrics import BacktestMetrics, compute_backtest, compute_relative_degradation
-from .mt5_export import load_mt5_export, samples_from_candidates
+from .mt5_export import (
+                      CANDIDATE_SKIP_REASONS,
+                      load_mt5_export,
+                      samples_from_candidates,
+                      samples_from_candidates_detailed,
+)
 from .samples import (
                       GS_EXPORT_MEDIAN_SPREAD_USD,
                       XAUUSD_POINT_USD,
@@ -61,7 +66,8 @@ from .walkforward import (
 )
 
 __all__ = [
-    "FEATURE_COLUMNS", "GS_EXPORT_MEDIAN_SPREAD_USD", "XAUUSD_POINT_USD",
+    "CANDIDATE_SKIP_REASONS", "FEATURE_COLUMNS",
+    "GS_EXPORT_MEDIAN_SPREAD_USD", "XAUUSD_POINT_USD",
     "BacktestMetrics",
     "ExecutionAssumptions", "FoldResult", "ForwardStats", "OOSGate",
     "OOSResult", "TemporalSplit", "TradeSample", "TripleBarrierConfig",
@@ -71,6 +77,7 @@ __all__ = [
     "assert_no_outcome_leakage", "compute_backtest",
     "compute_relative_degradation", "ensure_not_zero_friction",
     "fit_forward_stats", "horizon_seconds", "load_mt5_export",
-    "samples_from_candidates", "smc_features", "split_temporal",
+    "samples_from_candidates", "samples_from_candidates_detailed",
+    "smc_features", "split_temporal",
     "validate_no_oos_contamination", "walk_forward_folds",
 ]

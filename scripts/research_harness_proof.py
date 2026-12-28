@@ -27,6 +27,7 @@ from goldenswing.playbooks.base import EngineContext
 from goldenswing.playbooks.levels_qm import LevelsQMPlaybook
 from goldenswing.playbooks.qm_m15 import QMM15Playbook
 from goldenswing.research.harness import (
+    CANDIDATE_SKIP_REASONS,
     ExecutionAssumptions,
     OOSGate,
     TripleBarrierLabeler,
@@ -37,7 +38,7 @@ from goldenswing.research.harness import (
     assert_no_outcome_leakage,
     compute_backtest,
     load_mt5_export,
-    samples_from_candidates,
+    samples_from_candidates_detailed,
     smc_features,
     split_temporal,
 )
@@ -136,16 +137,41 @@ def main(argv: list[str] | None = None) -> int:
     # QM/levels outcomes stamp producer-emitted gross per
     # trade; no caller scalar — measured per-bar spread
     # replaces the producer charge exactly once.
-    populations["qm_m15"] = samples_from_candidates(qm, m15)
+    # Candidate counts retained: samples + reasons must
+    # reconcile against the population, or a regression
+    # dropping candidates with all-zero reasons passes.
+    populations["qm_m15"] = (
+        *samples_from_candidates_detailed(qm, m15), len(qm))
     levels = LevelsQMPlaybook()
     levels.set_h4_frame(h4)
-    populations["levels_qm"] = samples_from_candidates(
-        levels.candidates(ctx), m15)
+    levels_candidates = levels.candidates(ctx)
+    populations["levels_qm"] = (
+        *samples_from_candidates_detailed(
+            levels_candidates, m15),
+        len(levels_candidates))
 
-    for name, (samples, skipped) in populations.items():
-        print(f"\n== {name}: samples={len(samples)} skipped={skipped}")
-        if not isinstance(skipped, int) or isinstance(skipped, bool) \
-                or skipped < 0 or len(samples) < 15:
+    for name, (samples, skip_reasons, n_candidates) \
+            in populations.items():
+        # Per-reason accounting must be closed-vocab,
+        # plain non-negative ints, and reconcile:
+        # len(samples) + sum(reasons) == n_candidates.
+        # A wiped population names its cause instead of
+        # hiding in one count — or in no count at all.
+        _reasons_ok = isinstance(skip_reasons, dict) \
+            and set(skip_reasons) == set(CANDIDATE_SKIP_REASONS) \
+            and all(isinstance(v, int)
+                    and not isinstance(v, bool) and v >= 0
+                    for v in skip_reasons.values())
+        skipped = sum(skip_reasons.values()) \
+            if _reasons_ok else -1
+        _nz = {k: v for k, v in skip_reasons.items() if v} \
+            if _reasons_ok else skip_reasons
+        print(f"\n== {name}: candidates={n_candidates} "
+              f"samples={len(samples)} "
+              f"skipped={skipped} reasons={_nz!r}")
+        if not _reasons_ok \
+                or len(samples) + skipped != n_candidates \
+                or len(samples) < 15:
             # Leakage checks over an empty population pass
             # vacuously; the proof would exit 0 having proven
             # nothing about either playbook.
