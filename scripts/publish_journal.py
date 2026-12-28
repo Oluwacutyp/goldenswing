@@ -17567,11 +17567,227 @@ def anchor_record_seq_check(pre, post, status,
                 _wit_behind_mig50(),
                 _wit_after_seen50())):
             _coh50(_tk50, _st50)
+
+    # Witness51: coherence covered one
+    # hundred fifty relations only.
+    # Candidates assessed: crafted-legacy
+    # current ck0 and repair-head txid
+    # equality stay accepted named
+    # residuals; fabricated-distinct hashes
+    # undetectable beyond the distinctness
+    # matrix; count/alarm inflation bounds
+    # already exact; name-hash None order
+    # producer-genuine under clock skew --
+    # originated finer conjunctions built
+    # instead: receipt blocked/behind/
+    # migration witness pairing, receipt
+    # unconfigured/configured domain,
+    # receipt owed/migration chain and
+    # stamp, and receipt current/behind
+    # chain conjunctions. Name eight
+    # coherence trusts on every return.
+    # Raw producer values are inputs;
+    # fallback never manufactures
+    # coherence from junk/absent;
+    # incoherent named; evil-eq never
+    # crashes. Junk knobs/blocked (incl.
+    # falsy) void all eight. Display
+    # only; gates/refusal order unchanged.
+    def _finalize51():
+        def _coh51(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _wit51 = _raw("append_witness")
+        _rec51 = _raw("append_receipt")
+        _CUR51 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        def _pair51():
+            if not _has(
+                    "append_witness",
+                    "append_receipt") \
+                    or type(_wit51) is not str \
+                    or _wit51 not in \
+                    _APPEND_VALUES \
+                    or type(_rec51) is not str \
+                    or _rec51 not in \
+                    _RECEIPT_VALUES:
+                return None
+            return True
+        def _rec_blocked51():
+            if _pair51() is None:
+                return None
+            if _rec51 != "configured_blocked":
+                return True
+            # A blocked receipt refusal
+            # forces a blocked witness.
+            return _wit51 == (
+                "configured_blocked")
+        def _rec_behind51():
+            if _pair51() is None:
+                return None
+            if _rec51 != (
+                    "configured_behind_heal_"
+                    "owed"):
+                return True
+            # Behind receipt demotes a
+            # current tail; genesis/
+            # migration/blocked witness
+            # cells stay producer-genuine.
+            return _wit51 in (
+                "configured_genesis_"
+                "unverified",
+                "configured_migration_"
+                "unverified",
+                "configured_behind_heal_owed",
+                "configured_blocked")
+        def _rec_mig51():
+            if _pair51() is None:
+                return None
+            if _rec51 != (
+                    "configured_migration_"
+                    "unverified"):
+                return True
+            return _wit51 in (
+                "configured_genesis_"
+                "unverified",
+                "configured_migration_"
+                "unverified",
+                "configured_behind_heal_owed",
+                "configured_blocked")
+        def _rec_domain51(_owed):
+            _dom = _raw(
+                "append_receipt_domain")
+            if not _has(
+                    "append_receipt",
+                    "append_receipt_domain") \
+                    or type(_rec51) is not str \
+                    or _rec51 not in \
+                    _RECEIPT_VALUES \
+                    or type(_dom) is not str:
+                return None
+            if _owed:
+                if _rec51 != (
+                        "unconfigured_named_"
+                        "owed"):
+                    return True
+                return _dom == (
+                    "unconfigured_named_owed")
+            if _rec51 == (
+                    "unconfigured_named_owed"):
+                return True
+            return bool(
+                _dom.startswith(
+                    ("earned_", "disclosure_"))
+                or _dom == (
+                    "unconfigured_after_seen_"
+                    "named"))
+        def _rec_chain51(_owed):
+            _chain = _raw(
+                "append_receipt_chain")
+            if not _has(
+                    "append_receipt",
+                    "append_receipt_chain") \
+                    or type(_rec51) is not str \
+                    or _rec51 not in \
+                    _RECEIPT_VALUES \
+                    or type(_chain) is not str:
+                return None
+            if _owed:
+                if _rec51 not in (
+                        "unconfigured_named_"
+                        "owed",
+                        "configured_migration_"
+                        "unverified"):
+                    return True
+                # No receipt document was
+                # read in owed/migration
+                # cells; chain stays owed.
+                return _chain == (
+                    "unconfigured_named_owed")
+            if _rec51 not in (
+                    _CUR51 + (
+                        "configured_behind_"
+                        "heal_owed",)):
+                return True
+            return bool(
+                _chain == (
+                    "legacy_v1_migration_"
+                    "named")
+                or (len(_chain) == 64 and all(
+                    _c in "0123456789abcdef"
+                    for _c in _chain)))
+        def _rec_stamp51():
+            _at = _raw("append_receipt_at_seq")
+            if not _has(
+                    "append_receipt",
+                    "append_receipt_at_seq") \
+                    or type(_rec51) is not str \
+                    or _rec51 not in \
+                    _RECEIPT_VALUES \
+                    or not (_at is None or (
+                        type(_at) is int
+                        and _at >= 0)):
+                return None
+            if _rec51 not in (
+                    "unconfigured_named_owed",
+                    "configured_migration_"
+                    "unverified"):
+                return True
+            return _at is None
+        for _tk51, _st51 in zip((
+                "receipt_blocked_witness_"
+                "conjunction_coherence_trust",
+                "receipt_behind_witness_"
+                "conjunction_coherence_trust",
+                "receipt_migration_witness_"
+                "conjunction_coherence_trust",
+                "receipt_unconfigured_domain_"
+                "conjunction_coherence_trust",
+                "receipt_configured_domain_"
+                "conjunction_coherence_trust",
+                "receipt_owed_migration_chain_"
+                "conjunction_coherence_trust",
+                "receipt_owed_migration_stamp_"
+                "conjunction_coherence_trust",
+                "receipt_current_behind_chain_"
+                "conjunction_coherence_trust"), (
+                _rec_blocked51(),
+                _rec_behind51(),
+                _rec_mig51(),
+                _rec_domain51(True),
+                _rec_domain51(False),
+                _rec_chain51(True),
+                _rec_stamp51(),
+                _rec_chain51(False))):
+            _coh51(_tk51, _st51)
     _finalize46()
     _finalize47()
     _finalize48()
     _finalize49()
     _finalize50()
+    _finalize51()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
