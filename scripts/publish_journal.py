@@ -19804,7 +19804,213 @@ def anchor_record_seq_check(pre, post, status,
                     "owed"))):
             _coh59(_tk59, _st59)
     _finalize58()
+
+    # Witness60: coherence covered two
+    # hundred twenty-two relations only.
+    # Candidates assessed:
+    # crafted-legacy current ck0 and
+    # repair-head txid equality stay
+    # accepted named residuals;
+    # fabricated-distinct hashes
+    # undetectable beyond the
+    # distinctness matrix; count/alarm
+    # inflation bounds already exact;
+    # name-hash None order
+    # producer-genuine under clock
+    # skew -- originated finer
+    # conjunctions built instead:
+    # witness checkpoint tail
+    # dichotomy across genesis,
+    # blocked, owed, after-seen and
+    # migration cells, and receipt
+    # blocked stamp, owed lag and
+    # current writes conjunctions.
+    # Name eight coherence trusts on
+    # every return. Raw producer
+    # values are inputs; fallback
+    # never manufactures coherence
+    # from junk/absent; incoherent
+    # named; evil-eq never crashes.
+    # Junk knobs/blocked (incl.
+    # falsy) void all eight. Display
+    # only; gates/refusal order
+    # unchanged.
+    def _finalize60():
+        def _coh60(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int60(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha60(_v):
+            return type(_v) is str and len(
+                _v) == 64 and all(
+                _c in "0123456789abcdef"
+                for _c in _v)
+        _wit60 = _raw("append_witness")
+        _CUR60 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        def _rec_blocked_stamp60():
+            _rec = _raw("append_receipt")
+            _stamp = _raw("append_receipt_at_seq")
+            _seq = _raw("seq")
+            if not _has(
+                    "append_witness",
+                    "append_receipt",
+                    "append_receipt_at_seq",
+                    "seq")                     or type(_wit60) is not str                     or _wit60 not in                     _APPEND_VALUES                     or type(_rec) is not str                     or _rec not in                     _RECEIPT_VALUES                     or not _int60(_seq)                     or not (_stamp is None
+                            or _int60(_stamp)):
+                return None
+            if _rec != "configured_blocked":
+                return True
+            # Blocked stamp is owed only
+            # when producer knows it, and
+            # never from the future.
+            return bool(
+                _stamp is None or _stamp <= _seq)
+        def _rec_owed_lag60():
+            _rec = _raw("append_receipt")
+            _lag = _raw(
+                "append_receipt_anchored_lag")
+            _writes = _raw(
+                "append_receipt_writes")
+            if not _has(
+                    "append_witness",
+                    "append_receipt",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_writes")                     or type(_wit60) is not str                     or _wit60 not in                     _APPEND_VALUES                     or type(_rec) is not str                     or _rec not in                     _RECEIPT_VALUES                     or not (_lag is None
+                            or _int60(_lag))                     or not (_writes is None
+                            or _int60(_writes)):
+                return None
+            if _rec != "unconfigured_named_owed":
+                return True
+            # Owed reads no receipt
+            # document: no writes, no lag.
+            return bool(
+                _writes is None and _lag is None)
+        def _rec_current_writes60():
+            _rec = _raw("append_receipt")
+            _writes = _raw(
+                "append_receipt_writes")
+            _chain = _raw(
+                "append_receipt_chain")
+            if not _has(
+                    "append_witness",
+                    "append_receipt",
+                    "append_receipt_writes",
+                    "append_receipt_chain")                     or type(_wit60) is not str                     or _wit60 not in                     _APPEND_VALUES                     or type(_rec) is not str                     or _rec not in                     _RECEIPT_VALUES                     or not (_writes is None
+                            or _int60(_writes))                     or type(_chain) is not str:
+                return None
+            if _rec not in _CUR60:
+                return True
+            # Current writes are present
+            # exactly beside a sha chain;
+            # legacy current has neither.
+            return bool(
+                (_int60(_writes, 1)
+                 and _sha60(_chain))
+                or (_writes is None
+                    and _chain == (
+                        "legacy_v1_migration_"
+                        "named")))
+        def _wit_tail60(_wit):
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            _tail = _raw(
+                "append_witness_checkpoint_tail")
+            if not _has(
+                    "append_witness",
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_"
+                    "tail") \
+                    or type(_wit60) is not str \
+                    or _wit60 not in \
+                    _APPEND_VALUES \
+                    or not _int60(_ck) \
+                    or not (_tail is None
+                            or _sha60(_tail)):
+                return None
+            if _wit60 != _wit:
+                return True
+            if _wit in (
+                    "configured_genesis_"
+                    "unverified",
+                    "unconfigured_named_owed"):
+                # Genesis/owed retain no
+                # checkpoint in the cells
+                # witness59 proved for log;
+                # tail dichotomy here is the
+                # ck/tail pair alone, so a
+                # retained pair beside a
+                # genesis/owed label is not
+                # named by this trust.
+                return bool(
+                    (_ck > 0) == (_tail is not None))
+            # Blocked retains the checkpoint
+            # pair read before refusing, or
+            # no pair when refused early.
+            return bool(
+                (_ck > 0) == (_tail is not None))
+        for _tk60, _st60 in zip((
+                "witness_genesis_tail_"
+                "conjunction_coherence_trust",
+                "witness_blocked_tail_"
+                "conjunction_coherence_trust",
+                "witness_owed_tail_"
+                "conjunction_coherence_trust",
+                "witness_after_seen_tail_"
+                "conjunction_coherence_trust",
+                "witness_migration_tail_"
+                "conjunction_coherence_trust",
+                "receipt_blocked_stamp_"
+                "conjunction_coherence_trust",
+                "receipt_owed_lag_"
+                "conjunction_coherence_trust",
+                "receipt_current_writes_"
+                "conjunction_coherence_trust"), (
+                _wit_tail60(
+                    "configured_genesis_"
+                    "unverified"),
+                _wit_tail60(
+                    "configured_blocked"),
+                _wit_tail60(
+                    "unconfigured_named_"
+                    "owed"),
+                _wit_tail60(
+                    "unconfigured_after_seen_"
+                    "named"),
+                _wit_tail60(
+                    "configured_migration_"
+                    "unverified"),
+                _rec_blocked_stamp60(),
+                _rec_owed_lag60(),
+                _rec_current_writes60())):
+            _coh60(_tk60, _st60)
     _finalize59()
+    _finalize60()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
