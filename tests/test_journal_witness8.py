@@ -30,6 +30,13 @@ def _no_env(monkeypatch):
                        KEY.decode())
 
 
+def _reseal(st):
+    # Witness15: edited status must reseal the
+    # unkeyed generation (consistency only).
+    st["status_generation"] = \
+        journal._status_generation_value(st)
+    return st
+
 def _geometry(monkeypatch, pub, serials=(None, None),
               labels=("domain-publish-1",
                       "domain-anchor-2")):
@@ -115,6 +122,7 @@ def _earned_status(tmp_path, monkeypatch,
         "earned_separate_mount_domain"
     st["ancestor_placement_attestation"] = attestation
     st["ancestor_placement_at_seq"] = 1
+    _reseal(st)
     pre = {"anchor_seq": 1, "anchor_head": None}
     post = {"publish_seq": st["seq"],
             "publish_head": st["head"],
@@ -236,6 +244,7 @@ def test_legacy_pre7_markers_block_earning(
         "operator_attested_labels_"
         "not_restore_domain_proof")
     st["repair_chain"] = "legacy_base_unverified_named"
+    _reseal(st)
     _a, refusal, info = \
         journal.anchor_record_seq_check(
             pre, post, st, keyed=True,
@@ -247,6 +256,7 @@ def test_legacy_pre7_markers_block_earning(
     st["repair_chain"] = "recomputed_current_epoch"
     st["pre7_pruned_tombstone_keys"] = \
         "underivable_named"
+    _reseal(st)
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st, keyed=True,
         authenticated=True,
@@ -288,6 +298,7 @@ def test_env_only_require_and_missing_markers(
         "operator_attested_labels_"
         "not_restore_domain_proof")
     st["repair_chain"] = "legacy_base_unverified_named"
+    _reseal(st)
     monkeypatch.setenv(
         "GS_PUBLISH_JOURNAL_REQUIRE_ANCESTOR_BOUND",
         "1")
@@ -305,14 +316,16 @@ def test_env_only_require_and_missing_markers(
         pre, post, st2, keyed=True,
         authenticated=True,
         require_external_anchor=True)
-    assert refusal and "missing" in refusal
+    # Witness15: missing field fails exact-key
+    # generation before marker consumption.
+    assert refusal and "generation" in refusal
     # Record at/before migration stamp refuses under
     # require flags regardless of scope.
-    st3 = dict(st, repair_chain=
-               "recomputed_current_epoch",
-               pre7_pruned_tombstone_keys=
-               "none_or_searchable",
-               witness_migration_at_seq=st["seq"])
+    st3 = _reseal(dict(
+        st, repair_chain="recomputed_current_epoch",
+        pre7_pruned_tombstone_keys=
+        "none_or_searchable",
+        witness_migration_at_seq=st["seq"]))
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st3, keyed=True,
         authenticated=True,

@@ -26,6 +26,13 @@ def _no_env(monkeypatch):
                        KEY.decode())
 
 
+def _reseal(st):
+    # Witness15: edited status must reseal the
+    # unkeyed generation (consistency only).
+    st["status_generation"] = \
+        journal._status_generation_value(st)
+    return st
+
 def test_schema6_anchor4_stamp_fields(tmp_path):
     d = tmp_path / "pub"
     d.mkdir()
@@ -182,6 +189,7 @@ def test_placement_stamp_post_seq_only(
     st["ancestor_placement_attestation"] = (
         "operator_attested_labels_not_"
         "restore_domain_proof")
+    _reseal(st)
     pre = {"anchor_seq": 0, "anchor_head": None}
     post = {"publish_seq": st["seq"],
             "publish_head": st["head"],
@@ -196,7 +204,8 @@ def test_placement_stamp_post_seq_only(
     assert info["ancestor_placement_at_seq"] == \
         st["seq"]
     # No stamp at all: forged earned value refuses.
-    st2 = dict(st, ancestor_placement_at_seq=None)
+    st2 = _reseal(dict(
+        st, ancestor_placement_at_seq=None))
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st2, keyed=True,
         authenticated=True,

@@ -410,6 +410,15 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
+Witness15: status_generation covers alarms +
+status_generation_window and the exact status
+key set (extra/missing/edited-alarms status
+fails generation); seq-check verifies generation
+under require_external/ancestor too, not only
+require_append (fabricated
+status never earns ext/ancestor/append gates;
+recompute
+forgery named, consistency not authenticity).
 Witness14: receipt writes jump >anchored+1
 blocks every branch (crash lag is at most +1);
 pre-anchor migration window named in status;
@@ -8031,55 +8040,15 @@ def _status_doc(mode, alarms, blocked, st,
                (st or {}).get(
                    "bloom_repair_receipts") or []),
            "pruned_bloom_fp_estimate":
-               _bloom_fp_estimate(st)}
+               _bloom_fp_estimate(st),
+           "status_generation_window": (
+               "field_binding_consistency_"
+               "recompute_forgery_named_not_"
+               "authenticity")}
     doc["restore_scope_bound"] = \
         _restore_scope_bound(doc["restore_scope"])
-    doc["status_generation"] = _sha(json.dumps(
-        {k: doc[k] for k in _STATUS_GENERATION_KEYS
-         if False} or {k: doc[k] for k in (
-            "anchor_mode", "blocked", "seq", "head",
-            "state_auth", "seen_txids",
-            "seen_name_hashes", "pruned_segments",
-            "witness_migration_at_seq",
-            "restore_scope", "restore_scope_bound",
-            "restore_ancestor_placement",
-            "ancestor_placement_attestation",
-            "ancestor_placement_at_seq",
-            "ancestor_placement_weakened_at_seq",
-            "repair_count", "bloom_repair_receipts",
-            "repair_epoch", "repair_chain",
-            "repair_head", "repair_epoch_anchor",
-            "repair_chain_digest",
-            "repair_keys_hash",
-            "repair_capacity_remaining",
-            "pre7_pruned_tombstone_keys",
-            "append_witness",
-            "append_witness_migration_at_seq",
-            "append_witness_checkpoint_entries",
-            "append_witness_domain",
-            "append_witness_domain_at_seq",
-            "append_witness_log_entries",
-            "append_witness_checkpoint_exact",
-            "append_witness_checkpoint_tail",
-            "append_receipt",
-            "append_receipt_at_seq",
-            "append_receipt_domain",
-            "append_receipt_writes",
-            "append_receipt_chain",
-            "append_receipt_writes_anchored",
-            "append_receipt_head_hash",
-            "append_receipt_anchored_lag",
-            "append_receipt_migration_window",
-            "receipt_rollback_window",
-            "legacy_prefix_bound_entries",
-            "legacy_loc",
-            "pre7_rotation_due",
-            "identical_copy_window",
-            "post_final_window",
-            "coordinated_snapshot_replay",
-            "pruned_bloom_fp_estimate")},
-        sort_keys=True, separators=(",", ":"),
-        allow_nan=False).encode("utf-8"))
+    doc["status_generation"] = \
+        _status_generation_value(doc)
     return doc
 
 
@@ -8767,7 +8736,8 @@ def _checkpoint_ancestry(status, pub_seq, pub_head,
 
 
 _STATUS_GENERATION_KEYS = (
-    "anchor_mode", "blocked", "seq", "head",
+    "anchor_mode", "alarms", "blocked", "seq",
+    "head",
     "state_auth", "seen_txids", "seen_name_hashes",
     "pruned_segments", "witness_migration_at_seq",
     "restore_scope", "restore_scope_bound",
@@ -8799,7 +8769,19 @@ _STATUS_GENERATION_KEYS = (
     "pre7_rotation_due", "identical_copy_window",
     "post_final_window",
     "coordinated_snapshot_replay",
-    "pruned_bloom_fp_estimate")
+    "pruned_bloom_fp_estimate",
+    "status_generation_window")
+
+
+def _status_generation_value(status):
+    """Unkeyed consistency digest over the exact
+    generation key set (recompute forgery named,
+    not authenticity)."""
+    return _sha(json.dumps(
+        {k: status[k]
+         for k in _STATUS_GENERATION_KEYS},
+        sort_keys=True, separators=(",", ":"),
+        allow_nan=False).encode("utf-8"))
 
 
 def _status_generation_ok(status):
@@ -8816,16 +8798,30 @@ def _status_generation_ok(status):
     if type(gen) is not str or \
             not _SHA_RE.fullmatch(gen):
         return False
-    if any(k not in status
-           for k in _STATUS_GENERATION_KEYS):
+    if set(status) != (
+            set(_STATUS_GENERATION_KEYS)
+            | {"status_generation"}):
+        # Extra injected fields or missing fields
+        # never verify: generation binds the exact
+        # status shape, alarms included.
+        return False
+    _alarms = status.get("alarms")
+    if type(_alarms) is not list or \
+            len(_alarms) > 64 or any(
+                type(a) is not str or len(a) > 512
+                for a in _alarms):
+        return False
+    if status.get("status_generation_window") != (
+            "field_binding_consistency_"
+            "recompute_forgery_named_not_"
+            "authenticity"):
         return False
     try:
-        calc = _sha(json.dumps(
-            {k: status[k]
-             for k in _STATUS_GENERATION_KEYS},
-            sort_keys=True, separators=(",", ":"),
-            allow_nan=False).encode("utf-8"))
-    except (TypeError, ValueError):
+        calc = _status_generation_value(status)
+    except (TypeError, ValueError,
+            RecursionError):
+        # Deeply nested junk refuses, never crashes
+        # the checker (fail-closed).
         return False
     return hmac.compare_digest(calc, gen)
 
@@ -9155,6 +9151,15 @@ def anchor_record_seq_check(pre, post, status,
                 else None),
             "status_generation_verified": (
                 _status_generation_ok(status)),
+            "status_generation_window": (
+                status.get(
+                    "status_generation_window")
+                if type(status) is dict and status.get(
+                    "status_generation_window") == (
+                    "field_binding_consistency_"
+                    "recompute_forgery_named_not_"
+                    "authenticity")
+                else None),
             "identical_copy_window": (
                 "same_inode_same_tick_identical_"
                 "content_named_not_closed"),
@@ -9175,9 +9180,15 @@ def anchor_record_seq_check(pre, post, status,
                     "unauthenticated_named_not_proof")
                 else None),
             "require_append_witness": None,
-            "current_alarms": list(
-                (status or {}).get("alarms") or [])
-            if type(status) is dict else []}
+            "current_alarms": (
+                list(status["alarms"])
+                if type(status) is dict
+                and type(status.get("alarms")) is list
+                and len(status["alarms"]) <= 64
+                and all(type(a) is str
+                        and len(a) <= 512
+                        for a in status["alarms"])
+                else [])}
     if _pref is not None:
         return alarms, _pref, info
     if type(status) is dict and status.get("blocked"):
@@ -9250,6 +9261,17 @@ def anchor_record_seq_check(pre, post, status,
     else:
         _require_anc = require_ancestor_bound
     info["require_ancestor_bound"] = _require_anc
+    if (_require_ext or _require_anc) and not info.get(
+            "status_generation_verified"):
+        return alarms, (
+            "anchor status generation missing/"
+            "stale under require_external/ancestor "
+            "(fabricated/edited "
+            "status fields, alarms included, never "
+            "earn external/ancestor/append require "
+            "gates; generation "
+            "binds fields, consistency not "
+            "authenticity); refusing"), info
     if _require_ext or _require_anc:
         # Markers consumed under either require flag
         # however resolved (param or env); missing/

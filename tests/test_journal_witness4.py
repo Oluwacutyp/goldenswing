@@ -27,6 +27,13 @@ def _no_env(monkeypatch):
                        KEY.decode())
 
 
+def _reseal(st):
+    # Witness15: edited status must reseal the
+    # unkeyed generation (consistency only).
+    st["status_generation"] = \
+        journal._status_generation_value(st)
+    return st
+
 def _witness_pub(tmp_path, monkeypatch):
     d = tmp_path / "parent" / "pub"
     d.mkdir(parents=True)
@@ -99,6 +106,7 @@ def test_ancestor_earned_root_and_hmac_gate(
     st["ancestor_placement_attestation"] = (
         "operator_attested_labels_not_"
         "restore_domain_proof")
+    _reseal(st)
     pre = {"anchor_seq": 0, "anchor_head": None}
     post = {"publish_seq": st["seq"] - 1,
             "publish_head": "a" * 64,
@@ -112,14 +120,16 @@ def test_ancestor_earned_root_and_hmac_gate(
     assert not refusal or \
         "ancestor" not in refusal, refusal
     # Earned but unauthenticated: never dressed.
-    st2 = dict(st, state_auth="unauthenticated")
+    st2 = _reseal(dict(st,
+                       state_auth="unauthenticated"))
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st2, keyed=True,
         authenticated=True,
         require_ancestor_bound=True)
     assert refusal and "unauthenticated" in refusal
     # Forged placement value sanitized to unverified.
-    st3 = dict(st, restore_ancestor_placement="earned")
+    st3 = _reseal(dict(
+        st, restore_ancestor_placement="earned"))
     _a, refusal, info = \
         journal.anchor_record_seq_check(
             pre, post, st3, require_ancestor_bound=True)
