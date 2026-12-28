@@ -129,11 +129,31 @@ def test_pool_split_refusals():
             pool_playbooks={"qm_m5": 1})
 
 
-_STAMP_MARKERS = re.compile(
-    r"spread_source|overlap_rule|stamp_overlap|named_row|"
-    r"candidate_named_row|basis_named_row|_basis\(|"
-    r"overlap_fields")
-_ROW_MARKERS = re.compile(r"r_net|expectancy|win_rate")
+# Structural completeness (AST call sites, never marker
+# text): registry scripts registry-stamp their emitted
+# rows; own-basis stampers are not registry-listed. Full
+# per-script/secondary/extra enforcement lives in
+# test_delegate_journal_stamp.py.
+import ast as _ast
+
+_REGISTRY_STAMP_CALLS = {"stamp_registry_row",
+                         "stamp_registry_rows",
+                         "stamp_result_basis", "basis_line"}
+_OWN_STAMP_CALLS = {"basis_named_row", "named_row",
+                    "candidate_named_row", "stamp_overlap",
+                    "overlap_fields"}
+
+
+def _call_names(path):
+    names = set()
+    for node in _ast.walk(_ast.parse(path.read_text())):
+        if isinstance(node, _ast.Call):
+            func = node.func
+            if isinstance(func, _ast.Attribute):
+                names.add(func.attr)
+            elif isinstance(func, _ast.Name):
+                names.add(func.id)
+    return names
 
 
 def test_registry_completeness_both_directions():
@@ -142,21 +162,18 @@ def test_registry_completeness_both_directions():
                          "overlap_semantics.py",
                          "replay_basis_registry.py"):
             continue
-        text = path.read_text()
-        if not _ROW_MARKERS.search(text):
-            # Delegate wrappers carry no row marker in the
-            # wrapper text; registry membership is the
-            # audit record for them, not an error.
-            continue
-        stamped = bool(_STAMP_MARKERS.search(text))
-        if stamped:
-            assert path.name not in reg.REGISTRY, (
-                f"{path.name} stamps in-script but is still "
-                "registry-listed as unstamped")
-        else:
-            assert path.name in reg.REGISTRY, (
-                f"{path.name} emits rows unstamped and is "
-                "not in the audited registry")
+        names = _call_names(path)
+        if path.name in reg.REGISTRY:
+            assert names & _REGISTRY_STAMP_CALLS, (
+                f"{path.name} is registry-listed but never "
+                "stamps emitted rows at a call site")
+            assert not names & _OWN_STAMP_CALLS, (
+                f"{path.name} stamps its own basis but is "
+                "still registry-listed")
+        elif names & _REGISTRY_STAMP_CALLS:
+            raise AssertionError(
+                f"{path.name} registry-stamps but is not "
+                "in the audited registry")
 
 
 def test_registry_entries_valid_vocab():
@@ -171,6 +188,12 @@ def test_registry_entries_valid_vocab():
         assert name in reg.REGISTRY, name
         assert source in sn.SPREAD_SOURCES, (name, source)
         ov.overlap_fields(scope, rule)
+    for name, extras in reg.EXTRA.items():
+        assert name in reg.REGISTRY, name
+        for key, (source, rule, scope) in extras.items():
+            assert source in sn.SPREAD_SOURCES, \
+                (name, key, source)
+            ov.overlap_fields(scope, rule)
 
 
 def test_flat_basis_proven_not_asserted():

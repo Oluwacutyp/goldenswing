@@ -24,6 +24,17 @@ from goldenswing.execution.reporting import (  # noqa: E402
     _fmt, _md, _pf_fmt, open_positions, paper_book_stats)
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
     (help swallows the rest) silently changed the run; refuse.
@@ -61,6 +72,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="journal path (default: "
                              "data/trade_journal.jsonl)")
     args = parser.parse_args(_argv_guard(parser, argv))
+    print(_reg_basis.basis_line("paper_report.py"))
     if args.journal is not None and (
             not args.journal.strip()
             or args.journal.strip() in ("-", "--")):

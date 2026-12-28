@@ -131,6 +131,17 @@ FAMILY_OF = ROUTE_OF
 from math import isfinite as _isfinite
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
@@ -1005,6 +1016,9 @@ def main() -> int:
             "stages": dict(stages[name]),
             "note": note,
         })
+    print(_reg_basis.basis_line(
+        "family_binding_probe.py",
+        label="counts_only_no_trade_rows"))
     print(f"{'playbook':38s} {'armed':>5s} {'fires':>5s} "
           f"{'binds':>5s} {'orders':>6s} {'fills':>5s} "
           f"{'closes':>6s}  rules / stages")
@@ -1014,6 +1028,8 @@ def main() -> int:
               f"{r['closes']:6d}  "
               f"{r['rules']} {r['stages']}"
               + (f"  [{r['note']}]" if r["note"] else ""))
+    rows = _reg_basis.stamp_registry_rows(
+        "family_binding_probe.py", rows)
     out = tmp / "binding_counts.json"
     if out.is_symlink():
         raise SystemExit(f"refusing symlinked report path: {out}")
@@ -1058,6 +1074,8 @@ def main() -> int:
         "fills_by_playbook": {k: v for k, v in sorted(fills.items())
                               if v},
     }
+    funnel_doc = _reg_basis.stamp_result_basis(
+        "family_binding_probe.py", funnel_doc)
     print("\nFUNNEL:")
     print(json.dumps(funnel_doc, indent=2, allow_nan=False))
     fout = tmp / "funnel_counts.json"

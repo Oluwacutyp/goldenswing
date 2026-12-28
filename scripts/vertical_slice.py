@@ -41,6 +41,17 @@ SYMBOL = "XAUUSD"
 
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _duplicate_flag(argv, flags):
     """Duplicate flags refuse: argparse last-wins silently
     replaced the first stated value (scripts7c).  argv=None
@@ -76,6 +87,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--m1-dir", default=None,
                     help="directory holding real Dukascopy bid M1 CSVs")
     args = ap.parse_args(argv)
+    print(_reg_basis.basis_line("vertical_slice.py", label="single_outcome_no_summary_rows"))
     for flag, value in (("--out-dir", args.out_dir),
                         ("--m1-dir", args.m1_dir)):
         if value is not None and value.strip() in ("", "-"):

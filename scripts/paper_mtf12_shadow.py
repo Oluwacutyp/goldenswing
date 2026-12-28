@@ -33,6 +33,17 @@ from goldenswing.live.journal_lock import append_journal_record  # noqa: E402
 from goldenswing.live.multitf import PAPER_START_BALANCE_12, PRESETS  # noqa: E402
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
     (help swallows the rest) silently changed the run; refuse.
@@ -175,6 +186,8 @@ def run_shadow(*, csv_path: str | Path, preset: str = "swing",
             "start_balance": balance,
             "risk_money": balance * 0.01,
         }
+        record = _reg_basis.stamp_registry_row(
+            "paper_mtf12_shadow.py", record)
         seqs.append(append_journal_record(journal_path, record))
     summary = {
         "preset": preset,
@@ -186,7 +199,8 @@ def run_shadow(*, csv_path: str | Path, preset: str = "swing",
         "journal_path": journal_path,
         "journal_seqs": seqs,
     }
-    return summary
+    return _reg_basis.stamp_result_basis(
+        "paper_mtf12_shadow.py", summary)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -35,6 +35,17 @@ M15 = ROOT / "data" / "OANDA_XAU_USD_M15_20241001_20261012.csv"
 M5 = ROOT / "data" / "OANDA_XAU_USD_M5_20260401_20261012.csv"
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _validate_ohlc(df: pd.DataFrame, label: str) -> pd.DataFrame:
     """Corrupt bars are not a validation sample: NaN/duplicate/
     non-positive bars used to measure as a reading (or crash)."""
@@ -126,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     # backtest.  argparse owns it now (unknown -> rc2).
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.parse_args(argv)
+    print(_reg_basis.basis_line("validate_candle_confirm.py"))
     try:
         h1 = load(H1)
         m15 = load(M15)

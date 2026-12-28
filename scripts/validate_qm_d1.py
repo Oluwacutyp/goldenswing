@@ -59,6 +59,17 @@ H1_PRIMARY = ROOT / "data" / "OANDA_XAU_USD_H1_20241001_20261012.csv"
 H1_EARLY = ROOT / "data" / "OANDA_XAU_USD_H1_20220101_20241001.csv"
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _validate_frame(df: pd.DataFrame, label: str) -> pd.DataFrame:
     """NaN/duplicate/non-positive bars are not a validation sample:
     a 2-row, all-NaN or duplicated CSV used to exit 0 with a
@@ -395,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--replay-oct14", action="store_true",
                     help="attempt the Oct 14 2026 setup replay")
     args = ap.parse_args(argv)
+    print(_reg_basis.basis_line("validate_qm_d1.py"))
     if args.csv is not None and str(args.csv).strip() in ("", "-"):
         print('--csv must not be blank', file=sys.stderr)
         return 2

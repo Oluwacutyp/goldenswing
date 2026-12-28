@@ -84,6 +84,17 @@ PLAYBOOKS: dict[str, type[Playbook]] = {
 
 
 # ------------------------------------------------------------ loading
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def load_ctx_and_candidates(
 ) -> tuple[EngineContext, dict[str, Playbook], dict[str, list[Candidate]]]:
     """Build EngineContext exactly as ``scripts/run_confluence_book.py``
@@ -335,6 +346,8 @@ def main(argv: list[str] | None = None) -> dict:
     """
     if argv is None:
         argv = sys.argv[1:]
+    print(_reg_basis.basis_line("experiment_salvage.py"))
+    print(_reg_basis.basis_line("experiment_salvage.py", basis="cut_profile"))
     if argv:
         if list(argv) in (["-h"], ["--help"]):
             print("usage: experiment_salvage.py (no arguments)")

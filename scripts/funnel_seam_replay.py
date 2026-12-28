@@ -48,6 +48,17 @@ from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig
 from goldenswing.live.hierarchy import TF_MINUTES, TimeframeStack
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 class _OnceAction(argparse.Action):
     """Duplicate flag refusal (scripts7a): argparse last-wins
     silently replaced the first stated destination/window, and
@@ -479,17 +490,20 @@ def main() -> int:
         "journal_records": len(records),
         "warmup": warm_report,
     }
+    out = _reg_basis.stamp_result_basis(
+        "funnel_seam_replay.py", out)
     if not _write_report(args.out, json.dumps(
             out, indent=2, allow_nan=False)):
         print(f"--out {args.out} aliased — refusing",
               flush=True)
         return 2
-    print(json.dumps({k: out[k] for k in (
+    print(json.dumps({**{k: out[k] for k in (
         "window", "fires_total", "fires_while_holding",
         "fires_at_max_positions", "terminal_counts",
         "signal_decisions", "judgment_decisions",
         "abstain_reasons", "opens_total", "opens_by_playbook",
-        "holding_hist_steps", "pending_hist_steps")}, indent=2, allow_nan=False))
+        "holding_hist_steps", "pending_hist_steps")},
+        "row_basis": out["row_basis"]}, indent=2, allow_nan=False))
     print(f"wrote {args.out}")
     return 0
 

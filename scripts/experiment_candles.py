@@ -16,6 +16,17 @@ sys.path.insert(0, str(REPO))
 from goldenswing.experiments import candles as C  # noqa: E402
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _fin(x):
     """Finite float or None; exact stored types only
     (scripts7a: float() read a lying subclass/__float__/
@@ -123,6 +134,7 @@ def _write_report(path, text) -> bool:
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_candles.py"))
     res = C.run_experiment()
     outcomes = res["outcomes"]
     table = res["map"]
@@ -133,6 +145,7 @@ def main() -> int:
         return 3
 
     lines = []
+    lines.append(_reg_basis.basis_line("experiment_candles.py"))
     lines.append("# CANDLES — the how/where/when map")
     lines.append("")
     lines.append("Owner's question: \"we need more knowledge on this candle "

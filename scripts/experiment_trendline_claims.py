@@ -10,6 +10,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.experiments import trendline_claims as T
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _fin(x):
     """Finite float or None; exact stored types only
     (scripts7a: float() read a lying subclass/__float__/
@@ -104,6 +115,10 @@ def _shadow_row(label: str, s: dict) -> str:
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_trendline_claims.py"))
+    print(_reg_basis.basis_line("experiment_trendline_claims.py", secondary=True))
+    print(_reg_basis.basis_line("experiment_trendline_claims.py", basis="context_rows"))
+    print(_reg_basis.basis_line("experiment_trendline_claims.py", basis="halves"))
     res = T.run_experiment()
     print(f"bars: {res['bars']}  {res['start']} -> {res['end']}")
 

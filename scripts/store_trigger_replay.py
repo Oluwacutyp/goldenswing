@@ -80,6 +80,17 @@ ACCEPTANCE = ("auction_lvn_traversal", "trend_momentum_acceleration")
 from math import isfinite as _isfinite
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
@@ -502,6 +513,8 @@ def main(argv=None) -> int:
         "lifecycle_stats": dict(lc_stats),
         "rows": rows,
     }
+    out = _reg_basis.stamp_result_basis(
+        "store_trigger_replay.py", out)
     print("\nCOUNTS:")
     print(json.dumps({k: v for k, v in out.items()
                       if k != "rows"}, indent=2, allow_nan=False))

@@ -55,6 +55,17 @@ MACHINERY_COUNTS = {
 }
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _close(a: float, b: float, tol: float = 0.005) -> bool:
     # Exact plain numbers only: bool/Decimal claiming the
     # canary numbers is not the anchor reproducing (9c).
@@ -142,6 +153,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="replace an existing non-empty journal / a "
                          "journal outside the repo data dir")
     args = ap.parse_args(argv)
+    print(_reg_basis.basis_line("run_confluence_book.py"))
+    print(_reg_basis.basis_line("run_confluence_book.py", basis="shadow_books"))
     if not args.journal.strip():
         print('--journal must not be blank',
               file=sys.stderr)

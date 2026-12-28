@@ -56,6 +56,17 @@ MAX_WAIT_H1 = 24
 ZONE_BUFFER_ATR = 0.3
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def simulate_hierarchical(sig, df_h1) -> object | None:
     """M5 patient entry for one H1 signal. None if no zone touch."""
     d = sig.direction
@@ -203,6 +214,7 @@ def _write_report(path, text) -> bool:
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_hierarchical_entry.py"))
     pkl = REPO / "experiments" / "hierarchical_outcomes.pkl"
     for dest in (OUT, pkl):
         if dest.is_symlink() or (dest.exists() and not dest.is_file()):
@@ -290,6 +302,8 @@ touched the zone (no trade — by design).
 ## Read
 {'TBD — fill after run.'}
 """
+    md = _reg_basis.basis_line(
+        "experiment_hierarchical_entry.py") + "\n\n" + md
     if OUT.is_symlink() or (OUT.exists() and not OUT.is_file()):
         raise SystemExit(f"refusing symlinked report path: {OUT}")
     if not _write_report(OUT, md):

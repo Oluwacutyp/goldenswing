@@ -51,6 +51,17 @@ REPORT_PATH = _REPO_ROOT / "experiments" / "COSTGATE.md"
 
 
 # ------------------------------------------------------------ gate run
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def gate_with_reasons(ctx: EngineContext, candidates: list[Candidate],
                       cfg: ConfluenceConfig | None = None
                       ) -> list[tuple[Candidate, bool, str]]:
@@ -379,6 +390,10 @@ def build_report(results: dict[str, dict], cfg: ConfluenceConfig) -> str:
         "of what the gate removed, not a counterfactual book.",
         "",
     ]
+    L.append(_reg_basis.basis_line(
+        "experiment_costgate.py"))
+    L.append(_reg_basis.basis_line(
+        "experiment_costgate.py", basis="cut_profile"))
     return "\n".join(L)
 
 
@@ -431,6 +446,8 @@ def _write_report(path, text) -> bool:
 def main(argv: list[str] | None = None) -> dict:
     if argv is None:
         argv = sys.argv[1:]
+    print(_reg_basis.basis_line("experiment_costgate.py"))
+    print(_reg_basis.basis_line("experiment_costgate.py", basis="cut_profile"))
     if argv:
         if list(argv) in (["-h"], ["--help"]):
             print("usage: experiment_costgate.py (no arguments)")

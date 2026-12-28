@@ -15,6 +15,17 @@ sys.path.insert(0, str(REPO))
 from goldenswing.experiments import engulf_trigger as E  # noqa: E402
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _fin(x):
     """Finite float or None; exact stored types only
     (scripts7a: float() read a lying subclass/__float__/
@@ -117,6 +128,9 @@ def _write_report(path, text) -> bool:
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_engulf_trigger.py"))
+    print(_reg_basis.basis_line("experiment_engulf_trigger.py", secondary=True))
+    print(_reg_basis.basis_line("experiment_engulf_trigger.py", basis="halves"))
     res = E.run_experiment()
     if not res.get("bars") or not any(
             res[m]["shadow"]["n"] for m in E.VARIANTS):
@@ -134,6 +148,9 @@ def main() -> int:
     print("timing:", res["timing"])
 
     L = []
+    L.append(_reg_basis.basis_line("experiment_engulf_trigger.py"))
+    L.append(_reg_basis.basis_line("experiment_engulf_trigger.py", secondary=True))
+    L.append(_reg_basis.basis_line("experiment_engulf_trigger.py", basis="halves"))
     L.append("# Experiment: engulfing-close as the sweep-reversal trigger")
     L.append("")
     L.append("**Source:** Pro Trading School \"Tsutsumi\" video (user-mined "

@@ -12,7 +12,23 @@ from goldenswing.backtest.validation import main35 as _delegate
 OUT = Path(__file__).resolve().parents[1] / "VALIDATION.md"
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _main(argv: list[str] | None = None) -> int:
+    _args = sys.argv[1:] if argv is None else argv
+    if list(_args) in (["-h"], ["--help"]):
+        return _delegate(_args)
+    print(_reg_basis.basis_line("backtest35.py"))
+    print(_reg_basis.basis_line("backtest35.py", secondary=True))
     _abs_out = OUT if OUT.is_absolute() else Path.cwd() / OUT
     if OUT.is_symlink() or OUT.is_dir() \
             or any(a.is_symlink() for a in _abs_out.parents) \
@@ -24,6 +40,10 @@ def _main(argv: list[str] | None = None) -> int:
     rc = _delegate(sys.argv[1:] if argv is None else argv)
     # The delegate's verdict is the wrapper's: discarding it
     # exited 0 over a failed backtest (scripts8a).
+    if rc in (None, 0) and OUT.is_file() and not OUT.is_symlink():
+        with OUT.open("a", encoding="utf-8") as _fh:
+            _fh.write("\n" + _reg_basis.basis_line("backtest35.py") + "\n")
+            _fh.write(_reg_basis.basis_line("backtest35.py", secondary=True) + "\n")
     if rc is None:
         return 0
     # 256/-256 wrap to shell success 0; a delegate rc outside

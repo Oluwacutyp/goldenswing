@@ -15,6 +15,17 @@ sys.path.insert(0, str(REPO))
 from goldenswing.experiments import marco_sweep as E  # noqa: E402
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _fin(x):
     """Finite float or None; exact stored types only
     (scripts7a: float() read a lying subclass/__float__/
@@ -117,6 +128,12 @@ def _write_report(path, text) -> bool:
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_marco_sweep.py"))
+    print(_reg_basis.basis_line("experiment_marco_sweep.py", secondary=True))
+    print(_reg_basis.basis_line("experiment_marco_sweep.py", basis="halves"))
+    print(_reg_basis.basis_line("experiment_marco_sweep.py", basis="halves_bc"))
+    print(_reg_basis.basis_line("experiment_marco_sweep.py", basis="modes_bc_book"))
+    print(_reg_basis.basis_line("experiment_marco_sweep.py", basis="modes_bc_shadow"))
     from goldenswing.backtest.data import load_gold_h1  # noqa: E402
     from goldenswing.features.engine import read_and_featurize  # noqa: E402
     from goldenswing.golden.detector import DetectorConfig, GoldenSwingDetector  # noqa: E402
@@ -150,6 +167,12 @@ def main() -> int:
               f"ret={s['book']['return_pct']:+.2f}%")
 
     L = []
+    L.append(_reg_basis.basis_line("experiment_marco_sweep.py"))
+    L.append(_reg_basis.basis_line("experiment_marco_sweep.py", secondary=True))
+    L.append(_reg_basis.basis_line("experiment_marco_sweep.py", basis="halves"))
+    L.append(_reg_basis.basis_line("experiment_marco_sweep.py", basis="halves_bc"))
+    L.append(_reg_basis.basis_line("experiment_marco_sweep.py", basis="modes_bc_book"))
+    L.append(_reg_basis.basis_line("experiment_marco_sweep.py", basis="modes_bc_shadow"))
     L.append("# Experiment: Marco's sweep-entry vs our confirmation")
     L.append("")
     L.append("**Source:** Marco Trades via Chart Fanatics (user-mined "

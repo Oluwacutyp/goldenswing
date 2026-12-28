@@ -46,6 +46,17 @@ TESTS = {
 from math import isfinite as _isfinite
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _finite_rs(rs):
     """(clean, nonfinite, censored): finite numeric R only.
 
@@ -169,6 +180,7 @@ def trap_filter(cands, variant: str, trap_df: pd.DataFrame):
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_trapwalkforward.py"))
     ctx, playbooks, _ = load_ctx_and_candidates()
     gated = engine_gated_candidates(ctx, playbooks)
     if not sum(len(v) for v in gated.values()):

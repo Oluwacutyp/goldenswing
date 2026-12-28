@@ -17,12 +17,25 @@ from goldenswing.golden.detector import (DetectorConfig,  # noqa: E402
                                          GoldenSwingDetector)
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def main(argv=None) -> int:
     argv = list([] if argv is None else argv)
     if argv in (["-h"], ["--help"]):
         print('usage: sensitivity_marco_touches.py '
               '(no arguments)')
         return 0
+    print(_reg_basis.basis_line("sensitivity_marco_touches.py"))
+    print(_reg_basis.basis_line("sensitivity_marco_touches.py", secondary=True))
     if argv:
         print('usage: sensitivity_marco_touches.py '
               '(no arguments)', file=sys.stderr)

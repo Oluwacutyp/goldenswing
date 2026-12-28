@@ -38,6 +38,17 @@ from goldenswing.playbooks import (
 from goldenswing.playbooks.base import EngineContext
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
     (help swallows the rest) silently changed the run; refuse.
@@ -158,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=str, default=str(
         REPO_ROOT / "goldenswing" / "playbooks" / "context_maps.json"))
     args = ap.parse_args(_argv_guard(ap, argv))
+    print(_reg_basis.basis_line("measure_context_maps.py"))
     if not args.out.strip():
         print("--out must not be blank", file=sys.stderr)
         return 2
@@ -228,10 +240,13 @@ def main(argv: list[str] | None = None) -> int:
                     to_dict=dict)
         else:
             hg = derive_hunting_ground(m, overall)
-        all_maps[pb.name] = {
-            "n_trades": len(outs), "overall_avg_r": overall,
-            "map": m, "hunting_ground": hg.to_dict(),
-        }
+        all_maps[pb.name] = _reg_basis.stamp_registry_row(
+            "measure_context_maps.py", {
+                "n_trades": len(outs),
+                "overall_avg_r": overall,
+                "map": m,
+                "hunting_ground": hg.to_dict(),
+            })
         overall_s = (f"{overall:+.3f}" if overall is not None
                      else "n/a INCONCLUSIVE")
         print(f"\n{'=' * 70}\n{pb.name}: {len(outs)} trades, "

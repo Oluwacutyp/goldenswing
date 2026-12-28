@@ -158,6 +158,17 @@ BACKTEST_DATA_MISSING_MSG = (
     "Do not run backtest without feed.")
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def missing_backtest_data(data_dir: Path | None = None) -> list[str]:
     """Names of backtest CSVs absent from ``data_dir`` (default DATA_DIR)."""
     base = Path(data_dir) if data_dir is not None else DATA_DIR
@@ -1308,8 +1319,10 @@ def _main_impl(argv: list[str] | None = None) -> int:
     print(f"run: {elapsed:.1f}s wall | stats: {stats}")
 
     # -------------------------------------------------------- analysis
-    report = analyze(out / "mt5_journal.jsonl", runner, stats,
-                     frames, broker, ticks)
+    report = _reg_basis.stamp_result_basis(
+        "backtest_full_engine.py",
+        analyze(out / "mt5_journal.jsonl", runner, stats,
+                     frames, broker, ticks))
     report["window"] = {"start": str(start), "end_open": str(end_open),
                         "ticks": len(ticks), "elapsed_s": round(elapsed, 1),
                         "days_requested": args.days,
@@ -1371,6 +1384,7 @@ def main(argv: list[str] | None = None) -> int:
     Any other exception notifies with the error + traceback tail, then
     re-raises so the exit code still reflects the failure.
     """
+    print(_reg_basis.basis_line("backtest_full_engine.py"))
     try:
         return _main_impl(argv)
     except Exception as exc:  # noqa: BLE001 — notify, then re-raise

@@ -40,6 +40,17 @@ OUT = Path(__file__).resolve().parents[1] / "experiments" / "ANCHOR_AUTOPSY.md"
 from math import isfinite as _isfinite
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _exact_number(x) -> bool:
     if type(x) in (int, float):
         return True
@@ -187,6 +198,7 @@ def _write_out(path, text: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     argparse.ArgumentParser(allow_abbrev=False, 
         description="Anchor autopsy (diagnosis only).").parse_args(argv if argv is not None else [])
+    print(_reg_basis.basis_line("anchor_autopsy.py"))
     df = load_gold_h1()
     try:
         ohlc = (df[["open", "high", "low", "close"]]
@@ -336,6 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     T["half"] = np.where(T["month"] < 12, "H1 (mo 0-12)", "H2 (mo 12-24)")
 
     L = []
+    L.append(_reg_basis.basis_line("anchor_autopsy.py"))
     A = L.append
     A("# Anchor Autopsy — sweep_reversal\n")
     pf_txt = (f"{m['pf']:.2f}" if _fin(m.get("pf")) is not None

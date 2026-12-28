@@ -26,6 +26,17 @@ from goldenswing.execution.runner import LiveRunner, RunnerConfig
 from goldenswing.feed import ReplayFeed
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
     (help swallows the rest) silently changed the run; refuse.
@@ -62,6 +73,7 @@ REPLAY_BARS = 500
 def main(argv=None) -> int:
     _ap = argparse.ArgumentParser(allow_abbrev=False)
     _ap.parse_args(_argv_guard(_ap, argv))
+    print(_reg_basis.basis_line("paper_rehearsal.py"))
     tmp = Path(tempfile.mkdtemp(prefix="paper_rehearsal_"))
     outbox = tmp / "outbox"
     journal = tmp / "journal.jsonl"

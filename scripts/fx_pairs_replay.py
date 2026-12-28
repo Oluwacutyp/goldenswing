@@ -14,6 +14,17 @@ from pathlib import Path
 from goldenswing.backtest.fx_pairs import measure_export
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 class _OnceAction(argparse.Action):
     """Duplicate flag refusal (scripts7a): argparse last-wins
     silently replaced the first stated destination/window, and
@@ -90,7 +101,8 @@ def main() -> int:
                      or (Path(args.out).exists() and not Path(args.out).is_file())):
         print(f"--out {args.out} is a symlink/directory — refusing")
         return 2
-    result = measure_export(args.path)
+    result = _reg_basis.stamp_result_basis(
+        "fx_pairs_replay.py", measure_export(args.path))
     symbols = result.get("symbols") if type(result) is dict \
         else None
     if (type(symbols) is not dict or not symbols

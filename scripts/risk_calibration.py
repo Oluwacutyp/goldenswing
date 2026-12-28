@@ -30,6 +30,17 @@ from goldenswing.playbooks import SweepReversalPlaybook
 from goldenswing.playbooks.base import EngineContext
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _fin(x):
     """Finite float or None; exact plain/numpy numbers only — a
     float subclass lies through __float__ (stored -5 claims
@@ -55,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     argparse.ArgumentParser(
         description="Risk calibration from the anchor book.",
         allow_abbrev=False).parse_args(argv)
+    print(_reg_basis.basis_line("risk_calibration.py"))
     df = load_gold_h1()
     if df is None or len(df) < 2 \
             or not df.index.is_monotonic_increasing \

@@ -64,6 +64,17 @@ THRESHOLD_GRID = (40.0, 50.0, 60.0, 70.0, 80.0)
 MIN_IS_TRADES = 15
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _window_book(cands: list, threshold: float, years: float) -> dict:
     # _greedy filters by signal.score >= threshold itself; no pre-filter.
     if not isinstance(cands, (list, tuple)):
@@ -280,6 +291,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--train-months", type=_ascii_int, default=12)
     ap.add_argument("--step-months", type=_ascii_int, default=3)
     args = ap.parse_args(argv)
+    print(_reg_basis.basis_line("walkforward.py"))
+    print(_reg_basis.basis_line("walkforward.py", basis="aggregate_oos"))
+    print(_reg_basis.basis_line("walkforward.py", basis="in_sample"))
     if not 0 < args.train_months <= 600 \
             or not 0 < args.step_months <= 600:
         print("--train-months/--step-months must be in (0, 600]",

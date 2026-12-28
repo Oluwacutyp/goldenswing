@@ -40,6 +40,17 @@ from goldenswing.execution.risk import gold_spec
 from goldenswing.live.hierarchy import TimeframeStack
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
     (help swallows the rest) silently changed the run; refuse.
@@ -422,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OSError, KeyError) as exc:
         print(f"cannot measure: {exc}", file=sys.stderr)
         return 2
+    result = _reg_basis.stamp_result_basis(
+        "measure_evidence.py", result)
     summary = {k: v for k, v in result.items() if k != "rows"}
     print(json.dumps(summary, indent=2, sort_keys=True, default=str,
                      allow_nan=False))

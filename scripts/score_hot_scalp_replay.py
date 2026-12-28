@@ -46,6 +46,17 @@ from pathlib import Path
 import pandas as pd
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _num(v) -> float | None:
     """Finite real number or None — strings/bools/lying float
     subclasses are corrupt, never coerced into prices."""
@@ -422,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
         print("no ticks to score against")
         return 2
     result.pop("scored")
+    result = _reg_basis.stamp_result_basis(
+        "score_hot_scalp_replay.py", result)
     print(json.dumps(result, indent=2, sort_keys=True, default=str,
                      allow_nan=False))
     if not result["totals"]["resolved"]:

@@ -22,6 +22,17 @@ from goldenswing.experiments.failure_modes import (
 )
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _pct(a: int, b: int) -> str:
     # Junk counts (nan/bool/negative) are n/a, never nan% printed.
     for v in (a, b):
@@ -71,6 +82,7 @@ def _print_diags(diags: list[StrategyDiagnosis]) -> None:
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_failure_modes.py", label="counts_only_no_trade_rows"))
     diags = run_all()
     if not diags:
         print("INCONCLUSIVE: no strategies diagnosed")

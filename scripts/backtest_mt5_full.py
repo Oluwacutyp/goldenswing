@@ -106,6 +106,17 @@ from goldenswing.execution.mt5_runner import MT5Runner, MT5RunnerConfig  # noqa:
 from goldenswing.live.news import NewsCalendar  # noqa: E402
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _resolve_window(args) -> tuple[pd.Timestamp, pd.Timestamp]:
     """The fetch window, validated.  Reversed/empty/future windows
     and junk years used to sail through to the fetch (or, with
@@ -436,8 +447,10 @@ def write_data_report(report: dict, out: Path) -> dict:
         "Full engine, full window, full ticks. Live code as-is: "
         "all playbooks, all gates, nothing disabled, nothing tuned. "
         "Resampling: NONE.\n\n"
-        "```\n" + build_telegram_summary(report) + "\n```\n\n"
-        "## Full report (JSON)\n\n"
+        + _reg_basis.basis_line("backtest_mt5_full.py")
+        + "\n\n```\n" + build_telegram_summary(report)
+        + "\n```\n\n"
+        + "## Full report (JSON)\n\n"
         "See `" + json_path.name + "` in the same directory.\n"):
         raise ValueError(f"{md_path} aliased — refusing")
     if not _write_report(out / "results.json", json.dumps(
@@ -685,6 +698,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="Telegram chat id (default: "
                          "$GS_TELEGRAM_CHAT_ID or 5478650254)")
     args = ap.parse_args(argv)
+    print(_reg_basis.basis_line("backtest_mt5_full.py"))
     for refusal in (_symbol_refusal(args.symbol),
                     _chat_refusal(args.telegram_chat)):
         if refusal is not None:
@@ -864,8 +878,10 @@ def main(argv: list[str] | None = None) -> int:
         time.time = real_time
     print(f"run: {elapsed:.1f}s wall | stats: {stats}")
 
-    report = bfe.analyze(out / "mt5_journal.jsonl", runner, stats,
-                         frames, broker, ticks)
+    report = _reg_basis.stamp_result_basis(
+        "backtest_mt5_full.py",
+        bfe.analyze(out / "mt5_journal.jsonl", runner, stats,
+                         frames, broker, ticks))
     report["data_provenance"] = provenance
     report["data_provenance"]["ticks"] = tick_provenance
     report["data_provenance"]["fetch"] = manifest.get("source")

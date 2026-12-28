@@ -15,6 +15,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.experiments.bollinger_trends import run_bollinger
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _f(x, spec="+.3f"):
     """Finite formatted, else n/a — never nan/inf in a report."""
     if isinstance(x, bool) or x is None:
@@ -27,6 +38,9 @@ def _f(x, spec="+.3f"):
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_bollinger_trends.py"))
+    print(_reg_basis.basis_line("experiment_bollinger_trends.py", secondary=True))
+    print(_reg_basis.basis_line("experiment_bollinger_trends.py", basis="halves"))
     rep = run_bollinger()
     if not rep.bars:
         print("INCONCLUSIVE: 0 bars — no bollinger measurement")

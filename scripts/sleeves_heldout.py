@@ -41,6 +41,17 @@ REPO = Path(__file__).resolve().parents[1]
 OUT = REPO / "experiments" / "SLEEVES_HELDOUT.md"
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def load_csv(path: Path) -> pd.DataFrame:
     """Held-out bars, validated.  Corrupt/empty/duplicate bars
     used to sail into a HOLDS/KILLED verdict: NaN closes booked
@@ -381,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="report path (default: "
                          "experiments/SLEEVES_HELDOUT.md)")
     args = ap.parse_args(argv)
+    print(_reg_basis.basis_line("sleeves_heldout.py"))
     if not str(args.out).strip():
         print("--out must not be blank", file=sys.stderr)
         return 2
@@ -445,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
           f"avgR={m_boost['avg_r']:+.3f}", flush=True)
 
     lines = []
+    lines.append(_reg_basis.basis_line("sleeves_heldout.py"))
     a = lines.append
     a("# Sleeves Held-Out Validation — fvg_midline + trendline_retest")
     a("")

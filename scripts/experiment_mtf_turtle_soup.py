@@ -34,6 +34,17 @@ START = "2022-01-01T00:00:00Z"
 END = "2024-10-01T00:00:00Z"
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def find_ltf_mss(sweep_time: pd.Timestamp, ltf: str,
                  max_h1_bars: int = 12) -> tuple | None:
     """First bearish CHoCH/BOS on LTF after the H1 sweep.
@@ -187,6 +198,7 @@ def _short_outcome(df, start_idx, entry, inv, targets):
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_mtf_turtle_soup.py"))
     print("loading H1 ...", flush=True)
     df = load_oanda("H1", START, END)
     states = read_and_featurize(df, {})

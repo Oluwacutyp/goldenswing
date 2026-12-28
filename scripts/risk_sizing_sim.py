@@ -32,6 +32,17 @@ from goldenswing.live.sizing import kelly_fraction
 
 EXP = Path.home()/"workspace/gs-mt5-export-20261211/mt5-M15-20251201-20261211.csv"
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def r_stream(path=None):
     """Empirical R population from the export CSV, strict:
     junk/non-finite/non-positive bars, missing columns, a
@@ -356,6 +367,7 @@ def main(argv=None):
         # rc contract (size9c): respelled/missing flags and
         # --help are return codes, never an escaping exit.
         return exc.code if type(exc.code) is int else 2
+    print(_reg_basis.basis_line("risk_sizing_sim.py", charged=(0.24,), label="population_only_sizing_sims_unstamped"))
     if args.export is not None and args.export.strip() in ("", "-"):
         print("--export must not be blank")
         return 2

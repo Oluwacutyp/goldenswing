@@ -26,6 +26,17 @@ START = "2024-10-01T00:00:00Z"
 END = "2026-10-12T00:00:00Z"
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _pf(pf) -> str:
     if pf == float("inf"):
         return "n/a(no losses)"
@@ -38,6 +49,7 @@ def _pf(pf) -> str:
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_validation_window.py"))
     print("loading ...", flush=True)
     df = load_oanda("H1", START, END)
     print(f"H1: {len(df)} bars", flush=True)

@@ -12,6 +12,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.experiments.opening_range import run_experiment
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _fin(x):
     """Finite float or None; exact stored types only
     (scripts7a: float() read a lying subclass/__float__/
@@ -54,6 +65,8 @@ def _row(name: str, v: dict) -> str:
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_opening_range.py"))
+    print(_reg_basis.basis_line("experiment_opening_range.py", basis="variant_shadow"))
     failed = []
     for grid in ("5m", "1m"):
         try:

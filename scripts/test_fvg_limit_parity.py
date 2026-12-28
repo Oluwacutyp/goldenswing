@@ -25,6 +25,17 @@ import test_fvg_entry_ab as ab
 
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _duplicate_flag(argv, flags):
     """Duplicate flags refuse: argparse last-wins silently
     replaced the first stated value (scripts7c).  argv=None
@@ -55,6 +66,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument('--csv', type=Path, default=ab.DEFAULT_CSV)
     args = ap.parse_args(argv)
+    print(_reg_basis.basis_line("test_fvg_limit_parity.py"))
     try:
         ts, o_l, h_l, l_l, c_l = ab.load_ohlc(args.csv)
     except (OSError, ValueError) as exc:

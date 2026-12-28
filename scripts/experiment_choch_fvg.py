@@ -33,6 +33,17 @@ from goldenswing.modes.config import SWING
 from goldenswing.reader.reader import MarketReader
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _fin(x):
     """Finite float or None; exact stored types only
     (scripts7a: float() read a lying subclass/__float__/
@@ -137,6 +148,12 @@ def _write_report(path, text) -> bool:
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_choch_fvg.py"))
+    print(_reg_basis.basis_line("experiment_choch_fvg.py", secondary=True))
+    print(_reg_basis.basis_line("experiment_choch_fvg.py", basis="anchor_book"))
+    print(_reg_basis.basis_line("experiment_choch_fvg.py", basis="anchor_shadow"))
+    print(_reg_basis.basis_line("experiment_choch_fvg.py", basis="halves"))
+    print(_reg_basis.basis_line("experiment_choch_fvg.py", basis="choch_slice"))
     df = load_gold_h1()
     if len(df) < 2:
         print("INCONCLUSIVE: fewer than 2 bars — report not "
@@ -207,6 +224,11 @@ def main() -> int:
     a_sht_s, a_sht_b = dir_split(outs_a, -1)
 
     lines = []
+    lines.append(_reg_basis.basis_line("experiment_choch_fvg.py"))
+    lines.append(_reg_basis.basis_line("experiment_choch_fvg.py", secondary=True))
+    lines.append(_reg_basis.basis_line("experiment_choch_fvg.py", basis="anchor_book"))
+    lines.append(_reg_basis.basis_line("experiment_choch_fvg.py", basis="anchor_shadow"))
+    lines.append(_reg_basis.basis_line("experiment_choch_fvg.py", basis="halves"))
     A = lines.append
     A("# Experiment: CHoCH -> FVG-midline -> opposing-OB (user sleeve)")
     A("")

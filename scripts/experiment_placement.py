@@ -20,6 +20,17 @@ from goldenswing.backtest.data import load_gold_h1
 from goldenswing.features.engine import read_and_featurize
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _f(x, spec="+.3f"):
     if isinstance(x, bool) or x is None:
         return "n/a"
@@ -31,6 +42,7 @@ def _f(x, spec="+.3f"):
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_placement.py"))
     for fb in (8, 12, 16):
         rep = run_placement(fail_bars=fb)
         print(f"=== fail_bars={fb} "

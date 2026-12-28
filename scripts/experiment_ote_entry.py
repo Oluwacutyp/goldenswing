@@ -16,6 +16,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from goldenswing.experiments.ote_entry import FIB_LEVELS, run_ote
 
 
+
+# Row basis stamping (delegate/journal stamp lane).
+import importlib.util as _ilu_reg
+from pathlib import Path as _Path_reg
+_spec_reg = _ilu_reg.spec_from_file_location(
+    "_gs_replay_basis_registry",
+    _Path_reg(__file__).with_name(
+        "replay_basis_registry.py"))
+_reg_basis = _ilu_reg.module_from_spec(_spec_reg)
+_spec_reg.loader.exec_module(_reg_basis)
+
 def _fin(x):
     """Finite float or None; exact stored types only
     (scripts7a: float() read a lying subclass/__float__/
@@ -135,6 +146,12 @@ def _write_report(path, text) -> bool:
 
 
 def main() -> int:
+    print(_reg_basis.basis_line("experiment_ote_entry.py"))
+    print(_reg_basis.basis_line("experiment_ote_entry.py", secondary=True))
+    print(_reg_basis.basis_line("experiment_ote_entry.py", basis="anchor_book"))
+    print(_reg_basis.basis_line("experiment_ote_entry.py", basis="anchor_shadow"))
+    print(_reg_basis.basis_line("experiment_ote_entry.py", basis="halves"))
+    print(_reg_basis.basis_line("experiment_ote_entry.py", basis="anchor_halves"))
     res = run_ote()
     mid_bar = res.bars // 2
     years_half = res.years / 2.0
@@ -152,6 +169,11 @@ def main() -> int:
         return 3
 
     lines = []
+    lines.append(_reg_basis.basis_line("experiment_ote_entry.py"))
+    lines.append(_reg_basis.basis_line("experiment_ote_entry.py", secondary=True))
+    lines.append(_reg_basis.basis_line("experiment_ote_entry.py", basis="anchor_book"))
+    lines.append(_reg_basis.basis_line("experiment_ote_entry.py", basis="anchor_shadow"))
+    lines.append(_reg_basis.basis_line("experiment_ote_entry.py", basis="halves"))
     A = lines.append
     A("# Experiment: OTE as the entry zone (claim #60)")
     A("")
