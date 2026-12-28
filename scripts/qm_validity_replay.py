@@ -23,6 +23,15 @@ import pandas as pd
 from goldenswing.playbooks.qm_m5 import M5_PARAMS, _QMEngine, _simulate
 from goldenswing.playbooks.qm_m15 import M15_PARAMS
 
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "_overlap_semantics_sibling",
+    Path(__file__).resolve().parent / "overlap_semantics.py")
+_overlap = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_overlap)
+greedy_exit_bar = _overlap.greedy_exit_bar
+overlap_fields = _overlap.overlap_fields
+
 EXP = Path.home() / "workspace/gs-mt5-export-20261211"
 
 
@@ -81,7 +90,9 @@ def load(tf):
 POPULATION_BASIS = (
     "QM touches per timeframe under clock vs conviction "
     "expiry, spread $0.24 charged once inside _simulate, "
-    "non-overlap by exit bar, halves by bar count; "
+    "non-overlap by exit bar (exit_bar_v1, greedy once "
+    "over the population, subsets inherit kept), "
+    "halves by bar count; "
     "sim-none censored and overlap drops counted, "
     "never silent; halves/exit-reasons/conviction subsets "
     "name their kept denominator, excluded and invalid")
@@ -108,7 +119,16 @@ def run_with_accounting(df, params):
             if sim is None:
                 sim_none += 1
                 continue
+            if (type(sim) not in (tuple, list)
+                    or len(sim) < 6
+                    or not (type(sim[4]) is int
+                            or type(sim[4]) in _NP_INT)
+                    or not touch.touch_index <= int(sim[4])
+                    < len(df)):
+                sim_none += 1
+                continue
             _entry, _stop, _target, r, exit_idx, reason = sim
+            exit_idx = int(exit_idx)
             r_net = r  # net: _simulate charged SPREAD/risk
             trades.append({
                 "touch": touch.touch_index, "exit": exit_idx,
@@ -190,12 +210,11 @@ def stats(trades, n_bars):
               and _idx_ok(tr.get("touch"), n_bars)
               and _idx_ok(tr.get("exit"), n_bars)
               and int(tr["exit"]) >= int(tr["touch"])]
-    # non-overlap: next touch strictly after previous exit
-    kept, last_exit = [], -1
-    for tr in sorted(trades, key=lambda x: x["touch"]):
-        if tr["touch"] > last_exit:
-            kept.append(tr)
-            last_exit = tr["exit"]
+    # Non-overlap by actual exit bar (exit_bar_v1),
+    # shared with checklist/candles.
+    kept = greedy_exit_bar([
+        (int(tr["touch"]), int(tr["exit"]), tr)
+        for tr in trades])
     def agg(rows, denominator_kept=None):
         _clean, _nf, _cen = _finite_rs([x.get("r") for x in rows])
         base = {"rows": len(rows), "nonfinite": _nf,
@@ -228,7 +247,9 @@ def stats(trades, n_bars):
            "valid_trades": len(trades),
            "invalid_rows_dropped": len(_raw) - len(trades),
            "kept_nonoverlap": len(kept),
-           "overlap_dropped": len(trades) - len(kept)}
+           "overlap_dropped": len(trades) - len(kept),
+           **overlap_fields(
+               "population_once_subsets_inherit")}
     # Conviction presence denominator: clock trades carry
     # None, conviction trades a 0..1 value; junk/out-of-range
     # must not read as present evidence.

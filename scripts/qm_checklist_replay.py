@@ -5,8 +5,10 @@ qm_checklist.py) vs the current clock-expiry QM population.
 Spread $0.24 charged per trade in R inside the live
 _simulate (qm_m5 SPREAD/risk, once — this script must not
 subtract it again; it did, double-charging 0.48/risk),
-stop-first ladder exits, non-overlap headline, halves by time.
-Rows measured before the fix are overstated-cost; re-run,
+stop-first ladder exits, non-overlap by exit bar
+(exit_bar_v1), halves by time.  Rows measured before the
+single-charge fix are overstated-cost and rows spaced by
+max_hold_bars measured a different population; re-run,
 never adjust.
 """
 from __future__ import annotations
@@ -21,6 +23,15 @@ from goldenswing.live.atr import atr_at
 from goldenswing.playbooks.qm_checklist import checklist_evidence
 from goldenswing.playbooks.qm_m5 import M5_PARAMS, _QMEngine, _simulate
 from goldenswing.playbooks.qm_m15 import M15_PARAMS
+
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "_overlap_semantics_sibling",
+    Path(__file__).resolve().parent / "overlap_semantics.py")
+_overlap = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_overlap)
+greedy_exit_bar = _overlap.greedy_exit_bar
+overlap_fields = _overlap.overlap_fields
 
 EXP = Path.home() / "workspace/gs-mt5-export-20261211"
 
@@ -114,7 +125,9 @@ POPULATION_BASIS = (
     "QM touches, clock-expiry params widened "
     "(max_pattern/max_retrace=inf), min_target_r=1.5 floor, "
     "spread $0.24 charged once inside _simulate, "
-    "non-overlap by max_hold_bars; filtered/sim-none/"
+    "non-overlap by exit bar (exit_bar_v1, greedy once "
+    "over the population, subsets inherit kept; "
+    "max-hold-spaced rows stale, rerun); filtered/sim-none/"
     "overlap drops counted, never silent; every subset "
     "(clock/conviction/rejection) names its rows and kept "
     "denominators, excluded-valid, invalid and "
@@ -250,19 +263,32 @@ def population_with_accounting(tf, params):
             # the denominator story, never vanished.
             sim_none += 1
             continue
-        rows.append({"touch": tc.touch_index, "dir": tc.direction,
+        if type(sim) in (tuple, list) and len(sim) >= 5 \
+                and type(sim[4]) in _NP_INT:
+            sim = (*sim[:4], int(sim[4]), *sim[5:])
+        if (type(sim) not in (tuple, list) or len(sim) < 5
+                or type(sim[4]) is not int
+                or not tc.touch_index <= sim[4] < len(df)):
+            # Exit bar is the overlap basis; a junk exit
+            # cannot be spaced on a max-hold proxy instead.
+            sim_none += 1
+            continue
+        rows.append({"touch": tc.touch_index, "exit": sim[4],
+                         "dir": tc.direction,
                          "time": df.index[tc.touch_index],
                          "r": sim[3],  # net: _simulate charged SPREAD/risk
                          "wait": tc.touch_index - tc.break_index,
                          "qm_level": tc.qm_level, "_tc": tc})
     R = pd.DataFrame(rows, columns=[
-        "touch", "dir", "time", "r", "wait", "qm_level",
-        "_tc", "conviction", "rej"])
+        "touch", "exit", "dir", "time", "r", "wait",
+        "qm_level", "_tc", "conviction", "rej"])
     if not len(R):
         accounting = {
             "touches": len(touches), "filtered": filtered,
             "sim_none_censored": sim_none, "rows": 0,
             "overlap_dropped": 0, "kept": 0,
+            **overlap_fields(
+                "population_once_subsets_inherit"),
             "subsets": subset_denominators(R, [], params)}
         assert accounting["touches"] == (
             filtered + sim_none), accounting
@@ -283,18 +309,18 @@ def population_with_accounting(tf, params):
         rej.append(ev["rejection"])
     R["conviction"] = conv
     R["rej"] = rej
-    # non-overlap by hold bars
-    hold = params.max_hold_bars
-    keep, last = [], -1
-    for i, row in R.sort_values("touch").iterrows():
-        if row.touch > last:
-            keep.append(i)
-            last = row.touch + hold
+    # Non-overlap by actual exit bar (exit_bar_v1), the
+    # same rule validity/candles use; max-hold spacing
+    # dropped already-exited trades and was not comparable.
+    keep = greedy_exit_bar([
+        (int(row.touch), int(row.exit), i)
+        for i, row in R.iterrows()])
     accounting = {
         "touches": len(touches), "filtered": filtered,
         "sim_none_censored": sim_none, "rows": len(rows),
         "overlap_dropped": len(rows) - len(keep),
         "kept": len(keep),
+        **overlap_fields("population_once_subsets_inherit"),
         "subsets": subset_denominators(R, keep, params)}
     assert accounting["touches"] == (
         filtered + sim_none + len(rows)), accounting

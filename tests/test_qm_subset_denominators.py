@@ -172,9 +172,9 @@ def test_candles_pattern_buckets_count_every_assignment():
     touch_rows = [
         (0, 1.0, ts, 1,
          [("engulfing", 1), ("doji", 0), ("engulfing", 1),
-          ("hammer", -1), ("junk", 7), (None, 1), "bad"], True),
-        (10, -1.0, ts, -1, [("engulfing", -1)], False),
-        (20, 0.5, ts, 1, [], True),
+          ("hammer", -1), ("junk", 7), (None, 1), "bad"], True, 4),
+        (10, -1.0, ts, -1, [("engulfing", -1)], False, 14),
+        (20, 0.5, ts, 1, [], True, 24),
     ]
     aligned, against, indecision, acct = candles.pattern_buckets(
         touch_rows)
@@ -199,7 +199,8 @@ def test_candles_pattern_buckets_count_every_assignment():
 
 def test_candles_subset_stats_names_raw_overlap_baseline():
     ts = pd.Timestamp("2026-01-01")
-    raw = [(0, 1.0, ts), (5, -1.0, ts), (100, 2.0, ts)]
+    raw = [(0, 1.0, ts, 4), (5, -1.0, ts, 9),
+           (100, 2.0, ts, 104)]
     kept = candles.nonoverlap(raw)
     out = candles.subset_stats(raw, kept, 10, "baseline_qm_kept")
     assert out["raw_rows"] == 3
@@ -260,8 +261,8 @@ def test_validity_empty_shape_and_junk_n_bars():
 
 def test_subset_stats_phantom_and_duplicate_kept_refuse():
     ts = pd.Timestamp("2026-01-01")
-    raw = [(0, 1.0, ts), (100, 1.0, ts)]
-    for kept in ([(999, 5.0, ts)], [raw[0], raw[0]]):
+    raw = [(0, 1.0, ts, 4), (100, 1.0, ts, 104)]
+    for kept in ([(999, 5.0, ts, 1000)], [raw[0], raw[0]]):
         try:
             candles.subset_stats(raw, kept, 10, "x")
         except ValueError:
@@ -347,7 +348,7 @@ def test_measure_tf_pattern_dict_no_nameerror(monkeypatch):
         lambda o, h, l, c, atr, t: [
             ("engulfing", 1), ("junkdir", 7), ("doji", 0)])
     monkeypatch.setattr(
-        candles, "simulate", lambda *a: None)
+        candles, "simulate_with_exit", lambda *a: None)
     out = candles.measure_tf("M15")
     assert "junkdir" in out["patterns"]
     assert out["patterns"]["junkdir"]["invalid_assignments"] > 0

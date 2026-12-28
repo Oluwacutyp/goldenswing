@@ -16,12 +16,15 @@ pattern's value is timeframe-specific:
   its R is already net of the $0.24 spread charged inside
   _simulate — measure_qm subtracted it again
   (double-charging 0.48/risk); QM rows measured before the fix are
-  overstated-cost, re-run never adjust. Bias/pullback rows
+  overstated-cost and rows spaced by max_hold_bars measured
+  a different population, re-run never adjust. Bias/pullback rows
   use this script's own exit walk and charge SPREAD once).
 
 Unified exits for bias/pullback: stop 1.0x Wilder ATR14,
 target 1.5R, hold 48 bars, stop-first, spread $0.24 charged
-in R.  Non-overlap per population.  Halves by time.
+in R.  Non-overlap by actual exit bar (exit_bar_v1,
+greedy per subset bucket; fixed-hold-spaced rows stale,
+rerun).  Halves by time.
 
 Pre-declared earn rule (bias context headline): n>=30,
 delta vs baseline >= +0.08R, both halves exp > 0, and
@@ -39,6 +42,15 @@ import pandas as pd
 
 from goldenswing.live.atr import atr_series
 from goldenswing.live.candle_taxonomy import patterns_at
+
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "_overlap_semantics_sibling",
+    Path(__file__).resolve().parent / "overlap_semantics.py")
+_overlap = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_overlap)
+greedy_exit_bar = _overlap.greedy_exit_bar
+overlap_fields = _overlap.overlap_fields
 
 EXP = Path.home() / "workspace/gs-mt5-export-20261211"
 SPREAD = 0.24
@@ -178,8 +190,11 @@ def _idx_ok(i, n):
         return False
     return type(n) is int and 0 <= v < n
 
-def simulate(o, h, l, c, t, d, atr):
-    """Enter open t+1 in direction d; stop 1 ATR, target 1.5R."""
+def simulate_with_exit(o, h, l, c, t, d, atr):
+    """Enter open t+1, direction d; stop 1 ATR, target
+    1.5R.  Returns (r, exit_bar): the exit bar is the
+    overlap basis, so it is never discarded for a
+    fixed-hold spacing proxy."""
     if (not _dir_ok(d) or not _idx_ok(t, len(c))
             or _fin(atr) is None or not float(atr) > 0
             or t + 1 >= len(c)):
@@ -212,27 +227,45 @@ def simulate(o, h, l, c, t, d, atr):
         # its open (gap), never at the stop price (-1R).
         if d == 1:
             if l[k] <= stop:
-                return (min(stop, o[k]) - entry) / risk \
-                    - SPREAD / risk
+                return ((min(stop, o[k]) - entry) / risk
+                        - SPREAD / risk, k)
             if h[k] >= target:
-                return 1.5 - SPREAD / risk
+                return (1.5 - SPREAD / risk, k)
         else:
             if h[k] >= stop:
-                return (entry - max(stop, o[k])) / risk \
-                    - SPREAD / risk
+                return ((entry - max(stop, o[k])) / risk
+                        - SPREAD / risk, k)
             if l[k] <= target:
-                return 1.5 - SPREAD / risk
-    return d * (c[end] - entry) / risk - SPREAD / risk
+                return (1.5 - SPREAD / risk, k)
+    return (d * (c[end] - entry) / risk - SPREAD / risk,
+            end)
+
+
+def simulate(o, h, l, c, t, d, atr):
+    """R only, for callers that do not space trades."""
+    out = simulate_with_exit(o, h, l, c, t, d, atr)
+    return None if out is None else out[0]
 
 
 def nonoverlap(rows):
-    """rows: list of (t, r, time); greedy by t, HOLD spacing."""
-    out, last = [], -10 ** 9
-    for t, r, ts in sorted(rows):
-        if t > last:
-            out.append((t, r, ts))
-            last = t + HOLD
-    return out
+    """rows: (t, r, time, exit_bar); exit_bar_v1 greedy.
+
+    A row without its exit bar refuses by name instead of
+    falling back to fixed-HOLD spacing, which measured a
+    different population under the same "non-overlap" label.
+    """
+    triples = []
+    for row in rows or []:
+        if type(row) not in (tuple, list) or len(row) < 4:
+            raise ValueError(
+                f"nonoverlap row lacks exit bar: {row!r}")
+        touch, exit_bar = row[0], row[3]
+        if type(touch) in _NP_INT:
+            touch = int(touch)
+        if type(exit_bar) in _NP_INT:
+            exit_bar = int(exit_bar)
+        triples.append((touch, exit_bar, row))
+    return greedy_exit_bar(triples)
 
 
 def stats(rows):
@@ -253,6 +286,8 @@ def stats(rows):
              else None for x in well_formed],
             errors="coerce"))
         return {"n": 0, "rows": raw_rows,
+                "spacing_basis":
+                    "unspaced_rows_no_overlap_rule_applied",
                 "invalid_rows": invalid_rows, "h1_n": 0,
                 "h2_n": 0,
                 "invalid_time_n": int(_ts.isna().sum()),
@@ -268,6 +303,8 @@ def stats(rows):
     pf = (r[r > 0].sum() / abs(r[r < 0].sum())
           if (r < 0).any() and r[r < 0].sum() != 0 else None)
     return {"n": len(r), "rows": raw_rows,
+            "spacing_basis":
+                "unspaced_rows_no_overlap_rule_applied",
             "invalid_rows": invalid_rows,
             "h1_n": int(len(h1)), "h2_n": int(len(h2)),
             "invalid_time_n": invalid_time,
@@ -314,14 +351,34 @@ def subset_stats(raw_rows_list, kept_rows_list,
                          f"{baseline_kept!r}")
     for _row in list(raw_rows_list or []) + list(
             kept_rows_list or []):
-        if (type(_row) not in (tuple, list) or len(_row) < 3
+        if (type(_row) not in (tuple, list) or len(_row) < 4
                 or not _idx_ok(_row[0], 10 ** 18)
+                or not _idx_ok(_row[3], 10 ** 18)
+                or int(_row[3]) < int(_row[0])
                 or _fin(_row[1]) is None):
-            raise ValueError(f"malformed subset row {_row!r}")
+            raise ValueError(
+                f"malformed subset row (exit bar required) "
+                f"{_row!r}")
+    # The exit_bar_v1 stamp is earned, not asserted: kept
+    # must be exactly the greedy exit-bar subset of raw, or
+    # a legacy max-hold subset would be relabelled.
+    from collections import Counter as _C2
+    try:
+        _greedy = _C2(nonoverlap(raw_rows_list))
+        _kept_c = _C2(kept_rows_list)
+    except TypeError as exc:
+        raise ValueError(f"unhashable subset rows: {exc}")
+    if _greedy != _kept_c:
+        raise ValueError(
+            "subset kept is not the exit_bar_v1 greedy "
+            f"subset of raw (kept {kept}, greedy "
+            f"{sum(_greedy.values())}): refusing to stamp "
+            "exit_bar_v1 on another spacing")
     out = stats(kept_rows_list)
     out.update({
         "raw_rows": raw,
         "overlap_dropped": raw - kept,
+        **overlap_fields("per_subset_bucket"),
         "baseline_kept_denominator": baseline_kept,
         "baseline_label": baseline_label,
         "kept_vs_baseline_kept": (
@@ -337,7 +394,8 @@ def pattern_buckets(touch_rows):
     """Aligned/against/indecision pattern buckets for QM rows.
 
     touch_rows: (touch_index, r, time, direction, patterns,
-    atr_ok).  Indecision patterns (direction 0) used to fall
+    atr_ok, exit_bar).  Bucket rows carry the exit bar
+    through when given, so subset spacing is exit_bar_v1.  Indecision patterns (direction 0) used to fall
     between aligned and against and vanish; junk names/
     directions and duplicate assignments were absorbed
     silently.  Every assignment is now counted exactly once:
@@ -357,10 +415,14 @@ def pattern_buckets(touch_rows):
     max_per_touch = 0
     atr_invalid_touches = 0
     for _row in touch_rows:
-        if type(_row) not in (tuple, list) or len(_row) != 6:
+        if type(_row) not in (tuple, list) or len(_row) != 7:
+            # Exit-less legacy rows cannot enter a bucket
+            # that will be exit-bar spaced downstream.
             invalid_touch_rows += 1
             continue
-        ti, r, ts, direction, patterns, atr_ok = _row
+        ti, r, ts, direction, patterns, atr_ok, exit_bar = _row
+        if type(exit_bar) in _NP_INT:
+            exit_bar = int(exit_bar)
         if type(atr_ok) is np.bool_:
             atr_ok = bool(atr_ok)
         if atr_ok is not True:
@@ -391,6 +453,8 @@ def pattern_buckets(touch_rows):
                     or pdir not in (1, -1, 0)
                     or not _dir_ok(direction)
                     or not _idx_ok(ti, 10 ** 18)
+                    or type(exit_bar) is not int
+                    or exit_bar < int(ti)
                     or _fin(r) is None):
                 invalid += 1
                 if type(name) is str and name:
@@ -415,7 +479,8 @@ def pattern_buckets(touch_rows):
                 bucket = aligned
             else:
                 bucket = against
-            bucket.setdefault(name, []).append((ti, r, ts))
+            bucket.setdefault(name, []).append(
+                (ti, r, ts, exit_bar))
         if valid_here:
             touches_with += 1
         elif patterns or _container_invalid:
@@ -554,8 +619,10 @@ def measure_tf(tf):
         if pullback:
             pop["eligible_pullback_bars"] += 1
         attempted = t % 4 == 0 or bool(pats)
-        r = simulate(o, h, l, c, t, d, float(atr[t])) \
+        _sim = simulate_with_exit(
+            o, h, l, c, t, d, float(atr[t])) \
             if attempted else None
+        r, exit_bar = _sim if _sim is not None else (None, None)
         if t % 4 == 0:
             pop["baseline_attempted"] += 1
             if pullback:
@@ -565,9 +632,9 @@ def measure_tf(tf):
                 if pullback:
                     pop["baseline_pullback_sim_none"] += 1
             else:
-                base.append((t, r, times[t]))
+                base.append((t, r, times[t], exit_bar))
                 if pullback:
-                    base_pb.append((t, r, times[t]))
+                    base_pb.append((t, r, times[t], exit_bar))
         if pats and r is None:
             pop["sim_none_assignment_bars"] += 1
         seen = set()
@@ -616,20 +683,22 @@ def measure_tf(tf):
                 continue
             if pdir == 0:
                 indecision.setdefault(name, []).append(
-                    (t, r, times[t]))
+                    (t, r, times[t], exit_bar))
                 if pullback:
                     indecision_pb.setdefault(name, []).append(
-                        (t, r, times[t]))
+                        (t, r, times[t], exit_bar))
             elif pdir == d:
-                aligned.setdefault(name, []).append((t, r, times[t]))
+                aligned.setdefault(name, []).append(
+                    (t, r, times[t], exit_bar))
                 if pullback:
                     aligned_pb.setdefault(name, []).append(
-                        (t, r, times[t]))
+                        (t, r, times[t], exit_bar))
             else:
-                against.setdefault(name, []).append((t, r, times[t]))
+                against.setdefault(name, []).append(
+                    (t, r, times[t], exit_bar))
                 if pullback:
                     against_pb.setdefault(name, []).append(
-                        (t, r, times[t]))
+                        (t, r, times[t], exit_bar))
     assert pop["scanned_bars"] == (
         pop["bias_zero_bars"] + pop["atr_invalid_bars"]
         + pop["eligible_bars"]), pop
@@ -640,6 +709,7 @@ def measure_tf(tf):
         _bucket_raw + pop["invalid_assignments"]
         + pop["duplicate_assignments_dropped"]
         + pop["sim_none_assignments"]), pop
+    pop.update(overlap_fields("per_subset_bucket"))
     pop["baseline_rows"] = len(base)
     pop["baseline_pullback_rows"] = len(base_pb)
     base_kept = nonoverlap(base)
@@ -650,7 +720,13 @@ def measure_tf(tf):
                              len(base_pb_kept),
                              "baseline_pullback_kept")
     out = {"baseline_bias": base_s, "baseline_pullback": base_pb_s,
-           "population": pop, "patterns": {}}
+           "population": pop, "patterns": {},
+           "population_basis": (
+               "bias/pullback touches, own exit walk, "
+               "spread $0.24 once, non-overlap by exit "
+               "bar (exit_bar_v1, greedy per subset "
+               "bucket); fixed-hold-spaced rows stale, "
+               "rerun supersedes, never adjust")}
     for name in sorted(set(aligned) | set(against)
                        | set(indecision) | set(censored)
                        | set(invalid_names)):
@@ -726,26 +802,27 @@ def measure_qm(tf):
         if sim is None:
             sim_none += 1
             continue
-        r = sim[3]  # net: _simulate charged SPREAD/risk
         ti = tc.touch_index
-        rows.append((ti, r, df.index[ti]))
+        if type(sim) in (tuple, list) and len(sim) >= 5 \
+                and type(sim[4]) in _NP_INT:
+            sim = (*sim[:4], int(sim[4]), *sim[5:])
+        if (type(sim) not in (tuple, list) or len(sim) < 5
+                or type(sim[4]) is not int
+                or not ti <= sim[4] < len(df)):
+            # Junk exit cannot be spaced on max-hold proxy.
+            sim_none += 1
+            continue
+        r = sim[3]  # net: _simulate charged SPREAD/risk
+        rows.append((ti, r, df.index[ti], sim[4]))
         atr_ok = (_fin(atr[ti]) is not None
                   and float(atr[ti]) > 0)
         touch_rows.append((
             ti, r, df.index[ti], tc.direction,
             patterns_at(o, h, l, c, float(atr[ti]), ti),
-            atr_ok))
+            atr_ok, sim[4]))
     aligned, against, indecision, pattern_accounting = \
         pattern_buckets(touch_rows)
-    hold = params.max_hold_bars
-    def no(rs):
-        out, last = [], -10 ** 9
-        for t, r, ts in sorted(rs):
-            if t > last:
-                out.append((t, r, ts))
-                last = t + hold
-        return out
-    kept = no(rows)
+    kept = nonoverlap(rows)
     base = subset_stats(rows, kept, len(kept),
                         "baseline_qm_kept")
     accounting = {
@@ -753,6 +830,7 @@ def measure_qm(tf):
         "sim_none_censored": sim_none, "rows": len(rows),
         "overlap_dropped": len(rows) - len(kept),
         "kept": len(kept),
+        **overlap_fields("per_subset_bucket"),
         "pattern_subsets": pattern_accounting}
     assert accounting["touches"] == (
         filtered + sim_none + len(rows)), accounting
@@ -761,8 +839,10 @@ def measure_qm(tf):
            "population_basis": (
                f"QM {tf} touches, clock params widened, "
                "min_target_r=1.5, spread $0.24 charged once "
-               "inside _simulate, non-overlap by "
-               "max_hold_bars; pattern subsets name raw/"
+               "inside _simulate, non-overlap by exit "
+               "bar (exit_bar_v1, greedy per subset "
+               "bucket; max-hold-spaced rows stale, "
+               "rerun); pattern subsets name raw/"
                "overlap/baseline-kept denominators and "
                "indecision assignments; pre-fix QM rows "
                "stale, rerun supersedes, never adjust")}
@@ -772,13 +852,13 @@ def measure_qm(tf):
             | set(pattern_accounting[
                 "atr_invalid_pattern_names"])):
         a = subset_stats(aligned.get(name, []),
-                         no(aligned.get(name, [])),
+                         nonoverlap(aligned.get(name, [])),
                          len(kept), "baseline_qm_kept")
         ag = subset_stats(against.get(name, []),
-                          no(against.get(name, [])),
+                          nonoverlap(against.get(name, [])),
                           len(kept), "baseline_qm_kept")
         ind = subset_stats(indecision.get(name, []),
-                           no(indecision.get(name, [])),
+                           nonoverlap(indecision.get(name, [])),
                            len(kept), "baseline_qm_kept")
         out["patterns"][name] = {
             "aligned": a, "against": ag, "indecision": ind,
