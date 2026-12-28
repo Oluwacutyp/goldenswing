@@ -18081,10 +18081,306 @@ def anchor_record_seq_check(pre, post, status,
                     ("configured_behind_"
                      "heal_owed",), "int"))):
             _coh53(_tk53, _st53)
+
+    # Witness54: coherence covered one
+    # hundred seventy-four relations only.
+    # Candidates assessed: crafted-legacy
+    # current ck0 and repair-head txid
+    # equality stay accepted named
+    # residuals; fabricated-distinct hashes
+    # undetectable beyond the distinctness
+    # matrix; count/alarm inflation bounds
+    # already exact; name-hash None order
+    # producer-genuine under clock skew --
+    # originated finer conjunctions built
+    # instead: receipt blocked junk-domain
+    # and after-seen-domain fields, receipt
+    # behind writes dichotomy, receipt owed
+    # beside configured witness fields,
+    # witness behind/current log presence,
+    # witness owed receipt fields and
+    # witness blocked owed-domain log
+    # conjunctions. Name eight coherence
+    # trusts on every return. Raw producer
+    # values are inputs; fallback never
+    # manufactures coherence from
+    # junk/absent; incoherent named;
+    # evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void
+    # all eight. Display only;
+    # gates/refusal order unchanged.
+    def _finalize54():
+        def _coh54(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int54(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha54(_v):
+            return type(_v) is str and len(
+                _v) == 64 and all(
+                _c in "0123456789abcdef"
+                for _c in _v)
+        _wit54 = _raw("append_witness")
+        _rec54 = _raw("append_receipt")
+        _CUR54 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        def _pair54():
+            if not _has(
+                    "append_witness",
+                    "append_receipt") \
+                    or type(_wit54) is not str \
+                    or _wit54 not in \
+                    _APPEND_VALUES \
+                    or type(_rec54) is not str \
+                    or _rec54 not in \
+                    _RECEIPT_VALUES:
+                return None
+            return True
+        def _rec_fields54():
+            _writes = _raw(
+                "append_receipt_writes")
+            _lag = _raw(
+                "append_receipt_anchored_lag")
+            _chain = _raw(
+                "append_receipt_chain")
+            _anch = _raw(
+                "append_receipt_writes_"
+                "anchored")
+            _head = _raw(
+                "append_receipt_head_hash")
+            _at = _raw("append_receipt_at_seq")
+            _dom = _raw(
+                "append_receipt_domain")
+            if not _has(
+                    "append_receipt_writes",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_chain",
+                    "append_receipt_writes_"
+                    "anchored",
+                    "append_receipt_head_hash",
+                    "append_receipt_at_seq",
+                    "append_receipt_domain") \
+                    or not (_writes is None
+                            or _int54(_writes)) \
+                    or not (_lag is None
+                            or _int54(_lag)) \
+                    or type(_chain) is not str \
+                    or not _int54(_anch) \
+                    or not (_head is None
+                            or _sha54(_head)) \
+                    or not (_at is None
+                            or _int54(_at)) \
+                    or type(_dom) is not str:
+                return None
+            return (_writes, _lag, _chain,
+                    _anch, _head, _at, _dom)
+        def _blocked_dom54(_dom_name,
+                           _stamp_none):
+            if _pair54() is None:
+                return None
+            _f = _rec_fields54()
+            if _f is None:
+                return None
+            if _rec54 != "configured_blocked" \
+                    or _f[6] != _dom_name:
+                return True
+            # Junk-path / after-seen blocked
+            # receipt read no receipt
+            # document: no writes/lag
+            # counters, owed chain fallback.
+            # Junk path also stamps nothing;
+            # after-seen retains its stamp.
+            return bool(
+                _f[0] is None
+                and _f[1] is None
+                and _f[2] == (
+                    "unconfigured_named_owed")
+                and (not _stamp_none
+                     or _f[5] is None))
+        def _behind_writes54():
+            if _pair54() is None:
+                return None
+            _f = _rec_fields54()
+            if _f is None:
+                return None
+            if _rec54 != (
+                    "configured_behind_heal_"
+                    "owed"):
+                return True
+            # Behind receipt read a document:
+            # v2 writes/lag on a sha chain,
+            # or the legacy v1 cell with no
+            # counters on the legacy chain.
+            return bool(
+                (_int54(_f[0], 1)
+                 and _int54(_f[1])
+                 and _sha54(_f[2]))
+                or (_f[0] is None
+                    and _f[1] is None
+                    and _f[2] == (
+                        "legacy_v1_migration_"
+                        "named")))
+        def _owed_configured54():
+            if _pair54() is None:
+                return None
+            _f = _rec_fields54()
+            if _f is None:
+                return None
+            if _rec54 != (
+                    "unconfigured_named_owed") \
+                    or _wit54.startswith(
+                        "unconfigured"):
+                return True
+            # Owed receipt beside a configured
+            # witness was never seen (seen
+            # then unconfigured blocks):
+            # nothing anchored or retained.
+            return bool(
+                _f[0] is None
+                and _f[1] is None
+                and _f[2] == (
+                    "unconfigured_named_owed")
+                and _f[3] == 0
+                and _f[4] is None
+                and _f[5] is None
+                and _f[6] == (
+                    "unconfigured_named_owed"))
+        def _wit_log54(_vals):
+            _log = _raw(
+                "append_witness_log_entries")
+            if not _has(
+                    "append_witness",
+                    "append_witness_log_entries") \
+                    or type(_wit54) is not str \
+                    or _wit54 not in \
+                    _APPEND_VALUES \
+                    or not (_log is None
+                            or _int54(_log)):
+                return None
+            if _wit54 not in _vals:
+                return True
+            # Behind/current witness tail was
+            # read from a non-empty log.
+            return _int54(_log, 1)
+        def _wit_owed_fields54():
+            if _pair54() is None:
+                return None
+            _f = _rec_fields54()
+            if _f is None:
+                return None
+            if _wit54 != (
+                    "unconfigured_named_owed"):
+                return True
+            # Never-configured witness never
+            # reads a receipt and retains no
+            # receipt fields at all.
+            return bool(
+                _rec54 == (
+                    "unconfigured_named_owed")
+                and _f[0] is None
+                and _f[1] is None
+                and _f[2] == (
+                    "unconfigured_named_owed")
+                and _f[3] == 0
+                and _f[4] is None
+                and _f[5] is None
+                and _f[6] == (
+                    "unconfigured_named_owed"))
+        def _blocked_owed_dom54():
+            _dom = _raw(
+                "append_witness_domain")
+            _log = _raw(
+                "append_witness_log_entries")
+            _dstamp = _raw(
+                "append_witness_domain_at_seq")
+            if _pair54() is None:
+                return None
+            if not _has(
+                    "append_witness_domain",
+                    "append_witness_log_entries",
+                    "append_witness_domain_"
+                    "at_seq") \
+                    or type(_dom) is not str \
+                    or not (_log is None
+                            or _int54(_log)) \
+                    or not (_dstamp is None
+                            or _int54(_dstamp)):
+                return None
+            if _wit54 != "configured_blocked" \
+                    or _dom != (
+                        "unconfigured_named_"
+                        "owed"):
+                return True
+            # Blocked witness on an owed
+            # domain is the junk-path cell:
+            # no log read, no domain stamp,
+            # receipt check never reached.
+            return bool(
+                _log is None
+                and _dstamp is None
+                and _rec54 == (
+                    "unconfigured_named_owed"))
+        for _tk54, _st54 in zip((
+                "receipt_blocked_junk_domain_"
+                "conjunction_coherence_trust",
+                "receipt_blocked_after_seen_"
+                "domain_conjunction_"
+                "coherence_trust",
+                "receipt_behind_writes_"
+                "conjunction_coherence_trust",
+                "receipt_owed_configured_"
+                "witness_conjunction_"
+                "coherence_trust",
+                "witness_behind_log_"
+                "conjunction_coherence_trust",
+                "witness_current_log_"
+                "conjunction_coherence_trust",
+                "witness_owed_receipt_fields_"
+                "conjunction_coherence_trust",
+                "witness_blocked_owed_domain_"
+                "conjunction_coherence_trust"), (
+                _blocked_dom54(
+                    "disclosure_junk_path_"
+                    "named", True),
+                _blocked_dom54(
+                    "unconfigured_after_seen_"
+                    "named", False),
+                _behind_writes54(),
+                _owed_configured54(),
+                _wit_log54(
+                    ("configured_behind_heal_"
+                     "owed",)),
+                _wit_log54(_CUR54),
+                _wit_owed_fields54(),
+                _blocked_owed_dom54())):
+            _coh54(_tk54, _st54)
     _finalize50()
     _finalize51()
     _finalize52()
     _finalize53()
+    _finalize54()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
