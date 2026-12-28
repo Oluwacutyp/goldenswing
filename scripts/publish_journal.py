@@ -20391,7 +20391,221 @@ def anchor_record_seq_check(pre, post, status,
                     "seen_name_hashes"))):
             _coh62(_tk62, _st62)
     _finalize61()
+
+    # Witness63: coherence covered two
+    # hundred forty-six relations
+    # only. Candidates assessed:
+    # bloom entries exactness and
+    # domain/receipt stamp order
+    # already exact; name-hash None
+    # order under clock skew,
+    # fabricated-distinct hashes,
+    # crafted-legacy current ck0 and
+    # prefix-junk domain strings stay
+    # accepted named residuals --
+    # originated finer conjunctions
+    # built instead: witness owed
+    # domain stamp bound, receipt
+    # owed/blocked stamp bound, seen
+    # txids element shape, pruned
+    # segments cap, alarms cap,
+    # legacy prefix log bound and
+    # checkpoint cap conjunctions.
+    # Name eight coherence trusts on
+    # every return. Raw producer
+    # values are inputs; fallback
+    # never manufactures coherence
+    # from junk/absent; incoherent
+    # named; evil-eq never crashes.
+    # Junk knobs/blocked (incl.
+    # falsy) void all eight. Display
+    # only; gates/refusal order
+    # unchanged.
+    def _finalize63():
+        def _coh63(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int63(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        _wit63 = _raw("append_witness")
+        _rec63 = _raw("append_receipt")
+        _seq63 = _raw("seq")
+        def _wit_owed63():
+            _dst = _raw(
+                "append_witness_domain_at_seq")
+            if not _has(
+                    "append_witness",
+                    "append_witness_domain_"
+                    "at_seq", "seq") \
+                    or type(_wit63) is not str \
+                    or _wit63 not in \
+                    _APPEND_VALUES \
+                    or not _int63(_seq63) \
+                    or not (_dst is None
+                            or _int63(_dst)):
+                return None
+            if _wit63 != \
+                    "unconfigured_named_owed":
+                return True
+            return bool(
+                _dst is None or _dst <= _seq63)
+        def _rec_stamp63(_vals):
+            _rst = _raw("append_receipt_at_seq")
+            if not _has(
+                    "append_receipt",
+                    "append_receipt_at_seq",
+                    "seq") \
+                    or type(_rec63) is not str \
+                    or _rec63 not in \
+                    _RECEIPT_VALUES \
+                    or not _int63(_seq63) \
+                    or not (_rst is None
+                            or _int63(_rst)):
+                return None
+            if _rec63 not in _vals:
+                return True
+            if _rec63 == \
+                    "unconfigured_named_owed":
+                return _rst is None
+            return bool(
+                _rst is None or _rst <= _seq63)
+        def _seen_shape63():
+            _seen = _raw("seen_txids")
+            if not _has(
+                    "append_witness",
+                    "seen_txids") \
+                    or type(_wit63) is not str \
+                    or _wit63 not in \
+                    _APPEND_VALUES \
+                    or type(_seen) is not list:
+                return None
+            return bool(all(
+                type(_x) is str
+                and _SHA_RE.fullmatch(_x)
+                for _x in _seen))
+        def _cap63(_field, _cap):
+            _v = _raw(_field)
+            if not _has(
+                    "append_witness", _field) \
+                    or type(_wit63) is not str \
+                    or _wit63 not in \
+                    _APPEND_VALUES \
+                    or type(_v) is not list:
+                return None
+            return bool(len(_v) <= _cap)
+        def _legacy63():
+            _leg = _raw(
+                "legacy_prefix_bound_entries")
+            _log = _raw(
+                "append_witness_log_entries")
+            if not _has(
+                    "append_witness",
+                    "legacy_prefix_bound_"
+                    "entries",
+                    "append_witness_log_"
+                    "entries") \
+                    or type(_wit63) is not str \
+                    or _wit63 not in \
+                    _APPEND_VALUES \
+                    or not _int63(_leg) \
+                    or not (_log is None
+                            or _int63(_log)):
+                return None
+            # Sticky legacy marker is
+            # retained after unconfiguring
+            # (log None, unblocked); bound
+            # holds beside a read log.
+            if _log is None:
+                return True
+            return bool(_leg <= _log)
+        def _ckpt63():
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            _log = _raw(
+                "append_witness_log_entries")
+            if not _has(
+                    "append_witness",
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_log_"
+                    "entries") \
+                    or type(_wit63) is not str \
+                    or _wit63 not in \
+                    _APPEND_VALUES \
+                    or not _int63(_ck) \
+                    or not (_log is None
+                            or _int63(_log)):
+                return None
+            # Sticky checkpoint retained
+            # after unconfigure/rewire to
+            # shorter log (migration/
+            # after-seen, unblocked);
+            # bound holds same-loc
+            # current/behind only.
+            if _wit63 not in (
+                    "configured_current_keyed",
+                    "configured_current_keyed_"
+                    "shared_writable_named",
+                    "configured_current_"
+                    "unauthenticated_named",
+                    "configured_behind_"
+                    "heal_owed"):
+                return True
+            if _log is None:
+                return _ck == 0
+            return bool(_ck <= _log)
+        for _tk63, _st63 in zip((
+                "witness_owed_domain_stamp_"
+                "bound_conjunction_"
+                "coherence_trust",
+                "receipt_owed_stamp_bound_"
+                "conjunction_coherence_trust",
+                "receipt_blocked_stamp_"
+                "bound_conjunction_"
+                "coherence_trust",
+                "seen_txids_element_shape_"
+                "conjunction_coherence_trust",
+                "pruned_segments_cap_"
+                "conjunction_coherence_trust",
+                "alarms_cap_"
+                "conjunction_coherence_trust",
+                "legacy_prefix_log_bound_"
+                "conjunction_coherence_trust",
+                "checkpoint_cap_"
+                "conjunction_coherence_trust"), (
+                _wit_owed63(),
+                _rec_stamp63(
+                    ("unconfigured_named_"
+                     "owed",)),
+                _rec_stamp63(
+                    ("configured_blocked",)),
+                _seen_shape63(),
+                _cap63("pruned_segments", 64),
+                _cap63("alarms", 64),
+                _legacy63(),
+                _ckpt63())):
+            _coh63(_tk63, _st63)
     _finalize62()
+    _finalize63()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
