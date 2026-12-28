@@ -410,6 +410,11 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
+Witness23: numeric lag/current-seq diagnostics
+(seq_lag, stream_seq_lag, current_seq/head) are
+status-asserted; seq_lag_trust/current_seq_trust
+name their trust on every return, never clean
+numbers without earning generation.
 Witness20: assuring status-asserted info
 (checkpoint_exact, pre7_rotation_due=False,
 legacy_loc clean, migration-window clean,
@@ -9509,6 +9514,34 @@ def anchor_record_seq_check(pre, post, status,
         "not_authenticity" if _gen_ok else
         "generation_unverified_named_"
         "not_authenticity")
+    # Witness23: lag/current-seq numerics are
+    # status-asserted; name their trust on every
+    # return (early refusals included) so a clean
+    # seq_lag=0 never reads earned without keyed
+    # generation (or named opt-in). Gates read raw
+    # lag values below; naming never earns.
+    # Breaker: junk knobs / blocked status void
+    # earning like the rest of info (keyed/opt-in
+    # trust never survives them), and seq_lag
+    # carries the record-authentication dimension
+    # (publish_seq/name hashes are record-side).
+    _lag_trust = info["current_alarms_trust"]
+    if _gate_junk or (type(status) is dict
+                      and status.get("blocked")):
+        _lag_trust = (
+            "not_earned_junk_knob_or_blocked_"
+            "named_not_authenticity")
+    info["current_seq_trust"] = _lag_trust
+    if authenticated is not True and _lag_trust == \
+            "hmac_keyed_generation":
+        _lag_trust = (
+            "hmac_keyed_generation_record_"
+            "unauthenticated_named")
+    elif authenticated is not True and \
+            "operator_opt_in" in _lag_trust:
+        _lag_trust += "_record_unauthenticated_named"
+    info["seq_lag_trust"] = _lag_trust
+    info["stream_seq_lag_trust"] = _lag_trust
     # Gates read raw status-derived values (refusal
     # specificity/order preserved); downgrade below
     # is info-display only and never earns: every
