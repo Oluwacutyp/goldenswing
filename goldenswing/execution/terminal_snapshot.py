@@ -629,7 +629,19 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "deployment_complete", "in_prod",
                       "prod_ready", "all_checks_ok",
                       "deployment_success", "gone_live",
-                      "fully_live", "totally_green"}
+                      "fully_live", "totally_green", "good_to_go",
+                      "ready_for_launch", "ready_to_launch", "cleared_for_launch",
+                      "launch_cleared", "all_good", "ready_to_go",
+                      "cleared_to_launch", "ship_it", "send_it",
+                      "rollout_complete", "rollout_done",
+                      "released", "in_the_wild", "public_live",
+                      "customer_live", "serving_traffic",
+                      "traffic_live", "health_green",
+                      "all_healthy", "no_blockers",
+                      "blockers_clear", "gate_passed",
+                      "gates_passed", "gate_green",
+                      "promotion_ready", "promoted_to_prod",
+                      "ci_all_green", "everything_ok"}
 
 
 def _claimed_key(key) -> bool:
@@ -646,10 +658,10 @@ def _claimed_key(key) -> bool:
         "\u03bd\u03c1\u039d\u03a1", "nrNR"))
     key = key.translate(str.maketrans(
         "\u0430\u0435\u043e\u0440\u0441\u0445\u0443\u0456\u0458\u04bb\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425"
-        "\u03b1\u03b5\u03b9\u03ba\u03bd\u03bf\u03c1\u03c4\u03c5\u03c7\u03f2\u03f3"
+        "\u03b1\u03b5\u03b9\u03ba\u03bd\u03bf\u03c1\u03c4\u03c5\u03c7\u03f2\u03f3\u03c2"
         "\u0391\u0392\u0395\u0397\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a7\u0396",
         "aeopcxyijhABEKMHOPCTX"
-        "aeikvoptyxcj"
+        "aeikvoptyxcjs"
         "ABE HIKMNOPTXZ".replace(" ", "")))
     for variant in (key, alt):
         camel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_",
@@ -681,7 +693,10 @@ def _claimed_truthy(item) -> bool:
                       "clear to ship", "ready to ship",
                       "shipped", "deployed", "in production",
                       "fully green", "deployment live",
-                      "all systems go", "live now"):
+                      "all systems go", "live now", "good to go",
+                      "ready to launch", "ship it", "all good",
+                      "no blockers", "serving traffic",
+                      "rollout complete"):
             return True
         compact = item.strip().replace("\ufe0f", "").replace(" ", "")
         if compact and all(ch in "✓✔✅🟢🟩👍💚👌🆗💯🚀"
