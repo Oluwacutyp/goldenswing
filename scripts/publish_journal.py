@@ -21555,6 +21555,289 @@ def anchor_record_seq_check(pre, post, status,
                 _bound68(), _legacy68(),
                 _pre768(), _att68(), _lag68())):
             _coh68(_tk68, _st68)
+
+    def _finalize69():
+        def _coh69(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq69 = _raw("seq")
+        def _seq_ok69():
+            return _has("seq") \
+                and type(_seq69) is int \
+                and _seq69 >= 0
+        def _is(_v, _tokens):
+            return type(_v) is str \
+                and _v in _tokens
+        def _sha64(_v):
+            return type(_v) is str and len(_v) == 64 \
+                and all(_c in "0123456789abcdef"
+                        for _c in _v)
+        def _domain_ok(_v, _receipt=False):
+            if type(_v) is not str:
+                return False
+            if _v in (
+                    "earned_separate_mount_domain_"
+                    "attested_not_restore_domain_proof",
+                    "unconfigured_named_owed",
+                    "disclosure_geometry_unreadable_"
+                    "named"):
+                return True
+            if _receipt and _v in (
+                    "unconfigured_after_seen_named",
+                    "disclosure_junk_path_named",
+                    "disclosure_same_domain_as_log_"
+                    "named_not_proof"):
+                return True
+            if not _receipt and _v == (
+                    "disclosure_junk_path_named_"
+                    "not_proof"):
+                return True
+            if re.fullmatch(
+                    r"disclosure_(volatile_or_remote_"
+                    r"fstype|fstype_not_persistent_"
+                    r"local_allowlist)_"
+                    r"[A-Za-z0-9_.\-]+"
+                    r"_named_not_proof", _v):
+                return True
+            return _v in tuple(
+                "disclosure_" + _n
+                + "_named_not_proof"
+                for _n in (
+                    "same_tree", "unreadable",
+                    "mountinfo_unreadable_named",
+                    "zfs_vdev_unverified_named_"
+                    "disclosure",
+                    "same_disk_serial_partial_"
+                    "coverage_named_disclosure",
+                    "serial_unavailable_attested_"
+                    "env_junk_named_disclosure",
+                    "not_root_separated",
+                    "same_device",
+                    "same_mount_source_bind_or_"
+                    "remount", "same_mount_id",
+                    "mountinfo_st_dev_mismatch",
+                    "bind_mount_root_offset",
+                    "btrfs_member_devices_"
+                    "unverified_named_disclosure",
+                    "block_parent_unverified_"
+                    "named_disclosure",
+                    "same_parent_block_device_"
+                    "partitions_or_slaves",
+                    "statfs_magic_mountinfo_"
+                    "fstype_mismatch_named",
+                    "domain_attestation_missing_"
+                    "or_same_named_not_proof",
+                    "same_disk_serial_named_"
+                    "disclosure",
+                    "serial_partial_exposure_"
+                    "named_disclosure",
+                    "attestation_label_not_"
+                    "serial_bound_named_not_proof",
+                    "attestation_label_contains_"
+                    "peer_serial_named_not_proof",
+                    "serial_unavailable_both_"
+                    "sides_named_disclosure"))
+        def _adom69():
+            if not _seq_ok69() or not _has(
+                    "append_witness_domain",
+                    "append_witness_domain_at_seq",
+                    "append_witness"):
+                return None
+            _d = _raw("append_witness_domain")
+            _at = _raw(
+                "append_witness_domain_at_seq")
+            if not _domain_ok(_d) or not _is(
+                    _raw("append_witness"),
+                    _APPEND_VALUES):
+                return False
+            _w = _raw("append_witness")
+            if _d == "unconfigured_named_owed":
+                return bool(_at is None and _w in (
+                    "unconfigured_named_owed",
+                    "unconfigured_after_seen_named"))
+            if not _w.startswith("configured_"):
+                return False
+            if _d.startswith("earned_"):
+                return bool(
+                    type(_at) is int
+                    and 0 <= _at <= _seq69)
+            return _at is None
+        def _rdom69():
+            if not _seq_ok69() or not _has(
+                    "append_receipt_domain",
+                    "append_receipt"):
+                return None
+            _d = _raw("append_receipt_domain")
+            _r = _raw("append_receipt")
+            if not _domain_ok(_d, True) or not _is(
+                    _r, _RECEIPT_VALUES):
+                return False
+            if _r == "unconfigured_named_owed":
+                return _d == \
+                    "unconfigured_named_owed"
+            if _d in (
+                    "unconfigured_after_seen_named",
+                    "disclosure_junk_path_named"):
+                return _r == "configured_blocked"
+            return bool(
+                _d != "unconfigured_named_owed"
+                and _r.startswith("configured_"))
+        def _rchain69():
+            if not _seq_ok69() or not _has(
+                    "append_receipt_chain",
+                    "append_receipt_head_hash",
+                    "append_receipt_writes",
+                    "append_receipt_at_seq"):
+                return None
+            _c = _raw("append_receipt_chain")
+            _h = _raw("append_receipt_head_hash")
+            _w = _raw("append_receipt_writes")
+            _at = _raw("append_receipt_at_seq")
+            if type(_c) is not str:
+                return False
+            if _c == "unconfigured_named_owed":
+                return bool(_w is None
+                            and _at is None
+                            and (_h is None
+                                 or _sha64(_h)))
+            if _c == "legacy_v1_migration_named":
+                return bool(_w is None and (
+                    _h is None or _sha64(_h))
+                    and (_at is None or (
+                        type(_at) is int
+                        and 0 <= _at <= _seq69)))
+            return bool(
+                _sha64(_c)
+                and (_h is None or _sha64(_h))
+                and type(_w) is int
+                and 1 <= _w <= 1000000000
+                and type(_at) is int
+                and 0 <= _at <= _seq69)
+        def _ckpt69():
+            if not _seq_ok69() or not _has(
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_"
+                    "exact"):
+                return None
+            _n = _raw(
+                "append_witness_checkpoint_entries")
+            _log = _raw(
+                "append_witness_log_entries")
+            _ex = _raw(
+                "append_witness_checkpoint_exact")
+            if type(_n) is not int or _n < 0 \
+                    or type(_ex) is not bool:
+                return False
+            if _log is None:
+                return not _ex
+            return bool(
+                type(_log) is int and _log >= 0
+                and _n <= _log
+                and _ex == (_n > 0 and _n == _log))
+        def _tail69():
+            if not _seq_ok69() or not _has(
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_"
+                    "tail"):
+                return None
+            _n = _raw(
+                "append_witness_checkpoint_entries")
+            _t = _raw(
+                "append_witness_checkpoint_tail")
+            if type(_n) is not int or _n < 0:
+                return False
+            return bool(
+                (_n == 0 and _t is None)
+                or (_n > 0 and _sha64(_t)))
+        def _scope69():
+            if not _seq_ok69() or not _has(
+                    "anchor_mode", "restore_scope"):
+                return None
+            _m = _raw("anchor_mode")
+            _s = _raw("restore_scope")
+            if _m is not None and type(_m) is not str:
+                return False
+            return bool(
+                type(_s) is str
+                and _s == _restore_scope(_m))
+        def _names69():
+            if not _seq_ok69() or not _has(
+                    "seen_name_hashes", "seen_txids"):
+                return None
+            _nh = _raw("seen_name_hashes")
+            _tx = _raw("seen_txids")
+            if type(_nh) is not list \
+                    or type(_tx) is not list \
+                    or len(_nh) != len(_tx):
+                return False
+            _seen_list = False
+            for _e in _nh:
+                if _e is None:
+                    if _seen_list:
+                        return False
+                elif type(_e) is list and all(
+                        _sha64(_x) for _x in _e):
+                    _seen_list = True
+                else:
+                    return False
+            return all(_sha64(_x) for _x in _tx)
+        def _place69():
+            if not _seq_ok69() or not _has(
+                    "ancestor_placement_at_seq",
+                    "ancestor_placement_"
+                    "weakened_at_seq"):
+                return None
+            _at = _raw("ancestor_placement_at_seq")
+            _wk = _raw(
+                "ancestor_placement_weakened_at_seq")
+            for _v in (_at, _wk):
+                if _v is not None and not (
+                        type(_v) is int
+                        and 0 <= _v <= _seq69):
+                    return False
+            return True
+        for _tk69, _st69 in zip((
+                "append_witness_domain_at_seq_"
+                "conjunction_coherence_trust",
+                "append_receipt_domain_receipt_"
+                "conjunction_coherence_trust",
+                "append_receipt_chain_head_writes_"
+                "conjunction_coherence_trust",
+                "append_checkpoint_exact_entries_"
+                "conjunction_coherence_trust",
+                "append_checkpoint_tail_entries_"
+                "conjunction_coherence_trust",
+                "restore_scope_anchor_mode_"
+                "conjunction_coherence_trust",
+                "seen_name_hash_none_prefix_"
+                "conjunction_coherence_trust",
+                "ancestor_placement_stamps_"
+                "conjunction_coherence_trust"), (
+                _adom69(), _rdom69(), _rchain69(),
+                _ckpt69(), _tail69(), _scope69(),
+                _names69(), _place69())):
+            _coh69(_tk69, _st69)
     _finalize62()
     _finalize63()
     _finalize64()
@@ -21562,6 +21845,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize66()
     _finalize67()
     _finalize68()
+    _finalize69()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
