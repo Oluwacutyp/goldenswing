@@ -9542,6 +9542,42 @@ def anchor_record_seq_check(pre, post, status,
         _lag_trust += "_record_unauthenticated_named"
     info["seq_lag_trust"] = _lag_trust
     info["stream_seq_lag_trust"] = _lag_trust
+    # Witness24: current_head is a status-asserted
+    # hash and anchor_seq_status/record_publish_seq
+    # read clean beside it; name their trust on
+    # every return. Head is status-only (like
+    # current_seq); anchor status spans status +
+    # record (like seq_lag); record seq carries
+    # the record-authentication dimension only.
+    # Junk knobs / blocked void all three.
+    info["current_head_trust"] = \
+        info["current_seq_trust"]
+    info["anchor_seq_status_trust"] = _lag_trust
+    if _gate_junk or (type(status) is dict
+                      and status.get("blocked")):
+        info["record_publish_seq_trust"] = (
+            "not_earned_junk_knob_or_blocked_"
+            "named_not_authenticity")
+    elif not (type(post) is dict
+              and type(post.get("publish_seq"))
+              is int
+              and post.get("publish_seq") > 0):
+        # Breaker: caller-asserted record trust
+        # never dresses a missing/junk record seq.
+        info["record_publish_seq_trust"] = (
+            "record_seq_missing_or_junk_named_"
+            "not_authenticity")
+    elif authenticated is True and keyed is True:
+        info["record_publish_seq_trust"] = (
+            "record_authenticated_keyed_named")
+    elif authenticated is True:
+        info["record_publish_seq_trust"] = (
+            "record_authenticated_unkeyed_named_"
+            "not_status_authenticity")
+    else:
+        info["record_publish_seq_trust"] = (
+            "record_unauthenticated_named_"
+            "not_authenticity")
     # Gates read raw status-derived values (refusal
     # specificity/order preserved); downgrade below
     # is info-display only and never earns: every
