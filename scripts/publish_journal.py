@@ -14322,7 +14322,417 @@ def anchor_record_seq_check(pre, post, status,
     _finalize38()
     _finalize39()
     _finalize40()
+
+    # Witness42: coherence covered seventy-
+    # eight relations only; epoch>0 chain
+    # value, receipt domain vs stamp order,
+    # witness migration vs domain stamp
+    # order, segment name_hashes union vs
+    # entries, seen name-hash shape, segment
+    # bloom popcount vs count, log entries
+    # vs witness value, and attestation vs
+    # weakened stamp were per-field only.
+    # Name eight coherence trusts on every
+    # return. Raw status producer values are
+    # inputs; fallback never manufactures
+    # coherence from junk/absent; incoherent
+    # named; evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void all
+    # eight. Display only; gates/refusal
+    # order unchanged.
+    def _finalize42():
+        def _coh42(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        _seq42 = _raw("seq")
+        _epoch42 = _raw("repair_epoch")
+        _chain42 = _raw("repair_chain")
+        _rcount42 = _raw("repair_count")
+        _rcap42 = _raw("repair_capacity_remaining")
+        _brec42 = _raw("bloom_repair_receipts")
+        if not _has(
+                "seq", "repair_epoch",
+                "repair_chain", "repair_count",
+                "repair_capacity_remaining",
+                "bloom_repair_receipts") \
+                or not _int(_seq42) \
+                or not _int(_epoch42) \
+                or type(_chain42) is not str \
+                or _chain42 not in (
+                    "legacy_base_unverified_named",
+                    "recomputed_current_epoch",
+                    "genesis_or_epoch_base") \
+                or not _int(_rcount42) \
+                or not _int(_rcap42) \
+                or not _int(_brec42):
+            _ec_state = None
+        elif _chain42 == "genesis_or_epoch_base":
+            # No chain hashes this epoch: no
+            # retained repair receipts ride a
+            # genesis/epoch base (rotation and
+            # epoch adoption clear receipts;
+            # a repair creates hashes). Epoch
+            # >0 base still remembers count>=1
+            # unless rotation was at count 0.
+            _ec_state = bool(
+                _brec42 == 0
+                and (_epoch42 > 0
+                     or _rcount42 == 0))
+        elif _chain42 == \
+                "recomputed_current_epoch":
+            # Hashes exist: epoch-local repairs
+            # consumed capacity, in epoch 0
+            # and after rotation alike.
+            _ec_state = bool(
+                _rcount42 >= 1
+                and _rcap42 < _REPAIR_CAP)
+        else:
+            # Legacy base: marker may ride an
+            # adopted epoch>0 anchor-only, so
+            # no count/capacity bound names it.
+            _ec_state = True
+        _coh42("repair_epoch_chain_value_"
+               "coherence_trust", _ec_state)
+        _rec42 = _raw("append_receipt")
+        _rdom42 = _raw("append_receipt_domain")
+        _rst42 = _raw("append_receipt_at_seq")
+        if not _has(
+                "seq", "append_receipt",
+                "append_receipt_domain",
+                "append_receipt_at_seq") \
+                or not _int(_seq42) \
+                or type(_rec42) is not str \
+                or _rec42 not in _RECEIPT_VALUES \
+                or not _domain_ok(_rdom42) \
+                or not (_rst42 is None
+                        or _int(_rst42)):
+            _rd_state = None
+        else:
+            # Receipt stamp is earned only at
+            # a wired seq>0 (genesis wiring
+            # leaves it owed, never 0); an
+            # after-seen domain rides only a
+            # blocked receipt, and a retained
+            # stamp never rides the owed
+            # unconfigured domain.
+            _rd_state = bool(
+                (_rst42 is None or (
+                    _rst42 <= _seq42))
+                and (_rec42 not in (
+                    "configured_current_keyed",
+                    "configured_current_keyed_"
+                    "shared_writable_named",
+                    "configured_current_"
+                    "unauthenticated_named",
+                    "configured_behind_heal_owed")
+                    or (_rst42 is not None
+                        and not _rdom42.startswith(
+                            "unconfigured_")))
+                and (_rec42 !=
+                     "configured_migration_"
+                     "unverified"
+                     or not _rdom42.startswith(
+                         "unconfigured_"))
+                and (_rdom42 !=
+                     "unconfigured_after_seen_"
+                     "named"
+                     or _rec42 ==
+                     "configured_blocked")
+                and (_rst42 is None
+                     or _rdom42 !=
+                     "unconfigured_named_owed")
+                and (_rec42 !=
+                     "unconfigured_named_owed"
+                     or (_rdom42 ==
+                         "unconfigured_named_owed"
+                         and _rst42 is None)))
+        _coh42("receipt_domain_stamp_order_"
+               "coherence_trust", _rd_state)
+        _wit42 = _raw("append_witness")
+        _amig42 = _raw(
+            "append_witness_migration_at_seq")
+        _dst42 = _raw(
+            "append_witness_domain_at_seq")
+        _dom42 = _raw("append_witness_domain")
+        if not _has(
+                "seq", "append_witness",
+                "append_witness_migration_at_seq",
+                "append_witness_domain_at_seq",
+                "append_witness_domain") \
+                or not _int(_seq42) \
+                or type(_wit42) is not str \
+                or _wit42 not in _APPEND_VALUES \
+                or not (_amig42 is None
+                        or _int(_amig42)) \
+                or not (_dst42 is None
+                        or _int(_dst42)) \
+                or not _domain_ok(_dom42):
+            _md_state = None
+        else:
+            # Append migration stamps only a
+            # wired seq>0, never genesis 0 or
+            # future; it never rides genesis
+            # or owed-unconfigured witness
+            # (after-seen retains it). Domain
+            # stamp may be genesis 0 and may
+            # precede a later rewire migration
+            # stamp or follow an earlier one:
+            # order itself names nothing, the
+            # bounds do.
+            _md_state = bool(
+                (_amig42 is None or (
+                    _amig42 <= _seq42
+                    and _wit42 !=
+                    "unconfigured_named_owed"))
+                and (_dst42 is None
+                     or _dst42 <= _seq42))
+        _coh42("witness_migration_domain_stamp_"
+               "order_coherence_trust", _md_state)
+        _segs42 = _raw("pruned_segments")
+        if not _has("seq", "pruned_segments") \
+                or not _int(_seq42) \
+                or type(_segs42) is not list:
+            _un_state = None
+        else:
+            # A retained segment union is the
+            # exact sorted union of its entry
+            # name hashes (merge unions both
+            # sides); union owed (None) when
+            # any entry names are owed, the
+            # union overflows, or chain proof
+            # failed. Evil-eq names incoherent.
+            try:
+                _un_state = bool(
+                    _valid_pruned_segments(
+                        _segs42, _seq42))
+                for _s42 in _segs42:
+                    if type(_s42) is not dict:
+                        _un_state = False
+                        break
+                    _u42 = _s42.get("name_hashes")
+                    _e42 = _s42.get("entries")
+                    if _u42 is not None and not \
+                            _valid_name_hashes(_u42):
+                        _un_state = False
+                        break
+                    if _u42 is None or \
+                            _e42 is None:
+                        continue
+                    if type(_e42) is not list:
+                        _un_state = False
+                        break
+                    _union42 = set()
+                    for _x42 in _e42:
+                        if type(_x42) is not dict \
+                                or not \
+                                _valid_name_hashes(
+                                    _x42.get(
+                                        "name_hashes")):
+                            _union42 = None
+                            break
+                        _union42 |= set(
+                            _x42["name_hashes"])
+                    if _union42 is None or \
+                            sorted(_union42) != _u42:
+                        _un_state = False
+                        break
+            except Exception:
+                _un_state = False
+        _coh42("segment_name_hashes_union_"
+               "entries_coherence_trust",
+               _un_state)
+        _seen42 = _raw("seen_txids")
+        _names42 = _raw("seen_name_hashes")
+        if not _has(
+                "seq", "seen_txids",
+                "seen_name_hashes") \
+                or not _int(_seq42) \
+                or type(_seen42) is not list \
+                or not all(_sha(_x)
+                           for _x in _seen42) \
+                or type(_names42) is not list:
+            _sn_state = None
+        else:
+            # Seen names parallel seen txids:
+            # each owed (None, legacy) or an
+            # exact sorted-unique name-hash
+            # list; genesis seen is empty.
+            try:
+                _sn_state = bool(
+                    len(_names42) == len(_seen42)
+                    and len(set(_seen42)) ==
+                    len(_seen42)
+                    and all(
+                        _n42 is None
+                        or _valid_name_hashes(_n42)
+                        for _n42 in _names42))
+            except Exception:
+                _sn_state = False
+        _coh42("seen_name_hashes_shape_"
+               "coherence_trust", _sn_state)
+        if not _has("seq", "pruned_segments") \
+                or not _int(_seq42) \
+                or type(_segs42) is not list:
+            _bp_state = None
+        else:
+            # Segment bloom popcount is at
+            # most _BLOOM_K bits per pruned
+            # entry (merged OR keeps the
+            # bound over the summed count)
+            # and at least one bit when a
+            # bloom rides entries.
+            try:
+                _bp_state = bool(
+                    _valid_pruned_segments(
+                        _segs42, _seq42))
+                for _s42 in _segs42:
+                    if type(_s42) is not dict:
+                        _bp_state = False
+                        break
+                    _b42 = _s42.get("txid_bloom")
+                    if _b42 is None:
+                        continue
+                    _c42 = _s42.get("count")
+                    if type(_b42) is not str \
+                            or len(_b42) != \
+                            _BLOOM_BITS // 4 \
+                            or not all(
+                                _ch42 in
+                                "0123456789abcdef"
+                                for _ch42 in _b42) \
+                            or not _int(_c42, 1):
+                        _bp_state = False
+                        break
+                    _pop42 = bin(int(
+                        _b42, 16)).count("1")
+                    if not 1 <= _pop42 <= \
+                            _BLOOM_K * _c42:
+                        _bp_state = False
+                        break
+            except Exception:
+                _bp_state = False
+        _coh42("segment_bloom_popcount_count_"
+               "coherence_trust", _bp_state)
+        _logn42 = _raw(
+            "append_witness_log_entries")
+        _ckn42 = _raw(
+            "append_witness_checkpoint_entries")
+        if not _has(
+                "seq", "append_witness",
+                "append_witness_log_entries",
+                "append_witness_checkpoint_"
+                "entries") \
+                or not _int(_seq42) \
+                or type(_wit42) is not str \
+                or _wit42 not in _APPEND_VALUES \
+                or not (_logn42 is None
+                        or _int(_logn42)) \
+                or not _int(_ckn42):
+            _lg_state = None
+        elif _logn42 is None:
+            # No log read: owed/genesis/
+            # after-seen/blocked only, never
+            # a current/behind/migration
+            # value earned from the log.
+            _lg_state = _wit42 in (
+                "unconfigured_named_owed",
+                "unconfigured_after_seen_named",
+                "configured_genesis_unverified",
+                "configured_migration_unverified",
+                "configured_blocked")
+        else:
+            # Log read beside a configured
+            # witness; current/behind/
+            # migration checkpoint never
+            # exceeds the log it bound
+            # (blocked truncation may).
+            _lg_state = bool(
+                _wit42.startswith("configured_")
+                and (_wit42 in (
+                    "configured_blocked",
+                    "configured_migration_"
+                    "unverified",
+                    "configured_genesis_"
+                    "unverified")
+                    or _ckn42 <= _logn42)
+                and (not _wit42.startswith(
+                    "configured_current")
+                    or (_logn42 >= 1
+                        and _ckn42 >= 1)))
+        _coh42("append_log_entries_witness_"
+               "value_coherence_trust", _lg_state)
+        _att42 = _raw(
+            "ancestor_placement_attestation")
+        _place42 = _raw(
+            "restore_ancestor_placement")
+        _pwk42 = _raw(
+            "ancestor_placement_weakened_at_seq")
+        _pst42 = _raw("ancestor_placement_at_seq")
+        if not _has(
+                "seq",
+                "ancestor_placement_attestation",
+                "restore_ancestor_placement",
+                "ancestor_placement_weakened_"
+                "at_seq",
+                "ancestor_placement_at_seq") \
+                or not _int(_seq42) \
+                or type(_att42) is not str \
+                or _att42 not in (
+                    "operator_attested_labels_not_"
+                    "restore_domain_proof",
+                    "serial_unavailable_attested_"
+                    "only_not_restore_domain_proof",
+                    "none_or_disclosure_only") \
+                or type(_place42) is not str \
+                or _place42 not in (
+                    "earned_separate_mount_domain",
+                    "disclosure_only_same_tree",
+                    "none_weak_scope",
+                    "unverified") \
+                or not (_pwk42 is None
+                        or _int(_pwk42)) \
+                or not (_pst42 is None
+                        or _int(_pst42)):
+            _aw_state = None
+        else:
+            # Attested earned placement never
+            # rides a weakened stamp (weakening
+            # downgrades placement itself);
+            # unattested names nothing here.
+            _aw_state = bool(
+                _att42 == "none_or_disclosure_only"
+                or (_place42 ==
+                    "earned_separate_mount_domain"
+                    and (_pwk42 is None
+                         or (_pst42 is not None
+                             and _pwk42 < _pst42))))
+        _coh42("ancestor_attestation_weakened_"
+               "coherence_trust", _aw_state)
     _finalize41()
+    _finalize42()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
