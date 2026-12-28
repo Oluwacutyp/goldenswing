@@ -255,7 +255,21 @@ that bound on every status/info, never whole-tree.
 Bloom replay proof is probable-only once exact
 entries merge-drop: bloom-only hits refuse by name
 (txid_bloom_probable_replay), never dressed exact
-already-seen; status carries the FP estimate.
+already-seen; status carries the FP estimate. A
+probable journal brick repairs only via
+GS_PUBLISH_JOURNAL_BLOOM_PROBABLE_REPAIR=<HMAC
+repair token bound to dir/txid/seq/head> with a
+journal key, MAC-valid journal/state, no allow_*
+override, and
+all-new/all-old targets (mixed refuses); repair
+records the txid exact, named, never unauthenticated.
+Ancestor placement: restore_ancestor_placement is
+earned only when the agreeing HMAC configured/
+witness anchor sits root-separated AND on a
+different device; same-tree/same-device stays
+disclosure-only. require_ancestor_bound (param or
+GS_PUBLISH_JOURNAL_REQUIRE_ANCESTOR_BOUND=1)
+refuses disclosure-only/unauthenticated placement.
 Witness migration honesty: a pre-marker snapshot
 restore plus witness-file deletion is indistinguishable
 from first witness wiring, so first wiring after
@@ -2309,11 +2323,54 @@ def _ensure_state(directory, derived_key, dir_fd,
     return state
 
 
+def bloom_probable_repair_token(
+        derived_key, dir_id, digest, journal_seq,
+        state_seq, state_head):
+    """Operator repair token: HMAC under journal key
+    over dir/txid/journal-seq/state-seq/head. Bare
+    txid hash never repairs; token for another
+    dir/seq/head refuses. Set env
+    GS_PUBLISH_JOURNAL_BLOOM_PROBABLE_REPAIR to it."""
+    if derived_key is None:
+        return None
+    msg = b"\x00".join((
+        b"bloom-probable-repair-v1",
+        str(dir_id).encode(), digest.encode(),
+        str(journal_seq or 0).encode(),
+        str(state_seq or 0).encode(),
+        str(state_head or "").encode()))
+    return hmac.new(derived_key, msg,
+                    hashlib.sha256).hexdigest()
+
+
+def _bloom_probable_repair_ok(digest, derived_key,
+                              dir_id=None,
+                              journal_seq=None,
+                              state=None):
+    env = os.environ.get(
+        "GS_PUBLISH_JOURNAL_BLOOM_PROBABLE_REPAIR")
+    if env is None:
+        return False
+    if not _SHA_RE.fullmatch(env):
+        raise PublishRefused(
+            "GS_PUBLISH_JOURNAL_BLOOM_PROBABLE_"
+            "REPAIR junk (repair token hex only); "
+            "refusing fail-closed")
+    if derived_key is None or state is None:
+        return False
+    want = bloom_probable_repair_token(
+        derived_key, dir_id or state.get("dir_id"),
+        digest, journal_seq, state.get("seq", 0),
+        state.get("head"))
+    return want is not None and \
+        hmac.compare_digest(env, want)
+
+
 def _record_seen(directory, txid, derived_key, dir_fd,
                  allow_unauthenticated=None,
                  allow_unbound=None, seq=None,
                  allow_rollback=None, anchor_path=None,
-                 names=None):
+                 names=None, _probable_repair=False):
     """Record completion in the seen ledger (bounded)
     and advance the monotonic seq/head + anchor.
     Called BEFORE journal unlink so replay is caught.
@@ -2327,7 +2384,12 @@ def _record_seen(directory, txid, derived_key, dir_fd,
         not state["seen"]
     _seen_detail = _txid_seen_detail(
         state, digest, seq=seq)
-    if _seen_detail == "bloom_probable":
+    _repair = _seen_detail == "bloom_probable" and \
+        _probable_repair and \
+        _bloom_probable_repair_ok(
+            digest, derived_key, journal_seq=seq,
+            state=state)
+    if _seen_detail == "bloom_probable" and not _repair:
         raise PublishRefused(
             "txid_bloom_probable_replay: txid hits "
             "pruned-segment Bloom only (exact entries "
@@ -2339,7 +2401,13 @@ def _record_seen(directory, txid, derived_key, dir_fd,
             "recovery txid is fixed, operator repair "
             "owed (verify artifact bytes against "
             "journal, then retire journal by hand)")
-    already = _seen_detail == "exact"
+    already = _seen_detail == "exact" or (
+        _repair and seq is not None
+        and seq <= state.get("seq", 0))
+    # Genuine pruned probable (seq in segment):
+    # retire without advancing seq/head or appending
+    # seen (prune seq math stays exact); receipt
+    # persistence is named residual.
     if not already:
         if seq is not None and seq <= state.get("seq", 0):
             raise PublishRefused(
@@ -2509,6 +2577,8 @@ def _record_seen(directory, txid, derived_key, dir_fd,
         directory, state, derived_key, dir_fd,
         anchor_path)
     return pruned, state.get("anchor_mode", "") \
+        + ("+bloom_probable_repair_operator"
+           if _repair else "") \
         + ("+genesis_unverified_first_completion"
            if genesis_first and not already else "") \
         + "->" + written, state.get("seq", 0), \
@@ -2823,13 +2893,28 @@ def _load_journal(directory: Path, key=None,
             f"{state.get('seq', 0)} + 1 (intermediate "
             "completions missing/rolled back); journal "
             "kept, refusing before any swap")
+    _repair_env = os.environ.get(
+        "GS_PUBLISH_JOURNAL_BLOOM_PROBABLE_REPAIR")
+    if _repair_env is not None and not _skip_auth \
+            and not _SHA_RE.fullmatch(_repair_env):
+        raise PublishRefused(
+            "GS_PUBLISH_JOURNAL_BLOOM_PROBABLE_"
+            "REPAIR junk (repair token hex only); "
+            "refusing fail-closed")
     _detail = _txid_seen_detail(
         state, _txid_hash(txid),
         seq=doc.get("seq") if seq_schema else None) \
         if state is not None else "none"
+    _probable_repair = _detail == "bloom_probable" \
+        and not _skip_auth and \
+        _bloom_probable_repair_ok(
+            _txid_hash(txid), available,
+            journal_seq=doc.get("seq")
+            if seq_schema else None, state=state)
     if _detail == "bloom_probable" and not (
             seq_schema and doc["seq"] ==
-            state.get("seq", 0) + 1):
+            state.get("seq", 0) + 1) and \
+            not _probable_repair:
         # All schemas, before any swap: legacy journal
         # probable replay must not roll forward then
         # refuse in cleanup. Seq==state+1 crash-before-
@@ -2979,6 +3064,25 @@ def _load_journal(directory: Path, key=None,
     else:
         doc["journal_age_s"] = None
         doc["freshness_mode"] = "unfresh-legacy"
+    if _probable_repair:
+        # Repair earns only on MAC-valid journal;
+        # unauthenticated/downgrade modes refuse.
+        if mode != "hmac-sha256" or \
+                doc.get("_state_auth") != \
+                "hmac-sha256" or allow_stale or \
+                allow_rollback or \
+                allow_unauthenticated or \
+                allow_unbound or "override" in \
+                str(doc.get("_anchor_mode") or ""):
+            raise PublishRefused(
+                "txid_bloom_probable_replay: repair "
+                "env set but journal not MAC-valid "
+                f"(auth={mode}); journal kept, "
+                "refusing -- repair never "
+                "unauthenticated")
+        doc["_bloom_probable_repair"] = True
+        doc["_seen"] = True
+        mode = mode + "+bloom_probable_repair_operator"
     doc["auth_mode"] = mode
     return doc
 
@@ -3076,6 +3180,7 @@ _ALARM_TOKENS = (
     "default_sibling_parent_restore_unprotected",
     "configured_sibling_parent_restore_unprotected",
     "segment_replay_proof_missing",
+    "bloom_probable_repair_operator",
 )
 
 
@@ -3250,8 +3355,94 @@ def _restore_scope_bound(scope):
     return "none_parent_restore_unprotected"
 
 
+def _ancestor_placement(directory, scope,
+                        anchor_path=None, state=None,
+                        anchors=None):
+    """earned_* | disclosure_only_same_tree |
+    none_weak_scope | unverified. Earned only for
+    clean scope whose configured/witness anchor file
+    exists root-separated from the publish tree
+    (common ancestor is /) or on a different device
+    than the publish dir and outside its parent.
+    Same-tree clean scope is disclosure-only: an
+    ancestor restore takes anchor+witness with it.
+    Placement is a local read, not authenticity;
+    earning under require_ancestor_bound also needs
+    HMAC state (checked in seq check)."""
+    if scope not in ("operator_configured_external",
+                     "witness_external",
+                     "witness_external_post_migration",
+                     "operator_configured_external_"
+                     "post_migration"):
+        if scope == "unverified_genesis_or_migration":
+            return "unverified"
+        return "none_weak_scope"
+    if directory is None:
+        return "disclosure_only_same_tree"
+    try:
+        pub = Path(os.path.realpath(str(directory)))
+        pub_dev = os.stat(pub).st_dev
+    except OSError:
+        return "disclosure_only_same_tree"
+    candidates = []  # (where, path)
+    try:
+        ext, src = _resolve_external_anchor(
+            anchor_path, directory)
+    except PublishRefused:
+        ext, src = None, ""
+    if ext is not None and src.startswith(
+            "external_configured"):
+        candidates.append(("external", Path(ext)))
+    try:
+        wpath, _ws = _witness_path(
+            directory, (state or {}).get("dir_id"))
+    except PublishRefused:
+        wpath = None
+    if wpath is not None:
+        candidates.append(("witness", Path(wpath)))
+    _agree = {}
+    for _w, _a in anchors or []:
+        if type(_a) is dict and state is not None \
+                and _a.get("dir_id") == \
+                state.get("dir_id") and type(
+                    _a.get("seq")) is int and \
+                _a["seq"] <= state.get("seq", 0) and \
+                (_a["seq"] < state.get("seq", 0)
+                 or _a.get("head") ==
+                 state.get("head")) and \
+                _a.get("anchor_auth") == "hmac-sha256":
+            _agree[_w] = _a
+    for where, cand in candidates:
+        # Only the scope-earning, authenticated,
+        # agreeing anchor can earn placement; a junk
+        # or stale file elsewhere earns nothing.
+        if where not in _agree:
+            continue
+        try:
+            if cand.is_symlink() or \
+                    not _regular(cand):
+                continue
+            real = Path(os.path.realpath(str(cand)))
+            if real == pub or pub in real.parents:
+                continue
+            dev = os.stat(real).st_dev
+        except OSError:
+            continue
+        common = os.path.commonpath(
+            [str(pub), str(real)])
+        # Earned only root-separated AND different
+        # device: same-device root separation and
+        # grandparent-mounted anchors stay
+        # disclosure-only (coordinated snapshot /
+        # bind-mount restore unproven, named).
+        if common == os.sep and dev != pub_dev:
+            return "earned_different_device"
+    return "disclosure_only_same_tree"
+
+
 def _status_doc(mode, alarms, blocked, st,
-                seq_default=None, scope=None):
+                seq_default=None, scope=None,
+                placement=None):
     seen = (st or {}).get("seen", [])
     doc = {"anchor_mode": mode, "alarms": alarms,
            "blocked": blocked,
@@ -3272,6 +3463,8 @@ def _status_doc(mode, alarms, blocked, st,
                    "witness_migration_at_seq")) is int
                else None),
            "restore_scope": scope or _restore_scope(mode),
+           "restore_ancestor_placement":
+               placement or "unverified",
            "pruned_bloom_fp_estimate":
                _bloom_fp_estimate(st)}
     doc["restore_scope_bound"] = \
@@ -3283,6 +3476,7 @@ def _status_doc(mode, alarms, blocked, st,
             "seen_name_hashes", "pruned_segments",
             "witness_migration_at_seq",
             "restore_scope", "restore_scope_bound",
+            "restore_ancestor_placement",
             "pruned_bloom_fp_estimate")},
         sort_keys=True, separators=(",", ":"),
         allow_nan=False).encode("utf-8"))
@@ -3375,9 +3569,12 @@ def anchor_status(directory, key=None,
             # takes it, same weakness as default.
             _scope = ("configured_sibling_parent_"
                       "restore_unprotected")
-    return _status_doc(mode, anchor_alarms(mode),
-                       None, st, seq_default=0,
-                       scope=_scope)
+    return _status_doc(
+        mode, anchor_alarms(mode), None, st,
+        seq_default=0, scope=_scope,
+        placement=_ancestor_placement(
+            directory, _scope, anchor_path, st,
+            anchors=anchors))
 
 
 def anchor_status_at(held, directory, **kw):
@@ -3759,6 +3956,7 @@ def anchor_record_seq_check(pre, post, status,
                             require_current=None,
                             max_seq_lag=None,
                             require_external_anchor=None,
+                            require_ancestor_bound=None,
                             _stale_source=None):
     """Seq/head replay check for a sealed pre/post pair
     against current anchor_status. Returns (alarms,
@@ -3825,6 +4023,17 @@ def anchor_record_seq_check(pre, post, status,
                 status.get("pruned_bloom_fp_estimate")
                 if type(status) is dict else None),
             "require_external_anchor": None,
+            "require_ancestor_bound": None,
+            "restore_ancestor_placement": (
+                status.get(
+                    "restore_ancestor_placement")
+                if type(status) is dict
+                and status.get(
+                    "restore_ancestor_placement") in (
+                    "earned_different_device",
+                    "disclosure_only_same_tree",
+                    "none_weak_scope", "unverified")
+                else "unverified"),
             "witness_migration_at_seq": (
                 status.get("witness_migration_at_seq")
                 if type(status) is dict and type(
@@ -3881,6 +4090,55 @@ def anchor_record_seq_check(pre, post, status,
             "dir+parent, ancestor restore "
             "unprotected); "
             "refusing"), info
+    _anc_env = os.environ.get(
+        "GS_PUBLISH_JOURNAL_REQUIRE_ANCESTOR_BOUND")
+    if require_ancestor_bound is not None and \
+            type(require_ancestor_bound) is not bool:
+        return alarms, (
+            "require_ancestor_bound junk (exact "
+            "bool/None only); refusing"), info
+    if require_ancestor_bound is None:
+        if _anc_env is None or _anc_env == "0":
+            _require_anc = False
+        elif _anc_env == "1":
+            _require_anc = True
+        else:
+            return alarms, (
+                "GS_PUBLISH_JOURNAL_REQUIRE_ANCESTOR_"
+                "BOUND junk (0/1 only); refusing "
+                "fail-closed"), info
+    else:
+        _require_anc = require_ancestor_bound
+    info["require_ancestor_bound"] = _require_anc
+    if _require_anc:
+        if info["restore_ancestor_placement"] != \
+                "earned_different_device":
+            return alarms, (
+                "anchor ancestor placement "
+                f"{info['restore_ancestor_placement']} "
+                "under require_ancestor_bound "
+                "(disclosure-only bound: ancestor "
+                "restore takes anchor/witness with "
+                "it; root-separated or different-"
+                "device clean anchor owed); "
+                "refusing"), info
+        if not (keyed and authenticated) or \
+                info["state_auth"] != "hmac-sha256":
+            return alarms, (
+                "anchor ancestor placement earned "
+                "but state unauthenticated under "
+                "require_ancestor_bound (placement "
+                "never dressed without HMAC state); "
+                "refusing"), info
+        if info["restore_scope"] not in (
+                "operator_configured_external",
+                "witness_external") and not _post_mig_ok:
+            return alarms, (
+                "anchor ancestor placement earned "
+                "but restore scope "
+                f"{info['restore_scope']} not clean "
+                "under require_ancestor_bound; "
+                "refusing"), info
     _armed = bool(_require) or _max_lag is not None
     if authenticated and not keyed:
         return alarms, (
@@ -4771,12 +5029,14 @@ def reader_status_recheck(held, status, directory):
             "anchor_mode",
             "blocked", "state_auth", "restore_scope",
             "restore_scope_bound",
+            "restore_ancestor_placement",
             "pruned_bloom_fp_estimate",
             "status_generation")
     if any(again.get(k) != status.get(k)
            for k in keys
            if k in status or k not in (
                "restore_scope_bound",
+               "restore_ancestor_placement",
                "pruned_bloom_fp_estimate",
                "status_generation")):
         return ("anchor status changed during read "
@@ -4857,14 +5117,20 @@ def reader_identity_strength(held):
     return "btime"
 
 
-def reader_final_recheck(held):
+def reader_final_recheck(held, status=None,
+                         directory=None):
     """Last-moment sandwich narrowing: re-stat every
     pinned identity + directory name immediately
     before the caller uses validated bytes. Swap
     after THIS returns is the irreducible caller
     window (named); swap between verify and use
     refuses here instead of validating a vanished
-    mix. Returns refusal string or None."""
+    mix. With status+directory, anchor status
+    generation is rechecked between identity passes
+    and identity re-stated after it, so status drift
+    during the sandwich refuses here too; post-final
+    and same-inode same-tick remain named.
+    Returns refusal string or None."""
     drift = reader_lock_recheck(held)
     if drift:
         return drift
@@ -4922,6 +5188,30 @@ def reader_final_recheck(held):
                     "identity drift on second pass "
                     "(swap during final recheck); "
                     "refusing")
+    if (status is None) != (directory is None):
+        return ("reader final recheck status/"
+                "directory pair junk; refusing")
+    if status is not None:
+        _sdrift = reader_status_recheck(
+            held, status, directory)
+        if _sdrift is not None:
+            return ("reader final recheck status "
+                    f"drift: {_sdrift}")
+        # Third identity pass after status recheck:
+        # swap landing during status read drifts here.
+        for name, identity in _ids.items():
+            try:
+                _now = _stat_at(held._dir_fd, name)
+            except OSError as exc:
+                return (f"reader final recheck "
+                        f"{name} vanished on third "
+                        f"pass: {exc}; refusing")
+            if _identity_of(_now, held._dir_fd,
+                            name) != identity:
+                return (f"reader final recheck "
+                        f"{name} identity drift on "
+                        "third pass (swap during "
+                        "status recheck); refusing")
     return reader_lock_recheck(held)
 
 
@@ -5030,7 +5320,8 @@ def _cleanup(directory: Path, doc: dict,
              derived_key=None, dir_fd=None,
              allow_unauthenticated=None,
              allow_unbound=None, allow_rollback=None,
-             anchor_path=None, _mode_note=None):
+             anchor_path=None, _mode_note=None,
+             _probable_repair=False):
     # Seen-ledger first: a crash after this point leaves
     # journal+seen with all targets new, which recovery
     # rolls forward as a no-op; a journal copied back
@@ -5046,7 +5337,8 @@ def _cleanup(directory: Path, doc: dict,
                 allow_unbound, seq=doc.get("seq"),
                 allow_rollback=allow_rollback,
                 anchor_path=anchor_path,
-                names=[e["name"] for e in doc["files"]])
+                names=[e["name"] for e in doc["files"]],
+                _probable_repair=_probable_repair)
             # Preserve pre-completion naming that the
             # ensure-state heal would otherwise erase
             # (migration/heal/genesis modes).
@@ -5322,6 +5614,15 @@ def _recover_locked(directory: Path, key=None,
         else:
             states.append("missing")
 
+    if doc.get("_bloom_probable_repair") and not (
+            all(st == "new" for st in states)
+            or all(st == "old" for st in states)):
+        raise PublishRefused(
+            "txid_bloom_probable_replay: repair "
+            "refused on mixed target states "
+            "(probable replay indistinguishable); "
+            "journal kept, operator verify targets "
+            "by hand")
     commit_new = states[-1] == "new" and \
         entries[-1]["old_sha256"] != \
         entries[-1]["new_sha256"]
@@ -5336,7 +5637,9 @@ def _recover_locked(directory: Path, key=None,
                 directory, doc, derived, dir_fd,
                 allow_unauthenticated, allow_unbound,
                 allow_rollback, anchor_path,
-                _mode_note=doc.get("_anchor_mode"))
+                _mode_note=doc.get("_anchor_mode"),
+                _probable_repair=bool(doc.get(
+                    "_bloom_probable_repair")))
             return {"action": "rolled_forward",
                     "files": [e["name"] for e in entries],
                     "auth_mode": doc["auth_mode"],
@@ -5354,7 +5657,9 @@ def _recover_locked(directory: Path, key=None,
                 directory, doc, derived, dir_fd,
                 allow_unauthenticated, allow_unbound,
                 allow_rollback, anchor_path,
-                _mode_note=doc.get("_anchor_mode"))
+                _mode_note=doc.get("_anchor_mode"),
+                _probable_repair=bool(doc.get(
+                    "_bloom_probable_repair")))
             return {"action": "rolled_back",
                     "files": [e["name"] for e in entries],
                     "auth_mode": doc["auth_mode"],

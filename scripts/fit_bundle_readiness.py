@@ -232,7 +232,8 @@ def readiness(*, export=None, manifest=None, identity=None,
             _gate_mod.validate_gate_basis_sidecar(
                 Path(gate_verdict), anchor_info=_ainfo,
                 require_current=True,
-                require_external_anchor=True)
+                require_external_anchor=True,
+                require_ancestor_bound=True)
             import hashlib as _hl
             if _ainfo.get("verdict_sha256") != \
                     _hl.sha256(
@@ -279,6 +280,16 @@ def readiness(*, export=None, manifest=None, identity=None,
                         "dir_and_parent_only_post_"
                         "migration_ancestor_restore_"
                         "unprotected") or \
+                    _ainfo.get(
+                        "restore_ancestor_placement") \
+                    != "earned_different_device" or \
+                    _ainfo.get("sandwich_final_window") \
+                    != ("named_post_final_swap_same_" \
+                        "inode_same_tick_status_" \
+                        "checked_before_third_identity_" \
+                        "pass_post_lock_window") or \
+                    _ainfo.get("identity_strength") \
+                    != "btime" or \
                     any(t in _mode for t in (
                         "optout", "genesis",
                         "migration_unverified",
@@ -290,6 +301,7 @@ def readiness(*, export=None, manifest=None, identity=None,
                     f"mode={_mode!r} restore_scope="
                     f"{_ainfo.get('restore_scope')} "
                     f"bound={_ainfo.get('restore_scope_bound')} "
+                    f"placement={_ainfo.get('restore_ancestor_placement')} "
                     f"stream_lag="
                     f"{_ainfo.get('stream_seq_lag')} "
                     "reader_lock="

@@ -181,7 +181,8 @@ def publish_context_maps(out_path, all_maps) -> dict:
             out_path, anchor_info=_reread_info,
             require_current=False,
             max_seq_lag=False,
-            require_external_anchor=False)
+            require_external_anchor=False,
+            require_ancestor_bound=False)
     except (ValueError, OSError) as exc:
         # Restore the prior map: a failed re-read must
         # not leave the bad publish in place.
@@ -570,7 +571,8 @@ def _validate_context_maps(all_maps) -> None:
 def load_context_maps(path, anchor_info=None,
                       require_current=None,
                       max_seq_lag=None,
-                      require_external_anchor=None) -> dict:
+                      require_external_anchor=None,
+                               require_ancestor_bound=None) -> dict:
     with _journal.reader_lock(
             path.parent if isinstance(path, (str, Path))
             else '.') as _held:
@@ -844,6 +846,8 @@ def load_context_maps(path, anchor_info=None,
                 max_seq_lag=_pol[1],
                 require_external_anchor=
                 require_external_anchor,
+                require_ancestor_bound=
+                require_ancestor_bound,
                 _stale_source=_pol[3])
         _journal.surface_auth_alarms(
             _seq_alarms, where="context-trace-seq")
@@ -880,15 +884,24 @@ def load_context_maps(path, anchor_info=None,
                     (_trace_path.name, _trace_bytes)])
         if _sand is not None:
             raise ValueError(f"context map {_sand}")
-        _final = _journal.reader_final_recheck(_held)
+        _final = _journal.reader_final_recheck(
+            _held, _status, path.parent) \
+            if _status is not None else \
+            _journal.reader_final_recheck(_held)
         if _final is not None:
             raise ValueError(f"context map {_final}")
+        _lock_alarms = list(
+            getattr(_held, "alarms", []) or [])
         if type(anchor_info) is dict:
             anchor_info["identity_strength"] = \
                 _journal.reader_identity_strength(
                     _held)
             anchor_info["sandwich_final_window"] = \
                 ("named_post_final_swap_same_inode_"
+                 "same_tick_status_checked_before_"
+                 "third_identity_pass_post_lock_window"
+                 if _status is not None else
+                 "named_post_final_swap_same_inode_"
                  "same_tick_status_not_rechecked_"
                  "post_lock_window")
         if type(anchor_info) is dict:

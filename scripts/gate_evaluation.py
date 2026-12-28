@@ -805,7 +805,8 @@ def validate_gate_basis_sidecar(out: Path,
                                anchor_info=None,
                                require_current=None,
                                max_seq_lag=None,
-                               require_external_anchor=None) -> dict:
+                               require_external_anchor=None,
+                               require_ancestor_bound=None) -> dict:
     with _journal.reader_lock(out.parent) as _held:
         if not _held:
             raise ValueError(
@@ -1063,6 +1064,8 @@ def validate_gate_basis_sidecar(out: Path,
                 max_seq_lag=_pol[1],
                 require_external_anchor=
                 require_external_anchor,
+                require_ancestor_bound=
+                require_ancestor_bound,
                 _stale_source=_pol[3])
         _journal.surface_auth_alarms(
             _seq_alarms, where="gate-sidecar-seq")
@@ -1103,15 +1106,24 @@ def validate_gate_basis_sidecar(out: Path,
         if _sand is not None:
             raise ValueError(
                 f"gate verdict/basis {_sand}")
-        _final = _journal.reader_final_recheck(_held)
+        _final = _journal.reader_final_recheck(
+            _held, _status, out.parent) \
+            if _status is not None else \
+            _journal.reader_final_recheck(_held)
         if _final is not None:
             raise ValueError(f"gate verdict/basis {_final}")
+        _lock_alarms = list(
+            getattr(_held, "alarms", []) or [])
         if type(anchor_info) is dict:
             anchor_info["identity_strength"] = \
                 _journal.reader_identity_strength(
                     _held)
             anchor_info["sandwich_final_window"] = \
                 ("named_post_final_swap_same_inode_"
+                 "same_tick_status_checked_before_"
+                 "third_identity_pass_post_lock_window"
+                 if _status is not None else
+                 "named_post_final_swap_same_inode_"
                  "same_tick_status_not_rechecked_"
                  "post_lock_window")
         if type(anchor_info) is dict:
@@ -1448,7 +1460,8 @@ def main(argv: list[str] | None = None) -> int:
             args.out, anchor_info=_ainfo,
             require_current=False,
             max_seq_lag=False,
-            require_external_anchor=False)
+            require_external_anchor=False,
+            require_ancestor_bound=False)
         if _ainfo.get("anchor_seq_alarms") or \
                 _ainfo.get("anchor_auth_alarms"):
             print("anchor validation alarms: "
