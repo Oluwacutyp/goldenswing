@@ -410,6 +410,14 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
+Witness17: status_generation is HMAC-keyed
+when a journal key is present
+(status_generation_auth=hmac-sha256; sha
+recompute forgery / unkeyed downgrade never
+verify, refuse under armed/require gates, and
+name *_generation_unverified alarm-only);
+unkeyed status stays consistency-only, named;
+junk-key blocked docs never verify.
 Witness16: armed stale policy (require_current/
 max_seq_lag, param or env) gates status_generation
 like require_external/ancestor/append: fabricated/
@@ -7776,10 +7784,25 @@ def _ancestor_placement_detail(directory, scope,
         "none_or_disclosure_only"
 
 
+def _gen_key_or_none(key=None):
+    try:
+        return _journal_key(key)[0]
+    except Exception:
+        return None
+
+
+def _gen_key_state(key=None):
+    try:
+        return _journal_key(key)[0], False
+    except Exception:
+        return None, True
+
+
 def _status_doc(mode, alarms, blocked, st,
                 seq_default=None, scope=None,
                 placement=None, attestation=None,
-                append_witness=None):
+                append_witness=None, gen_key=None,
+                gen_junk=False):
     seen = (st or {}).get("seen", [])
     doc = {"anchor_mode": mode, "alarms": alarms,
            "blocked": blocked,
@@ -8048,14 +8071,25 @@ def _status_doc(mode, alarms, blocked, st,
                    "bloom_repair_receipts") or []),
            "pruned_bloom_fp_estimate":
                _bloom_fp_estimate(st),
+           "status_generation_auth": (
+               "hmac-sha256" if gen_key
+               else "junk_key_refused_generation_"
+               "never_verifies" if gen_junk
+               else "unkeyed_consistency_named_"
+               "not_authenticity"),
            "status_generation_window": (
-               "field_binding_consistency_"
+               "hmac_key_holder_authenticity_"
+               "unkeyed_recompute_forgery_named"
+               if gen_key else
+               "junk_key_blocked_generation_"
+               "named_never_verifies" if gen_junk
+               else "field_binding_consistency_"
                "recompute_forgery_named_not_"
                "authenticity")}
     doc["restore_scope_bound"] = \
         _restore_scope_bound(doc["restore_scope"])
     doc["status_generation"] = \
-        _status_generation_value(doc)
+        _status_generation_value(doc, gen_key)
     return doc
 
 
@@ -8075,6 +8109,7 @@ def anchor_status(directory, key=None,
     status (ABA); the external anchor remains
     path-based and dir_id-bound. Creates nothing."""
     _st = None
+    _gen_key, _gen_junk = _gen_key_state(key)
     try:
         directory = _check_dir(directory)
         if _dir_fd is not None:
@@ -8111,7 +8146,8 @@ def anchor_status(directory, key=None,
                 _append_witness_value(
                     directory, _st,
                     _journal_key(key)[0])[0]
-                if _st is not None else None)
+                if _st is not None else None,
+                gen_key=_gen_key, gen_junk=_gen_junk)
         derived = _journal_key(key)[0]
         st = _load_state(directory, derived, _dir_fd,
                          allow_unauthenticated,
@@ -8142,11 +8178,13 @@ def anchor_status(directory, key=None,
                 _av = "configured_blocked"
         return _status_doc(
             None, ["anchor_refused"], str(exc), _st,
-            append_witness=_av)
+            append_witness=_av,
+            gen_key=_gen_key, gen_junk=_gen_junk)
     except OSError as exc:
         return _status_doc(
             None, ["anchor_unreadable"],
-            f"anchor status unreadable: {exc}", None)
+            f"anchor status unreadable: {exc}", None,
+            gen_key=_gen_key, gen_junk=_gen_junk)
     # Epoch/chain status must match publish: readers
     # never earn on a state publish would refuse.
     _epoch_blocked = None
@@ -8341,7 +8379,8 @@ def anchor_status(directory, key=None,
             scope=_restore_scope(mode),
             placement=_placement_detail[0],
             attestation=_placement_detail[1],
-            append_witness=_append_val)
+            append_witness=_append_val,
+            gen_key=_gen_key, gen_junk=_gen_junk)
     _scope = _restore_scope(mode)
     if _scope in ("operator_configured_external",
                   "operator_configured_external_"
@@ -8366,7 +8405,8 @@ def anchor_status(directory, key=None,
         seq_default=0, scope=_scope,
         placement=_placement_detail[0],
         attestation=_placement_detail[1],
-        append_witness=_append_val)
+        append_witness=_append_val,
+        gen_key=_gen_key, gen_junk=_gen_junk)
 
 
 def anchor_status_at(held, directory, **kw):
@@ -8378,7 +8418,9 @@ def anchor_status_at(held, directory, **kw):
         return _status_doc(
             None, ["reader_lock_missing"],
             "anchor status without held reader lock; "
-            "refusing path read", None)
+            "refusing path read", None,
+            gen_key=_gen_key_state(kw.get("key"))[0],
+            gen_junk=_gen_key_state(kw.get("key"))[1])
     return anchor_status(directory, _dir_fd=held._dir_fd,
                          **kw)
 
@@ -8777,28 +8819,48 @@ _STATUS_GENERATION_KEYS = (
     "post_final_window",
     "coordinated_snapshot_replay",
     "pruned_bloom_fp_estimate",
+    "status_generation_auth",
     "status_generation_window")
 
 
-def _status_generation_value(status):
-    """Unkeyed consistency digest over the exact
-    generation key set (recompute forgery named,
-    not authenticity)."""
-    return _sha(json.dumps(
+_GEN_DOMAIN = b"gs-status-generation-v1\0"
+_GEN_WINDOW_KEYED = (
+    "hmac_key_holder_authenticity_"
+    "unkeyed_recompute_forgery_named")
+_GEN_WINDOW_UNKEYED = (
+    "field_binding_consistency_"
+    "recompute_forgery_named_not_authenticity")
+_GEN_AUTH_UNKEYED = (
+    "unkeyed_consistency_named_not_authenticity")
+
+
+def _status_generation_value(status, gen_key=None):
+    """Generation over the exact key set: HMAC
+    under the derived journal key when keyed
+    (key-holder authenticity; sha recompute
+    forgery refuses), else unkeyed consistency
+    digest (recompute forgery named)."""
+    canon = json.dumps(
         {k: status[k]
          for k in _STATUS_GENERATION_KEYS},
         sort_keys=True, separators=(",", ":"),
-        allow_nan=False).encode("utf-8"))
+        allow_nan=False).encode("utf-8")
+    if gen_key:
+        return hmac.new(gen_key, _GEN_DOMAIN + canon,
+                        hashlib.sha256).hexdigest()
+    return _sha(canon)
 
 
-def _status_generation_ok(status):
-    """True iff status_generation recomputes over
-    the exact generation key set. A fabricated
-    status with edited fields but a stale/absent
-    generation fails; recomputing the sha is
-    possible for a forger, so this binds fields
-    together (consistency), it is not authenticity
-    -- named, not dressed proof."""
+def _status_generation_ok(status, key=None):
+    """True iff status_generation verifies over
+    the exact generation key set. Keyed status
+    (auth=hmac-sha256) verifies only under the
+    journal key (explicit or env): sha recompute
+    forgery refuses. Unkeyed status verifies by
+    sha consistency only when the checker holds
+    no key; with a key present unkeyed is a
+    downgrade and refuses. Junk key env refuses
+    fail-closed."""
     if type(status) is not dict:
         return False
     gen = status.get("status_generation")
@@ -8818,13 +8880,33 @@ def _status_generation_ok(status):
                 type(a) is not str or len(a) > 512
                 for a in _alarms):
         return False
-    if status.get("status_generation_window") != (
-            "field_binding_consistency_"
-            "recompute_forgery_named_not_"
-            "authenticity"):
+    _auth = status.get("status_generation_auth")
+    _window = status.get("status_generation_window")
+    if (_auth, _window) not in (
+            ("hmac-sha256", _GEN_WINDOW_KEYED),
+            (_GEN_AUTH_UNKEYED, _GEN_WINDOW_UNKEYED)):
+        # Junk-key pair (and every mismatch) never
+        # verifies, under any checker.
+        return False
+    if type(status.get("seen_txids")) is not list \
+            or type(status.get(
+                "seen_name_hashes")) is not list \
+            or type(status.get(
+                "pruned_segments")) is not list:
         return False
     try:
-        calc = _status_generation_value(status)
+        _checker = _journal_key(key)[0]
+    except Exception:
+        return False
+    if _auth == "hmac-sha256" and not _checker:
+        return False
+    if _auth != "hmac-sha256" and _checker:
+        # Downgrade: keyed checker never accepts
+        # unkeyed consistency as generation proof.
+        return False
+    try:
+        calc = _status_generation_value(
+            status, _checker)
     except (TypeError, ValueError,
             RecursionError):
         # Deeply nested junk refuses, never crashes
@@ -8840,7 +8922,8 @@ def anchor_record_seq_check(pre, post, status,
                             max_seq_lag=None,
                             require_external_anchor=None,
                             require_ancestor_bound=None,
-                            _stale_source=None):
+                            _stale_source=None,
+                            key=None):
     """Seq/head replay check for a sealed pre/post pair
     against current anchor_status. Returns (alarms,
     refusal|None, info). A byte-identical old artifact
@@ -8868,7 +8951,10 @@ def anchor_record_seq_check(pre, post, status,
     remains indistinguishable and is named residual,
     not closed here."""
     alarms = []
-    suffix = "" if authenticated else "_unauthenticated"
+    _gen_ok = _status_generation_ok(status, key)
+    suffix = ("" if authenticated
+              else "_unauthenticated") + (
+        "" if _gen_ok else "_generation_unverified")
     _require, _max_lag, _policy, _psource, _pref = \
         _stale_policy(require_current, max_seq_lag)
     info = {"anchor_seq_status": "legacy_missing",
@@ -9156,8 +9242,27 @@ def anchor_record_seq_check(pre, post, status,
                     "anchored_or_unconfigured_"
                     "no_migration_window")
                 else None),
-            "status_generation_verified": (
-                _status_generation_ok(status)),
+            "status_generation_verified": _gen_ok,
+            "status_generation_auth": (
+                status.get("status_generation_auth")
+                if type(status) is dict and (
+                    status.get(
+                        "status_generation_auth"),
+                    status.get(
+                        "status_generation_window")) in (
+                    ("hmac-sha256",
+                     "hmac_key_holder_authenticity_"
+                     "unkeyed_recompute_forgery_named"),
+                    ("unkeyed_consistency_named_"
+                     "not_authenticity",
+                     "field_binding_consistency_"
+                     "recompute_forgery_named_not_"
+                     "authenticity"),
+                    ("junk_key_refused_generation_"
+                     "never_verifies",
+                     "junk_key_blocked_generation_"
+                     "named_never_verifies"))
+                else None),
             "status_generation_gate": (
                 "junk_policy_refuses_generation_"
                 "not_earned"
@@ -9191,11 +9296,23 @@ def anchor_record_seq_check(pre, post, status,
             "status_generation_window": (
                 status.get(
                     "status_generation_window")
-                if type(status) is dict and status.get(
-                    "status_generation_window") == (
-                    "field_binding_consistency_"
-                    "recompute_forgery_named_not_"
-                    "authenticity")
+                if type(status) is dict and (
+                    status.get(
+                        "status_generation_auth"),
+                    status.get(
+                        "status_generation_window")) in (
+                    ("hmac-sha256",
+                     "hmac_key_holder_authenticity_"
+                     "unkeyed_recompute_forgery_named"),
+                    ("unkeyed_consistency_named_"
+                     "not_authenticity",
+                     "field_binding_consistency_"
+                     "recompute_forgery_named_not_"
+                     "authenticity"),
+                    ("junk_key_refused_generation_"
+                     "never_verifies",
+                     "junk_key_blocked_generation_"
+                     "named_never_verifies"))
                 else None),
             "identical_copy_window": (
                 "same_inode_same_tick_identical_"
@@ -10643,7 +10760,8 @@ def reader_lock(directory):
                 pass
 
 
-def reader_status_recheck(held, status, directory):
+def reader_status_recheck(held, status, directory,
+                          key=None):
     """Refusal if pinned re-read anchor_status differs
     from the status the seq check trusted (generation
     covers seq/head/seen/name-hashes/mode/blocked/
@@ -10654,42 +10772,18 @@ def reader_status_recheck(held, status, directory):
     reads changes generation and refuses."""
     if type(status) is not dict:
         return "anchor status junk; refusing"
+    if not _status_generation_ok(status, key):
+        return ("anchor status generation unverified "
+                "(mutated/fabricated status, alarms/"
+                "auth/window included, never earns "
+                "recheck); refusing")
     again = anchor_status_at(
         held, directory, allow_rollback=False,
-        allow_unbound=False)
-    keys = ("seq", "head", "seen_txids",
-            "seen_name_hashes", "pruned_segments",
-            "witness_migration_at_seq",
-            "anchor_mode",
-            "blocked", "state_auth", "restore_scope",
-            "restore_scope_bound",
-            "restore_ancestor_placement",
-            "ancestor_placement_attestation",
-            "ancestor_placement_at_seq",
-            "ancestor_placement_weakened_at_seq",
-            "repair_count", "bloom_repair_receipts",
-            "repair_epoch", "repair_chain",
-            "repair_head", "repair_epoch_anchor",
-            "repair_chain_digest",
-            "repair_keys_hash",
-            "repair_capacity_remaining",
-            "pre7_pruned_tombstone_keys",
-            "append_witness",
-            "append_witness_migration_at_seq",
-            "append_witness_checkpoint_entries",
-            "append_witness_domain",
-            "append_witness_domain_at_seq",
-            "identical_copy_window",
-            "post_final_window",
-            "coordinated_snapshot_replay",
-            "pruned_bloom_fp_estimate",
-            "status_generation")
+        allow_unbound=False, key=key)
+    keys = _STATUS_GENERATION_KEYS + \
+        ("status_generation",)
     if any(again.get(k) != status.get(k)
-           for k in keys
-           if k in status or k not in (
-               "restore_scope_bound",
-               "restore_ancestor_placement",
-               "pruned_bloom_fp_estimate")):
+           for k in keys):
         return ("anchor status changed during read "
                 "(pinned generation drift: raw writer "
                 "or concurrent publish); refusing")
@@ -10779,7 +10873,7 @@ def reader_identity_strength(held):
 
 
 def reader_final_recheck(held, status=None,
-                         directory=None):
+                         directory=None, key=None):
     """Last-moment sandwich narrowing: re-stat every
     pinned identity + directory name immediately
     before the caller uses validated bytes. Swap
@@ -10852,7 +10946,7 @@ def reader_final_recheck(held, status=None,
                 "directory pair junk; refusing")
     if status is not None:
         _sdrift = reader_status_recheck(
-            held, status, directory)
+            held, status, directory, key=key)
         if _sdrift is not None:
             return ("reader final recheck status "
                     f"drift: {_sdrift}")

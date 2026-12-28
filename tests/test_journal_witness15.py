@@ -17,9 +17,8 @@ import publish_journal as journal  # noqa: E402
 KEY = b"k" * 40
 APPEND_ENV = "GS_PUBLISH_JOURNAL_APPEND_WITNESS_PATH"
 RECEIPT_ENV = "GS_PUBLISH_JOURNAL_APPEND_RECEIPT_PATH"
-WINDOW = ("field_binding_consistency_"
-          "recompute_forgery_named_not_"
-          "authenticity")
+WINDOW = ("hmac_key_holder_authenticity_"
+          "unkeyed_recompute_forgery_named")
 
 
 @pytest.fixture(autouse=True)
@@ -136,9 +135,10 @@ def test_armed_stale_gates_generation(
 
 def test_recompute_forgery_named_not_proof(
         tmp_path, monkeypatch):
-    # A forger who recomputes the sha over edited
-    # fields passes consistency; the window names
-    # that this is not authenticity, never proof.
+    # Witness17: keyed status -- a forger who
+    # recomputes the sha over edited fields now
+    # refuses; HMAC generation is key-holder
+    # authenticity, unkeyed forgery named.
     _d, _pre, _post, st = _setup(tmp_path,
                                  monkeypatch)
     import hashlib
@@ -151,9 +151,9 @@ def test_recompute_forgery_named_not_proof(
             sort_keys=True,
             separators=(",", ":")).encode()
     ).hexdigest()
-    assert journal._status_generation_ok(fake)
+    assert not journal._status_generation_ok(fake)
     assert fake["status_generation_window"] == WINDOW
-    assert "not_authenticity" in WINDOW
+    assert "forgery_named" in WINDOW
 
 
 def test_current_alarms_junk_not_carried(

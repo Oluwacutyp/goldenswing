@@ -397,10 +397,12 @@ def _validate_stamped_bundle(out_dir,
             allow_unauthenticated=False)
         if _blocked is not None:
             return f"stamped bundle {_blocked}"
+        _snap_read = _journal.anchor_key_snapshot()
         _status = _journal.anchor_status_at(
             _held, out_dir, allow_rollback=False,
             allow_unbound=False,
-            allow_unauthenticated=False)
+            allow_unauthenticated=False,
+            key=_snap_read)
         if _status.get("blocked"):
             return ("stamped bundle anchor blocked: "
                     + str(_status["blocked"]))
@@ -455,7 +457,7 @@ def _validate_stamped_bundle(out_dir,
                 "vertical-bundle-basis/1" or \
                 sidecar.get("basis_line") != line:
             return "stamped bundle sidecar schema junk"
-        _snap = _journal.anchor_key_snapshot()
+        _snap = _snap_read
         if _journal.key_available(_snap) and (
                 sidecar.get("publish_anchor_pre")
                 is None or
@@ -682,6 +684,7 @@ def _validate_stamped_bundle(out_dir,
                              if _pol[1] is not None
                              else False),  # resolved
                 # veto: None would re-read env lag
+                key=_snap,
                 require_external_anchor=
                 require_external_anchor,
                 require_ancestor_bound=
@@ -706,7 +709,7 @@ def _validate_stamped_bundle(out_dir,
         if _recheck is not None:
             return f"stamped bundle {_recheck}"
         _srecheck = _journal.reader_status_recheck(
-            _held, _status, out_dir)
+            _held, _status, out_dir, key=_snap)
         if _srecheck is not None:
             return f"stamped bundle {_srecheck}"
         _sand = _journal.reader_verify_unchanged(
@@ -714,7 +717,7 @@ def _validate_stamped_bundle(out_dir,
         if _sand is not None:
             return f"stamped bundle {_sand}"
         _final = _journal.reader_final_recheck(
-            _held, _status, out_dir) \
+            _held, _status, out_dir, key=_snap) \
             if _status is not None else \
             _journal.reader_final_recheck(_held)
         if _final is not None:

@@ -28,9 +28,12 @@ def _no_env(monkeypatch):
 
 def _reseal(st):
     # Witness15: edited status must reseal the
-    # unkeyed generation (consistency only).
+    # generation (witness17: HMAC when keyed).
     st["status_generation"] = \
-        journal._status_generation_value(st)
+        journal._status_generation_value(
+            st, journal._gen_key_or_none()
+            if st.get("status_generation_auth")
+            == "hmac-sha256" else None)
     return st
 
 def test_schema6_anchor4_stamp_fields(tmp_path):

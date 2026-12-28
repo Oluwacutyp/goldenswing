@@ -40,13 +40,25 @@ def _seal16(st):
     doc.update({"alarms": [], "seen_txids": [],
                 "seen_name_hashes": [],
                 "pruned_segments": [],
+                "status_generation_auth": (
+                    "unkeyed_consistency_named_"
+                    "not_authenticity"),
                 "status_generation_window": (
                     "field_binding_consistency_"
                     "recompute_forgery_named_not_"
                     "authenticity")})
     doc.update(st)
+    _gk = journal._gen_key_or_none()
+    if _gk:
+        doc["status_generation_auth"] = "hmac-sha256"
+        doc["status_generation_window"] = (
+            "hmac_key_holder_authenticity_"
+            "unkeyed_recompute_forgery_named")
     doc["status_generation"] = \
-        journal._status_generation_value(doc)
+        journal._status_generation_value(
+            doc, journal._gen_key_or_none()
+            if doc.get("status_generation_auth")
+            == "hmac-sha256" else None)
     return doc
 
 

@@ -831,10 +831,12 @@ def validate_gate_basis_sidecar(out: Path,
             if out.parent.is_dir() else None
         if _blocked is not None:
             raise ValueError(f"gate verdict/basis {_blocked}")
+        _snap_read = _journal.anchor_key_snapshot()
         _status = _journal.anchor_status_at(
             _held, out.parent, allow_rollback=False,
             allow_unbound=False,
-            allow_unauthenticated=False) \
+            allow_unauthenticated=False,
+            key=_snap_read) \
             if out.parent.is_dir() else None
         if _status is not None:
             if _status.get("blocked"):
@@ -997,7 +999,7 @@ def validate_gate_basis_sidecar(out: Path,
                 _journal.surface_anchor(
                     _rec_doc.get("publish_anchor_mode"),
                     where="gate-sidecar-post")
-        _snap = _journal.anchor_key_snapshot()
+        _snap = _snap_read
         _keyed = _journal.key_available(_snap)
         if _keyed and (_pre is None or _post is None):
             raise ValueError(
@@ -1069,7 +1071,7 @@ def validate_gate_basis_sidecar(out: Path,
                 require_external_anchor,
                 require_ancestor_bound=
                 require_ancestor_bound,
-                _stale_source=_pol[3])
+                _stale_source=_pol[3], key=_snap)
         _journal.surface_auth_alarms(
             _seq_alarms, where="gate-sidecar-seq")
         if type(anchor_info) is dict:
@@ -1098,7 +1100,7 @@ def validate_gate_basis_sidecar(out: Path,
             raise ValueError(
                 f"gate verdict/basis {_recheck}")
         _srecheck = _journal.reader_status_recheck(
-            _held, _status, out.parent) \
+            _held, _status, out.parent, key=_snap) \
             if _status is not None else None
         if _srecheck is not None:
             raise ValueError(
@@ -1110,7 +1112,7 @@ def validate_gate_basis_sidecar(out: Path,
             raise ValueError(
                 f"gate verdict/basis {_sand}")
         _final = _journal.reader_final_recheck(
-            _held, _status, out.parent) \
+            _held, _status, out.parent, key=_snap) \
             if _status is not None else \
             _journal.reader_final_recheck(_held)
         if _final is not None:

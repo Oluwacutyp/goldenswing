@@ -226,7 +226,8 @@ def test_breaker_recompute_named_not_authenticity(
     _a, _r, info = journal.anchor_record_seq_check(
         pre, post, fake, keyed=True,
         authenticated=True, max_seq_lag=5)
-    # Consistency passes; window names forgery.
-    assert info["status_generation_verified"] is True
-    assert "not_authenticity" in \
+    # Witness17: sha recompute over keyed status
+    # refuses; window names unkeyed forgery.
+    assert info["status_generation_verified"] is False
+    assert "forgery_named" in \
         info["status_generation_window"]

@@ -62,7 +62,7 @@ def test_seq_check_current_stale_rollback():
     assert refusal is None
     assert alarms == ["anchor_head_ancestry_unverified"]
     assert info["anchor_seq_status"] == \
-        "current_unauthenticated"
+        "current_unauthenticated_generation_unverified"
     alarms, refusal, info = \
         journal.anchor_record_seq_check(
             pre, post, {"seq": 9, "head": "c" * 64})
@@ -71,7 +71,7 @@ def test_seq_check_current_stale_rollback():
         "anchor_head_ancestry_unverified",
         "anchor_record_stale_seq"]
     assert info["anchor_seq_status"] == \
-        "stale_seq_unauthenticated"
+        "stale_seq_unauthenticated_generation_unverified"
     # State rolled back behind the record refuses.
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, {"seq": 2, "head": "a" * 64})
@@ -306,7 +306,7 @@ def test_seq_check_fork_ancestry_refuses():
                         "seen_txids": [digest]},
             keyed=True, authenticated=True)
     assert refusal is None and alarms == []
-    assert info["anchor_seq_status"] == "current"
+    assert info["anchor_seq_status"] == "current_generation_unverified"
     assert info["anchor_head_ancestry"] == "verified"
 
 

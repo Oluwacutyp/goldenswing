@@ -599,10 +599,12 @@ def load_context_maps(path, anchor_info=None,
             if path.parent.is_dir() else None
         if _blocked is not None:
             raise ValueError(f"context map {_blocked}")
+        _snap_read = _journal.anchor_key_snapshot()
         _status = _journal.anchor_status_at(
             _held, path.parent, allow_rollback=False,
             allow_unbound=False,
-            allow_unauthenticated=False) \
+            allow_unauthenticated=False,
+            key=_snap_read) \
             if path.parent.is_dir() else None
         if _status is not None:
             if _status.get("blocked"):
@@ -651,7 +653,7 @@ def load_context_maps(path, anchor_info=None,
         _validate_context_maps(doc)
         _trace_path = path.with_name(
             path.name + ".anchor.json")
-        _snap = _journal.anchor_key_snapshot()
+        _snap = _snap_read
         if not _trace_path.is_file():
             if _journal.key_available(_snap):
                 raise ValueError(
@@ -847,6 +849,7 @@ def load_context_maps(path, anchor_info=None,
                              if _pol[1] is not None
                              else False),  # resolved
                 # veto: None would re-read env lag
+                key=_snap,
                 require_external_anchor=
                 require_external_anchor,
                 require_ancestor_bound=
@@ -877,7 +880,7 @@ def load_context_maps(path, anchor_info=None,
         if _recheck is not None:
             raise ValueError(f"context map {_recheck}")
         _srecheck = _journal.reader_status_recheck(
-            _held, _status, path.parent) \
+            _held, _status, path.parent, key=_snap) \
             if _status is not None else None
         if _srecheck is not None:
             raise ValueError(
@@ -888,7 +891,7 @@ def load_context_maps(path, anchor_info=None,
         if _sand is not None:
             raise ValueError(f"context map {_sand}")
         _final = _journal.reader_final_recheck(
-            _held, _status, path.parent) \
+            _held, _status, path.parent, key=_snap) \
             if _status is not None else \
             _journal.reader_final_recheck(_held)
         if _final is not None:

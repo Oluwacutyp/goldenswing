@@ -60,13 +60,22 @@ def _seal(st):
     doc.update({"alarms": [], "seen_txids": [],
                 "seen_name_hashes": [],
                 "pruned_segments": [],
+                "status_generation_auth": (
+                    "unkeyed_consistency_named_"
+                    "not_authenticity"),
                 "status_generation_window": (
                     "field_binding_consistency_"
                     "recompute_forgery_named_not_"
                     "authenticity")})
     doc.update(st)
+    _gk = journal._gen_key_or_none()
+    if _gk:
+        doc["status_generation_auth"] = "hmac-sha256"
+        doc["status_generation_window"] = (
+            "hmac_key_holder_authenticity_"
+            "unkeyed_recompute_forgery_named")
     doc["status_generation"] = \
-        journal._status_generation_value(doc)
+        journal._status_generation_value(doc, _gk)
     return doc
 
 
@@ -404,6 +413,6 @@ def test_reader_status_recheck_mismatch(tmp_path):
         assert journal.reader_status_recheck(
             held, st, d) is None
         forged = dict(st, seq=99)
-        assert "changed during read" in \
+        assert "generation unverified" in \
             journal.reader_status_recheck(
                 held, forged, d)
