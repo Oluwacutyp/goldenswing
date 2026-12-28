@@ -61,8 +61,13 @@ def _pub(d, val=b"v1", **kw):
 
 def test_alarm_classifier():
     clean = ("in_dir_anchored[hmac]+external_anchored"
-             "[hmac]+external_default_sibling")
-    assert journal.anchor_alarms(clean) == []
+             "[hmac]+external_default_sibling"
+             "+default_sibling_parent_restore_"
+             "unprotected")
+    # Default sibling alone is parent-restore
+    # unprotected: named alarm, never clean.
+    assert journal.anchor_alarms(clean) == [
+        "default_sibling_parent_restore_unprotected"]
     assert journal.anchor_alarms(
         "external_default_sibling_migration_unverified"
     ) == ["migration_unverified"]
@@ -111,7 +116,8 @@ def test_status_anchored_clean(tmp_path):
     _pub(d, key=KEY)
     st = journal.anchor_status(d, key=KEY)
     assert st["blocked"] is None
-    assert st["alarms"] == []
+    assert st["alarms"] == [
+        "default_sibling_parent_restore_unprotected"]
     assert "external_anchored" in st["anchor_mode"]
 
 

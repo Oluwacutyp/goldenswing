@@ -1103,6 +1103,15 @@ def validate_gate_basis_sidecar(out: Path,
         if _sand is not None:
             raise ValueError(
                 f"gate verdict/basis {_sand}")
+        _final = _journal.reader_final_recheck(_held)
+        if _final is not None:
+            raise ValueError(f"gate verdict/basis {_final}")
+        if type(anchor_info) is dict:
+            anchor_info["identity_strength"] = \
+                _journal.reader_identity_strength(
+                    _held)
+            anchor_info["sandwich_final_window"] = \
+                "named_post_final_swap_window"
         if type(anchor_info) is dict:
             anchor_info["verdict_sha256"] = \
                 _journal._sha(verdict_bytes)

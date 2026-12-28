@@ -880,6 +880,15 @@ def load_context_maps(path, anchor_info=None,
                     (_trace_path.name, _trace_bytes)])
         if _sand is not None:
             raise ValueError(f"context map {_sand}")
+        _final = _journal.reader_final_recheck(_held)
+        if _final is not None:
+            raise ValueError(f"context map {_final}")
+        if type(anchor_info) is dict:
+            anchor_info["identity_strength"] = \
+                _journal.reader_identity_strength(
+                    _held)
+            anchor_info["sandwich_final_window"] = \
+                "named_post_final_swap_window"
         if type(anchor_info) is dict:
             anchor_info.update({
                 "anchor_auth_alarms": sorted(set(

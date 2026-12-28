@@ -155,13 +155,15 @@ def test_unkeyed_armed_never_earns_current(tmp_path):
             "publish_postbind_name_hash":
                 journal._sha(b"a.side")}
     _a, refusal, info = journal.anchor_record_seq_check(
-        pre, post, st, require_current=True)
+        pre, post, st, require_current=True,
+        require_external_anchor=False)
     assert info["stream_seq_lag"] == 0
     assert refusal and "unauthenticated" in refusal
     _a, refusal, info = journal.anchor_record_seq_check(
         pre, post, st, require_current=True,
         keyed=True,
-        authenticated=True)
+        authenticated=True,
+        require_external_anchor=False)
     assert refusal is None
     assert info["anchor_seq_status"] == "current"
     _a, refusal, info = journal.anchor_record_seq_check(
@@ -196,7 +198,8 @@ def test_prune_checkpoint_stream_and_ancestry(
     _a, refusal, info = journal.anchor_record_seq_check(
         pre, post, st, require_current=True,
         keyed=True,
-        authenticated=True)
+        authenticated=True,
+        require_external_anchor=False)
     assert info["anchor_head_ancestry"] == \
         "verified_checkpoint_segment", info
     assert info["stream_seq_lag"] == 0, info
@@ -208,6 +211,7 @@ def test_prune_checkpoint_stream_and_ancestry(
     _a, refusal, info = journal.anchor_record_seq_check(
         pre, post, st, require_current=True,
         keyed=True,
-        authenticated=True)
+        authenticated=True,
+        require_external_anchor=False)
     assert info["stream_seq_lag"] >= 1
     assert refusal and "stale" in refusal

@@ -170,6 +170,8 @@ def test_pruned_non_boundary_ancestry(
             for h in (x["name_hashes"] or [])}),
         "heads": [h for x in segs
                   for h in x["heads"]],
+        "entries": [e for x in segs
+                    for e in x["entries"]],
         "commit": "0" * 64}
     segs = journal._recommit_segments([merged])
     st = dict(st, pruned_segments=segs)
@@ -192,7 +194,8 @@ def test_pruned_non_boundary_ancestry(
                     [f"f{mid - 1}.json"])}
     _a, refusal, info = journal.anchor_record_seq_check(
         pre, post, st, require_current=True,
-        keyed=True, authenticated=True)
+        keyed=True, authenticated=True,
+        require_external_anchor=False)
     assert info["anchor_head_ancestry"] == \
         "verified_checkpoint_segment", info
     assert refusal is None, refusal
@@ -206,7 +209,8 @@ def test_pruned_non_boundary_ancestry(
     post_bad = dict(post, publish_head="b" * 64)
     _a, refusal, info = journal.anchor_record_seq_check(
         pre, post_bad, bad, require_current=True,
-        keyed=True, authenticated=True)
+        keyed=True, authenticated=True,
+        require_external_anchor=False)
     assert refusal, info
 
 

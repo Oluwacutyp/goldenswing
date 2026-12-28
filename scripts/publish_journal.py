@@ -299,6 +299,7 @@ _FRESH_TTL_S = 30 * 24 * 3600
 _FUTURE_SKEW_S = 300
 _SEEN_CAP = 128
 _SEEN_HARD_CAP = 4096
+_BLOOM_BITS = 16384
 _LEGACY_SCHEMA = "publish-journal/1"
 JOURNAL_KEY_ENV = "GS_PUBLISH_JOURNAL_KEY"
 _IDENTITY_KEY_ENV = "GS_TERMINAL_IDENTITY_KEY"
@@ -1200,7 +1201,7 @@ def _load_anchors(directory, derived_key, dir_fd,
 def _check_anchor(directory, state, anchors,
                   allow_rollback=None,
                   allow_unbound=None, dir_fd=None,
-                  anchor_path=None):
+                  anchor_path=None, _repair_ok=False):
     """Monotonic check. Returns anchor_mode string.
     Anchor ahead of state = snapshot restore/rollback;
     equal seq different head = fork; anchor with no
@@ -1442,10 +1443,56 @@ def _check_anchor(directory, state, anchors,
     if _wdir is not None:
         _wp, _ = _witness_path(
             directory, (state or {}).get("dir_id"))
-        _home_shared = _witness_home_shared(
-            directory, _wdir) or bool(
-                (state or {}).get(
-                    "witness_home_shared_seen"))
+        _home_now = _witness_home_shared(
+            directory, _wdir)
+        _home_seen = bool((state or {}).get(
+            "witness_home_shared_seen"))
+        _repair_env = os.environ.get(
+            "GS_PUBLISH_JOURNAL_WITNESS_HOME_REPAIR")
+        if _repair_env is not None and \
+                _repair_env not in ("0", "1"):
+            raise PublishRefused(
+                "GS_PUBLISH_JOURNAL_WITNESS_HOME_"
+                "REPAIR junk (0/1 only); refusing "
+                "fail-closed")
+        _loc_pre = (state or {}).get(
+            "witness_loc_hash")
+        _wp_pre, _ = _witness_path(
+            directory, (state or {}).get("dir_id"))
+        _loc_now_pre = hashlib.sha256(
+            str(_wp_pre).encode()).hexdigest() \
+            if _wp_pre is not None else None
+        _relocated = _loc_pre is not None and \
+            _loc_now_pre is not None and \
+            _loc_now_pre != _loc_pre
+        if _home_seen and not _home_now and \
+                _relocated and _repair_ok and \
+                state is not None and \
+                _repair_env == "1":
+            # Operator repair after relocating the
+            # witness out of the home restore domain:
+            # sticky clears ONLY with explicit env,
+            # current witness proven not home-shared,
+            # and migration stamp at current seq --
+            # pre-repair records never earn scope.
+            state["witness_home_shared_seen"] = False
+            _home_seen = False
+            state["witness_migration_at_seq"] = max(
+                state.get(
+                    "witness_migration_at_seq") or 0,
+                state.get("seq", 0))
+            witness_migration_at = state[
+                "witness_migration_at_seq"]
+            modes.append(
+                "witness_home_repair_"
+                "migration_unverified")
+        if _home_seen and not _home_now and \
+                _relocated and not _repair_ok and \
+                _repair_env == "1":
+            modes.append(
+                "witness_home_repair_available_"
+                "publish_owed")
+        _home_shared = _home_now or _home_seen
         if _home_shared and state is not None:
             # Sticky: HOME env change at validation
             # must not upgrade a home-shared witness.
@@ -1461,6 +1508,19 @@ def _check_anchor(directory, state, anchors,
             modes.append(
                 "witness_relocated_"
                 "migration_unverified")
+            if state is not None and _repair_ok and \
+                    os.environ.get(
+                    "GS_PUBLISH_JOURNAL_WITNESS_"
+                    "HOME_REPAIR") == "1":
+                # Explicit repair accepts the new
+                # location once (migration stamp set
+                # above/at seq); without it relocation
+                # stays migration-unverified forever.
+                state["witness_loc_hash"] = _loc_now
+                state["witness_migration_at_seq"] = \
+                    max(state.get(
+                        "witness_migration_at_seq")
+                        or 0, state.get("seq", 0))
         elif _loc_now is not None and state is not None:
             state["witness_loc_hash"] = _loc_now
         modes.append(_wsrc + (
@@ -1491,6 +1551,31 @@ def _check_anchor(directory, state, anchors,
         modes.append(
             f"witness_migrated_at_seq_"
             f"{witness_migration_at}")
+    if source.startswith(
+            "external_default_sibling") and \
+            _resolve_witness_dir(directory)[0] is None:
+        # Default sibling alone: dir+parent restore
+        # restores anchor too. Named alarm on every
+        # mode, never clean; require_external/fit
+        # already refuse this scope.
+        modes.append(
+            "default_sibling_parent_restore_"
+            "unprotected")
+    elif source.startswith("external_configured") \
+            and _ext is not None and \
+            Path(_ext).parent == Path(directory).parent \
+            and _resolve_witness_dir(
+                directory)[0] is None:
+        modes.append(
+            "configured_sibling_parent_restore_"
+            "unprotected")
+    if state is not None and any(
+            type(seg) is dict
+            and type(seg.get("entries")) is not list
+            and type(seg.get("txid_bloom")) is not str
+            for seg in state.get(
+                "pruned_segments") or []):
+        modes.append("segment_replay_proof_missing")
     return "+".join(modes) + armed
 
 
@@ -1624,7 +1709,16 @@ def _valid_pruned_segments(val, seq):
                 {"upto_seq", "head", "count",
                  "name_hashes", "commit"},
                 {"upto_seq", "head", "count",
-                 "name_hashes", "commit", "heads"}) \
+                 "name_hashes", "commit", "heads"},
+                {"upto_seq", "head", "count",
+                 "name_hashes", "commit", "heads",
+                 "entries"},
+                {"upto_seq", "head", "count",
+                 "name_hashes", "commit", "heads",
+                 "entries", "txid_bloom"},
+                {"upto_seq", "head", "count",
+                 "name_hashes", "commit", "heads",
+                 "txid_bloom"}) \
                 or type(seg["commit"]) is not str \
                 or not _SHA_RE.fullmatch(seg["commit"]) \
                 or type(seg["upto_seq"]) is not int \
@@ -1648,7 +1742,29 @@ def _valid_pruned_segments(val, seq):
                             for h in seg["heads"])
                     and (seg["head"] is None
                          or seg["heads"][-1]
-                         == seg["head"]))):
+                         == seg["head"]))) or \
+                not (seg.get("entries") is None or (
+                    type(seg["entries"]) is list
+                    and len(seg["entries"])
+                    == seg["count"]
+                    and all(
+                        type(e) is dict
+                        and set(e) == {"txid_sha256",
+                                       "name_hashes"}
+                        and type(e["txid_sha256"]) is str
+                        and _SHA_RE.fullmatch(
+                            e["txid_sha256"])
+                        and (e["name_hashes"] is None
+                             or _valid_name_hashes(
+                                 e["name_hashes"]))
+                        for e in seg["entries"]))) or \
+                not (seg.get("txid_bloom") is None or (
+                    type(seg["txid_bloom"]) is str
+                    and len(seg["txid_bloom"])
+                    == _BLOOM_BITS // 4
+                    and all(c in "0123456789abcdef"
+                            for c in
+                            seg["txid_bloom"]))):
             return False
         prev = seg["upto_seq"]
     return True
@@ -1667,6 +1783,15 @@ def _segment_commit(prev_commit, seg):
         + (b"\x00heads\x00" + ",".join(
             seg["heads"]).encode()
            if type(seg.get("heads")) is list
+           else b"")
+        + (b"\x00entries\x00" + json.dumps(
+            seg["entries"], sort_keys=True,
+            separators=(",", ":")).encode()
+           if type(seg.get("entries")) is list
+           else b"")
+        + (b"\x00bloom\x00"
+           + seg["txid_bloom"].encode()
+           if type(seg.get("txid_bloom")) is str
            else b"")).hexdigest()
 
 
@@ -1676,6 +1801,93 @@ def _recommit_segments(segs):
         seg["commit"] = _segment_commit(prev, seg)
         prev = seg["commit"]
     return segs
+def _segment_chain_ok(seg, prev_seq):
+    """Entries+heads internally chain: each head is
+    head_chain_next(prev head, entry txid, seq).
+    First head is the anchor point (genesis/prev
+    segment head checked by caller when known);
+    forged txids cannot keep the same heads."""
+    entries, heads = seg.get("entries"), \
+        seg.get("heads")
+    if type(entries) is not list:
+        return True  # legacy segment, named elsewhere
+    if type(heads) is not list or \
+            len(heads) != len(entries) or \
+            not entries:
+        return False
+    for i in range(1, len(entries)):
+        if head_chain_next(
+                heads[i - 1],
+                entries[i]["txid_sha256"],
+                prev_seq + i + 1) != heads[i]:
+            return False
+    return heads[-1] == seg.get("head")
+
+_BLOOM_K = 7
+
+
+def _bloom_add(bloom: bytearray, digest: str):
+    raw = bytes.fromhex(digest)
+    h1 = int.from_bytes(raw[:8], "big")
+    h2 = int.from_bytes(raw[8:16], "big") or 1
+    for i in range(_BLOOM_K):
+        bit = (h1 + i * h2) % _BLOOM_BITS
+        bloom[bit // 8] |= 1 << (bit % 8)
+
+
+def _bloom_has(bloom_hex, digest) -> bool:
+    if type(bloom_hex) is not str or \
+            len(bloom_hex) != _BLOOM_BITS // 4:
+        return False
+    try:
+        bloom = bytes.fromhex(bloom_hex)
+    except ValueError:
+        return False
+    raw = bytes.fromhex(digest)
+    h1 = int.from_bytes(raw[:8], "big")
+    h2 = int.from_bytes(raw[8:16], "big") or 1
+    return all(
+        bloom[((h1 + i * h2) % _BLOOM_BITS) // 8]
+        >> (((h1 + i * h2) % _BLOOM_BITS) % 8) & 1
+        for i in range(_BLOOM_K))
+
+
+def _bloom_of(entries):
+    bloom = bytearray(_BLOOM_BITS // 8)
+    for e in entries:
+        _bloom_add(bloom, e["txid_sha256"])
+    return bloom.hex()
+
+
+def _txid_seen(state, digest) -> bool:
+    """Kept + segment entries + segment Bloom.
+    Bloom false positive possible (named, bounded);
+    false negative impossible for recorded txids."""
+    if digest in _seen_txids(state):
+        return True
+    return any(
+        _bloom_has(seg.get("txid_bloom"), digest)
+        for seg in (state or {}).get(
+            "pruned_segments") or []
+        if type(seg) is dict)
+
+
+def _seen_txids(state):
+    """Kept + pruned-segment txid hashes: prune must
+    not erase replay proof. Segments without entries
+    (legacy) contribute nothing -- named residual,
+    never fabricated."""
+    out = [e["txid_sha256"]
+           for e in (state or {}).get("seen") or []]
+    for seg in (state or {}).get(
+            "pruned_segments") or []:
+        if type(seg.get("entries")) is list:
+            out += [e["txid_sha256"]
+                    for e in seg["entries"]
+                    if type(e) is dict
+                    and type(e.get("txid_sha256"))
+                    is str]
+    return out
 
 
 def _load_state(directory, derived_key=None, dir_fd=None,
@@ -1942,9 +2154,22 @@ def _ensure_state(directory, derived_key, dir_fd,
         directory, derived_key, dir_fd,
         allow_unauthenticated, anchor_path,
         state=state)
+    if state is not None:
+        if any(a.get("witness_home_shared_seen")
+               for _w, a in anchors
+               if a is not None):
+            state["witness_home_shared_seen"] = True
+        if not state.get("witness_loc_hash"):
+            for _w, a in anchors:
+                if a is not None and a.get(
+                        "witness_loc_hash"):
+                    state["witness_loc_hash"] = a[
+                        "witness_loc_hash"]
+                    break
     mode = _check_anchor(
         directory, state, anchors, allow_rollback,
-        allow_unbound, dir_fd, anchor_path)
+        allow_unbound, dir_fd, anchor_path,
+        _repair_ok=True)
     if state is None:
         state = {"schema": _STATE_SCHEMA,
                  "dir_id": secrets.token_hex(16),
@@ -2020,8 +2245,7 @@ def _record_seen(directory, txid, derived_key, dir_fd,
     digest = _txid_hash(txid)
     genesis_first = state.get("seq", 0) == 0 and \
         not state["seen"]
-    already = digest in [e["txid_sha256"]
-                         for e in state["seen"]]
+    already = _txid_seen(state, digest)
     if not already:
         if seq is not None and seq <= state.get("seq", 0):
             raise PublishRefused(
@@ -2111,6 +2335,19 @@ def _record_seen(directory, txid, derived_key, dir_fd,
                     "name_hashes": sorted(_union)
                     if _union_ok and _union else None,
                     "heads": _heads,
+                    "entries": [{
+                        "txid_sha256":
+                            _e["txid_sha256"],
+                        "name_hashes":
+                            _e.get("name_hashes")
+                            if _valid_name_hashes(
+                                _e.get("name_hashes"))
+                            else None}
+                        for _e in _dropped],
+                    "txid_bloom": _bloom_of([{
+                        "txid_sha256":
+                            _e["txid_sha256"]}
+                        for _e in _dropped]),
                     "commit": "0" * 64})
                 while len(_segs) > 64:
                     _a, _b = _segs[0], _segs[1]
@@ -2129,14 +2366,43 @@ def _record_seen(directory, txid, derived_key, dir_fd,
                             len(_a["heads"]) + len(
                                 _b["heads"]) <= 4096:
                         _mh = _a["heads"] + _b["heads"]
-                    _segs = [{
+                    _me = None
+                    if type(_a.get("entries")) is list \
+                            and type(_b.get(
+                                "entries")) is list and \
+                            len(_a["entries"]) + len(
+                                _b["entries"]) <= 4096:
+                        _me = _a["entries"] + \
+                            _b["entries"]
+                    _merged = {
                         "upto_seq": _b["upto_seq"],
                         "head": _b["head"],
                         "count": _a["count"]
                         + _b["count"],
                         "name_hashes": _u,
                         "heads": _mh,
-                        "commit": "0" * 64}] + _segs[2:]
+                        "commit": "0" * 64}
+                    if _me is not None:
+                        _merged["entries"] = _me
+                    _ba, _bb = _a.get(
+                        "txid_bloom"), _b.get(
+                        "txid_bloom")
+                    if type(_ba) is str and \
+                            type(_bb) is str and \
+                            len(_ba) == len(_bb):
+                        _merged["txid_bloom"] = bytes(
+                            x | y for x, y in zip(
+                                bytes.fromhex(_ba),
+                                bytes.fromhex(_bb))
+                        ).hex()
+                    elif type(_ba) is str or \
+                            type(_bb) is str:
+                        # One side proof missing: merged
+                        # bloom would false-negative the
+                        # other side; drop + alarm via
+                        # segment_replay_proof_missing.
+                        pass
+                    _segs = [_merged] + _segs[2:]
                 state["pruned_segments"] = \
                     _recommit_segments(_segs)
     if _resolve_external_anchor(
@@ -2465,15 +2731,14 @@ def _load_journal(directory: Path, key=None,
             "kept, refusing before any swap")
     if seq_schema and state is not None and \
             doc["seq"] <= state.get("seq", 0) and \
-            _txid_hash(txid) not in [
-                e["txid_sha256"] for e in state["seen"]]:
+            not _txid_seen(state, _txid_hash(txid)):
         raise PublishRefused(
             f"publish journal sequence replay: journal "
             f"seq {doc['seq']} <= state seq "
             f"{state.get('seq', 0)} with unseen txid; "
             "journal kept, refusing before any swap")
-    doc["_seen"] = bool(state) and _txid_hash(txid) in [
-        e["txid_sha256"] for e in state["seen"]] \
+    doc["_seen"] = bool(state) and \
+        _txid_seen(state, _txid_hash(txid)) \
         if state else False
     if _skip_auth:
         doc["_anchor_mode"] = "unchecked_reader_skip"
@@ -2689,6 +2954,9 @@ _ALARM_TOKENS = (
     "witness_unconfigured_after_seen",
     "witness_missing",
     "witness_home_shared",
+    "default_sibling_parent_restore_unprotected",
+    "configured_sibling_parent_restore_unprotected",
+    "segment_replay_proof_missing",
 )
 
 
@@ -2781,6 +3049,9 @@ def _restore_scope(mode):
             "witness_missing", "witness_genesis",
             "witness_migration", "witness_home_shared")
     if "external_configured" in mode:
+        if "configured_sibling_parent_restore" in mode:
+            return ("configured_sibling_parent_"
+                    "restore_unprotected")
         if any(w in mode for w in weak) or \
                 "external_anchored" not in mode:
             return ("configured_external_weak_"
@@ -3290,7 +3561,8 @@ def _checkpoint_ancestry(status, pub_seq, pub_head,
         if type(upto) is not int or \
                 type(count) is not int or \
                 upto != prev + count or \
-                not seg.get("head"):
+                not seg.get("head") or \
+                not _segment_chain_ok(seg, prev):
             return False
         if upto == pub_seq and \
                 seg.get("head") == pub_head:
@@ -3438,6 +3710,29 @@ def anchor_record_seq_check(pre, post, status,
         return alarms, (
             "anchor authenticated without keyed "
             "(inconsistent flags); refusing"), info
+    _weak_scope = info["restore_scope"].startswith(
+        ("default_sibling_", "configured_sibling_",
+         "in_dir_only_", "witness_unconfigured_",
+         "external_unavailable_")) or \
+        info["restore_scope"].endswith(
+            "_weak_unprotected")
+    _disarm = require_external_anchor is False or \
+        _ext_env == "0"
+    if _armed and _weak_scope and not _disarm:
+        alarms.append(
+            "restore_scope_weak_under_armed")
+        return alarms, (
+            "anchor restore scope "
+            f"{info['restore_scope']} under armed "
+            f"stale policy {_policy} (parent/home "
+            "restore reads current; clean witness or "
+            "operator-configured external anchor "
+            "owed, or explicit "
+            "require_external_anchor=False named "
+            "disarm); refusing"), info
+    if _armed and _weak_scope:
+        info["restore_scope_disarmed_explicit"] = True
+        alarms.append("restore_scope_disarmed_explicit")
     if _armed and info["restore_scope"] == \
             "witness_unconfigured_unprotected":
         return alarms, (
@@ -3678,14 +3973,60 @@ def anchor_record_seq_check(pre, post, status,
                 if type(_upto) is not int:
                     _unknown = True
                     break
-                if _upto > pub_seq + 1 and \
+                if _upto >= pub_seq + 1 and \
                         _prev < cur_seq:
-                    _names = _seg.get("name_hashes")
-                    if not _valid_name_hashes(_names):
+                    _entries = _seg.get("entries")
+                    if type(_entries) is list and \
+                            len(_entries) == \
+                            _upto - _prev and all(
+                            type(e) is dict
+                            for e in _entries):
+                        # Per-entry names: exact count,
+                        # no union false-stale, count
+                        # decidable under max_seq_lag.
+                        _pb_seg = post.get(
+                            "publish_postbind_"
+                            "name_hash") if type(
+                            post) is dict else None
+                        for _j, _e in enumerate(
+                                _entries):
+                            _seq_e = _prev + _j + 1
+                            if _seq_e <= pub_seq:
+                                continue
+                            if _seq_e == pub_seq + 1 \
+                                    and _e.get(
+                                    "name_hashes") == \
+                                    [_pb_seg]:
+                                continue  # postbind
+                            _en = _e.get(
+                                "name_hashes")
+                            if not _valid_name_hashes(
+                                    _en):
+                                _unknown = True
+                                break
+                            if _rec_set & set(_en):
+                                _overlap += 1
+                        if _unknown:
+                            break
+                    elif _prev <= pub_seq:
+                        # Union straddles publish: own/
+                        # pre-publish names contaminate;
+                        # undecidable, not a stale count.
+                        info["pruned_segment_union_"
+                             "undecidable"] = True
                         _unknown = True
                         break
-                    if _rec_set & set(_names):
-                        _overlap += 1
+                    else:
+                        _names = _seg.get(
+                            "name_hashes")
+                        if not _valid_name_hashes(
+                                _names):
+                            _unknown = True
+                            break
+                        if _rec_set & set(_names):
+                            _overlap += 1
+                            info["pruned_segment_"
+                                 "union_overlap"] = True
                 _prev = _upto
             if not _unknown:
                 _pb2 = post.get(
@@ -3719,6 +4060,16 @@ def anchor_record_seq_check(pre, post, status,
             "directory_global_legacy_names"
         _eff_lag = info["seq_lag"]
     if _armed and info.get(
+            "pruned_segment_union_undecidable"):
+        alarms.append(
+            "pruned_segment_union_undecidable")
+        return alarms, (
+            "anchor pruned segment union undecidable "
+            f"under armed stale policy {_policy} "
+            "(legacy union straddles publish seq; "
+            "exact per-entry names owed); refusing "
+            "-- republish"), info
+    if _armed and info.get(
             "anchor_head_ancestry") == "unverified":
         info["anchor_seq_status"] = (
             "current" if _eff_lag == 0
@@ -3747,7 +4098,7 @@ def anchor_record_seq_check(pre, post, status,
         return alarms, None, info
     alarms.append("anchor_record_stale_seq")
     info["anchor_seq_status"] = "stale_seq" + suffix
-    if info.get("pruned_segment_overlap") and \
+    if info.get("pruned_segment_union_overlap") and \
             not _require and _max_lag is not None \
             and _eff_lag <= _max_lag:
         return alarms, (
@@ -3941,10 +4292,15 @@ def _statx_btime_ns(dir_fd, name):
         buf = _Statx()
         # AT_SYMLINK_NOFOLLOW=0x100, STATX_BTIME=0x800
         rc = libc.statx(dir_fd, name.encode(), 0x100,
-                        0x800, ctypes.byref(buf))
-        if rc != 0 or not (buf.mask & 0x800):
+                        0xFFF, ctypes.byref(buf))
+        if rc != 0:
             return None
-        return buf.btime.sec * 10**9 + buf.btime.nsec
+        _btime = (buf.btime.sec * 10**9
+                  + buf.btime.nsec) if \
+            buf.mask & 0x800 else None
+        if _btime == 0:
+            _btime = None  # zeroed btime = unavailable
+        return (_btime, buf.mnt_id, buf.attributes)
     except Exception:  # noqa: BLE001 - weaker named
         return None
 
@@ -4043,7 +4399,28 @@ def reader_read(held, name):
                 "reader_read identity pin cap; "
                 "refusing")
         _ids.setdefault(name, identity)
-        return b"".join(chunks)
+        _raw = b"".join(chunks)
+        _hashes = getattr(held, "_read_hashes", None)
+        if _hashes is None:
+            _hashes = {}
+            held._read_hashes = _hashes
+        _digest = _sha(_raw)
+        if name in _hashes and \
+                _hashes[name] != _digest:
+            raise PublishRefused(
+                f"reader_read {name} content drift "
+                "on re-read under same lock; "
+                "refusing")
+        _hashes.setdefault(name, _digest)
+        _sx = identity[-1]
+        if _sx is None or _sx[0] is None:
+            _al = list(getattr(held, "alarms", []))
+            if "reader_identity_btime_unavailable" \
+                    not in _al:
+                held.alarms = _al + [
+                    "reader_identity_btime_"
+                    "unavailable"]
+        return _raw
     finally:
         os.close(fd)
 
@@ -4278,6 +4655,55 @@ def reader_verify_unchanged(held, pairs):
             return (f"reader sandwich {name} changed "
                     "during validation (raw writer, "
                     "no flock); refusing vanished mix")
+    return None
+
+
+def reader_identity_strength(held):
+    """btime | no_btime from final held alarms."""
+    if "reader_identity_btime_unavailable" in \
+            (getattr(held, "alarms", []) or []):
+        return "no_btime"
+    return "btime"
+
+
+def reader_final_recheck(held):
+    """Last-moment sandwich narrowing: re-stat every
+    pinned identity + directory name immediately
+    before the caller uses validated bytes. Swap
+    after THIS returns is the irreducible caller
+    window (named); swap between verify and use
+    refuses here instead of validating a vanished
+    mix. Returns refusal string or None."""
+    drift = reader_lock_recheck(held)
+    if drift:
+        return drift
+    _ids = getattr(held, "_read_identities",
+                   None) or {}
+    if not _ids:
+        return ("reader final recheck with no pinned "
+                "reads; refusing")
+    for name, identity in _ids.items():
+        try:
+            _now = _stat_at(held._dir_fd, name)
+        except OSError as exc:
+            return (f"reader final recheck {name} "
+                    f"vanished: {exc}; refusing")
+        if _identity_of(_now, held._dir_fd,
+                        name) != identity:
+            return (f"reader final recheck {name} "
+                    "identity drift after verify "
+                    "(swap-after-verify); refusing")
+    _hashes = getattr(held, "_read_hashes", {}) or {}
+    for name, digest in _hashes.items():
+        try:
+            _raw = reader_read(held, name)
+        except (PublishRefused, OSError) as exc:
+            return (f"reader final recheck {name} "
+                    f"re-read refused: {exc}")
+        if _sha(_raw) != digest:
+            return (f"reader final recheck {name} "
+                    "content drift after verify; "
+                    "refusing")
     return None
 
 
@@ -4913,9 +5339,7 @@ def publish_files(directory, writes, *,
             allow_unbound=allow_unbound,
             allow_rollback=allow_rollback,
             anchor_path=anchor_path)
-        seen_hashes = [e["txid_sha256"]
-                       for e in state["seen"]]
-        while _txid_hash(txid) in seen_hashes:
+        while _txid_seen(state, _txid_hash(txid)):
             txid = secrets.token_hex(8)
         for name, raw in prepared:
             if _exists_at(dir_fd, name) and not \

@@ -191,6 +191,9 @@ def test_require_refuses_ancestry_unverified():
 
 def test_gate_stale_require_refuses_info_named(
         tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "GS_PUBLISH_JOURNAL_REQUIRE_EXTERNAL_ANCHOR",
+        "0")
     monkeypatch.setenv("GS_PUBLISH_JOURNAL_KEY",
                        KEY.decode())
     ns, _ = _gate_ns()
@@ -224,6 +227,9 @@ def test_gate_stale_require_refuses_info_named(
 
 def test_context_vertical_stale_require(
         tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "GS_PUBLISH_JOURNAL_REQUIRE_EXTERNAL_ANCHOR",
+        "0")
     monkeypatch.setenv("GS_PUBLISH_JOURNAL_KEY",
                        KEY.decode())
     ns, _src, dims = _ctx_ns()
