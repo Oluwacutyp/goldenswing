@@ -20604,8 +20604,196 @@ def anchor_record_seq_check(pre, post, status,
                 _legacy63(),
                 _ckpt63())):
             _coh63(_tk63, _st63)
+
+    # Witness64: coherence covered two
+    # hundred fifty-four relations
+    # only. Candidates assessed:
+    # name-hash None order under clock
+    # skew, fabricated-distinct hashes,
+    # crafted-legacy current ck0 and
+    # prefix-junk domain strings stay
+    # accepted named residuals --
+    # originated finer conjunctions
+    # built instead: alarms element
+    # shape, checkpoint tail shape,
+    # receipt head hash shape, receipt
+    # chain shape, witness domain
+    # shape, receipt domain shape,
+    # repair head shape and status
+    # generation shape conjunctions.
+    # Name eight coherence trusts on
+    # every return. Raw producer
+    # values are inputs; fallback
+    # never manufactures coherence
+    # from junk/absent; incoherent
+    # named; evil-eq never crashes.
+    # Junk knobs/blocked (incl.
+    # falsy) void all eight. Display
+    # only; gates/refusal order
+    # unchanged.
+    def _finalize64():
+        def _coh64(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _sha64(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        _wit64 = _raw("append_witness")
+        _rec64 = _raw("append_receipt")
+        _seq64 = _raw("seq")
+        def _wit_ok64():
+            return _has("append_witness") \
+                and type(_wit64) is str \
+                and _wit64 in _APPEND_VALUES
+        def _rec_ok64():
+            return _has("append_receipt") \
+                and type(_rec64) is str \
+                and _rec64 in _RECEIPT_VALUES
+        def _seq_ok64():
+            return _has("seq") \
+                and type(_seq64) is int \
+                and _seq64 >= 0
+        def _alarms_shape64():
+            _al = _raw("alarms")
+            if not _wit_ok64() \
+                    or not _has("alarms") \
+                    or type(_al) is not list:
+                return None
+            _known = set(_ALARM_TOKENS) | {
+                "anchor_mode_missing",
+                "anchor_mode_unknown",
+                "unauthenticated_anchor_"
+                "fork_named",
+                "pre_rotation_predecessor_"
+                "verified",
+                "append_witness_blocked"}
+            return bool(all(
+                type(_a) is str
+                and _a in _known
+                for _a in _al))
+        def _tail_shape64():
+            _tail = _raw(
+                "append_witness_checkpoint_"
+                "tail")
+            if not _wit_ok64() or not _has(
+                    "append_witness_checkpoint_"
+                    "tail"):
+                return None
+            return bool(
+                _tail is None or _sha64(_tail))
+        def _rec_head_shape64():
+            _hh = _raw(
+                "append_receipt_head_hash")
+            if not _rec_ok64() or not _has(
+                    "append_receipt_head_hash"):
+                return None
+            return bool(
+                _hh is None or _sha64(_hh))
+        def _rec_chain_shape64():
+            _ch = _raw("append_receipt_chain")
+            if not _rec_ok64() or not _has(
+                    "append_receipt_chain"):
+                return None
+            return bool(
+                (type(_ch) is str
+                 and _ch in (
+                     "unconfigured_named_owed",
+                     "legacy_v1_migration_"
+                     "named"))
+                or _sha64(_ch))
+        def _wit_domain_shape64():
+            _dom = _raw(
+                "append_witness_domain")
+            if not _wit_ok64() or not _has(
+                    "append_witness_domain") \
+                    or type(_dom) is not str:
+                return None
+            return bool(
+                _dom in (
+                    "unconfigured_named_owed",
+                    "earned_separate_mount_"
+                    "domain_attested_not_"
+                    "restore_domain_proof")
+                or (_dom.startswith(
+                        "disclosure_")
+                    and (_dom.endswith(
+                            "_named_not_proof")
+                        or _dom.endswith(
+                            "_named"))))
+        def _rec_domain_shape64():
+            _dom = _raw(
+                "append_receipt_domain")
+            if not _rec_ok64() or not _has(
+                    "append_receipt_domain") \
+                    or type(_dom) is not str:
+                return None
+            # Receipt doc domain is only
+            # prefix-validated by producer
+            # (prefix-junk named residual);
+            # bound is the prefix family.
+            return bool(_dom.startswith((
+                "earned_", "disclosure_",
+                "unconfigured_")))
+        def _repair_head_shape64():
+            _rh = _raw("repair_head")
+            if not _seq_ok64() \
+                    or not _has("repair_head"):
+                return None
+            return bool(
+                _rh is None or _sha64(_rh))
+        def _generation_shape64():
+            _gen = _raw("status_generation")
+            if not _seq_ok64() or not _has(
+                    "status_generation"):
+                return None
+            return bool(_sha64(_gen))
+        for _tk64, _st64 in zip((
+                "alarms_element_shape_"
+                "conjunction_coherence_trust",
+                "checkpoint_tail_shape_"
+                "conjunction_coherence_trust",
+                "receipt_head_hash_shape_"
+                "conjunction_coherence_trust",
+                "receipt_chain_shape_"
+                "conjunction_coherence_trust",
+                "witness_domain_shape_"
+                "conjunction_coherence_trust",
+                "receipt_domain_shape_"
+                "conjunction_coherence_trust",
+                "repair_head_shape_"
+                "conjunction_coherence_trust",
+                "status_generation_shape_"
+                "conjunction_coherence_trust"), (
+                _alarms_shape64(),
+                _tail_shape64(),
+                _rec_head_shape64(),
+                _rec_chain_shape64(),
+                _wit_domain_shape64(),
+                _rec_domain_shape64(),
+                _repair_head_shape64(),
+                _generation_shape64())):
+            _coh64(_tk64, _st64)
     _finalize62()
     _finalize63()
+    _finalize64()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
