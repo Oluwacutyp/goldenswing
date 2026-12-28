@@ -115,7 +115,109 @@ POPULATION_BASIS = (
     "(max_pattern/max_retrace=inf), min_target_r=1.5 floor, "
     "spread $0.24 charged once inside _simulate, "
     "non-overlap by max_hold_bars; filtered/sim-none/"
-    "overlap drops counted, never silent")
+    "overlap drops counted, never silent; every subset "
+    "(clock/conviction/rejection) names its rows and kept "
+    "denominators, excluded-valid, invalid and "
+    "overlap-dropped qualifiers")
+
+
+SUBSET_LABELS = (
+    "current clock expiry", "conviction>=1", "conviction>=2",
+    "conviction>=3", "conviction>=4", "rejection candle",
+    "no rejection")
+
+
+def _classify_subset(row, label, params):
+    """qualifying / excluded_valid / invalid for one row.
+
+    Junk conviction/wait/rejection used to read as simply
+    below-threshold / no-rejection through NaN comparison
+    and truthiness, so the subset denominator silently
+    absorbed corrupt rows as honest exclusions.
+    """
+    if label == "current clock expiry":
+        wait = _fin(row.get("wait"))
+        limit = _fin(getattr(params, "max_retrace_bars", None))
+        if (wait is None or wait < 0 or wait > 1e6
+                or wait != int(wait) or limit is None
+                or limit < 0 or limit > 1e6
+                or limit != int(limit)):
+            return "invalid"
+        return "qualifying" if wait <= limit else "excluded_valid"
+    if label.startswith("conviction>="):
+        conv = _fin(row.get("conviction"))
+        # Evidence weights sum to single digits; 999 is
+        # corrupt, never conviction>=4 qualifying.
+        if conv is None or not -10.0 <= conv <= 10.0:
+            return "invalid"
+        threshold = float(label.rsplit(">=", 1)[1])
+        return ("qualifying" if conv >= threshold
+                else "excluded_valid")
+    if label in ("rejection candle", "no rejection"):
+        rej = row.get("rej")
+        if type(rej) is not bool and not type(rej) is np.bool_:
+            return "invalid"
+        want = label == "rejection candle"
+        return ("qualifying" if bool(rej) is want
+                else "excluded_valid")
+    raise ValueError(f"unknown subset {label!r}")
+
+
+def subset_mask(R, label, params):
+    """Strict qualifying mask; invalid rows never qualify."""
+    return pd.Series(
+        [_classify_subset(row, label, params) == "qualifying"
+         for _i, row in R.iterrows()],
+        index=R.index, dtype=bool)
+
+
+def subset_denominators(R_rows, keep_index, params):
+    """Per-subset denominator story, rows and kept.
+
+    A conviction>=3 n read alone hid how many kept touches
+    it was drawn from, how many qualifiers overlap dropped,
+    and how many rows were invalid rather than below the
+    threshold.  Every subset reconciles:
+    qualifying + excluded_valid + invalid == denominator,
+    at both the pre-overlap rows and kept stages.
+    """
+    if not R_rows.index.is_unique:
+        # Keep labels would match every duplicate row and
+        # inflate the kept denominator.
+        raise ValueError("subset denominators need unique index")
+    keep_index = list(keep_index)
+    if len(keep_index) != len(set(keep_index)):
+        raise ValueError("duplicate keep_index labels")
+    keep = set(keep_index)
+    if not keep <= set(R_rows.index):
+        raise ValueError("keep_index outside rows frame")
+    out = {}
+    records = list(R_rows.iterrows())
+    for label in SUBSET_LABELS:
+        counts = {"rows": len(records), "kept": len(keep)}
+        for stage, rows in (
+                ("rows", records),
+                ("kept", [(i, r) for i, r in records
+                          if i in keep])):
+            for kind in ("qualifying", "excluded_valid",
+                         "invalid"):
+                counts[f"{stage}_{kind}"] = sum(
+                    1 for _i, row in rows
+                    if _classify_subset(row, label, params)
+                    == kind)
+            assert counts[f"{stage}_qualifying"] + counts[
+                f"{stage}_excluded_valid"] + counts[
+                f"{stage}_invalid"] == counts[stage], (
+                label, counts)
+        counts["overlap_dropped_qualifying"] = (
+            counts["rows_qualifying"]
+            - counts["kept_qualifying"])
+        assert counts["overlap_dropped_qualifying"] >= 0
+        counts["share_of_kept"] = (
+            round(counts["kept_qualifying"] / counts["kept"], 4)
+            if counts["kept"] else None)
+        out[label] = counts
+    return out
 
 
 def population(tf, params):
@@ -160,7 +262,8 @@ def population_with_accounting(tf, params):
         accounting = {
             "touches": len(touches), "filtered": filtered,
             "sim_none_censored": sim_none, "rows": 0,
-            "overlap_dropped": 0, "kept": 0}
+            "overlap_dropped": 0, "kept": 0,
+            "subsets": subset_denominators(R, [], params)}
         assert accounting["touches"] == (
             filtered + sim_none), accounting
         return R, accounting
@@ -191,7 +294,8 @@ def population_with_accounting(tf, params):
         "touches": len(touches), "filtered": filtered,
         "sim_none_censored": sim_none, "rows": len(rows),
         "overlap_dropped": len(rows) - len(keep),
-        "kept": len(keep)}
+        "kept": len(keep),
+        "subsets": subset_denominators(R, keep, params)}
     assert accounting["touches"] == (
         filtered + sim_none + len(rows)), accounting
     assert len(rows) == len(keep) + accounting[
@@ -224,40 +328,72 @@ def _finite_rs(rs):
     return clean, nonfinite, censored
 
 
+_NP_INT = (np.int8, np.int16, np.int32, np.int64,
+           np.uint8, np.uint16, np.uint32, np.uint64)
+_NP_NUM = _NP_INT + (np.float16, np.float32, np.float64)
+
+
 def _fin(x):
     """Finite float or None; exact plain/numpy numbers only — a
     float subclass lies through __float__ (stored -5 claims
-    +999) and can flip between check and use (scripts7c)."""
-    if type(x).__module__ not in ("builtins", "numpy") \
-            or type(x).__name__ not in (
-                "int", "float", "int64", "int32",
-                "float64", "float32"):
-        return None
-    try:
+    +999) and can flip between check and use (scripts7c).
+    Real numpy scalar classes only: a fake class named
+    numpy.float64 is not a measurement."""
+    if type(x) in (int, float):
         v = float(x)
-    except (TypeError, ValueError, OverflowError):
+    elif type(x) in _NP_NUM:
+        v = float(x.item())
+    else:
         return None
     return v if _isfinite(v) else None
 
 
 def _dir_ok(d):
-    return (type(d).__module__ in ("builtins", "numpy") and type(d).__name__ in ("int", "int64", "int32")) and int(d) in (1, -1)
+    return (type(d) is int or type(d) in _NP_INT) and int(d) in (1, -1)
 
 
 def _idx_ok(i, n):
-    return ((type(i).__module__ in ("builtins", "numpy") and type(i).__name__ in ("int", "int64", "int32"))
+    return ((type(i) is int or type(i) in _NP_INT)
             and 0 <= int(i) < n)
 
-def stats(R, label):
+def _denominator_suffix(subset):
+    if not isinstance(subset, dict):
+        return ""
+    return (
+        f" qualifying={subset.get('kept_qualifying')} "
+        f"of_kept={subset.get('kept')} "
+        f"share_of_kept={subset.get('share_of_kept')} "
+        f"excluded_valid={subset.get('kept_excluded_valid')} "
+        f"classification_invalid={subset.get('kept_invalid')} "
+        f"rows_qualifying={subset.get('rows_qualifying')} "
+        f"of_rows={subset.get('rows')} "
+        f"overlap_dropped_qualifying="
+        f"{subset.get('overlap_dropped_qualifying')}")
+
+
+def stats(R, label, subset=None):
     _clean, _nf, _cen = _finite_rs(
         list(R.r) if len(R) and "r" in R else [])
+    suffix = _denominator_suffix(subset)
+    _times = pd.Series(pd.to_datetime(
+        [t if type(t) is str or hasattr(t, "year") else None
+         for t in (R.time if "time" in R else [])],
+        errors="coerce"), index=R.index)
+    _invalid_time = int(_times.isna().sum())
     if not _clean:
-        print(f"{label:28s} n=0 INCONCLUSIVE nonfinite={_nf} "
-              f"censored={_cen}")
+        print(f"{label:28s} n=0 INCONCLUSIVE rows={len(R)} "
+              f"nonfinite={_nf} censored={_cen} "
+              f"invalid_time={_invalid_time}{suffix}")
         return 0
-    R = R[[_fin(v) is not None for v in R.r]]
-    mid = R.time.median()
-    h1, h2 = R[R.time < mid], R[R.time >= mid]
+    R = R[[_fin(v) is not None and abs(_fin(v)) <= 1e6
+           for v in R.r]]
+    R = R.assign(time=_times.loc[R.index])
+    valid_time = R.time.notna()
+    invalid_time = int((~valid_time).sum())
+    Rt = R[valid_time]
+    mid = Rt.time.median() if len(Rt) else None
+    h1 = Rt[Rt.time < mid] if len(Rt) else Rt
+    h2 = Rt[Rt.time >= mid] if len(Rt) else Rt
     _loss = abs(R.r[R.r < 0].sum())
     pf = (R.r[R.r > 0].sum() / _loss) if _loss else None
     pf_s = f"{pf:.2f}" if pf is not None else "n/a"
@@ -265,8 +401,9 @@ def stats(R, label):
     h2_s = f"{h2.r.mean():+.3f}" if len(h2) else "n/a"
     print(f"{label:28s} n={len(R):4d} exp={R.r.mean():+.3f} "
           f"PF={pf_s} tot={R.r.sum():+7.1f} "
-          f"H1={h1_s} H2={h2_s} "
-          f"nonfinite={_nf}")
+          f"H1(n={len(h1)})={h1_s} H2(n={len(h2)})={h2_s} "
+          f"invalid_time={invalid_time} "
+          f"nonfinite={_nf} censored={_cen}{suffix}")
     return len(R)
 
 
@@ -279,12 +416,21 @@ def main() -> int:
         R, accounting = population_with_accounting(tf, params)
         print(f"\n=== {tf} QM checklist (1.5R floor, non-overlap) ===")
         print(f"population {tf}: {accounting}")
-        total += stats(R, "ALL touches") or 0
-        stats(R[R.wait <= params.max_retrace_bars], "current clock expiry")
-        for th in (1, 2, 3, 4):
-            stats(R[R.conviction >= th], f"conviction>={th}")
-        stats(R[R.rej], "rejection candle")
-        stats(R[~R.rej], "no rejection")
+        total += stats(R, "ALL touches", subset={
+            "kept_qualifying": len(R),
+            "kept": accounting["kept"],
+            "share_of_kept": 1.0 if len(R) else None,
+            "kept_excluded_valid": 0, "kept_invalid": 0,
+            "rows_qualifying": accounting["rows"],
+            "rows": accounting["rows"],
+            "overlap_dropped_qualifying":
+                accounting["overlap_dropped"]}) or 0
+        for label in SUBSET_LABELS:
+            sub = R[subset_mask(R, label, params)]
+            subset = accounting["subsets"][label]
+            assert len(sub) == subset["kept_qualifying"], (
+                label, len(sub), subset)
+            stats(sub, label, subset=subset)
     if not total:
         print("INCONCLUSIVE: no QM touches on either timeframe")
         return 3

@@ -137,6 +137,11 @@ def _finite_rs(rs):
     return clean, nonfinite, censored
 
 
+_NP_INT = (np.int8, np.int16, np.int32, np.int64,
+           np.uint8, np.uint16, np.uint32, np.uint64)
+_NP_NUM = _NP_INT + (np.float16, np.float32, np.float64)
+
+
 def _fin(x):
     """Finite float or None; exact stored types only
     (scripts7a: float() read a lying subclass/__float__/
@@ -148,9 +153,7 @@ def _fin(x):
         if abs(x) > 10 ** 18:
             return None
         v = float(x)
-    elif (type(x).__module__ == "numpy"
-            and type(x).__name__ in (
-                "float64", "float32", "int64", "int32")):
+    elif type(x) in _NP_NUM:
         v = float(x.item())
     else:
         return None
@@ -162,16 +165,14 @@ def _dir_ok(d):
     # passed the old type-name check (scripts7a).
     if type(d) is int:
         return d in (1, -1)
-    return (type(d).__module__ == "numpy"
-            and type(d).__name__ in ("int64", "int32")
+    return (type(d) in _NP_INT
             and int(d.item()) in (1, -1))
 
 
 def _idx_ok(i, n):
     if type(i) is int:
         v = i
-    elif (type(i).__module__ == "numpy"
-            and type(i).__name__ in ("int64", "int32")):
+    elif type(i) in _NP_INT:
         v = int(i.item())
     else:
         return False
@@ -235,27 +236,229 @@ def nonoverlap(rows):
 
 
 def stats(rows):
-    clean, _nf, _cen = _finite_rs([x[1] for x in rows or []])
-    rows = [x for x in rows or []
-            if _fin(x[1]) is not None]
+    rows = list(rows or [])
+    raw_rows = len(rows)
+    well_formed = [x for x in rows
+                   if type(x) in (tuple, list) and len(x) >= 3
+                   and _idx_ok(x[0], 10 ** 18)]
+    invalid_rows = raw_rows - len(well_formed)
+    rows = well_formed
+    clean, _nf, _cen = _finite_rs([x[1] for x in rows])
+    rows = [x for x in rows
+            if _fin(x[1]) is not None
+            and abs(_fin(x[1])) <= 1e6]
     if not rows:
-        return {"n": 0, "nonfinite": _nf, "censored": _cen}
+        _ts = pd.Series(pd.to_datetime(
+            [x[2] if type(x[2]) is str or hasattr(x[2], "year")
+             else None for x in well_formed],
+            errors="coerce"))
+        return {"n": 0, "rows": raw_rows,
+                "invalid_rows": invalid_rows, "h1_n": 0,
+                "h2_n": 0,
+                "invalid_time_n": int(_ts.isna().sum()),
+                "nonfinite": _nf, "censored": _cen}
     r = np.array(clean)
-    ts = pd.Series([x[2] for x in rows])
+    ts = pd.Series(pd.to_datetime(
+        [x[2] if type(x[2]) is str or hasattr(x[2], "year")
+         else None for x in rows], errors="coerce"))
+    invalid_time = int(ts.isna().sum())
     mid = ts.median()
-    h1 = r[ts < mid]
-    h2 = r[ts >= mid]
+    h1 = r[(ts < mid).to_numpy()]
+    h2 = r[(ts >= mid).to_numpy()]
     pf = (r[r > 0].sum() / abs(r[r < 0].sum())
           if (r < 0).any() and r[r < 0].sum() != 0 else None)
-    return {"n": len(r), "nonfinite": _nf, "censored": _cen, "exp": round(float(r.mean()), 3),
+    return {"n": len(r), "rows": raw_rows,
+            "invalid_rows": invalid_rows,
+            "h1_n": int(len(h1)), "h2_n": int(len(h2)),
+            "invalid_time_n": invalid_time,
+            "nonfinite": _nf, "censored": _cen, "exp": round(float(r.mean()), 3),
             "pf": round(float(pf), 2) if pf is not None else None,
             "tot": round(float(r.sum()), 1),
             "h1": round(float(h1.mean()), 3) if len(h1) else None,
             "h2": round(float(h2.mean()), 3) if len(h2) else None}
 
 
+def subset_stats(raw_rows_list, kept_rows_list,
+                 baseline_kept, baseline_label):
+    """Pattern subset stats with its denominator story.
+
+    Pattern n alone hid raw assignments before non-overlap,
+    overlap drops inside the pattern, and the baseline kept
+    population the subset is compared against.  Kept pattern
+    rows are greedy-spaced on their own, so the ratio is
+    kept_vs_baseline_kept (a count ratio), never dressed as
+    a subset share of baseline members.
+    """
+    raw_rows_list = list(raw_rows_list or [])
+    kept_rows_list = list(kept_rows_list or [])
+    raw = len(raw_rows_list)
+    kept = len(kept_rows_list)
+    if kept > raw:
+        raise ValueError(
+            f"subset kept {kept} exceeds raw {raw}")
+    from collections import Counter as _Counter
+    try:
+        phantom = _Counter(kept_rows_list or []) - _Counter(
+            raw_rows_list or [])
+    except TypeError as exc:
+        raise ValueError(f"unhashable subset rows: {exc}")
+    if phantom:
+        # Fabricated/duplicated kept rows dressed as a
+        # subset of raw with overlap_dropped=0.
+        raise ValueError(
+            f"subset kept rows not in raw: {list(phantom)[:3]}")
+    if type(baseline_kept) in _NP_INT:
+        baseline_kept = int(baseline_kept)
+    if type(baseline_kept) is not int or baseline_kept < 0:
+        raise ValueError(f"bad baseline denominator "
+                         f"{baseline_kept!r}")
+    for _row in list(raw_rows_list or []) + list(
+            kept_rows_list or []):
+        if (type(_row) not in (tuple, list) or len(_row) < 3
+                or not _idx_ok(_row[0], 10 ** 18)
+                or _fin(_row[1]) is None):
+            raise ValueError(f"malformed subset row {_row!r}")
+    out = stats(kept_rows_list)
+    out.update({
+        "raw_rows": raw,
+        "overlap_dropped": raw - kept,
+        "baseline_kept_denominator": baseline_kept,
+        "baseline_label": baseline_label,
+        "kept_vs_baseline_kept": (
+            round(kept / baseline_kept, 4)
+            if baseline_kept else None),
+        "measured_n_vs_baseline_kept": (
+            round(out["n"] / baseline_kept, 4)
+            if baseline_kept else None)})
+    return out
+
+
+def pattern_buckets(touch_rows):
+    """Aligned/against/indecision pattern buckets for QM rows.
+
+    touch_rows: (touch_index, r, time, direction, patterns,
+    atr_ok).  Indecision patterns (direction 0) used to fall
+    between aligned and against and vanish; junk names/
+    directions and duplicate assignments were absorbed
+    silently.  Every assignment is now counted exactly once:
+    aligned + against + indecision + invalid + duplicates
+    == assignments, and touches with/without patterns
+    reconcile against the row denominator.
+    """
+    touch_rows = list(touch_rows or [])
+    invalid_touch_rows = 0
+    invalid_names: dict[str, int] = {}
+    atr_invalid_names: dict[str, int] = {}
+    aligned, against, indecision = {}, {}, {}
+    assignments = invalid = duplicates = 0
+    touches_with = multi = 0
+    only_invalid_touches = 0
+    atr_invalid_assignments = 0
+    max_per_touch = 0
+    atr_invalid_touches = 0
+    for _row in touch_rows:
+        if type(_row) not in (tuple, list) or len(_row) != 6:
+            invalid_touch_rows += 1
+            continue
+        ti, r, ts, direction, patterns, atr_ok = _row
+        if type(atr_ok) is np.bool_:
+            atr_ok = bool(atr_ok)
+        if atr_ok is not True:
+            atr_invalid_touches += 1
+        _container_invalid = False
+        if type(patterns) in (str, bytes, dict) \
+                or patterns is None:
+            if patterns is not None:
+                assignments += 1
+                invalid += 1
+                _container_invalid = True
+            patterns = []
+        else:
+            patterns = list(patterns)
+        seen = set()
+        valid_here = 0
+        for item in patterns:
+            assignments += 1
+            try:
+                name, pdir = item
+            except (TypeError, ValueError):
+                invalid += 1
+                continue
+            if type(pdir) in _NP_INT:
+                pdir = int(pdir)
+            if (type(name) is not str or not name
+                    or type(pdir) is not int
+                    or pdir not in (1, -1, 0)
+                    or not _dir_ok(direction)
+                    or not _idx_ok(ti, 10 ** 18)
+                    or _fin(r) is None):
+                invalid += 1
+                if type(name) is str and name:
+                    invalid_names[name] = (
+                        invalid_names.get(name, 0) + 1)
+                continue
+            if (name, pdir) in seen:
+                duplicates += 1
+                continue
+            seen.add((name, pdir))
+            if atr_ok is not True:
+                # Counted, never measured as pattern evidence
+                # (measure_tf excludes ATR-invalid bars too).
+                atr_invalid_assignments += 1
+                atr_invalid_names[name] = (
+                    atr_invalid_names.get(name, 0) + 1)
+                continue
+            valid_here += 1
+            if pdir == 0:
+                bucket = indecision
+            elif pdir == direction:
+                bucket = aligned
+            else:
+                bucket = against
+            bucket.setdefault(name, []).append((ti, r, ts))
+        if valid_here:
+            touches_with += 1
+        elif patterns or _container_invalid:
+            only_invalid_touches += 1
+        if valid_here >= 2:
+            multi += 1
+        max_per_touch = max(max_per_touch, valid_here)
+    accounting = {
+        "row_touches": len(touch_rows) - invalid_touch_rows,
+        "touches_with_patterns": touches_with,
+        "touches_without_patterns":
+            len(touch_rows) - invalid_touch_rows
+            - touches_with - only_invalid_touches,
+        "multi_pattern_touches": multi,
+        "max_assignments_per_touch": max_per_touch,
+        "assignments": assignments,
+        "aligned_assignments":
+            sum(len(v) for v in aligned.values()),
+        "against_assignments":
+            sum(len(v) for v in against.values()),
+        "indecision_assignments":
+            sum(len(v) for v in indecision.values()),
+        "invalid_assignments": invalid,
+        "duplicate_assignments_dropped": duplicates,
+        "atr_invalid_touches": atr_invalid_touches,
+        "atr_invalid_assignments": atr_invalid_assignments,
+        "touches_with_valid_patterns": touches_with,
+        "touches_with_only_invalid_assignments":
+            only_invalid_touches,
+        "invalid_touch_rows": invalid_touch_rows,
+        "invalid_pattern_names": invalid_names,
+        "atr_invalid_pattern_names": atr_invalid_names}
+    assert accounting["assignments"] == (
+        accounting["aligned_assignments"]
+        + accounting["against_assignments"]
+        + accounting["indecision_assignments"]
+        + invalid + duplicates
+        + atr_invalid_assignments), accounting
+    return aligned, against, indecision, accounting
+
+
 def _n_ok(n):
-    return type(n).__name__ in ("int", "int64", "int32") \
+    return (type(n) is int or type(n) in _NP_INT) \
         and int(n) >= 30
 
 
@@ -271,14 +474,28 @@ def _verdict(a, ag, base):
     # scripts9b: corrupt R dropped upstream censors the
     # sample — survivors cannot mint EARNS/INVERTS.
     for _leg in (a, ag, base):
-        _nf = _leg.get("nonfinite", 0)
-        if type(_nf) is not int or _nf != 0:
-            return "noise/thin"
+        for _key in ("nonfinite", "censored", "invalid_time_n",
+                     "invalid_rows"):
+            # Missing gate key is unknown, never zero.
+            if _key not in _leg:
+                return "noise/thin"
+            _v = _leg[_key]
+            if type(_v) is not int or _v != 0:
+                return "noise/thin"
+    # A 1/29 half split is not two measured halves.
+    if not (type(a.get("h1_n")) is int and a["h1_n"] >= 10
+            and type(a.get("h2_n")) is int
+            and a["h2_n"] >= 10
+            and a["h1_n"] + a["h2_n"] == int(a["n"])):
+        return "noise/thin"
     exp, ag_exp, base_exp = (_fin(a.get("exp")),
                              _fin(ag.get("exp")),
                              _fin(base.get("exp")))
     h1, h2 = _fin(a.get("h1")), _fin(a.get("h2"))
     if None in (exp, ag_exp, base_exp, h1, h2):
+        return "noise/thin"
+    if max(abs(exp), abs(ag_exp), abs(base_exp),
+           abs(h1), abs(h2)) > 1e6:
         return "noise/thin"
     delta = exp - base_exp
     if delta >= 0.08 and h1 > 0 and h2 > 0 and exp > ag_exp:
@@ -299,50 +516,180 @@ def measure_tf(tf):
     base, base_pb = [], []
     aligned: dict[str, list] = {}
     against: dict[str, list] = {}
+    indecision: dict[str, list] = {}
     aligned_pb: dict[str, list] = {}
+    against_pb: dict[str, list] = {}
+    indecision_pb: dict[str, list] = {}
+    censored: dict[str, dict] = {}
+    invalid_names: dict[str, int] = {}
+    # Eligible-bar denominator: bias=0 / ATR-invalid bars and
+    # sim-None rows used to vanish before raw_rows, and
+    # indecision patterns masqueraded as aligned.
+    pop = {"scanned_bars": 0, "bias_zero_bars": 0,
+           "atr_invalid_bars": 0, "eligible_bars": 0,
+           "baseline_attempted": 0, "baseline_sim_none": 0,
+           "pattern_assignments": 0,
+           "invalid_assignments": 0,
+           "duplicate_assignments_dropped": 0,
+           "sim_none_assignment_bars": 0,
+           "sim_none_assignments": 0,
+           "eligible_pullback_bars": 0,
+           "baseline_pullback_attempted": 0,
+           "baseline_pullback_sim_none": 0,
+           "invalid_pullback_assignments": 0,
+           "duplicate_pullback_assignments": 0,
+           "sim_none_pullback_assignments": 0}
     for t in range(60, len(df) - 1):
+        pop["scanned_bars"] += 1
         d = int(bias[t])
-        if d == 0 or not np.isfinite(atr[t]) or atr[t] <= 0:
+        if d == 0:
+            pop["bias_zero_bars"] += 1
             continue
+        if not np.isfinite(atr[t]) or atr[t] <= 0:
+            pop["atr_invalid_bars"] += 1
+            continue
+        pop["eligible_bars"] += 1
         pats = patterns_at(o, h, l, c, float(atr[t]), t)
         pullback = abs(c[t] - ema50[t]) <= 0.5 * atr[t]
+        if pullback:
+            pop["eligible_pullback_bars"] += 1
+        attempted = t % 4 == 0 or bool(pats)
+        r = simulate(o, h, l, c, t, d, float(atr[t])) \
+            if attempted else None
         if t % 4 == 0:
-            r = simulate(o, h, l, c, t, d, float(atr[t]))
-            if r is not None:
+            pop["baseline_attempted"] += 1
+            if pullback:
+                pop["baseline_pullback_attempted"] += 1
+            if r is None:
+                pop["baseline_sim_none"] += 1
+                if pullback:
+                    pop["baseline_pullback_sim_none"] += 1
+            else:
                 base.append((t, r, times[t]))
                 if pullback:
                     base_pb.append((t, r, times[t]))
-        for name, pdir in pats:
-            if pdir == 0:
-                key, bucket = name, aligned  # indecision: own read
-                r = simulate(o, h, l, c, t, d, float(atr[t]))
-                if r is not None:
-                    bucket.setdefault(key, []).append((t, r, times[t]))
+        if pats and r is None:
+            pop["sim_none_assignment_bars"] += 1
+        seen = set()
+        for item in pats or []:
+            pop["pattern_assignments"] += 1
+            try:
+                name, pdir = item
+            except (TypeError, ValueError):
+                pop["invalid_assignments"] += 1
+                if pullback:
+                    pop["invalid_pullback_assignments"] += 1
                 continue
-            r = simulate(o, h, l, c, t, d, float(atr[t]))
+            if type(pdir) in _NP_INT:
+                pdir = int(pdir)
+            if (type(name) is not str or not name
+                    or type(pdir) is not int
+                    or pdir not in (1, -1, 0)):
+                pop["invalid_assignments"] += 1
+                if pullback:
+                    pop["invalid_pullback_assignments"] += 1
+                if type(name) is str and name:
+                    invalid_names[name] = (
+                        invalid_names.get(name, 0) + 1)
+                continue
+            if (name, pdir) in seen:
+                pop["duplicate_assignments_dropped"] += 1
+                if pullback:
+                    pop["duplicate_pullback_assignments"] += 1
+                continue
+            seen.add((name, pdir))
             if r is None:
+                # Censored assignment, counted per pattern —
+                # never a vanished pattern name.
+                pop["sim_none_assignments"] += 1
+                if pullback:
+                    pop["sim_none_pullback_assignments"] += 1
+                leg = ("indecision" if pdir == 0 else
+                       "aligned" if pdir == d else "against")
+                entry = censored.setdefault(name, {
+                    "aligned": 0, "against": 0, "indecision": 0,
+                    "aligned_pullback": 0, "against_pullback": 0,
+                    "indecision_pullback": 0})
+                entry[leg] += 1
+                if pullback:
+                    entry[f"{leg}_pullback"] += 1
                 continue
-            if pdir == d:
+            if pdir == 0:
+                indecision.setdefault(name, []).append(
+                    (t, r, times[t]))
+                if pullback:
+                    indecision_pb.setdefault(name, []).append(
+                        (t, r, times[t]))
+            elif pdir == d:
                 aligned.setdefault(name, []).append((t, r, times[t]))
                 if pullback:
                     aligned_pb.setdefault(name, []).append(
                         (t, r, times[t]))
             else:
                 against.setdefault(name, []).append((t, r, times[t]))
-    base_s = stats(nonoverlap(base))
-    base_pb_s = stats(nonoverlap(base_pb))
+                if pullback:
+                    against_pb.setdefault(name, []).append(
+                        (t, r, times[t]))
+    assert pop["scanned_bars"] == (
+        pop["bias_zero_bars"] + pop["atr_invalid_bars"]
+        + pop["eligible_bars"]), pop
+    _bucket_raw = sum(
+        len(v) for bucket in (aligned, against, indecision)
+        for v in bucket.values())
+    assert pop["pattern_assignments"] == (
+        _bucket_raw + pop["invalid_assignments"]
+        + pop["duplicate_assignments_dropped"]
+        + pop["sim_none_assignments"]), pop
+    pop["baseline_rows"] = len(base)
+    pop["baseline_pullback_rows"] = len(base_pb)
+    base_kept = nonoverlap(base)
+    base_pb_kept = nonoverlap(base_pb)
+    base_s = subset_stats(base, base_kept, len(base_kept),
+                          "baseline_bias_kept")
+    base_pb_s = subset_stats(base_pb, base_pb_kept,
+                             len(base_pb_kept),
+                             "baseline_pullback_kept")
     out = {"baseline_bias": base_s, "baseline_pullback": base_pb_s,
-           "patterns": {}}
-    for name in sorted(set(aligned) | set(against)):
-        a = stats(nonoverlap(aligned.get(name, [])))
-        ag = stats(nonoverlap(against.get(name, [])))
-        ap = stats(nonoverlap(aligned_pb.get(name, [])))
+           "population": pop, "patterns": {}}
+    for name in sorted(set(aligned) | set(against)
+                       | set(indecision) | set(censored)
+                       | set(invalid_names)):
+        a = subset_stats(aligned.get(name, []),
+                         nonoverlap(aligned.get(name, [])),
+                         len(base_kept), "baseline_bias_kept")
+        ag = subset_stats(against.get(name, []),
+                          nonoverlap(against.get(name, [])),
+                          len(base_kept), "baseline_bias_kept")
+        ind = subset_stats(indecision.get(name, []),
+                           nonoverlap(indecision.get(name, [])),
+                           len(base_kept), "baseline_bias_kept")
+        ap = subset_stats(aligned_pb.get(name, []),
+                          nonoverlap(aligned_pb.get(name, [])),
+                          len(base_pb_kept),
+                          "baseline_pullback_kept")
+        ind_pb = subset_stats(
+            indecision_pb.get(name, []),
+            nonoverlap(indecision_pb.get(name, [])),
+            len(base_pb_kept), "baseline_pullback_kept")
+        ag_pb = subset_stats(
+            against_pb.get(name, []),
+            nonoverlap(against_pb.get(name, [])),
+            len(base_pb_kept), "baseline_pullback_kept")
         delta = (round(a["exp"] - base_s["exp"], 3)
                  if a.get("exp") is not None
                  and base_s.get("exp") is not None else None)
         verdict = _verdict(a, ag, base_s)
         out["patterns"][name] = {
-            "aligned": a, "against": ag, "aligned_pullback": ap,
+            "aligned": a, "against": ag, "indecision": ind,
+            "aligned_pullback": ap,
+            "against_pullback": ag_pb,
+            "indecision_pullback": ind_pb,
+            "censored_assignments": censored.get(name, {
+                "aligned": 0, "against": 0, "indecision": 0,
+                "aligned_pullback": 0, "against_pullback": 0,
+                "indecision_pullback": 0}),
+            "invalid_assignments": invalid_names.get(name, 0),
+            "atr_invalid_assignments": 0,
             "delta_vs_baseline": delta, "verdict": verdict}
     return out
 
@@ -365,7 +712,7 @@ def measure_qm(tf):
     touches = []
     for t in range(len(df)):
         touches += eng.process(o, h, l, c, t, collect=True)
-    rows, aligned, against = [], {}, {}
+    rows, touch_rows = [], []
     filtered = sim_none = 0
     for tc in touches:
         if (_fin(tc.target_r) is None or tc.target_r < 1.5
@@ -382,14 +729,14 @@ def measure_qm(tf):
         r = sim[3]  # net: _simulate charged SPREAD/risk
         ti = tc.touch_index
         rows.append((ti, r, df.index[ti]))
-        for name, pdir in patterns_at(o, h, l, c,
-                                      float(atr[ti]), ti):
-            if pdir == tc.direction:
-                aligned.setdefault(name, []).append(
-                    (ti, r, df.index[ti]))
-            elif pdir == -tc.direction:
-                against.setdefault(name, []).append(
-                    (ti, r, df.index[ti]))
+        atr_ok = (_fin(atr[ti]) is not None
+                  and float(atr[ti]) > 0)
+        touch_rows.append((
+            ti, r, df.index[ti], tc.direction,
+            patterns_at(o, h, l, c, float(atr[ti]), ti),
+            atr_ok))
+    aligned, against, indecision, pattern_accounting = \
+        pattern_buckets(touch_rows)
     hold = params.max_hold_bars
     def no(rs):
         out, last = [], -10 ** 9
@@ -399,12 +746,14 @@ def measure_qm(tf):
                 last = t + hold
         return out
     kept = no(rows)
-    base = stats(kept)
+    base = subset_stats(rows, kept, len(kept),
+                        "baseline_qm_kept")
     accounting = {
         "touches": len(touches), "filtered": filtered,
         "sim_none_censored": sim_none, "rows": len(rows),
         "overlap_dropped": len(rows) - len(kept),
-        "kept": len(kept)}
+        "kept": len(kept),
+        "pattern_subsets": pattern_accounting}
     assert accounting["touches"] == (
         filtered + sim_none + len(rows)), accounting
     out = {"baseline_qm": base, "patterns": {},
@@ -413,13 +762,30 @@ def measure_qm(tf):
                f"QM {tf} touches, clock params widened, "
                "min_target_r=1.5, spread $0.24 charged once "
                "inside _simulate, non-overlap by "
-               "max_hold_bars; pre-fix QM rows stale, "
-               "rerun supersedes, never adjust")}
-    for name in sorted(set(aligned) | set(against)):
-        a = stats(no(aligned.get(name, [])))
-        ag = stats(no(against.get(name, [])))
+               "max_hold_bars; pattern subsets name raw/"
+               "overlap/baseline-kept denominators and "
+               "indecision assignments; pre-fix QM rows "
+               "stale, rerun supersedes, never adjust")}
+    for name in sorted(
+            set(aligned) | set(against) | set(indecision)
+            | set(pattern_accounting["invalid_pattern_names"])
+            | set(pattern_accounting[
+                "atr_invalid_pattern_names"])):
+        a = subset_stats(aligned.get(name, []),
+                         no(aligned.get(name, [])),
+                         len(kept), "baseline_qm_kept")
+        ag = subset_stats(against.get(name, []),
+                          no(against.get(name, [])),
+                          len(kept), "baseline_qm_kept")
+        ind = subset_stats(indecision.get(name, []),
+                           no(indecision.get(name, [])),
+                           len(kept), "baseline_qm_kept")
         out["patterns"][name] = {
-            "aligned": a, "against": ag,
+            "aligned": a, "against": ag, "indecision": ind,
+            "invalid_assignments": pattern_accounting[
+                "invalid_pattern_names"].get(name, 0),
+            "atr_invalid_assignments": pattern_accounting[
+                "atr_invalid_pattern_names"].get(name, 0),
             "delta_vs_baseline": (
                 round(a["exp"] - base["exp"], 3)
                 if a["n"] and base["n"] else None)}
@@ -467,16 +833,29 @@ def main():
         b = result[tf]["baseline_bias"]
         print(f"\n=== {tf} bias baseline n={b['n']} "
               f"exp={b.get('exp')} H1={b.get('h1')} H2={b.get('h2')}")
+        print(f"population {tf}: {result[tf]['population']}")
         for name, v in result[tf]["patterns"].items():
             a = v["aligned"]
-            if a["n"] >= 10 or v["against"]["n"] >= 10:
+            if (a["n"] >= 10 or v["against"]["n"] >= 10
+                    or v["indecision"]["n"] >= 10):
                 print(f"  {name:32s} al n={a['n']:4d} "
+                      f"raw={a['raw_rows']} "
+                      f"overlap_dropped={a['overlap_dropped']} "
+                      f"vs_baseline_kept_n="
+                      f"{a['baseline_kept_denominator']} "
                       f"exp={a.get('exp')} d={v['delta_vs_baseline']} "
-                      f"H1={a.get('h1')} H2={a.get('h2')} "
+                      f"H1(n={a.get('h1_n')})={a.get('h1')} "
+                      f"H2(n={a.get('h2_n')})={a.get('h2')} "
                       f"ag n={v['against']['n']:4d} "
+                      f"raw={v['against']['raw_rows']} "
                       f"exp={v['against'].get('exp')} "
                       f"pb n={v['aligned_pullback']['n']:4d} "
+                      f"raw={v['aligned_pullback']['raw_rows']} "
+                      f"vs_pb_kept_n="
+                      f"{v['aligned_pullback']['baseline_kept_denominator']} "
                       f"exp={v['aligned_pullback'].get('exp')} "
+                      f"indecision n={v['indecision']['n']:4d} "
+                      f"raw={v['indecision']['raw_rows']} "
                       f"{v['verdict']}")
     for tf in ("M5", "M15"):
         result[f"QM_{tf}"] = measure_qm(tf)
@@ -486,12 +865,21 @@ def main():
               f"{result[f'QM_{tf}']['population']}")
         print(result[f"QM_{tf}"]["population_basis"])
         for name, v in result[f"QM_{tf}"]["patterns"].items():
-            if v["aligned"]["n"] >= 10 or v["against"]["n"] >= 10:
+            if (v["aligned"]["n"] >= 10 or v["against"]["n"] >= 10
+                    or v["indecision"]["n"] >= 10):
                 print(f"  {name:32s} al n={v['aligned']['n']:4d} "
+                      f"raw={v['aligned']['raw_rows']} "
+                      f"overlap_dropped="
+                      f"{v['aligned']['overlap_dropped']} "
+                      f"vs_baseline_kept_n="
+                      f"{v['aligned']['baseline_kept_denominator']} "
                       f"exp={v['aligned'].get('exp')} "
                       f"d={v['delta_vs_baseline']} "
                       f"ag n={v['against']['n']:4d} "
-                      f"exp={v['against'].get('exp')}")
+                      f"raw={v['against']['raw_rows']} "
+                      f"exp={v['against'].get('exp')} "
+                      f"indecision n={v['indecision']['n']:4d} "
+                      f"raw={v['indecision']['raw_rows']}")
     if not sum(result[tf]["baseline_bias"]["n"] for tf in ("M5", "M15", "H1", "H4", "D1")):
         print("INCONCLUSIVE: zero measured sample — "
               "report not overwritten")

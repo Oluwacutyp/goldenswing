@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -82,7 +83,8 @@ POPULATION_BASIS = (
     "expiry, spread $0.24 charged once inside _simulate, "
     "non-overlap by exit bar, halves by bar count; "
     "sim-none censored and overlap drops counted, "
-    "never silent")
+    "never silent; halves/exit-reasons/conviction subsets "
+    "name their kept denominator, excluded and invalid")
 
 
 def run(df, params):
@@ -149,74 +151,200 @@ def _finite_rs(rs):
     return clean, nonfinite, censored
 
 
+_NP_INT = (np.int8, np.int16, np.int32, np.int64,
+           np.uint8, np.uint16, np.uint32, np.uint64)
+_NP_NUM = _NP_INT + (np.float16, np.float32, np.float64)
+
+
 def _fin(x):
     """Finite float or None; exact plain/numpy numbers only — a
     float subclass lies through __float__ (stored -5 claims
-    +999) and can flip between check and use (scripts7c)."""
-    if type(x).__module__ not in ("builtins", "numpy") \
-            or type(x).__name__ not in (
-                "int", "float", "int64", "int32",
-                "float64", "float32"):
-        return None
-    try:
+    +999) and can flip between check and use (scripts7c).
+    Real numpy scalar classes only, never name spoofs."""
+    if type(x) in (int, float):
         v = float(x)
-    except (TypeError, ValueError, OverflowError):
+    elif type(x) in _NP_NUM:
+        v = float(x.item())
+    else:
         return None
     return v if _isfinite(v) else None
 
 
 def _dir_ok(d):
-    return (type(d).__module__ in ("builtins", "numpy") and type(d).__name__ in ("int", "int64", "int32")) and int(d) in (1, -1)
+    return (type(d) is int or type(d) in _NP_INT) and int(d) in (1, -1)
 
 
 def _idx_ok(i, n):
-    return ((type(i).__module__ in ("builtins", "numpy") and type(i).__name__ in ("int", "int64", "int32"))
+    return ((type(i) is int or type(i) in _NP_INT)
             and 0 <= int(i) < n)
 
 def stats(trades, n_bars):
-    if type(n_bars).__name__ not in ("int", "int64", "int32") \
+    if not (type(n_bars) is int or type(n_bars) in _NP_INT) \
             or int(n_bars) <= 0:
-        n_bars = 0
+        # Junk n_bars silently rewrote both halves before.
+        raise ValueError(f"bad n_bars {n_bars!r}")
+    n_bars = int(n_bars)
     _raw = list(trades or [])
     trades = [tr for tr in _raw
               if isinstance(tr, dict)
-              and _idx_ok(tr.get("touch"), 10 ** 18)
-              and _idx_ok(tr.get("exit"), 10 ** 18)]
+              and _idx_ok(tr.get("touch"), n_bars)
+              and _idx_ok(tr.get("exit"), n_bars)
+              and int(tr["exit"]) >= int(tr["touch"])]
     # non-overlap: next touch strictly after previous exit
     kept, last_exit = [], -1
     for tr in sorted(trades, key=lambda x: x["touch"]):
         if tr["touch"] > last_exit:
             kept.append(tr)
             last_exit = tr["exit"]
-    def agg(rows):
+    def agg(rows, denominator_kept=None):
         _clean, _nf, _cen = _finite_rs([x.get("r") for x in rows])
+        base = {"rows": len(rows), "nonfinite": _nf,
+                "censored": _cen}
+        if denominator_kept is not None:
+            # Half n alone hid the kept population it was
+            # drawn from and the rows in the other half.
+            base["denominator_kept"] = denominator_kept
+            base["excluded_rows"] = denominator_kept - len(rows)
+            base["share_of_kept_rows"] = (
+                round(len(rows) / denominator_kept, 4)
+                if denominator_kept else None)
         if not _clean:
-            return {"n": 0, "nonfinite": _nf, "censored": _cen}
+            return {"n": 0, **base}
         rs = np.array(_clean)
         wins = rs[rs > 0].sum()
         losses = -rs[rs < 0].sum()
-        return {"n": len(_clean), "nonfinite": _nf,
-                "censored": _cen, "exp_r": round(float(rs.mean()), 4),
+        return {"n": len(_clean), **base,
+                "exp_r": round(float(rs.mean()), 4),
                 "total_r": round(float(rs.sum()), 2),
                 "pf": round(float(wins / losses), 3) if losses else None,
                 "win": round(float((rs > 0).mean()), 3)}
-    mid = n_bars // 2 if n_bars else 10 ** 18
-    out = {"all": agg(kept),
-           "half1": agg([x for x in kept if x["touch"] < mid]),
-           "half2": agg([x for x in kept if x["touch"] >= mid]),
+    mid = n_bars // 2
+    half1 = [x for x in kept if x["touch"] < mid]
+    half2 = [x for x in kept if x["touch"] >= mid]
+    assert len(half1) + len(half2) == len(kept)
+    out = {"all": agg(kept, denominator_kept=len(kept)),
+           "half1": agg(half1, denominator_kept=len(kept)),
+           "half2": agg(half2, denominator_kept=len(kept)),
            "valid_trades": len(trades),
            "invalid_rows_dropped": len(_raw) - len(trades),
            "kept_nonoverlap": len(kept),
            "overlap_dropped": len(trades) - len(kept)}
-    if kept:
-        out["wait_retrace_max"] = max((x.get("wait_retrace") or 0) for x in kept)
-        out["wait_pattern_max"] = max((x.get("wait_pattern") or 0) for x in kept)
-        out["hold_max"] = max((x.get("hold") or 0) for x in kept)
-        reasons = {}
+    # Conviction presence denominator: clock trades carry
+    # None, conviction trades a 0..1 value; junk/out-of-range
+    # must not read as present evidence.
+    conv_present = conv_missing = conv_invalid = 0
+    for x in kept:
+        value = x.get("conviction")
+        if value is None:
+            conv_missing += 1
+        elif _fin(value) is None or not 0.0 <= _fin(value) <= 1.0:
+            conv_invalid += 1
+        else:
+            conv_present += 1
+    assert conv_present + conv_missing + conv_invalid == len(kept)
+    out["conviction_denominator"] = {
+        "kept": len(kept), "present": conv_present,
+        "missing": conv_missing, "invalid": conv_invalid,
+        "share_present_of_kept": (
+            round(conv_present / len(kept), 4) if kept else None)}
+    for field in ("wait_retrace", "wait_pattern", "hold"):
+        measured = []
         for x in kept:
-            reasons[x.get("reason", "?")] = reasons.get(x.get("reason", "?"), 0) + 1
-        out["exit_reasons"] = reasons
+            v = _fin(x.get(field))
+            if (v is None or v < 0 or v > n_bars
+                    or v != int(v)
+                    or (field != "hold"
+                        and v > int(x["touch"]))):
+                continue
+            if field == "hold" and int(v) != (
+                    int(x["exit"]) - int(x["touch"])):
+                continue
+            if field in ("wait_retrace", "wait_pattern"):
+                _other = _fin(x.get(
+                    "wait_pattern" if field == "wait_retrace"
+                    else "wait_retrace"))
+                if (_other is not None and _other >= 0
+                        and v + _other > int(x["touch"])):
+                    continue
+            measured.append(v)
+        out[f"{field}_max"] = (
+            max(measured) if measured else None)
+        out[f"{field}_denominator"] = {
+            "kept": len(kept), "measured": len(measured),
+            "invalid": len(kept) - len(measured)}
+    reasons = {}
+    invalid_reason = 0
+    for x in kept:
+        reason = x.get("reason")
+        if (type(reason) is not str
+                or not re.fullmatch(r"[a-z0-9_]+", reason)):
+            invalid_reason += 1
+            continue
+        reasons[reason] = reasons.get(reason, 0) + 1
+    assert sum(reasons.values()) + invalid_reason == len(kept)
+    out["exit_reasons"] = reasons
+    out["exit_reason_denominator"] = {
+        "kept": len(kept), "invalid_reason": invalid_reason,
+        "reasons": {
+            name: {"n": n,
+                   "share_of_kept": (
+                       round(n / len(kept), 4) if kept else None)}
+            for name, n in sorted(reasons.items())}}
     return out
+
+
+def death_stage_accounting(engine):
+    """Journaled death-stage sample vs deaths_total.
+
+    Stage counts alone read as the whole death population;
+    the journal is a sample, so name both denominators and
+    refuse a sample larger than the total it samples.
+    """
+    missing_attrs = not (
+        hasattr(engine, "deaths_total")
+        and hasattr(engine, "deaths"))
+    total = getattr(engine, "deaths_total", 0)
+    if type(total) in _NP_INT:
+        total = int(total)
+    invalid_total = type(total) is not int or total < 0
+    if invalid_total:
+        total = None
+    deaths = getattr(engine, "deaths", [])
+    invalid_container = type(deaths) not in (list, tuple)
+    if invalid_container:
+        deaths = []
+    stages = {}
+    journaled = 0
+    invalid = 0
+    for death in deaths:
+        journaled += 1
+        stage = death.get("stage") if isinstance(death, dict) else None
+        if type(stage) is not str or not stage:
+            invalid += 1
+            continue
+        stages[stage] = stages.get(stage, 0) + 1
+    exceeds = bool(total is not None and journaled > total)
+    return {
+        "invalid_deaths_container": invalid_container,
+        "invalid_deaths_total": invalid_total,
+        "missing_death_attrs": missing_attrs,
+        "deaths_total": total,
+        "journaled_sample": journaled,
+        "invalid_stage": invalid,
+        "unjournaled": (
+            total - journaled
+            if total is not None and journaled <= total
+            and not invalid_container
+            and not missing_attrs else None),
+        "sample_exceeds_total": exceeds,
+        "stages": {
+            name: {"n": n,
+                   "share_of_journaled": (
+                       round(n / journaled, 4) if journaled else None),
+                   "share_of_deaths_total": (
+                       round(n / total, 4)
+                       if total and not exceeds else None)}
+            for name, n in sorted(stages.items())}}
 
 
 def main():
@@ -237,11 +365,11 @@ def main():
             s = stats(trades, len(df))
             s["population"] = accounting
             s["deaths"] = getattr(engine, "deaths_total", 0)
-            death_reasons = {}
-            for d in getattr(engine, "deaths", []):
-                k = d.get("stage", "?")
-                death_reasons[k] = death_reasons.get(k, 0) + 1
-            s["death_stages_journaled_sample"] = death_reasons
+            death_accounting = death_stage_accounting(engine)
+            s["death_stage_denominator"] = death_accounting
+            s["death_stages_journaled_sample"] = {
+                name: v["n"] for name, v in
+                death_accounting["stages"].items()}
             result[f"{tf}_{label}"] = s
             print(tf, label, json.dumps(s, allow_nan=False), flush=True)
     if not sum(v.get("all", {}).get("n", 0) for v in result.values() if isinstance(v, dict)):
