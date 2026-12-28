@@ -271,11 +271,11 @@ def main():
         # r_net keys name the producer charge proven per
         # population from the precharged stamp.
         out[spec.name] = {
-            k: (named_row(summ(v), SPREAD) if k in
+            k: (named_row(summ(v), SPREAD, overlap=("unspaced_all_candidates_v1", "per_subset_bucket")) if k in
                 ("target1R", "target2R", "confirm_close",
                  "retest_mid") else candidate_named_row(
                      summ(v),
-                     candidate_outcomes_for(v, VO[k])))
+                     candidate_outcomes_for(v, VO[k]), overlap=("candidate_pool_producer_spacing_v1", "per_subset_bucket")))
             for k, v in V.items()}
         print(spec.name, json.dumps(out[spec.name], allow_nan=False), flush=True)
     if not any(v["base"]["n"] for v in out.values()):
@@ -332,7 +332,7 @@ def main_multitf():
                     rs.append(cand.r_net)
                     ocs.append(cand.outcome)
             out[f"{spec.name}@{tf}"] = candidate_named_row(
-                summ(rs), candidate_outcomes_for(rs, ocs))
+                summ(rs), candidate_outcomes_for(rs, ocs), overlap=("candidate_pool_producer_spacing_v1", "per_subset_bucket"))
             print(tf, spec.name, json.dumps(out[f"{spec.name}@{tf}"], allow_nan=False),
                   flush=True)
     if not any(v["n"] for v in out.values()):

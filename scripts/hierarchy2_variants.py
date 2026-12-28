@@ -406,8 +406,7 @@ def main(argv=None):
                     continue
                 res[v].append(r)
                 busy[v] = exit_t
-        out[shape] = {v: named_row(summ(res[v]), SPREAD,
-                               _hier.SPREAD)
+        out[shape] = {v: named_row(summ(res[v]), SPREAD, _hier.SPREAD, overlap=("exit_time_per_variant_v1", "per_shape_variant"))
                   for v in VARIANTS}
         out[shape]["_setups"] = len(rows)
         out[shape]["_funnel"] = funnel

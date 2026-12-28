@@ -30,6 +30,15 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "_gs_overlap_semantics",
+    Path(__file__).with_name("overlap_semantics.py"))
+_overlap = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_overlap)
+stamp_overlap = _overlap.stamp_overlap
+overlap_fields = _overlap.overlap_fields
+
 from owner_method_replay import (
     asof_dir,
     gen_triggers,
@@ -129,7 +138,7 @@ def _nonoverlap(rows: list[dict]) -> dict:
         if r["idx"] > until:
             taken.append(r)
             until = r["exit"]
-    return stats(taken)
+    return stamp_overlap(stats(taken), "population", "sequential_exit_bar_v1")
 
 
 def main(argv=None) -> int:
@@ -198,17 +207,17 @@ def main(argv=None) -> int:
         "spread": 0.24, "point": 0.001,
         "anchor_all_align_all_kinds_nonoverlap":
             _nonoverlap(anchor_rows),
-        "anchor_all_align_all_kinds_overlap": stats(anchor_rows),
-        "producer_nonoverlap": stats(rows),
-        "producer_overlap": stats(overlap_rows),
+        "anchor_all_align_all_kinds_overlap": stamp_overlap(stats(anchor_rows), "all_candidates", "unspaced_all_candidates_v1"),
+        "producer_nonoverlap": stamp_overlap(stats(rows), "population", "producer_one_active_v1"),
+        "producer_overlap": stamp_overlap(stats(overlap_rows), "all_candidates", "unspaced_all_candidates_v1"),
         "producer_by_kind": {
-            k: stats([r for r in rows if r["kind"] == k])
+            k: stamp_overlap(stats([r for r in rows if r["kind"] == k]), "population_once_subsets_inherit", "producer_one_active_v1")
             for k in ("break_retest", "breaker")},
         "producer_m5_or_m15_confirmation_nonoverlap":
-            stats(variant_rows),
+            stamp_overlap(stats(variant_rows), "population", "producer_one_active_v1"),
         "producer_floor_passed_frac": round(float(np.mean(
             [r["floor_passed"] for r in rows])), 3) if rows else None,
-        "desk_floor_refused_removed": stats(desk_rows),
+        "desk_floor_refused_removed": stamp_overlap(stats(desk_rows), "population_once_subsets_inherit", "producer_one_active_v1"),
         "floor_gated_selection_nonoverlap": floor_gated,
         "producer_exit_reasons": {
             w: sum(1 for r in rows if r["why"] == w)

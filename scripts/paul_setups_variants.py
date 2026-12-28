@@ -327,7 +327,7 @@ def main(argv=None):
                     continue  # truncated horizon unmeasured
                 active_until = int(sim["exit"])
                 rs.append(float(sim["r"]))
-            out[var] = named_row(summ(rs), SPREAD)
+            out[var] = named_row(summ(rs), SPREAD, overlap=("sequential_setup_time_exit_bar_v1", "per_variant"))
         return out
 
     shapes = {
@@ -409,10 +409,10 @@ def main(argv=None):
         results[name] = {
             "candidates": len(cands),
             "base": candidate_named_row(
-                summ(rs), candidate_outcomes_for(rs, ocs)),
+                summ(rs), candidate_outcomes_for(rs, ocs), overlap=("candidate_pool_producer_spacing_v1", "all_candidates")),
             "daily_bias": candidate_named_row(
                 summ(rs_daily),
-                candidate_outcomes_for(rs_daily, ocs_daily))}
+                candidate_outcomes_for(rs_daily, ocs_daily), overlap=("candidate_pool_producer_spacing_v1", "population_once_subsets_inherit"))}
     print(json.dumps(results, indent=1, default=str, allow_nan=False))
     return results
 

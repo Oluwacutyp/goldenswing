@@ -45,6 +45,15 @@ from pathlib import Path
 
 import pandas as pd
 
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "_gs_overlap_semantics",
+    Path(__file__).with_name("overlap_semantics.py"))
+_overlap = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_overlap)
+stamp_overlap = _overlap.stamp_overlap
+overlap_fields = _overlap.overlap_fields
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from remeasure_m1bos import (
@@ -86,7 +95,7 @@ def measure(frames, label, overrides):
         states=[], years=1.0, instrument="XAUUSD")
     cands = pb.candidates(ctx)
     graded, open_n, invalid = _graded(cands, len(m5))
-    out = summarize([c.outcome.r_net for c in graded])
+    out = stamp_overlap(summarize([c.outcome.r_net for c in graded]), "per_variant", "producer_one_active_v1")
     out.update({
         **spread_fields(pb),
         "variant": label,

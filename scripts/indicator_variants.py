@@ -256,7 +256,7 @@ def main(argv=None):
                 r,exit_t=simulate_m5(fr,idx,d,entry,stop)
                 if r is None: continue
                 res[v].append(r); busy[v]=exit_t
-        out[shape]={v:named_row(summ(res[v]),_hier.SPREAD) for v in variants}
+        out[shape]={v:named_row(summ(res[v]),_hier.SPREAD, overlap=("exit_time_per_variant_v1", "per_shape_variant")) for v in variants}
         out[shape]["_setups"]=len(rows)
         print(shape,json.dumps(out[shape], allow_nan=False),flush=True)
     if not sum(v.get("_setups", 0) for v in out.values()

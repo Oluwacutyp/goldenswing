@@ -288,7 +288,7 @@ def population_with_accounting(tf, params):
             "sim_none_censored": sim_none, "rows": 0,
             "overlap_dropped": 0, "kept": 0,
             **overlap_fields(
-                "population_once_subsets_inherit"),
+                "population_once_subsets_inherit", "exit_bar_v1"),
             "subsets": subset_denominators(R, [], params)}
         assert accounting["touches"] == (
             filtered + sim_none), accounting
@@ -320,7 +320,7 @@ def population_with_accounting(tf, params):
         "sim_none_censored": sim_none, "rows": len(rows),
         "overlap_dropped": len(rows) - len(keep),
         "kept": len(keep),
-        **overlap_fields("population_once_subsets_inherit"),
+        **overlap_fields("population_once_subsets_inherit", "exit_bar_v1"),
         "subsets": subset_denominators(R, keep, params)}
     assert accounting["touches"] == (
         filtered + sim_none + len(rows)), accounting

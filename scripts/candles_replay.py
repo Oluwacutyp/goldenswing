@@ -378,7 +378,7 @@ def subset_stats(raw_rows_list, kept_rows_list,
     out.update({
         "raw_rows": raw,
         "overlap_dropped": raw - kept,
-        **overlap_fields("per_subset_bucket"),
+        **overlap_fields("per_subset_bucket", "exit_bar_v1"),
         "baseline_kept_denominator": baseline_kept,
         "baseline_label": baseline_label,
         "kept_vs_baseline_kept": (
@@ -709,7 +709,7 @@ def measure_tf(tf):
         _bucket_raw + pop["invalid_assignments"]
         + pop["duplicate_assignments_dropped"]
         + pop["sim_none_assignments"]), pop
-    pop.update(overlap_fields("per_subset_bucket"))
+    pop.update(overlap_fields("per_subset_bucket", "exit_bar_v1"))
     pop["baseline_rows"] = len(base)
     pop["baseline_pullback_rows"] = len(base_pb)
     base_kept = nonoverlap(base)
@@ -830,7 +830,7 @@ def measure_qm(tf):
         "sim_none_censored": sim_none, "rows": len(rows),
         "overlap_dropped": len(rows) - len(kept),
         "kept": len(kept),
-        **overlap_fields("per_subset_bucket"),
+        **overlap_fields("per_subset_bucket", "exit_bar_v1"),
         "pattern_subsets": pattern_accounting}
     assert accounting["touches"] == (
         filtered + sim_none + len(rows)), accounting

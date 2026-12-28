@@ -11,6 +11,15 @@ from pathlib import Path
 
 import pandas as pd
 
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "_gs_overlap_semantics",
+    Path(__file__).with_name("overlap_semantics.py"))
+_overlap = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_overlap)
+stamp_overlap = _overlap.stamp_overlap
+overlap_fields = _overlap.overlap_fields
+
 from goldenswing.live.atr import atr_series
 from goldenswing.playbooks.market_maker import (
     build_context,
@@ -87,6 +96,19 @@ def load(tf):
     return df.reset_index(drop=True)
 
 
+def _cell(m15, triggers):
+    s, trades = run_cell(m15, triggers)
+    return stamp_overlap(s, "per_cell", "sequential_exit_bar_v1"), trades
+
+
+def _subset(trades, direction):
+    return stamp_overlap(
+        stats([r["r"] for t, r in trades
+               if t.direction == direction]),
+        "population_once_subsets_inherit",
+        "sequential_exit_bar_v1")
+
+
 def main() -> int:
     # argv used to be ignored: --help/junk started a full replay.
     argparse.ArgumentParser(allow_abbrev=False, description=__doc__).parse_args()
@@ -110,7 +132,7 @@ def main() -> int:
             base.append(Trigger("context_only", i, d, float(c[i]),
                                 float(c[i] - d * atr[i]),
                                 float(c[i] + d * 1.5 * atr[i])))
-    out["part1"]["context_only"] = run_cell(m15, base)[0]
+    out["part1"]["context_only"] = _cell(m15, base)[0]
 
     pooled_solo, pooled_comp = [], []
     for kind in KINDS:
@@ -126,22 +148,20 @@ def main() -> int:
                     m15, t.index, t.direction) is not None),
                 ("struct", lambda t: ctx.struct_ok(t.index,
                                                    t.direction))]:
-            pieces[name] = run_cell(m15, [t for t in ts if fn(t)])[0]
-        solo_s, _ = run_cell(m15, ts)
-        comp_s, comp_trades = run_cell(m15, comp)
+            pieces[name] = _cell(m15, [t for t in ts if fn(t)])[0]
+        solo_s, _ = _cell(m15, ts)
+        comp_s, comp_trades = _cell(m15, comp)
         out["part1"][kind] = {
             "solo": solo_s, "composed": comp_s,
-            "composed_seq": run_cell(m15, seq)[0],
+            "composed_seq": _cell(m15, seq)[0],
             "pieces": pieces,
-            "composed_long": stats([r["r"] for t, r in comp_trades
-                                    if t.direction > 0]),
-            "composed_short": stats([r["r"] for t, r in comp_trades
-                                     if t.direction < 0])}
+            "composed_long": _subset(comp_trades, 1),
+            "composed_short": _subset(comp_trades, -1)}
         pooled_solo += ts
         pooled_comp += comp
     out["part1"]["pooled"] = {
-        "solo": run_cell(m15, pooled_solo)[0],
-        "composed": run_cell(m15, pooled_comp)[0]}
+        "solo": _cell(m15, pooled_solo)[0],
+        "composed": _cell(m15, pooled_comp)[0]}
 
     pools = gen_pools(m15, d1)
     swing_pools = gen_pools(m15, d1, any_swing=True)
@@ -150,28 +170,24 @@ def main() -> int:
                    "no_inducement", "no_displacement", "no_retest",
                    "no_confirm_struct", "fixed_target"]:
         ts = mm_triggers(m15, ctx, pools, ablate)
-        s, trades = run_cell(m15, ts)
-        s["long"] = stats([r["r"] for t, r in trades
-                           if t.direction > 0])
-        s["short"] = stats([r["r"] for t, r in trades
-                            if t.direction < 0])
+        s, trades = _cell(m15, ts)
+        s["long"] = _subset(trades, 1)
+        s["short"] = _subset(trades, -1)
         out["part2"][ablate or "full"] = s
     for ablate in ["", "no_premium_discount", "no_inducement",
                    "no_displacement", "no_retest",
                    "no_confirm_struct", "fixed_target"]:
         ts = mm_triggers(m15, ctx, pools, ablate,
                          bias_arr=ctx.bias_htf)
-        s, trades = run_cell(m15, ts)
-        s["long"] = stats([r["r"] for t, r in trades
-                           if t.direction > 0])
-        s["short"] = stats([r["r"] for t, r in trades
-                            if t.direction < 0])
+        s, trades = _cell(m15, ts)
+        s["long"] = _subset(trades, 1)
+        s["short"] = _subset(trades, -1)
         out["part2"]["htf_" + (ablate or "full")] = s
     ts = mm_triggers(m15, ctx, swing_pools, "any_swing_pool",
                      bias_arr=ctx.bias_htf)
-    out["part2"]["htf_any_swing_pool"] = run_cell(m15, ts)[0]
+    out["part2"]["htf_any_swing_pool"] = _cell(m15, ts)[0]
     ts = mm_triggers(m15, ctx, swing_pools, "any_swing_pool")
-    out["part2"]["any_swing_pool"] = run_cell(m15, ts)[0]
+    out["part2"]["any_swing_pool"] = _cell(m15, ts)[0]
     print(json.dumps(out, indent=1, default=str, allow_nan=False))
     if not trig:
         print("INCONCLUSIVE: zero triggers measured")

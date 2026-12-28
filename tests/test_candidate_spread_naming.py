@@ -132,15 +132,15 @@ def test_raising_property_counts_junk_never_crashes():
 
 def test_candidate_named_row_conflict_and_no_mutate():
     row = {"n": 1, "exp": 0.5}
-    out = naming.candidate_named_row(row, [coherent()])
+    out = naming.candidate_named_row(row, [coherent()], overlap=("unspaced_all_candidates_v1", "all_candidates"))
     assert out["spread_precharged_total"] == 0.24
     assert row == {"n": 1, "exp": 0.5}
-    assert naming.candidate_named_row(out, [coherent()]) == out
+    assert naming.candidate_named_row(out, [coherent()], overlap=("unspaced_all_candidates_v1", "all_candidates")) == out
     with pytest.raises(ValueError, match="refusing"):
         naming.candidate_named_row(
-            {"spread_precharged_total": 0.45}, [coherent()])
+            {"spread_precharged_total": 0.45}, [coherent()], overlap=("unspaced_all_candidates_v1", "all_candidates"))
     with pytest.raises(ValueError, match="refusing"):
-        naming.candidate_named_row([("n", 1)], [coherent()])
+        naming.candidate_named_row([("n", 1)], [coherent()], overlap=("unspaced_all_candidates_v1", "all_candidates"))
     with pytest.raises(ValueError, match="refusing"):
         naming.candidate_spread_fields(iter([coherent()]))
 
@@ -183,7 +183,7 @@ def test_excluded_nonclean_disclosed_not_vanished():
     kept = naming.candidate_outcomes_for(
         [0.94, None, float("nan")],
         [coherent(), oc(None), oc(None)])
-    row = naming.candidate_named_row({"n": 1}, kept)
+    row = naming.candidate_named_row({"n": 1}, kept, overlap=("unspaced_all_candidates_v1", "all_candidates"))
     assert row["spread_excluded_nonclean_n"] == 2
     assert row["spread_precharged_total"] is None
     assert "_excluded_nonclean_present" in row["spread_source"]
@@ -191,7 +191,7 @@ def test_excluded_nonclean_disclosed_not_vanished():
 
 def test_row_population_and_r_binding_refuse():
     with pytest.raises(ValueError, match="refusing"):
-        naming.candidate_named_row({"n": 2}, [coherent()])
+        naming.candidate_named_row({"n": 2}, [coherent()], overlap=("unspaced_all_candidates_v1", "all_candidates"))
     with pytest.raises(ValueError, match="refusing"):
         naming.candidate_outcomes_for([0.5], [coherent()])
     # Junk-only population is not partial-unstamped.

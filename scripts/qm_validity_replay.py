@@ -249,7 +249,7 @@ def stats(trades, n_bars):
            "kept_nonoverlap": len(kept),
            "overlap_dropped": len(trades) - len(kept),
            **overlap_fields(
-               "population_once_subsets_inherit")}
+               "population_once_subsets_inherit", "exit_bar_v1")}
     # Conviction presence denominator: clock trades carry
     # None, conviction trades a 0..1 value; junk/out-of-range
     # must not read as present evidence.

@@ -98,7 +98,7 @@ def cand_summ(pairs):
     rs = [r for r, _oc in pairs]
     return candidate_named_row(
         summ(rs),
-        candidate_outcomes_for(rs, [oc for _r, oc in pairs]))
+        candidate_outcomes_for(rs, [oc for _r, oc in pairs]), overlap=("candidate_pool_producer_spacing_v1", "per_subset_bucket"))
 
 
 def ha_close(df):

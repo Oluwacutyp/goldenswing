@@ -955,8 +955,7 @@ def main():
                     continue
                 res[v].append(r)
                 busy[v] = exit_t
-        out[shape] = {v: named_row(summ(res[v]), SPREAD,
-                               _hier.SPREAD)
+        out[shape] = {v: named_row(summ(res[v]), SPREAD, _hier.SPREAD, overlap=("exit_time_per_variant_v1", "per_shape_variant"))
                   for v in variants}
         out[shape]["_setups"] = len(rows)
         out[shape]["_funnel"] = funnel
@@ -1011,7 +1010,7 @@ def main():
             res[v].append(r)
             busy[v] = exit_t
     out["fib_ext_on_hier_m1"] = {
-        v: named_row(summ(res[v]), SPREAD) for v in arms}
+        v: named_row(summ(res[v]), SPREAD, overlap=("exit_time_per_variant_v1", "per_variant")) for v in arms}
     out["fib_ext_on_hier_m1"]["_setups"] = len(fib_rows)
     out["fib_ext_on_hier_m1"]["_funnel"] = funnel
     print("fib_ext_on_hier_m1", json.dumps(

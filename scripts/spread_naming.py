@@ -18,6 +18,27 @@ candidate population in the flat basis.
 """
 from __future__ import annotations
 
+import importlib.util as _ilu
+from pathlib import Path as _Path
+
+_spec = _ilu.spec_from_file_location(
+    "_gs_overlap_semantics",
+    _Path(__file__).with_name("overlap_semantics.py"))
+_overlap = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_overlap)
+stamp_overlap = _overlap.stamp_overlap
+
+
+def _overlap_pair(overlap):
+    if type(overlap) not in (tuple, list) \
+            or len(overlap) != 2 \
+            or type(overlap[0]) is not str \
+            or type(overlap[1]) is not str:
+        raise ValueError(
+            "overlap=(rule, scope) is required: refusing "
+            "to name a row whose spacing is unstated")
+    return overlap[1], overlap[0]
+
 FLAT_SPREAD_PRICE = 0.24
 FLAT_SPREAD_SOURCE = \
     "hardcoded_flat_assumed_unbound_not_per_bar_measured"
@@ -50,7 +71,7 @@ def flat_spread_fields(*charged):
     }
 
 
-def named_row(row, *charged):
+def named_row(row, *charged, overlap=None):
     """Copy of a summary row with its spread basis named.
 
     A row already carrying a conflicting spread basis
@@ -60,13 +81,14 @@ def named_row(row, *charged):
         raise ValueError(
             "summary row is not a plain dict: refusing "
             "to label it hardcoded_flat_assumed_unbound")
+    scope, rule = _overlap_pair(overlap)
     fields = flat_spread_fields(*charged)
     for key, value in fields.items():
         if key in row and row[key] != value:
             raise ValueError(
                 f"row already names {key}={row[key]!r}, "
                 "not the flat basis: refusing to relabel")
-    return {**row, **fields}
+    return stamp_overlap({**row, **fields}, scope, rule)
 
 
 def _plain_finite(value):
@@ -250,7 +272,7 @@ def candidate_spread_fields(outcomes, excluded_nonclean_n=0):
     }
 
 
-def candidate_named_row(row, outcomes):
+def candidate_named_row(row, outcomes, overlap=None):
     """Copy of a candidate summary row with its producer
     charge basis named from the exact outcomes the row
     summarizes. The row's n (when present) must equal
@@ -286,7 +308,8 @@ def candidate_named_row(row, outcomes):
                 f"row already names {key}={row[key]!r}, "
                 "not the proven candidate basis: "
                 "refusing to relabel")
-    return {**row, **fields}
+    scope, rule = _overlap_pair(overlap)
+    return stamp_overlap({**row, **fields}, scope, rule)
 
 
 def _clean_r(value):

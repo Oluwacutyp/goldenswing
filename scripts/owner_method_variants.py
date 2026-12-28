@@ -225,7 +225,7 @@ def cand_stats(rows):
     return candidate_named_row(
         stats([(t, r) for t, r, _c in rows]),
         candidate_outcomes_for(
-            rs, [c.outcome for _t, _r, c in rows]))
+            rs, [c.outcome for _t, _r, c in rows]), overlap=("producer_one_active_v1", "population_once_subsets_inherit"))
 
 def indexed(df):
     return df.set_index(pd.DatetimeIndex(df["time"]))
@@ -374,7 +374,7 @@ def main(argv=None):
                  + (c[j] - entry) * d / risk
                  * (3 - sum(reached))) / 3
         rows.append((t, r - SPREAD / risk))
-    res["macd_struct_sl"] = named_row(stats(rows), SPREAD)
+    res["macd_struct_sl"] = named_row(stats(rows), SPREAD, overlap=("producer_one_active_v1", "population"))
 
     # owner_shape control + direction/filter variants
     pb = OwnerShapePlaybook()
@@ -389,7 +389,7 @@ def main(argv=None):
         stats(_shape_rows),
         candidate_outcomes_for(
             [r for _t, r in _shape_rows],
-            [x.outcome for x in cands]))
+            [x.outcome for x in cands]), overlap=("producer_one_active_v1", "population"))
 
     # EMA200 H1+M15 direction on owner triggers
     def ema_side(df, minutes, query_end):
@@ -456,11 +456,11 @@ def main(argv=None):
         # owner_ema_dir is own-simulate at SPREAD;
         # owner_macd_filter rows are candidate r_net and
         # name the producer charge proven per population.
-        res[name] = (named_row(stats(rows), SPREAD)
+        res[name] = (named_row(stats(rows), SPREAD, overlap=("sequential_exit_bar_v1", "per_variant"))
                      if gate == "ema" else candidate_named_row(
                          stats(rows),
                          candidate_outcomes_for(
-                             [r for _t, r in rows], _macd_ocs)))
+                             [r for _t, r in rows], _macd_ocs), overlap=("producer_one_active_v1", "population_once_subsets_inherit")))
 
     print(json.dumps(res, indent=1, default=str, allow_nan=False))
     return res

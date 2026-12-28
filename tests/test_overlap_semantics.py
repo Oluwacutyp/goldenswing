@@ -63,7 +63,7 @@ def test_greedy_refuses_junk_instead_of_proxy_spacing():
         with pytest.raises(ValueError):
             overlap.greedy_exit_bar(bad)
     with pytest.raises(ValueError):
-        overlap.overlap_fields("whatever")
+        overlap.overlap_fields("whatever", "exit_bar_v1")
 
 
 def test_same_trades_kept_identically_across_scripts():

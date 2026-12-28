@@ -13,6 +13,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "_gs_overlap_semantics",
+    Path(__file__).with_name("overlap_semantics.py"))
+_overlap = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_overlap)
+stamp_overlap = _overlap.stamp_overlap
+overlap_fields = _overlap.overlap_fields
+
 from goldenswing.playbooks.owner_method import (
     asof_dir,
     confirmation_candle,
@@ -210,39 +219,43 @@ def main(argv=None) -> int:
             return r["h4"] == d and r["h1"] == d and r["m15d"] == d
         raise ValueError(name)
 
+    def _raw(rs):
+        return stamp_overlap(stats(rs), "per_subset_bucket",
+                             "unspaced_all_candidates_v1")
+
     out: dict = {"triggers": len(rows),
                  "span": [rows[0]["time"], rows[-1]["time"]] if rows else []}
     kinds = ["fib", "break_retest", "fvg", "ifvg", "breaker"]
-    out["by_kind_raw"] = {k: stats([r for r in rows if r["kind"] == k])
+    out["by_kind_raw"] = {k: _raw([r for r in rows if r["kind"] == k])
                           for k in kinds}
     out["framework_all_kinds"] = {
-        f: stats([r for r in rows if fw(r, f)])
+        f: _raw([r for r in rows if fw(r, f)])
         for f in ["none", "h1_m15", "follow_h4", "fade_h4",
                   "fade_h4_key", "all_align"]}
     # confirmation + structure ablations under h1_m15 and fade_h4_key
     for f in ["none", "h1_m15", "fade_h4_key"]:
         base = [r for r in rows if fw(r, f)]
         out[f"ablation_{f}"] = {
-            "base": stats(base),
-            "confirm": stats([r for r in base if r["confirm"]]),
-            "struct": stats([r for r in base if r["struct"]]),
-            "both": stats([r for r in base
+            "base": _raw(base),
+            "confirm": _raw([r for r in base if r["confirm"]]),
+            "struct": _raw([r for r in base if r["struct"]]),
+            "both": _raw([r for r in base
                            if r["confirm"] and r["struct"]]),
-            "neither": stats([r for r in base
+            "neither": _raw([r for r in base
                               if not r["confirm"] and not r["struct"]]),
         }
     out["by_kind_h1m15_both"] = {
-        k: stats([r for r in rows if r["kind"] == k
+        k: _raw([r for r in rows if r["kind"] == k
                   and fw(r, "h1_m15") and r["confirm"] and r["struct"]])
         for k in kinds}
     out["by_kind_fade_key_both"] = {
-        k: stats([r for r in rows if r["kind"] == k
+        k: _raw([r for r in rows if r["kind"] == k
                   and fw(r, "fade_h4_key") and r["confirm"]
                   and r["struct"]]) for k in kinds}
     fib = [r for r in rows if r["kind"] == "fib"]
     out["fib_detail"] = {
-        "raw": stats(fib),
-        "sessions": {s: stats([r for r in fib if r["session"] == s])
+        "raw": _raw(fib),
+        "sessions": {s: _raw([r for r in fib if r["session"] == s])
                      for s in ["asia", "london", "overlap", "newyork"]},
         "median_tgt_r": round(float(np.median(
             [r["tgt_r"] for r in fib
@@ -253,10 +266,10 @@ def main(argv=None) -> int:
     }
     def nonoverlap(rs):
         taken, until = [], -1
-        for r in rs:
+        for r in sorted(rs, key=lambda r: r["idx"]):
             if r["idx"] > until:
                 taken.append(r); until = r["exit"]
-        return stats(taken)
+        return stamp_overlap(stats(taken), "per_subset_bucket", "sequential_exit_bar_v1")
     out["nonoverlap"] = {
         f: nonoverlap([r for r in rows if fw(r, f)])
         for f in ["none", "h1_m15", "follow_h4", "fade_h4",

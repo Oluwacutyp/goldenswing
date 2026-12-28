@@ -12,6 +12,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "_gs_overlap_semantics",
+    Path(__file__).with_name("overlap_semantics.py"))
+_overlap = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_overlap)
+stamp_overlap = _overlap.stamp_overlap
+overlap_fields = _overlap.overlap_fields
+
 from goldenswing.playbooks.market_maker import (
     build_context,
     gen_pools,
@@ -87,8 +96,13 @@ def load(tf):
 
 def cell(m15, triggers):
     s, trades = run_cell(m15, triggers)
-    s["long"] = stats([r["r"] for t, r in trades if t.direction > 0])
-    s["short"] = stats([r["r"] for t, r in trades if t.direction < 0])
+    s = stamp_overlap(s, "per_cell", "sequential_exit_bar_v1")
+    for name, direction in (("long", 1), ("short", -1)):
+        s[name] = stamp_overlap(
+            stats([r["r"] for t, r in trades
+                   if t.direction == direction]),
+            "population_once_subsets_inherit",
+            "sequential_exit_bar_v1")
     return s
 
 

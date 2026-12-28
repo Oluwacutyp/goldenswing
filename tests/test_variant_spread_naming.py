@@ -70,17 +70,19 @@ def test_fields_exact_and_refuse_mismatch():
 
 def test_named_row_stamps_without_mutating():
     row = {"n": 3, "exp": 0.5}
-    out = naming.named_row(row, 0.24)
-    assert out == {**row, **EXPECTED}
+    out = naming.named_row(row, 0.24, overlap=("unspaced_all_candidates_v1", "all_candidates"))
+    assert {k: out[k] for k in EXPECTED} == EXPECTED
+    assert out["overlap_comparable_group"] == \
+        "unspaced_all_candidates_v1:all_candidates"
     assert row == {"n": 3, "exp": 0.5}
     # Identical basis re-stamps; conflicting basis refuses.
-    assert naming.named_row(out, 0.24) == out
+    assert naming.named_row(out, 0.24, overlap=("unspaced_all_candidates_v1", "all_candidates")) == out
     with pytest.raises(ValueError, match="refusing"):
-        naming.named_row({"spread_price": 0.45}, 0.24)
+        naming.named_row({"spread_price": 0.45}, 0.24, overlap=("unspaced_all_candidates_v1", "all_candidates"))
     with pytest.raises(ValueError, match="refusing"):
-        naming.named_row({"spread_source": "measured"}, 0.24)
+        naming.named_row({"spread_source": "measured"}, 0.24, overlap=("unspaced_all_candidates_v1", "all_candidates"))
     with pytest.raises(ValueError, match="refusing"):
-        naming.named_row([("n", 3)], 0.24)
+        naming.named_row([("n", 3)], 0.24, overlap=("unspaced_all_candidates_v1", "all_candidates"))
 
 
 def test_population_pin():
@@ -133,11 +135,11 @@ def test_hierarchy_summ_row_names_basis():
     hier = _load("hierarchy_variants")
     assert hier.SPREAD == 0.24
     row = naming.named_row(hier.summ([0.5, -1.0, 1.5]),
-                           hier.SPREAD)
+                           hier.SPREAD, overlap=("unspaced_all_candidates_v1", "all_candidates"))
     for key, value in EXPECTED.items():
         assert row[key] == value
     assert row["n"] == 3
-    empty = naming.named_row(hier.summ([]), hier.SPREAD)
+    empty = naming.named_row(hier.summ([]), hier.SPREAD, overlap=("unspaced_all_candidates_v1", "all_candidates"))
     assert empty["n"] == 0
     assert empty["spread_source"] == EXPECTED["spread_source"]
 
@@ -162,6 +164,6 @@ def test_mutated_hierarchy_spread_refuses_stamp():
     try:
         hier.SPREAD = 0.45
         with pytest.raises(ValueError, match="refusing"):
-            naming.named_row(hier.summ([0.5]), hier.SPREAD)
+            naming.named_row(hier.summ([0.5]), hier.SPREAD, overlap=("unspaced_all_candidates_v1", "all_candidates"))
     finally:
         hier.SPREAD = original

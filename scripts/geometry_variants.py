@@ -168,7 +168,7 @@ def _cand_summ(sel_rows):
     rs = [r["r"] for r in sel_rows]
     return candidate_named_row(
         _summ(rs),
-        candidate_outcomes_for(rs, [r["oc"] for r in sel_rows]))
+        candidate_outcomes_for(rs, [r["oc"] for r in sel_rows]), overlap=("candidate_pool_producer_spacing_v1", "per_subset_bucket"))
 
 
 def _select_rows(rows, inv_f, tgt_f=1.00):

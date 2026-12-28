@@ -49,6 +49,15 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "_gs_overlap_semantics",
+    Path(__file__).with_name("overlap_semantics.py"))
+_overlap = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_overlap)
+stamp_overlap = _overlap.stamp_overlap
+overlap_fields = _overlap.overlap_fields
+
 from goldenswing.live.atr import atr_series
 from goldenswing.smc_reference.order_blocks import (
     detect_order_blocks,
@@ -348,7 +357,7 @@ def census_zones(o, h, l, c):
     return obs, brk_coded, brk_corr
 
 
-def summarize(rows, times):
+def _summarize_raw(rows, times):
     _seen, _uniq = set(), []
     for r in rows:
         if id(r) in _seen:
@@ -438,6 +447,23 @@ def summarize(rows, times):
     return out
 
 
+
+def summarize(rows, times):
+    """Unspaced summary; halves/by_dir inherit the basis."""
+    out = stamp_overlap(_summarize_raw(rows, times),
+                        "all_candidates",
+                        "unspaced_all_candidates_v1")
+    for key in ("halves", "by_dir"):
+        if isinstance(out.get(key), dict):
+            out[key] = {
+                k: stamp_overlap(
+                    v, "population_once_subsets_inherit",
+                    "unspaced_all_candidates_v1")
+                if isinstance(v, dict) else v
+                for k, v in out[key].items()}
+    return out
+
+
 def run_tf(tf):
     if type(tf) is not str or tf not in ("M15", "H1", "H4"):
         raise ValueError(f"unknown timeframe {tf!r}")
@@ -486,11 +512,11 @@ def run_tf(tf):
                 seq.append(r)
                 busy_until = r["exit_bar"]
         if seq:
-            result[name]["nonoverlap"] = {
+            result[name]["nonoverlap"] = stamp_overlap({
                 "n": len(seq),
                 "exp": float(np.mean([r["r_net"] for r in seq])),
                 "hold": float(np.mean(
-                    [r["outcome"] == "target" for r in seq]))}
+                    [r["outcome"] == "target" for r in seq]))}, "per_subset_bucket", "sequential_exit_bar_v1")
     # Robustness 2: placebo — same zones shifted 3-6 ATR away
     # (width/direction/timing preserved, seed fixed).  If shifted
     # zones "hold" as well, the geometry, not the zone, is the

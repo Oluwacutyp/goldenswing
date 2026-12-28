@@ -156,11 +156,11 @@ def main() -> int:
         return 3
     hier = d[d.dir == d.bias]
     out = {
-        "V1_killzone": named_row(stat(d[d.kz]), SPREAD),
-        "V1_non_kz": named_row(stat(d[~d.kz]), SPREAD),
-        "V2_hier_kz": named_row(stat(hier[hier.kz]), SPREAD),
-        "V2_hier_non_kz": named_row(stat(hier[~hier.kz]), SPREAD),
-        "V3_hier_asia": named_row(stat(hier[hier.asia]), SPREAD),
+        "V1_killzone": named_row(stat(d[d.kz]), SPREAD, overlap=("stride_8_forward_window_v1", "population_once_subsets_inherit")),
+        "V1_non_kz": named_row(stat(d[~d.kz]), SPREAD, overlap=("stride_8_forward_window_v1", "population_once_subsets_inherit")),
+        "V2_hier_kz": named_row(stat(hier[hier.kz]), SPREAD, overlap=("stride_8_forward_window_v1", "population_once_subsets_inherit")),
+        "V2_hier_non_kz": named_row(stat(hier[~hier.kz]), SPREAD, overlap=("stride_8_forward_window_v1", "population_once_subsets_inherit")),
+        "V3_hier_asia": named_row(stat(hier[hier.asia]), SPREAD, overlap=("stride_8_forward_window_v1", "population_once_subsets_inherit")),
     }
     print(json.dumps(out, indent=1, allow_nan=False))
     return 0

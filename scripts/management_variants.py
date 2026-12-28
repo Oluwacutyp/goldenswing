@@ -350,7 +350,7 @@ def main(argv=None) -> int:
         return 3
     res = {p: named_row(
                _summarize(simulate(p, entries, H, L, C, atr)),
-               SPREAD)
+               SPREAD, overlap=("fixed_hold_48_same_direction_v1", "per_direction"))
            for p in POLICIES}
     print(json.dumps(res, indent=1, allow_nan=False))
     _refusal = _out_refusal(dest_file)

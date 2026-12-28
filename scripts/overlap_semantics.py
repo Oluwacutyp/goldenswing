@@ -1,4 +1,4 @@
-"""Canonical overlap semantics for the QM rerun scripts.
+"""Canonical overlap semantics for QM and variant scripts.
 
 The QM rerun scripts each said "non-overlap" while meaning
 different things: checklist and candles-QM spaced touches by
@@ -34,25 +34,126 @@ FIXED_HOLD_RULE = "fixed_hold_spacing_strictly_after_touch_plus_hold"
 SCOPES = (
     "population_once_subsets_inherit",
     "per_subset_bucket",
+    "per_shape_variant",
+    "per_variant",
+    "per_direction",
+    "per_cell",
+    "per_playbook",
+    "all_candidates",
+    "population",
 )
 
+# Every spacing a variant/replay row can actually carry,
+# named so unlike populations never share a comparable
+# group. Only exit_bar_v1 is canonical; the rest are
+# honest labels for different measurements, never a
+# relabel into exit-bar.
+RULES = {
+    EXIT_BAR_GROUP: (
+        EXIT_BAR_RULE,
+        "next_touch_strictly_after_previous_exit",
+        "same_touch_shortest_exit_first_then_input_order"),
+    "exit_time_per_variant_v1": (
+        "entry_end_strictly_after_previous_exit_time",
+        "next_entry_end_strictly_after_previous_exit_time",
+        "setup_iteration_order_per_variant"),
+    "fixed_hold_48_same_direction_v1": (
+        "fixed_48_bar_spacing_same_direction_only",
+        "next_entry_at_least_48_bars_after_previous_same_"
+        "direction_entry_opposite_direction_unspaced",
+        "entry_iteration_order"),
+    "stride_8_forward_window_v1": (
+        "every_8th_bar_stride_8_bar_forward_window",
+        "sampled_bars_8_apart_forward_windows_may_touch_"
+        "not_exit_spaced",
+        "bar_order_stride_from_first_kept"),
+    "unspaced_all_candidates_v1": (
+        "unspaced_all_candidates_no_overlap_rule_applied",
+        "none_overlapping_candidates_all_counted",
+        "none"),
+    "producer_one_active_v1": (
+        "producer_one_active_entry_strictly_after_exit",
+        "next_entry_strictly_after_previous_exit",
+        "producer_candidate_order"),
+    "sequential_exit_bar_v1": (
+        "sequential_entry_strictly_after_previous_exit",
+        "next_entry_strictly_after_previous_exit",
+        "sorted_by_entry_then_input_order"),
+    "sequential_setup_time_exit_bar_v1": (
+        "sequential_entry_strictly_after_previous_exit",
+        "next_entry_strictly_after_previous_exit",
+        "sorted_by_setup_time_set_ties_unordered"),
+    "candidate_pool_producer_spacing_v1": (
+        "candidate_pool_producer_spacing_not_respaced_here",
+        "producer_spacing_varies_by_playbook_some_one_"
+        "active_some_unspaced_pool_not_respaced",
+        "producer_candidate_order"),
+}
 
-def overlap_fields(scope):
+# Rule/scope combos that contradict themselves refuse:
+# unspaced cannot claim a spacing scope, exit-bar cannot
+# claim all-candidates, fixed/stride keep their scopes.
+_ALLOWED_SCOPES = {
+    EXIT_BAR_GROUP: {"population_once_subsets_inherit",
+                     "per_subset_bucket"},
+    "exit_time_per_variant_v1": {"per_shape_variant",
+                                 "per_variant"},
+    "fixed_hold_48_same_direction_v1": {"per_direction"},
+    "stride_8_forward_window_v1": {
+        "population_once_subsets_inherit"},
+    "unspaced_all_candidates_v1": {
+        "all_candidates", "per_subset_bucket",
+        "population_once_subsets_inherit"},
+    "producer_one_active_v1": {
+        "population", "population_once_subsets_inherit",
+        "per_playbook", "per_variant"},
+    "sequential_exit_bar_v1": {
+        "per_subset_bucket", "per_variant", "per_cell",
+        "population", "population_once_subsets_inherit"},
+    "sequential_setup_time_exit_bar_v1": {"per_variant"},
+    "candidate_pool_producer_spacing_v1": {
+        "all_candidates", "per_subset_bucket",
+        "population_once_subsets_inherit"},
+}
+
+
+def overlap_fields(scope, rule):
     """Machine-readable overlap basis for an output row."""
-    if scope not in SCOPES:
+    if type(scope) is not str or scope not in SCOPES:
         raise ValueError(f"unknown overlap scope {scope!r}")
+    if type(rule) is not str or rule not in RULES:
+        raise ValueError(f"unknown overlap rule {rule!r}")
+    if scope not in _ALLOWED_SCOPES[rule]:
+        raise ValueError(
+            f"overlap rule {rule!r} cannot claim scope "
+            f"{scope!r}: refusing contradictory basis")
+    rule_name, boundary, tie_break = RULES[rule]
     return {
-        "overlap_rule": EXIT_BAR_RULE,
+        "overlap_rule": rule_name,
         "overlap_scope": scope,
-        "overlap_boundary":
-            "next_touch_strictly_after_previous_exit",
-        # Scope is part of comparability: same rule,
-        # different scope must never group together.
-        "overlap_comparable_group":
-            f"{EXIT_BAR_GROUP}:{scope}",
-        "overlap_tie_break":
-            "same_touch_shortest_exit_first_then_input_order",
+        "overlap_boundary": boundary,
+        # Rule and scope are both part of comparability:
+        # same label, different spacing must never group.
+        "overlap_comparable_group": f"{rule}:{scope}",
+        "overlap_tie_break": tie_break,
     }
+
+
+def stamp_overlap(row, scope, rule):
+    """Copy of row with its overlap basis named; a row
+    already carrying a conflicting basis refuses."""
+    if type(row) is not dict:
+        raise ValueError(
+            "summary row is not a plain dict: refusing "
+            "to name its overlap basis")
+    fields = overlap_fields(scope, rule)
+    for key, value in fields.items():
+        if key in row and row[key] != value:
+            raise ValueError(
+                f"row already names {key}={row[key]!r}, "
+                "not this overlap basis: refusing to "
+                "relabel")
+    return {**row, **fields}
 
 
 def _plain_index(value, name):

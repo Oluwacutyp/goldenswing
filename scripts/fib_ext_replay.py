@@ -19,6 +19,15 @@ import numpy as np
 from owner_method_replay import gen_triggers, load, session
 
 from goldenswing.live.atr import atr_series
+
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "_gs_overlap_semantics",
+    Path(__file__).with_name("overlap_semantics.py"))
+_overlap = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_overlap)
+stamp_overlap = _overlap.stamp_overlap
+overlap_fields = _overlap.overlap_fields
 from goldenswing.playbooks.fib_extension import (
     excursions,
     extension_target,
@@ -188,7 +197,7 @@ def main() -> int:
 
     def nonoverlap(rs):
         taken, until = [], -1
-        for r in rs:
+        for r in sorted(rs, key=lambda r: r["idx"]):
             if r["idx"] > until:
                 taken.append(r)
                 until = r["exit"]
@@ -199,14 +208,14 @@ def main() -> int:
         "population": len(pop),
         "span": [str(m15["time"].iloc[pop[0].index]),
                  str(m15["time"].iloc[pop[-1].index])] if pop else [],
-        "variants": {v: variant_stats(rows[v]) for v in VARIANTS},
+        "variants": {v: stamp_overlap(variant_stats(rows[v]), "per_subset_bucket", "unspaced_all_candidates_v1") for v in VARIANTS},
         "geometry_floor": geo,
         "structural_available": len(struct_available),
-        "control_on_structural_subset": variant_stats(
-            [r for r in rows["control"] if (r["idx"], r["dir"]) in avail]),
-        "nonoverlap": {v: {k: nonoverlap(rows[v])[k]
+        "control_on_structural_subset": stamp_overlap(variant_stats(
+            [r for r in rows["control"] if (r["idx"], r["dir"]) in avail]), "population_once_subsets_inherit", "unspaced_all_candidates_v1"),
+        "nonoverlap": {v: stamp_overlap({k: nonoverlap(rows[v])[k]
                            for k in ["n", "win", "exp", "pf",
-                                     "median_tgt_r"]}
+                                     "median_tgt_r"]}, "per_variant", "sequential_exit_bar_v1")
                        for v in VARIANTS},
         "ladder_legs_median_tgt_r": {
             "partial_at_extreme": round(float(np.median(

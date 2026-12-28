@@ -357,10 +357,10 @@ def main(argv=None) -> int:
         # Own-simulate keys stamp the flat basis; candidate
         # r_net keys name the producer charge proven per
         # population from the precharged stamp.
-        out[spec.name]={k:(named_row(summ(v),SPREAD) if k in
+        out[spec.name]={k:(named_row(summ(v),SPREAD,overlap=("unspaced_all_candidates_v1", "per_subset_bucket")) if k in
             ("target2R","target3R","confirm_close","retest_mid")
             else candidate_named_row(
-                summ(v), candidate_outcomes_for(v, VO[k])))
+                summ(v), candidate_outcomes_for(v, VO[k]), overlap=("candidate_pool_producer_spacing_v1", "per_subset_bucket")))
             for k,v in V.items()}
         print(spec.name, json.dumps(out[spec.name], allow_nan=False), flush=True)
     if not out or not sum(
