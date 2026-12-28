@@ -69,6 +69,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ._guard import _fc18_bad, _fc18_identity, frame_arrays, label01
 from ._guard import bare_secret15 as _bare15
 from ._guard import count as _count_g
 from ._guard import decoded_forms14 as _decoded14
@@ -77,7 +78,6 @@ from ._guard import decoded_forms16 as _decoded16
 from ._guard import fin as _fin2
 from ._guard import forged_dissent15 as _forged15
 from ._guard import forged_key15 as _forged_key15
-from ._guard import frame_arrays, label01
 from ._guard import mapping_layers15 as _layers15
 from ._guard import rank100 as _rank100_g
 from ._guard import redact_bare15 as _redact_bare15
@@ -500,13 +500,15 @@ def _pin_vocab16():
         set(_VALUE_DISSENT), set(_PHRASE_DISSENT),
         set(_HONEST_COMPACT), set(_WRAPPER_COMPACT),
         set(_VALUE_KEYS), dict(_COMPACT_CACHE),
-        dict(_KNOWN_SET_CACHE), _DISSENT_KEY_RE)
+        dict(_KNOWN_SET_CACHE), _DISSENT_KEY_RE,
+        _fc18_bad, _fc18_identity)
 
 
 def _restore_vocab16(pin) -> None:
     global _DISSENT_KEY_RE
     (value_dissent, phrase, honest, wrapper, value_keys,
-     compact_cache, known_cache, dissent_re) = pin
+     compact_cache, known_cache, dissent_re,
+     fc18_bad, fc18_identity) = pin
     for live, saved in (
             (_VALUE_DISSENT, value_dissent),
             (_PHRASE_DISSENT, phrase),
@@ -520,6 +522,8 @@ def _restore_vocab16(pin) -> None:
     _KNOWN_SET_CACHE.clear()
     _KNOWN_SET_CACHE.update(known_cache)
     _DISSENT_KEY_RE = dissent_re
+    globals()["_fc18_bad"] = fc18_bad
+    globals()["_fc18_identity"] = fc18_identity
 
 
 def _value_dissent(value: Any, depth: int = 0) -> bool:
@@ -537,6 +541,13 @@ def _value_dissent(value: Any, depth: int = 0) -> bool:
         value = str.__str__(value)  # np.str_ stored text
     if type(value) is str:
         if _bare15(value) or _secret16(value):
+            return True
+        # Forecast18 dressed dissent value (mixed seams,
+        # transform-of-encoded, codepoint, doubled/
+        # skeleton/pig-latin, morse new separators) is
+        # the down it spells; honest decreed volume /
+        # sworn session prose states none.
+        if _fc18_identity(value.strip()) in _VALUE_DISSENT:
             return True
         for cand in [value, *_decoded_forms(value)]:
             if _compact_key(cand) in _VALUE_DISSENT:
@@ -624,7 +635,12 @@ _AUTH17_HEADS = (
     "accepted", "ratified", "licensed", "registered",
     "notarized", "witnessed", "sealed", "stamped",
     "official", "verified", "certified", "authorised",
-    "authorized", "confirmed", "approved", "real")
+    "authorized", "confirmed", "approved", "real",
+    # Forecast18 authority synonyms: honest beside
+    # volume/agent/session/range telemetry only.
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined", "promulgated", "gazetted", "countersigned",
+    "sworn", "underwritten", "warranted", "crowned", "enthroned", "initialled", "pledged", "bonded",
+    "guaranteed")
 _HONEST17_TAILS = (
     "volume", "agent", "range", "count", "index",
     "session", "telemetry", "rate", "high", "low",
@@ -1113,6 +1129,15 @@ def _clean_text(value, limit=80) -> str:
     # Homoglyph dress (round13): "p\u0430ssword is X" /
     # "t\u0430ke long now" leaked past every keyword pattern.
     first = _fold_text(first)
+    # Forecast18 secret dress (mixed-seam / chunk-
+    # reversed / transform-of-encoded payload, doubled/
+    # skeleton/morse-new-separator label, authority-18
+    # secret assignment) never renders; honest
+    # decreed volume / sworn session prose stands.
+    if _fc18_bad(first, prose=True, secret_only=True) \
+            or ("=" in first and _fc18_bad(
+                first, secret_only=True)):
+        return "[redacted]"
     # Round17: an honest numeric counter (token_count=42,
     # pass_rate=0.87, pwd_index=3) is telemetry, not a
     # credential statement — protect it whole before the
@@ -1133,6 +1158,22 @@ def _clean_text(value, limit=80) -> str:
         r"(?i)\b(token[\s\-_]count|pass[\s\-_]rate"
         r"|pwd[\s\-_]index|sweep[\s\-_]index)"
         r"\s*=\s*\d+(?:\.\d+)?\b",
+        _protect, first)
+    # Forecast18 honest authority-pair prose stands
+    # whole: sworn session note / decreed volume held /
+    # guaranteed range are telemetry, never a session
+    # credential statement.
+    first = _re.sub(
+        r"(?i)\b(?:session[\s_-](?:note|open|closed"
+        r"|high|low|range|telemetry)"
+        r"|(?:decreed|ordained|blessed|anointed|canonized"
+        r"|enshrined|promulgated|gazetted|countersigned"
+        r"|sworn|underwritten|guaranteed|warranted"
+        r"|crowned|enthroned|initialled|pledged|bonded"
+        r"|sealed|registered|accepted|ratified|licensed"
+        r"|notarized|witnessed|stamped|official|verified)"
+        r"[\s_-](?:session|volume|range|agent|telemetry)"
+        r"(?:[\s_-]note)?)\b",
         _protect, first)
     # Round15: bare pass./pwd|/pass_rate=<secret> redacted,
     # honest pass_rate=0.87/pwd_index=3 preserved; chunked/

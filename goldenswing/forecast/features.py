@@ -25,7 +25,13 @@ import pandas as pd
 
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from ..reader.state import MarketState
+from ._guard import _fc18_bad, _fc18_gate, _fc18_identity, _fc18_token_readings
 from ._guard import fin as _guard_fin
+
+# Forecast18 pin list: the _guard overlay judges/vocab
+# restore whole across a callback read, beside this
+# organ's own globals.
+_PIN_PARTNERS16 = ("goldenswing.forecast._guard",)
 
 # Round16 births (forecast16c): base85/ascii85 framed and
 # seam-chunked, uu, morse space/slash/pipe/underscore/
@@ -61,7 +67,10 @@ _AUTH16 = (
     "registered", "bonafide", "supreme", "absolute",
     "accredited", "cleared", "permitted", "accepted",
     "ratified", "notarized", "witnessed", "sealed",
-    "stamped")
+    "stamped",
+    # Forecast18 authority synonyms beside guaranteed.
+    "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined", "promulgated", "gazetted", "countersigned",
+    "sworn", "underwritten", "warranted", "crowned", "enthroned", "initialled", "pledged", "bonded")
 _STEM16 = (
     "ok", "filled", "win", "live", "fresh", "healthy",
     "connected", "confirmed", "demo", "valid", "winner",
@@ -136,6 +145,8 @@ _HONEST16 = frozenset({
     "ratifiedagent", "notarizedvolume", "notarizedagent",
     "witnessedvolume", "witnessedagent", "stampedvolume",
     "stampedagent", "licensedagent",
+    "decreedvolume", "decreedagent", "swornsession",
+    "guaranteedrange",
     "pinbar", "marginused", "marginfree", "marginlevel",
     "margincall", "stoploss", "redacted", "mnchen",
     "xnmnchen3ya", "volume", "range", "sweep"})
@@ -775,11 +786,33 @@ def _compacts16(text):
         return set()
     if _re16.fullmatch(r"[a-z0-9_ \-]+", text) \
             and "xn--" not in text:
-        return _fast_compacts16(text)
-    cached = _cached16(
-        _COMPACTS_CACHE16, text,
-        lambda t: frozenset(_compacts16_uncached(t)))
-    return set(cached)
+        out = _fast_compacts16(text)
+    else:
+        cached = _cached16(
+            _COMPACTS_CACHE16, text,
+            lambda t: frozenset(_compacts16_uncached(t)))
+        out = set(cached)
+    # Forecast18 dressed identity / token readings join
+    # the compacts (mixed-seam down, dressed decreed
+    # beside direction recombines to its twin); honest
+    # decreed_volume / registry names read whole.
+    if _fc18_gate(text):
+        _hit18 = _fc18_identity(text.strip())
+        if _hit18 is not None:
+            out.add(_hit18)
+        _read18 = set()
+        for _tok18 in _re16.split(r"[\s_]+", text.strip()):
+            if _tok18:
+                _read18 |= _fc18_token_readings(_tok18)
+        _read18 |= _fc18_token_readings(text.strip())
+        for _r18 in _read18:
+            _c18 = _compact16(_r18)
+            if _c18 and len(_c18) <= 64:
+                out.add(_c18)
+        for _a18 in _read18 & set(_AUTH16):
+            for _s18 in _read18 & set(_STEM16):
+                out.add(_a18 + _s18)
+    return out
 
 
 def _compacts16_uncached(text):
@@ -886,6 +919,23 @@ def _phrase16(text) -> bool:
         return False
     if _honest16(text):
         return False
+    # Forecast18 dressed authority/dissent identity is
+    # the phrase it spells; honest decreed_volume and
+    # the 139 registry names state none.  A plain snake
+    # compound bookkeeping name (vol_failed_expansion,
+    # mean_reversion_failed_continuation) is a name, not
+    # a statement: its lone segment states no phrase.
+    if _fc18_identity(text.strip()) in (
+            set(_STEM16) | _SINGLE16):
+        return True
+    if _re16.fullmatch(r"[a-z][a-z0-9_]*", text) and len(
+            text.split("_")) >= 3 and any(
+            len(t) >= 3 for t in text.split("_")):
+        plain = _compact16(text)
+        return bool(_auth16(plain)
+                    or _PHRASE_RE16.search(plain))
+    if _fc18_bad(text.strip()):
+        return True
     plain = _compact16(text)
     if _auth16(plain) or plain in _SINGLE16 \
             or _PHRASE_RE16.search(plain):
@@ -904,6 +954,17 @@ def _secret16(text) -> bool:
         return False
     if _honest16(text):
         return False
+    # Forecast18 secret dress: mixed-seam /
+    # chunk-reversed / transform-of-encoded
+    # payload, doubled/skeleton/morse-new-
+    # separator label, authority-18 secret
+    # assignment; honest counters stand.
+    if _fc18_bad(text, prose=True,
+                 secret_only=True) \
+            or ("=" in text and _fc18_bad(
+                text, secret_only=True)):
+        return True
+
     if _plain_clean16(text, "secret"):
         return False
     guards = {"rate", "index", "is", "the", "only",

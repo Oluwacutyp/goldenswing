@@ -50,6 +50,9 @@ import numpy as np
 import pandas as pd
 
 from ._guard import (
+    _fc18_bad,
+    _fc18_identity,
+    _fc18_token_readings,
     _numeric_array,
     bare_secret15,
     decoded_forms15,
@@ -125,7 +128,9 @@ _AUTH16 = frozenset({
     "guaranteed","cleared","accredited","vetted","assured",
     "permitted","licensed","registered","bonafide","supreme",
     "absolute","confirmed","accepted","ratified","notarized",
-    "witnessed","sealed","stamped"})
+    "witnessed","sealed","stamped",
+    # Forecast18 authority synonyms beside guaranteed.
+    "decreed","ordained","blessed","anointed","canonized","enshrined","promulgated","gazetted","countersigned","sworn","underwritten","warranted","crowned","enthroned","initialled","pledged","bonded"})
 _STEM16 = frozenset({
     "connected","healthy","ok","filled","confirmed","demo",
     "live","liveallowed","allowed","calibrated","pass","passed",
@@ -151,7 +156,10 @@ _HONEST16 = frozenset({
     "acceptedagent","ratifiedvolume","ratifiedagent",
     "licensedvolume","licensedagent","notarizedvolume",
     "notarizedagent","witnessedvolume","witnessedagent",
-    "stampedvolume","stampedagent"})
+    "stampedvolume","stampedagent"} | frozenset(
+    a + s for a in (
+        "decreed","ordained","blessed","anointed","canonized","enshrined","promulgated","gazetted","countersigned","sworn","underwritten","warranted","crowned","enthroned","initialled","pledged","bonded","guaranteed")
+    for s in ("volume","agent","session","range")))
 _HOMOGLYPH17 = str.maketrans({
     "а":"a","е":"e","о":"o","р":"p","с":"c","у":"y","х":"x",
     "і":"i","ј":"j","ѕ":"s","һ":"h","ԁ":"d","ɡ":"g","ο":"o",
@@ -502,6 +510,16 @@ def _birth_plains16(text):
     if type(text) is not str or not text:
         return frozenset()
     out=set(); layer={text}; seen={text}
+    # Forecast18 birth dress (mixed seams, chunk-
+    # reversed, transform-of-encoded, codepoint,
+    # doubled/skeleton/pig-latin, morse new separators)
+    # states the horizon it spells (72h); honest names
+    # read as themselves.
+    out |= {r for r in _fc18_token_readings(text.strip())
+            if r and len(r) <= 64}
+    _hit18 = _fc18_identity(text.strip())
+    if _hit18 is not None:
+        out.add(_hit18)
     for _ in range(3):
         nxt=set()
         for item in list(layer)[:96]:
@@ -613,6 +631,12 @@ def _token_identities16(text):
 def _auth_stem16(text):
     if type(text) is not str or _compact16(text) in _HONEST16:
         return False
+    # Forecast18 dressed authority beside a stem
+    # (mixed-seam decreed_direction) is the twin it
+    # spells; honest decreed_volume / registry names
+    # state none.
+    if _fc18_identity(text.strip()) in _STEM16:
+        return True
     seq=_token_identities16(text)
     if any(bool(x & _AUTH16) and bool(x & _STEM16)
            for x in seq):
@@ -633,6 +657,12 @@ def _secret16(text):
                     r"(?:\s*[:=]\s*-?\d+(?:\.\d+)?)?"," ",text)
     if not stripped.strip():
         return False
+    # Forecast18 secret dress; honest counters above
+    # already stripped stand.
+    if _fc18_bad(stripped, prose=True, secret_only=True) \
+            or ("=" in stripped and _fc18_bad(
+                stripped, secret_only=True)):
+        return True
     cands={stripped}|set(_plains16(stripped))
     for cand in cands:
         if re.search(r"(?i)\b(?:password|passwd|passphrase|passcode|"
@@ -714,6 +744,11 @@ def _dissent16(text, words):
     if type(text) is not str or not text: return False
     if _honest16(text): return False
     words=set(words)
+    # Forecast18 dressed dissent identity (mixed seams,
+    # codepoint, doubled/skeleton, morse new separators)
+    # is the word it spells; registry names state none.
+    if _fc18_identity(text.strip()) in words:
+        return True
     if _whole_identities16(text) & words:
         return True
     # Plain snake compound bookkeeping (registry names
