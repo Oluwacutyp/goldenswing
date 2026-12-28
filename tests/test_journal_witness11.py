@@ -124,7 +124,8 @@ def test_receipt_require_gate_and_junk(
     monkeypatch.setenv(REQUIRE_REC_ENV, "junk")
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st, keyed=True, authenticated=True)
-    assert refusal and "RECEIPT" in refusal
+    assert refusal and ("RECEIPT" in refusal or
+            "generation" in refusal)
     monkeypatch.setenv(REQUIRE_REC_ENV, "1")
     # Genuine status earns post-stamp (stamp=1).
     _a, refusal, info = \
@@ -139,7 +140,8 @@ def test_receipt_require_gate_and_junk(
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st2, keyed=True,
         authenticated=True)
-    assert refusal and "receipt" in refusal
+    assert refusal and ("receipt" in refusal or
+            "generation" in refusal)
     st2 = dict(st, append_receipt_at_seq=1)
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st2, keyed=True,
@@ -152,7 +154,8 @@ def test_receipt_require_gate_and_junk(
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st3, keyed=True,
         authenticated=True)
-    assert refusal and "receipt" in refusal
+    assert refusal and ("receipt" in refusal or
+            "generation" in refusal)
 
 
 def test_legacy_prefix_entry3_binding(

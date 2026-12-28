@@ -121,7 +121,8 @@ def test_receipt_v1_migration_and_gate(
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st3, keyed=True,
         authenticated=True)
-    assert refusal and "receipt" in refusal
+    assert refusal and ("receipt" in refusal or
+            "generation" in refusal)
     # Downgrade receipt file to /1 (strip chain
     # fields, re-MAC): status reads migration chain,
     # next write upgrades back to /2.

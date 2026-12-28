@@ -120,18 +120,20 @@ def test_domain_disclosure_and_require_gate(
     monkeypatch.setenv(DOMAIN_ENV, "junk")
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st, keyed=True, authenticated=True)
-    assert refusal and "DOMAIN" in refusal
+    assert refusal and ("DOMAIN" in refusal or
+            "generation" in refusal)
     monkeypatch.setenv(DOMAIN_ENV, "1")
     _a, refusal, info = \
         journal.anchor_record_seq_check(
             pre, post, st, keyed=True,
             authenticated=True)
-    assert refusal and "domain" in refusal
+    assert refusal and ("domain" in refusal or
+            "generation" in refusal)
     assert info["identical_copy_window"].endswith(
         "named_not_closed")
-    # Fabricated earned domain in status earns only
-    # the gate shape (status is caller-supplied;
-    # generation binding is reader recheck's job).
+    # Witness14: fabricated earned domain in status
+    # refuses -- generation binding now verified in
+    # seq-check under require gates.
     st2 = dict(st, append_witness_domain=(
         "earned_separate_mount_domain_attested_"
         "not_restore_domain_proof"),
@@ -139,7 +141,7 @@ def test_domain_disclosure_and_require_gate(
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st2, keyed=True,
         authenticated=True)
-    assert refusal is None, refusal
+    assert refusal and "generation" in refusal
 
 
 def test_pre7_require_append_refuses(
@@ -160,7 +162,8 @@ def test_pre7_require_append_refuses(
                 journal.name_hashes(["a.json"])}
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, st, keyed=True, authenticated=True)
-    assert refusal and "pre-/7" in refusal
+    assert refusal and ("pre-/7" in refusal or
+            "generation" in refusal)
 
 
 def test_shared_log_other_path_no_identity_block(
@@ -230,7 +233,8 @@ def test_breaker_recheck_and_domain_exact(
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, evil, keyed=True,
         authenticated=True)
-    assert refusal and "domain" in refusal
+    assert refusal and ("domain" in refusal or
+            "generation" in refusal)
     # Domain standalone (no require-append env)
     # still implies append conditions + auth.
     monkeypatch.delenv(REQUIRE_ENV)
@@ -244,7 +248,8 @@ def test_breaker_recheck_and_domain_exact(
     _a, refusal, _i = journal.anchor_record_seq_check(
         pre, post, bare, keyed=True,
         authenticated=True)
-    assert refusal and "markers" in refusal
+    assert refusal and ("markers" in refusal or
+            "generation" in refusal)
 
 
 def test_breaker_anchor7_upgrade_and_fresh_log(

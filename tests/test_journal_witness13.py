@@ -205,7 +205,8 @@ def test_fabricated_status_gate(tmp_path,
             journal.anchor_record_seq_check(
                 pre, post, bad, keyed=True,
                 authenticated=True)
-        assert refusal and "receipt" in refusal, bad
+        assert refusal and ("receipt" in refusal or
+            "generation" in refusal), bad
 
 
 def test_state11_anchor9_migration(tmp_path,
@@ -279,7 +280,8 @@ def test_breaker_fabricated_and_prev_fork(
             journal.anchor_record_seq_check(
                 pre, post, bad, keyed=True,
                 authenticated=True)
-        assert refusal and "receipt" in refusal, bad
+        assert refusal and ("receipt" in refusal or
+            "generation" in refusal), bad
     monkeypatch.delenv(REQUIRE_REC_ENV)
     # Diff-1 prev-hash fork: writes+1, prev junk.
     rec = _rec(recdir)

@@ -410,6 +410,13 @@ state+anchors+log to a checkpoint, attestation
 without an independent failure domain, pre-/7
 until rotation, and identical/same-tick/post-final
 windows remain named, not closed.
+Witness14: receipt writes jump >anchored+1
+blocks every branch (crash lag is at most +1);
+pre-anchor migration window named in status;
+status_generation covers anchored lag +
+migration window and seq-check verifies it
+under require gates (field binding/consistency,
+not authenticity -- a forger can recompute).
 Witness13: state/12 + anchor/10 anchor receipt
 writes/head (receipt-only rollback/fork//1
 downgrade after anchoring blocks; skip-current
@@ -1707,6 +1714,29 @@ def _append_receipt_check(directory, state,
                         "restore receipt or rotate "
                         "by operator decision",
                         None, domain)
+        if doc["writes"] > _anchored_w + 1 and (
+                _anchored_w > 0 or str(state.get(
+                    "schema") or "").endswith("/12")):
+            # One publish = one receipt write and
+            # every publish anchors it: a jump of
+            # >1 over anchored cannot be crash lag
+            # (crash leaves at most +1), it is a
+            # fork/laundered chain. Anchored=0 on a
+            # /12 state blocks too (post-anchoring
+            # state with no anchor + writes>1 is
+            # restore/forgery, not migration;
+            # genuine <=/11 migration adopts with
+            # window named). Block in every
+            # branch (current/behind/stale-domain),
+            # not only behind-seq.
+            return ("configured_blocked",
+                    "publish journal append "
+                    "receipt writes jump ahead of "
+                    f"anchored {_anchored_w} by >1 "
+                    f"(writes {doc['writes']}, fork); "
+                    "refusing -- restore receipt "
+                    "or rotate by operator "
+                    "decision", None, domain)
         state["_anchored_persisted_writes"] = \
             _anchored_w
     state["_append_receipt_writes"] = (
@@ -7871,6 +7901,28 @@ def _status_doc(mode, alarms, blocked, st,
                "anchor_coordinated_restore_incl_"
                "receipt_and_pre_anchor_migration_"
                "rollback_named_not_closed"),
+           "append_receipt_migration_window": (
+               "pre_anchor_migration_receipt_"
+               "rollback_named_until_first_"
+               "anchored_publish_not_closed"
+               if st is None else
+               "pre_anchor_migration_receipt_"
+               "rollback_named_until_first_"
+               "anchored_publish_not_closed"
+               if (st or {}).get("_append_receipt")
+               in _RECEIPT_VALUES
+               and (st or {}).get("_append_receipt")
+               != "unconfigured_named_owed"
+               and int((st or {}).get(
+                   "_anchored_persisted_writes")
+                   if type((st or {}).get(
+                       "_anchored_persisted_"
+                       "writes")) is int
+                   else (st or {}).get(
+                       "append_receipt_writes_"
+                       "anchored") or 0) == 0
+               else "anchored_or_unconfigured_"
+               "no_migration_window"),
            "legacy_prefix_bound_entries": (
                (st or {}).get(
                    "legacy_prefix_bound_entries")
@@ -7983,7 +8035,8 @@ def _status_doc(mode, alarms, blocked, st,
     doc["restore_scope_bound"] = \
         _restore_scope_bound(doc["restore_scope"])
     doc["status_generation"] = _sha(json.dumps(
-        {k: doc[k] for k in (
+        {k: doc[k] for k in _STATUS_GENERATION_KEYS
+         if False} or {k: doc[k] for k in (
             "anchor_mode", "blocked", "seq", "head",
             "state_auth", "seen_txids",
             "seen_name_hashes", "pruned_segments",
@@ -8015,6 +8068,8 @@ def _status_doc(mode, alarms, blocked, st,
             "append_receipt_chain",
             "append_receipt_writes_anchored",
             "append_receipt_head_hash",
+            "append_receipt_anchored_lag",
+            "append_receipt_migration_window",
             "receipt_rollback_window",
             "legacy_prefix_bound_entries",
             "legacy_loc",
@@ -8711,6 +8766,70 @@ def _checkpoint_ancestry(status, pub_seq, pub_head,
     return head == cur_head
 
 
+_STATUS_GENERATION_KEYS = (
+    "anchor_mode", "blocked", "seq", "head",
+    "state_auth", "seen_txids", "seen_name_hashes",
+    "pruned_segments", "witness_migration_at_seq",
+    "restore_scope", "restore_scope_bound",
+    "restore_ancestor_placement",
+    "ancestor_placement_attestation",
+    "ancestor_placement_at_seq",
+    "ancestor_placement_weakened_at_seq",
+    "repair_count", "bloom_repair_receipts",
+    "repair_epoch", "repair_chain", "repair_head",
+    "repair_epoch_anchor", "repair_chain_digest",
+    "repair_keys_hash", "repair_capacity_remaining",
+    "pre7_pruned_tombstone_keys", "append_witness",
+    "append_witness_migration_at_seq",
+    "append_witness_checkpoint_entries",
+    "append_witness_domain",
+    "append_witness_domain_at_seq",
+    "append_witness_log_entries",
+    "append_witness_checkpoint_exact",
+    "append_witness_checkpoint_tail",
+    "append_receipt", "append_receipt_at_seq",
+    "append_receipt_domain",
+    "append_receipt_writes", "append_receipt_chain",
+    "append_receipt_writes_anchored",
+    "append_receipt_head_hash",
+    "append_receipt_anchored_lag",
+    "append_receipt_migration_window",
+    "receipt_rollback_window",
+    "legacy_prefix_bound_entries", "legacy_loc",
+    "pre7_rotation_due", "identical_copy_window",
+    "post_final_window",
+    "coordinated_snapshot_replay",
+    "pruned_bloom_fp_estimate")
+
+
+def _status_generation_ok(status):
+    """True iff status_generation recomputes over
+    the exact generation key set. A fabricated
+    status with edited fields but a stale/absent
+    generation fails; recomputing the sha is
+    possible for a forger, so this binds fields
+    together (consistency), it is not authenticity
+    -- named, not dressed proof."""
+    if type(status) is not dict:
+        return False
+    gen = status.get("status_generation")
+    if type(gen) is not str or \
+            not _SHA_RE.fullmatch(gen):
+        return False
+    if any(k not in status
+           for k in _STATUS_GENERATION_KEYS):
+        return False
+    try:
+        calc = _sha(json.dumps(
+            {k: status[k]
+             for k in _STATUS_GENERATION_KEYS},
+            sort_keys=True, separators=(",", ":"),
+            allow_nan=False).encode("utf-8"))
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(calc, gen)
+
+
 def anchor_record_seq_check(pre, post, status,
                             keyed=False,
                             authenticated=False,
@@ -9021,6 +9140,21 @@ def anchor_record_seq_check(pre, post, status,
                         "pre7_rotation_due",
                         "pre7_pruned_tombstone_"
                         "keys"))),
+            "append_receipt_migration_window": (
+                status.get(
+                    "append_receipt_migration_"
+                    "window")
+                if type(status) is dict and status.get(
+                    "append_receipt_migration_"
+                    "window") in (
+                    "pre_anchor_migration_receipt_"
+                    "rollback_named_until_first_"
+                    "anchored_publish_not_closed",
+                    "anchored_or_unconfigured_"
+                    "no_migration_window")
+                else None),
+            "status_generation_verified": (
+                _status_generation_ok(status)),
             "identical_copy_window": (
                 "same_inode_same_tick_identical_"
                 "content_named_not_closed"),
@@ -9306,6 +9440,15 @@ def anchor_record_seq_check(pre, post, status,
                 "state unauthenticated under "
                 "require_append_witness; refusing"), \
                 info
+    if _require_app and not info.get(
+            "status_generation_verified"):
+        return alarms, (
+            "anchor status generation missing/"
+            "stale under require_append_witness "
+            "(fabricated/edited status fields "
+            "never earn; generation binds fields, "
+            "consistency not authenticity); "
+            "refusing"), info
     if _require_app and (
             not info.get(
                 "append_witness_markers_present")
@@ -9415,6 +9558,11 @@ def anchor_record_seq_check(pre, post, status,
                 or info.get(
                     "receipt_rollback_window")
                 is None
+                or info.get(
+                    "append_receipt_migration_"
+                    "window") != (
+                    "anchored_or_unconfigured_"
+                    "no_migration_window")
                 or (type(info.get(
                         "legacy_prefix_bound_entries"))
                     is int
