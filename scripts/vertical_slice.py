@@ -57,7 +57,7 @@ _spec_journal = _ilu_reg.spec_from_file_location(
 _journal = _ilu_reg.module_from_spec(_spec_journal)
 _spec_journal.loader.exec_module(_journal)
 
-def _stamp_bundle(out_dir) -> str | None:
+def _stamp_bundle(out_dir, anchor_info=None) -> str | None:
     """Stamp the published bundle files with the registered
     basis: per-outcome row_basis inside run_record.json, a
     row_basis.json sidecar, and a visible basis line in the
@@ -265,7 +265,10 @@ def _stamp_bundle(out_dir) -> str | None:
         _pre_rec = _journal.seal_anchor_record({
             "anchor_mode": _pre.get("anchor_mode"),
             "alarms": _pre.get("alarms"),
-            "blocked": _pre.get("blocked")},
+            "blocked": _pre.get("blocked"),
+            "anchor_seq": _pre.get("seq"),
+            "anchor_head": _pre.get("head"),
+                "state_auth": _pre.get("state_auth")},
             "vertical-pre", _mbind, key=_snap)
     except _journal.PublishRefused as exc:
         return f"bundle anchor pre seal refused: {exc}"
@@ -314,7 +317,15 @@ def _stamp_bundle(out_dir) -> str | None:
                 "publish_anchor_mode": getattr(
                     _txid, "anchor_mode", None),
                 "alarms": sorted(set(
-                    _rec_alarms + _pub_alarms))},
+                    _rec_alarms + _pub_alarms)),
+                "recover_seq": _rec.get("anchor_seq"),
+                "recover_head": _rec.get("anchor_head"),
+                "publish_seq": getattr(
+                    _txid, "seq", None),
+                "publish_head": getattr(
+                    _txid, "head", None),
+                "recover_state_auth":
+                    _rec.get("state_auth")},
                 "vertical-post", _journal.anchor_bind(
                     "vertical-post-bind", _mbind,
                     _side.get("publish_anchor_pre")),
@@ -331,9 +342,21 @@ def _stamp_bundle(out_dir) -> str | None:
     _journal.surface_anchor(
         getattr(_post_txid, "anchor_mode", None),
         where="bundle-postbind")
+    if type(anchor_info) is dict:
+        _auth = (_pre_rec.get("anchor_auth")
+                 or {}).get("auth")
+        anchor_info.update({
+            "anchor_seq": getattr(_txid, "seq", None),
+            "anchor_head": getattr(
+                _txid, "head", None),
+            "anchor_auth": _auth,
+            "anchor_auth_alarms": (
+                [] if _auth == "hmac-sha256" else
+                ["anchor_unauthenticated_no_key"])})
     return None
 
-def _validate_stamped_bundle(out_dir) -> str | None:
+def _validate_stamped_bundle(out_dir,
+                             anchor_info=None) -> str | None:
     with _journal.reader_lock(out_dir) as _held:
         if not _held:
             return ("stamped bundle reader lock "
@@ -428,7 +451,13 @@ def _validate_stamped_bundle(out_dir) -> str | None:
         elif type(_pre) is not dict or set(_pre) not in (
                 {"anchor_mode", "alarms", "blocked"},
                 {"anchor_mode", "alarms", "blocked",
-                 "anchor_auth"}) or \
+                 "anchor_auth"},
+                {"anchor_mode", "alarms", "blocked",
+                 "anchor_seq", "anchor_head",
+                     "state_auth"},
+                {"anchor_mode", "alarms", "blocked",
+                 "anchor_seq", "anchor_head",
+                 "state_auth", "anchor_auth"}) or \
                 _pre.get("blocked") is not None or \
                 type(_pre.get("alarms")) is not list or \
                 not all(type(a) is str
@@ -451,6 +480,17 @@ def _validate_stamped_bundle(out_dir) -> str | None:
                  "publish_anchor_mode", "alarms"},
                 {"recover_anchor_mode",
                  "publish_anchor_mode", "alarms",
+                 "anchor_auth"},
+                {"recover_anchor_mode",
+                 "publish_anchor_mode", "alarms",
+                 "recover_seq", "recover_head",
+                 "publish_seq", "publish_head",
+                             "recover_state_auth"},
+                {"recover_anchor_mode",
+                 "publish_anchor_mode", "alarms",
+                 "recover_seq", "recover_head",
+                 "publish_seq", "publish_head",
+                 "recover_state_auth",
                  "anchor_auth"}) or \
                 type(_post.get("alarms")) is not list or \
                 not all(type(a) is str
@@ -480,6 +520,10 @@ def _validate_stamped_bundle(out_dir) -> str | None:
             return ("stamped bundle sidecar does not name "
                     "the chart/bundle-json non-row scope")
         manifest = sidecar.get("manifest_sha256")
+        _auth_alarms_all = []
+        if _pre is None or _post is None:
+            _auth_alarms_all.append(
+                "anchor_auth_missing")
         if type(manifest) is dict:
             _mbind = _journal.anchor_bind(
                 "vertical-manifest", manifest,
@@ -511,6 +555,7 @@ def _validate_stamped_bundle(out_dir) -> str | None:
                         _journal.surface_auth_alarms(
                             _aa,
                             where="bundle-sidecar-post")
+                        _auth_alarms_all.extend(_aa)
                         continue
                     return ("stamped bundle sealed "
                             "publish_anchor_post without pre")
@@ -523,6 +568,7 @@ def _validate_stamped_bundle(out_dir) -> str | None:
                             f"{_label} auth refused: {exc}")
                 _journal.surface_auth_alarms(
                     _aa, where=f"bundle-sidecar-{_label}")
+                _auth_alarms_all.extend(_aa)
         if type(manifest) is not dict or not manifest or \
                 "run_record.json" not in manifest or \
                 "bundle.json" not in manifest or \
@@ -581,6 +627,39 @@ def _validate_stamped_bundle(out_dir) -> str | None:
                         return refusal
         except ValueError as exc:
             return f"stamped bundle revalidation refused: {exc}"
+        _keyed = _journal.key_available(_snap)
+        _seq_alarms, _seq_refusal, _seq_info = \
+            _journal.anchor_record_seq_check(
+                _pre, _post, _status, keyed=_keyed,
+                authenticated=_keyed and not
+                _auth_alarms_all)
+        _journal.surface_auth_alarms(
+            _seq_alarms, where="bundle-sidecar-seq")
+        if type(anchor_info) is dict:
+            anchor_info.update({
+                "anchor_auth_alarms": sorted(set(
+                    _auth_alarms_all)),
+                "anchor_seq_alarms": _seq_alarms,
+                **_seq_info})
+        if _seq_refusal is not None:
+            return ("stamped bundle anchor seq "
+                    f"replay refused: {_seq_refusal}")
+        _lock_alarms = list(
+            getattr(_held, "alarms", []) or [])
+        _journal.surface_auth_alarms(
+            _lock_alarms, where="bundle-reader-lock")
+        _recheck = _journal.reader_lock_recheck(_held)
+        if _recheck is not None:
+            return f"stamped bundle {_recheck}"
+        if type(anchor_info) is dict:
+            anchor_info.update({
+                "anchor_auth_alarms": sorted(set(
+                    _auth_alarms_all)),
+                "anchor_seq_alarms": _seq_alarms,
+                "reader_lock_mode": getattr(
+                    _held, "mode", "unknown"),
+                "reader_lock_alarms": _lock_alarms,
+                **_seq_info})
         return None
 
 def _duplicate_flag(argv, flags):
@@ -753,11 +832,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"bundle basis not stamped: {refusal}",
               file=sys.stderr)
         return 1
-    refusal = _validate_stamped_bundle(out_dir)
+    _ainfo = {}
+    refusal = _validate_stamped_bundle(
+        out_dir, anchor_info=_ainfo)
     if refusal is not None:
         print(f"stamped bundle invalid: {refusal}",
               file=sys.stderr)
         return 1
+    if _ainfo.get("anchor_seq_alarms") or \
+            _ainfo.get("anchor_auth_alarms"):
+        print("anchor validation alarms: "
+              f"seq={_ainfo.get('anchor_seq_alarms')} "
+              f"auth={_ainfo.get('anchor_auth_alarms')} "
+              f"status={_ainfo.get('anchor_seq_status')}",
+              file=sys.stderr)
     setup = bundle.setup
     if type(setup.direction) is not int \
             or setup.direction not in (1, -1) \

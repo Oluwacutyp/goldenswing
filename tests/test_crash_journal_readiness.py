@@ -35,7 +35,12 @@ def test_publish_and_recover_none(tmp_path):
         ("a.json", b"new-a"), ("b.json", b"new-b")])
     assert (tmp_path / "a.json").read_bytes() == b"new-a"
     assert (tmp_path / "b.json").read_bytes() == b"new-b"
-    assert journal.recover_publish(tmp_path) == {
+    _rec = journal.recover_publish(tmp_path)
+    assert _rec.pop("anchor_seq") == 1
+    assert len(_rec.pop("anchor_head")) == 64
+    assert _rec.pop("state_auth") == \
+        "unauthenticated_no_key"
+    assert _rec == {
         "action": "none", "files": [],
         "auth_mode": "no_journal",
         "freshness_mode": "no_journal",

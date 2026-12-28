@@ -228,7 +228,7 @@ def _ctx_doc(dims, n=2, total=1.0):
 
 def test_context_reader_validates_coherence(tmp_path):
     ns, src, dims = _ctx_ns()
-    assert "load_context_maps(out_path)" in src
+    assert "load_context_maps(" in src
     doc = _ctx_doc(dims)
     path = tmp_path / "context_maps.json"
     path.write_text(json.dumps(doc))

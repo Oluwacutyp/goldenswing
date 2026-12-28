@@ -733,7 +733,10 @@ def _write_verdict_with_basis(out: Path, verdict,
             _journal.seal_anchor_record({
                 "anchor_mode": _pre.get("anchor_mode"),
                 "alarms": _pre.get("alarms"),
-                "blocked": _pre.get("blocked")},
+                "blocked": _pre.get("blocked"),
+                "anchor_seq": _pre.get("seq"),
+                "anchor_head": _pre.get("head"),
+                "state_auth": _pre.get("state_auth")},
                 "gate-pre", _vsha, key=_snap)
     except _journal.PublishRefused as exc:
         raise ValueError(
@@ -761,7 +764,15 @@ def _write_verdict_with_basis(out: Path, verdict,
                 "publish_anchor_mode": getattr(
                     _txid, "anchor_mode", None),
                 "alarms": sorted(set(
-                    _rec_alarms + _pub_alarms))},
+                    _rec_alarms + _pub_alarms)),
+                "recover_seq": _rec.get("anchor_seq"),
+                "recover_head": _rec.get("anchor_head"),
+                "publish_seq": getattr(
+                    _txid, "seq", None),
+                "publish_head": getattr(
+                    _txid, "head", None),
+                "recover_state_auth":
+                    _rec.get("state_auth")},
                 "gate-post", _journal.anchor_bind(
                     "gate-post-bind", _vsha,
                     _side_doc["publish_anchor_pre"]),
@@ -785,7 +796,8 @@ def _write_verdict_with_basis(out: Path, verdict,
         where="gate-postbind")
     return sidecar
 
-def validate_gate_basis_sidecar(out: Path) -> dict:
+def validate_gate_basis_sidecar(out: Path,
+                               anchor_info=None) -> dict:
     with _journal.reader_lock(out.parent) as _held:
         if not _held:
             raise ValueError(
@@ -867,7 +879,16 @@ def validate_gate_basis_sidecar(out: Path) -> dict:
                             {"anchor_mode", "alarms",
                              "blocked"},
                             {"anchor_mode", "alarms",
-                             "blocked", "anchor_auth"}) or \
+                             "blocked", "anchor_auth"},
+                            {"anchor_mode", "alarms",
+                             "blocked", "anchor_seq",
+                             "anchor_head",
+                             "state_auth"},
+                            {"anchor_mode", "alarms",
+                             "blocked", "anchor_seq",
+                             "anchor_head",
+                             "state_auth",
+                             "anchor_auth"}) or \
                         type(_rec_doc.get("alarms")) is not list or \
                         not all(type(a) is str for a in
                                 _rec_doc["alarms"]) or \
@@ -892,7 +913,22 @@ def validate_gate_basis_sidecar(out: Path) -> dict:
                              "alarms"},
                             {"recover_anchor_mode",
                              "publish_anchor_mode",
-                             "alarms", "anchor_auth"}) or \
+                             "alarms", "anchor_auth"},
+                            {"recover_anchor_mode",
+                             "publish_anchor_mode",
+                             "alarms", "recover_seq",
+                             "recover_head",
+                             "publish_seq",
+                             "publish_head",
+                             "recover_state_auth"},
+                            {"recover_anchor_mode",
+                             "publish_anchor_mode",
+                             "alarms", "recover_seq",
+                             "recover_head",
+                             "publish_seq",
+                             "publish_head",
+                             "recover_state_auth",
+                             "anchor_auth"}) or \
                         type(_rec_doc.get("alarms")) is not list or \
                         not all(type(a) is str for a in
                                 _rec_doc["alarms"]) or \
@@ -927,6 +963,10 @@ def validate_gate_basis_sidecar(out: Path) -> dict:
             "gate-verdict", out.name,
             _journal._sha(verdict_bytes),
             _journal.dir_bind_token(out.parent))
+        _auth_alarms_all = []
+        if _pre is None or _post is None:
+            _auth_alarms_all.append(
+                "anchor_auth_missing")
         for _label, _rec_doc, _bind in (
                 ("pre", _pre, _vsha),
                 ("post", _post, _journal.anchor_bind(
@@ -940,6 +980,8 @@ def validate_gate_basis_sidecar(out: Path) -> dict:
                     _journal.surface_auth_alarms(
                         ["anchor_auth_missing"],
                         where="gate-sidecar-post")
+                    _auth_alarms_all.append(
+                        "anchor_auth_missing")
                     continue
                 raise ValueError(
                     "gate basis sealed publish_anchor_post "
@@ -955,6 +997,7 @@ def validate_gate_basis_sidecar(out: Path) -> dict:
             _journal.surface_auth_alarms(
                 _auth_alarms,
                 where=f"gate-sidecar-{_label}")
+            _auth_alarms_all.extend(_auth_alarms)
         expected = _gate_basis_sidecar(
             verdict, verdict_bytes, out.name,
             doc.get("verdict_extras"))
@@ -963,8 +1006,38 @@ def validate_gate_basis_sidecar(out: Path) -> dict:
                 "gate basis sidecar does not match the "
                 "verdict sha256 / registered basis / "
                 "measured subdicts: refusing")
+        _seq_alarms, _seq_refusal, _seq_info = \
+            _journal.anchor_record_seq_check(
+                _pre, _post, _status or
+                {"seq": None, "head": None},
+                keyed=_keyed,
+                authenticated=_keyed and not
+                _auth_alarms_all)
+        _journal.surface_auth_alarms(
+            _seq_alarms, where="gate-sidecar-seq")
+        if _seq_refusal is not None:
+            raise ValueError(
+                "gate basis anchor seq replay "
+                f"refused: {_seq_refusal}")
+        _lock_alarms = list(
+            getattr(_held, "alarms", []) or [])
+        _journal.surface_auth_alarms(
+            _lock_alarms, where="gate-reader-lock")
+        _recheck = _journal.reader_lock_recheck(_held)
+        if _recheck is not None:
+            raise ValueError(
+                f"gate verdict/basis {_recheck}")
         doc["publish_anchor_pre"] = _pre
         doc["publish_anchor_post"] = _post
+        if type(anchor_info) is dict:
+            anchor_info.update({
+                "anchor_auth_alarms": sorted(set(
+                    _auth_alarms_all)),
+                "anchor_seq_alarms": _seq_alarms,
+                "reader_lock_mode": getattr(
+                    _held, "mode", "unknown"),
+                "reader_lock_alarms": _lock_alarms,
+                **_seq_info})
         return doc
 
 class _OnceAction(argparse.Action):
@@ -1277,7 +1350,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _sidecar = _write_verdict_with_basis(
             args.out, verdict, extras)
-        validate_gate_basis_sidecar(args.out)
+        _ainfo = {}
+        validate_gate_basis_sidecar(
+            args.out, anchor_info=_ainfo)
+        if _ainfo.get("anchor_seq_alarms") or \
+                _ainfo.get("anchor_auth_alarms"):
+            print("anchor validation alarms: "
+                  f"seq={_ainfo.get('anchor_seq_alarms')} "
+                  "auth="
+                  f"{_ainfo.get('anchor_auth_alarms')} "
+                  "status="
+                  f"{_ainfo.get('anchor_seq_status')}",
+                  file=sys.stderr)
     except (ValueError, OSError) as exc:
         print(f"verdict not written: {exc}", file=sys.stderr)
         return 1

@@ -206,6 +206,7 @@ path name itself, not on file placement.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -484,11 +485,17 @@ def _genesis_head(dir_id: str) -> str:
         + dir_id.encode()).hexdigest()
 
 
-def _next_head(prev_head, txid, seq) -> str:
+def head_chain_next(prev_head, txid_sha256, seq) -> str:
+    """One head-chain step from a seen-ledger digest."""
     return hashlib.sha256(
         _ANCHOR_DOMAIN + prev_head.encode() + b"\x00"
-        + _txid_hash(txid).encode() + b"\x00"
+        + txid_sha256.encode() + b"\x00"
         + str(seq).encode()).hexdigest()
+
+
+def _next_head(prev_head, txid, seq) -> str:
+    return head_chain_next(
+        prev_head, _txid_hash(txid), seq)
 
 
 def _anchor_mac(key, body) -> str:
@@ -1402,7 +1409,7 @@ def _record_seen(directory, txid, derived_key, dir_fd,
     """Record completion in the seen ledger (bounded)
     and advance the monotonic seq/head + anchor.
     Called BEFORE journal unlink so replay is caught.
-    Returns (seen_pruned, anchor_mode)."""
+    Returns (seen_pruned, anchor_mode, seq, head)."""
     state = _ensure_state(
         directory, derived_key, dir_fd,
         allow_unauthenticated, allow_unbound,
@@ -1453,7 +1460,8 @@ def _record_seen(directory, txid, derived_key, dir_fd,
     return pruned, state.get("anchor_mode", "") \
         + ("+genesis_unverified_first_completion"
            if genesis_first and not already else "") \
-        + "->" + written
+        + "->" + written, state.get("seq", 0), \
+        state.get("head")
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -2060,9 +2068,15 @@ def anchor_status(directory, key=None,
                   allow_rollback=None,
                   anchor_path=None) -> dict:
     """Read-only anchor check for readers: returns
-    {anchor_mode, alarms, blocked}. Creates nothing;
-    a present journal or rollback refusal is blocked
-    naming recovery owed, never silently clean."""
+    {anchor_mode, alarms, blocked, seq, head,
+    state_auth}. seq/head are the current monotonic
+    state (0/None at genesis, named by the mode);
+    sidecar records bind them so a byte-identical
+    replay can be told from the current publish.
+    Creates nothing; a present journal or rollback
+    refusal is blocked naming recovery owed, never
+    silently clean."""
+    _st = None
     try:
         directory = _check_dir(directory)
         doc = _load_journal(directory, _skip_auth=True)
@@ -2073,14 +2087,31 @@ def anchor_status(directory, key=None,
                 allow_unbound=allow_unbound,
                 allow_rollback=allow_rollback,
                 anchor_path=anchor_path)
+            try:
+                _st = _load_state(
+                    directory, _journal_key(key)[0],
+                    None, allow_unauthenticated,
+                    allow_unbound)
+            except PublishRefused:
+                _st = None
             return {"anchor_mode": None,
                     "alarms": ["journal_present"],
                     "blocked": blocked or
-                    "publish journal present; recovery owed"}
+                    "publish journal present; recovery owed",
+                    "seq": (_st or {}).get("seq", 0)
+                    if _st else None,
+                    "head": (_st or {}).get("head"),
+                    "state_auth": (_st or {}).get(
+                        "state_auth"),
+                    "seen_txids": [e["txid_sha256"]
+                                   for e in
+                                   (_st or {}).get(
+                                       "seen", [])]}
         derived = _journal_key(key)[0]
         st = _load_state(directory, derived, None,
                          allow_unauthenticated,
                          allow_unbound)
+        _st = st
         anchors = _load_anchors(
             directory, derived, None,
             allow_unauthenticated, anchor_path)
@@ -2090,15 +2121,30 @@ def anchor_status(directory, key=None,
     except PublishRefused as exc:
         return {"anchor_mode": None,
                 "alarms": ["anchor_refused"],
-                "blocked": str(exc)}
+                "blocked": str(exc),
+                "seq": (_st or {}).get("seq", 0)
+                if _st else None,
+                "head": (_st or {}).get("head"),
+                "state_auth": (_st or {}).get(
+                    "state_auth"),
+                "seen_txids": [e["txid_sha256"]
+                               for e in (_st or {}).get(
+                                   "seen", [])]}
     except OSError as exc:
         return {"anchor_mode": None,
                 "alarms": ["anchor_unreadable"],
                 "blocked": f"anchor status unreadable: "
-                           f"{exc}"}
+                           f"{exc}",
+                "seq": None, "head": None,
+                "state_auth": None, "seen_txids": []}
     return {"anchor_mode": mode,
             "alarms": anchor_alarms(mode),
-            "blocked": None}
+            "blocked": None,
+            "seq": (st or {}).get("seq", 0),
+            "head": (st or {}).get("head"),
+            "state_auth": (st or {}).get("state_auth"),
+            "seen_txids": [e["txid_sha256"] for e in
+                           (st or {}).get("seen", [])]}
 
 # --- sidecar anchor-record authentication ---
 # Pre/post records bound into gate/vertical sidecars (and
@@ -2287,6 +2333,256 @@ def surface_auth_alarms(alarms, where="sidecar",
     return alarms
 
 
+def _seq_field(record, name):
+    """(value|None, junk_bool) for a seq field."""
+    if type(record) is not dict or name not in record:
+        return None, False
+    val = record[name]
+    if type(val) is not int or isinstance(val, bool) \
+            or val < 0:
+        return None, True
+    return val, False
+
+
+def _head_field(record, name):
+    if type(record) is not dict or name not in record:
+        return None, False
+    val = record[name]
+    if val is None:
+        return None, False
+    if type(val) is not str or not _SHA_RE.fullmatch(val):
+        return None, True
+    return val, False
+
+
+def anchor_record_seq_check(pre, post, status,
+                            keyed=False,
+                            authenticated=False):
+    """Seq/head replay check for a sealed pre/post pair
+    against current anchor_status. Returns (alarms,
+    refusal|None, info). A byte-identical old artifact
+    restored over a newer one keeps a valid MAC and a
+    clean current anchor, but its publish_seq is far
+    behind current seq: named anchor_record_stale_seq
+    (superseded-or-replayed, indistinguishable from
+    seq alone -- alarm + info, never dressed current,
+    never refused: a legit historical artifact in a
+    busy directory is also stale; consumers that earn
+    anything from freshness must downgrade on it).
+    Current seq behind the record, head mismatch at
+    equal seq, post present without its postbind
+    publish in state, incoherent ordering, junk/null
+    seq/head, mixed seq generations, and head-chain
+    ancestry failure (seen ledger recompute from
+    publish_head to current head) refuse. Legacy
+    records with no seq alarm anchor_seq_missing
+    unkeyed and refuse keyed (downgrade: republish).
+    Unkeyed seq is forgeable: status names
+    current_unauthenticated, never dressed clean.
+    Whole-directory restore (artifact+state+anchors)
+    remains indistinguishable and is named residual,
+    not closed here."""
+    alarms = []
+    suffix = "" if authenticated else "_unauthenticated"
+    info = {"anchor_seq_status": "legacy_missing",
+            "record_publish_seq": None,
+            "current_seq": None, "current_head": None,
+            "state_auth": (status or {}).get(
+                "state_auth")
+            if type(status) is dict else None}
+    if type(status) is not dict:
+        return alarms, "anchor status junk; refusing", info
+    cur_seq, cur_junk = _seq_field(status, "seq")
+    cur_head, head_junk = _head_field(status, "head")
+    if cur_junk or head_junk:
+        return alarms, "anchor status seq/head junk", info
+    info["current_seq"] = cur_seq
+    info["current_head"] = cur_head
+    pre_seq, junk = _seq_field(pre, "anchor_seq")
+    pre_head, hjunk = _head_field(pre, "anchor_head")
+    if junk or hjunk:
+        return alarms, "anchor pre seq/head junk", info
+    if pre is not None and pre_seq is not None and \
+            pre_seq > 0 and not pre_head:
+        return alarms, (
+            "anchor pre head null at seq > 0; "
+            "refusing"), info
+    if pre_seq is not None and cur_seq is not None:
+        if pre_seq > cur_seq:
+            return alarms, (
+                f"anchor pre seq {pre_seq} ahead of "
+                f"state seq {cur_seq} (state rollback "
+                "or replayed record); refusing"), info
+        if pre_seq == cur_seq and pre_head and \
+                cur_head and pre_head != cur_head:
+            return alarms, (
+                "anchor pre head mismatch at seq "
+                f"{cur_seq} (fork/replay); refusing"), info
+    if post is None:
+        if pre_seq is not None:
+            alarms.append("anchor_post_missing")
+            info["anchor_seq_status"] = \
+                "pre_only" + suffix
+        else:
+            alarms.append("anchor_seq_missing")
+            if keyed:
+                return alarms, (
+                    "anchor record seq missing while "
+                    "a key is available (legacy "
+                    "downgrade); refusing -- "
+                    "republish"), info
+        return alarms, None, info
+    pub_seq, junk = _seq_field(post, "publish_seq")
+    pub_head, hjunk = _head_field(post, "publish_head")
+    rec_seq, rjunk = _seq_field(post, "recover_seq")
+    rec_head, rhjunk = _head_field(post, "recover_head")
+    if junk or hjunk or rjunk or rhjunk:
+        return alarms, "anchor post seq/head junk", info
+    if (pre_seq is None) != (pub_seq is None):
+        return alarms, (
+            "anchor seq fields mixed generations "
+            "(pre/post one legacy, one seq); "
+            "refusing -- republish"), info
+    if pub_seq is None:
+        alarms.append("anchor_seq_missing")
+        if keyed:
+            return alarms, (
+                "anchor record seq missing while a "
+                "key is available (legacy downgrade); "
+                "refusing -- republish"), info
+        return alarms, None, info
+    if pub_seq == 0 or not pub_head:
+        return alarms, (
+            "anchor publish seq/head junk (seq 0 or "
+            "null head); refusing"), info
+    if rec_seq is not None and rec_seq > 0 and \
+            not rec_head:
+        return alarms, (
+            "anchor recover head null at seq > 0; "
+            "refusing"), info
+    info["record_publish_seq"] = pub_seq
+    if pre_seq is not None and pub_seq <= pre_seq:
+        return alarms, (
+            f"anchor publish seq {pub_seq} does not "
+            f"advance past pre seq {pre_seq} "
+            "(incoherent/replayed record); "
+            "refusing"), info
+    if rec_seq is not None and pre_seq is not None \
+            and rec_seq > pre_seq:
+        return alarms, (
+            "anchor recover seq ahead of pre seq "
+            "(incoherent record); refusing"), info
+    if rec_seq is not None and rec_seq >= pub_seq:
+        return alarms, (
+            "anchor recover seq not before publish "
+            "seq (incoherent record); refusing"), info
+    if cur_seq is None:
+        alarms.append("anchor_current_seq_unknown")
+        info["anchor_seq_status"] = "unknown_current"
+        return alarms, None, info
+    if cur_seq < pub_seq:
+        return alarms, (
+            f"anchor publish seq {pub_seq} ahead of "
+            f"state seq {cur_seq} (state rollback "
+            "or replayed record); refusing"), info
+    if cur_seq == pub_seq:
+        if pub_head and cur_head and \
+                pub_head != cur_head:
+            return alarms, (
+                "anchor publish head mismatch at seq "
+                f"{cur_seq} (fork/replay); "
+                "refusing"), info
+        return alarms, (
+            "anchor post present but postbind "
+            f"publish absent from state (seq "
+            f"{cur_seq} == publish seq; sidecar "
+            "replayed or state rolled back); "
+            "refusing -- republish"), info
+    # Head ancestry: chain publish_head -> current
+    # head over the seen ledger digests for the delta.
+    seen = status.get("seen_txids")
+    delta = cur_seq - pub_seq
+    if type(seen) is list and all(
+            type(x) is str and _SHA_RE.fullmatch(x)
+            for x in seen) and len(seen) >= delta \
+            and cur_head:
+        head = pub_head
+        for i, digest in enumerate(seen[-delta:]):
+            head = head_chain_next(
+                head, digest, pub_seq + i + 1)
+        if head != cur_head:
+            return alarms, (
+                "anchor head ancestry mismatch "
+                f"(publish seq {pub_seq} does not "
+                f"chain to state seq {cur_seq} head; "
+                "forked state or replay); "
+                "refusing"), info
+        info["anchor_head_ancestry"] = "verified"
+    else:
+        alarms.append(
+            "anchor_head_ancestry_unverified")
+        info["anchor_head_ancestry"] = "unverified"
+    if cur_seq == pub_seq + 1:
+        info["anchor_seq_status"] = "current" + suffix
+        return alarms, None, info
+    alarms.append("anchor_record_stale_seq")
+    info["anchor_seq_status"] = "stale_seq" + suffix
+    return alarms, None, info
+
+class _ReaderLock:
+    """Held reader lock: truthy, carries mode/alarms
+    so validators surface dir-only honesty in returns."""
+    def __init__(self, directory, fds, mode,
+                 alarms, dir_ino, legacy_ino):
+        self.directory = directory
+        self._fds = fds
+        self.mode = mode
+        self.alarms = alarms
+        self._dir_ino = dir_ino
+        self._dir_dev = None
+        self._legacy_ino = legacy_ino
+    def __bool__(self):
+        return True
+
+
+def reader_lock_recheck(held):
+    """Refusal string if the directory was renamed/
+    replaced or a legacy lock appeared during a
+    dir-only read (legacy publisher race), else None."""
+    if not held or type(held) is bool:
+        return None
+    try:
+        info = os.stat(str(held.directory))
+    except OSError as exc:
+        return (f"reader lock directory vanished "
+                f"during read: {exc}")
+    if info.st_ino != held._dir_ino or (
+            getattr(held, "_dir_dev", None) is not None
+            and info.st_dev != held._dir_dev):
+        return ("reader lock directory renamed/replaced "
+                "during read; refusing")
+    legacy = Path(held.directory) / LOCK_NAME
+    if held._legacy_ino is None:
+        if os.path.lexists(legacy):
+            return ("legacy publish lock appeared "
+                    "during dir-only read "
+                    "(legacy publisher race); "
+                    "refusing")
+    else:
+        try:
+            linfo = os.stat(str(legacy))
+        except OSError:
+            return ("legacy publish lock vanished "
+                    "during read; refusing")
+        if linfo.st_ino != held._legacy_ino or (
+                getattr(held, "_legacy_dev", None)
+                is not None
+                and linfo.st_dev != held._legacy_dev):
+            return ("legacy publish lock replaced "
+                    "during read; refusing")
+    return None
+
+
 @contextlib.contextmanager
 def reader_lock(directory):
     """Shared locks held across a reader's status check +
@@ -2296,11 +2592,16 @@ def reader_lock(directory):
     only the legacy lock is excluded too). Non-blocking:
     a live publisher yields False (caller refuses naming
     it) instead of deadlocking, including same-process.
-    O_NOFOLLOW + identity re-check; any open/flock
-    failure yields False, never silently unlocked.
-    Creates only the legacy lock file."""
+    O_NOFOLLOW + identity re-check; flock failure yields
+    False, never silently unlocked. Read-only dirs: an
+    existing legacy lock opens O_RDONLY (shared flock
+    needs no write); an absent legacy lock that cannot
+    be created yields a dir-only lock named in mode/
+    alarms (no legacy publisher can hold an absent
+    lock; reader_lock_recheck refuses if one appears
+    during the read). Creates only the legacy lock."""
     fds = []
-    ok = True
+    held_obj = False
     try:
         fd = os.open(str(directory),
                      os.O_RDONLY
@@ -2309,26 +2610,61 @@ def reader_lock(directory):
         fds.append(fd)
         held = os.fstat(fd)
         info = os.stat(str(directory))
-        if held.st_ino != info.st_ino:
-            ok = False
-        else:
+        if held.st_ino == info.st_ino:
             fcntl.flock(fd, fcntl.LOCK_SH
                         | fcntl.LOCK_NB)
             legacy = Path(directory) / LOCK_NAME
-            lfd = os.open(
-                str(legacy),
-                os.O_RDWR | os.O_CREAT
-                | getattr(os, "O_NOFOLLOW", 0), 0o644)
-            fds.append(lfd)
-            if not _regular(legacy):
-                ok = False
-            else:
+            mode = "dir_and_legacy"
+            alarms = []
+            legacy_ino = None
+            lfd = None
+            try:
+                lfd = os.open(
+                    str(legacy),
+                    os.O_RDWR | os.O_CREAT
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o644)
+            except OSError as _exc:
+                if os.path.lexists(legacy):
+                    # Read-only file/dir: shared flock
+                    # on an O_RDONLY fd still excludes
+                    # an exclusive legacy publisher.
+                    lfd = os.open(
+                        str(legacy),
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0))
+                elif _exc.errno in (
+                        errno.EACCES, errno.EPERM,
+                        errno.EROFS):
+                    # Proven read-only only: EMFILE/EIO
+                    # etc. yield False, never dir-only.
+                    mode = "dir_only_no_legacy_lock"
+                    alarms = [
+                        "reader_lock_dir_only_no_legacy"]
+                else:
+                    raise
+            if lfd is not None:
+                fds.append(lfd)
+                lst = os.fstat(lfd)
+                linfo = os.stat(str(legacy))
+                if lst.st_ino != linfo.st_ino or \
+                        not _regular(legacy):
+                    raise OSError(
+                        "legacy lock identity mismatch")
+                legacy_ino = lst.st_ino
                 fcntl.flock(lfd, fcntl.LOCK_SH
                             | fcntl.LOCK_NB)
+            held_obj = _ReaderLock(
+                directory, fds, mode, alarms,
+                held.st_ino, legacy_ino)
+            held_obj._dir_dev = held.st_dev
+            held_obj._legacy_dev = (
+                os.fstat(lfd).st_dev
+                if lfd is not None else None)
     except OSError:
-        ok = False
+        held_obj = False
     try:
-        yield ok
+        yield held_obj
     finally:
         for fd in reversed(fds):
             try:
@@ -2451,9 +2787,11 @@ def _cleanup(directory: Path, doc: dict,
     # rolls forward as a no-op; a journal copied back
     # later is refused as replay.
     pruned, anchor_mode = 0, "unanchored_no_dir_fd"
+    _seq, _head = None, None
     if dir_fd is not None:
         try:
-            pruned, anchor_mode = _record_seen(
+            pruned, anchor_mode, _seq, _head = \
+                _record_seen(
                 directory, doc["txid"], derived_key,
                 dir_fd, allow_unauthenticated,
                 allow_unbound, seq=doc.get("seq"),
@@ -2506,7 +2844,7 @@ def _cleanup(directory: Path, doc: dict,
             f"publish cleanup: journal deleted but dir "
             f"fsync failed ({exc}); state is post-swap, "
             "durability unproven") from exc
-    return pruned, anchor_mode
+    return pruned, anchor_mode, _seq, _head
 
 
 def _recheck(directory: Path, entry, state,
@@ -2674,12 +3012,22 @@ def _recover_locked(directory: Path, key=None,
                     "auth_mode": "no_journal",
                     "freshness_mode": "no_journal",
                     "journal_age_s": None,
-                    "anchor_mode": _amode}
+                    "anchor_mode": _amode,
+                    "anchor_seq": (_st or {}).get(
+                        "seq", 0),
+                    "anchor_head": (_st or {}).get(
+                        "head"),
+                    "state_auth": (_st or {}).get(
+                        "state_auth")}
         return {"action": "none", "files": [],
                 "auth_mode": "no_journal",
                 "freshness_mode": "no_journal",
                 "journal_age_s": None,
-                "anchor_mode": _amode}
+                "anchor_mode": _amode,
+                "anchor_seq": (_st or {}).get("seq", 0),
+                "anchor_head": (_st or {}).get("head"),
+                "state_auth": (_st or {}).get(
+                    "state_auth")}
 
     _preflight_external(directory, anchor_path)
     entries = doc["files"]
@@ -2732,7 +3080,8 @@ def _recover_locked(directory: Path, key=None,
         # (rollback done) is a byte-harmless no-op
         # completion. Mixed states are replay.
         if all(st == "new" for st in states):
-            pruned, anchor_mode = _cleanup(
+            pruned, anchor_mode, _cseq, _chead = \
+                _cleanup(
                 directory, doc, derived, dir_fd,
                 allow_unauthenticated, allow_unbound,
                 allow_rollback, anchor_path,
@@ -2745,9 +3094,12 @@ def _recover_locked(directory: Path, key=None,
                     "state_auth": doc.get("_state_auth"),
                     "seen_pruned": pruned,
                     "anchor_mode": anchor_mode,
+                    "anchor_seq": _cseq,
+                    "anchor_head": _chead,
                     "seen_noop": True}
         if all(st == "old" for st in states):
-            pruned, anchor_mode = _cleanup(
+            pruned, anchor_mode, _cseq, _chead = \
+                _cleanup(
                 directory, doc, derived, dir_fd,
                 allow_unauthenticated, allow_unbound,
                 allow_rollback, anchor_path,
@@ -2760,6 +3112,8 @@ def _recover_locked(directory: Path, key=None,
                     "state_auth": doc.get("_state_auth"),
                     "seen_pruned": pruned,
                     "anchor_mode": anchor_mode,
+                    "anchor_seq": _cseq,
+                    "anchor_head": _chead,
                     "seen_noop": True}
         raise PublishRefused(
             "publish journal replay: txid already in "
@@ -2809,7 +3163,8 @@ def _recover_locked(directory: Path, key=None,
             _fsync_dir(directory)
         _assert_dir_identity(directory, _lock_fds, _expected,
                              _expected_dir_id)
-        pruned, anchor_mode = _cleanup(
+        pruned, anchor_mode, _cseq, _chead = \
+                _cleanup(
             directory, doc, derived, dir_fd,
             allow_unauthenticated, allow_unbound,
             allow_rollback, anchor_path,
@@ -2821,7 +3176,9 @@ def _recover_locked(directory: Path, key=None,
                 "journal_age_s": doc["journal_age_s"],
                 "state_auth": doc.get("_state_auth"),
                 "seen_pruned": pruned,
-                "anchor_mode": anchor_mode}
+                "anchor_mode": anchor_mode,
+                "anchor_seq": _cseq,
+                "anchor_head": _chead}
     # Roll back: backups verified by sha before any swap.
     for entry, state in zip(entries, states):
         if state == "old":
@@ -2865,7 +3222,8 @@ def _recover_locked(directory: Path, key=None,
         os.fsync(dir_fd)
     else:
         _fsync_dir(directory)
-    pruned, anchor_mode = _cleanup(
+    pruned, anchor_mode, _cseq, _chead = \
+                _cleanup(
         directory, doc, derived, dir_fd,
         allow_unauthenticated, allow_unbound,
         allow_rollback, anchor_path,
@@ -2877,7 +3235,9 @@ def _recover_locked(directory: Path, key=None,
             "journal_age_s": doc["journal_age_s"],
             "state_auth": doc.get("_state_auth"),
             "seen_pruned": pruned,
-                "anchor_mode": anchor_mode}
+            "anchor_mode": anchor_mode,
+            "anchor_seq": _cseq,
+            "anchor_head": _chead}
 
 
 class _Txid(str):
@@ -3060,7 +3420,7 @@ def publish_files(directory, writes, *,
         _assert_dir_identity(directory, _lock_fd, binding,
                              state["dir_id"])
         _swapped = True
-        _pruned, _amode = _cleanup(
+        _pruned, _amode, _cseq, _chead = _cleanup(
             directory, doc, journal_key, dir_fd,
             allow_unauthenticated,
             allow_unbound=allow_unbound,
@@ -3098,5 +3458,6 @@ def publish_files(directory, writes, *,
         _release_lock(_lock_fd)
     out = _Txid(txid)
     out.anchor_mode = _amode
-    out.seq = seq
+    out.seq = _cseq if _cseq is not None else seq
+    out.head = _chead
     return out

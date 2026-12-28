@@ -226,7 +226,10 @@ def test_gate_legacy_sidecar_alarms_not_silent(
     del doc["publish_anchor_pre"]
     sidecar.write_text(json.dumps(doc))
     capsys.readouterr()
-    assert ns["validate_gate_basis_sidecar"](out)
+    # Pre deleted while post carries seq: mixed
+    # generations refuse, never silent legacy.
+    with pytest.raises(ValueError, match="mixed"):
+        ns["validate_gate_basis_sidecar"](out)
     assert "anchor_mode_missing" in capsys.readouterr().err
 
 

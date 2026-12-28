@@ -111,7 +111,10 @@ def publish_context_maps(out_path, all_maps) -> dict:
                     "anchor_mode":
                         _pre.get("anchor_mode"),
                     "alarms": _pre.get("alarms"),
-                    "blocked": _pre.get("blocked")},
+                    "blocked": _pre.get("blocked"),
+                    "anchor_seq": _pre.get("seq"),
+                    "anchor_head": _pre.get("head"),
+                "state_auth": _pre.get("state_auth")},
                     "context-pre", _cbind,
                     key=_snap)}
     except _journal.PublishRefused as exc:
@@ -139,7 +142,15 @@ def publish_context_maps(out_path, all_maps) -> dict:
                 "publish_anchor_mode": getattr(
                     _txid, "anchor_mode", None),
                 "alarms": sorted(set(
-                    _rec_alarms + _alarms))},
+                    _rec_alarms + _alarms)),
+                "recover_seq": _rec.get("anchor_seq"),
+                "recover_head": _rec.get("anchor_head"),
+                "publish_seq": getattr(
+                    _txid, "seq", None),
+                "publish_head": getattr(
+                    _txid, "head", None),
+                "recover_state_auth":
+                    _rec.get("state_auth")},
                 "context-post", _journal.anchor_bind(
                     "context-post-bind", _cbind,
                     _trace["publish_anchor_pre"]),
@@ -156,12 +167,28 @@ def publish_context_maps(out_path, all_maps) -> dict:
     _journal.surface_anchor(
         getattr(_ptxid, "anchor_mode", None),
         where="context-postbind")
+    _reread_info = {}
     try:
-        load_context_maps(out_path)
+        load_context_maps(
+            out_path, anchor_info=_reread_info)
     except (ValueError, OSError) as exc:
         # Restore the prior map: a failed re-read must
         # not leave the bad publish in place.
         if prior is None:
+            # Advance seq with a tombstone publish so
+            # replaying the deleted pair reads stale,
+            # not current; unlink itself is outside
+            # the journal (named residual).
+            try:
+                _tomb = _journal.publish_files(
+                    out_path.parent,
+                    [(_trace_path.name,
+                      b"{\"tombstone\": true}\n")])
+                _journal.surface_anchor(
+                    getattr(_tomb, "anchor_mode", None),
+                    where="context-restore-tombstone")
+            except _journal.PublishRefused:
+                pass
             out_path.unlink(missing_ok=True)
             _trace_path.unlink(missing_ok=True)
         else:
@@ -169,6 +196,11 @@ def publish_context_maps(out_path, all_maps) -> dict:
             if prior_trace is not None:
                 _restore.append(
                     (_trace_path.name, prior_trace))
+            else:
+                # Prior state had no trace: remove the
+                # new trace so restore is coherent
+                # legacy, not a sha-mismatched brick.
+                _trace_path.unlink(missing_ok=True)
             try:
                 _rtxid = _journal.publish_files(
                     out_path.parent, _restore)
@@ -187,7 +219,26 @@ def publish_context_maps(out_path, all_maps) -> dict:
             "recover_anchor_mode":
                 _rec.get("anchor_mode"),
             "alarms": sorted(set(
-                _rec_alarms + _alarms))}
+                _rec_alarms + _alarms)),
+            "anchor_seq": getattr(_txid, "seq", None),
+            "anchor_head": getattr(
+                _txid, "head", None),
+            "anchor_auth": (
+                _trace["publish_anchor_pre"].get(
+                    "anchor_auth") or {}).get("auth"),
+            "anchor_auth_alarms": (
+                [] if (_trace["publish_anchor_pre"]
+                       .get("anchor_auth") or {}
+                       ).get("auth") == "hmac-sha256"
+                else ["anchor_unauthenticated_no_key"]),
+            "postbind_seq": getattr(
+                _ptxid, "seq", None),
+            "postbind_head": getattr(
+                _ptxid, "head", None),
+            "anchor_seq_alarms": _reread_info.get(
+                "anchor_seq_alarms", []),
+            "anchor_seq_status": _reread_info.get(
+                "anchor_seq_status")}
 
 def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
@@ -505,7 +556,7 @@ def _validate_context_maps(all_maps) -> None:
                     "does not earn overall_avg_r")
 
 
-def load_context_maps(path) -> dict:
+def load_context_maps(path, anchor_info=None) -> dict:
     with _journal.reader_lock(
             path.parent if isinstance(path, (str, Path))
             else '.') as _held:
@@ -580,6 +631,25 @@ def load_context_maps(path) -> dict:
             _journal.surface_auth_alarms(
                 ["anchor_trace_missing_legacy"],
                 where="context-read")
+            _recheck = _journal.reader_lock_recheck(
+                _held)
+            if _recheck is not None:
+                raise ValueError(
+                    f"context map {_recheck}")
+            if type(anchor_info) is dict:
+                anchor_info.update({
+                    "anchor_auth_alarms": [
+                        "anchor_trace_missing_legacy",
+                        "anchor_auth_missing"],
+                    "anchor_seq_alarms": [
+                        "anchor_seq_missing"],
+                    "anchor_seq_status":
+                        "legacy_missing",
+                    "reader_lock_mode": getattr(
+                        _held, "mode", "unknown"),
+                    "reader_lock_alarms": list(
+                        getattr(_held, "alarms", [])
+                        or [])})
             return doc
         if _out_refusal(_trace_path) is not None:
             raise ValueError(
@@ -618,7 +688,13 @@ def load_context_maps(path) -> dict:
                 set(_pre) not in (
                     {"anchor_mode", "alarms", "blocked"},
                     {"anchor_mode", "alarms", "blocked",
-                     "anchor_auth"}) or \
+                     "anchor_auth"},
+                    {"anchor_mode", "alarms", "blocked",
+                     "anchor_seq", "anchor_head",
+                     "state_auth"},
+                    {"anchor_mode", "alarms", "blocked",
+                     "anchor_seq", "anchor_head",
+                     "state_auth", "anchor_auth"}) or \
                 _pre.get("blocked") is not None or \
                 type(_pre.get("alarms")) is not list or \
                 not all(type(a) is str
@@ -650,6 +726,17 @@ def load_context_maps(path) -> dict:
                      "publish_anchor_mode", "alarms"},
                     {"recover_anchor_mode",
                      "publish_anchor_mode", "alarms",
+                     "anchor_auth"},
+                    {"recover_anchor_mode",
+                     "publish_anchor_mode", "alarms",
+                     "recover_seq", "recover_head",
+                     "publish_seq", "publish_head",
+                             "recover_state_auth"},
+                    {"recover_anchor_mode",
+                     "publish_anchor_mode", "alarms",
+                     "recover_seq", "recover_head",
+                     "publish_seq", "publish_head",
+                     "recover_state_auth",
                      "anchor_auth"}) or \
                 type(_post.get("alarms")) is not list or \
                 not all(type(a) is str
@@ -669,6 +756,10 @@ def load_context_maps(path) -> dict:
             _journal.surface_anchor(
                 _post.get("publish_anchor_mode"),
                 where="context-trace-post")
+        _auth_alarms_all = []
+        if _post is None:
+            _auth_alarms_all.append(
+                "anchor_post_missing")
         for _label, _rec_doc, _bind in (
                 ("pre", _pre, _cbind),
                 ("post", _post, _journal.anchor_bind(
@@ -685,6 +776,37 @@ def load_context_maps(path) -> dict:
                     f"refused: {exc}") from exc
             _journal.surface_auth_alarms(
                 _aa, where=f"context-trace-{_label}")
+            _auth_alarms_all.extend(_aa)
+        _keyed = _journal.key_available(_snap)
+        _seq_alarms, _seq_refusal, _seq_info = \
+            _journal.anchor_record_seq_check(
+                _pre, _post, _status or
+                {"seq": None, "head": None},
+                keyed=_keyed,
+                authenticated=_keyed and not
+                _auth_alarms_all)
+        _journal.surface_auth_alarms(
+            _seq_alarms, where="context-trace-seq")
+        if _seq_refusal is not None:
+            raise ValueError(
+                "context anchor trace seq replay "
+                f"refused: {_seq_refusal}")
+        _lock_alarms = list(
+            getattr(_held, "alarms", []) or [])
+        _journal.surface_auth_alarms(
+            _lock_alarms, where="context-reader-lock")
+        _recheck = _journal.reader_lock_recheck(_held)
+        if _recheck is not None:
+            raise ValueError(f"context map {_recheck}")
+        if type(anchor_info) is dict:
+            anchor_info.update({
+                "anchor_auth_alarms": sorted(set(
+                    _auth_alarms_all)),
+                "anchor_seq_alarms": _seq_alarms,
+                "reader_lock_mode": getattr(
+                    _held, "mode", "unknown"),
+                "reader_lock_alarms": _lock_alarms,
+                **_seq_info})
         return doc
 
 def main(argv: list[str] | None = None) -> int:

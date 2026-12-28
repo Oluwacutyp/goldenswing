@@ -224,8 +224,20 @@ def readiness(*, export=None, manifest=None, identity=None,
                     "gate_evaluation.py"))
             _gate_mod = _ilu.module_from_spec(_spec)
             _spec.loader.exec_module(_gate_mod)
+            _ainfo = {}
             _gate_mod.validate_gate_basis_sidecar(
-                Path(gate_verdict))
+                Path(gate_verdict), anchor_info=_ainfo)
+            if _ainfo.get("anchor_seq_alarms") or \
+                    _ainfo.get("anchor_auth_alarms"):
+                raise ValueError(
+                    "gate verdict anchor alarms "
+                    f"seq={_ainfo.get('anchor_seq_alarms')} "
+                    "auth="
+                    f"{_ainfo.get('anchor_auth_alarms')} "
+                    "status="
+                    f"{_ainfo.get('anchor_seq_status')} "
+                    "(stale/replayed or unauthenticated "
+                    "verdict earns no fresh_gate)")
             from goldenswing.forecast import governance
             _decision = governance.live_use_decision(doc)
         except Exception as exc:  # noqa: BLE001 - named
