@@ -17074,9 +17074,280 @@ def anchor_record_seq_check(pre, post, status,
                 _domain_stamp48(),
                 _mig_window48())):
             _coh48(_tk48, _st48)
+
+    # Witness49: coherence covered one
+    # hundred thirty-four relations only.
+    # Candidates assessed: crafted-legacy
+    # current ck0 and repair-head txid
+    # equality stay accepted named
+    # residuals; fabricated-distinct hashes
+    # undetectable beyond the distinctness
+    # matrix; count/alarm inflation bounds
+    # already exact; name-hash None order
+    # producer-genuine under clock skew --
+    # originated finer conjunctions built
+    # instead: witness/receipt blocked
+    # status, witness/receipt keyed and
+    # unauthenticated generation auth,
+    # witness migration log and receipt
+    # migration writes conjunctions. Name
+    # eight coherence trusts on every
+    # return. Raw status producer values
+    # are inputs; fallback never
+    # manufactures coherence from
+    # junk/absent; incoherent named;
+    # evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void all
+    # eight. Display only; gates/refusal
+    # order unchanged.
+    def _finalize49():
+        def _coh49(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int49(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        _seq49 = _raw("seq")
+        _wit49 = _raw("append_witness")
+        _rec49 = _raw("append_receipt")
+        _blocked49 = _raw("blocked")
+        _gen49 = _raw("status_generation_auth")
+        _GEN49 = (
+            "hmac-sha256",
+            "junk_key_refused_generation_"
+            "never_verifies",
+            "unkeyed_consistency_named_"
+            "not_authenticity")
+        def _wit_blocked49():
+            if not _has(
+                    "append_witness", "blocked") \
+                    or type(_wit49) is not str \
+                    or _wit49 not in \
+                    _APPEND_VALUES \
+                    or not (_blocked49 is None
+                            or type(_blocked49)
+                            is str):
+                return None
+            if _wit49 != "configured_blocked":
+                return True
+            # Blocked witness always blocks
+            # the status (epoch refusal);
+            # an unblocked doc naming it is
+            # forged. Genuine blocked docs
+            # void above.
+            return bool(
+                type(_blocked49) is str
+                and _blocked49)
+        def _rec_blocked49():
+            if not _has(
+                    "append_receipt",
+                    "append_witness", "blocked") \
+                    or type(_rec49) is not str \
+                    or _rec49 not in \
+                    _RECEIPT_VALUES \
+                    or type(_wit49) is not str \
+                    or _wit49 not in \
+                    _APPEND_VALUES \
+                    or not (_blocked49 is None
+                            or type(_blocked49)
+                            is str):
+                return None
+            if _rec49 != "configured_blocked":
+                return True
+            # Receipt refusal forces a
+            # blocked witness and a blocked
+            # status, never either alone.
+            return bool(
+                _wit49 == "configured_blocked"
+                and type(_blocked49) is str
+                and _blocked49)
+        def _wit_keyed49():
+            if not _has(
+                    "append_witness",
+                    "status_generation_auth") \
+                    or type(_wit49) is not str \
+                    or _wit49 not in \
+                    _APPEND_VALUES \
+                    or type(_gen49) is not str \
+                    or _gen49 not in _GEN49:
+                return None
+            if _wit49 not in (
+                    "configured_current_keyed",
+                    "configured_current_keyed_"
+                    "shared_writable_named"):
+                return True
+            # Keyed-current witness rides
+            # the same derived key as the
+            # generation HMAC.
+            return _gen49 == "hmac-sha256"
+        def _rec_keyed49():
+            if not _has(
+                    "append_receipt",
+                    "status_generation_auth") \
+                    or type(_rec49) is not str \
+                    or _rec49 not in \
+                    _RECEIPT_VALUES \
+                    or type(_gen49) is not str \
+                    or _gen49 not in _GEN49:
+                return None
+            if _rec49 not in (
+                    "configured_current_keyed",
+                    "configured_current_keyed_"
+                    "shared_writable_named"):
+                return True
+            return _gen49 == "hmac-sha256"
+        def _wit_unauth49():
+            if not _has(
+                    "append_witness",
+                    "status_generation_auth") \
+                    or type(_wit49) is not str \
+                    or _wit49 not in \
+                    _APPEND_VALUES \
+                    or type(_gen49) is not str \
+                    or _gen49 not in _GEN49:
+                return None
+            if _wit49 != (
+                    "configured_current_"
+                    "unauthenticated_named"):
+                return True
+            # Unauthenticated-current only
+            # with no derived key, so the
+            # generation is unkeyed too.
+            return _gen49 == _GEN49[2]
+        def _rec_unauth49():
+            if not _has(
+                    "append_receipt",
+                    "status_generation_auth") \
+                    or type(_rec49) is not str \
+                    or _rec49 not in \
+                    _RECEIPT_VALUES \
+                    or type(_gen49) is not str \
+                    or _gen49 not in _GEN49:
+                return None
+            if _rec49 != (
+                    "configured_current_"
+                    "unauthenticated_named"):
+                return True
+            return _gen49 == _GEN49[2]
+        def _wit_mig_log49():
+            _log = _raw(
+                "append_witness_log_entries")
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            _auth = _raw("state_auth")
+            if not _has(
+                    "seq", "state_auth",
+                    "append_witness",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_"
+                    "entries") \
+                    or not _int49(_seq49) \
+                    or not (_auth is None
+                            or type(_auth) is str) \
+                    or type(_wit49) is not str \
+                    or _wit49 not in \
+                    _APPEND_VALUES \
+                    or not (_log is None
+                            or _int49(_log)) \
+                    or not _int49(_ck):
+                return None
+            if _wit49 != (
+                    "configured_migration_"
+                    "unverified"):
+                return True
+            # Migration witness read a log
+            # (breaker: first-wiring empty
+            # log reads 0, loc-switch rewire
+            # retains a checkpoint above the
+            # new log); only the no-state
+            # legacy-log genesis cell has
+            # no log count retained.
+            if _seq49 == 0 and _auth is None:
+                return _log is None and _ck == 0
+            return _int49(_log)
+        def _rec_mig_writes49():
+            _writes = _raw(
+                "append_receipt_writes")
+            _lag = _raw(
+                "append_receipt_anchored_lag")
+            _chain = _raw("append_receipt_chain")
+            if not _has(
+                    "append_receipt",
+                    "append_receipt_writes",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_chain") \
+                    or type(_rec49) is not str \
+                    or _rec49 not in \
+                    _RECEIPT_VALUES \
+                    or not (_writes is None
+                            or _int49(_writes)) \
+                    or not (_lag is None
+                            or _int49(_lag)) \
+                    or type(_chain) is not str:
+                return None
+            if _rec49 != (
+                    "configured_migration_"
+                    "unverified"):
+                return True
+            # Migration receipt is the
+            # absent-receipt first-wiring
+            # cell: no writes/lag counters
+            # and the owed chain fallback.
+            return bool(
+                _writes is None
+                and _lag is None
+                and _chain
+                == "unconfigured_named_owed")
+        for _tk49, _st49 in zip((
+                "witness_blocked_status_"
+                "conjunction_coherence_trust",
+                "receipt_blocked_status_"
+                "conjunction_coherence_trust",
+                "witness_keyed_generation_"
+                "conjunction_coherence_trust",
+                "receipt_keyed_generation_"
+                "conjunction_coherence_trust",
+                "witness_unauthenticated_"
+                "generation_conjunction_"
+                "coherence_trust",
+                "receipt_unauthenticated_"
+                "generation_conjunction_"
+                "coherence_trust",
+                "witness_migration_log_"
+                "conjunction_coherence_trust",
+                "receipt_migration_writes_"
+                "conjunction_coherence_trust"), (
+                _wit_blocked49(),
+                _rec_blocked49(),
+                _wit_keyed49(),
+                _rec_keyed49(),
+                _wit_unauth49(),
+                _rec_unauth49(),
+                _wit_mig_log49(),
+                _rec_mig_writes49())):
+            _coh49(_tk49, _st49)
     _finalize46()
     _finalize47()
     _finalize48()
+    _finalize49()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
