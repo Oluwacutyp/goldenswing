@@ -19352,7 +19352,222 @@ def anchor_record_seq_check(pre, post, status,
                 _genesis57())):
             _coh57(_tk57, _st57)
     _finalize56()
+
+    # Witness58: coherence covered two
+    # hundred six relations only.
+    # Candidates assessed:
+    # crafted-legacy current ck0 and
+    # repair-head txid equality stay
+    # accepted named residuals;
+    # fabricated-distinct hashes
+    # undetectable beyond the
+    # distinctness matrix; count/alarm
+    # inflation bounds already exact;
+    # name-hash None order
+    # producer-genuine under clock
+    # skew -- originated finer
+    # conjunctions built instead:
+    # receipt anchored-lag dichotomy
+    # across current, behind, blocked
+    # and migration cells, and witness
+    # checkpoint exact across blocked,
+    # genesis, owed and after-seen
+    # cells. Name eight coherence
+    # trusts on every return. Raw
+    # producer values are inputs;
+    # fallback never manufactures
+    # coherence from junk/absent;
+    # incoherent named; evil-eq never
+    # crashes. Junk knobs/blocked
+    # (incl. falsy) void all eight.
+    # Display only; gates/refusal
+    # order unchanged.
+    def _finalize58():
+        def _coh58(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int58(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha58(_v):
+            return type(_v) is str and len(
+                _v) == 64 and all(
+                _c in "0123456789abcdef"
+                for _c in _v)
+        _wit58 = _raw("append_witness")
+        _CUR58 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        # Receipt current values share
+        # these names with witness.
+        def _rec_lag58(_vals):
+            _rec = _raw("append_receipt")
+            _writes = _raw(
+                "append_receipt_writes")
+            _lag = _raw(
+                "append_receipt_anchored_lag")
+            _chain = _raw(
+                "append_receipt_chain")
+            if not _has(
+                    "append_witness",
+                    "append_receipt",
+                    "append_receipt_writes",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_chain") \
+                    or type(_wit58) is not str \
+                    or _wit58 not in \
+                    _APPEND_VALUES \
+                    or type(_rec) is not str \
+                    or _rec not in \
+                    _RECEIPT_VALUES \
+                    or not (_writes is None
+                            or _int58(_writes)) \
+                    or not (_lag is None
+                            or _int58(_lag)) \
+                    or type(_chain) is not str:
+                return None
+            if _rec not in _vals:
+                return True
+            if _vals == (
+                    "configured_blocked",) or \
+                    _vals == (
+                    "configured_migration_"
+                    "unverified",):
+                # Blocked/migration receipt
+                # read no document: no writes
+                # and no anchored lag.
+                return bool(
+                    _writes is None
+                    and _lag is None)
+            # Lag is computed only from a
+            # read receipt document: legacy
+            # document has neither writes
+            # nor lag; current document lag
+            # never exceeds its writes.
+            return bool(
+                (_writes is None
+                 and _lag is None
+                 and _chain == (
+                     "legacy_v1_migration_"
+                     "named"))
+                or (_int58(_writes)
+                    and _int58(_lag)
+                    and _lag <= _writes
+                    and _sha58(_chain)))
+        def _ckpt_exact58(_wit):
+            _log = _raw(
+                "append_witness_log_entries")
+            _ck = _raw(
+                "append_witness_checkpoint_"
+                "entries")
+            _tail = _raw(
+                "append_witness_checkpoint_tail")
+            _exact = _raw(
+                "append_witness_checkpoint_"
+                "exact")
+            if not _has(
+                    "append_witness",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_"
+                    "tail",
+                    "append_witness_checkpoint_"
+                    "exact") \
+                    or type(_wit58) is not str \
+                    or _wit58 not in \
+                    _APPEND_VALUES \
+                    or not (_log is None
+                            or _int58(_log)) \
+                    or not _int58(_ck) \
+                    or not (_tail is None
+                            or _sha58(_tail)) \
+                    or type(_exact) is not bool:
+                return None
+            if _wit58 != _wit:
+                return True
+            # Checkpoint pair retained
+            # together; exact computed
+            # against a read log wholly
+            # covers it (empty log exact
+            # has no tail). No read log
+            # keeps the retained exact
+            # flag unjudged here.
+            return bool(
+                ((_ck == 0 and _tail is None)
+                 or (_int58(_ck, 1)
+                     and _sha58(_tail)))
+                and (not _exact
+                     or _log is None
+                     or (_ck == _log
+                         and ((_ck == 0
+                               and _tail is None)
+                              or (_int58(_ck, 1)
+                                  and _sha58(
+                                      _tail))))))
+        for _tk58, _st58 in zip((
+                "receipt_current_lag_"
+                "conjunction_coherence_trust",
+                "receipt_behind_lag_"
+                "conjunction_coherence_trust",
+                "receipt_blocked_lag_"
+                "conjunction_coherence_trust",
+                "receipt_migration_lag_"
+                "conjunction_coherence_trust",
+                "witness_blocked_checkpoint_"
+                "exact_conjunction_"
+                "coherence_trust",
+                "witness_genesis_checkpoint_"
+                "exact_conjunction_"
+                "coherence_trust",
+                "witness_owed_checkpoint_"
+                "exact_conjunction_"
+                "coherence_trust",
+                "witness_after_seen_checkpoint_"
+                "exact_conjunction_"
+                "coherence_trust"), (
+                _rec_lag58(_CUR58),
+                _rec_lag58(
+                    ("configured_behind_"
+                     "heal_owed",)),
+                _rec_lag58(
+                    ("configured_blocked",)),
+                _rec_lag58(
+                    ("configured_migration_"
+                     "unverified",)),
+                _ckpt_exact58(
+                    "configured_blocked"),
+                _ckpt_exact58(
+                    "configured_genesis_"
+                    "unverified"),
+                _ckpt_exact58(
+                    "unconfigured_named_owed"),
+                _ckpt_exact58(
+                    "unconfigured_after_seen_"
+                    "named"))):
+            _coh58(_tk58, _st58)
     _finalize57()
+    _finalize58()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
