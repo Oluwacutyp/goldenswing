@@ -364,7 +364,9 @@ def simulate_trade(df: pd.DataFrame, fill: RetestFill, target: float,
         r_net = -1.0 - cost / risk
         return Outcome(signal=sig, entry_index=fill.fill_index,
                        exit_index=fill.fill_index, exit_reason="stop",
-                       r_net=float(r_net), hold_bars=0)
+                       r_net=float(r_net), hold_bars=0,
+                       r_gross=-1.0, r_risk_usd=float(risk),
+                       precharged_spread_usd=float(cost))
 
     f = fill.fill_index
     last = min(f + TRADE_HORIZON, n - 1)
@@ -404,7 +406,9 @@ def simulate_trade(df: pd.DataFrame, fill: RetestFill, target: float,
         return None
     return Outcome(signal=sig, entry_index=f, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
-                   hold_bars=exit_idx - f)
+                   hold_bars=exit_idx - f,
+                   r_gross=float(r_gross), r_risk_usd=float(risk),
+                   precharged_spread_usd=float(cost))
 
 
 # -------------------------------------------------------------------- run

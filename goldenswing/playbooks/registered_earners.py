@@ -735,13 +735,14 @@ class _EarnerBase(Playbook):
             full = Trigger(
                 kind if type(kind) is str else self.name,
                 i, d, prices[0], prices[1], prices[2], zone)
-            sim = simulate(frame, full, spread=self.spread,
+            _spread = self.spread
+            sim = simulate(frame, full, spread=_spread,
                            timeout=self.timeout)
             if sim is None:
                 if i != len(frame) - 1:
                     continue
                 risk = abs(full.entry - full.stop)
-                sim = {"r": -self.spread / risk if risk > 0 else 0.0,
+                sim = {"r": -_spread / risk if risk > 0 else 0.0,
                        "exit": i, "why": "open"}
             if not isinstance(sim, dict):
                 continue
@@ -818,7 +819,25 @@ class _EarnerBase(Playbook):
                 outcome=Outcome(
                     signal=sig, entry_index=i, exit_index=exit_idx,
                     exit_reason=why, r_net=r_raw,
-                    hold_bars=exit_idx - i),
+                    hold_bars=exit_idx - i,
+                    # simulate charges self.spread/risk once;
+                    # open fallback gross is 0.  Zero-risk
+                    # fallback (r=0, no denominator) unstamped.
+                    r_gross=(r_raw + float(_spread)
+                             / abs(full.entry - full.stop)
+                             if full.entry != full.stop
+                             and _finite_number(_spread) is not None
+                             and float(_spread) >= 0 else None),
+                    r_risk_usd=(float(abs(full.entry - full.stop))
+                                if full.entry != full.stop
+                                and _finite_number(_spread)
+                                is not None
+                                and float(_spread) >= 0 else None),
+                    precharged_spread_usd=(
+                        float(_spread)
+                        if full.entry != full.stop
+                        and _finite_number(_spread) is not None
+                        and float(_spread) >= 0 else None)),
                 base_score=SLEEVE_BASE_SCORE,
                 thesis=context["assessment"]["render"] + (
                     f"; exit {why} {r_raw:+.3f}R net"),
@@ -1103,10 +1122,27 @@ class SweepReclaimAPlaybook(_EarnerBase):
                 score=ev.get("score", 80.0), grade="A+",
                 components=ev.get("components", {}))
             if cand.outcome.exit_reason != "open":
+                _spread = self.spread
                 r_sweep = _finite_number(sweep_simulate(
-                    frame, sig, spread=self.spread))
+                    frame, sig, spread=_spread))
                 if r_sweep is not None and abs(r_sweep) <= 1e6:
                     cand.outcome.r_net = r_sweep
+                    _risk = abs(cand.context["entry"]
+                                - cand.context["stop"])
+                    if r_sweep != 0.0 and _risk > 0 \
+                            and _finite_number(_spread) is not None \
+                            and float(_spread) >= 0:
+                        cand.outcome.r_gross = (
+                            r_sweep + float(_spread) / _risk)
+                        cand.outcome.r_risk_usd = float(_risk)
+                        cand.outcome.precharged_spread_usd = \
+                            float(_spread)
+                    else:
+                        # 0.0 is also sweep_simulate's forged-
+                        # input return: never stamp it.
+                        cand.outcome.r_gross = None
+                        cand.outcome.r_risk_usd = None
+                        cand.outcome.precharged_spread_usd = None
         return out
 
     def _check_evidence(self, ev, d):
@@ -1426,6 +1462,19 @@ class _ObMidpointBase(_EarnerBase):
                     and cand.signal_index <= res["exit_bar"] \
                     < len(frame):
                 cand.outcome.r_net = float(res["r"])
+                _risk = _finite_number(res.get("risk"))
+                _spread = _finite_number(res.get("spread"))
+                if _risk is not None and _risk > 0 \
+                        and _spread is not None and _spread >= 0:
+                    cand.outcome.r_gross = (
+                        float(res["r"]) + _spread / _risk)
+                    cand.outcome.r_risk_usd = float(_risk)
+                    cand.outcome.precharged_spread_usd = \
+                        float(_spread)
+                else:
+                    cand.outcome.r_gross = None
+                    cand.outcome.r_risk_usd = None
+                    cand.outcome.precharged_spread_usd = None
                 cand.outcome.exit_index = int(res["exit_bar"])
                 cand.outcome.hold_bars = (
                     cand.outcome.exit_index - cand.signal_index)
@@ -1803,6 +1852,23 @@ class _RosterHierBase(_EarnerBase):
             outcome = copy.copy(cand.outcome)
             outcome.signal = sig
             outcome.r_net = r_inner
+            _g = _finite_number(
+                getattr(outcome, "r_gross", None))
+            _rk = _finite_number(
+                getattr(outcome, "r_risk_usd", None))
+            _sp = _finite_number(
+                getattr(outcome, "precharged_spread_usd", None))
+            if _g is None or _rk is None or _rk <= 0 \
+                    or _sp is None or _sp < 0 \
+                    or abs((_g - _sp / _rk) - r_inner) \
+                    > 1e-6 / _rk + 1e-9:
+                outcome.r_gross = None
+                outcome.r_risk_usd = None
+                outcome.precharged_spread_usd = None
+            else:
+                outcome.r_gross = float(_g)
+                outcome.r_risk_usd = float(_rk)
+                outcome.precharged_spread_usd = float(_sp)
             entry_i = _exact_bar_index(
                 getattr(cand.outcome, "entry_index", None))
             outcome.entry_index = entry_i if entry_i is not None \

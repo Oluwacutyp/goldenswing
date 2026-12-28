@@ -661,10 +661,26 @@ class _TrendEarnerBase(_EarnerBase):
                            cand.direction, cand.context["entry"],
                            cand.context["stop"],
                            cand.context["target"])
+            _spread = self.spread
             sim = simulate_exit(full, trig, self.exit_mode,
-                                spread=self.spread)
+                                spread=_spread)
             if sim is not None and cand.outcome.exit_reason != "open":
                 cand.outcome.r_net = float(sim["r"])
+                _risk = abs(cand.context["entry"]
+                            - cand.context["stop"])
+                if _risk > 0 and type(_spread) in (int, float) \
+                        and _spread == _spread \
+                        and abs(_spread) != float("inf") \
+                        and _spread >= 0:
+                    cand.outcome.r_gross = (
+                        float(sim["r"]) + float(_spread) / _risk)
+                    cand.outcome.r_risk_usd = float(_risk)
+                    cand.outcome.precharged_spread_usd = \
+                        float(_spread)
+                else:
+                    cand.outcome.r_gross = None
+                    cand.outcome.r_risk_usd = None
+                    cand.outcome.precharged_spread_usd = None
                 cand.outcome.exit_index = int(sim["exit"])
                 cand.outcome.exit_reason = str(sim["why"])
                 cand.outcome.hold_bars = int(sim["hold"])

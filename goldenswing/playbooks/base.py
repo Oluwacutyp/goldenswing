@@ -111,7 +111,8 @@ _VOCAB_ATTRS = ("_SECRET_KEYS", "_SECRET_RE", "_CONFUSABLES",
                 "FLOOR_MIN_TARGET_ATR",
                 "STRUCTURAL_INVALIDATION_CAP_ATR",
                 "promotion_verdict", "summarize",
-                "simulate_exit", "floor_aware_invalidation",
+                "simulate_exit", "simulate_exit_stamped",
+                "floor_aware_invalidation",
                 # Round14: common's own gate helpers — a
                 # callback rebinding _plain_num/_float_array/
                 # _scale_ok minted foreign fills in every

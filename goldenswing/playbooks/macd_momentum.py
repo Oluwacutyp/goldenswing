@@ -1058,7 +1058,8 @@ def run_machine(o: np.ndarray, h: np.ndarray, l: np.ndarray,
                           "CLOSED_TP1" if reached == 1 else "SL")
                 active.update(exit_idx=t, exit_reason=reason,
                               r_gross=round(r_gross, 4),
-                              r_net=round(r_net, 4))
+                              r_net=round(r_net, 4),
+                              spread=float(SPREAD))
                 trades.append(active)
                 last_result = reason
                 stats["closed"] += 1
@@ -1514,16 +1515,26 @@ class MacdMomentumPlaybook(Playbook):
             d = tr["direction"]
             is_open = "exit_reason" not in tr
             reached = sum(tr["reached"])
+            # Trade dict rounds r_net/r_gross to 4dp; the
+            # candidate carries exact gross - SPREAD/stop_dist
+            # so the producer stamp coheres (diff < 5e-5R).
+            # Closed gross: banked thirds, minus the unbanked
+            # remainder on any stop close — SL and
+            # CLOSED_TP1/CLOSED_TP2 alike (run_machine rule;
+            # only TP3 keeps the full banked sum).
+            r_gross = sum(tr["tp_r"][k] for k in range(3)
+                          if tr["reached"][k]) / 3.0
             if is_open:
-                r_gross = sum(tr["tp_r"][k] for k in range(3)
-                              if tr["reached"][k]) / 3.0
-                r_net = round(r_gross - SPREAD / tr["stop_dist"], 4)
                 exit_idx = len(df) - 1
                 exit_reason = "open"
             else:
-                r_net = tr["r_net"]
+                if tr["exit_reason"] != "TP3":
+                    r_gross -= (3 - sum(tr["reached"])) / 3.0
                 exit_idx = tr["exit_idx"]
                 exit_reason = tr["exit_reason"]
+            _spread = float(tr.get("spread", SPREAD)) \
+                if not is_open else float(SPREAD)
+            r_net = r_gross - _spread / tr["stop_dist"]
             sig = GoldenSignal(
                 index=t, timestamp=df.index[t], direction=d,
                 score=tr["score"], kind="macd_momentum",
@@ -1588,7 +1599,10 @@ class MacdMomentumPlaybook(Playbook):
                     exit_reason=exit_reason, r_net=r_net,
                     hold_bars=exit_idx - t,
                     tp1_taken=bool(tr["reached"][0]),
-                    tp2_taken=bool(tr["reached"][1])),
+                    tp2_taken=bool(tr["reached"][1]),
+                    r_gross=float(r_gross),
+                    r_risk_usd=float(tr["stop_dist"]),
+                    precharged_spread_usd=_spread),
                 base_score=tr["score"], thesis=thesis,
                 context=context))
         return out

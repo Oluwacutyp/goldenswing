@@ -465,13 +465,15 @@ def simulate_range_exit(df: pd.DataFrame, sig: GoldenSignal, *,
         exit_price, exit_idx, reason = float(close[last]), last, "timeout"
     if _fin_pos(exit_price) is None or not math.isfinite(r_banked):
         return None
-    r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
-        - COST_PER_OZ / risk
+    r_gross = r_banked + rest_frac * d * (exit_price - entry) / risk
+    r_net = r_gross - COST_PER_OZ / risk
     return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
                    hold_bars=exit_idx - t, partial_taken=tp1_done,
                    ladder=True, tp1_taken=tp1_done, tp2_taken=tp2_done,
-                   tp1_price=tp1, tp2_price=tp2)
+                   tp1_price=tp1, tp2_price=tp2,
+                   r_gross=float(r_gross), r_risk_usd=float(risk),
+                   precharged_spread_usd=float(COST_PER_OZ))
 
 
 def _sweep_reclaim_fires_at(o, h, l, c, j: int,

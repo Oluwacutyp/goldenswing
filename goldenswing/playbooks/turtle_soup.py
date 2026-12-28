@@ -88,7 +88,8 @@ from ..golden.detector import GoldenSignal
 from ..backtest.harness import Outcome
 from ..v2_confluence.fvg import FVGTracker
 from .base import Candidate, EngineContext, Playbook
-from .common import (STOP_BUFFER_ATR, TARGET_R, simulate_exit)
+from .common import (STOP_BUFFER_ATR, TARGET_R,
+                     simulate_exit_stamped)
 from ..live.atr import FrameAtr
 from .signal_sanity import (
     append_unique_setup, bar_index, context_of, direction_of,
@@ -757,17 +758,19 @@ class TurtleSoupPlaybook(Playbook):
         for t in range(len(o)):
             for setup in eng.process(o, h, l, c, t, collect=True):
                 sig = _to_signal(setup, df.index[t])
-                sim = simulate_exit(
+                sim = simulate_exit_stamped(
                     setup["direction"], setup["entry"], setup["stop"],
                     setup["invalidation"], setup["target"],
                     o, h, l, c, t)
                 if sim is None:
                     continue
-                r, exit_idx, reason = sim
+                r, exit_idx, reason, r_gross, risk, spread = sim
                 outcome = Outcome(
                     signal=sig, entry_index=t, exit_index=exit_idx,
                     exit_reason=reason, r_net=r,
-                    hold_bars=exit_idx - t)
+                    hold_bars=exit_idx - t,
+                    r_gross=r_gross, r_risk_usd=risk,
+                    precharged_spread_usd=spread)
                 side = "long" if setup["direction"] == 1 else "short"
                 thesis = (
                     f"turtle_soup {side} (retest bar {t}): swept "

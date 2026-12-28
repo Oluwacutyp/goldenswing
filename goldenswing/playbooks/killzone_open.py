@@ -111,7 +111,7 @@ from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
 from .common import (FLOOR_MIN_INVALIDATION_ATR, MAX_HOLD_BARS,
                      STOP_BUFFER_ATR, TARGET_R, confirmed_swings,
-                     SPREAD, floor_aware_invalidation, simulate_exit)
+                     SPREAD, floor_aware_invalidation, simulate_exit_stamped)
 from ..live.atr import FrameAtr
 from .signal_sanity import (
     bar_index, context_of, facts_keys_ok, facts_match_signal, fin,
@@ -348,7 +348,9 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
     The runner has no price target; the ladder's runner price is a
     planning rung, never an exit.
 
-    Returns ``(r_multiple, exit_idx, reason)`` or None when the trade
+    Returns ``(r_multiple, exit_idx, reason, r_gross, risk,
+    spread)`` — producer stamp, r_multiple ==
+    r_gross - spread/risk — or None when the trade
     is unresolved after ``max_hold`` bars with NOTHING banked —
     dropped, never booked, exactly as ``simulate_exit`` drops an
     unresolved fixed-target trade.  When legs HAVE banked and the
@@ -430,7 +432,8 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
     banked: set[str] = set()
     n = len(c)
     last_bar = start_idx + max_hold
-    cost_r = SPREAD / risk
+    spread = float(SPREAD)
+    cost_r = spread / risk
     for k in range(start_idx + 1, min(last_bar + 1, n)):
         if not _bar_sound(o, h, l, c, k, slack_frac=0.05):
             return None  # corrupt bar in the walk: outcome void,
@@ -440,13 +443,15 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
         if direction == 1 and l[k] <= stop:
             rem = 1.0 - banked_frac
             fill = min(float(o[k]), stop)
-            return (banked_r + rem * (fill - entry) / risk
-                    - cost_r, k, "stop")
+            _gross = banked_r + rem * (fill - entry) / risk
+            return (_gross - cost_r, k, "stop", _gross,
+                    float(risk), spread)
         if direction == -1 and h[k] >= stop:
             rem = 1.0 - banked_frac
             fill = max(float(o[k]), stop)
-            return (banked_r + rem * (entry - fill) / risk
-                    - cost_r, k, "stop")
+            _gross = banked_r + rem * (entry - fill) / risk
+            return (_gross - cost_r, k, "stop", _gross,
+                    float(risk), spread)
         for leg in legs:
             role = leg["role"]
             if role in banked:
@@ -466,15 +471,19 @@ def simulate_ladder_exit(direction: int, entry: float, stop: float,
         if (direction == 1 and c[k] < invalidation) or \
                 (direction == -1 and c[k] > invalidation):
             rem = 1.0 - banked_frac
-            return (banked_r + rem * (c[k] - entry) * direction
-                    / risk - cost_r, k, "invalidation")
+            _gross = (banked_r + rem * (c[k] - entry)
+                      * direction / risk)
+            return (_gross - cost_r, k, "invalidation",
+                    _gross, float(risk), spread)
         if k == last_bar and banked_frac > 0:
             # Max hold with legs banked: the open runner exits at
             # this bar's close (invalidation/stop/legs above already
             # had precedence on this bar).
             rem = 1.0 - banked_frac
-            return (banked_r + rem * (c[k] - entry) * direction
-                    / risk - cost_r, k, "max_hold")
+            _gross = (banked_r + rem * (c[k] - entry)
+                      * direction / risk)
+            return (_gross - cost_r, k, "max_hold",
+                    _gross, float(risk), spread)
     return None
 
 
@@ -1086,17 +1095,19 @@ class KillzoneOpenPlaybook(Playbook):
                         setup["stop"], setup["invalidation"], lad,
                         o, h, l, c, t)
                 else:
-                    sim = simulate_exit(
+                    sim = simulate_exit_stamped(
                         setup["direction"], setup["entry"],
                         setup["stop"], setup["invalidation"],
                         setup["target"], o, h, l, c, t)
                 if sim is None:
                     continue
-                r, exit_idx, reason = sim
+                r, exit_idx, reason, r_gross, risk, spread = sim
                 outcome = Outcome(
                     signal=sig, entry_index=t, exit_index=exit_idx,
                     exit_reason=reason, r_net=r,
-                    hold_bars=exit_idx - t)
+                    hold_bars=exit_idx - t,
+                    r_gross=r_gross, r_risk_usd=risk,
+                    precharged_spread_usd=spread)
                 side = "long" if setup["direction"] == 1 else "short"
                 lad = setup["ladder"]
                 ab = setup["absorption"]

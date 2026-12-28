@@ -823,6 +823,20 @@ def simulate_exit(direction: int, entry: float, stop: float,
                   o, h, l, c, start_idx: int,
                   max_hold: int = MAX_HOLD_BARS,
                   spread: float = SPREAD) -> tuple | None:
+    """``simulate_exit_stamped`` without the producer stamp:
+    ``(r_multiple, exit_idx, reason)`` or None."""
+    out = simulate_exit_stamped(
+        direction, entry, stop, invalidation, target,
+        o, h, l, c, start_idx, max_hold=max_hold,
+        spread=spread)
+    return out[:3] if out is not None else None
+
+
+def simulate_exit_stamped(direction: int, entry: float, stop: float,
+                  invalidation: float, target: float,
+                  o, h, l, c, start_idx: int,
+                  max_hold: int = MAX_HOLD_BARS,
+                  spread: float = SPREAD) -> tuple | None:
     """Walk-forward exit machine (fvg_limit semantics).
 
     From the bar AFTER ``start_idx``, in time order within
@@ -831,9 +845,11 @@ def simulate_exit(direction: int, entry: float, stop: float,
     open), then the invalidation close (known only at bar
     end, so it never pre-empts an intrabar exit).  Every
     outcome is charged ``spread``/risk.  Returns
-    ``(r_multiple, exit_idx, reason)`` or None when the
-    trade is unresolved after ``max_hold`` bars (dropped,
-    never booked).
+    ``(r_multiple, exit_idx, reason, r_gross, risk, spread)``
+    — the producer stamp, so
+    ``r_multiple == r_gross - spread/risk`` exactly — or
+    None when the trade is unresolved after ``max_hold``
+    bars (dropped, never booked).
     """
     direction_f = _plain_num(direction)
     if direction_f not in (1.0, -1.0):
@@ -885,7 +901,9 @@ def simulate_exit(direction: int, entry: float, stop: float,
         return None
 
     def _out(r_value, k, why):
-        return (float(r_value), k, why) \
+        return (float(r_value), k, why,
+                float(r_value) + cost_r, float(risk),
+                float(spread)) \
             if np.isfinite(r_value) and abs(r_value) <= 50.0 \
             else None
     n = len(c)

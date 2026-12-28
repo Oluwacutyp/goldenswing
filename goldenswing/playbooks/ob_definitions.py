@@ -665,6 +665,7 @@ def simulate_setup(df, setup, *, entry_mode="proximal", rr=2.0,
         r = d * (c[exit_bar - 1] - entry_price) / risk - cost
     return {"r": float(r), "touch": touch, "entry_bar": entry_bar,
             "exit_bar": int(exit_at), "risk": float(risk),
+            "spread": float(SPREAD),
             "entry": float(entry_price), "stop": float(stop),
             "target": float(target)}
 

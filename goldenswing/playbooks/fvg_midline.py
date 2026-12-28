@@ -151,9 +151,11 @@ def simulate_ladder_trade(df, fill: SleeveFill, pools=(),
     from .signal_sanity import direction_of, fin_pos
     if direction_of(d) == 0 or fin_pos(entry) is None \
             or fin_pos(stop) is None or fin_pos(risk) is None \
+            or fin(cost) is None or cost < 0 \
             or abs(risk - abs(entry - stop)) > 1e-6 * entry \
             or (entry - stop) * d <= 0:
         return None
+    cost = float(cost)
     n = len(df)
     low = df["low"].to_numpy(dtype=float)
     high = df["high"].to_numpy(dtype=float)
@@ -166,7 +168,9 @@ def simulate_ladder_trade(df, fill: SleeveFill, pools=(),
         r_net = -1.0 - cost / risk
         oc = Outcome(signal=sig, entry_index=fill.fill_index,
                      exit_index=fill.fill_index, exit_reason="stop",
-                     r_net=float(r_net), hold_bars=0)
+                     r_net=float(r_net), hold_bars=0,
+                     r_gross=-1.0, r_risk_usd=float(risk),
+                     precharged_spread_usd=float(cost))
         f = fill.fill_index
         metrics = {"mfe_r": (high[f] - entry) * d / risk,
                    "mae_r": (low[f] - entry) * d / risk,
@@ -235,7 +239,9 @@ def simulate_ladder_trade(df, fill: SleeveFill, pools=(),
     r_net = r_gross - cost / risk
     oc = Outcome(signal=sig, entry_index=f, exit_index=exit_idx,
                  exit_reason=reason, r_net=float(r_net),
-                 hold_bars=exit_idx - f)
+                 hold_bars=exit_idx - f,
+                 r_gross=float(r_gross), r_risk_usd=float(risk),
+                 precharged_spread_usd=float(cost))
     metrics = {"mfe_r": mfe, "mae_r": mae,
                "tp1_reached": "tp1" in banked,
                "tp2_reached": "tp2" in banked,

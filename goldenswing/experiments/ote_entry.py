@@ -375,7 +375,9 @@ def simulate_ote_trade(df: pd.DataFrame, fill: OTEFill,
         r_net = -1.0 - cost / risk
         return Outcome(signal=sig, entry_index=fill.fill_index,
                        exit_index=fill.fill_index, exit_reason="stop",
-                       r_net=float(r_net), hold_bars=0)
+                       r_net=float(r_net), hold_bars=0,
+                       r_gross=-1.0, r_risk_usd=float(risk),
+                       precharged_spread_usd=float(cost))
 
     # partial target: nearest pool ahead at least partial_min_r away
     partial_price: float | None = None
@@ -440,13 +442,16 @@ def simulate_ote_trade(df: pd.DataFrame, fill: OTEFill,
                 trail_level = lvl
     if fin(exit_price) is None:
         return None
-    r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
-        - exits.cost / risk
+    _cost = float(exits.cost)
+    r_gross = r_banked + rest_frac * d * (exit_price - entry) / risk
+    r_net = r_gross - _cost / risk
     if fin(r_net) is None:
         return None
     return Outcome(signal=sig, entry_index=f, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
-                   hold_bars=exit_idx - f)
+                   hold_bars=exit_idx - f,
+                   r_gross=float(r_gross), r_risk_usd=float(risk),
+                   precharged_spread_usd=_cost)
 
 
 # -------------------------------------------------------------------- run

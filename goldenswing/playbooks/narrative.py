@@ -504,8 +504,8 @@ def _simulate_state5_ladder(df, sig: GoldenSignal,
         exit_price, exit_idx, reason = float(close[last]), last, \
             "timeout"
 
-    r_net = r_banked + rest_frac * d * (exit_price - entry) / risk \
-        - cost / risk
+    r_gross = r_banked + rest_frac * d * (exit_price - entry) / risk
+    r_net = r_gross - cost / risk
     if not math.isfinite(r_net) or not _is_num(exit_price):
         return None
     return Outcome(signal=sig, entry_index=t + 1,
@@ -514,7 +514,9 @@ def _simulate_state5_ladder(df, sig: GoldenSignal,
                    partial_taken=tp1_done or tp2_done,
                    wicked_inv=wicked, ladder=True,
                    tp1_taken=tp1_done, tp2_taken=tp2_done,
-                   tp1_price=tp1, tp2_price=tp2)
+                   tp1_price=tp1, tp2_price=tp2,
+                   r_gross=float(r_gross), r_risk_usd=float(risk),
+                   precharged_spread_usd=float(cost))
 
 
 def _entry_frame(frames: dict):

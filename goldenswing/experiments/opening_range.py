@@ -374,12 +374,16 @@ def simulate_trade(df: pd.DataFrame, day_end_pos: int, fill: ORFill,
     def _net(exit_price: float, idx: int, reason: str, hold: int):
         if fin(exit_price) is None:
             return None
-        r = d * (exit_price - entry) / risk - cost / risk
+        r_gross = d * (exit_price - entry) / risk
+        r = r_gross - cost / risk
         if fin(r) is None:
             return None
         return Outcome(signal=sig, entry_index=fill.fill_pos,
                        exit_index=idx, exit_reason=reason, r_net=float(r),
-                       hold_bars=hold)
+                       hold_bars=hold,
+                       r_gross=float(r_gross),
+                       r_risk_usd=float(risk),
+                       precharged_spread_usd=float(cost))
 
     if fill.same_bar_stop:
         # Filled then stopped: exit AT the stop (-1R - cost), the

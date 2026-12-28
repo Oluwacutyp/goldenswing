@@ -405,7 +405,8 @@ class _EdgeMachine:
             "placed_idx": p.get("placed_idx"),
             "fill_idx": fi, "exit_idx": exit_idx,
             "exit": reason, "r_gross": round(r_gross, 4),
-            "r_net": round(r_net, 4), "half": half})
+            "r_net": round(r_net, 4), "half": half,
+            "spread_r": float(SPREAD_R)})
 
 
 def _run_stream(o: np.ndarray, h: np.ndarray, l: np.ndarray,
@@ -535,11 +536,20 @@ class FVGEdgeM15Playbook(Playbook):
                 targets=[tr["tp"]],
                 atr=float(atr[p_idx]),
             )
+            # Trade dict rounds r_net to 4dp; the candidate
+            # carries the exact gross - SPREAD_R so the
+            # producer stamp coheres (diff < 5e-5R).
+            _r_gross = float(tr["r_gross"])
+            _spread_r = float(tr.get("spread_r", SPREAD_R))
+            _risk = abs(float(tr["entry"]) - float(tr["sl"]))
             outcome = Outcome(
                 signal=sig, entry_index=f_idx,
                 exit_index=tr["exit_idx"],
-                exit_reason=tr["exit"], r_net=tr["r_net"],
+                exit_reason=tr["exit"],
+                r_net=_r_gross - _spread_r,
                 hold_bars=tr["exit_idx"] - f_idx,
+                r_gross=_r_gross, r_risk_usd=_risk,
+                precharged_spread_usd=_spread_r * _risk,
             )
             side = "long" if d == 1 else "short"
             atr_p = float(sig.atr)

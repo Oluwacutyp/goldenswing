@@ -67,7 +67,8 @@ from ..contextmap import HuntingGround
 from ..golden.detector import GoldenSignal
 from ..live.atr import FrameAtr
 from .base import Candidate, EngineContext, Playbook
-from .common import TARGET_R, avg_body, confirmed_swings, simulate_exit
+from .common import (TARGET_R, avg_body, confirmed_swings,
+                     simulate_exit_stamped)
 from .signal_sanity import (
     append_unique_setup,
     bar_index,
@@ -344,18 +345,20 @@ class OrderBlockPlaybook(Playbook):
                         break
                 if fill_idx is None:
                     continue
-                sim = simulate_exit(
+                sim = simulate_exit_stamped(
                     setup["direction"], setup["entry"], setup["stop"],
                     setup["invalidation"], setup["target"],
                     o, h, l, c, fill_idx)
                 if sim is None:
                     continue
-                r, exit_idx, reason = sim
+                r, exit_idx, reason, r_gross, risk, spread = sim
                 outcome = Outcome(
                     signal=sig, entry_index=fill_idx,
                     exit_index=exit_idx,
                     exit_reason=reason, r_net=r,
-                    hold_bars=exit_idx - fill_idx)
+                    hold_bars=exit_idx - fill_idx,
+                    r_gross=r_gross, r_risk_usd=risk,
+                    precharged_spread_usd=spread)
                 side = "long" if setup["direction"] == 1 else "short"
                 thesis = (
                     f"order_block {side} (retest bar {t}): OB "

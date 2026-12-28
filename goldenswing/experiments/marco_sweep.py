@@ -318,12 +318,15 @@ def simulate_marco(df: pd.DataFrame, sig: GoldenSignal,
             be_armed = True
     if fin(exit_price) is None:
         return None
-    r_net = d * (exit_price - entry) / risk - cost / risk
+    r_gross = d * (exit_price - entry) / risk
+    r_net = r_gross - cost / risk
     if fin(r_net) is None:
         return None
     return Outcome(signal=sig, entry_index=t + 1, exit_index=exit_idx,
                    exit_reason=reason, r_net=float(r_net),
-                   hold_bars=exit_idx - t, wicked_inv=wicked)
+                   hold_bars=exit_idx - t, wicked_inv=wicked,
+                   r_gross=float(r_gross), r_risk_usd=float(risk),
+                   precharged_spread_usd=float(cost))
 
 
 def simulate_hits(df: pd.DataFrame,

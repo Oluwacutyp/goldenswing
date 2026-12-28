@@ -107,7 +107,7 @@ from ..golden.detector import GoldenSignal
 from ..live.atr import FrameAtr
 from ..reader.session_timeframes import session_of
 from .base import Candidate, EngineContext, Playbook
-from .common import STOP_BUFFER_ATR, TARGET_R, simulate_exit
+from .common import STOP_BUFFER_ATR, TARGET_R, simulate_exit_stamped
 from .killzone_open import (
     MAX_BAR_GAP_SECONDS,
     LadderDeclaration,
@@ -727,17 +727,19 @@ class JudasSwingPlaybook(Playbook):
                         setup["stop"], setup["invalidation"], lad,
                         o, h, l, c, t)
                 else:
-                    sim = simulate_exit(
+                    sim = simulate_exit_stamped(
                         setup["direction"], setup["entry"],
                         setup["stop"], setup["invalidation"],
                         setup["target"], o, h, l, c, t)
                 if sim is None:
                     continue
-                r, exit_idx, reason = sim
+                r, exit_idx, reason, r_gross, risk, spread = sim
                 outcome = Outcome(
                     signal=sig, entry_index=t, exit_index=exit_idx,
                     exit_reason=reason, r_net=r,
-                    hold_bars=exit_idx - t)
+                    hold_bars=exit_idx - t,
+                    r_gross=r_gross, r_risk_usd=risk,
+                    precharged_spread_usd=spread)
                 side = "long" if setup["direction"] == 1 else "short"
                 lad = setup["ladder"]
                 ab = setup["absorption"]

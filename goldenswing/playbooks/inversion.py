@@ -96,7 +96,7 @@ from .common import (
     STOP_BUFFER_ATR,
     TARGET_R,
     floor_aware_invalidation,
-    simulate_exit,
+    simulate_exit_stamped,
 )
 from .killzone_open import nested_facts_ok
 from .live_band import frame_spacing_ok
@@ -628,17 +628,19 @@ class InversionPlaybook(Playbook):
         for t in range(len(o)):
             for setup in eng.process(o, h, l, c, t, collect=True):
                 sig = _to_signal(setup, df.index[t])
-                sim = simulate_exit(
+                sim = simulate_exit_stamped(
                     setup["direction"], setup["entry"], setup["stop"],
                     setup["invalidation"], setup["target"],
                     o, h, l, c, t)
                 if sim is None:
                     continue
-                r, exit_idx, reason = sim
+                r, exit_idx, reason, r_gross, risk, spread = sim
                 outcome = Outcome(
                     signal=sig, entry_index=t, exit_index=exit_idx,
                     exit_reason=reason, r_net=r,
-                    hold_bars=exit_idx - t)
+                    hold_bars=exit_idx - t,
+                    r_gross=r_gross, r_risk_usd=risk,
+                    precharged_spread_usd=spread)
                 side = "long" if setup["direction"] == 1 else "short"
                 thesis = (
                     f"inversion {side} (retest bar {t}): gap "

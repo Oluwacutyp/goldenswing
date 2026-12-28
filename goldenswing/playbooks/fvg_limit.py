@@ -681,10 +681,15 @@ class FVGLimitPlaybook(Playbook):
                 targets=targets,
                 atr=_atr(h, l, c, touch_idx),
             )
+            _risk = (entry - stop) * d
             outcome = Outcome(
                 signal=sig, entry_index=touch_idx, exit_index=exit_idx,
                 exit_reason=reason, r_net=r,
                 hold_bars=exit_idx - touch_idx,
+                # Both sims charge SPREAD/risk once (ladder
+                # hold-dropped share included).
+                r_gross=r + SPREAD / _risk, r_risk_usd=float(_risk),
+                precharged_spread_usd=float(SPREAD),
             )
             side = "long" if d == 1 else "short"
             thesis = (

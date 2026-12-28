@@ -183,12 +183,15 @@ def _simulate_breakout(df: pd.DataFrame, entry_idx: int, direction: int,
                 break
     if fin(exit_price) is None:
         return None
-    r_net = direction * (exit_price - entry) / risk - COST_PER_OZ / risk
+    r_gross = direction * (exit_price - entry) / risk
+    r_net = r_gross - COST_PER_OZ / risk
     if fin(r_net) is None:
         return None
     return Outcome(signal=sig, entry_index=entry_idx + 1,
                    exit_index=exit_idx, exit_reason=reason,
-                   r_net=float(r_net), hold_bars=exit_idx - entry_idx - 1)
+                   r_net=float(r_net), hold_bars=exit_idx - entry_idx - 1,
+                   r_gross=float(r_gross), r_risk_usd=float(risk),
+                   precharged_spread_usd=float(COST_PER_OZ))
 
 
 def run_squeeze(df: pd.DataFrame, states) -> SqueezeResult:
