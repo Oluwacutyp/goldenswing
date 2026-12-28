@@ -20250,7 +20250,148 @@ def anchor_record_seq_check(pre, post, status,
                 _attest61())):
             _coh61(_tk61, _st61)
     _finalize60()
+
+    # Witness62: coherence covered two
+    # hundred thirty-eight relations
+    # only. Candidates assessed:
+    # crafted-legacy current ck0,
+    # fabricated-distinct hashes and
+    # name-hash None order under clock
+    # skew stay accepted named
+    # residuals; count/alarm inflation
+    # bounds already exact --
+    # originated finer conjunctions
+    # built instead: witness genesis/
+    # after-seen/current/behind/
+    # migration/blocked domain stamp
+    # bound, and seen txids/names cap
+    # split conjunctions. Receipt
+    # writes bound assessed and
+    # rejected: repair/heal rewrites
+    # push writes past seq+1+epoch
+    # genuinely (breaker). Name eight
+    # coherence trusts on every
+    # return. Raw producer values are
+    # inputs; fallback never
+    # manufactures coherence from
+    # junk/absent; incoherent named;
+    # evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void
+    # all eight. Display only;
+    # gates/refusal order unchanged.
+    def _finalize62():
+        def _coh62(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int62(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        _wit62 = _raw("append_witness")
+        _CUR62 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        def _dom_stamp62(_vals):
+            _dst = _raw(
+                "append_witness_domain_at_seq")
+            _seq = _raw("seq")
+            if not _has(
+                    "append_witness",
+                    "append_witness_domain_"
+                    "at_seq", "seq") \
+                    or type(_wit62) is not str \
+                    or _wit62 not in \
+                    _APPEND_VALUES \
+                    or not _int62(_seq) \
+                    or not (_dst is None
+                            or _int62(_dst)):
+                return None
+            if _wit62 not in _vals:
+                return True
+            # Retained domain stamp is
+            # earned at or before seq in
+            # genesis/after-seen/current/
+            # behind/migration/blocked
+            # cells (blocked void-masked
+            # by design).
+            return bool(
+                _dst is None or _dst <= _seq)
+        def _seen_cap62(_field):
+            _seen = _raw(_field)
+            if not _has(
+                    "append_witness", _field) \
+                    or type(_wit62) is not str \
+                    or _wit62 not in \
+                    _APPEND_VALUES \
+                    or type(_seen) is not list:
+                return None
+            # Producer caps each seen
+            # list at the hard cap.
+            return bool(
+                len(_seen) <= _SEEN_HARD_CAP)
+        for _tk62, _st62 in zip((
+                "witness_genesis_domain_stamp_"
+                "bound_conjunction_"
+                "coherence_trust",
+                "witness_after_seen_domain_"
+                "stamp_bound_conjunction_"
+                "coherence_trust",
+                "witness_current_domain_stamp_"
+                "bound_conjunction_"
+                "coherence_trust",
+                "witness_behind_domain_stamp_"
+                "bound_conjunction_"
+                "coherence_trust",
+                "witness_migration_domain_"
+                "stamp_bound_conjunction_"
+                "coherence_trust",
+                "witness_blocked_domain_stamp_"
+                "bound_conjunction_"
+                "coherence_trust",
+                "seen_txids_cap_"
+                "conjunction_coherence_trust",
+                "seen_names_cap_"
+                "conjunction_coherence_trust"), (
+                _dom_stamp62(
+                    ("configured_genesis_"
+                     "unverified",)),
+                _dom_stamp62(
+                    ("unconfigured_after_seen_"
+                     "named",)),
+                _dom_stamp62(_CUR62),
+                _dom_stamp62(
+                    ("configured_behind_"
+                     "heal_owed",)),
+                _dom_stamp62(
+                    ("configured_migration_"
+                     "unverified",)),
+                _dom_stamp62(
+                    ("configured_blocked",)),
+                _seen_cap62("seen_txids"),
+                _seen_cap62(
+                    "seen_name_hashes"))):
+            _coh62(_tk62, _st62)
     _finalize61()
+    _finalize62()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
