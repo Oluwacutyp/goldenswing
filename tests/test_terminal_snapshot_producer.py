@@ -707,7 +707,29 @@ def test_pair_owed_and_claimed_live_unproven():
             lambda r, m: m.update(green=["true"]),
             lambda r, m: r.update(green=2),
             lambda r, m: m.update(claim={"ci_green_status": True}),
-            lambda r, m: r.update(claims={(b"green", True)})):
+            lambda r, m: r.update(claims={(b"green", True)}),
+            lambda r, m: r.update(tests_passed=True),
+            lambda r, m: m.update(suite_green=True),
+            lambda r, m: r.update(pipeline_green=True),
+            lambda r, m: m.update(workflow_green=True),
+            lambda r, m: r.update(checks_ok=True),
+            lambda r, m: m.update(build_ok=True),
+            lambda r, m: r.update(mergeable=True),
+            lambda r, m: m.update(shippable=True),
+            lambda r, m: r.update(deployable=True),
+            lambda r, m: m.update(live_verified=True),
+            lambda r, m: r.update(exact_head_green=True),
+            lambda r, m: m.update(all_passing=True),
+            lambda r, m: r.update(green="🟩"),
+            lambda r, m: m.update(green="✔️"),
+            lambda r, m: r.update(green="👍"),
+            lambda r, m: m.update(green="💚"),
+            lambda r, m: r.update(**{"ｇｒｅｅｎ": True}),
+            lambda r, m: m.update(**{"gre\u200ben": True}),
+            lambda r, m: r.update(claims=[["green", True]]),
+            lambda r, m: m.update(
+                claim=type("C", (), {"green": True})()),
+            lambda r, m: r.update(claim={"testsPassed": True})):
         forged = produce(build_sha=full)
         mutate(forged["receipt"], forged["manifest"])
         pair = verify_pair(

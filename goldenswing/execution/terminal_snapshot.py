@@ -61,6 +61,7 @@ import hashlib
 import hmac
 import math
 import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 from goldenswing.execution.terminal_evidence import (
@@ -599,7 +600,13 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "green_ci", "all_checks_green",
                       "checks_green", "build_passed",
                       "merge_ready", "release_ready",
-                      "production_ready"}
+                      "production_ready", "tests_passed", "suite_green",
+                      "pipeline_green", "workflow_green",
+                      "checks_ok", "build_ok", "mergeable",
+                      "shippable", "deployable", "live_verified",
+                      "exact_head_green", "all_passing",
+                      "tests_green", "suite_passed",
+                      "pipeline_passed", "ci_ok"}
 
 
 def _claimed_key(key) -> bool:
@@ -610,6 +617,8 @@ def _claimed_key(key) -> bool:
             return False
     if not isinstance(key, str):
         return False
+    key = unicodedata.normalize("NFKC", key)
+    key = re.sub(r"[\u200b-\u200d\ufeff]", "", key)
     camel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
     camel = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", camel)
     norm = re.sub(r"[^a-z0-9]+", "_", camel.lower())
@@ -627,24 +636,43 @@ def _claimed_truthy(item) -> bool:
     return (item is True
             or (type(item) in (int, float) and item > 0)
             or (isinstance(item, str)
-                and item.strip().lower().strip("!. ")
+                and item.strip().lower().replace("\ufe0f", "").strip("!. ")
                 in ("true", "yes", "1", "on", "green", "live",
                     "complete", "ready", "passed", "success",
                     "ok", "y", "t", "enabled", "verified",
                     "done", "affirmative", "✓", "✔",
-                    "✅", "🟢")))
+                    "✅", "🟢", "🟩", "👍", "💚")))
 
 
 def _claimed_live(value, depth=0, seen=None) -> bool:
     """Truthy/nested claimed green/live/ready, never echoed."""
-    if depth > 32 or not isinstance(
-            value, (dict, list, tuple, set, frozenset)):
+    if depth > 32:
         return False
+    if not isinstance(value, (dict, list, tuple, set, frozenset)):
+        if value is None or isinstance(
+                value, (str, bytes, bytearray, bool, int, float)):
+            return False
+        seen = seen or set()
+        if id(value) in seen:
+            return False
+        seen.add(id(value))
+        attrs = {}
+        for klass in type(value).__mro__:
+            attrs.update({k: v for k, v in vars(klass).items()
+                          if not k.startswith("_")
+                          and not callable(v)})
+        own = getattr(value, "__dict__", None)
+        if isinstance(own, dict):
+            attrs.update(own)
+        return any(
+            (_claimed_key(k) and _claimed_truthy(v))
+            or _claimed_live(v, depth + 1, seen)
+            for k, v in attrs.items())
     seen = seen or set()
     if id(value) in seen:
         return False
     seen.add(id(value))
-    if isinstance(value, tuple) and len(value) == 2 \
+    if isinstance(value, (list, tuple)) and len(value) == 2 \
             and _claimed_key(value[0]) \
             and _claimed_truthy(value[1]):
         return True
@@ -654,8 +682,7 @@ def _claimed_live(value, depth=0, seen=None) -> bool:
     for key, item in value.items():
         if _claimed_key(key) and _claimed_truthy(item):
             return True
-        if isinstance(item, (dict, list, tuple, set, frozenset)) \
-                and _claimed_live(item, depth + 1, seen):
+        if _claimed_live(item, depth + 1, seen):
             return True
     return False
 
