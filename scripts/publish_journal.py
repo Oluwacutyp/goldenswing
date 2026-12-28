@@ -17938,9 +17938,153 @@ def anchor_record_seq_check(pre, post, status,
                     "either"),
                 _wit_stamp52())):
             _coh52(_tk52, _st52)
+
+    # Witness53: coherence covered one
+    # hundred sixty-six relations only.
+    # Candidates assessed: crafted-legacy
+    # current ck0 and repair-head txid
+    # equality stay accepted named
+    # residuals; fabricated-distinct hashes
+    # undetectable beyond the distinctness
+    # matrix; count/alarm inflation bounds
+    # already exact; name-hash None order
+    # producer-genuine under clock skew --
+    # originated finer conjunctions built
+    # instead: receipt migration/behind/
+    # current/blocked domain and receipt
+    # owed/migration/current/behind stamp
+    # conjunctions. Name eight coherence
+    # trusts on every return. Raw producer
+    # values are inputs; fallback never
+    # manufactures coherence from
+    # junk/absent; incoherent named;
+    # evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void
+    # all eight. Display only;
+    # gates/refusal order unchanged.
+    def _finalize53():
+        def _coh53(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _rec53 = _raw("append_receipt")
+        _dom53 = _raw("append_receipt_domain")
+        _CUR53 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        def _pair53():
+            if not _has(
+                    "append_receipt",
+                    "append_receipt_domain") \
+                    or type(_rec53) is not str \
+                    or _rec53 not in \
+                    _RECEIPT_VALUES \
+                    or type(_dom53) is not str:
+                return None
+            return True
+        def _earned53():
+            return bool(_dom53.startswith(
+                ("earned_", "disclosure_")))
+        def _rec_dom53(_vals, _kind):
+            if _pair53() is None:
+                return None
+            if _rec53 not in _vals:
+                return True
+            if _kind == "earned":
+                # A configured receipt read
+                # its domain geometry.
+                return _earned53()
+            # Blocked receipt keeps earned/
+            # disclosure geometry or the
+            # after-seen marker; never owed.
+            return bool(
+                _earned53()
+                or _dom53 == (
+                    "unconfigured_after_seen_"
+                    "named"))
+        def _rec_stamp53(_vals, _kind):
+            _at = _raw("append_receipt_at_seq")
+            if not _has(
+                    "append_receipt",
+                    "append_receipt_at_seq") \
+                    or type(_rec53) is not str \
+                    or _rec53 not in \
+                    _RECEIPT_VALUES \
+                    or not (_at is None or (
+                        type(_at) is int
+                        and _at >= 0)):
+                return None
+            if _rec53 not in _vals:
+                return True
+            if _kind == "none":
+                # Owed/migration receipt read
+                # no receipt document stamp.
+                return _at is None
+            # Current/behind receipt stamp
+            # is the anchored/doc seq.
+            return type(_at) is int
+        for _tk53, _st53 in zip((
+                "receipt_migration_domain_"
+                "conjunction_coherence_trust",
+                "receipt_behind_domain_"
+                "conjunction_coherence_trust",
+                "receipt_current_domain_"
+                "conjunction_coherence_trust",
+                "receipt_blocked_domain_"
+                "conjunction_coherence_trust",
+                "receipt_owed_stamp_"
+                "conjunction_coherence_trust",
+                "receipt_migration_stamp_"
+                "conjunction_coherence_trust",
+                "receipt_current_stamp_"
+                "conjunction_coherence_trust",
+                "receipt_behind_stamp_"
+                "conjunction_coherence_trust"), (
+                _rec_dom53(
+                    ("configured_migration_"
+                     "unverified",), "earned"),
+                _rec_dom53(
+                    ("configured_behind_"
+                     "heal_owed",), "earned"),
+                _rec_dom53(_CUR53, "earned"),
+                _rec_dom53(
+                    ("configured_blocked",),
+                    "either"),
+                _rec_stamp53(
+                    ("unconfigured_named_"
+                     "owed",), "none"),
+                _rec_stamp53(
+                    ("configured_migration_"
+                     "unverified",), "none"),
+                _rec_stamp53(_CUR53, "int"),
+                _rec_stamp53(
+                    ("configured_behind_"
+                     "heal_owed",), "int"))):
+            _coh53(_tk53, _st53)
     _finalize50()
     _finalize51()
     _finalize52()
+    _finalize53()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
