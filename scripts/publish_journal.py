@@ -22112,6 +22112,343 @@ def anchor_record_seq_check(pre, post, status,
                 _mig70(), _win70(), _leg70(),
                 _bloom70(), _head70())):
             _coh70(_tk70, _st70)
+
+    def _finalize71():
+        def _coh71(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq71 = _raw("seq")
+        def _seq_ok71():
+            return _has("seq") \
+                and type(_seq71) is int \
+                and _seq71 >= 0
+        def _sha64(_v):
+            return type(_v) is str and len(_v) == 64 \
+                and all(_c in "0123456789abcdef"
+                        for _c in _v)
+        _AUTH71 = (
+            "hmac-sha256",
+            "hmac-sha256+legacy_fields_"
+            "unauthenticated",
+            "authenticated_unverified_override",
+            "unauthenticated_downgrade_override",
+            "unauthenticated_no_key")
+        def _auth_ok71(_v):
+            if type(_v) is not str:
+                return False
+            _b = _v[:-len(
+                "+state-transplant-override")] \
+                if _v.endswith(
+                    "+state-transplant-override") \
+                else _v
+            return _b in _AUTH71
+        def _alarms_ok71(_al):
+            return type(_al) is list \
+                and len(_al) <= 40 and all(
+                    type(_a) is str for _a in _al)
+        def _asa71():
+            if not _seq_ok71() or not _has(
+                    "alarms", "state_auth",
+                    "blocked", "anchor_mode"):
+                return None
+            _al = _raw("alarms")
+            _auth = _raw("state_auth")
+            _m = _raw("anchor_mode")
+            if not _alarms_ok71(_al) \
+                    or not _mode_ok(_m) \
+                    or _raw("blocked") is not None:
+                return False
+            if _auth is None:
+                return _seq71 == 0
+            if not _auth_ok71(_auth):
+                return False
+            _base = _auth.split("+")[0]
+            if _base in (
+                    "unauthenticated_no_key",
+                    "unauthenticated_downgrade_"
+                    "override") and \
+                    "unauthenticated" in _m:
+                # Override/genesis/binding
+                # segments carry no bracket, so
+                # producer alarms may lack the
+                # token (breaker genuine);
+                # require it only when the mode
+                # itself names unauthenticated.
+                return "unauthenticated" in _al
+            return True
+        def _mode71():
+            if not _seq_ok71() or not _has(
+                    "anchor_mode", "alarms"):
+                return None
+            _m = _raw("anchor_mode")
+            _al = _raw("alarms")
+            if not _mode_ok(_m) \
+                    or not _alarms_ok71(_al):
+                return False
+            _segs = _m.split("+")
+            _base = anchor_alarms(_m)
+            return bool(
+                1 <= len(_segs) <= 20
+                and all(_segs)
+                and _al[:len(_base)] == _base
+                and len(_al) <= len(_base) + 5)
+        def _bracket71():
+            if not _seq_ok71() or not _has(
+                    "anchor_mode", "state_auth",
+                    "alarms"):
+                return None
+            _m = _raw("anchor_mode")
+            _auth = _raw("state_auth")
+            _al = _raw("alarms")
+            if not _mode_ok(_m) \
+                    or not _alarms_ok71(_al) \
+                    or not (_auth is None
+                            or _auth_ok71(_auth)):
+                return False
+            _br = []
+            _rest = _m
+            while "[" in _rest:
+                _i = _rest.index("[")
+                _j = _rest.find("]", _i)
+                if _j < 0:
+                    return False
+                _br.append(_rest[_i + 1:_j])
+                _rest = _rest[_j + 1:]
+            if len(_br) > 4 or not all(
+                    _b in (
+                        "hmac-sha256",
+                        "authenticated_unverified_"
+                        "override",
+                        "unauthenticated_downgrade_"
+                        "override",
+                        "unauthenticated_no_key",
+                        "None") for _b in _br):
+                return False
+            if _seq71 == 0 and _auth is None:
+                return not any(
+                    _b != "None" for _b in _br)
+            if _seq71 > 0 and _auth is None:
+                return False
+            if "unauthenticated_no_key" in _br:
+                return "unauthenticated" in _al
+            return True
+        def _extras71():
+            if not _seq_ok71() or not _has(
+                    "anchor_mode", "alarms",
+                    "append_witness"):
+                return None
+            _m = _raw("anchor_mode")
+            _al = _raw("alarms")
+            _wit = _raw("append_witness")
+            if not _mode_ok(_m) \
+                    or not _alarms_ok71(_al) \
+                    or type(_wit) is not str \
+                    or _wit not in _APPEND_VALUES:
+                return False
+            _base = anchor_alarms(_m)
+            if _al[:len(_base)] != _base:
+                return False
+            _ex = _al[len(_base):]
+            _epoch = (
+                "unauthenticated_anchor_fork_"
+                "named",
+                "pre_rotation_predecessor_"
+                "verified")
+            _append = (
+                "append_witness_unconfigured_"
+                "after_seen",
+                "append_witness_migration_"
+                "unverified",
+                "append_witness_behind_heal_"
+                "owed",
+                "append_witness_unauthenticated")
+            return bool(
+                len(_ex) <= 5
+                and sum(1 for _a in _ex
+                        if _a in _epoch) <= 4
+                and sum(1 for _a in _ex
+                        if _a in _append) <= 1
+                and all(_a in _epoch + _append
+                        for _a in _ex))
+        def _gen71():
+            if not _seq_ok71() or not _has(
+                    "state_auth",
+                    "status_generation_auth",
+                    "status_generation_window",
+                    "blocked"):
+                return None
+            _auth = _raw("state_auth")
+            _ga = _raw("status_generation_auth")
+            _gw = _raw(
+                "status_generation_window")
+            if _raw("blocked") is not None \
+                    or not (_auth is None
+                            or _auth_ok71(_auth)) \
+                    or type(_ga) is not str \
+                    or type(_gw) is not str:
+                return False
+            _pairs = (
+                ("hmac-sha256",
+                 "hmac_key_holder_authenticity_"
+                 "unkeyed_recompute_forgery_named"),
+                ("unkeyed_consistency_named_not_"
+                 "authenticity",
+                 "field_binding_consistency_"
+                 "recompute_forgery_named_not_"
+                 "authenticity"))
+            if (_ga, _gw) not in _pairs:
+                return False
+            if _auth is None:
+                return _seq71 == 0
+            return _seq71 > 0 or _auth_ok71(_auth)
+        def _seen71():
+            if not _seq_ok71() or not _has(
+                    "seen_txids",
+                    "seen_name_hashes"):
+                return None
+            _tx = _raw("seen_txids")
+            _nh = _raw("seen_name_hashes")
+            if type(_tx) is not list \
+                    or type(_nh) is not list \
+                    or len(_tx) != len(_nh) \
+                    or not all(_sha64(_x)
+                               for _x in _tx) \
+                    or len(set(_tx)) != len(_tx):
+                return False
+            _seen_non_none = False
+            for _v in _nh:
+                if _v is None:
+                    if _seen_non_none:
+                        return False
+                    continue
+                _seen_non_none = True
+                if type(_v) is not list \
+                        or not all(_sha64(_x)
+                                   for _x in _v) \
+                        or len(set(_v)) != len(_v):
+                    return False
+            return True
+        def _segs71():
+            if not _seq_ok71() or not _has(
+                    "pruned_segments",
+                    "seen_txids"):
+                return None
+            _segs = _raw("pruned_segments")
+            _tx = _raw("seen_txids")
+            if type(_segs) is not list \
+                    or len(_segs) > 64 \
+                    or type(_tx) is not list:
+                return False
+            _prev = 0
+            for _s in _segs:
+                if type(_s) is not dict:
+                    return False
+                _up = _s.get("upto_seq")
+                _n = _s.get("count")
+                if type(_up) is not int \
+                        or type(_n) is not int \
+                        or not _prev < _up <= _seq71 \
+                        or _n != _up - _prev:
+                    return False
+                for _k in ("heads", "entries"):
+                    _v = _s.get(_k)
+                    if _v is not None and not (
+                            type(_v) is list
+                            and len(_v) == _n):
+                        return False
+                _prev = _up
+            # Legacy loads keep seen ahead of
+            # seq (offset never heals), so no
+            # upto+seen<=seq bound (breaker
+            # genuine); segment geometry only.
+            return True
+        def _win71():
+            if not _seq_ok71() or not _has(
+                    "identical_copy_window",
+                    "post_final_window",
+                    "coordinated_snapshot_replay",
+                    "append_witness", "blocked"):
+                return None
+            _wit = _raw("append_witness")
+            _coord = _raw(
+                "coordinated_snapshot_replay")
+            if type(_wit) is not str \
+                    or _wit not in _APPEND_VALUES \
+                    or type(_coord) is not str \
+                    or _raw("blocked") is not None:
+                return False
+            _iw = _raw("identical_copy_window")
+            _pw = _raw("post_final_window")
+            if type(_iw) is not str \
+                    or type(_pw) is not str \
+                    or _iw != (
+                        "same_inode_same_tick_"
+                        "identical_content_named_"
+                        "not_closed") \
+                    or _pw != (
+                        "swap_after_final_recheck_"
+                        "named_caller_window_not_"
+                        "closed"):
+                return False
+            if _wit == "configured_blocked":
+                return False
+            if _wit == "configured_current_keyed":
+                _want = (
+                    "append_witness_configured_"
+                    "current_keyed_snapshot_"
+                    "replay_refused")
+            elif _wit == (
+                    "configured_current_"
+                    "unauthenticated_named"):
+                _want = (
+                    "append_witness_configured_"
+                    "unauthenticated_named_not_"
+                    "proof")
+            else:
+                _want = (
+                    "named_not_closed_external_"
+                    "append_only_witness_owed")
+            return _coord == _want
+        for _tk71, _st71 in zip((
+                "alarms_state_auth_blocked_"
+                "conjunction_coherence_trust",
+                "anchor_mode_segments_alarms_"
+                "conjunction_coherence_trust",
+                "anchor_mode_brackets_state_auth_"
+                "conjunction_coherence_trust",
+                "alarms_extras_count_"
+                "conjunction_coherence_trust",
+                "state_auth_generation_seq_"
+                "conjunction_coherence_trust",
+                "seen_distinct_name_hash_"
+                "conjunction_coherence_trust",
+                "pruned_segments_seen_seq_"
+                "conjunction_coherence_trust",
+                "windows_coordinated_blocked_"
+                "conjunction_coherence_trust"), (
+                _asa71(), _mode71(),
+                _bracket71(), _extras71(),
+                _gen71(), _seen71(), _segs71(),
+                _win71())):
+            _coh71(_tk71, _st71)
     _finalize62()
     _finalize63()
     _finalize64()
@@ -22121,6 +22458,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize68()
     _finalize69()
     _finalize70()
+    _finalize71()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
