@@ -189,6 +189,9 @@ def _geometry(monkeypatch, fstype, parents, magic,
         lambda par: serials[0]
         if par == parents.get("pub") else serials[1])
     monkeypatch.setenv(
+        "GS_PUBLISH_JOURNAL_PLACEMENT_SERIAL_"
+        "UNAVAILABLE_ATTESTED", "1")
+    monkeypatch.setenv(
         "GS_PUBLISH_JOURNAL_PLACEMENT_DOMAIN_PUBLISH",
         labels[0])
     monkeypatch.setenv(

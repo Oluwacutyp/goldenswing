@@ -123,6 +123,9 @@ def _geometry(monkeypatch, parents, magic,
         journal, "_disk_serial_hash",
         lambda parents: None)
     monkeypatch.setenv(
+        "GS_PUBLISH_JOURNAL_PLACEMENT_SERIAL_"
+        "UNAVAILABLE_ATTESTED", "1")
+    monkeypatch.setenv(
         "GS_PUBLISH_JOURNAL_PLACEMENT_DOMAIN_PUBLISH",
         labels[0])
     monkeypatch.setenv(

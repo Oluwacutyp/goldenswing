@@ -321,7 +321,28 @@ disk serial/WWN hash prefix when sysfs exposes it
 (fake sysfs still named, attestation not proof).
 Reader identity is one fd statx (AT_EMPTY_PATH)
 instead of stat+statx splice. Pre-/7 pruned keys
-remain underivable, surfaced in status.
+remain underivable, surfaced in status. Witness8:
+both-sides serial unavailable no longer earns by
+default (disclosure named); explicit
+GS_PUBLISH_JOURNAL_PLACEMENT_SERIAL_UNAVAILABLE_
+ATTESTED=1 earns attested-only placement whose
+strength is surfaced in status/generation and
+consumed by require_ancestor_bound (fit still
+refuses attested-only); junk env disclosure.
+Pre-epoch HMAC anchor after rotation refuses
+publish/status (offline fork/restored anchor;
+allow_rollback override named migration-
+unverified), and same-epoch chain counts below
+the chain base are incomparable-refused instead
+of silently unioned. Legacy-base/pre-/7 markers
+alarm in mode and block require_external/
+require_ancestor earning until rotation archives
+them. Coordinated state+anchor snapshot token
+replay and identical-copy/same-tick/post-final
+windows remain named in status, not closed --
+external append-only witness owed. Splice-
+fallback reader identity strength is named
+stat_splice_fallback, never dressed btime.
 Reader final
 recheck pins directory identity (create/unlink/
 rename inside the pinned dir during validation
@@ -1472,7 +1493,8 @@ def witness_home_repair_token(
         derived_key, dir_id, old_loc_hash,
         new_loc_hash, seq, head, repair_head=None,
         repair_count=0, repair_epoch=0,
-        repair_epoch_anchor=None):
+        repair_epoch_anchor=None,
+        markers=(False, False)):
     if derived_key is None:
         return None
     msg = b"\x00".join((
@@ -1485,7 +1507,10 @@ def witness_home_repair_token(
         str(repair_head or "").encode(),
         str(repair_count or 0).encode(),
         str(repair_epoch or 0).encode(),
-        str(repair_epoch_anchor or "").encode()))
+        str(repair_epoch_anchor or "").encode(),
+        str(bool(markers and markers[0])).encode(),
+        str(bool(markers and len(markers) > 1
+                 and markers[1])).encode()))
     return hmac.new(derived_key, msg,
                     hashlib.sha256).hexdigest()
 
@@ -1772,7 +1797,12 @@ def _check_anchor(directory, state, anchors,
                 state.get("repair_head"),
                 state.get("repair_count") or 0,
                 int(state.get("repair_epoch") or 0),
-                state.get("repair_epoch_anchor"))
+                state.get("repair_epoch_anchor"),
+                markers=(
+                    bool(state.get(
+                        "repair_legacy_base_seen")),
+                    bool(state.get(
+                        "pre7_pruned_keys_seen"))))
             _home_token_ok = _want is not None and \
                 hmac.compare_digest(
                     _repair_env, _want)
@@ -1895,6 +1925,16 @@ def _check_anchor(directory, state, anchors,
         modes.append(
             "configured_sibling_parent_restore_"
             "unprotected")
+    _marker_docs = [state or {}] + [
+        a for _w, a in anchors if a is not None]
+    if any(d.get("repair_legacy_base_seen")
+           for d in _marker_docs):
+        modes.append(
+            "repair_legacy_base_unverified_named")
+    if any(d.get("pre7_pruned_keys_seen")
+           for d in _marker_docs):
+        modes.append(
+            "pre7_pruned_keys_underivable_named")
     if state is not None and any(
             type(seg) is dict
             and type(seg.get("entries")) is not list
@@ -3084,6 +3124,25 @@ def _ensure_state(directory, derived_key, dir_fd,
                     "fork: anchor/state heads are not "
                     "ancestor-related at comparable "
                     "count; refusing")
+            if _anc is None and not (
+                    _a_count == _s_count
+                    and a.get("repair_head")
+                    == state.get("repair_head")):
+                # Count below the other side's chain
+                # base: lagging anchor vs lower-count
+                # fork is undecidable locally; unioning
+                # silently would launder either.
+                if allow_rollback or _for_rotation:
+                    state["_chain_incomparable_"
+                          "override"] = True
+                else:
+                    raise PublishRefused(
+                        "publish journal repair chain "
+                        "incomparable below chain base "
+                        f"(anchor count {_a_count}, "
+                        f"state count {_s_count}); "
+                        "refusing -- allow_rollback/"
+                        "rotation recovery owed")
         if (int(a.get("repair_count") or 0)
                 == int(state.get("repair_count")
                        or 0) > 0
@@ -3118,9 +3177,32 @@ def _ensure_state(directory, derived_key, dir_fd,
                         "repair_chain_base_count")
                         or 0)
         if _a_epoch < _s_epoch:
-            # Pre-rotation anchor: its keys/hashes
-            # were archived into the epoch anchor;
-            # unioning them would re-poison capacity.
+            # Pre-rotation anchor: rotation rewrites
+            # every anchor, so an HMAC pre-epoch
+            # anchor appearing later is a restored/
+            # offline fork copy, not lag. Refuse;
+            # unauthenticated behind stays named.
+            if a.get("anchor_auth") == \
+                    "hmac-sha256" and \
+                    _predecessor_matches(state, a):
+                # Partial rotation write: verified
+                # archived predecessor, heal named.
+                state["_pre_rotation_predecessor"] \
+                    = True
+            elif a.get("anchor_auth") == \
+                    "hmac-sha256":
+                if not allow_rollback:
+                    raise PublishRefused(
+                        "publish journal repair epoch "
+                        "anchor pre-rotation: HMAC "
+                        f"anchor epoch {_a_epoch} "
+                        f"behind state epoch "
+                        f"{_s_epoch} (restored/offline "
+                        "fork anchor); refusing -- "
+                        "operator may pass "
+                        "allow_rollback=True")
+                state["_epoch_anchor_pre_rotation"] \
+                    = True
             continue
         if a.get("anchor_auth") != "hmac-sha256":
             # Forged/unauthenticated anchor must not
@@ -3187,6 +3269,20 @@ def _ensure_state(directory, derived_key, dir_fd,
     if state.get("_epoch_anchor_behind_unverified"):
         mode += "+repair_epoch_anchor_behind" \
             "_unverified_named"
+    if state.get("_pre_rotation_predecessor"):
+        mode += "+pre_rotation_predecessor_verified"
+    if state.get("_chain_incomparable_override"):
+        mode += "+repair_chain_incomparable" \
+            "_override_migration_unverified"
+        state["witness_migration_at_seq"] = max(
+            state.get("witness_migration_at_seq")
+            or 0, state.get("seq", 0))
+    if state.get("_epoch_anchor_pre_rotation"):
+        mode += "+repair_epoch_anchor_pre_rotation" \
+            "_override_migration_unverified"
+        state["witness_migration_at_seq"] = max(
+            state.get("witness_migration_at_seq")
+            or 0, state.get("seq", 0))
     state["anchor_mode"] = mode
     if "state-transplant-override" in \
             state.get("state_auth", ""):
@@ -3210,7 +3306,8 @@ def bloom_probable_repair_token(
         derived_key, dir_id, digest, journal_seq,
         state_seq, state_head, repair_head=None,
         repair_count=0, repair_epoch=0,
-        repair_epoch_anchor=None):
+        repair_epoch_anchor=None,
+        markers=(False, False)):
     """Operator repair token: HMAC under journal key
     over dir/txid/journal-seq/state-seq/head. Bare
     txid hash never repairs; token for another
@@ -3227,7 +3324,10 @@ def bloom_probable_repair_token(
         str(repair_head or "").encode(),
         str(repair_count or 0).encode(),
         str(repair_epoch or 0).encode(),
-        str(repair_epoch_anchor or "").encode()))
+        str(repair_epoch_anchor or "").encode(),
+        str(bool(markers and markers[0])).encode(),
+        str(bool(markers and len(markers) > 1
+                 and markers[1])).encode()))
     return hmac.new(derived_key, msg,
                     hashlib.sha256).hexdigest()
 
@@ -3254,7 +3354,10 @@ def _bloom_probable_repair_ok(digest, derived_key,
         state.get("repair_head"),
         state.get("repair_count") or 0,
         int(state.get("repair_epoch") or 0),
-        state.get("repair_epoch_anchor"))
+        state.get("repair_epoch_anchor"),
+        markers=(
+            bool(state.get("repair_legacy_base_seen")),
+            bool(state.get("pre7_pruned_keys_seen"))))
     return want is not None and \
         hmac.compare_digest(env, want)
 
@@ -4155,6 +4258,9 @@ _ALARM_TOKENS = (
     "segment_replay_proof_missing",
     "bloom_probable_repair_operator",
     "bloom_probable_repair_already_receipted",
+    "repair_legacy_base_unverified",
+    "pre7_pruned_keys_underivable",
+    "repair_epoch_anchor_pre_rotation",
 )
 
 
@@ -4504,6 +4610,30 @@ def _disk_serial_hash(parents):
         return None
 
 
+def _disk_serial_hashes(parents):
+    """Per-parent serial hash set (partial coverage
+    kept: known serials still overlap-check even
+    when a sibling parent exposes none)."""
+    out = set()
+    for mm in sorted(parents or []):
+        try:
+            real = (Path("/sys/dev/block") / mm).resolve()
+        except (OSError, ValueError):
+            continue
+        for cand in (real / "device" / "serial",
+                     real / "device" / "wwn",
+                     real / "wwid"):
+            try:
+                v = cand.read_text(
+                    encoding="ascii").strip()
+            except OSError:
+                continue
+            if v:
+                out.add(_sha(v.encode()))
+                break
+    return out
+
+
 def _source_block_parents(mount):
     """Parents via mount source device (btrfs/zfs
     anonymous st_dev): source /dev/... rdev ->
@@ -4601,15 +4731,27 @@ def _placement_geometry(directory, cand):
         _block_parent_ids(cm[4])
     _pub_serial = _disk_serial_hash(_pub_parents)
     _cand_serial = _disk_serial_hash(_cand_parents)
+    _pub_serial_set = _disk_serial_hashes(_pub_parents)
+    _cand_serial_set = _disk_serial_hashes(
+        _cand_parents)
+    if _pub_serial_set & _cand_serial_set:
+        return False, _sha(b"serial-overlap"), \
+            "same_disk_serial_partial_coverage_named_disclosure"
     _pub_magic = _statfs_magic(pub)
     _cand_magic = _statfs_magic(probe)
+    _serial_env = os.environ.get(
+        "GS_PUBLISH_JOURNAL_PLACEMENT_SERIAL_"
+        "UNAVAILABLE_ATTESTED")
+    if _serial_env not in (None, "0", "1"):
+        return False, _sha(b"serial-env-junk"), \
+            "serial_unavailable_attested_env_junk_named_disclosure"
     loc = _sha(json.dumps(
         [str(real), dev, cm[0], cm[1], cm[3], cm[4],
          cm[5], _att_pub, _att_cand,
          sorted(_pub_parents or []),
          sorted(_cand_parents or []),
          _pub_magic, _cand_magic,
-         _pub_serial, _cand_serial],
+         _pub_serial, _cand_serial, _serial_env],
         separators=(",", ":")).encode())
     if common != os.sep:
         return False, loc, "not_root_separated"
@@ -4693,8 +4835,18 @@ def _placement_geometry(directory, cand):
                 _peer[:12] in _att.casefold():
             return False, loc, \
                 "attestation_label_contains_peer_serial_named_not_proof"
+    if _pub_serial is None and _cand_serial is None:
+        # Both-sides serial unavailable: labels alone
+        # cannot distinguish same-disk partitions
+        # beyond parent disjointness; attested-only
+        # earning is explicit opt-in, never default.
+        if _serial_env != "1":
+            return False, loc, \
+                "serial_unavailable_both_sides_named_disclosure"
+        return True, loc, \
+            "different_mount_source_serial_unavailable_attested_only_not_restore_domain_proof"
     return True, loc, \
-        "different_mount_source_attested_domain_not_restore_domain_proof"
+        "different_mount_source_serial_bound_attested_domain_not_restore_domain_proof"
 
 
 def _valid_repair_epoch(doc):
@@ -4772,10 +4924,36 @@ def _repair_keys_hash(state):
         separators=(",", ":")).encode())
 
 
+def _epoch_anchor_digest(doc):
+    """Epoch anchor over predecessor fields only (no
+    token hash): a lagging pre-rotation anchor can
+    be verified as the archived predecessor vs an
+    offline fork from its own fields."""
+    return _sha(json.dumps(
+        [doc.get("repair_epoch_anchor"),
+         int(doc.get("repair_epoch") or 0),
+         _repair_keys_hash(doc),
+         doc.get("repair_head"),
+         int(doc.get("repair_count") or 0),
+         bool(doc.get("repair_legacy_base_seen")),
+         bool(doc.get("pre7_pruned_keys_seen")),
+         int(doc.get("seq") or 0),
+         doc.get("head")],
+        separators=(",", ":")).encode())
+
+
+def _predecessor_matches(state, anchor):
+    return int(anchor.get("repair_epoch") or 0) == \
+        int(state.get("repair_epoch") or 0) - 1 and \
+        state.get("repair_epoch_anchor") is not None \
+        and _epoch_anchor_digest(anchor) == \
+        state.get("repair_epoch_anchor")
+
+
 def repair_epoch_rotate_token(
         derived_key, dir_id, epoch, repair_head,
         repair_count, keys_hash, seq=0, head=None,
-        epoch_anchor=None):
+        epoch_anchor=None, markers=(False, False)):
     """Operator rotation token: HMAC over dir/epoch/
     head/count/keys-hash. Bare env 1 never rotates;
     no key never rotates (unauthenticated rollover
@@ -4791,7 +4969,10 @@ def repair_epoch_rotate_token(
         str(keys_hash or "").encode(),
         str(seq or 0).encode(),
         str(head or "").encode(),
-        str(epoch_anchor or "").encode()))
+        str(epoch_anchor or "").encode(),
+        str(bool(markers and markers[0])).encode(),
+        str(bool(markers and len(markers) > 1
+                 and markers[1])).encode()))
     return hmac.new(derived_key, msg,
                     hashlib.sha256).hexdigest()
 
@@ -4954,6 +5135,15 @@ def _append_repair_receipt(state, receipt):
 def _ancestor_placement(directory, scope,
                         anchor_path=None, state=None,
                         anchors=None):
+    return _ancestor_placement_detail(
+        directory, scope, anchor_path, state,
+        anchors)[0]
+
+
+def _ancestor_placement_detail(directory, scope,
+                               anchor_path=None,
+                               state=None,
+                               anchors=None):
     """earned_separate_mount_domain |
     disclosure_only_same_tree | none_weak_scope |
     unverified. Earned only for clean scope whose
@@ -4973,10 +5163,13 @@ def _ancestor_placement(directory, scope,
                      "operator_configured_external_"
                      "post_migration"):
         if scope == "unverified_genesis_or_migration":
-            return "unverified"
-        return "none_weak_scope"
+            return "unverified", \
+                "none_or_disclosure_only"
+        return "none_weak_scope", \
+            "none_or_disclosure_only"
     if directory is None or state is None:
-        return "disclosure_only_same_tree"
+        return "disclosure_only_same_tree", \
+            "none_or_disclosure_only"
     candidates = []
     try:
         ext, src = _resolve_external_anchor(
@@ -5035,13 +5228,22 @@ def _ancestor_placement(directory, scope,
                 and _stamp_loc == loc and not (
                     type(_weakened) is int
                     and _weakened >= _stamp_seq):
-            return "earned_separate_mount_domain"
-    return "disclosure_only_same_tree"
+            _strength = (
+                "serial_unavailable_attested_only_"
+                "not_restore_domain_proof"
+                if "serial_unavailable_attested_only"
+                in _domain else
+                "operator_attested_labels_not_"
+                "restore_domain_proof")
+            return "earned_separate_mount_domain", \
+                _strength
+    return "disclosure_only_same_tree", \
+        "none_or_disclosure_only"
 
 
 def _status_doc(mode, alarms, blocked, st,
                 seq_default=None, scope=None,
-                placement=None):
+                placement=None, attestation=None):
     seen = (st or {}).get("seen", [])
     doc = {"anchor_mode": mode, "alarms": alarms,
            "blocked": blocked,
@@ -5065,11 +5267,17 @@ def _status_doc(mode, alarms, blocked, st,
            "restore_ancestor_placement":
                placement or "unverified",
            "ancestor_placement_attestation": (
-               "operator_attested_labels_"
-               "not_restore_domain_proof"
-               if placement ==
+               attestation if attestation in (
+                   "operator_attested_labels_"
+                   "not_restore_domain_proof",
+                   "serial_unavailable_attested_"
+                   "only_not_restore_domain_proof")
+               and placement ==
                "earned_separate_mount_domain"
                else "none_or_disclosure_only"),
+           "coordinated_snapshot_replay": (
+               "named_not_closed_external_"
+               "append_only_witness_owed"),
            "ancestor_placement_at_seq": (
                (st or {}).get(
                    "ancestor_placement_at_seq")
@@ -5162,6 +5370,7 @@ def _status_doc(mode, alarms, blocked, st,
             "repair_keys_hash",
             "repair_capacity_remaining",
             "pre7_pruned_tombstone_keys",
+            "coordinated_snapshot_replay",
             "pruned_bloom_fp_estimate")},
         sort_keys=True, separators=(",", ":"),
         allow_nan=False).encode("utf-8"))
@@ -5239,6 +5448,7 @@ def anchor_status(directory, key=None,
     # Epoch/chain status must match publish: readers
     # never earn on a state publish would refuse.
     _epoch_blocked = None
+    _extra_alarms = []
     if st is not None:
         _s_epoch = int(st.get("repair_epoch") or 0)
         for _w, _a in anchors:
@@ -5254,6 +5464,35 @@ def anchor_status(directory, key=None,
                     f"epoch {_a_epoch} ahead of "
                     f"state epoch {_s_epoch}; "
                     "recovery/rotation owed")
+                break
+            if _a.get("anchor_auth") != \
+                    "hmac-sha256" and (
+                    _a_epoch != _s_epoch or (
+                        int(_a.get("repair_count")
+                            or 0) == int(
+                            st.get("repair_count")
+                            or 0) and _a.get(
+                            "repair_head") != st.get(
+                            "repair_head"))):
+                _extra_alarms.append(
+                    "unauthenticated_anchor_fork_named")
+            if _a_epoch < _s_epoch and \
+                    _a.get("anchor_auth") == \
+                    "hmac-sha256" and \
+                    _predecessor_matches(st, _a):
+                _extra_alarms.append(
+                    "pre_rotation_predecessor_verified")
+                continue
+            if _a_epoch < _s_epoch and \
+                    _a.get("anchor_auth") == \
+                    "hmac-sha256":
+                _epoch_blocked = (
+                    "publish journal repair epoch "
+                    "anchor pre-rotation in status: "
+                    f"HMAC anchor epoch {_a_epoch} "
+                    f"behind state epoch {_s_epoch} "
+                    "(restored/offline fork anchor); "
+                    "refusing")
                 break
             if _a.get("anchor_auth") == \
                     "hmac-sha256" and \
@@ -5295,6 +5534,16 @@ def anchor_status(directory, key=None,
                         "chain fork in status; "
                         "refusing")
                     break
+                if _anc is None and not (
+                        _a_count == _s_count
+                        and _a.get("repair_head")
+                        == st.get("repair_head")):
+                    _epoch_blocked = (
+                        "publish journal repair "
+                        "chain incomparable below "
+                        "chain base in status; "
+                        "refusing")
+                    break
                 # Union-adjusted capacity/keys-hash:
                 # status must not promise room the
                 # anchor union would brick.
@@ -5312,15 +5561,23 @@ def anchor_status(directory, key=None,
                         or [])
                 st["bloom_repair_tombstones"] = \
                     sorted(_tomb)
+                # Anchor-only markers block readers
+                # too (partial rotation write).
+                if _a.get("repair_legacy_base_seen"):
+                    st["repair_legacy_base_seen"] = True
+                if _a.get("pre7_pruned_keys_seen"):
+                    st["pre7_pruned_keys_seen"] = True
+    _placement_detail = _ancestor_placement_detail(
+        directory, _restore_scope(mode),
+        anchor_path, st, anchors=anchors)
     if _epoch_blocked is not None:
         return _status_doc(
-            mode, anchor_alarms(mode) + [
-                "repair_epoch_blocked"],
+            mode, anchor_alarms(mode) +
+            _extra_alarms + ["repair_epoch_blocked"],
             _epoch_blocked, st, seq_default=0,
             scope=_restore_scope(mode),
-            placement=_ancestor_placement(
-                directory, _restore_scope(mode),
-                anchor_path, st, anchors=anchors))
+            placement=_placement_detail[0],
+            attestation=_placement_detail[1])
     _scope = _restore_scope(mode)
     if _scope in ("operator_configured_external",
                   "operator_configured_external_"
@@ -5340,11 +5597,11 @@ def anchor_status(directory, key=None,
             _scope = ("configured_sibling_parent_"
                       "restore_unprotected")
     return _status_doc(
-        mode, anchor_alarms(mode), None, st,
+        mode, anchor_alarms(mode) + _extra_alarms,
+        None, st,
         seq_default=0, scope=_scope,
-        placement=_ancestor_placement(
-            directory, _scope, anchor_path, st,
-            anchors=anchors))
+        placement=_placement_detail[0],
+        attestation=_placement_detail[1])
 
 
 def anchor_status_at(held, directory, **kw):
@@ -5801,6 +6058,8 @@ def anchor_record_seq_check(pre, post, status,
                 "ancestor_placement_attestation") in (
                 "operator_attested_labels_"
                 "not_restore_domain_proof",
+                "serial_unavailable_attested_"
+                "only_not_restore_domain_proof",
                 "none_or_disclosure_only")
             else "none_or_disclosure_only"),
         "restore_ancestor_placement": (
@@ -5828,6 +6087,23 @@ def anchor_record_seq_check(pre, post, status,
                     status.get(
                         "witness_migration_at_seq"))
                 is int else None),
+            "repair_chain": (
+                status.get("repair_chain")
+                if type(status) is dict and
+                status.get("repair_chain") in (
+                    "legacy_base_unverified_named",
+                    "recomputed_current_epoch",
+                    "genesis_or_epoch_base")
+                else None),
+            "pre7_pruned_tombstone_keys": (
+                status.get(
+                    "pre7_pruned_tombstone_keys")
+                if type(status) is dict and
+                status.get(
+                    "pre7_pruned_tombstone_keys") in (
+                    "underivable_named",
+                    "none_or_searchable")
+                else None),
             "current_alarms": list(
                 (status or {}).get("alarms") or [])
             if type(status) is dict else []}
@@ -5898,6 +6174,45 @@ def anchor_record_seq_check(pre, post, status,
     else:
         _require_anc = require_ancestor_bound
     info["require_ancestor_bound"] = _require_anc
+    if _require_ext or _require_anc:
+        # Markers consumed under either require flag
+        # however resolved (param or env); missing/
+        # junk marker fields fail closed, and records
+        # at/before a migration/rotation stamp never
+        # earn retroactively under require flags.
+        if info["repair_chain"] is None or \
+                info["pre7_pruned_tombstone_keys"] \
+                is None:
+            return alarms, (
+                "anchor repair marker fields missing/"
+                "junk under require_external/ancestor "
+                "(fail-closed; current status owed); "
+                "refusing"), info
+        if info["repair_chain"] == \
+                "legacy_base_unverified_named" or \
+                info["pre7_pruned_tombstone_keys"] == \
+                "underivable_named":
+            return alarms, (
+                "anchor repair legacy-base/pre-/7 "
+                "pruned keys unverified under "
+                "require_external/ancestor (markers "
+                "consumed, not just surfaced; epoch "
+                "rotation archiving them owed); "
+                "refusing"), info
+        _mig_seq = info["witness_migration_at_seq"]
+        _peek_seq = post.get("publish_seq") \
+            if type(post) is dict else None
+        if _mig_seq is not None and (
+                type(_peek_seq) is not int
+                or _peek_seq <= _mig_seq):
+            return alarms, (
+                "anchor record at/before migration/"
+                "rotation stamp "
+                f"publish_seq={_peek_seq} stamp="
+                f"{_mig_seq} under require_external/"
+                "ancestor (rotation archives markers, "
+                "never verifies pre-rotation history "
+                "retroactively); refusing"), info
     if _require_anc:
         if info["restore_ancestor_placement"] != \
                 "earned_separate_mount_domain":
@@ -5910,8 +6225,28 @@ def anchor_record_seq_check(pre, post, status,
                 "it; root-separated or different-"
                 "device clean anchor owed); "
                 "refusing"), info
-        if info.get(
-                "ancestor_placement_attestation") != (
+        _att = info.get(
+            "ancestor_placement_attestation")
+        _serial_env = os.environ.get(
+            "GS_PUBLISH_JOURNAL_PLACEMENT_SERIAL_"
+            "UNAVAILABLE_ATTESTED")
+        if _serial_env not in (None, "0", "1"):
+            return alarms, (
+                "GS_PUBLISH_JOURNAL_PLACEMENT_"
+                "SERIAL_UNAVAILABLE_ATTESTED junk "
+                "(0/1 only); refusing "
+                "fail-closed"), info
+        if _att == ("serial_unavailable_attested_"
+                    "only_not_restore_domain_proof"):
+            if _serial_env != "1":
+                return alarms, (
+                    "anchor ancestor placement "
+                    "serial-unavailable attested-only "
+                    "under require_ancestor_bound "
+                    "(explicit operator opt-in owed; "
+                    "attestation is not restore-"
+                    "domain proof); refusing"), info
+        elif _att != (
                 "operator_attested_labels_not_"
                 "restore_domain_proof"):
             return alarms, (
@@ -6562,7 +6897,7 @@ def _statx_btime_ns(dir_fd, name):
         buf = _Statx()
         # AT_SYMLINK_NOFOLLOW=0x100, STATX_BTIME=0x800
         rc = libc.statx(dir_fd, name.encode(), 0x100,
-                        0xFFF, ctypes.byref(buf))
+                        0x1FFF, ctypes.byref(buf))
         if rc != 0:
             return None
         _btime = (buf.btime.sec * 10**9
@@ -6614,9 +6949,12 @@ def _statx_fd_identity(fd):
         libc = ctypes.CDLL(None, use_errno=True)
         buf = _Statx()
         # AT_EMPTY_PATH=0x1000, mask all basic+btime
-        rc = libc.statx(fd, b"", 0x1000, 0xFFF,
+        rc = libc.statx(fd, b"", 0x1000, 0x1FFF,
                         ctypes.byref(buf))
         if rc != 0 or buf.mask & 0x7FF != 0x7FF:
+            # mnt_id bit 0x1000 requested; absent bit
+            # leaves mnt_id 0 in tuple (named weaker
+            # by zero, never fabricated).
             # Partial mask: zero fields could collide
             # across swaps; named fallback instead.
             return None
@@ -6968,6 +7306,7 @@ def reader_status_recheck(held, status, directory):
             "repair_keys_hash",
             "repair_capacity_remaining",
             "pre7_pruned_tombstone_keys",
+            "coordinated_snapshot_replay",
             "pruned_bloom_fp_estimate",
             "status_generation")
     if any(again.get(k) != status.get(k)
@@ -7047,7 +7386,18 @@ def reader_verify_unchanged(held, pairs):
 
 
 def reader_identity_strength(held):
-    """btime | no_btime from final held alarms."""
+    """btime | no_btime | stat_splice_fallback.
+    Splice fallback (stat+statx two calls) is weaker
+    than one fd statx and never dressed btime even
+    when a btime was read in the splice."""
+    _ids = getattr(held, "_read_identities",
+                   None) or {}
+    if not _ids:
+        return "no_reads_pinned"
+    if any(type(v) is tuple and v and
+           v[0] == "stat-splice-fallback"
+           for v in _ids.values()):
+        return "stat_splice_fallback"
     if "reader_identity_btime_unavailable" in \
             (getattr(held, "alarms", []) or []):
         return "no_btime"
@@ -7810,25 +8160,32 @@ def rotate_repair_epoch(directory, key=None,
             _repair_keys_hash(state),
             int(state.get("seq") or 0),
             state.get("head"),
-            state.get("repair_epoch_anchor"))
+            state.get("repair_epoch_anchor"),
+            markers=(
+                bool(state.get(
+                    "repair_legacy_base_seen")),
+                bool(state.get(
+                    "pre7_pruned_keys_seen"))))
         if want is None or not hmac.compare_digest(
                 env, want):
             raise PublishRefused(
                 "repair epoch rotation token mismatch "
                 "(bound dir/epoch/head/count/keys); "
                 "refusing")
-        epoch_anchor = _sha(json.dumps(
-            [state.get("repair_epoch_anchor"),
-             int(state.get("repair_epoch") or 0),
-             _repair_keys_hash(state),
-             state.get("repair_head"),
-             int(state.get("repair_count") or 0),
-             bool(state.get(
-                 "repair_legacy_base_seen")),
-             bool(state.get(
-                 "pre7_pruned_keys_seen")),
-             _sha(env.encode())],
-            separators=(",", ":")).encode())
+        epoch_anchor = _epoch_anchor_digest(state)
+        if state.get("repair_legacy_base_seen") or \
+                state.get("pre7_pruned_keys_seen") or \
+                state.get(
+                    "_chain_incomparable_override") or \
+                state.get(
+                    "_epoch_anchor_pre_rotation"):
+            # Rotation archives markers; it never
+            # verifies pre-rotation history. Stamp
+            # so require-flag gates refuse records
+            # at/before rotation retroactively.
+            state["witness_migration_at_seq"] = max(
+                state.get("witness_migration_at_seq")
+                or 0, int(state.get("seq") or 0))
         state["repair_epoch"] = int(
             state.get("repair_epoch") or 0) + 1
         state["repair_epoch_anchor"] = epoch_anchor
