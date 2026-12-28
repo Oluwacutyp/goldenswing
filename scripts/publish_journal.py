@@ -17786,8 +17786,161 @@ def anchor_record_seq_check(pre, post, status,
     _finalize47()
     _finalize48()
     _finalize49()
+
+    # Witness52: coherence covered one
+    # hundred fifty-eight relations only.
+    # Candidates assessed: crafted-legacy
+    # current ck0 and repair-head txid
+    # equality stay accepted named
+    # residuals; fabricated-distinct hashes
+    # undetectable beyond the distinctness
+    # matrix; count/alarm inflation bounds
+    # already exact; name-hash None order
+    # producer-genuine under clock skew --
+    # originated finer conjunctions built
+    # instead: witness owed/after-seen/
+    # genesis/migration/behind/current/
+    # blocked domain and witness
+    # unconfigured stamp conjunctions.
+    # Name eight coherence trusts on
+    # every return. Raw producer values
+    # are inputs; fallback never
+    # manufactures coherence from
+    # junk/absent; incoherent named;
+    # evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void
+    # all eight. Display only;
+    # gates/refusal order unchanged.
+    def _finalize52():
+        def _coh52(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _wit52 = _raw("append_witness")
+        _dom52 = _raw("append_witness_domain")
+        _CUR52 = (
+            "configured_current_keyed",
+            "configured_current_keyed_"
+            "shared_writable_named",
+            "configured_current_"
+            "unauthenticated_named")
+        def _pair52():
+            if not _has(
+                    "append_witness",
+                    "append_witness_domain") \
+                    or type(_wit52) is not str \
+                    or _wit52 not in \
+                    _APPEND_VALUES \
+                    or type(_dom52) is not str:
+                return None
+            return True
+        def _earned52():
+            return bool(_dom52.startswith(
+                ("earned_", "disclosure_")))
+        def _wit_dom52(_vals, _kind):
+            if _pair52() is None:
+                return None
+            if _wit52 not in _vals:
+                return True
+            if _kind == "owed":
+                # No witness path was
+                # resolved; domain stays
+                # owed (after-seen too).
+                return _dom52 == (
+                    "unconfigured_named_owed")
+            if _kind == "earned":
+                # A configured present-state
+                # witness read its domain
+                # geometry.
+                return _earned52()
+            # Genesis/migration/blocked keep
+            # owed (no-state/junk/removal)
+            # or earned/disclosure
+            # geometry; never after-seen.
+            return bool(
+                _dom52 == (
+                    "unconfigured_named_owed")
+                or _earned52())
+        def _wit_stamp52():
+            _at = _raw(
+                "append_witness_domain_at_seq")
+            if not _has(
+                    "append_witness",
+                    "append_witness_domain_"
+                    "at_seq") \
+                    or type(_wit52) is not str \
+                    or _wit52 not in \
+                    _APPEND_VALUES \
+                    or not (_at is None or (
+                        type(_at) is int
+                        and _at >= 0)):
+                return None
+            if _wit52 not in (
+                    "unconfigured_named_owed",
+                    "unconfigured_after_seen_"
+                    "named"):
+                return True
+            # Unconfigured witness clears
+            # the domain stamp.
+            return _at is None
+        for _tk52, _st52 in zip((
+                "witness_owed_domain_"
+                "conjunction_coherence_trust",
+                "witness_after_seen_domain_"
+                "conjunction_coherence_trust",
+                "witness_genesis_domain_"
+                "conjunction_coherence_trust",
+                "witness_migration_domain_"
+                "conjunction_coherence_trust",
+                "witness_behind_domain_"
+                "conjunction_coherence_trust",
+                "witness_current_domain_"
+                "conjunction_coherence_trust",
+                "witness_blocked_domain_"
+                "conjunction_coherence_trust",
+                "witness_unconfigured_stamp_"
+                "conjunction_coherence_trust"), (
+                _wit_dom52(
+                    ("unconfigured_named_"
+                     "owed",), "owed"),
+                _wit_dom52(
+                    ("unconfigured_after_"
+                     "seen_named",), "owed"),
+                _wit_dom52(
+                    ("configured_genesis_"
+                     "unverified",), "either"),
+                _wit_dom52(
+                    ("configured_migration_"
+                     "unverified",), "either"),
+                _wit_dom52(
+                    ("configured_behind_"
+                     "heal_owed",), "earned"),
+                _wit_dom52(_CUR52, "earned"),
+                _wit_dom52(
+                    ("configured_blocked",),
+                    "either"),
+                _wit_stamp52())):
+            _coh52(_tk52, _st52)
     _finalize50()
     _finalize51()
+    _finalize52()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
