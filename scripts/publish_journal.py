@@ -13333,6 +13333,564 @@ def anchor_record_seq_check(pre, post, status,
                      or len(_seen39) > 0))
         _coh39("pruned_head_seq_boundary_"
                "coherence_trust", _pb_state)
+    # Witness40: coherence covered sixty-two
+    # relations only; checkpoint entries vs
+    # seq/legacy/migration, repair keys vs
+    # capacity, epoch anchor vs heads, head vs
+    # seen/pruned, mode segment order, segment
+    # and seen head chains, and bloom vs
+    # segment entries were per-field only.
+    # Name eight coherence trusts on every
+    # return. Raw status producer values are
+    # inputs; fallback never manufactures
+    # coherence from junk/absent; incoherent
+    # named; evil-eq never crashes. Junk
+    # knobs/blocked (incl. falsy) void all
+    # eight. Display only; gates/refusal
+    # order unchanged.
+    def _finalize40():
+        def _coh40(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        def _int(_v, _lo=0):
+            return type(_v) is int and _v >= _lo
+        def _sha(_v):
+            return type(_v) is str and bool(
+                _SHA_RE.fullmatch(_v))
+        _seq40 = _raw("seq")
+        _head40 = _raw("head")
+        _wit40 = _raw("append_witness")
+        _ck40 = _raw(
+            "append_witness_checkpoint_entries")
+        _mig40 = _raw(
+            "append_witness_migration_at_seq")
+        _leg40 = _raw("legacy_prefix_bound_entries")
+        if not _has(
+                "append_witness",
+                "append_witness_checkpoint_entries",
+                "append_witness_migration_at_seq",
+                "legacy_prefix_bound_entries",
+                "seq") \
+                or type(_wit40) is not str \
+                or _wit40 not in _APPEND_VALUES \
+                or not _int(_ck40) \
+                or not (_mig40 is None
+                        or _int(_mig40)) \
+                or not _int(_leg40) \
+                or not _int(_seq40):
+            _ck40_state = None
+        elif _wit40 == "configured_blocked":
+            _ck40_state = False
+        elif _wit40.startswith(
+                "configured_current"):
+            # Whole-log checkpoint at the last
+            # wired append covers the bound
+            # legacy prefix plus at least the
+            # genesis/migration tuple. No seq
+            # bound (breaker): an unwired gap
+            # (unconfigure, publish, same-log
+            # rewire heal) advances seq with
+            # no log entries and never
+            # re-stamps migration, so wired
+            # entries lag seq by the gap.
+            _ck40_state = bool(
+                _seq40 >= 1
+                and _ck40 >= _leg40 + 1)
+        elif _wit40 == \
+                "configured_behind_heal_owed":
+            # Retained checkpoint already
+            # covered the legacy prefix when
+            # it was written.
+            _ck40_state = bool(
+                _ck40 > 0 and _ck40 >= _leg40)
+        elif _wit40 == \
+                "configured_migration_unverified":
+            # First wiring: checkpoint owed
+            # (0) beside a bound legacy
+            # prefix; rewiring retains a
+            # checkpoint covering it.
+            _ck40_state = bool(
+                _ck40 == 0 or _ck40 >= _leg40)
+        elif _wit40 == \
+                "configured_genesis_unverified":
+            _ck40_state = bool(
+                _seq40 == 0 and _ck40 == 0
+                and _leg40 == 0)
+        elif _wit40 == \
+                "unconfigured_after_seen_named":
+            _ck40_state = bool(
+                _ck40 > 0 and _ck40 >= _leg40)
+        else:
+            _ck40_state = bool(
+                _ck40 == 0 and _leg40 == 0)
+        _coh40("checkpoint_entries_seq_coherence_"
+               "trust", _ck40_state)
+        _keys40 = _raw("repair_keys_hash")
+        _cap40 = _raw("repair_capacity_remaining")
+        # sha256 of json [[], [], []]: the
+        # producer keys hash of an empty key/
+        # hash/tombstone set.
+        _empty_keys40 = (
+            "5ae1625b488b3935122d8dd627fe575"
+            "b388a5aa360378fa4407aad08baaed1e2")
+        if not _has("repair_keys_hash",
+                    "repair_capacity_remaining",
+                    "seq", "head") \
+                or not (_keys40 is None
+                        or _sha(_keys40)) \
+                or not _int(_cap40) \
+                or not _int(_seq40) \
+                or not (_head40 is None
+                        or _sha(_head40)):
+            _kc_state = None
+        elif _head40 is None:
+            # State-absent genesis: keys owed,
+            # capacity untouched.
+            _kc_state = bool(
+                _seq40 == 0 and _keys40 is None
+                and _cap40 == _REPAIR_CAP)
+        else:
+            # Capacity is cap minus epoch-local
+            # repairs/keys/tombstones (anchor
+            # union included in both fields);
+            # full capacity exactly when the
+            # hashed key/hash/tombstone set
+            # is empty.
+            _kc_state = bool(
+                _cap40 <= _REPAIR_CAP
+                and _sha(_keys40)
+                and ((_cap40 == _REPAIR_CAP)
+                     == (_keys40
+                         == _empty_keys40)))
+        _coh40("repair_keys_capacity_coherence_"
+               "trust", _kc_state)
+        _epoch40 = _raw("repair_epoch")
+        _eanch40 = _raw("repair_epoch_anchor")
+        _rhead40 = _raw("repair_head")
+        _rdig40 = _raw("repair_chain_digest")
+        if not _has("repair_epoch",
+                    "repair_epoch_anchor",
+                    "repair_head",
+                    "repair_chain_digest",
+                    "repair_keys_hash", "head") \
+                or not _int(_epoch40) \
+                or not (_eanch40 is None
+                        or _sha(_eanch40)) \
+                or not (_rhead40 is None
+                        or _sha(_rhead40)) \
+                or not (_rdig40 is None
+                        or _sha(_rdig40)) \
+                or not (_keys40 is None
+                        or _sha(_keys40)) \
+                or not (_head40 is None
+                        or _sha(_head40)):
+            _ea_state = None
+        elif _epoch40 == 0:
+            _ea_state = _eanch40 is None
+        else:
+            # Epoch anchor is a digest over
+            # predecessor head/keys/count/seq;
+            # it is never itself the journal
+            # head, repair head, chain digest
+            # or keys hash it binds.
+            _ea_state = bool(
+                _sha(_eanch40)
+                and _eanch40 not in (
+                    _head40, _rhead40, _rdig40,
+                    _keys40))
+        _coh40("repair_epoch_anchor_distinct_"
+               "coherence_trust", _ea_state)
+        _seen40 = _raw("seen_txids")
+        _segs40 = _raw("pruned_segments")
+        _segs40_list = type(_segs40) is list
+        _seg_shape40 = _segs40_list and all(
+            type(_s) is dict
+            and _int(_s.get("upto_seq"), 1)
+            and _int(_s.get("count"), 1)
+            and (_s.get("head") is None
+                 or _sha(_s.get("head")))
+            for _s in _segs40)
+        if not _has("seq", "head", "seen_txids",
+                    "pruned_segments") \
+                or not _int(_seq40) \
+                or not (_head40 is None
+                        or _sha(_head40)) \
+                or type(_seen40) is not list \
+                or not all(_sha(_x)
+                           for _x in _seen40) \
+                or not _segs40_list:
+            _hd40_state = None
+        elif not _seg_shape40:
+            _hd40_state = False
+        elif _head40 is None:
+            _hd40_state = bool(
+                _seq40 == 0 and not _seen40
+                and not _segs40)
+        else:
+            # Journal head is a chain hash,
+            # never a seen/pruned txid; it
+            # equals a segment head only at
+            # the last pruned boundary.
+            _entry_tx40 = []
+            _seg_heads40 = []
+            _entries_bad40 = False
+            for _s in _segs40:
+                _e40 = _s.get("entries")
+                if _e40 is not None:
+                    if type(_e40) is list and all(
+                            type(_x) is dict
+                            and _sha(_x.get(
+                                "txid_sha256"))
+                            for _x in _e40):
+                        _entry_tx40 += [
+                            _x["txid_sha256"]
+                            for _x in _e40]
+                    else:
+                        _entries_bad40 = True
+                _h40 = _s.get("heads")
+                if _h40 is not None:
+                    if type(_h40) is list and all(
+                            _sha(_x) for _x in _h40):
+                        _seg_heads40.append(_h40)
+                    else:
+                        _entries_bad40 = True
+                else:
+                    _seg_heads40.append(None)
+            _last_heads40 = _seg_heads40[-1] \
+                if _seg_heads40 else None
+            _boundary40 = bool(
+                _segs40
+                and _seq40
+                == _segs40[-1]["upto_seq"]
+                and (_head40
+                     == _segs40[-1].get("head")
+                     or (_segs40[-1].get("head")
+                         is None
+                         and _last_heads40
+                         and _last_heads40[-1]
+                         == _head40)))
+            _hd40_state = bool(
+                not _entries_bad40
+                and _head40 not in _seen40
+                and _head40 not in _entry_tx40
+                and all(
+                    _s.get("head") != _head40
+                    or (_boundary40
+                        and _s is _segs40[-1])
+                    for _s in _segs40)
+                and all(
+                    _head40 not in (_h40 or [])
+                    or (_boundary40
+                        and _h40 is _seg_heads40[-1]
+                        and _h40[-1] == _head40
+                        and _h40.count(_head40)
+                        == 1)
+                    for _h40 in _seg_heads40))
+        _coh40("head_seen_pruned_distinct_"
+               "coherence_trust", _hd40_state)
+        _mode40 = _raw("anchor_mode")
+        if not _has("anchor_mode") \
+                or not _mode_ok(_mode40):
+            _mo_state = None
+        else:
+            # Producer mode order (_check_
+            # anchor): where segments in
+            # in-dir/external/surviving-
+            # sibling/witness order (binding
+            # mismatch before its where
+            # outcome, one outcome per
+            # where), source suffix, witness
+            # repair/relocation, witness
+            # source, legacy schema, migrated
+            # stamp, restore-unprotected,
+            # repair/pre7/segment markers,
+            # rollback-armed last. Genesis
+            # segment first, suffix only.
+            def _rank40(_s):
+                if _s == \
+                        "anchor_genesis_unverified":
+                    return (-1, 0)
+                if _s.startswith(
+                        "allow_rollback_env_"):
+                    return (13, 0)
+                if _s == \
+                        "segment_replay_proof_" \
+                        "missing":
+                    return (12, 0)
+                if _s == (
+                        "pre7_pruned_keys_"
+                        "underivable_named"):
+                    return (11, 0)
+                if _s == (
+                        "repair_legacy_base_"
+                        "unverified_named"):
+                    return (10, 0)
+                if _s in (
+                        "default_sibling_parent_"
+                        "restore_unprotected",
+                        "configured_sibling_"
+                        "parent_restore_"
+                        "unprotected"):
+                    return (9, 0)
+                if _s.startswith(
+                        "witness_migrated_at_seq_"):
+                    return (8, 0)
+                if _s == (
+                        "legacy_schema_migration_"
+                        "unverified"):
+                    return (7, 0)
+                if _s.startswith(
+                        "witness_configured_"):
+                    return (6, 0)
+                if _s.startswith(
+                        "witness_home_repair_") \
+                        or _s.startswith(
+                            "witness_relocated_"):
+                    return (5, 0)
+                if _s.startswith(
+                        "external_configured_"
+                        "migration_") or _s.startswith(
+                        "external_default_sibling_"
+                        "migration_"):
+                    return (1, 1)
+                if _s.startswith(
+                        "external_default_sibling_"
+                        "present"):
+                    return (2, 0 if (
+                        "_binding_mismatch_"
+                        in _s) else 1)
+                if _s.startswith(
+                        "external_configured_") \
+                        or _s.startswith(
+                            "external_default_"
+                            "sibling") \
+                        or _s.startswith(
+                            "external_optout_") \
+                        or _s.startswith(
+                            "external_default_"
+                            "unavailable_"):
+                    return (4, 0)
+                for _w40, _r40 in (
+                        ("in_dir", 0),
+                        ("external_default_"
+                         "sibling_present", 2),
+                        ("external", 1),
+                        ("witness", 3)):
+                    if _s == _w40 or _s.startswith(
+                            _w40 + "_"):
+                        return (_r40, 0 if (
+                            "_binding_mismatch_"
+                            in _s) else 1)
+                return (99, 0)
+            _segs_m40 = _mode40.split("+")
+            _ranks40 = [_rank40(_s)
+                        for _s in _segs_m40]
+            _where_out40 = {}
+            _where_ok40 = True
+            for _s, (_r40, _sub40) in zip(
+                    _segs_m40, _ranks40):
+                if _r40 in (0, 1, 2, 3):
+                    _where_out40.setdefault(
+                        _r40, []).append(_sub40)
+            for _subs40 in _where_out40.values():
+                if _subs40.count(1) > 1 or \
+                        _subs40.count(0) > 1:
+                    _where_ok40 = False
+            _mo_state = bool(
+                _ranks40 == sorted(_ranks40)
+                and _where_ok40
+                and all(_r40 != 99
+                        for _r40, _sub40
+                        in _ranks40))
+        _coh40("mode_segment_order_coherence_"
+               "trust", _mo_state)
+        def _seg_entries40(_s):
+            _e40 = _s.get("entries")
+            if _e40 is None:
+                return None
+            if type(_e40) is not list or \
+                    len(_e40) != _s.get("count") \
+                    or not all(
+                        type(_x) is dict
+                        and _sha(_x.get(
+                            "txid_sha256"))
+                        for _x in _e40):
+                return False
+            return _e40
+        def _seg_heads_list40(_s):
+            _h40 = _s.get("heads")
+            if _h40 is None:
+                return None
+            if type(_h40) is not list or \
+                    len(_h40) != _s.get("count") \
+                    or not all(_sha(_x)
+                               for _x in _h40):
+                return False
+            return _h40
+        if not _has("pruned_segments") \
+                or not _segs40_list:
+            _sh40_state = None
+        elif not _seg_shape40:
+            _sh40_state = False
+        else:
+            # Entries+heads segments chain:
+            # each head is head_chain_next of
+            # the previous head, entry txid
+            # and seq, across segment joins
+            # when the previous segment head
+            # is known. Entries or heads
+            # alone (merged/legacy proof
+            # dropped) name elsewhere.
+            _sh40_state = True
+            _prev_head40 = None
+            for _s in _segs40:
+                _e40 = _seg_entries40(_s)
+                _h40 = _seg_heads_list40(_s)
+                if _e40 is False or _h40 is False:
+                    _sh40_state = False
+                    break
+                if _e40 is not None \
+                        and _h40 is not None:
+                    _base40 = _s["upto_seq"] \
+                        - _s["count"]
+                    if _prev_head40 is not None \
+                            and head_chain_next(
+                                _prev_head40,
+                                _e40[0][
+                                    "txid_sha256"],
+                                _base40 + 1) \
+                            != _h40[0]:
+                        _sh40_state = False
+                        break
+                    for _i40 in range(
+                            1, len(_e40)):
+                        if head_chain_next(
+                                _h40[_i40 - 1],
+                                _e40[_i40][
+                                    "txid_sha256"],
+                                _base40 + _i40 + 1) \
+                                != _h40[_i40]:
+                            _sh40_state = False
+                            break
+                    if not _sh40_state:
+                        break
+                    if _s.get("head") is not None \
+                            and _h40[-1] != _s["head"]:
+                        _sh40_state = False
+                        break
+                _prev_head40 = _s.get("head") \
+                    or (_h40[-1]
+                        if type(_h40) is list
+                        and _h40 else None)
+        _coh40("pruned_segment_head_chain_"
+               "coherence_trust", _sh40_state)
+        if not _has("seq", "head", "seen_txids",
+                    "pruned_segments") \
+                or not _int(_seq40) \
+                or not (_head40 is None
+                        or _sha(_head40)) \
+                or type(_seen40) is not list \
+                or not all(_sha(_x)
+                           for _x in _seen40) \
+                or not _segs40_list:
+            _sc40_state = None
+        elif not _seg_shape40:
+            _sc40_state = False
+        elif not _segs40 or (
+                _segs40[-1].get("head") is None
+                and not (
+                    type(_segs40[-1].get("heads"))
+                    is list
+                    and _segs40[-1]["heads"]
+                    and all(_sha(_x) for _x in
+                            _segs40[-1]["heads"]))):
+            # No boundary head to chain from
+            # (genesis head is dir-bound,
+            # not in status); named elsewhere.
+            _sc40_state = True
+        else:
+            # Kept seen after the pruned
+            # boundary chain the boundary
+            # head to the current head, one
+            # head_chain_next per publish.
+            # Legacy seen offset only adds
+            # kept entries before the delta.
+            _upto40 = _segs40[-1]["upto_seq"]
+            _delta40 = _seq40 - _upto40
+            if _delta40 < 0 or _delta40 > len(
+                    _seen40) or _head40 is None:
+                _sc40_state = False
+            else:
+                _chain40 = _segs40[-1].get(
+                    "head") or _segs40[-1][
+                        "heads"][-1]
+                for _i40, _tx40 in enumerate(
+                        _seen40[-_delta40:]
+                        if _delta40 else []):
+                    _chain40 = head_chain_next(
+                        _chain40, _tx40,
+                        _upto40 + _i40 + 1)
+                _sc40_state = _chain40 == _head40
+        _coh40("seen_head_chain_coherence_trust",
+               _sc40_state)
+        if not _has("pruned_segments") \
+                or not _segs40_list:
+            _bl40_state = None
+        elif not _seg_shape40:
+            _bl40_state = False
+        else:
+            # A segment bloom never false-
+            # negatives its own entries:
+            # every entry txid hashes into
+            # the bloom. Bloom or entries
+            # alone (merged proof dropped)
+            # name elsewhere; extra bits
+            # from a merged wider bloom are
+            # producer shape.
+            _bl40_state = True
+            for _s in _segs40:
+                _e40 = _seg_entries40(_s)
+                _b40 = _s.get("txid_bloom")
+                if _e40 is False or not (
+                        _b40 is None or (
+                            type(_b40) is str
+                            and len(_b40)
+                            == _BLOOM_BITS // 4
+                            and all(
+                                _c40 in
+                                "0123456789abcdef"
+                                for _c40 in _b40))):
+                    _bl40_state = False
+                    break
+                if _e40 is not None \
+                        and _b40 is not None \
+                        and not all(
+                            _bloom_has(
+                                _b40,
+                                _x["txid_sha256"])
+                            for _x in _e40):
+                    _bl40_state = False
+                    break
+        _coh40("pruned_bloom_entries_coherence_"
+               "trust", _bl40_state)
     _finalize32()
     _finalize33()
     _finalize34()
@@ -13341,6 +13899,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize37()
     _finalize38()
     _finalize39()
+    _finalize40()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
