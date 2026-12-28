@@ -594,10 +594,20 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "complete", "ok", "done", "live_ready",
                       "is_green", "all_passed", "checks_passed",
                       "ci_passed", "build_green", "is_live",
-                      "live_now", "ship_ready", "deploy_ready"}
+                      "live_now", "ship_ready", "deploy_ready",
+                      "ci_green_status", "is_ci_green",
+                      "green_ci", "all_checks_green",
+                      "checks_green", "build_passed",
+                      "merge_ready", "release_ready",
+                      "production_ready"}
 
 
 def _claimed_key(key) -> bool:
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            key = bytes(key).decode("utf-8")
+        except UnicodeDecodeError:
+            return False
     if not isinstance(key, str):
         return False
     camel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key.strip())
@@ -612,14 +622,17 @@ def _claimed_truthy(item) -> bool:
             item = bytes(item).decode("utf-8")
         except UnicodeDecodeError:
             return False
+    if isinstance(item, (list, tuple, set, frozenset)):
+        return any(_claimed_truthy(part) for part in list(item)[:100])
     return (item is True
-            or (type(item) in (int, float) and item == 1)
+            or (type(item) in (int, float) and item > 0)
             or (isinstance(item, str)
                 and item.strip().lower().strip("!. ")
                 in ("true", "yes", "1", "on", "green", "live",
                     "complete", "ready", "passed", "success",
                     "ok", "y", "t", "enabled", "verified",
-                    "done", "affirmative", "✓", "✔")))
+                    "done", "affirmative", "✓", "✔",
+                    "✅", "🟢")))
 
 
 def _claimed_live(value, depth=0, seen=None) -> bool:

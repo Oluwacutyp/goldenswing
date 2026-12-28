@@ -690,7 +690,24 @@ def test_pair_owed_and_claimed_live_unproven():
             lambda r, m: m.update(green="affirmative"),
             lambda r, m: r.update(claim={"ciGreen": True}),
             lambda r, m: m.update(claims={("ciGreen", True)}),
-            lambda r, m: r.update(claims={("green", True)})):
+            lambda r, m: r.update(claims={("green", True)}),
+            lambda r, m: r.update({b"green": True}),
+            lambda r, m: m.update({b"live": True}),
+            lambda r, m: r.update(ci_green_status=True),
+            lambda r, m: m.update(is_ci_green=True),
+            lambda r, m: r.update(green_ci=True),
+            lambda r, m: m.update(all_checks_green=True),
+            lambda r, m: r.update(checks_green=True),
+            lambda r, m: m.update(build_passed=True),
+            lambda r, m: r.update(merge_ready=True),
+            lambda r, m: m.update(release_ready=True),
+            lambda r, m: r.update(production_ready=True),
+            lambda r, m: m.update(green="✅"),
+            lambda r, m: r.update(green="🟢"),
+            lambda r, m: m.update(green=["true"]),
+            lambda r, m: r.update(green=2),
+            lambda r, m: m.update(claim={"ci_green_status": True}),
+            lambda r, m: r.update(claims={(b"green", True)})):
         forged = produce(build_sha=full)
         mutate(forged["receipt"], forged["manifest"])
         pair = verify_pair(
