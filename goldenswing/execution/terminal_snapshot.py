@@ -641,7 +641,20 @@ _CLAIMED_LIVE_KEYS = {"green", "live", "live_proven",
                       "blockers_clear", "gate_passed",
                       "gates_passed", "gate_green",
                       "promotion_ready", "promoted_to_prod",
-                      "ci_all_green", "everything_ok"}
+                      "ci_all_green", "everything_ok",
+                      "cleared_for_release", "release_cleared",
+                      "production_approved",
+                      "approved_for_production", "safe_to_ship",
+                      "safe_to_launch", "safe_to_deploy",
+                      "open_for_business", "generally_available",
+                      "ga", "serving_customers", "serving_users",
+                      "zero_issues", "no_issues", "issue_free",
+                      "qa_passed", "qa_green", "signed_off",
+                      "signoff_complete", "ready_for_production",
+                      "production_signoff", "release_signoff",
+                      "customer_ready", "users_live",
+                      "traffic_serving", "accepting_traffic",
+                      "accepting_customers"}
 
 
 def _claimed_key(key) -> bool:
@@ -696,7 +709,12 @@ def _claimed_truthy(item) -> bool:
                       "all systems go", "live now", "good to go",
                       "ready to launch", "ship it", "all good",
                       "no blockers", "serving traffic",
-                      "rollout complete"):
+                      "rollout complete", "cleared for release",
+                      "safe to ship", "production approved",
+                      "open for business", "generally available",
+                      "serving customers", "zero issues",
+                      "qa passed", "signed off",
+                      "ready for production", "release cleared"):
             return True
         compact = item.strip().replace("\ufe0f", "").replace(" ", "")
         if compact and all(ch in "✓✔✅🟢🟩👍💚👌🆗💯🚀"
