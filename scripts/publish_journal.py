@@ -417,6 +417,9 @@ markers_present, pre7 tombstone clean,
 checkpoint-segment ancestry) downgrades to
 unknown/named when generation does not earn;
 current_alarms carries explicit trust naming.
+Witness21: at_seq stamps and receipt rollback
+window read unknown when generation does not
+earn; gates read raw stamps, specificity kept.
 Witness19: clean current/stale naming earns only
 authenticated + HMAC-keyed generation; caller
 authenticated=True over unkeyed/forged status
@@ -9074,9 +9077,13 @@ def anchor_record_seq_check(pre, post, status,
         _REQUIRE_APPEND_DOMAIN_ENV)
     _rec_armed, _rec_junk = _env_knob(
         _REQUIRE_APPEND_RECEIPT_ENV)
+    _serial_armed, _serial_junk = _env_knob(
+        "GS_PUBLISH_JOURNAL_PLACEMENT_SERIAL_"
+        "UNAVAILABLE_ATTESTED")
     _gate_junk = (_pref is not None or _ext_junk
                   or _anc_junk or _app_junk
                   or _dom_junk or _rec_junk
+                  or _serial_junk
                   or _allow_junk is not None
                   or type(keyed) is not bool
                   or type(authenticated) is not bool)
@@ -9167,7 +9174,9 @@ def anchor_record_seq_check(pre, post, status,
                 if type(status) is dict and type(
                     status.get(
                         "witness_migration_at_seq"))
-                is int else None),
+                is int and not isinstance(status.get(
+                    "witness_migration_at_seq"), bool)
+                else None),
             "repair_chain": (
                 status.get("repair_chain")
                 if type(status) is dict and
@@ -9510,7 +9519,13 @@ def anchor_record_seq_check(pre, post, status,
         "append_witness", "append_receipt",
         "restore_scope", "repair_chain",
         "state_auth", "append_witness_domain",
-        "append_receipt_domain")}
+        "append_receipt_domain",
+        "ancestor_placement_at_seq",
+        "witness_migration_at_seq",
+        "append_witness_migration_at_seq",
+        "append_witness_domain_at_seq",
+        "append_receipt_at_seq",
+        "receipt_rollback_window")}
     _info_earns = bool(
         _gen_earns and not _gate_junk
         and not (type(status) is dict
@@ -9649,7 +9664,18 @@ def anchor_record_seq_check(pre, post, status,
                     w in _v for w in _warn):
                 info[_k] = _v + \
                     "_unauthenticated_named"
+        # Witness21: at_seq stamps are assuring
+        # diagnostics (post-stamp earning claims);
+        # receipt rollback window likewise. Gates
+        # below read _raw_gate stamps, so refusal
+        # specificity/order is preserved.
         for _k in (
+                "ancestor_placement_at_seq",
+                "witness_migration_at_seq",
+                "append_witness_migration_at_seq",
+                "append_witness_domain_at_seq",
+                "append_receipt_at_seq",
+                "receipt_rollback_window",
                 "append_witness_checkpoint_entries",
                 "append_witness_log_entries",
                 "append_receipt_writes",
@@ -9670,6 +9696,14 @@ def anchor_record_seq_check(pre, post, status,
             "dress clean); refusing"), info
     if _allow_junk is not None:
         return alarms, _allow_junk, info
+    if _serial_junk:
+        # Junk knob refuses fail-closed always
+        # (breaker witness21), info already
+        # downgraded via _gate_junk.
+        return alarms, (
+            "GS_PUBLISH_JOURNAL_PLACEMENT_"
+            "SERIAL_UNAVAILABLE_ATTESTED junk "
+            "(0/1 only); refusing fail-closed"), info
     if type(status) is dict and status.get("blocked"):
         return alarms, (
             "anchor status blocked under seq check "
@@ -9703,9 +9737,9 @@ def anchor_record_seq_check(pre, post, status,
         _peek = post.get("publish_seq") \
             if type(post) is dict else None
         _post_mig_ok = type(_peek) is int and \
-            info["witness_migration_at_seq"] \
+            _raw_gate["witness_migration_at_seq"] \
             is not None and _peek > \
-            info["witness_migration_at_seq"]
+            _raw_gate["witness_migration_at_seq"]
     if _require_ext and _raw_gate["restore_scope"] not in (
             "operator_configured_external",
             "witness_external") and not _post_mig_ok:
@@ -9790,7 +9824,7 @@ def anchor_record_seq_check(pre, post, status,
                 "consumed, not just surfaced; epoch "
                 "rotation archiving them owed); "
                 "refusing"), info
-        _mig_seq = info["witness_migration_at_seq"]
+        _mig_seq = _raw_gate["witness_migration_at_seq"]
         _peek_seq = post.get("publish_seq") \
             if type(post) is dict else None
         if _mig_seq is not None and (
@@ -9858,12 +9892,12 @@ def anchor_record_seq_check(pre, post, status,
         _peek_seq = post.get("publish_seq") \
             if type(post) is dict else None
         if type(_peek_seq) is not int or \
-                info["ancestor_placement_at_seq"] \
+                _raw_gate["ancestor_placement_at_seq"] \
                 is None or _peek_seq <= \
-                info["ancestor_placement_at_seq"]:
+                _raw_gate["ancestor_placement_at_seq"]:
             return alarms, (
                 "anchor ancestor placement stamp "
-                f"at_seq={info['ancestor_placement_at_seq']} "
+                f"at_seq={_raw_gate['ancestor_placement_at_seq']} "
                 f"publish_seq={_peek_seq} under "
                 "require_ancestor_bound (placement "
                 "never retroactive; post-stamp record "
@@ -9935,7 +9969,7 @@ def anchor_record_seq_check(pre, post, status,
                 "refusing"), info
         _peek_seq = post.get("publish_seq") \
             if type(post) is dict else None
-        _amig = info[
+        _amig = _raw_gate[
             "append_witness_migration_at_seq"]
         if _amig is not None and (
                 type(_peek_seq) is not int
@@ -10007,7 +10041,7 @@ def anchor_record_seq_check(pre, post, status,
     if _require_dom:
         _peek_seq = post.get("publish_seq") \
             if type(post) is dict else None
-        _dstamp = info.get(
+        _dstamp = _raw_gate.get(
             "append_witness_domain_at_seq")
         if _raw_gate.get("append_witness_domain") != (
                 "earned_separate_mount_domain_"
@@ -10029,7 +10063,7 @@ def anchor_record_seq_check(pre, post, status,
     if _require_rec:
         _peek_seq = post.get("publish_seq") \
             if type(post) is dict else None
-        _rstamp = info.get("append_receipt_at_seq")
+        _rstamp = _raw_gate.get("append_receipt_at_seq")
         if (_raw_gate.get("append_receipt")
                 != "configured_current_keyed"
                 or _raw_gate.get("append_receipt_domain")
@@ -10075,7 +10109,7 @@ def anchor_record_seq_check(pre, post, status,
                 or info.get(
                     "append_receipt_head_hash")
                 != info.get("append_receipt_chain")
-                or info.get(
+                or _raw_gate.get(
                     "receipt_rollback_window")
                 is None
                 or info.get(
