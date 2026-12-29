@@ -229,6 +229,25 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 - `goldenswing/live/` — hierarchy, census evidence, reader surface,
   ATR (Wilder, one ruler), patterns, anchor, divergence API.
 - `goldenswing/playbooks/` — playbooks incl. registered earners.
+- `goldenswing/scalping/` — one-setup scalping department:
+  5m bias + support/resistance zone rejection wicks decide
+  buy-only/sell-only, 1m structure-breakout trigger aligned
+  with bias (three confirmations: 5m bias + trendline + S/R
+  break; wait for the break, no early entry), predefined
+  entry/invalidation/target (min 1:2.5-1:3R, zone targets
+  1:3-1:5), breakeven at prior zone, break-retest second
+  entry, spread/slippage/session filters (session/min-break/
+  candle-close/sizing values are GoldenSwing's own, not the
+  benchmark's), fixed-% risk + prop daily-drawdown sizing,
+  psychology guardrails (max trades/day, loss lockout,
+  cooldown, journal, A+ only), optional Fib 0.5-0.618
+  confluence (off default), candle-by-candle replay/backtest
+  proof stats, scanner alerts on bias+break alignment.
+  Paper only, no order path, `live_allowed: False`.
+  Benchmark credit: MambaFx scalping videos Stephanie fed the
+  team (5m bias/zone + 1m break; break-retest, prop sizing,
+  risk/small-account guardrails). Marketing claims unverified;
+  no sweep/FVG rule attributed to him.
 - `goldenswing/charts/` — signal/fill charts, terminal, signal web.
 - `goldenswing/forecast/` — offline forecast + governance gate.
 - `gs-core/` — Rust nine-timeframe reference + MQL5 bridge. The live
@@ -237,6 +256,6 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (25,812 test
-functions in 1786 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
+before anything earns a wire. The test suite (25,828 test
+functions in 1787 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.
