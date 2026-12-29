@@ -961,8 +961,19 @@ _JOU18_HONEST_PAIR = _JOU18_HONEST_PAIR | frozenset(
         "gazetted", "countersigned", "sworn",
         "underwritten", "guaranteed", "warranted",
         "crowned", "enthroned", "initialled", "pledged",
-        "bonded")
-    for b in ("volume", "range", "agent"))
+        "bonded",
+        "mandated", "commissioned", "inaugurated", "proclaimed",
+        "chartered", "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding", "sovereign",
+        "supreme", "imperial", "consecrated", "sanctified",
+        "empowered", "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated")
+    # Sizing19: authority-19 honest pairs
+    # (supreme_session / sovereign_range /
+    # binding_agent / chartered_pattern /
+    # commissioned_envelope stand).
+    for b in ("volume", "range", "agent", "session",
+              "envelope", "pattern"))
 _JOU18_MORSE = dict(zip(
     ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
     "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
@@ -1791,6 +1802,26 @@ _JOU17_HONEST_PAIR = frozenset((
     ("accepted", "agent"), ("registered", "volume"),
     ("sealed", "range"), ("accepted", "range"),
     ("password", "hint")))
+_JOU17_HONEST_PAIR = _JOU17_HONEST_PAIR | frozenset(
+    (a, b) for a in (
+        "decreed", "ordained", "blessed", "anointed",
+        "canonized", "enshrined", "promulgated",
+        "gazetted", "countersigned", "sworn",
+        "underwritten", "guaranteed", "warranted",
+        "crowned", "enthroned", "initialled", "pledged",
+        "bonded", "mandated", "commissioned",
+        "inaugurated", "proclaimed", "chartered",
+        "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding",
+        "sovereign", "supreme", "imperial",
+        "consecrated", "sanctified", "empowered",
+        "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated")
+    # Sizing19: authority-18/19 honest pairs
+    # in round17 judges (sworn_session /
+    # supreme_session stand).
+    for b in ("volume", "range", "agent", "session",
+              "envelope", "pattern"))
 _JOU17_MORSE = dict(zip(
     ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
     "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "

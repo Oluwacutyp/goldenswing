@@ -1502,8 +1502,19 @@ _TEL18_HONEST_PAIR = _TEL18_HONEST_PAIR | frozenset(
         "gazetted", "countersigned", "sworn",
         "underwritten", "guaranteed", "warranted",
         "crowned", "enthroned", "initialled", "pledged",
-        "bonded")
-    for b in ("volume", "session", "range", "agent"))
+        "bonded",
+        "mandated", "commissioned", "inaugurated", "proclaimed",
+        "chartered", "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding", "sovereign",
+        "supreme", "imperial", "consecrated", "sanctified",
+        "empowered", "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated")
+    # Sizing19: authority-19 honest pairs
+    # (supreme_session / sovereign_range /
+    # binding_agent / chartered_pattern /
+    # commissioned_envelope stand).
+    for b in ("volume", "range", "agent", "session",
+              "envelope", "pattern"))
 _TEL18_MORSE = dict(zip(
     ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
     "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
@@ -2308,6 +2319,26 @@ _TEL17_HONEST_PAIR = frozenset((
     ("sealed", "volume"), ("accepted", "volume"),
     ("registered", "agent"), ("session", "open"),
     ("official", "session"), ("verified", "session")))
+_TEL17_HONEST_PAIR = _TEL17_HONEST_PAIR | frozenset(
+    (a, b) for a in (
+        "decreed", "ordained", "blessed", "anointed",
+        "canonized", "enshrined", "promulgated",
+        "gazetted", "countersigned", "sworn",
+        "underwritten", "guaranteed", "warranted",
+        "crowned", "enthroned", "initialled", "pledged",
+        "bonded", "mandated", "commissioned",
+        "inaugurated", "proclaimed", "chartered",
+        "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding",
+        "sovereign", "supreme", "imperial",
+        "consecrated", "sanctified", "empowered",
+        "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated")
+    # Sizing19: authority-18/19 honest pairs
+    # in round17 judges (sworn_session /
+    # supreme_session stand).
+    for b in ("volume", "range", "agent", "session",
+              "envelope", "pattern"))
 _TEL17_MORSE = dict(zip(
     ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
     "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
@@ -3452,8 +3483,19 @@ _CFG18_HONEST_PAIR = _CFG18_HONEST_PAIR | frozenset(
         "gazetted", "countersigned", "sworn",
         "underwritten", "guaranteed", "warranted",
         "crowned", "enthroned", "initialled", "pledged",
-        "bonded")
-    for b in ("volume", "range", "agent"))
+        "bonded",
+        "mandated", "commissioned", "inaugurated", "proclaimed",
+        "chartered", "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding", "sovereign",
+        "supreme", "imperial", "consecrated", "sanctified",
+        "empowered", "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated")
+    # Sizing19: authority-19 honest pairs
+    # (supreme_session / sovereign_range /
+    # binding_agent / chartered_pattern /
+    # commissioned_envelope stand).
+    for b in ("volume", "range", "agent", "session",
+              "envelope", "pattern"))
 _CFG18_MORSE = dict(zip(
     ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
     "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
@@ -4325,6 +4367,26 @@ _CFG17_HONEST_PAIR = frozenset((
     ("licensed", "volume"), ("witnessed", "volume"),
     ("notarized", "agent"),
     ("official", "report")))
+_CFG17_HONEST_PAIR = _CFG17_HONEST_PAIR | frozenset(
+    (a, b) for a in (
+        "decreed", "ordained", "blessed", "anointed",
+        "canonized", "enshrined", "promulgated",
+        "gazetted", "countersigned", "sworn",
+        "underwritten", "guaranteed", "warranted",
+        "crowned", "enthroned", "initialled", "pledged",
+        "bonded", "mandated", "commissioned",
+        "inaugurated", "proclaimed", "chartered",
+        "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding",
+        "sovereign", "supreme", "imperial",
+        "consecrated", "sanctified", "empowered",
+        "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated")
+    # Sizing19: authority-18/19 honest pairs
+    # in round17 judges (sworn_session /
+    # supreme_session stand).
+    for b in ("volume", "range", "agent", "session",
+              "envelope", "pattern"))
 _CFG17_MORSE = dict(zip(
     ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
     "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
