@@ -45,6 +45,7 @@ plan/alert/replay record for the desk to weigh, never a fill.
 """
 from __future__ import annotations
 
+import bisect
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -395,11 +396,19 @@ def replay(bias_bars: Sequence[Bar], trigger_bars: Sequence[Bar],
     trigger time."""
     guard = guardrails or Guardrails()
     trades, i = [], cfg.swing_lookback + cfg.atr_period + 1
+    bias_times = [b.time for b in bias_bars]
     while i < len(trigger_bars) - 1:
         trigger = trigger_bars[i]
-        closed_bias = [b for b in bias_bars if b.time <= trigger.time]
-        plan = evaluate(closed_bias, trigger_bars[:i + 1], spread=spread,
-                        slippage=slippage, cfg=cfg)
+        # Bisect + bounded windows: real 1m series are thousands of
+        # bars; rescanning all bias bars and re-running EMA over the
+        # whole history per bar is O(n^2) and made real-data replay
+        # impractical. Windows keep every input evaluate() reads
+        # (EMA21, swing 10, zone 20, fib 30) with wide margin.
+        cut = bisect.bisect_right(bias_times, trigger.time)
+        closed_bias = bias_bars[max(0, cut - 400):cut]
+        plan = evaluate(closed_bias,
+                        trigger_bars[max(0, i - 199):i + 1],
+                        spread=spread, slippage=slippage, cfg=cfg)
         if plan is None or not plan.ok:
             i += 1
             continue
@@ -417,8 +426,9 @@ def replay(bias_bars: Sequence[Bar], trigger_bars: Sequence[Bar],
             continue
         target = entry + cfg.target_r * risk \
             if plan.direction == "long" else entry - cfg.target_r * risk
-        exit_bar, exit_price, reason = None, None, "timeout"
+        exit_bar, exit_price, reason, exit_idx = None, None, "timeout", i + 1
         for j in range(i + 1, min(len(trigger_bars), i + 1 + cfg.max_hold_bars)):
+            exit_idx = j
             bar = trigger_bars[j]
             hit_stop = bar.low <= plan.invalidation \
                 if plan.direction == "long" else bar.high >= plan.invalidation
@@ -439,7 +449,7 @@ def replay(bias_bars: Sequence[Bar], trigger_bars: Sequence[Bar],
                                   exit_bar.time, exit_price, realized,
                                   reason))
         guard.record(exit_bar.time, realized)
-        i = trigger_bars.index(exit_bar) + 1
+        i = exit_idx + 1
     total = sum(t.realized_r for t in trades)
     equity = peak = max_dd = 0.0
     for t in trades:
