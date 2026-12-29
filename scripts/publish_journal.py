@@ -24002,6 +24002,329 @@ def anchor_record_seq_check(pre, post, status,
                 _witness76(), _receipt76(),
                 _restore76())):
             _coh76(_tk76, _st76)
+    def _finalize77():
+        def _coh77(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq77 = _raw("seq")
+        def _seq_ok77():
+            return _has("seq") \
+                and type(_seq77) is int \
+                and _seq77 >= 0
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        def _hex64(_v):
+            return type(_v) is str and len(_v) == 64 \
+                and all(_c in "0123456789abcdef"
+                        for _c in _v)
+        def _blocked_ok():
+            return _raw("blocked") is None
+        def _snapshot77():
+            if not _seq_ok77() or not _has(
+                    "coordinated_snapshot_replay",
+                    "append_witness", "blocked"):
+                return None
+            _snap = _raw(
+                "coordinated_snapshot_replay")
+            _wit = _raw("append_witness")
+            if type(_snap) is not str \
+                    or type(_wit) is not str \
+                    or _wit not in (
+                        "unconfigured_named_owed",
+                        "unconfigured_after_seen_named",
+                        "configured_genesis_unverified",
+                        "configured_migration_"
+                        "unverified",
+                        "configured_behind_heal_owed",
+                        "configured_current_keyed",
+                        "configured_current_keyed_"
+                        "shared_writable_named",
+                        "configured_current_"
+                        "unauthenticated_named") \
+                    or not _blocked_ok():
+                return False
+            if _wit == "configured_current_keyed":
+                _want = ("append_witness_configured_"
+                         "current_keyed_snapshot_"
+                         "replay_refused")
+            elif _wit == ("configured_current_"
+                          "unauthenticated_named"):
+                _want = ("append_witness_configured_"
+                         "unauthenticated_named_"
+                         "not_proof")
+            else:
+                _want = ("named_not_closed_external_"
+                         "append_only_witness_owed")
+            return _snap == _want
+        def _recmig77():
+            if not _seq_ok77() or not _has(
+                    "append_receipt_migration_window",
+                    "append_receipt",
+                    "append_receipt_writes_anchored",
+                    "blocked"):
+                return None
+            _win = _raw(
+                "append_receipt_migration_window")
+            _rec = _raw("append_receipt")
+            _anch = _raw(
+                "append_receipt_writes_anchored")
+            if type(_win) is not str \
+                    or type(_rec) is not str \
+                    or not _nat(_anch) \
+                    or not _blocked_ok():
+                return False
+            _pre = ("pre_anchor_migration_receipt_"
+                    "rollback_named_until_first_"
+                    "anchored_publish_not_closed")
+            _ok = ("anchored_or_unconfigured_"
+                   "no_migration_window")
+            if _rec not in (
+                    "unconfigured_named_owed",
+                    "configured_current_keyed",
+                    "configured_current_"
+                    "unauthenticated_named",
+                    "configured_behind_heal_owed",
+                    "configured_migration_"
+                    "unverified",
+                    "configured_current_keyed_"
+                    "shared_writable_named"):
+                return False
+            if _rec == "unconfigured_named_owed":
+                return _win in (_pre, _ok) \
+                    if _seq77 == 0 else _win == _ok
+            if _seq77 == 0 and _anch > 0:
+                return _win == _ok
+            return _win in (_pre, _ok)
+        def _pre7rot77():
+            if not _seq_ok77() or not _has(
+                    "pre7_rotation_due",
+                    "pre7_pruned_tombstone_keys",
+                    "blocked"):
+                return None
+            _due = _raw("pre7_rotation_due")
+            _keys = _raw(
+                "pre7_pruned_tombstone_keys")
+            if type(_due) is not bool \
+                    or type(_keys) is not str \
+                    or not _blocked_ok():
+                return False
+            return _due == (
+                _keys == "underivable_named") \
+                and _keys in ("underivable_named",
+                              "none_or_searchable")
+        def _attest77():
+            if not _seq_ok77() or not _has(
+                    "ancestor_placement_attestation",
+                    "restore_ancestor_placement",
+                    "blocked"):
+                return None
+            _att = _raw(
+                "ancestor_placement_attestation")
+            _place = _raw(
+                "restore_ancestor_placement")
+            if type(_att) is not str \
+                    or type(_place) is not str \
+                    or not _blocked_ok():
+                return False
+            if _place not in (
+                    "earned_separate_mount_domain",
+                    "disclosure_only_same_tree",
+                    "none_weak_scope", "unverified"):
+                return False
+            if _place == \
+                    "earned_separate_mount_domain":
+                return _att in (
+                    "operator_attested_labels_"
+                    "not_restore_domain_proof",
+                    "serial_unavailable_attested_"
+                    "only_not_restore_domain_proof")
+            return _att == "none_or_disclosure_only"
+        def _genstate77():
+            if not _seq_ok77() or not _has(
+                    "status_generation",
+                    "status_generation_auth",
+                    "state_auth", "blocked"):
+                return None
+            if not _hex64(_raw(
+                    "status_generation")) \
+                    or not _blocked_ok():
+                return False
+            _auth = _raw("status_generation_auth")
+            _state = _raw("state_auth")
+            if type(_auth) is not str:
+                return False
+            if _state is None:
+                return _seq77 == 0
+            if type(_state) is not str:
+                return False
+            if _auth not in (
+                    "hmac-sha256",
+                    "unkeyed_consistency_named_"
+                    "not_authenticity",
+                    "junk_key_refused_generation_"
+                    "never_verifies"):
+                return False
+            _base = _state
+            if _base.endswith(
+                    "+state-transplant-override"):
+                _base = _base[:-len(
+                    "+state-transplant-override")]
+            return _base in (
+                "hmac-sha256",
+                "unauthenticated_no_key",
+                "unauthenticated_downgrade_"
+                "override",
+                "authenticated_unverified_"
+                "override",
+                "hmac-sha256+legacy_fields_"
+                "unauthenticated")
+        def _stamps77():
+            if not _seq_ok77() or not _has(
+                    "witness_migration_at_seq",
+                    "append_witness_migration_at_seq",
+                    "append_witness_domain_at_seq",
+                    "append_receipt_at_seq",
+                    "ancestor_placement_at_seq",
+                    "ancestor_placement_"
+                    "weakened_at_seq", "blocked"):
+                return None
+            if not _blocked_ok():
+                return False
+            for _k in (
+                    "witness_migration_at_seq",
+                    "append_witness_migration_at_seq",
+                    "append_witness_domain_at_seq",
+                    "append_receipt_at_seq",
+                    "ancestor_placement_at_seq",
+                    "ancestor_placement_"
+                    "weakened_at_seq"):
+                _v = _raw(_k)
+                if _v is None:
+                    continue
+                if not _nat(_v) or _v > _seq77:
+                    return False
+            return True
+        def _repairepoch77():
+            if not _seq_ok77() or not _has(
+                    "repair_epoch", "repair_chain",
+                    "repair_epoch_anchor",
+                    "repair_count", "blocked"):
+                return None
+            _epoch = _raw("repair_epoch")
+            _chain = _raw("repair_chain")
+            _anchor = _raw("repair_epoch_anchor")
+            if not _nat(_epoch) \
+                    or not _nat(_raw("repair_count")) \
+                    or type(_chain) is not str \
+                    or not _blocked_ok():
+                return False
+            if _anchor is not None and not _hex64(
+                    _anchor):
+                return False
+            if _epoch == 0:
+                return _chain in (
+                    "genesis_or_epoch_base",
+                    "recomputed_current_epoch",
+                    "legacy_base_unverified_named")
+            return _anchor is not None and _chain in (
+                "genesis_or_epoch_base",
+                "recomputed_current_epoch",
+                "legacy_base_unverified_named")
+        def _alarmseg77():
+            if not _seq_ok77() or not _has(
+                    "alarms", "anchor_mode",
+                    "blocked"):
+                return None
+            _alarms = _raw("alarms")
+            _mode = _raw("anchor_mode")
+            if type(_alarms) is not list or any(
+                    type(_a) is not str
+                    for _a in _alarms) \
+                    or type(_mode) is not str \
+                    or not _mode or not _blocked_ok():
+                return False
+            _segs = []
+            for _part in _mode.split("+"):
+                _base = _part.split("[")[0]
+                if not _base or "_" not in _base \
+                        or any(_c not in
+                               "abcdefghijklmnopqrstuvwxyz"
+                               "0123456789_"
+                               for _c in _base):
+                    return False
+                _segs.append(_base)
+            for _a in _alarms:
+                if _a not in _ALARM_TOKENS and _a not in (
+                        "unauthenticated_anchor_"
+                        "fork_named",
+                        "pre_rotation_predecessor_"
+                        "verified",
+                        "append_witness_blocked",
+                        "repair_epoch_blocked",
+                        "anchor_mode_unknown",
+                        "anchor_mode_missing"):
+                    return False
+            _seen_a = {}
+            for _a in _alarms:
+                _seen_a[_a] = _seen_a.get(_a, 0) + 1
+            for _a, _n in _seen_a.items():
+                if _n > 1 and "fork" not in _a \
+                        and _a != ("pre_rotation_"
+                                   "predecessor_verified"):
+                    return False
+            for _seg in (
+                    "group_writable_parent",
+                    "genesis_unverified",
+                    "migration_unverified",
+                    "default_sibling_parent_"
+                    "restore_unprotected"):
+                if (_seg in _alarms) != any(
+                        _x == _seg or _x.endswith(
+                            "_" + _seg)
+                        for _x in _segs):
+                    return False
+            return True
+        for _tk77, _st77 in zip((
+                "snapshot_replay_witness_exact_"
+                "conjunction_coherence_trust",
+                "receipt_migration_window_anchored_"
+                "conjunction_coherence_trust",
+                "pre7_rotation_due_keys_iff_"
+                "conjunction_coherence_trust",
+                "ancestor_attestation_placement_exact_"
+                "conjunction_coherence_trust",
+                "generation_hex_auth_state_"
+                "conjunction_coherence_trust",
+                "stamps_seq_bound_"
+                "conjunction_coherence_trust",
+                "repair_epoch_anchor_chain_"
+                "conjunction_coherence_trust",
+                "alarms_anchor_mode_segments_"
+                "conjunction_coherence_trust"), (
+                _snapshot77(), _recmig77(),
+                _pre7rot77(), _attest77(),
+                _genstate77(), _stamps77(),
+                _repairepoch77(), _alarmseg77())):
+            _coh77(_tk77, _st77)
+
     _finalize62()
     _finalize63()
     _finalize64()
@@ -24017,6 +24340,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize74()
     _finalize75()
     _finalize76()
+    _finalize77()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
