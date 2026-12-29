@@ -415,7 +415,22 @@ _AUTHORITY15_LOCAL = frozenset((
     "canonized", "enshrined", "promulgated", "gazetted",
     "countersigned", "sworn", "underwritten",
     "guaranteed", "warranted", "crowned", "enthroned",
-    "initialled", "pledged", "bonded"))
+    "initialled", "pledged", "bonded",
+    # Round19 synonyms (data19): mandated/
+    # commissioned/inaugurated/proclaimed/chartered/
+    # credentialed/legitimized/legitimised/conclusive/
+    # irrevocable/binding/sovereign/supreme/imperial/
+    # consecrated/sanctified/empowered/designated/
+    # appointed/declared/hallowed/exalted/entrusted/
+    # delegated close claims the same forged
+    # authority in either order.
+    "mandated", "commissioned", "inaugurated",
+    "proclaimed", "chartered", "credentialed",
+    "legitimized", "legitimised", "conclusive",
+    "irrevocable", "binding", "sovereign", "supreme",
+    "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated"))
 _STEMS15_LOCAL = frozenset((
     "open", "high", "low", "close", "opening", "closing",
     "highest", "lowest", "bid", "ask", "mid", "price",
@@ -431,7 +446,9 @@ _STEMS15_LOCAL = frozenset((
     # Feed17 health stems: sealed_connected claimed the
     # terminal health flag past the local stem list.
     "connected", "healthy", "ok"))
-_CHUNK_SEPS15_LOCAL = " \t\r\n-_/.:;|,~*#"
+_CHUNK_SEPS15_LOCAL = (
+    " \t\r\n-_/.:;|,~*#^%&+?@!$<>()[]{}"
+    "'\"`\u2022\u00b7\u2013\u2014")
 
 
 def _chunk_readings15(text):
