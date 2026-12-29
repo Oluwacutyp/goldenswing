@@ -44453,6 +44453,1633 @@ def anchor_record_seq_check(pre, post, status,
                 _windows102(), _legacy_bloom102())):
             _coh102(_tk102, _st102)
 
+    def _finalize103():
+        def _coh103(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (_tk[:-6] + "_missing_or_junk_"
+                             "named_not_authenticity")
+            elif _state:
+                info[_tk] = ("coherent_named_" +
+                             info["current_seq_trust"])
+            else:
+                info[_tk] = (_tk[:-6] + "_incoherent_"
+                             "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq103 = _raw("seq")
+        def _seq_ok():
+            return _has("seq") and type(_seq103) is int \
+                and _seq103 >= 0
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        def _hex64(_v):
+            return type(_v) is str and len(_v) == 64 \
+                and all(_c in "0123456789abcdef"
+                        for _c in _v)
+        def _rep_word(_v):
+            _w = []
+            _cur = ""
+            for _c in _v:
+                if _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+                    _cur += _c
+                elif _cur:
+                    _w.append(_cur)
+                    _cur = ""
+            if _cur:
+                _w.append(_cur)
+            return any(_w[_i] == _w[_i + 1]
+                       for _i in range(len(_w) - 1))
+        def _phrase_rep(_v):
+            _w = []
+            _cur = ""
+            for _c in _v:
+                if _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+                    _cur += _c
+                elif _cur:
+                    _w.append(_cur)
+                    _cur = ""
+            if _cur:
+                _w.append(_cur)
+            for _i in range(len(_w)):
+                for _l in range(2, (len(_w) - _i) // 2 + 1):
+                    if _w[_i:_i + _l] == \
+                            _w[_i + _l:_i + 2 * _l]:
+                        return True
+            return False
+        def _phrase_gap(_v):
+            _w = []
+            _cur = ""
+            for _c in _v:
+                if _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+                    _cur += _c
+                elif _cur:
+                    _w.append(_cur)
+                    _cur = ""
+            if _cur:
+                _w.append(_cur)
+            for _i in range(len(_w)):
+                for _l in range(2, len(_w) - _i + 1):
+                    for _j in range(_i + _l + 1,
+                            len(_w) - _l + 1):
+                        if _w[_i:_i + _l] == \
+                                _w[_j:_j + _l]:
+                            return True
+            return False
+        def _word_gap(_v):
+            _w = []
+            _cur = ""
+            for _c in _v:
+                if _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+                    _cur += _c
+                elif _cur:
+                    _w.append(_cur)
+                    _cur = ""
+            if _cur:
+                _w.append(_cur)
+            return any(_w[_i] == _w[_j]
+                       for _i in range(len(_w))
+                       for _j in range(_i + 2, len(_w)))
+        def _tok_rep(_v, _tok):
+            _w = []
+            _cur = ""
+            for _c in _v:
+                if _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+                    _cur += _c
+                elif _cur:
+                    _w.append(_cur)
+                    _cur = ""
+            if _cur:
+                _w.append(_cur)
+            return _w.count(_tok) > 1
+        def _nested_hex103(_v):
+            _out103, _stack103 = set(), [_v]
+            while _stack103:
+                _x103 = _stack103.pop()
+                if _hex64(_x103):
+                    _out103.add(_x103)
+                elif type(_x103) is list:
+                    _stack103.extend(_x103)
+                elif type(_x103) is dict:
+                    _stack103.extend(_x103.values())
+            return _out103
+        def _tok_dup103(_v):
+            _w103, _cur103 = [], ""
+            for _c103 in _v:
+                if _c103 in ("abcdefghijklmnopqrstuvwxyz"
+                             "0123456789"):
+                    _cur103 += _c103
+                elif _cur103:
+                    _w103.append(_cur103)
+                    _cur103 = ""
+            if _cur103:
+                _w103.append(_cur103)
+            return len(set(_w103)) != len(_w103)
+        def _blocked_ok():
+            return _raw("blocked") is None
+        def _wit_ok():
+            _v = _raw("append_witness")
+            return type(_v) is str and _v in _APPEND_VALUES \
+                and _v != "configured_blocked"
+        def _rec_ok():
+            _v = _raw("append_receipt")
+            return type(_v) is str and _v in _RECEIPT_VALUES \
+                and _v != "configured_blocked"
+        def _stamp_ok(_v):
+            return _v is None or (_nat(_v)
+                                  and _v <= _seq103)
+        def _bloom_ok(_segs):
+            _fp = _raw("pruned_bloom_fp_estimate")
+            if type(_segs) is not list:
+                return False
+            _survive, _any = 1.0, False
+            for _seg in _segs:
+                if type(_seg) is not dict:
+                    return False
+                if type(_seg.get("txid_bloom")) is not str:
+                    continue
+                if type(_seg.get("entries")) is list \
+                        and type(_seg.get("count")) is int \
+                        and len(_seg["entries"]) >= \
+                        _seg["count"]:
+                    continue
+                try:
+                    _bits = bin(int(
+                        _seg["txid_bloom"], 16)).count("1")
+                except Exception:
+                    continue
+                _any = True
+                _survive *= 1.0 - (
+                    _bits / _BLOOM_BITS) ** _BLOOM_K
+            if not _any:
+                return _fp is None
+            return type(_fp) is float \
+                and 0.0 <= _fp <= 1.0 \
+                and abs(_fp - (1.0 - _survive)) < 1e-12
+        def _behind103():
+            if not _seq_ok() or not _has(
+                    "append_witness", "append_receipt",
+                    "append_receipt_at_seq",
+                    "append_receipt_writes",
+                    "append_receipt_writes_anchored",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_chain",
+                    "append_receipt_head_hash",
+                    "head", "seen_txids",
+                    "seen_name_hashes",
+                    "append_witness_checkpoint_tail",
+                    "alarms", "blocked"):
+                return None
+            _wit, _rec = _raw("append_witness"), _raw(
+                "append_receipt")
+            _at, _writes = _raw("append_receipt_at_seq"), _raw(
+                "append_receipt_writes")
+            _anch = _raw("append_receipt_writes_anchored")
+            _lag = _raw("append_receipt_anchored_lag")
+            _chain, _rhead = _raw("append_receipt_chain"), _raw(
+                "append_receipt_head_hash")
+            _alarms = _raw("alarms")
+            if not _wit_ok() or not _rec_ok() \
+                    or not _nat(_anch) \
+                    or _anch > _seq103 + 1 \
+                    or type(_chain) is not str \
+                    or type(_alarms) is not list \
+                    or not all(type(_a) is str
+                               for _a in _alarms) \
+                    or not _blocked_ok():
+                return False
+            if len(_alarms) != len(set(_alarms)) \
+                    or not all(len(_a) >= 4
+                        and _a[0] in
+                        "abcdefghijklmnopqrstuvwxyz"
+                        and _a[-1] in
+                        "abcdefghijklmnopqrstuvwxyz"
+                        and not _a.startswith("_")
+                        and not _a.endswith("_")
+                        and "__" not in _a
+                        and not _rep_word(_a)
+                        and not _phrase_rep(_a)
+                        and not _phrase_gap(_a)
+                        and not _word_gap(_a)
+                    and not _tok_rep(_a, "append")
+                    and not _tok_rep(_a, "witness")
+                    and not _tok_rep(_a, "owed")
+                    and not _tok_rep(_a, "unverified")
+                    and not _tok_rep(_a, "blocked")
+                    and all(
+                        _c in "abcdefghijklmnopqrstuvwxyz"
+                        "0123456789_" for _c in _a)
+                        for _a in _alarms):
+                return False
+            _alarm = ("append_witness_behind_heal_owed"
+                      in _alarms)
+            _behind = "configured_behind_heal_owed"
+            if (_wit == _behind or _rec == _behind) \
+                    != _alarm:
+                return False
+            if _seq103 == 0:
+                return _wit in (
+                    "unconfigured_named_owed",
+                    "configured_genesis_unverified") \
+                    and _rec == "unconfigured_named_owed" \
+                    and _at is None and _writes is None \
+                    and _lag is None and _anch == 0 \
+                    and _chain == "unconfigured_named_owed" \
+                    and _rhead is None
+            if _wit == _behind and _rec not in (
+                    _behind, "unconfigured_named_owed"):
+                return False
+            if _rec == _behind and _wit not in (
+                    _behind, "unconfigured_after_seen_named"):
+                return False
+            if _rec in ("unconfigured_named_owed",
+                        "configured_migration_unverified"):
+                if not (_at is None and _writes is None
+                        and _lag is None and _chain ==
+                        "unconfigured_named_owed"):
+                    return False
+                if _rec == "configured_migration_unverified":
+                    return _anch == 0 and _rhead is None
+                return (_anch == 0) == (_rhead is None) \
+                    and (_rhead is None or _hex64(_rhead))
+            if not _nat(_at) or not 1 <= _at <= _seq103 \
+                    or not _nat(_writes) \
+                    or not 1 <= _writes <= _seq103 + 1 \
+                    or not _nat(_lag) or _anch > _writes \
+                    or _lag != _writes - _anch \
+                    or _writes > _seq103 - _at + 2 \
+                    or (_rec != _behind and _writes <
+                        _seq103 - _at + 1) \
+                    or not _hex64(_chain) \
+                    or not _hex64(_rhead):
+                return False
+            _others = {_v for _v in (
+                _raw("head"),
+                _raw("append_witness_checkpoint_tail"),
+                _raw("repair_head"),
+                _raw("repair_chain_digest"),
+                _raw("repair_keys_hash"),
+                _raw("repair_epoch_anchor"),
+                _raw("status_generation"))
+                if _hex64(_v)}
+            _seen = _raw("seen_txids")
+            if type(_seen) is list:
+                _others.update(
+                    _v for _v in _seen if _hex64(_v))
+            _sn = _raw("seen_name_hashes")
+            if type(_sn) is list:
+                for _en in _sn:
+                    if type(_en) is list:
+                        _others.update(
+                            _v for _v in _en if _hex64(_v))
+            _segs103 = _raw("pruned_segments")
+            if type(_segs103) is list:
+                for _seg103 in _segs103:
+                    if type(_seg103) is not dict:
+                        continue
+                    for _k103 in ("head", "commit"):
+                        if _hex64(_seg103.get(_k103)):
+                            _others.add(_seg103[_k103])
+                    for _k103 in ("heads", "name_hashes"):
+                        _v103 = _seg103.get(_k103)
+                        if type(_v103) is list:
+                            _others.update(
+                                _v for _v in _v103
+                                if _hex64(_v))
+                    _ent103 = _seg103.get("entries")
+                    if type(_ent103) is list:
+                        for _e103 in _ent103:
+                            if type(_e103) is not dict:
+                                continue
+                            if _hex64(_e103.get(
+                                    "txid_sha256")):
+                                _others.add(
+                                    _e103["txid_sha256"])
+                            _en103 = _e103.get(
+                                "name_hashes")
+                            if type(_en103) is list:
+                                _others.update(
+                                    _v for _v in _en103
+                                    if _hex64(_v))
+            for _ck103 in (
+                    "append_witness_checkpoint_entries",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_tail"):
+                _cv103 = _raw(_ck103)
+                _stack103 = [_cv103]
+                while _stack103:
+                    _x103 = _stack103.pop()
+                    if _hex64(_x103):
+                        _others.add(_x103)
+                    elif type(_x103) is list:
+                        _stack103.extend(_x103)
+                    elif type(_x103) is dict:
+                        _stack103.extend(_x103.values())
+            _others |= _nested_hex103(
+                _raw("pruned_segments"))
+            _others |= _nested_hex103(
+                _raw("seen_name_hashes"))
+            _others |= _nested_hex103(_raw(
+                "append_witness_checkpoint_entries"))
+            _others |= _nested_hex103(_raw(
+                "append_witness_log_entries"))
+            if _chain in _others or _rhead in _others:
+                return False
+            if _rec.startswith("configured_current"):
+                return _lag == 0 and _anch == _writes \
+                    and _chain == _rhead and _wit == _rec
+            return _rec == _behind and _lag in (0, 1) \
+                and ((_lag == 0) == (_chain == _rhead))
+        def _seen_seq103():
+            if not _seq_ok() or not _has(
+                    "seen_txids", "seen_name_hashes",
+                    "pruned_segments", "head",
+                    "append_witness_checkpoint_tail",
+                    "repair_head", "repair_chain_digest",
+                    "status_generation", "blocked"):
+                return None
+            _tx, _names = _raw("seen_txids"), _raw(
+                "seen_name_hashes")
+            _segs, _head = _raw("pruned_segments"), _raw("head")
+            if type(_tx) is not list \
+                    or type(_names) is not list \
+                    or type(_segs) is not list \
+                    or len(_tx) != len(_names) \
+                    or not all(_hex64(_v) for _v in _tx) \
+                    or len(set(_tx)) != len(_tx) \
+                    or not _blocked_ok():
+                return False
+            _seen_names = set()
+            for _en in _names:
+                if _en is None:
+                    continue
+                if type(_en) is not list or not _en \
+                        or not all(
+                        _hex64(_v) for _v in _en) \
+                        or _en != sorted(set(_en)):
+                    return False
+                _seen_names.update(_en)
+            if _seen_names & set(_tx):
+                return False
+            _tail103 = _raw(
+                "append_witness_checkpoint_tail")
+            _rhead103 = _raw("repair_head")
+            _rdigest103 = _raw("repair_chain_digest")
+            _gen103 = _raw("status_generation")
+            for _hv in (_tail103, _rhead103, _rdigest103,
+                        _gen103):
+                if _hv is not None and not _hex64(_hv):
+                    return False
+            _disjoint103 = [v for v in (
+                _tail103, _rhead103, _rdigest103, _gen103)
+                if v is not None]
+            if len(set(_disjoint103)) != len(_disjoint103):
+                return False
+            _named103 = _seen_names | set(_tx)
+            if _hex64(_head):
+                _named103 = _named103 | {_head}
+            if set(_disjoint103) & _named103:
+                return False
+            _prev, _total, _pruned_tx = 0, 0, set()
+            _all_heads103 = set()
+            _x_commits103, _x_heads103 = set(), set()
+            _x_snames103, _x_etx103, _x_enames103 = \
+                set(), set(), set()
+            for _xseg103 in _segs:
+                if type(_xseg103) is not dict:
+                    continue
+                if _hex64(_xseg103.get("commit")):
+                    _x_commits103.add(_xseg103["commit"])
+                if _hex64(_xseg103.get("head")):
+                    _x_heads103.add(_xseg103["head"])
+                for _xk103, _xset103 in (
+                        ("heads", _x_heads103),
+                        ("name_hashes", _x_snames103)):
+                    _xv103 = _xseg103.get(_xk103)
+                    if type(_xv103) is list:
+                        _xset103.update(
+                            _v for _v in _xv103
+                            if _hex64(_v))
+                _xent103 = _xseg103.get("entries")
+                if type(_xent103) is list:
+                    for _xe103 in _xent103:
+                        if type(_xe103) is not dict:
+                            continue
+                        if _hex64(_xe103.get(
+                                "txid_sha256")):
+                            _x_etx103.add(
+                                _xe103["txid_sha256"])
+                        _xen103 = _xe103.get("name_hashes")
+                        if type(_xen103) is list:
+                            _x_enames103.update(
+                                _v for _v in _xen103
+                                if _hex64(_v))
+            _x_commit_list103 = [
+                _xseg103["commit"] for _xseg103 in _segs
+                if type(_xseg103) is dict
+                and _hex64(_xseg103.get("commit"))]
+            _x_shead_list103 = [
+                _xseg103["head"] for _xseg103 in _segs
+                if type(_xseg103) is dict
+                and _hex64(_xseg103.get("head"))]
+            if len(set(_x_commit_list103)) != \
+                    len(_x_commit_list103) \
+                    or len(set(_x_shead_list103)) != \
+                    len(_x_shead_list103):
+                return False
+            for _xseg103 in _segs:
+                if type(_xseg103) is not dict:
+                    continue
+                _xsn103 = _xseg103.get("name_hashes")
+                _xent103 = _xseg103.get("entries")
+                if type(_xsn103) is list \
+                        and type(_xent103) is list \
+                        and _xent103 and all(
+                        type(_xe103) is dict
+                        and type(_xe103.get(
+                            "name_hashes")) is list
+                        for _xe103 in _xent103):
+                    _xunion103 = set()
+                    for _xe103 in _xent103:
+                        _xunion103.update(
+                            _v for _v in
+                            _xe103["name_hashes"]
+                            if _hex64(_v))
+                    if set(_xsn103) != _xunion103:
+                        return False
+            for _xseg103 in _segs:
+                if type(_xseg103) is not dict:
+                    continue
+                _xsn103 = _xseg103.get("name_hashes")
+                _xent103 = _xseg103.get("entries")
+                if type(_xent103) is not list \
+                        or not _xent103:
+                    continue
+                if type(_xsn103) is list and any(
+                        type(_xe103) is dict
+                        and _xe103.get("name_hashes")
+                        is None for _xe103 in _xent103):
+                    return False
+                if _xsn103 is None \
+                        and type(_xseg103.get(
+                            "count")) is int \
+                        and _xseg103["count"] >= 1 \
+                        and len(_xent103) \
+                        == _xseg103["count"] \
+                        and _hex64(_xseg103.get("head")) \
+                        and all(
+                            type(_xe103) is dict
+                            and type(_xe103.get(
+                                "name_hashes")) is list
+                            and _xe103["name_hashes"]
+                            and all(_hex64(_v) for _v in
+                                _xe103["name_hashes"])
+                            for _xe103 in _xent103) \
+                        and len({_v for _xe103 in _xent103
+                            for _v in
+                            _xe103["name_hashes"]}) \
+                        <= 512:
+                    return False
+            for _xseg103 in _segs:
+                if type(_xseg103) is not dict:
+                    continue
+                _xsn103 = _xseg103.get("name_hashes")
+                if _xseg103.get("heads") is None \
+                        and type(_xsn103) is list \
+                        and _xsn103 and all(
+                        _hex64(_v) for _v in _xsn103) \
+                        and type(_xseg103.get(
+                            "count")) is int \
+                        and 1 <= _xseg103["count"] \
+                        <= 4096 \
+                        and _hex64(_xseg103.get("head")):
+                    return False
+            for _xseg103 in _segs:
+                if type(_xseg103) is not dict:
+                    continue
+                if _xseg103.get("entries") is None \
+                        and _xseg103.get(
+                            "name_hashes") is None \
+                        and type(_xseg103.get(
+                            "count")) is int \
+                        and 1 <= _xseg103["count"] \
+                        <= 4096 \
+                        and _hex64(_xseg103.get("head")):
+                    return False
+            _seg_others103 = {
+                _v for _v in (
+                    _raw("repair_keys_hash"),
+                    _raw("repair_epoch_anchor"),
+                    _raw("append_receipt_chain"),
+                    _raw("append_receipt_head_hash"))
+                if _hex64(_v)}
+            if _nested_hex103(_segs) & (
+                    set(_tx)
+                    | set(_disjoint103)
+                    | _seg_others103
+                    | ({_head} if _hex64(_head)
+                       else set())):
+                return False
+            if _x_commits103 & (_x_heads103
+                    | _x_snames103 | _x_etx103
+                    | _x_enames103) \
+                    or _x_heads103 & (_x_snames103
+                    | _x_etx103 | _x_enames103) \
+                    or _x_snames103 & _x_etx103 \
+                    or _x_etx103 & _x_enames103:
+                return False
+            for _seg in _segs:
+                if type(_seg) is not dict \
+                        or not _nat(_seg.get("count")) \
+                        or _seg["count"] < 1 \
+                        or not _nat(_seg.get("upto_seq")) \
+                        or _seg["upto_seq"] <= _prev \
+                        or _seg["upto_seq"] > _seq103 \
+                        or _seg["upto_seq"] - _prev \
+                        != _seg["count"]:
+                    return False
+                _prev = _seg["upto_seq"]
+                _total += _seg["count"]
+                _shead103 = _seg.get("head")
+                if _shead103 is not None and (
+                        not _hex64(_shead103)
+                        or _shead103 in _tx
+                        or _shead103 in _seen_names
+                        or _shead103 in _disjoint103
+                        or _shead103 == _head):
+                    return False
+                _heads = _seg.get("heads")
+                if _heads is not None:
+                    if type(_heads) is not list \
+                            or len(_heads) != _seg["count"] \
+                            or not all(_hex64(_v)
+                                       for _v in _heads) \
+                            or len(set(_heads)) != len(_heads):
+                        return False
+                    _shead = _seg.get("head")
+                    if _shead is not None and \
+                            _shead != _heads[-1]:
+                        return False
+                    if set(_heads) & _all_heads103 \
+                            or set(_heads) & set(_tx) \
+                            or set(_heads) & _seen_names \
+                            or set(_heads) \
+                            & set(_disjoint103) \
+                            or (_hex64(_head)
+                                and _head in _heads):
+                        return False
+                    _all_heads103.update(_heads)
+                _scommit = _seg.get("commit")
+                if _scommit is not None and (
+                        not _hex64(_scommit)
+                        or _scommit in _tx
+                        or _scommit in _seen_names
+                        or _scommit in _all_heads103
+                        or _scommit == _head
+                        or _scommit == _shead103
+                        or _scommit in _pruned_tx
+                        or _scommit in _disjoint103):
+                    return False
+                _snames = _seg.get("name_hashes")
+                if _snames is not None and (
+                        type(_snames) is not list
+                        or not all(_hex64(_v)
+                                   for _v in _snames)
+                        or _snames != sorted(set(_snames))
+                        or set(_snames) & set(_tx)
+                        or set(_snames) & _all_heads103
+                        or set(_snames)
+                        & set(_disjoint103)
+                        or (_hex64(_head)
+                            and _head in _snames)
+                        or (_shead103 is not None
+                            and _shead103 in _snames)
+                        or (_scommit is not None
+                            and _scommit in _snames)):
+                    return False
+                _entries = _seg.get("entries")
+                if _entries is None:
+                    continue
+                if type(_entries) is not list \
+                        or len(_entries) != _seg["count"]:
+                    return False
+                for _entry in _entries:
+                    if type(_entry) is not dict \
+                            or not _hex64(_entry.get(
+                                "txid_sha256")):
+                        return False
+                    _t = _entry["txid_sha256"]
+                    if _t in _tx or _t in _pruned_tx \
+                            or _t in _seen_names \
+                            or _t in _all_heads103 \
+                            or _t in _disjoint103 \
+                            or _t == _head \
+                            or _t == _shead103 \
+                            or _t == _scommit:
+                        return False
+                    _enames = _entry.get("name_hashes")
+                    if _enames is not None and (
+                            type(_enames) is not list
+                            or not _enames
+                            or not all(_hex64(_v)
+                                       for _v in _enames)
+                            or _enames != sorted(
+                                set(_enames))
+                            or _t in _enames
+                            or set(_enames) & set(_tx)
+                            or set(_enames)
+                            & _all_heads103
+                            or set(_enames)
+                            & set(_disjoint103)
+                            or (_hex64(_head)
+                                and _head in _enames)
+                            or (_shead103 is not None
+                                and _shead103 in _enames)
+                            or (_scommit is not None
+                                and _scommit
+                                in _enames)):
+                        return False
+                    _pruned_tx.add(_t)
+            if _seq103 == 0:
+                return _head is None and not _tx \
+                    and not _segs
+            return _hex64(_head) and _head not in _tx \
+                and _head not in _seen_names \
+                and _head not in _pruned_tx \
+                and len(_tx) + _total <= _seq103
+        def _wit_domain103():
+            if not _seq_ok() or not _has(
+                    "append_witness",
+                    "append_witness_domain",
+                    "append_witness_domain_at_seq",
+                    "append_witness_migration_at_seq",
+                    "witness_migration_at_seq",
+                    "append_witness_checkpoint_entries",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_exact",
+                    "append_witness_checkpoint_tail",
+                    "blocked"):
+                return None
+            _wit, _dom = _raw("append_witness"), _raw(
+                "append_witness_domain")
+            _ent = _raw("append_witness_checkpoint_entries")
+            _log = _raw("append_witness_log_entries")
+            _exact = _raw("append_witness_checkpoint_exact")
+            _tail = _raw("append_witness_checkpoint_tail")
+            if not _wit_ok() or type(_dom) is not str \
+                    or not _stamp_ok(_raw(
+                        "append_witness_domain_at_seq")) \
+                    or not _stamp_ok(_raw(
+                        "append_witness_migration_at_seq")) \
+                    or not _stamp_ok(_raw(
+                        "witness_migration_at_seq")) \
+                    or not _nat(_ent) \
+                    or not (_log is None or _nat(_log)) \
+                    or type(_exact) is not bool \
+                    or not _blocked_ok():
+                return False
+            if _wit in ("unconfigured_named_owed",
+                        "configured_genesis_unverified",
+                        "unconfigured_after_seen_named"):
+                if _dom != "unconfigured_named_owed":
+                    return False
+            elif not (_dom.startswith("disclosure_")
+                      or _dom.startswith("earned_")) \
+                    or not all(_c in
+                        "abcdefghijklmnopqrstuvwxyz"
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                        "0123456789_.-" for _c in _dom) \
+                    or _dom != _dom.lower() \
+                    or "_named_named" in _dom \
+                    or "_proof_proof" in _dom \
+                    or "disclosure_disclosure" in _dom \
+                    or "earned_earned" in _dom \
+                    or _rep_word(_dom) \
+                    or _phrase_rep(_dom) \
+                    or _phrase_gap(_dom) \
+                    or _tok_rep(_dom, "proof") \
+                    or _tok_rep(_dom, "named") \
+                    or _tok_rep(_dom, "owed") \
+                    or _tok_rep(_dom, "disclosure") \
+                    or _tok_rep(_dom, "earned") \
+                    or _tok_rep(_dom, "root") \
+                    or _tok_rep(_dom, "separated") \
+                    or _tok_rep(_dom, "unconfigured") \
+                    or _tok_rep(_dom, "after") \
+                    or _tok_rep(_dom, "seen") \
+                    or "__" in _dom or ".." in _dom \
+                    or ".-" in _dom or "-." in _dom \
+                    or "._" in _dom or "_." in _dom \
+                    or "--" in _dom \
+                    or not (_dom.endswith(
+                        "_named_not_proof")
+                        or _dom.endswith("_named")
+                        or _dom.endswith(
+                            "not_restore_domain_proof")):
+                return False
+            _tail_others103 = {
+                    _v for _v in (
+                        _raw("head"),
+                        _raw("repair_head"),
+                        _raw("repair_chain_digest"),
+                        _raw("repair_keys_hash"),
+                        _raw("repair_epoch_anchor"),
+                        _raw("status_generation"),
+                        _raw("append_receipt_chain"),
+                        _raw("append_receipt_head_hash"))
+                    if _hex64(_v)}
+            _tsegs103 = _raw("pruned_segments")
+            if type(_tsegs103) is list:
+                for _tseg103 in _tsegs103:
+                    if type(_tseg103) is not dict:
+                        continue
+                    for _tk103 in ("head", "commit"):
+                        if _hex64(_tseg103.get(_tk103)):
+                            _tail_others103.add(
+                                _tseg103[_tk103])
+                    for _tk103 in ("heads", "name_hashes"):
+                        _tv103 = _tseg103.get(_tk103)
+                        if type(_tv103) is list:
+                            _tail_others103.update(
+                                _v for _v in _tv103
+                                if _hex64(_v))
+                    _tent103 = _tseg103.get("entries")
+                    if type(_tent103) is list:
+                        for _te103 in _tent103:
+                            if type(_te103) is not dict:
+                                continue
+                            if _hex64(_te103.get(
+                                    "txid_sha256")):
+                                _tail_others103.add(
+                                    _te103["txid_sha256"])
+                            _tn103 = _te103.get(
+                                "name_hashes")
+                            if type(_tn103) is list:
+                                _tail_others103.update(
+                                    _v for _v in _tn103
+                                    if _hex64(_v))
+            _seen103 = _raw("seen_txids")
+            if type(_seen103) is list:
+                _tail_others103.update(
+                    _v for _v in _seen103
+                    if _hex64(_v))
+            _sn103 = _raw("seen_name_hashes")
+            if type(_sn103) is list:
+                for _en103 in _sn103:
+                    if type(_en103) is list:
+                        _tail_others103.update(
+                            _v for _v in _en103
+                            if _hex64(_v))
+            _tail_others103 |= _nested_hex103(
+                _raw("pruned_segments"))
+            _tail_others103 |= _nested_hex103(
+                _raw("seen_name_hashes"))
+            if _hex64(_tail) and \
+                    _tail in _tail_others103:
+                return False
+            if (_tail is not None) != (_ent >= 1) \
+                    or (_tail is not None
+                        and not _hex64(_tail)):
+                return False
+            if _log is not None and _log < _ent:
+                return False
+            if _exact != (_log is not None
+                          and _log == _ent and _ent >= 1):
+                if _exact or (_log is not None
+                              and _log == _ent
+                              and _ent >= 1):
+                    return False
+            if _wit in ("unconfigured_named_owed",
+                        "configured_genesis_unverified",
+                        "configured_migration_unverified"):
+                return _ent == 0 and _tail is None \
+                    and not _exact
+            if _wit == "unconfigured_after_seen_named":
+                return _ent >= 1 and _log is None
+            return _ent >= 1 and _hex64(_tail) \
+                and _log is not None and _log >= _ent
+        def _rec_domain103():
+            if not _seq_ok() or not _has(
+                    "append_receipt",
+                    "append_receipt_domain",
+                    "append_receipt_migration_window",
+                    "append_receipt_at_seq",
+                    "append_receipt_writes",
+                    "append_receipt_writes_anchored",
+                    "append_receipt_anchored_lag",
+                    "blocked"):
+                return None
+            _rec, _dom = _raw("append_receipt"), _raw(
+                "append_receipt_domain")
+            _win = _raw("append_receipt_migration_window")
+            _at, _writes = _raw("append_receipt_at_seq"), _raw(
+                "append_receipt_writes")
+            _anch = _raw("append_receipt_writes_anchored")
+            _lag = _raw("append_receipt_anchored_lag")
+            _pre = ("pre_anchor_migration_receipt_"
+                    "rollback_named_until_first_"
+                    "anchored_publish_not_closed")
+            _post = ("anchored_or_unconfigured_"
+                     "no_migration_window")
+            if not _rec_ok() or type(_dom) is not str \
+                    or type(_win) is not str \
+                    or _win not in (_pre, _post) \
+                    or not _nat(_anch) \
+                    or _anch > _seq103 + 1 \
+                    or not _blocked_ok():
+                return False
+            if _rec == "unconfigured_named_owed":
+                if _dom != "unconfigured_named_owed":
+                    return False
+            elif not (_dom.startswith("disclosure_")
+                      or _dom.startswith("earned_")) \
+                    or not all(_c in
+                        "abcdefghijklmnopqrstuvwxyz"
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                        "0123456789_.-" for _c in _dom) \
+                    or _dom != _dom.lower() \
+                    or "_named_named" in _dom \
+                    or "_proof_proof" in _dom \
+                    or "disclosure_disclosure" in _dom \
+                    or "earned_earned" in _dom \
+                    or _rep_word(_dom) \
+                    or _phrase_rep(_dom) \
+                    or _phrase_gap(_dom) \
+                    or _tok_rep(_dom, "proof") \
+                    or _tok_rep(_dom, "named") \
+                    or _tok_rep(_dom, "owed") \
+                    or _tok_rep(_dom, "disclosure") \
+                    or _tok_rep(_dom, "earned") \
+                    or _tok_rep(_dom, "root") \
+                    or _tok_rep(_dom, "separated") \
+                    or _tok_rep(_dom, "unconfigured") \
+                    or _tok_rep(_dom, "after") \
+                    or _tok_rep(_dom, "seen") \
+                    or "__" in _dom or ".." in _dom \
+                    or ".-" in _dom or "-." in _dom \
+                    or "._" in _dom or "_." in _dom \
+                    or "--" in _dom \
+                    or not (_dom.endswith(
+                        "_named_not_proof")
+                        or _dom.endswith("_named")
+                        or _dom.endswith(
+                            "not_restore_domain_proof")):
+                return False
+            _want_pre = _seq103 == 0 or (
+                _rec != "unconfigured_named_owed"
+                and _anch == 0)
+            if (_win == _pre) != _want_pre:
+                return False
+            if _rec in ("unconfigured_named_owed",
+                        "configured_migration_unverified"):
+                return _at is None and _writes is None \
+                    and _lag is None and (
+                        _anch == 0 or _rec ==
+                        "unconfigured_named_owed")
+            if not (_nat(_at)
+                    and 1 <= _at <= _seq103
+                    and _nat(_writes)
+                    and 1 <= _writes <= _seq103 + 1
+                    and _nat(_lag)
+                    and _anch <= _writes
+                    and _lag == _writes - _anch
+                    and _writes <= _seq103 - _at + 2):
+                return False
+            if _rec.startswith("configured_current"):
+                return _lag == 0 and _anch == _writes \
+                    and _writes >= _seq103 - _at + 1
+            return _rec == \
+                "configured_behind_heal_owed" \
+                and _lag in (0, 1)
+        def _alarms_place103():
+            if not _seq_ok() or not _has(
+                    "anchor_mode", "restore_scope",
+                    "restore_scope_bound",
+                    "restore_ancestor_placement",
+                    "ancestor_placement_attestation",
+                    "ancestor_placement_at_seq",
+                    "ancestor_placement_weakened_at_seq",
+                    "alarms", "blocked"):
+                return None
+            _mode, _scope = _raw("anchor_mode"), _raw(
+                "restore_scope")
+            _bound = _raw("restore_scope_bound")
+            _place = _raw("restore_ancestor_placement")
+            _attest = _raw("ancestor_placement_attestation")
+            _alarms = _raw("alarms")
+            if type(_mode) is not str or not _mode \
+                    or type(_scope) is not str \
+                    or type(_bound) is not str \
+                    or type(_place) is not str \
+                    or type(_attest) is not str \
+                    or type(_alarms) is not list \
+                    or not all(type(_a) is str
+                               for _a in _alarms) \
+                    or not _stamp_ok(_raw(
+                        "ancestor_placement_at_seq")) \
+                    or not _stamp_ok(_raw(
+                        "ancestor_placement_weakened_at_seq")) \
+                    or not _blocked_ok():
+                return False
+            if not all(_c in
+                    "abcdefghijklmnopqrstuvwxyz"
+                    "0123456789_+[]-:" for _c in _mode) \
+                    or _mode.startswith("+") \
+                    or _mode.endswith("+") \
+                    or _mode.startswith(":") \
+                    or _mode.endswith(":") \
+                    or "++" in _mode or "[]" in _mode \
+                    or "::" in _mode or "+:" in _mode \
+                    or ":+" in _mode or "[+" in _mode \
+                    or "+]" in _mode or "[[" in _mode \
+                    or "]]" in _mode or "[-" in _mode \
+                    or "-]" in _mode or "[:" in _mode \
+                    or ":]" in _mode \
+                    or _mode.count("[") \
+                    != _mode.count("]") \
+                    or not all(_c in
+                        "abcdefghijklmnopqrstuvwxyz_"
+                        for _c in _scope + _bound
+                        + _place + _attest):
+                return False
+            if ":" in _mode and (
+                    _mode.count(":") != 1
+                    or "+pre:" not in _mode
+                    or _mode.index(":")
+                    != _mode.index("+pre:") + 4):
+                return False
+            if _rep_word(_mode):
+                return False
+            if "][" in _mode:
+                return False
+            for _bi103, _bc103 in enumerate(_mode):
+                if _bc103 == "[" and (
+                        _bi103 == 0 or _mode[_bi103 - 1]
+                        not in "abcdefghijklmnopqrstuvwxyz"
+                        "0123456789_"):
+                    return False
+                if _bc103 == "]" and _bi103 + 1 \
+                        < len(_mode) and _mode[
+                        _bi103 + 1] in \
+                        "abcdefghijklmnopqrstuvwxyz" \
+                        "0123456789":
+                    return False
+            _msegs103 = _mode.split("+")
+            if len(set(_msegs103)) != len(_msegs103):
+                return False
+            _mstems103 = [_m103.split("[")[0]
+                          for _m103 in _msegs103]
+            if len(set(_mstems103)) != len(_mstems103):
+                return False
+            _cstems103 = [_m103.split(":")[-1]
+                          for _m103 in _mstems103]
+            if len(set(_cstems103)) != len(_cstems103):
+                return False
+            _bmode103 = _mode
+            for _ba103 in ("[hmac-sha256]",
+                    "[unauthenticated_no_key]",
+                    "[authenticated_unverified_override]",
+                    "[unauthenticated_downgrade_override]"):
+                _bmode103 = _bmode103.replace(_ba103, "")
+            if "[" in _bmode103 or "]" in _bmode103:
+                return False
+            _pat = _raw("ancestor_placement_at_seq")
+            _pweak = _raw(
+                "ancestor_placement_weakened_at_seq")
+            if _pat is not None and _pweak is not None \
+                    and _pweak < _pat:
+                return False
+            if not all(_a and all(_c in
+                    "abcdefghijklmnopqrstuvwxyz"
+                    "0123456789_" for _c in _a)
+                    for _a in _alarms):
+                return False
+            if _tok_dup103(_scope) or _tok_dup103(_bound) \
+                    or _tok_dup103(_place) \
+                    or _tok_dup103(_attest):
+                return False
+            if _bound != _restore_scope_bound(_scope):
+                return False
+            _expected = _restore_scope(_mode)
+            if _scope != _expected and not (
+                    _expected in (
+                        "operator_configured_external",
+                        "operator_configured_external_"
+                        "post_migration",
+                        "witness_external",
+                        "witness_external_post_migration")
+                    and _scope ==
+                    "default_sibling_parent_"
+                    "restore_unprotected"):
+                return False
+            if _place not in (
+                    "unverified", "none_weak_scope",
+                    "disclosure_only_same_tree",
+                    "earned_separate_mount_domain"):
+                return False
+            _earned = _attest in (
+                "operator_attested_labels_not_"
+                "restore_domain_proof",
+                "serial_unavailable_attested_only_"
+                "not_restore_domain_proof")
+            if _attest != "none_or_disclosure_only" \
+                    and not _earned:
+                return False
+            if (_place == "earned_separate_mount_domain") \
+                    != _earned:
+                return False
+            if _seq103 == 0:
+                return _scope == \
+                    "unverified_genesis_or_migration" \
+                    and _place == "unverified" \
+                    and "genesis_unverified" in _alarms
+            if _scope in ("unverified_genesis_or_migration",
+                          "unknown_unverified"):
+                return False
+            _clean = _scope in (
+                "operator_configured_external",
+                "operator_configured_external_post_migration",
+                "witness_external",
+                "witness_external_post_migration")
+            if _clean:
+                if _place not in (
+                        "disclosure_only_same_tree",
+                        "earned_separate_mount_domain"):
+                    return False
+            elif _place != "none_weak_scope":
+                return False
+            if len(_alarms) != len(set(_alarms)):
+                return False
+            _mode_alarms = anchor_alarms(_mode)
+            if not set(_mode_alarms) <= set(_alarms):
+                return False
+            _extras = set(_alarms) - set(_mode_alarms)
+            return _extras <= {
+                "append_witness_unauthenticated",
+                "append_witness_migration_unverified",
+                "append_witness_unconfigured_after_seen",
+                "append_witness_behind_heal_owed",
+                "append_witness_blocked",
+                "append_witness_shared_writable_named",
+                "repair_epoch_blocked",
+                "pre7_pruned_keys_underivable",
+                "anchor_refused",
+                "genesis_unverified"}
+        def _repair_bloom103():
+            if not _seq_ok() or not _has(
+                    "repair_count", "repair_epoch",
+                    "repair_chain", "repair_head",
+                    "repair_epoch_anchor",
+                    "repair_chain_digest", "repair_keys_hash",
+                    "bloom_repair_receipts",
+                    "repair_capacity_remaining",
+                    "pruned_segments",
+                    "pruned_bloom_fp_estimate", "blocked"):
+                return None
+            _count, _epoch = _raw("repair_count"), _raw(
+                "repair_epoch")
+            _chain, _cap = _raw("repair_chain"), _raw(
+                "repair_capacity_remaining")
+            _recs = _raw("bloom_repair_receipts")
+            _keys, _segs = _raw("repair_keys_hash"), _raw(
+                "pruned_segments")
+            _empty = ("5ae1625b488b3935122d8dd627fe575b"
+                      "388a5aa360378fa4407aad08baaed1e2")
+            if not _nat(_count) or not _nat(_epoch) \
+                    or not _nat(_cap) or not _nat(_recs) \
+                    or type(_chain) is not str \
+                    or _chain not in (
+                        "genesis_or_epoch_base",
+                        "recomputed_current_epoch",
+                        "legacy_base_unverified_named") \
+                    or type(_segs) is not list \
+                    or _cap > _REPAIR_CAP or _recs > 64 \
+                    or _recs > _count \
+                    or _cap > _REPAIR_CAP - _recs \
+                    or not _bloom_ok(_segs) \
+                    or not _blocked_ok():
+                return False
+            _rhead, _anchor = _raw("repair_head"), _raw(
+                "repair_epoch_anchor")
+            _digest = _raw("repair_chain_digest")
+            if _seq103 == 0:
+                return _count == 0 and _epoch == 0 \
+                    and _recs == 0 and _cap == _REPAIR_CAP \
+                    and _chain == "genesis_or_epoch_base" \
+                    and _keys is None and _rhead is None \
+                    and _anchor is None and _digest is None \
+                    and not _segs
+            if not _hex64(_keys) or not _hex64(_rhead) \
+                    or not _hex64(_digest) \
+                    or (_epoch == 0) != (_anchor is None) \
+                    or (_anchor is not None
+                        and not _hex64(_anchor)):
+                return False
+            _repair_hashes = [_keys, _rhead, _digest]
+            if _anchor is not None:
+                _repair_hashes.append(_anchor)
+            if len(set(_repair_hashes)) != \
+                    len(_repair_hashes):
+                return False
+            _others103 = {_v for _v in (
+                _raw("status_generation"),
+                _raw("append_witness_checkpoint_tail"),
+                _raw("head"),
+                _raw("append_receipt_chain"),
+                _raw("append_receipt_head_hash"))
+                if _hex64(_v)}
+            for _k103 in ("seen_txids",):
+                _v103 = _raw(_k103)
+                if type(_v103) is list:
+                    _others103.update(
+                        _v for _v in _v103 if _hex64(_v))
+            _sn103 = _raw("seen_name_hashes")
+            if type(_sn103) is list:
+                for _en103 in _sn103:
+                    if type(_en103) is list:
+                        _others103.update(
+                            _v for _v in _en103
+                            if _hex64(_v))
+            for _seg103 in _segs:
+                if type(_seg103) is not dict:
+                    continue
+                for _k103 in ("head", "commit"):
+                    if _hex64(_seg103.get(_k103)):
+                        _others103.add(_seg103[_k103])
+                for _k103 in ("heads", "name_hashes"):
+                    _h103 = _seg103.get(_k103)
+                    if type(_h103) is list:
+                        _others103.update(
+                            _v for _v in _h103
+                            if _hex64(_v))
+                _ent103 = _seg103.get("entries")
+                if type(_ent103) is list:
+                    for _e103 in _ent103:
+                        if type(_e103) is not dict:
+                            continue
+                        if _hex64(_e103.get(
+                                "txid_sha256")):
+                            _others103.add(
+                                _e103["txid_sha256"])
+                        _en103 = _e103.get("name_hashes")
+                        if type(_en103) is list:
+                            _others103.update(
+                                _v for _v in _en103
+                                if _hex64(_v))
+            _others103 |= _nested_hex103(_segs)
+            _others103 |= _nested_hex103(_raw(
+                "append_witness_checkpoint_entries"))
+            _others103 |= _nested_hex103(_raw(
+                "append_witness_log_entries"))
+            if _tok_dup103(_chain):
+                return False
+            if set(_repair_hashes) & _others103:
+                return False
+            for _seg103 in _segs:
+                if type(_seg103) is not dict:
+                    continue
+                _bl103 = _seg103.get("txid_bloom")
+                if _bl103 is None:
+                    continue
+                if type(_bl103) is not str \
+                        or len(_bl103) != _BLOOM_BITS // 4 \
+                        or not all(_c in
+                            "0123456789abcdef"
+                            for _c in _bl103):
+                    return False
+                _bits103 = bin(int(_bl103, 16)).count("1")
+                _cnt103 = _seg103.get("count")
+                if not _nat(_cnt103) or _cnt103 < 1 \
+                        or _bits103 < 1 \
+                        or _bits103 > _BLOOM_K * _cnt103:
+                    return False
+                _bent103 = _seg103.get("entries")
+                if type(_bent103) is list and \
+                        len(_bent103) != _cnt103:
+                    return False
+                _bheads103 = _seg103.get("heads")
+                if type(_bheads103) is list and \
+                        len(_bheads103) != _cnt103:
+                    return False
+                if _cnt103 == 1 \
+                        and "heads" in _seg103 \
+                        and _bheads103 is None \
+                        and _hex64(_seg103.get("head")):
+                    return False
+                _bsn103 = _seg103.get("name_hashes")
+                if _bent103 is None \
+                        and _bsn103 is None \
+                        and _cnt103 <= 4096:
+                    return False
+                if _bent103 is None \
+                        and type(_bsn103) is list \
+                        and _bsn103 and all(
+                        _hex64(_v) for _v in _bsn103) \
+                        and _cnt103 <= 4096:
+                    return False
+                if type(_bheads103) is list \
+                        and _bheads103 and all(
+                        _hex64(_v) for _v in _bheads103) \
+                        and (len(set(_bheads103))
+                        != len(_bheads103) or (
+                        _hex64(_seg103.get("head"))
+                        and _bheads103[-1]
+                        != _seg103["head"])):
+                    return False
+            if _cap < _REPAIR_CAP - max(_count, _recs) - 64:
+                return False
+            if _recs == 0 and _chain == \
+                    "genesis_or_epoch_base" \
+                    and _keys != _empty:
+                return False
+            if _chain == "recomputed_current_epoch" \
+                    and (_count < 1 or _cap >= _REPAIR_CAP):
+                return False
+            if _count == 0:
+                return _recs == 0 and _cap == _REPAIR_CAP \
+                    and _chain == "genesis_or_epoch_base" \
+                    and _keys == _empty
+            return True
+        def _windows103():
+            if not _seq_ok() or not _has(
+                    "append_witness",
+                    "coordinated_snapshot_replay",
+                    "identical_copy_window",
+                    "post_final_window",
+                    "receipt_rollback_window",
+"status_generation",
+                    "status_generation_auth",
+                    "status_generation_window",
+                    "state_auth", "blocked"):
+                return None
+            _wit = _raw("append_witness")
+            _ga, _gw = _raw("status_generation_auth"), _raw(
+                "status_generation_window")
+            _auth = _raw("state_auth")
+            if not _wit_ok() or type(_ga) is not str \
+                    or type(_gw) is not str \
+                    or not _hex64(_raw("status_generation")) \
+                    or _raw("status_generation") in {
+                        _v for _v in (
+                            _raw("head"),
+                            _raw("append_witness_"
+                                 "checkpoint_tail"),
+                            _raw("repair_head"),
+                            _raw("repair_chain_digest"),
+                            _raw("repair_keys_hash"))
+                        if _hex64(_v)} \
+                    or not _blocked_ok():
+                return False
+            _want = (
+                "append_witness_configured_current_"
+                "keyed_snapshot_replay_refused"
+                if _wit == "configured_current_keyed"
+                else "append_witness_configured_"
+                "unauthenticated_named_not_proof"
+                if _wit == "configured_current_"
+                "unauthenticated_named"
+                else "named_not_closed_external_"
+                "append_only_witness_owed")
+            if _raw("coordinated_snapshot_replay") != _want \
+                    or _raw("identical_copy_window") != (
+                        "same_inode_same_tick_"
+                        "identical_content_named_not_closed") \
+                    or _raw("post_final_window") != (
+                        "swap_after_final_recheck_named_"
+                        "caller_window_not_closed") \
+                    or _raw("receipt_rollback_window") != (
+                        "anchored_writes_head_in_state_"
+                        "anchor_coordinated_restore_incl_"
+                        "receipt_and_pre_anchor_migration_"
+                        "rollback_named_not_closed"):
+                return False
+            _hmac = _ga == "hmac-sha256" and _gw == (
+                "hmac_key_holder_authenticity_"
+                "unkeyed_recompute_forgery_named")
+            _unkeyed = _ga == (
+                "unkeyed_consistency_named_not_authenticity") \
+                and _gw == (
+                    "field_binding_consistency_"
+                    "recompute_forgery_named_not_authenticity")
+            if not (_hmac or _unkeyed):
+                return False
+            _gen103 = _raw("status_generation")
+            _others103 = {_v for _v in (
+                _raw("append_receipt_chain"),
+                _raw("append_receipt_head_hash"),
+                _raw("repair_epoch_anchor"))
+                if _hex64(_v)}
+            _sn103 = _raw("seen_name_hashes")
+            if type(_sn103) is list:
+                for _en103 in _sn103:
+                    if type(_en103) is list:
+                        _others103.update(
+                            _v for _v in _en103
+                            if _hex64(_v))
+            _tx103 = _raw("seen_txids")
+            if type(_tx103) is list:
+                _others103.update(
+                    _v for _v in _tx103 if _hex64(_v))
+            _segs103 = _raw("pruned_segments")
+            if type(_segs103) is list:
+                for _seg103 in _segs103:
+                    if type(_seg103) is not dict:
+                        continue
+                    for _k103 in ("head", "commit"):
+                        if _hex64(_seg103.get(_k103)):
+                            _others103.add(_seg103[_k103])
+                    for _k103 in ("heads", "name_hashes"):
+                        _h103 = _seg103.get(_k103)
+                        if type(_h103) is list:
+                            _others103.update(
+                                _v for _v in _h103
+                                if _hex64(_v))
+                    _ent103 = _seg103.get("entries")
+                    if type(_ent103) is list:
+                        for _e103 in _ent103:
+                            if type(_e103) is not dict:
+                                continue
+                            if _hex64(_e103.get(
+                                    "txid_sha256")):
+                                _others103.add(
+                                    _e103["txid_sha256"])
+                            _en103 = _e103.get(
+                                "name_hashes")
+                            if type(_en103) is list:
+                                _others103.update(
+                                    _v for _v in _en103
+                                    if _hex64(_v))
+            _others103 |= _nested_hex103(
+                _raw("pruned_segments"))
+            _others103 |= _nested_hex103(
+                _raw("seen_name_hashes"))
+            if _gen103 in _others103:
+                return False
+            _gsegs103 = _raw("pruned_segments")
+            if type(_gsegs103) is list:
+                for _gseg103 in _gsegs103:
+                    if type(_gseg103) is dict \
+                            and _gseg103.get(
+                                "heads") is None \
+                            and _gseg103.get(
+                                "name_hashes") is None \
+                            and type(_gseg103.get(
+                                "count")) is int \
+                            and 1 <= _gseg103["count"] \
+                            <= 4096 \
+                            and _hex64(
+                                _gseg103.get("head")):
+                        return False
+            if _seq103 == 0:
+                return _auth is None
+            if type(_auth) is not str or not _auth \
+                    or _auth.startswith(("+", "-", "_")) \
+                    or _auth.endswith(("+", "-", "_")) \
+                    or "++" in _auth or "--" in _auth \
+                    or "+-" in _auth or "-+" in _auth \
+                    or "_+" in _auth or "+_" in _auth \
+                    or _rep_word(_auth) \
+                    or _phrase_rep(_auth) \
+                    or _phrase_gap(_auth) \
+                    or _word_gap(_auth) \
+                    or _tok_rep(_auth, "hmac") \
+                    or _tok_rep(_auth, "sha256") \
+                    or _tok_rep(_auth, "unauthenticated") \
+                    or _tok_rep(_auth, "authenticated") \
+                    or _tok_rep(_auth, "key") \
+                    or _tok_rep(_auth, "no") \
+                    or _tok_rep(_auth, "legacy") \
+                    or _tok_rep(_auth, "fields") \
+                    or _tok_rep(_auth, "state") \
+                    or _tok_rep(_auth, "transplant") \
+                    or _tok_rep(_auth, "unverified") \
+                    or _tok_rep(_auth, "downgrade") \
+                    or "__" in _auth or not all(
+                    _c in "abcdefghijklmnopqrstuvwxyz"
+                    "0123456789_+-" for _c in _auth):
+                return False
+            _base = _auth.split("+state-transplant")[0]
+            if _auth != _base and _auth != _base + \
+                    "+state-transplant-override":
+                return False
+            if _base in ("hmac-sha256",
+                         "hmac-sha256+legacy_fields_"
+                         "unauthenticated"):
+                return _hmac
+            if _base in ("unauthenticated_no_key",
+                         "unauthenticated_downgrade_override"):
+                return _unkeyed
+            return _base == \
+                "authenticated_unverified_override"
+        def _legacy_bloom103():
+            if not _seq_ok() or not _has(
+                    "legacy_loc",
+                    "legacy_prefix_bound_entries",
+                    "pre7_rotation_due",
+                    "pre7_pruned_tombstone_keys",
+                    "pruned_segments",
+                    "pruned_bloom_fp_estimate",
+                    "append_witness",
+                    "append_witness_checkpoint_entries",
+                    "append_witness_domain", "anchor_mode",
+                    "alarms", "repair_epoch", "blocked"):
+                return None
+            _loc, _bound = _raw("legacy_loc"), _raw(
+                "legacy_prefix_bound_entries")
+            _due, _keys = _raw("pre7_rotation_due"), _raw(
+                "pre7_pruned_tombstone_keys")
+            _segs, _wit = _raw("pruned_segments"), _raw(
+                "append_witness")
+            _ent = _raw("append_witness_checkpoint_entries")
+            if type(_loc) is not str or not _nat(_bound) \
+                    or type(_due) is not bool \
+                    or type(_keys) is not str \
+                    or type(_segs) is not list \
+                    or not _wit_ok() or not _nat(_ent) \
+                    or not _bloom_ok(_segs) \
+                    or not _blocked_ok():
+                return False
+            if _bound > _seq103:
+                return False
+            if _bound > 0 and _ent < 1:
+                return False
+            _al103 = _raw("alarms")
+            if type(_al103) is not list or not all(
+                    type(_a) is str and len(_a) >= 4
+                    and _a[0] in
+                    "abcdefghijklmnopqrstuvwxyz"
+                    and _a[-1] in
+                    "abcdefghijklmnopqrstuvwxyz"
+                    and not _a.startswith("_")
+                    and not _a.endswith("_")
+                    and "__" not in _a
+                    and not _rep_word(_a)
+                    and not _phrase_rep(_a)
+                    and not _phrase_gap(_a)
+                    and not _word_gap(_a)
+                    and not _tok_rep(_a, "append")
+                    and not _tok_rep(_a, "witness")
+                    and not _tok_rep(_a, "owed")
+                    and not _tok_rep(_a, "unverified")
+                    and not _tok_rep(_a, "blocked")
+                    and all(
+                        _c in "abcdefghijklmnopqrstuvwxyz"
+                        "0123456789_" for _c in _a)
+                    for _a in _al103) \
+                    or len(_al103) != len(set(_al103)):
+                return False
+            if (_loc == "loc_unproven_named_bound_prefix_only") \
+                    != (_bound > 0):
+                return False
+            if _loc not in (
+                    "no_legacy_prefix",
+                    "loc_unproven_named_bound_prefix_only"):
+                return False
+            if _bound > 0:
+                if _wit in ("unconfigured_named_owed",
+                            "configured_genesis_unverified"):
+                    return False
+                _dom = _raw("append_witness_domain")
+                if type(_dom) is not str or _dom in (
+                        "unconfigured_named_owed",
+                        "unconfigured_after_seen_named"):
+                    return False
+                if _wit != "unconfigured_after_seen_named" \
+                        and not _bound < _ent:
+                    return False
+            if _due != (_keys == "underivable_named") \
+                    or _keys not in (
+                        "none_or_searchable",
+                        "underivable_named"):
+                return False
+            if _due:
+                _mode, _alarms = _raw("anchor_mode"), _raw(
+                    "alarms")
+                if not _segs or _raw("repair_epoch") != 0 \
+                        or type(_mode) is not str \
+                        or "pre7_pruned_keys_underivable" \
+                        not in _mode \
+                        or type(_alarms) is not list \
+                        or "pre7_pruned_keys_underivable" \
+                        not in _alarms:
+                    return False
+            if _due and _seq103 < 1:
+                return False
+            _lseen103 = set()
+            _ltx103 = _raw("seen_txids")
+            if type(_ltx103) is list:
+                _lseen103.update(
+                    _v for _v in _ltx103 if _hex64(_v))
+            if _hex64(_raw("head")):
+                _lseen103.add(_raw("head"))
+            _lseen103.update(
+                _v for _v in (
+                    _raw("repair_head"),
+                    _raw("repair_chain_digest"),
+                    _raw("repair_keys_hash"),
+                    _raw("repair_epoch_anchor"),
+                    _raw("append_receipt_chain"),
+                    _raw("append_receipt_head_hash"),
+                    _raw("append_witness_checkpoint_tail"),
+                    _raw("status_generation"))
+                if _hex64(_v))
+            if _tok_dup103(_loc) or _tok_dup103(_keys):
+                return False
+            if _nested_hex103(_segs) & _lseen103:
+                return False
+            _lcommits103 = [
+                _seg["commit"] for _seg in _segs
+                if type(_seg) is dict
+                and _hex64(_seg.get("commit"))]
+            if len(set(_lcommits103)) != len(_lcommits103):
+                return False
+            _prev = 0
+            for _seg in _segs:
+                if type(_seg) is not dict \
+                        or not _nat(_seg.get("count")) \
+                        or not _nat(_seg.get("upto_seq")) \
+                        or _seg["count"] < 1 \
+                        or _seg["upto_seq"] <= _prev \
+                        or _seg["upto_seq"] > _seq103 \
+                        or _seg["upto_seq"] - _prev \
+                        != _seg["count"]:
+                    return False
+                _lent103 = _seg.get("entries")
+                if type(_lent103) is list and \
+                        len(_lent103) != _seg["count"]:
+                    return False
+                _lheads103 = _seg.get("heads")
+                if type(_lheads103) is list and \
+                        len(_lheads103) != _seg["count"]:
+                    return False
+                if _seg["count"] == 1 \
+                        and "heads" in _seg \
+                        and _lheads103 is None \
+                        and _hex64(_seg.get("head")):
+                    return False
+                if type(_lheads103) is list \
+                        and _lheads103 and all(
+                        _hex64(_v) for _v in _lheads103) \
+                        and (len(set(_lheads103))
+                        != len(_lheads103) or (
+                        _hex64(_seg.get("head"))
+                        and _lheads103[-1]
+                        != _seg["head"])):
+                    return False
+                _lsn103 = _seg.get("name_hashes")
+                if _seg.get("head") is None \
+                        and _lsn103 is None \
+                        and _seg["count"] <= 4096:
+                    return False
+                if _seg.get("head") is None \
+                        and type(_lsn103) is list \
+                        and _lsn103 and all(
+                        _hex64(_v) for _v in _lsn103) \
+                        and _seg["count"] <= 4096:
+                    return False
+                _prev = _seg["upto_seq"]
+                _bl103 = _seg.get("txid_bloom")
+                if _bl103 is not None:
+                    if type(_bl103) is not str \
+                            or len(_bl103) \
+                            != _BLOOM_BITS // 4 \
+                            or not all(_c in
+                                "0123456789abcdef"
+                                for _c in _bl103):
+                        return False
+                    _bits103 = bin(
+                        int(_bl103, 16)).count("1")
+                    if _bits103 < 1 or _bits103 > \
+                            _BLOOM_K * _seg["count"]:
+                        return False
+            return True
+        for _tk103, _st103 in zip((
+                "receipt_chain_disjoint_checkpoint_nested_alarm_token_repeat_"
+                "conjunction_coherence_trust",
+                "segment_nested_disjoint_repair_chain_union_entry_none_"
+                "conjunction_coherence_trust",
+                "witness_domain_root_separated_unconfigured_repeat_tail_nested_disjoint_"
+                "conjunction_coherence_trust",
+                "receipt_domain_root_separated_unconfigured_repeat_counter_current_window_"
+                "conjunction_coherence_trust",
+                "placement_scope_bound_place_attest_token_dup_auth_stamp_"
+                "conjunction_coherence_trust",
+                "repair_bloom_checkpoint_nested_disjoint_chain_token_dup_count_"
+                "conjunction_coherence_trust",
+                "generation_auth_key_legacy_state_token_repeat_nested_disjoint_"
+                "conjunction_coherence_trust",
+                "legacy_bloom_segment_nested_disjoint_repair_loc_token_dup_"
+                "conjunction_coherence_trust"), (
+                _behind103(), _seen_seq103(),
+                _wit_domain103(), _rec_domain103(),
+                _alarms_place103(), _repair_bloom103(),
+                _windows103(), _legacy_bloom103())):
+            _coh103(_tk103, _st103)
+
     _finalize90()
     _finalize91()
     _finalize92()
@@ -44466,6 +46093,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize100()
     _finalize101()
     _finalize102()
+    _finalize103()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
