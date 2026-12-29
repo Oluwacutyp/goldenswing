@@ -12212,7 +12212,9 @@ def anchor_record_seq_check(pre, post, status,
                 and len(_alarms) <= 40
                 and all(type(_a) is str
                         and _a in _alarm_ok
-                        and _alarms.count(_a) <= (
+                        and sum(1 for _x in _alarms
+                                if type(_x) is str
+                                and _x == _a) <= (
                             2 if _a in _dup_ok
                             else 1)
                         for _a in _alarms))
@@ -26238,7 +26240,8 @@ def anchor_record_seq_check(pre, post, status,
                 return False
             if _due != (_keys == "underivable_named"):
                 return False
-            if _chain not in (
+            if type(_chain) is not str \
+                    or _chain not in (
                     "genesis_or_epoch_base",
                     "recomputed_current_epoch",
                     "legacy_base_unverified_named"):
@@ -26373,10 +26376,427 @@ def anchor_record_seq_check(pre, post, status,
                 _repair_capacity82(), _alarms_scope82())):
             _coh82(_tk82, _st82)
 
+    def _finalize83():
+        def _coh83(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (_tk[:-6] + "_missing_or_junk_"
+                             "named_not_authenticity")
+            elif _state:
+                info[_tk] = ("coherent_named_" +
+                             info["current_seq_trust"])
+            else:
+                info[_tk] = (_tk[:-6] + "_incoherent_"
+                             "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq83 = _raw("seq")
+        def _seq_ok83():
+            return _has("seq") and type(_seq83) is int \
+                and _seq83 >= 0
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        def _hex64(_v):
+            return type(_v) is str and len(_v) == 64 and \
+                all(_c in "0123456789abcdef" for _c in _v)
+        def _blocked_ok():
+            return _raw("blocked") is None
+        def _head_names83():
+            if not _seq_ok83() or not _has(
+                    "head", "seen_txids",
+                    "seen_name_hashes", "state_auth",
+                    "blocked"):
+                return None
+            _head = _raw("head")
+            _seen = _raw("seen_txids")
+            _names = _raw("seen_name_hashes")
+            _auth = _raw("state_auth")
+            if type(_seen) is not list \
+                    or type(_names) is not list \
+                    or len(_seen) != len(_names) \
+                    or any(not _hex64(_x) for _x in _seen) \
+                    or len(_seen) != len(set(_seen)) \
+                    or not _blocked_ok():
+                return False
+            for _entry in _names:
+                if _entry is not None and (
+                        type(_entry) is not list
+                        or any(not _hex64(_x)
+                               for _x in _entry)
+                        or len(_entry)
+                        != len(set(_entry))):
+                    return False
+            if type(_auth) is not str \
+                    and _auth is not None:
+                return False
+            _auth_ok = type(_auth) is str \
+                and _auth in _state_auth_values
+            if _seq83 == 0:
+                return (_head is None
+                        or _hex64(_head)) \
+                    and (_auth is None or _auth_ok)
+            return _hex64(_head) \
+                and _head not in _seen and _auth_ok
+        def _receipt_bundle83():
+            if not _seq_ok83() or not _has(
+                    "append_receipt",
+                    "append_receipt_at_seq",
+                    "append_receipt_chain",
+                    "append_receipt_head_hash",
+                    "append_receipt_writes",
+                    "append_receipt_writes_anchored",
+                    "append_receipt_anchored_lag",
+                    "blocked"):
+                return None
+            _rec = _raw("append_receipt")
+            _at = _raw("append_receipt_at_seq")
+            _chain = _raw("append_receipt_chain")
+            _hh = _raw("append_receipt_head_hash")
+            _writes = _raw("append_receipt_writes")
+            _anch = _raw(
+                "append_receipt_writes_anchored")
+            _lag = _raw("append_receipt_anchored_lag")
+            if type(_rec) is not str \
+                    or _rec not in _RECEIPT_VALUES \
+                    or not _nat(_anch) \
+                    or not _blocked_ok():
+                return False
+            if _at is not None and (
+                    not _nat(_at) or _at > _seq83):
+                return False
+            if _hh is not None and not _hex64(_hh):
+                return False
+            if _rec == "unconfigured_named_owed":
+                return type(_chain) is str \
+                    and _chain == \
+                    "unconfigured_named_owed" \
+                    and _at is None \
+                    and _writes is None \
+                    and _lag is None
+            if _rec == "configured_migration_unverified" \
+                    and type(_chain) is str \
+                    and _chain == \
+                    "unconfigured_named_owed":
+                return _at is None and _hh is None \
+                    and _writes is None \
+                    and _lag is None and _anch == 0
+            if not _hex64(_chain) \
+                    or not _nat(_writes) \
+                    or not _nat(_lag) \
+                    or _anch > _writes \
+                    or _lag > _writes:
+                return False
+            if _rec.startswith("configured_current") \
+                    and _seq83 > 0 and _writes < 1:
+                return False
+            return True
+        def _witness_bundle83():
+            if not _seq_ok83() or not _has(
+                    "append_witness",
+                    "append_witness_checkpoint_entries",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_exact",
+                    "append_witness_checkpoint_tail",
+                    "append_witness_domain",
+                    "blocked"):
+                return None
+            _wit = _raw("append_witness")
+            _entries = _raw(
+                "append_witness_checkpoint_entries")
+            _log = _raw("append_witness_log_entries")
+            _exact = _raw(
+                "append_witness_checkpoint_exact")
+            _tail = _raw(
+                "append_witness_checkpoint_tail")
+            _dom = _raw("append_witness_domain")
+            if type(_wit) is not str \
+                    or _wit not in _APPEND_VALUES \
+                    or not _nat(_entries) \
+                    or type(_exact) is not bool \
+                    or type(_dom) is not str or not _dom \
+                    or not _blocked_ok():
+                return False
+            if _tail is not None and not _hex64(_tail):
+                return False
+            if _log is not None and not _nat(_log):
+                return False
+            if _wit == "unconfigured_named_owed":
+                return _entries == 0 and _log is None \
+                    and _exact is False \
+                    and _tail is None
+            if _wit == "unconfigured_after_seen_named":
+                return _log is None \
+                    and _exact is False
+            if _entries > 0 and _tail is None:
+                return False
+            if _exact and not (
+                    _nat(_log) and _log == _entries):
+                return False
+            if _nat(_log) and _log < _entries:
+                return False
+            return True
+        def _placement_bound83():
+            if not _seq_ok83() or not _has(
+                    "restore_ancestor_placement",
+                    "ancestor_placement_attestation",
+                    "ancestor_placement_at_seq",
+                    "ancestor_placement_weakened_at_seq",
+                    "restore_scope",
+                    "restore_scope_bound", "blocked"):
+                return None
+            _place = _raw("restore_ancestor_placement")
+            _att = _raw(
+                "ancestor_placement_attestation")
+            _at = _raw("ancestor_placement_at_seq")
+            _weak = _raw(
+                "ancestor_placement_weakened_at_seq")
+            _scope = _raw("restore_scope")
+            _bound = _raw("restore_scope_bound")
+            if type(_place) is not str \
+                    or type(_att) is not str \
+                    or type(_scope) is not str \
+                    or type(_bound) is not str \
+                    or not _blocked_ok():
+                return False
+            for _v in (_at, _weak):
+                if _v is not None and (
+                        not _nat(_v) or _v > _seq83):
+                    return False
+            _earned_att = (
+                "operator_attested_labels_"
+                "not_restore_domain_proof",
+                "serial_unavailable_attested_"
+                "only_not_restore_domain_proof")
+            if _place == "earned_separate_mount_domain":
+                if _att not in _earned_att \
+                        or _at is None \
+                        or (_weak is not None
+                            and _weak >= _at):
+                    return False
+            elif _att != "none_or_disclosure_only":
+                return False
+            if _scope in ("operator_configured_external",
+                          "witness_external"):
+                return _bound == (
+                    "dir_and_parent_only_ancestor_"
+                    "restore_unprotected")
+            if _scope in (
+                    "witness_external_post_migration",
+                    "operator_configured_external_"
+                    "post_migration"):
+                return _bound == (
+                    "dir_and_parent_only_post_"
+                    "migration_ancestor_restore_"
+                    "unprotected")
+            if _scope == "unverified_genesis_or_migration":
+                return _bound == \
+                    "unverified_no_restore_bound"
+            return _bound == \
+                "none_parent_restore_unprotected"
+        def _generation_mode83():
+            if not _seq_ok83() or not _has(
+                    "status_generation",
+                    "status_generation_auth",
+                    "status_generation_window",
+                    "anchor_mode", "state_auth",
+                    "blocked"):
+                return None
+            _gen = _raw("status_generation")
+            _auth = _raw("status_generation_auth")
+            _win = _raw("status_generation_window")
+            _mode = _raw("anchor_mode")
+            _state = _raw("state_auth")
+            if not _hex64(_gen) \
+                    or type(_mode) is not str \
+                    or not _mode \
+                    or not _blocked_ok():
+                return False
+            _pairs = {
+                "hmac-sha256":
+                    "hmac_key_holder_authenticity_"
+                    "unkeyed_recompute_forgery_named",
+                "junk_key_refused_generation_"
+                "never_verifies":
+                    "junk_key_blocked_generation_"
+                    "named_never_verifies",
+                "unkeyed_consistency_named_"
+                "not_authenticity":
+                    "field_binding_consistency_"
+                    "recompute_forgery_named_not_"
+                    "authenticity"}
+            if type(_auth) is not str \
+                    or type(_win) is not str:
+                return False
+            if _pairs.get(_auth) != _win:
+                return False
+            if _auth == "hmac-sha256" and _seq83 > 0:
+                return type(_state) is str \
+                    and _state in _state_auth_values
+            if type(_state) is str \
+                    and _state.startswith("hmac-sha256") \
+                    and _auth == (
+                        "unkeyed_consistency_named_"
+                        "not_authenticity"):
+                return False
+            return True
+        def _repair_bundle83():
+            if not _seq_ok83() or not _has(
+                    "repair_chain", "repair_head",
+                    "repair_epoch_anchor",
+                    "repair_chain_digest",
+                    "repair_keys_hash", "repair_count",
+                    "repair_epoch",
+                    "repair_capacity_remaining",
+                    "bloom_repair_receipts", "blocked"):
+                return None
+            _chain = _raw("repair_chain")
+            _head = _raw("repair_head")
+            _anchor = _raw("repair_epoch_anchor")
+            _digest = _raw("repair_chain_digest")
+            _keys = _raw("repair_keys_hash")
+            _count = _raw("repair_count")
+            _epoch = _raw("repair_epoch")
+            _cap = _raw("repair_capacity_remaining")
+            _receipts = _raw("bloom_repair_receipts")
+            if type(_chain) is not str \
+                    or _chain not in (
+                    "genesis_or_epoch_base",
+                    "recomputed_current_epoch",
+                    "legacy_base_unverified_named") \
+                    or not _nat(_count) \
+                    or not _nat(_epoch) \
+                    or not _nat(_cap) \
+                    or _cap > _REPAIR_CAP \
+                    or not _nat(_receipts) \
+                    or _receipts > 64 \
+                    or not _blocked_ok():
+                return False
+            for _v in (_head, _anchor, _digest, _keys):
+                if _v is not None and not _hex64(_v):
+                    return False
+            if _seq83 == 0:
+                return _count == 0 and _epoch == 0 \
+                    and _receipts == 0
+            if not _hex64(_digest) \
+                    or not _hex64(_head):
+                return False
+            if _chain == "recomputed_current_epoch" \
+                    and _count == 0:
+                return False
+            return True
+        def _bloom_seen83():
+            if not _seq_ok83() or not _has(
+                    "pruned_bloom_fp_estimate",
+                    "pruned_segments", "seen_txids",
+                    "blocked"):
+                return None
+            _est = _raw("pruned_bloom_fp_estimate")
+            _segs = _raw("pruned_segments")
+            _seen = _raw("seen_txids")
+            if type(_segs) is not list \
+                    or type(_seen) is not list \
+                    or any(not _hex64(_x) for _x in _seen) \
+                    or not _blocked_ok():
+                return False
+            if _est is not None and (
+                    type(_est) not in (int, float)
+                    or isinstance(_est, bool)
+                    or not (0 <= _est <= 1)):
+                return False
+            _total = len(_seen)
+            _bloom_only = False
+            for _s in _segs:
+                if type(_s) is not dict \
+                        or not _nat(_s.get("count")) \
+                        or _s.get("count") == 0:
+                    return False
+                _total += _s["count"]
+                _entries = _s.get("entries")
+                if _entries is not None and (
+                        type(_entries) is not list
+                        or len(_entries) > _s["count"]):
+                    return False
+                if type(_s.get("txid_bloom")) is str \
+                        and not (
+                            type(_entries) is list
+                            and len(_entries)
+                            >= _s["count"]):
+                    _bloom_only = True
+            if _total < _seq83 \
+                    or _total - _seq83 > len(_seen):
+                return False
+            return (_est is not None) == _bloom_only
+        def _alarms_bound83():
+            if not _seq_ok83() or not _has(
+                    "alarms", "anchor_mode",
+                    "restore_scope",
+                    "restore_scope_bound",
+                    "state_auth", "blocked"):
+                return None
+            _alarms = _raw("alarms")
+            _mode = _raw("anchor_mode")
+            _scope = _raw("restore_scope")
+            _bound = _raw("restore_scope_bound")
+            _state = _raw("state_auth")
+            if type(_alarms) is not list \
+                    or any(type(_a) is not str
+                           for _a in _alarms) \
+                    or len(_alarms) != len(set(_alarms)) \
+                    or type(_mode) is not str or not _mode \
+                    or type(_scope) is not str \
+                    or type(_bound) is not str \
+                    or not _blocked_ok():
+                return False
+            if _seq83 == 0:
+                return "genesis_unverified" in _alarms \
+                    or _scope == \
+                    "unverified_genesis_or_migration"
+            if "genesis_unverified" in _alarms:
+                return False
+            if type(_state) is str \
+                    and _state == "unauthenticated_no_key" \
+                    and "unauthenticated" not in _alarms:
+                return False
+            if _scope.endswith("_unprotected") \
+                    and _bound != (
+                        "none_parent_restore_"
+                        "unprotected"):
+                return False
+            return True
+        for _tk83, _st83 in zip((
+                "head_seen_names_state_"
+                "conjunction_coherence_trust",
+                "receipt_chain_lag_bundle_"
+                "conjunction_coherence_trust",
+                "witness_tail_log_domain_"
+                "conjunction_coherence_trust",
+                "placement_attestation_bound_"
+                "conjunction_coherence_trust",
+                "generation_auth_window_mode_"
+                "conjunction_coherence_trust",
+                "repair_digest_keys_capacity_"
+                "conjunction_coherence_trust",
+                "bloom_estimate_seen_total_"
+                "conjunction_coherence_trust",
+                "alarms_scope_bound_mode_"
+                "conjunction_coherence_trust"), (
+                _head_names83(), _receipt_bundle83(),
+                _witness_bundle83(),
+                _placement_bound83(),
+                _generation_mode83(),
+                _repair_bundle83(), _bloom_seen83(),
+                _alarms_bound83())):
+            _coh83(_tk83, _st83)
+
     _finalize79()
     _finalize80()
     _finalize81()
     _finalize82()
+    _finalize83()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
