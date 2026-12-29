@@ -256,6 +256,6 @@ on the command line. See `docs/EC2_MT5_RUNBOOK.md`.
 Research/backtest/experiment trees (`backtest/`, `experiments/`,
 `research/`, `intelligence/`, `smc_reference/`, `godce/`, `modes/`,
 `v2_confluence/`) are not on the live path; they exist to measure
-before anything earns a wire. The test suite (25,990 test
-functions in 1798 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
+before anything earns a wire. `goldenswing/backtest/orderblock_marginal.py` measures each mined order-block validity filter (FVG after, unmitigated first touch, structure break, liquidity sweep before, HTF alignment, OTE zone) as a marginal delta over caller-declared closed outcomes, split by half — measurement only, no audited-stats claim, forecast BLOCKED, `live_allowed: False`. The test suite (26,001 test
+functions in 1799 files — pinned against the tree by`tests/test_stale_numbers.py`, so this line cannot silently
 rot) runs against a fake terminal in the build environment.
