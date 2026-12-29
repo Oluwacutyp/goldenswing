@@ -25164,11 +25164,15 @@ def anchor_record_seq_check(pre, post, status,
                     and _bound ==
                     "none_parent_restore_unprotected"):
                 return False
-            if _raw("identical_copy_window") != (
+            if type(_raw("identical_copy_window")) \
+                    is not str or _raw(
+                    "identical_copy_window") != (
                     "same_inode_same_tick_identical_"
                     "content_named_not_closed"):
                 return False
-            if _raw("post_final_window") != (
+            if type(_raw("post_final_window")) \
+                    is not str or _raw(
+                    "post_final_window") != (
                     "swap_after_final_recheck_named_"
                     "caller_window_not_closed"):
                 return False
@@ -25206,7 +25210,9 @@ def anchor_record_seq_check(pre, post, status,
                     or _rec not in _RECEIPT_VALUES \
                     or not _nat(_anch) or not _blocked_ok():
                 return False
-            if _raw("receipt_rollback_window") != (
+            if type(_raw("receipt_rollback_window")) \
+                    is not str or _raw(
+                    "receipt_rollback_window") != (
                     "anchored_writes_head_in_state_"
                     "anchor_coordinated_restore_incl_"
                     "receipt_and_pre_anchor_migration_"
@@ -26025,9 +26031,352 @@ def anchor_record_seq_check(pre, post, status,
                 _placement81(), _state_alarms81())):
             _coh81(_tk81, _st81)
 
+    def _finalize82():
+        def _coh82(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (_tk[:-6] + "_missing_or_junk_"
+                             "named_not_authenticity")
+            elif _state:
+                info[_tk] = ("coherent_named_" +
+                             info["current_seq_trust"])
+            else:
+                info[_tk] = (_tk[:-6] + "_incoherent_"
+                             "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq82 = _raw("seq")
+        def _seq_ok82():
+            return _has("seq") and type(_seq82) is int \
+                and _seq82 >= 0
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        def _hex64(_v):
+            return type(_v) is str and len(_v) == 64 and \
+                all(_c in "0123456789abcdef" for _c in _v)
+        def _blocked_ok():
+            return _raw("blocked") is None
+        def _seen_pruned_total82():
+            if not _seq_ok82() or not _has(
+                    "seen_txids", "pruned_segments",
+                    "blocked"):
+                return None
+            _seen = _raw("seen_txids")
+            _segs = _raw("pruned_segments")
+            if type(_seen) is not list \
+                    or type(_segs) is not list \
+                    or any(not _hex64(_x) for _x in _seen) \
+                    or len(_seen) != len(set(_seen)) \
+                    or not _blocked_ok():
+                return False
+            _total = len(_seen)
+            for _s in _segs:
+                if type(_s) is not dict \
+                        or not _nat(_s.get("count")) \
+                        or _s.get("count") == 0:
+                    return False
+                _entries = _s.get("entries")
+                if _entries is not None and (
+                        type(_entries) is not list
+                        or len(_entries) > _s["count"]):
+                    return False
+                _total += _s["count"]
+            return _total == _seq82
+        def _counter_delta82():
+            if not _seq_ok82() or not _has(
+                    "append_witness", "append_receipt",
+                    "append_witness_checkpoint_entries",
+                    "append_receipt_writes", "blocked"):
+                return None
+            _wit = _raw("append_witness")
+            _rec = _raw("append_receipt")
+            _entries = _raw(
+                "append_witness_checkpoint_entries")
+            _writes = _raw("append_receipt_writes")
+            if type(_wit) is not str or type(_rec) is not str \
+                    or _wit not in _APPEND_VALUES \
+                    or _rec not in _RECEIPT_VALUES \
+                    or not _nat(_entries) \
+                    or not _blocked_ok():
+                return False
+            if _writes is not None and not _nat(_writes):
+                return False
+            if _entries > _seq82 + 1:
+                return False
+            _wit_cur = _wit.startswith("configured_current")
+            _rec_cur = _rec.startswith("configured_current")
+            if _wit_cur and _entries < 1:
+                return False
+            if _rec_cur and not (
+                    _nat(_writes) and _writes >= 1
+                    and _writes <= _seq82 + 2):
+                return False
+            if _wit_cur and _rec_cur and _writes not in (
+                    _entries, _entries + 1):
+                return False
+            if _wit == "unconfigured_named_owed" \
+                    and _entries != 0:
+                return False
+            if _rec == "unconfigured_named_owed" \
+                    and _writes is not None:
+                return False
+            return True
+        def _domain_pair82():
+            if not _seq_ok82() or not _has(
+                    "append_witness", "append_receipt",
+                    "append_witness_domain",
+                    "append_witness_domain_at_seq",
+                    "append_receipt_domain", "blocked"):
+                return None
+            _wit = _raw("append_witness")
+            _rec = _raw("append_receipt")
+            _wdom = _raw("append_witness_domain")
+            _at = _raw("append_witness_domain_at_seq")
+            _rdom = _raw("append_receipt_domain")
+            if type(_wit) is not str or type(_rec) is not str \
+                    or _wit not in _APPEND_VALUES \
+                    or _rec not in _RECEIPT_VALUES \
+                    or type(_wdom) is not str or not _wdom \
+                    or type(_rdom) is not str or not _rdom \
+                    or not _blocked_ok():
+                return False
+            if _at is not None and (
+                    not _nat(_at) or _at > _seq82):
+                return False
+            if _wit == "unconfigured_named_owed":
+                if _wdom != "unconfigured_named_owed" \
+                        or _at is not None:
+                    return False
+            elif _wdom == "unconfigured_named_owed" \
+                    and _seq82 > 0:
+                return False
+            if _rec == "unconfigured_named_owed":
+                if _rdom != "unconfigured_named_owed":
+                    return False
+            elif _rdom == "unconfigured_named_owed" \
+                    and _seq82 > 0:
+                return False
+            if _wdom.startswith("earned_") and _at is None:
+                return False
+            return True
+        def _migration_window82():
+            if not _seq_ok82() or not _has(
+                    "witness_migration_at_seq",
+                    "append_witness_migration_at_seq",
+                    "restore_scope", "append_receipt",
+                    "append_receipt_writes_anchored",
+                    "append_receipt_migration_window",
+                    "blocked"):
+                return None
+            _mig = _raw("witness_migration_at_seq")
+            _amig = _raw("append_witness_migration_at_seq")
+            _scope = _raw("restore_scope")
+            _rec = _raw("append_receipt")
+            _anch = _raw("append_receipt_writes_anchored")
+            _win = _raw("append_receipt_migration_window")
+            if type(_scope) is not str \
+                    or type(_rec) is not str \
+                    or _rec not in _RECEIPT_VALUES \
+                    or not _nat(_anch) \
+                    or type(_win) is not str \
+                    or not _blocked_ok():
+                return False
+            for _v in (_mig, _amig):
+                if _v is not None and (
+                        not _nat(_v) or _v < 1
+                        or _v > _seq82):
+                    return False
+            if _scope.endswith("_post_migration") \
+                    and _mig is None:
+                return False
+            _pre = ("pre_anchor_migration_receipt_"
+                    "rollback_named_until_first_"
+                    "anchored_publish_not_closed")
+            _anchored = ("anchored_or_unconfigured_"
+                         "no_migration_window")
+            if _win not in (_pre, _anchored):
+                return False
+            if _seq82 == 0:
+                return _mig is None and _amig is None
+            if _rec != "unconfigured_named_owed" \
+                    and _anch == 0:
+                return _win == _pre
+            return _win == _anchored
+        def _legacy_pre7_82():
+            if not _seq_ok82() or not _has(
+                    "legacy_loc",
+                    "legacy_prefix_bound_entries",
+                    "pre7_rotation_due",
+                    "pre7_pruned_tombstone_keys",
+                    "repair_chain", "blocked"):
+                return None
+            _loc = _raw("legacy_loc")
+            _bound = _raw("legacy_prefix_bound_entries")
+            _due = _raw("pre7_rotation_due")
+            _keys = _raw("pre7_pruned_tombstone_keys")
+            _chain = _raw("repair_chain")
+            if type(_loc) is not str or not _nat(_bound) \
+                    or type(_due) is not bool \
+                    or type(_keys) is not str \
+                    or type(_chain) is not str \
+                    or not _blocked_ok():
+                return False
+            if _bound > _seq82:
+                return False
+            if (_bound > 0) != (
+                    _loc == "loc_unproven_named_"
+                            "bound_prefix_only"):
+                return False
+            if _bound == 0 and _loc != "no_legacy_prefix":
+                return False
+            if _keys not in ("none_or_searchable",
+                             "underivable_named"):
+                return False
+            if _due != (_keys == "underivable_named"):
+                return False
+            if _chain not in (
+                    "genesis_or_epoch_base",
+                    "recomputed_current_epoch",
+                    "legacy_base_unverified_named"):
+                return False
+            if _seq82 == 0:
+                return _bound == 0 and not _due \
+                    and _keys == "none_or_searchable"
+            return True
+        def _windows_replay82():
+            if not _seq_ok82() or not _has(
+                    "identical_copy_window",
+                    "post_final_window",
+                    "receipt_rollback_window",
+                    "coordinated_snapshot_replay",
+                    "append_witness", "blocked"):
+                return None
+            _wit = _raw("append_witness")
+            if type(_wit) is not str \
+                    or _wit not in _APPEND_VALUES \
+                    or not _blocked_ok():
+                return False
+            if type(_raw("identical_copy_window")) \
+                    is not str or _raw(
+                    "identical_copy_window") != (
+                    "same_inode_same_tick_identical_"
+                    "content_named_not_closed"):
+                return False
+            if type(_raw("post_final_window")) \
+                    is not str or _raw(
+                    "post_final_window") != (
+                    "swap_after_final_recheck_named_"
+                    "caller_window_not_closed"):
+                return False
+            if type(_raw("receipt_rollback_window")) \
+                    is not str or _raw(
+                    "receipt_rollback_window") != (
+                    "anchored_writes_head_in_state_"
+                    "anchor_coordinated_restore_incl_"
+                    "receipt_and_pre_anchor_migration_"
+                    "rollback_named_not_closed"):
+                return False
+            _want = (
+                "append_witness_configured_current_"
+                "keyed_snapshot_replay_refused"
+                if _wit == "configured_current_keyed"
+                else "append_witness_configured_"
+                     "unauthenticated_named_not_proof"
+                if _wit == ("configured_current_"
+                            "unauthenticated_named")
+                else "named_not_closed_external_"
+                     "append_only_witness_owed")
+            _snap = _raw("coordinated_snapshot_replay")
+            return type(_snap) is str and _snap == _want
+        def _repair_capacity82():
+            if not _seq_ok82() or not _has(
+                    "repair_count", "repair_epoch",
+                    "repair_capacity_remaining",
+                    "bloom_repair_receipts",
+                    "repair_chain", "blocked"):
+                return None
+            _count = _raw("repair_count")
+            _epoch = _raw("repair_epoch")
+            _cap = _raw("repair_capacity_remaining")
+            _receipts = _raw("bloom_repair_receipts")
+            _chain = _raw("repair_chain")
+            if not _nat(_count) or not _nat(_epoch) \
+                    or not _nat(_cap) \
+                    or not _nat(_receipts) \
+                    or _cap > _REPAIR_CAP \
+                    or _receipts > 64 \
+                    or type(_chain) is not str \
+                    or not _blocked_ok():
+                return False
+            if _chain == "recomputed_current_epoch" \
+                    and _count == 0:
+                return False
+            if _seq82 == 0:
+                return _count == 0 and _epoch == 0 \
+                    and _receipts == 0
+            return True
+        def _alarms_scope82():
+            if not _seq_ok82() or not _has(
+                    "alarms", "anchor_mode", "restore_scope",
+                    "state_auth", "blocked"):
+                return None
+            _alarms = _raw("alarms")
+            _mode = _raw("anchor_mode")
+            _scope = _raw("restore_scope")
+            _state = _raw("state_auth")
+            if type(_alarms) is not list \
+                    or any(type(_a) is not str
+                           for _a in _alarms) \
+                    or len(_alarms) != len(set(_alarms)) \
+                    or type(_mode) is not str or not _mode \
+                    or type(_scope) is not str \
+                    or not _blocked_ok():
+                return False
+            if _seq82 == 0:
+                return _state is None or (
+                    type(_state) is str and _state in (
+                        "unauthenticated_no_key",
+                        "hmac-sha256"))
+            if type(_state) is not str:
+                return False
+            if "genesis_unverified" in _alarms:
+                return False
+            if _scope.endswith("_unprotected") and not any(
+                    _a.endswith("_unprotected")
+                    for _a in _alarms):
+                return False
+            return True
+        for _tk82, _st82 in zip((
+                "seen_pruned_seq_total_"
+                "conjunction_coherence_trust",
+                "witness_receipt_counter_delta_"
+                "conjunction_coherence_trust",
+                "domain_pair_stamp_bound_"
+                "conjunction_coherence_trust",
+                "migration_stamps_scope_window_"
+                "conjunction_coherence_trust",
+                "legacy_pre7_rotation_trio_"
+                "conjunction_coherence_trust",
+                "windows_replay_witness_exact_"
+                "conjunction_coherence_trust",
+                "repair_capacity_count_epoch_"
+                "conjunction_coherence_trust",
+                "alarms_mode_scope_genesis_"
+                "conjunction_coherence_trust"), (
+                _seen_pruned_total82(), _counter_delta82(),
+                _domain_pair82(), _migration_window82(),
+                _legacy_pre7_82(), _windows_replay82(),
+                _repair_capacity82(), _alarms_scope82())):
+            _coh82(_tk82, _st82)
+
     _finalize79()
     _finalize80()
     _finalize81()
+    _finalize82()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
