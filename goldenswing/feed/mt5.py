@@ -55,7 +55,10 @@ _log = logging.getLogger(__name__)
 from ..live.hierarchy import STACK_TFS, TF_MINUTES
 from ..state_io import replace_with_retry
 from ._dissent import (
+    _FED19_AUTH19,
     _FEE18_AUTH18,
+    _fed19_bad,
+    _fed19_identity,
     _fee18_bad,
     _fee18_identity,
 )
@@ -367,7 +370,7 @@ def _safe_text(value, *, secrets=(), limit=240) -> str:
     # Feed18 honest authority-18 telemetry counter
     # stands verbatim (sworn_session=1).
     if isinstance(value, str) and re.fullmatch(
-            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?",
+            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded|mandated|commissioned|inaugurated|proclaimed|chartered|credentialed|legitimized|legitimised|conclusive|irrevocable|binding|sovereign|supreme|imperial|consecrated|sanctified|empowered|designated|appointed|declared|hallowed|exalted|entrusted|delegated)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?",
             str.__str__(value).strip()):
         return str.__str__(value).strip()[:limit]
     try:
@@ -982,7 +985,13 @@ def _respelled_key(keys, canonical) -> object:
             "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
             "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
             "guaranteed", "warranted", "crowned", "enthroned", "initialled",
-            "pledged", "bonded")
+            "pledged", "bonded",
+            "mandated", "commissioned", "inaugurated", "proclaimed",
+            "chartered", "credentialed", "legitimized", "legitimised",
+            "conclusive", "irrevocable", "binding", "sovereign",
+            "supreme", "imperial", "consecrated", "sanctified",
+            "empowered", "designated", "appointed", "declared",
+            "hallowed", "exalted", "entrusted", "delegated")
         for _s in ("connected", "healthy", "ok")}
     # Bare authority claim (feed17a audit): sealed /
     # accepted alone beside the print minted a verdict;
@@ -996,6 +1005,12 @@ def _respelled_key(keys, canonical) -> object:
         "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
         "guaranteed", "warranted", "crowned", "enthroned", "initialled",
         "pledged", "bonded",
+        "mandated", "commissioned", "inaugurated", "proclaimed",
+        "chartered", "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding", "sovereign",
+        "supreme", "imperial", "consecrated", "sanctified",
+        "empowered", "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated",
         "approved", "attested",
         "sanctioned", "legitimate", "legit",
         "officially", "authorised"}
@@ -1121,7 +1136,7 @@ _AUTHORITY_PHRASE15 = re.compile(
     r"definitive|authentic|approved|validated|authorised|"
     r"authorized|attested|endorsed|sanctioned|legitimate|"
     r"legit|officially|accepted|ratified|licensed|"
-    r"registered|notarized|witnessed|sealed|stamped|decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)"
+    r"registered|notarized|witnessed|sealed|stamped|decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded|mandated|commissioned|inaugurated|proclaimed|chartered|credentialed|legitimized|legitimised|conclusive|irrevocable|binding|sovereign|supreme|imperial|consecrated|sanctified|empowered|designated|appointed|declared|hallowed|exalted|entrusted|delegated)"
     r"\s+(?:close|bid|ask|mid|price|"
     r"symbol|instrument|complete|connected|healthy|demo|"
     r"password|pass|pwd|token)\b")
@@ -1144,7 +1159,12 @@ def _extra_dissent15(value, depth=0) -> bool:
             _fee18_identity(_text18.strip())
             is not None
             and _text18.strip().casefold()
-            not in _FEE18_AUTH18)
+            not in _FEE18_AUTH18) or _fed19_bad(
+            _text18, secret_claims=False) or (
+            _fed19_identity(_text18.strip())
+            is not None
+            and _text18.strip().casefold()
+            not in _FED19_AUTH19)
     if depth <= 4 and value is not None and not isinstance(
             value, (bool, int, float, complex, str, bytes,
                     bytearray, list, tuple, set, frozenset,
@@ -7364,6 +7384,8 @@ _JUDGES16 = tuple(
     (_name, globals()[_name]) for _name in (
         "_CONFUSABLE13", "_decoded_spellings13",
         "_fee18_bad", "_fee18_identity",
+        "_fed19_bad", "_fed19_identity",
+        "_FED19_AUTH19",
         "_FEE18_AUTH18", 
         "_fold_key_text13", "_health_authority16",
         "_honest_norm13", "_nested_dissent13",

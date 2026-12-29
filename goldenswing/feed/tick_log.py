@@ -63,6 +63,7 @@ from ._dissent import (
     CONFUSABLE13 as _CONFUSABLE13,
 )
 from ._dissent import (
+    _fed19_bad,
     _fee18_bad,
 )
 from ._dissent import (
@@ -152,7 +153,13 @@ _AUTHORITY_SYMBOL16 = (
     "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
     "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
     "guaranteed", "warranted", "crowned", "enthroned", "initialled",
-    "pledged", "bonded")
+    "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated")
 
 
 def _dressed_symbol16(label: str) -> bool:
@@ -350,10 +357,22 @@ _KNOWN_TICK_NORM = frozenset(_norm_name(k) for k in _KNOWN_TICK_KEYS) | frozense
         "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
         "guaranteed", "warranted", "crowned", "enthroned", "initialled",
         "pledged", "bonded",
+        "mandated", "commissioned", "inaugurated", "proclaimed",
+        "chartered", "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding", "sovereign",
+        "supreme", "imperial", "consecrated", "sanctified",
+        "empowered", "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated",
         "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
         "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
         "guaranteed", "warranted", "crowned", "enthroned", "initialled",
         "pledged", "bonded", "approved", "attested",
+        "mandated", "commissioned", "inaugurated", "proclaimed",
+        "chartered", "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding", "sovereign",
+        "supreme", "imperial", "consecrated", "sanctified",
+        "empowered", "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated",
         "sanctioned", "legitimate", "legit",
         "officially", "authorised"))
 #: Row bound (data8b) for normalize_tick_frame.
@@ -418,6 +437,12 @@ _AUTHORITY15_LOCAL = frozenset((
     "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
     "guaranteed", "warranted", "crowned", "enthroned", "initialled",
     "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated",
     "confirmed", "accredited", "vetted", "proven"))
 _STEMS15_LOCAL = frozenset((
     "open", "high", "low", "close", "opening", "closing",
@@ -681,6 +706,10 @@ def _text_dissent14(text: str, _phrase=_phrase_dissent13,
         return True
     # Feed18 round18 note dress beside the print.
     if _fee18_bad(plain.strip(),
+                  secret_claims=False):
+        return True
+    # Feed19 round19 note dress beside the print.
+    if _fed19_bad(plain.strip(),
                   secret_claims=False):
         return True
     cleaned = _NEG14_RE.sub("current", plain)

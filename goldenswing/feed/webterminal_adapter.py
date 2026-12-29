@@ -53,6 +53,8 @@ from ._dissent import (
     CONFUSABLE13 as _CONFUSABLE13,
 )
 from ._dissent import (
+    _fed19_bad,
+    _fed19_identity,
     _fee18_bad,
     _fee18_identity,
 )
@@ -558,7 +560,7 @@ _AUTH14_RE = _re13.compile(
     r"sanctioned|legitimate|legit|official|officially|"
     r"authorised|authorized|accepted|ratified|"
     r"licensed|registered|notarized|witnessed|"
-    r"sealed|stamped|decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)\s+(?:measured|signal|"
+    r"sealed|stamped|decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded|mandated|commissioned|inaugurated|proclaimed|chartered|credentialed|legitimized|legitimised|conclusive|irrevocable|binding|sovereign|supreme|imperial|consecrated|sanctified|empowered|designated|appointed|declared|hallowed|exalted|entrusted|delegated)\s+(?:measured|signal|"
     r"trade|entry|source|verified|clearance|close|"
     r"bid|ask|price|connected|healthy|ok|demo)\b)")
 _NEG14_RE = _re13.compile(
@@ -610,7 +612,13 @@ _SYN14_SQUASH = _SYN14_SQUASH + tuple(
                "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
                "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
                "guaranteed", "warranted", "crowned", "enthroned", "initialled",
-               "pledged", "bonded")
+               "pledged", "bonded",
+               "mandated", "commissioned", "inaugurated", "proclaimed",
+               "chartered", "credentialed", "legitimized", "legitimised",
+               "conclusive", "irrevocable", "binding", "sovereign",
+               "supreme", "imperial", "consecrated", "sanctified",
+               "empowered", "designated", "appointed", "declared",
+               "hallowed", "exalted", "entrusted", "delegated")
     for _stem in ("measured", "signal", "trade",
                   "entry", "source", "verified",
                   "clearance", "close"))
@@ -626,7 +634,13 @@ _AUTH16_WHOLE = frozenset({
     "guaranteed", "warranted", "crowned", "enthroned", "initialled",
     # Round18 synonyms (feed18): bare decreed/sworn
     # beside the print served whole.
-    "pledged", "bonded"})
+    "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated"})
 # Birth-decoded token keywords (feed16c): a transformed/
 # encoded authority or dissent word beside a plain stem
 # (nccebirq measured, uu-official measured) is the same
@@ -641,6 +655,12 @@ _BIRTH_KEYWORDS16 = frozenset({
     "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
     "guaranteed", "warranted", "crowned", "enthroned", "initialled",
     "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated",
     "official", "certified", "accredited", "authorised",
     "authorized", "verified", "clearance", "permission",
     "granted", "measured", "signal", "trade", "entry",
@@ -698,7 +718,13 @@ _AUTH14_KEYS = frozenset({
     "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
     "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
     "guaranteed", "warranted", "crowned", "enthroned", "initialled",
-    "pledged", "bonded"})
+    "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated"})
 _SECRET14_KEYS = frozenset({
     "password", "passwd", "passphrase", "passcode",
     "secret", "token", "apikey", "privatekey", "credential",
@@ -756,7 +782,13 @@ _AUTH16 = (
     "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
     "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
     "guaranteed", "warranted", "crowned", "enthroned", "initialled",
-    "pledged", "bonded")
+    "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated")
 _STEM16 = (
     "connected", "healthy", "ok", "filled", "confirmed",
     "demo", "owner", "chat", "recipient", "sender",
@@ -787,7 +819,13 @@ _BARE16 = frozenset({
     "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
     "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
     "guaranteed", "warranted", "crowned", "enthroned", "initialled",
-    "pledged", "bonded"})
+    "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated"})
 _MORSE16 = {
     ".-": "a", "-...": "b", "-.-.": "c", "-..": "d",
     ".": "e", "..-.": "f", "--.": "g", "....": "h",
@@ -1139,7 +1177,7 @@ def _scrub16(clean: str, auth=True) -> str:
     if not isinstance(clean, str) or not clean:
         return clean
     if _re13.fullmatch(
-            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?", clean.strip()):
+            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded|mandated|commissioned|inaugurated|proclaimed|chartered|credentialed|legitimized|legitimised|conclusive|irrevocable|binding|sovereign|supreme|imperial|consecrated|sanctified|empowered|designated|appointed|declared|hallowed|exalted|entrusted|delegated)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?", clean.strip()):
         return clean
     if (_web17_bad(clean, prose=True, secret_only=not auth) or _web18_bad(clean, prose=True, secret_only=not auth)):
         return "[redacted]"
@@ -2662,6 +2700,17 @@ def _web17_bad(text, prose=False, secret_only=False):
     if not secret_only and _fee18_identity(
             text.strip()) is not None:
         return True
+    # Feed19 round19 dress: new seams, bracket
+    # chunks, keyboard/progressive/vigenere, xor,
+    # spelled/NATO, dit-dah morse, b58/utf7 and
+    # authority-19 beside feed stems; honest
+    # mandated_volume / supreme_session stand.
+    if _fed19_bad(text, prose=prose,
+                  secret_only=secret_only):
+        return True
+    if not secret_only and _fed19_identity(
+            text.strip()) is not None:
+        return True
     import re as _re
     low = text.lower()
     if len(text) > 512:
@@ -3626,7 +3675,7 @@ def _safe_detail(exc) -> str:
     # (feed16c) must not redact with its own judges.
     _restore_vocab()
     if _re13.fullmatch(
-            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?", detail.strip()):
+            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded|mandated|commissioned|inaugurated|proclaimed|chartered|credentialed|legitimized|legitimised|conclusive|irrevocable|binding|sovereign|supreme|imperial|consecrated|sanctified|empowered|designated|appointed|declared|hallowed|exalted|entrusted|delegated)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?", detail.strip()):
         return detail.strip()
     # Zero-width / percent-encoded key respellings
     # (pass\u200bword, %70assword) fold before redaction.
@@ -3867,7 +3916,13 @@ _WT_KNOWN_NORM = frozenset(
         "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
         "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
         "guaranteed", "warranted", "crowned", "enthroned", "initialled",
-        "pledged", "bonded"))
+        "pledged", "bonded",
+        "mandated", "commissioned", "inaugurated", "proclaimed",
+        "chartered", "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding", "sovereign",
+        "supreme", "imperial", "consecrated", "sanctified",
+        "empowered", "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated"))
 
 
 
@@ -4520,7 +4575,8 @@ for _frozen_name in (
         "_word16", "_auth16_pairs", "_auth16_text",
         "_forged16_key", "_secret16_text", "_scrub16",
         "_web17_bad", "_web18_bad", "_fee18_bad",
-        "_fee18_identity",
+        "_fee18_identity", "_fed19_bad",
+        "_fed19_identity",
         "_SECRET16_LABEL_RE", "_SECRET16_ASSIGN_RE",
         "_dressed14", "_scrub14", "_container14",
         "_extras14", "_tz14_bad", "_fold14", "_variants14",

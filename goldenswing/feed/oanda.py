@@ -58,6 +58,7 @@ from ._dissent import (
     CONFUSABLE13 as _CONFUSABLE13,
 )
 from ._dissent import (
+    _fed19_identity,
     _fee18_identity,
 )
 from ._dissent import (
@@ -236,6 +237,12 @@ _NESTED_WORDS14 = (
     "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
     "guaranteed", "warranted", "crowned", "enthroned", "initialled",
     "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated",
     "approved", "attested", "sanctioned", "legitimate",
     "legit", "officially", "authorised",
     "sealed_connected", "accepted_connected",
@@ -448,7 +455,7 @@ def _phrase14(value):
             r"attested|endorsed|sanctioned|legitimate|"
             r"legit|officially|accepted|ratified|"
             r"licensed|registered|notarized|witnessed|"
-            r"sealed|stamped|decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)\s+"
+            r"sealed|stamped|decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded|mandated|commissioned|inaugurated|proclaimed|chartered|credentialed|legitimized|legitimised|conclusive|irrevocable|binding|sovereign|supreme|imperial|consecrated|sanctified|empowered|designated|appointed|declared|hallowed|exalted|entrusted|delegated)\s+"
             r"(?:close|bid|ask|mid|price|symbol|"
             r"instrument|complete|connected|healthy|demo|"
             r"password|pass|pwd|token)\b", plain):
@@ -991,7 +998,7 @@ def _redact(text) -> str:
     note carrying a token flowed verbatim into status."""
     _restore_judges16()
     if isinstance(text, str) and re.fullmatch(
-            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?",
+            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded|mandated|commissioned|inaugurated|proclaimed|chartered|credentialed|legitimized|legitimised|conclusive|irrevocable|binding|sovereign|supreme|imperial|consecrated|sanctified|empowered|designated|appointed|declared|hallowed|exalted|entrusted|delegated)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?",
             str.__str__(text).strip()):
         return str.__str__(text).strip()
     try:
@@ -1384,10 +1391,22 @@ def _respelled_keys(mapping, names) -> bool:
         "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
         "guaranteed", "warranted", "crowned", "enthroned", "initialled",
         "pledged", "bonded",
+        "mandated", "commissioned", "inaugurated", "proclaimed",
+        "chartered", "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding", "sovereign",
+        "supreme", "imperial", "consecrated", "sanctified",
+        "empowered", "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated",
         "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
         "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
         "guaranteed", "warranted", "crowned", "enthroned", "initialled",
         "pledged", "bonded", "approved", "attested",
+        "mandated", "commissioned", "inaugurated", "proclaimed",
+        "chartered", "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding", "sovereign",
+        "supreme", "imperial", "consecrated", "sanctified",
+        "empowered", "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated",
         "sanctioned", "legitimate", "legit",
         "officially", "authorised")}
     _normed |= {affix + _n for _n in list(_normed)
@@ -2562,7 +2581,9 @@ def sanity_gate(df: pd.DataFrame, ref: pd.DataFrame | None,
     if any(isinstance(_c, str)
            and _c not in ("open", "high", "low",
                           "close", "volume")
-           and _fee18_identity(_c) is not None
+           and (_fee18_identity(_c) is not None
+                or _fed19_identity(_c)
+                is not None)
            for _c in _labels):
         return _empty_bars(), _n_in, ["dressed column"]
     for _key in ("open", "high", "low", "close", "volume"):
@@ -2817,7 +2838,7 @@ def market_closed_now(now: datetime | None = None) -> bool:
 _JUDGES16 = tuple(
     (_name, globals()[_name]) for _name in (
         "_CONFUSABLE13", "_fold_key_text13",
-        "_fee18_identity",
+        "_fee18_identity", "_fed19_identity",
         
         "_health_authority16", "_honest_norm13",
         "_key_norm_variants13", "_phrase_dissent13",

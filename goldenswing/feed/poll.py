@@ -210,10 +210,22 @@ _NESTED_WORDS14 = (
     "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
     "guaranteed", "warranted", "crowned", "enthroned", "initialled",
     "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated",
     "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
     "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
     "guaranteed", "warranted", "crowned", "enthroned", "initialled",
     "pledged", "bonded", "approved", "attested",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated",
     "sanctioned", "legitimate", "legit",
     "officially", "authorised", "demo")
 _DICT_VIEWS14 = (type({}.keys()), type({}.values()),
@@ -404,6 +416,12 @@ _AUTHORITY15_LOCAL = frozenset((
     "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
     "guaranteed", "warranted", "crowned", "enthroned", "initialled",
     "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated",
     "confirmed", "accredited", "vetted", "proven",
     # Round18 synonyms (data18): decreed/ordained/
     # blessed/anointed/canonized/enshrined/promulgated/
@@ -1318,7 +1336,7 @@ def _redact(text, _dress=_redact_dress14,
     exception carrying a token/URL-credential/home path
     flowed verbatim into status output."""
     if isinstance(text, str) and re.fullmatch(
-            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?",
+            r"(?:decreed|ordained|blessed|anointed|canonized|enshrined|promulgated|gazetted|countersigned|sworn|underwritten|guaranteed|warranted|crowned|enthroned|initialled|pledged|bonded|mandated|commissioned|inaugurated|proclaimed|chartered|credentialed|legitimized|legitimised|conclusive|irrevocable|binding|sovereign|supreme|imperial|consecrated|sanctified|empowered|designated|appointed|declared|hallowed|exalted|entrusted|delegated)_(?:session|volume|range|agent|pattern|envelope)=[0-9]+(?:\.[0-9]+)?",
             str.__str__(text).strip()):
         return str.__str__(text).strip()
     _pin = _pin_caches16()
@@ -2012,10 +2030,22 @@ def normalize_bars(raw: pd.DataFrame,
         "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
         "guaranteed", "warranted", "crowned", "enthroned", "initialled",
         "pledged", "bonded",
+        "mandated", "commissioned", "inaugurated", "proclaimed",
+        "chartered", "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding", "sovereign",
+        "supreme", "imperial", "consecrated", "sanctified",
+        "empowered", "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated",
         "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined",
         "promulgated", "gazetted", "countersigned", "sworn", "underwritten",
         "guaranteed", "warranted", "crowned", "enthroned", "initialled",
         "pledged", "bonded", "approved", "attested",
+        "mandated", "commissioned", "inaugurated", "proclaimed",
+        "chartered", "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding", "sovereign",
+        "supreme", "imperial", "consecrated", "sanctified",
+        "empowered", "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated",
         "sanctioned", "legitimate", "legit",
         "officially", "authorised")}
     _synonym_norms |= {affix + _n
