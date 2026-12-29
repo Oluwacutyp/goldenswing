@@ -24161,7 +24161,8 @@ def anchor_record_seq_check(pre, post, status,
                     or type(_place) is not str \
                     or not _blocked_ok():
                 return False
-            if _place not in (
+            if type(_place) is not str \
+                    or _place not in (
                     "earned_separate_mount_domain",
                     "disclosure_only_same_tree",
                     "none_weak_scope", "unverified"):
@@ -27093,12 +27094,919 @@ def anchor_record_seq_check(pre, post, status,
             _coh84(_tk84, _st84)
 
 
+    def _finalize85():
+        def _coh85(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (_tk[:-6] + "_missing_or_junk_"
+                             "named_not_authenticity")
+            elif _state:
+                info[_tk] = ("coherent_named_" +
+                             info["current_seq_trust"])
+            else:
+                info[_tk] = (_tk[:-6] + "_incoherent_"
+                             "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq85 = _raw("seq")
+        def _seq_ok85():
+            return _has("seq") and type(_seq85) is int \
+                and _seq85 >= 0
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        def _hex64(_v):
+            return type(_v) is str and len(_v) == 64 and \
+                all(_c in "0123456789abcdef" for _c in _v)
+        def _blocked_ok():
+            return _raw("blocked") is None
+        def _counter_parity85():
+            if not _seq_ok85() or not _has(
+                    "append_receipt",
+                    "append_receipt_writes",
+                    "append_receipt_writes_anchored",
+                    "append_receipt_anchored_lag",
+                    "append_witness",
+                    "append_witness_checkpoint_entries",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_exact",
+                    "blocked"):
+                return None
+            _rec = _raw("append_receipt")
+            _wit = _raw("append_witness")
+            _writes = _raw("append_receipt_writes")
+            _anch = _raw(
+                "append_receipt_writes_anchored")
+            _lag = _raw("append_receipt_anchored_lag")
+            _entries = _raw(
+                "append_witness_checkpoint_entries")
+            _log = _raw("append_witness_log_entries")
+            _exact = _raw(
+                "append_witness_checkpoint_exact")
+            if type(_rec) is not str \
+                    or _rec not in _RECEIPT_VALUES \
+                    or type(_wit) is not str \
+                    or _wit not in _APPEND_VALUES \
+                    or not _nat(_anch) \
+                    or not _nat(_entries) \
+                    or type(_exact) is not bool \
+                    or not _blocked_ok():
+                return False
+            if _writes is not None and (
+                    not _nat(_writes)
+                    or _anch > _writes):
+                return False
+            if _lag is not None and (
+                    not _nat(_lag)
+                    or (_writes is not None
+                        and _lag > _writes)):
+                return False
+            if _log is not None and (
+                    not _nat(_log) or _log < _entries):
+                return False
+            if _exact != (_nat(_log)
+                          and _log == _entries
+                          and _entries > 0):
+                # exact may be False with log==entries
+                # only when unconfigured retained.
+                if _exact or not (
+                        _wit.startswith(
+                            "unconfigured")
+                        or _entries == 0):
+                    return False
+            if _rec == "unconfigured_named_owed" \
+                    and (_writes is not None
+                         or _lag is not None):
+                return False
+            if _wit == "unconfigured_named_owed" \
+                    and (_entries != 0
+                         or _log is not None
+                         or _exact):
+                return False
+            if _wit == \
+                    "unconfigured_after_seen_named" \
+                    and (_log is not None or _exact):
+                return False
+            _rec_cur = _rec.startswith(
+                "configured_current")
+            _wit_cur = _wit.startswith(
+                "configured_current")
+            if _rec_cur and not _nat(_writes):
+                return False
+            if _wit_cur and _entries < 1:
+                return False
+            if _rec_cur and _wit_cur:
+                # Shared log counts every journal;
+                # receipt writes are per-dir.
+                return _entries >= _writes
+            return True
+        def _alarm_tokens85():
+            if not _seq_ok85() or not _has(
+                    "alarms", "anchor_mode",
+                    "restore_scope", "state_auth",
+                    "append_witness", "repair_epoch",
+                    "witness_migration_at_seq",
+                    "blocked"):
+                return None
+            _alarms = _raw("alarms")
+            _mode = _raw("anchor_mode")
+            _scope = _raw("restore_scope")
+            _state = _raw("state_auth")
+            if type(_alarms) is not list \
+                    or any(type(_a) is not str
+                           for _a in _alarms) \
+                    or len(_alarms) != len(set(_alarms)) \
+                    or type(_mode) is not str or not _mode \
+                    or type(_scope) is not str \
+                    or not _blocked_ok():
+                return False
+            _wit85 = _raw("append_witness")
+            _epoch85 = _raw("repair_epoch")
+            _mig85 = _raw("witness_migration_at_seq")
+            if type(_wit85) is not str \
+                    or _wit85 not in _APPEND_VALUES \
+                    or not _nat(_epoch85) \
+                    or (_mig85 is not None
+                        and not _nat(_mig85)):
+                return False
+            _extra85 = {
+                "append_witness_unconfigured_"
+                "after_seen":
+                    "unconfigured_after_seen_named",
+                "append_witness_migration_"
+                "unverified":
+                    "configured_migration_unverified",
+                "append_witness_behind_heal_owed":
+                    "configured_behind_heal_owed",
+                "append_witness_unauthenticated":
+                    "configured_current_"
+                    "unauthenticated_named",
+                "append_witness_shared_writable_"
+                "named":
+                    "configured_current_keyed_"
+                    "shared_writable_named"}
+            for _a in _alarms:
+                if _a in _ALARM_TOKENS:
+                    if _a in _mode:
+                        continue
+                    if _extra85.get(_a) == _wit85:
+                        continue
+                    return False
+                if _a == ("pre_rotation_predecessor_"
+                          "verified") and _a in _mode:
+                    continue
+                if _a == ("unauthenticated_anchor_"
+                          "fork_named") and (
+                        "fork" in _mode
+                        or _epoch85 > 0):
+                    continue
+                return False
+            for _tok85 in _ALARM_TOKENS:
+                if _tok85 in _mode \
+                        and _tok85 not in _alarms:
+                    return False
+            _known_seg85 = (
+                "anchored", "genesis", "migration",
+                "optout", "in_dir", "override",
+                "heal", "fork", "unavailable",
+                "shared", "unauthenticated",
+                "authenticated", "group_writable",
+                "writable", "unanchored", "witness",
+                "external", "sibling", "repair",
+                "bloom", "segment", "pre7",
+                "legacy", "checkpoint", "append",
+                "allow_rollback", "unchecked",
+                "hmac", "restore", "unverified",
+                "current", "mirrored", "adopted",
+                "incomparable", "behind",
+                "first_completion", "vetoed",
+                "armed", "missing", "home",
+                "parent", "ancestor", "configured",
+                "receipt", "epoch", "rotation",
+                "operator", "already", "probable",
+                "keys", "underivable", "anchor")
+            _segs85 = _mode.split("+")
+            if len(_segs85) != len(set(_segs85)):
+                return False
+            if any(_a85 != _b85 and _a85 in _b85
+                   and (_a85, _b85) != (
+                       "external_default_sibling",
+                       "external_default_sibling_"
+                       "migration_unverified")
+                   for _a85 in _segs85
+                   for _b85 in _segs85):
+                return False
+            _tags85 = (
+                r"(?:_(?:sticky_shared_parent|"
+                r"shared_parent|"
+                r"group_writable_parent))?"
+                r"(?:_shared_ancestor)?"
+                r"(?:_anchor_writable_by_others)?")
+            _seg_pats85 = (
+                r"in_dir_anchored\[[a-z0-9_+\-]+\]",
+                r"external_anchored\[[a-z0-9_+\-]+\]",
+                r"witness_anchored\[[a-z0-9_+\-]+\]",
+                r"anchor_genesis_unverified",
+                r"in_dir_missing_genesis_unverified",
+                r"in_dir_state_missing_override_"
+                r"(?:explicit|env_persistent)",
+                r"external_state_missing_override_"
+                r"(?:explicit|env_persistent)",
+                r"external_(?:configured_explicit|"
+                r"configured_env|default_sibling)"
+                + _tags85,
+                r"external_default_sibling_"
+                r"migration_unverified",
+                r"external_configured_"
+                r"migration_unverified",
+                r"external_default_sibling_present_"
+                r"anchored\[[a-z0-9_+\-]+\]",
+                r"external_default_sibling_present_"
+                r"heal_forward_ancestry_verified"
+                r"\[[a-z0-9_+\-]+\]",
+                r"external_optout_in_dir_only",
+                r"external_default_unavailable_"
+                r"(?:root|missing_parent|"
+                r"aliased_parent|shared_parent|"
+                r"unwritable_parent)_in_dir_only",
+                r"witness_migrated_at_seq_[0-9]+",
+                r"(?:default|configured)_sibling_"
+                r"parent_restore_unprotected",
+                r"allow_rollback_env_(?:armed|vetoed)",
+                r"append_witness_(?:current|"
+                r"unconfigured_after_seen|"
+                r"migration_unverified|"
+                r"behind_heal_owed|unauthenticated|"
+                r"shared_writable_named|anchored"
+                r"(?:\[[a-z0-9_+\-]+\])?)",
+                r"append_receipt_(?:current|mirrored)",
+                r"witness_(?:configured|anchored|"
+                r"unconfigured_after_seen|missing|"
+                r"home_shared|genesis_unverified|"
+                r"migration_unverified)"
+                r"(?:_[a-z0-9]+)*",
+                r"repair_(?:chain_incomparable|"
+                r"epoch_adopted_override|"
+                r"epoch_anchor_behind|"
+                r"epoch_anchor_pre_rotation|"
+                r"epoch_unverified_adopted|"
+                r"legacy_base_unverified)",
+                r"pre_rotation_predecessor_verified",
+                r"bloom_probable_repair_"
+                r"(?:operator|already_receipted)",
+                r"segment_replay_proof_missing",
+                r"pre7_pruned_keys_underivable",
+                r"genesis_unverified_first_completion",
+                r"legacy_fields_unauthenticated",
+                r"checkpoint_whole",
+                r"heal_forward", r"fork_unverified",
+                r"unchecked_reader_skip", r"unanchored",
+)
+            if any(not any(re.fullmatch(_pat85, _seg85)
+                           for _pat85 in _seg_pats85)
+                   for _seg85 in _segs85):
+                return False
+            _present85 = [_x for _x in _segs85
+                          if _x.startswith(
+                              "external_default_"
+                              "sibling_present_")]
+            if _present85:
+                if len(_present85) != 1:
+                    return False
+                if not any(_x in (
+                        "external_default_sibling_"
+                        "migration_unverified",
+                        "external_configured_"
+                        "migration_unverified",
+                        "external_optout_in_dir_only")
+                        for _x in _segs85):
+                    return False
+                if type(_state) is not str or \
+                        _present85[0] not in (
+                        "external_default_sibling_"
+                        "present_anchored["
+                        + _state.split("+")[0] + "]",
+                        "external_default_sibling_"
+                        "present_heal_forward_"
+                        "ancestry_verified["
+                        + _state.split("+")[0] + "]"):
+                    return False
+                if ("heal_forward" in _present85[0]) \
+                        != ("heal_forward" in _alarms):
+                    return False
+            if "external_configured_migration_" \
+                    "unverified" in _segs85:
+                _src85 = [_x for _x in _segs85
+                          if _x.startswith(
+                              "external_configured_"
+                              "explicit")
+                          or _x.startswith(
+                              "external_configured_env")]
+                if _scope != \
+                        "unverified_genesis_or_" \
+                        "migration" \
+                        or len(_src85) != 1 \
+                        or any(_x.startswith(
+                            "external_default_sibling")
+                            and "sibling_present_"
+                            not in _x
+                            for _x in _segs85) \
+                        or "default_sibling_parent_" \
+                        "restore_unprotected" \
+                        in _segs85:
+                    return False
+            if "allow_rollback_env_armed" in _segs85 \
+                    and "allow_rollback_env_vetoed" \
+                    in _segs85:
+                return False
+            for _seg85 in _segs85:
+                if not _seg85 or not any(
+                        _k in _seg85
+                        for _k in _known_seg85):
+                    return False
+            if _mig85 is not None and (
+                    "witness_migrated_at_seq_"
+                    + str(_mig85)) not in _mode:
+                return False
+            if "witness_migrated_at_seq_" in _mode \
+                    and _mig85 is None:
+                # Override statuses carry the segment
+                # with stamp in state, not field.
+                if not (type(_state) is str
+                        and "override" in _state):
+                    return False
+            if _seq85 == 0:
+                if _state is not None:
+                    return False
+                if _segs85[0] == \
+                        "anchor_genesis_unverified":
+                    if len(_segs85) < 2 or len(
+                            _segs85) > 3:
+                        return False
+                    if len(_segs85) == 3 and \
+                            _segs85[2] not in (
+                            "allow_rollback_env_armed",
+                            "allow_rollback_env_"
+                            "vetoed"):
+                        return False
+                    if "anchor_writable_by_others" \
+                            in _segs85[1]:
+                        return False
+                    return _scope == \
+                        "unverified_genesis_or_" \
+                        "migration" and set(
+                        _alarms) <= {
+                        "genesis_unverified",
+                        "group_writable_parent",
+                        "external_optout", "in_dir_only",
+                        "shared_parent", "shared_ancestor",
+                        "external_default_unavailable",
+                        "allow_rollback_env_armed"} \
+                        and (("external_optout"
+                              in _alarms)
+                             == _segs85[1].startswith(
+                                 "external_optout")) \
+                        and (("in_dir_only" in _alarms)
+                             == _segs85[1].endswith(
+                                 "in_dir_only")) \
+                        and (("shared_parent" in _alarms)
+                             == ("shared_parent"
+                                 in _segs85[1])) \
+                        and (("shared_ancestor"
+                              in _alarms)
+                             == ("shared_ancestor"
+                                 in _segs85[1])) \
+                        and (("group_writable_parent"
+                              in _alarms)
+                             == ("group_writable_parent"
+                                 in _segs85[1])) \
+                        and (("external_default_"
+                              "unavailable" in _alarms)
+                             == _segs85[1].startswith(
+                                 "external_default_"
+                                 "unavailable")) \
+                        and (("allow_rollback_env_"
+                              "armed" in _alarms)
+                             == ("allow_rollback_env_"
+                                 "armed" in _segs85))
+                if _segs85[0] not in (
+                        "in_dir_missing_genesis_"
+                        "unverified",
+                        "in_dir_state_missing_"
+                        "override_explicit",
+                        "in_dir_state_missing_"
+                        "override_env_persistent"):
+                    return False
+                if "override" not in _alarms:
+                    return False
+                if _segs85[-1] == \
+                        "external_optout_in_dir_only":
+                    return _scope == \
+                        "in_dir_only_restore_" \
+                        "unprotected" and set(
+                        _alarms) <= {
+                        "external_optout", "in_dir_only",
+                        "override"}
+                return _scope == \
+                    "unverified_genesis_or_migration" \
+                    and any(_x.startswith(
+                        "external_state_missing_"
+                        "override_") for _x in _segs85) \
+                    and set(_alarms) <= {
+                    "genesis_unverified", "override",
+                    "configured_sibling_parent_"
+                    "restore_unprotected",
+                    "default_sibling_parent_"
+                    "restore_unprotected",
+                    "group_writable_parent",
+                    "shared_parent", "shared_ancestor",
+                    "anchor_writable_by_others",
+                    "allow_rollback_env_armed"}
+            if "genesis_unverified" in _alarms:
+                return False
+            if type(_state) is str and _state.split(
+                    "+")[0] in (
+                    "unauthenticated_no_key",
+                    "unauthenticated_downgrade_"
+                    "override"):
+                if "unauthenticated" not in _alarms:
+                    return False
+            if type(_state) is str:
+                _base85 = _state.split("+")[0]
+                if ("[" + _base85 + "]") not in _mode:
+                    return False
+            _optout85 = "external_optout_in_dir_only" \
+                in _segs85
+            if _optout85 and any(
+                    _x.startswith("external_anchored")
+                    or (_x.startswith(
+                        "external_default_sibling")
+                        and "sibling_present_" not in _x)
+                    or _x.startswith(
+                        "external_configured_")
+                    or _x in (
+                        "default_sibling_parent_"
+                        "restore_unprotected",
+                        "configured_sibling_parent_"
+                        "restore_unprotected")
+                    for _x in _segs85):
+                return False
+            _optout_present85 = _optout85 and bool(
+                _present85)
+            _sib = ("default_sibling_parent_"
+                    "restore_unprotected")
+            if (_sib in _alarms) != (_sib in _mode) \
+                    and not _optout_present85:
+                return False
+            _expect85 = _restore_scope(_mode)
+            if _optout_present85 and _scope == _sib:
+                _expect85 = _scope
+            if _scope != _expect85 and not (
+                    _expect85 ==
+                    "operator_configured_external"
+                    and _scope == (
+                        "configured_sibling_parent_"
+                        "restore_unprotected")):
+                return False
+            if _scope == _sib and _sib not in _alarms \
+                    and not _optout_present85:
+                return False
+            if type(_state) is str and _state == \
+                    "unauthenticated_no_key":
+                return "unauthenticated" in _alarms \
+                    and "unauthenticated_no_key" \
+                    in _mode
+            if type(_state) is str and _state.startswith(
+                    "hmac-sha256"):
+                return "unauthenticated" not in _alarms
+            return True
+        def _segment_shape85():
+            if not _seq_ok85() or not _has(
+                    "pruned_segments", "seen_txids",
+                    "blocked"):
+                return None
+            _segs = _raw("pruned_segments")
+            _seen = _raw("seen_txids")
+            if type(_segs) is not list \
+                    or type(_seen) is not list \
+                    or any(not _hex64(_x) for _x in _seen) \
+                    or not _blocked_ok():
+                return False
+            _prev = -1
+            _total = len(_seen)
+            _all_tx85 = set()
+            for _s in _segs:
+                if type(_s) is not dict:
+                    return False
+                _count = _s.get("count")
+                _upto = _s.get("upto_seq")
+                if not _nat(_count) or _count == 0 \
+                        or not _nat(_upto) \
+                        or _upto <= _prev \
+                        or _upto > _seq85:
+                    return False
+                _prev = _upto
+                _total += _count
+                for _k in ("commit", "head"):
+                    _v = _s.get(_k)
+                    if _v is not None and not _hex64(_v):
+                        return False
+                _heads = _s.get("heads")
+                if _heads is not None and (
+                        type(_heads) is not list
+                        or any(not _hex64(_x)
+                               for _x in _heads)
+                        or len(_heads)
+                        != len(set(_heads))):
+                    return False
+                if _hex64(_s.get("head")) \
+                        and type(_heads) is list \
+                        and _heads \
+                        and _s["head"] not in _heads:
+                    return False
+                _entries = _s.get("entries")
+                if _entries is not None:
+                    if type(_entries) is not list \
+                            or len(_entries) > _count:
+                        return False
+                    _tx = []
+                    for _e in _entries:
+                        if type(_e) is not dict:
+                            return False
+                        _t = _e.get("txid_sha256")
+                        if _t is not None:
+                            if not _hex64(_t):
+                                return False
+                            _tx.append(_t)
+                        _nh = _e.get("name_hashes")
+                        if _nh is not None and (
+                                type(_nh) is not list
+                                or any(not _hex64(_x)
+                                       for _x in _nh)
+                                or len(_nh)
+                                != len(set(_nh))):
+                            return False
+                    if len(_tx) != len(set(_tx)) \
+                            or _all_tx85.intersection(
+                                _tx):
+                        return False
+                    _all_tx85.update(_tx)
+                _bloom = _s.get("txid_bloom")
+                if _bloom is not None and (
+                        type(_bloom) is not str
+                        or len(_bloom)
+                        != _BLOOM_BITS // 4
+                        or any(_c not in
+                               "0123456789abcdef"
+                               for _c in _bloom)):
+                    return False
+            if _seq85 == 0:
+                return not _segs and not _seen
+            return _total >= _seq85 \
+                and _total - _seq85 <= len(_seen)
+        def _seen_disjoint85():
+            if not _seq_ok85() or not _has(
+                    "head", "seen_txids",
+                    "seen_name_hashes",
+                    "pruned_segments", "blocked"):
+                return None
+            _head = _raw("head")
+            _seen = _raw("seen_txids")
+            _names = _raw("seen_name_hashes")
+            _segs = _raw("pruned_segments")
+            if type(_seen) is not list \
+                    or type(_names) is not list \
+                    or type(_segs) is not list \
+                    or len(_seen) != len(_names) \
+                    or any(not _hex64(_x) for _x in _seen) \
+                    or len(_seen) != len(set(_seen)) \
+                    or not _blocked_ok():
+                return False
+            for _entry in _names:
+                if _entry is not None and (
+                        type(_entry) is not list
+                        or any(not _hex64(_x)
+                               for _x in _entry)
+                        or len(_entry)
+                        != len(set(_entry))):
+                    return False
+            _seen_set = set(_seen)
+            for _s in _segs:
+                if type(_s) is not dict:
+                    return False
+                if _hex64(_head) and _hex64(
+                        _s.get("head")) and _s.get(
+                        "head") == _head:
+                    return False
+                _heads = _s.get("heads")
+                if type(_heads) is list and any(
+                        _hex64(_x) and _x == _head
+                        for _x in _heads):
+                    return False
+                _entries = _s.get("entries")
+                if type(_entries) is list:
+                    for _e in _entries:
+                        if type(_e) is dict \
+                                and _hex64(_e.get(
+                                    "txid_sha256")) \
+                                and _e.get(
+                                    "txid_sha256") \
+                                in _seen_set:
+                            return False
+            if _seq85 == 0:
+                return not _seen and (
+                    _head is None or _hex64(_head))
+            return _hex64(_head) \
+                and _head not in _seen_set
+        def _generation_state85():
+            if not _seq_ok85() or not _has(
+                    "status_generation_auth",
+                    "status_generation_window",
+                    "state_auth", "anchor_mode",
+                    "blocked"):
+                return None
+            _auth = _raw("status_generation_auth")
+            _win = _raw("status_generation_window")
+            _state = _raw("state_auth")
+            _mode = _raw("anchor_mode")
+            if type(_auth) is not str \
+                    or type(_win) is not str \
+                    or type(_mode) is not str or not _mode \
+                    or not _blocked_ok():
+                return False
+            _pairs85 = {
+                "hmac-sha256":
+                    "hmac_key_holder_authenticity_"
+                    "unkeyed_recompute_forgery_named",
+                "junk_key_refused_generation_"
+                "never_verifies":
+                    "junk_key_blocked_generation_"
+                    "named_never_verifies",
+                "unkeyed_consistency_named_"
+                "not_authenticity":
+                    "field_binding_consistency_"
+                    "recompute_forgery_named_not_"
+                    "authenticity"}
+            if _pairs85.get(_auth) != _win:
+                return False
+            if _seq85 == 0:
+                return _state is None or (
+                    type(_state) is str
+                    and _state in _state_auth_values)
+            if type(_state) is not str \
+                    or _state not in _state_auth_values:
+                return False
+            _gen_hmac = _auth == "hmac-sha256"
+            _state_hmac = _state.startswith(
+                "hmac-sha256")
+            _override85 = _state.split("+")[0] in (
+                "authenticated_unverified_override",
+                "unauthenticated_downgrade_override")
+            if _gen_hmac != _state_hmac \
+                    and not _override85:
+                return False
+            if _state_hmac:
+                return "hmac-sha256" in _mode
+            if _state == "unauthenticated_no_key":
+                return "unauthenticated_no_key" \
+                    in _mode
+            return True
+        def _placement_scope85():
+            if not _seq_ok85() or not _has(
+                    "restore_ancestor_placement",
+                    "ancestor_placement_attestation",
+                    "ancestor_placement_at_seq",
+                    "ancestor_placement_weakened_at_seq",
+                    "restore_scope",
+                    "restore_scope_bound", "blocked"):
+                return None
+            _place = _raw("restore_ancestor_placement")
+            _att = _raw(
+                "ancestor_placement_attestation")
+            _at = _raw("ancestor_placement_at_seq")
+            _weak = _raw(
+                "ancestor_placement_weakened_at_seq")
+            _scope = _raw("restore_scope")
+            _bound = _raw("restore_scope_bound")
+            if type(_place) is not str or _place not in (
+                    "earned_separate_mount_domain",
+                    "disclosure_only_same_tree",
+                    "none_weak_scope", "unverified") \
+                    or type(_att) is not str \
+                    or type(_scope) is not str \
+                    or type(_bound) is not str \
+                    or not _blocked_ok():
+                return False
+            for _v in (_at, _weak):
+                if _v is not None and (
+                        not _nat(_v) or _v > _seq85):
+                    return False
+            if _bound != _restore_scope_bound(_scope):
+                return False
+            _earned_att = (
+                "operator_attested_labels_"
+                "not_restore_domain_proof",
+                "serial_unavailable_attested_"
+                "only_not_restore_domain_proof")
+            if _place == "earned_separate_mount_domain":
+                return _att in _earned_att \
+                    and _at is not None \
+                    and (_weak is None or _weak < _at) \
+                    and _scope in (
+                        "operator_configured_external",
+                        "witness_external",
+                        "witness_external_post_migration",
+                        "operator_configured_external_"
+                        "post_migration")
+            if _att != "none_or_disclosure_only":
+                return False
+            if _place == "unverified":
+                return _scope in (
+                    "unverified_genesis_or_migration",
+                    "unknown_unverified") \
+                    or _seq85 == 0
+            if _place == "none_weak_scope":
+                return _scope in (
+                    "configured_sibling_parent_"
+                    "restore_unprotected",
+                    "configured_external_weak_"
+                    "unprotected",
+                    "witness_weak_unprotected",
+                    "witness_unconfigured_"
+                    "unprotected",
+                    "default_sibling_parent_"
+                    "restore_unprotected",
+                    "in_dir_only_restore_"
+                    "unprotected",
+                    "external_unavailable_"
+                    "unprotected")
+            # disclosure_only_same_tree: earned
+            # scope set only.
+            return _scope in (
+                "operator_configured_external",
+                "witness_external",
+                "witness_external_post_migration",
+                "operator_configured_external_"
+                "post_migration")
+        def _repair_epoch85():
+            if not _seq_ok85() or not _has(
+                    "repair_count", "repair_epoch",
+                    "repair_chain", "repair_head",
+                    "repair_epoch_anchor",
+                    "repair_chain_digest",
+                    "repair_keys_hash",
+                    "repair_capacity_remaining",
+                    "bloom_repair_receipts",
+                    "pruned_segments", "blocked"):
+                return None
+            _count = _raw("repair_count")
+            _epoch = _raw("repair_epoch")
+            _chain = _raw("repair_chain")
+            _anchor = _raw("repair_epoch_anchor")
+            _cap = _raw("repair_capacity_remaining")
+            _receipts = _raw("bloom_repair_receipts")
+            _segs = _raw("pruned_segments")
+            if not _nat(_count) or not _nat(_epoch) \
+                    or type(_chain) is not str \
+                    or _chain not in (
+                        "genesis_or_epoch_base",
+                        "recomputed_current_epoch",
+                        "legacy_base_unverified_named") \
+                    or not _nat(_cap) \
+                    or _cap > _REPAIR_CAP \
+                    or not _nat(_receipts) \
+                    or _receipts > 64 \
+                    or type(_segs) is not list \
+                    or not _blocked_ok():
+                return False
+            for _k in ("repair_head",
+                       "repair_chain_digest",
+                       "repair_keys_hash"):
+                _v = _raw(_k)
+                if _v is not None and not _hex64(_v):
+                    return False
+            if _anchor is not None \
+                    and not _hex64(_anchor):
+                return False
+            if _epoch == 0 and _anchor is not None:
+                return False
+            if _epoch > 0 and not _hex64(_anchor):
+                return False
+            if _chain == "recomputed_current_epoch" \
+                    and _count == 0:
+                return False
+            if _receipts > 0 and not _segs:
+                return False
+            if _seq85 == 0:
+                return _count == 0 and _epoch == 0 \
+                    and _receipts == 0 \
+                    and _cap == _REPAIR_CAP
+            return _hex64(_raw("repair_head")) \
+                and _hex64(_raw("repair_chain_digest")) \
+                and _hex64(_raw("repair_keys_hash"))
+        def _domain_stamp85():
+            if not _seq_ok85() or not _has(
+                    "append_witness",
+                    "append_witness_domain",
+                    "append_witness_domain_at_seq",
+                    "append_receipt",
+                    "append_receipt_domain",
+                    "append_receipt_at_seq",
+                    "blocked"):
+                return None
+            _wit = _raw("append_witness")
+            _wdom = _raw("append_witness_domain")
+            _wdat = _raw("append_witness_domain_at_seq")
+            _rec = _raw("append_receipt")
+            _rdom = _raw("append_receipt_domain")
+            _rat = _raw("append_receipt_at_seq")
+            if type(_wit) is not str \
+                    or _wit not in _APPEND_VALUES \
+                    or type(_rec) is not str \
+                    or _rec not in _RECEIPT_VALUES \
+                    or type(_wdom) is not str or not _wdom \
+                    or type(_rdom) is not str or not _rdom \
+                    or not _blocked_ok():
+                return False
+            for _v in (_wdat, _rat):
+                if _v is not None and (
+                        not _nat(_v) or _v > _seq85):
+                    return False
+            _earned = ("earned_separate_mount_domain_"
+                       "attested_not_restore_"
+                       "domain_proof")
+            if _wdat is not None and _wdom != _earned:
+                return False
+            if _wdom == _earned and _wdat is None:
+                return False
+            if _rat is not None and not _rec.startswith(
+                    "configured"):
+                return False
+            if _rec == "unconfigured_named_owed" \
+                    and _rdom != "unconfigured_named_owed":
+                return False
+            if _wit == "unconfigured_named_owed" \
+                    and _wdom != "unconfigured_named_owed":
+                return False
+            def _dom_ok85(_d):
+                return _d in (
+                    "unconfigured_named_owed",
+                    "unconfigured_after_seen_named",
+                    _earned) or (
+                    _d.startswith("disclosure_")
+                    and (_d.endswith(
+                        "_named_not_proof")
+                        or _d.endswith("_named")))
+            if not _dom_ok85(_wdom) \
+                    or not _dom_ok85(_rdom):
+                return False
+            if _wit.startswith("unconfigured") \
+                    and _wdom != \
+                    "unconfigured_named_owed":
+                return False
+            if _rec.startswith("configured_current") \
+                    and _wit.startswith(
+                        "configured_current"):
+                return _rdom != \
+                    "unconfigured_named_owed" \
+                    and _wdom != \
+                    "unconfigured_named_owed"
+            return True
+        for _tk85, _st85 in zip((
+                "receipt_witness_counter_parity_"
+                "conjunction_coherence_trust",
+                "alarms_mode_scope_tokens_"
+                "conjunction_coherence_trust",
+                "pruned_segment_shape_total_"
+                "conjunction_coherence_trust",
+                "seen_segment_head_disjoint_"
+                "conjunction_coherence_trust",
+                "generation_state_mode_"
+                "conjunction_coherence_trust",
+                "placement_scope_stamp_"
+                "conjunction_coherence_trust",
+                "repair_epoch_chain_capacity_"
+                "conjunction_coherence_trust",
+                "witness_receipt_domain_stamp_"
+                "conjunction_coherence_trust"), (
+                _counter_parity85(), _alarm_tokens85(),
+                _segment_shape85(), _seen_disjoint85(),
+                _generation_state85(),
+                _placement_scope85(),
+                _repair_epoch85(), _domain_stamp85())):
+            _coh85(_tk85, _st85)
+
+
     _finalize79()
     _finalize80()
     _finalize81()
     _finalize82()
     _finalize83()
     _finalize84()
+    _finalize85()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
