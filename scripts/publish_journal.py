@@ -23393,6 +23393,206 @@ def anchor_record_seq_check(pre, post, status,
                 _coord74(), _recwin74(),
                 _scopebound74(), _genstate74())):
             _coh74(_tk74, _st74)
+    def _finalize75():
+        def _coh75(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq75 = _raw("seq")
+        def _seq_ok75():
+            return _has("seq") \
+                and type(_seq75) is int \
+                and _seq75 >= 0
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        def _genwin75():
+            if not _seq_ok75() or not _has(
+                    "status_generation_auth",
+                    "status_generation_window",
+                    "blocked"):
+                return None
+            _auth = _raw("status_generation_auth")
+            _win = _raw("status_generation_window")
+            if type(_auth) is not str \
+                    or type(_win) is not str \
+                    or _raw("blocked") is not None:
+                return False
+            return (_auth, _win) in (
+                ("hmac-sha256",
+                 "hmac_key_holder_authenticity_"
+                 "unkeyed_recompute_forgery_named"),
+                ("junk_key_refused_generation_"
+                 "never_verifies",
+                 "junk_key_blocked_generation_"
+                 "named_never_verifies"),
+                ("unkeyed_consistency_named_"
+                 "not_authenticity",
+                 "field_binding_consistency_"
+                 "recompute_forgery_named_not_"
+                 "authenticity"))
+        def _legacy75():
+            if not _seq_ok75() or not _has(
+                    "legacy_loc",
+                    "legacy_prefix_bound_entries",
+                    "blocked"):
+                return None
+            _loc = _raw("legacy_loc")
+            _bound = _raw(
+                "legacy_prefix_bound_entries")
+            if type(_loc) is not str \
+                    or not _nat(_bound) \
+                    or _raw("blocked") is not None:
+                return False
+            return (_bound > 0 and _loc ==
+                    "loc_unproven_named_bound_"
+                    "prefix_only") or \
+                (_bound == 0 and _loc ==
+                 "no_legacy_prefix")
+        def _windows75():
+            if not _seq_ok75() or not _has(
+                    "identical_copy_window",
+                    "post_final_window",
+                    "receipt_rollback_window",
+                    "blocked"):
+                return None
+            if _raw("blocked") is not None \
+                    or type(_raw(
+                        "identical_copy_window")) is not str \
+                    or type(_raw(
+                        "post_final_window")) is not str \
+                    or type(_raw(
+                        "receipt_rollback_window")) is not str:
+                return False
+            return _raw("identical_copy_window") == \
+                "same_inode_same_tick_identical_" \
+                "content_named_not_closed" \
+                and _raw("post_final_window") == \
+                "swap_after_final_recheck_named_" \
+                "caller_window_not_closed" \
+                and _raw("receipt_rollback_window") == \
+                "anchored_writes_head_in_state_" \
+                "anchor_coordinated_restore_incl_" \
+                "receipt_and_pre_anchor_migration_" \
+                "rollback_named_not_closed"
+        def _lag75():
+            if not _seq_ok75() or not _has(
+                    "append_receipt_writes",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_writes_anchored",
+                    "blocked"):
+                return None
+            _w = _raw("append_receipt_writes")
+            _lag = _raw("append_receipt_anchored_lag")
+            _anch = _raw(
+                "append_receipt_writes_anchored")
+            if not _nat(_anch) \
+                    or _raw("blocked") is not None:
+                return False
+            if _w is None:
+                return _lag is None
+            return _nat(_w) and _nat(_lag) \
+                and _lag <= _w
+        def _repair75():
+            if not _seq_ok75() or not _has(
+                    "repair_count", "repair_epoch",
+                    "repair_capacity_remaining",
+                    "bloom_repair_receipts",
+                    "blocked"):
+                return None
+            _cap = _raw("repair_capacity_remaining")
+            if not _nat(_raw("repair_count")) \
+                    or not _nat(_raw("repair_epoch")) \
+                    or not _nat(_cap) or _cap > 320 \
+                    or not _nat(_raw(
+                        "bloom_repair_receipts")) \
+                    or _raw("blocked") is not None:
+                return False
+            return True
+        def _modegen75():
+            if not _seq_ok75() or not _has(
+                    "anchor_mode", "head", "blocked"):
+                return None
+            _mode = _raw("anchor_mode")
+            if type(_mode) is not str or not _mode \
+                    or _raw("blocked") is not None:
+                return False
+            _segs = _mode.split("+")
+            if any(not _s or "_" not in _s
+                   for _s in _segs):
+                return False
+            if "anchor_genesis_unverified" in _segs:
+                return _segs[0] == \
+                    "anchor_genesis_unverified" \
+                    and _seq75 == 0 \
+                    and _raw("head") is None
+            return True
+        def _alarmgen75():
+            if not _seq_ok75() or not _has(
+                    "alarms", "blocked"):
+                return None
+            _alarms = _raw("alarms")
+            if type(_alarms) is not list \
+                    or any(type(_a) is not str
+                           for _a in _alarms) \
+                    or _raw("blocked") is not None:
+                return False
+            return "genesis_unverified" not in \
+                _alarms or _seq75 == 0
+        def _bloom75():
+            if not _seq_ok75() or not _has(
+                    "pruned_segments",
+                    "pruned_bloom_fp_estimate",
+                    "blocked"):
+                return None
+            _segs = _raw("pruned_segments")
+            _est = _raw("pruned_bloom_fp_estimate")
+            if type(_segs) is not list \
+                    or _raw("blocked") is not None:
+                return False
+            if not _segs:
+                return _est is None
+            return _est is None or (
+                type(_est) is float
+                and 0.0 <= _est <= 1.0)
+        for _tk75, _st75 in zip((
+                "generation_window_auth_pair_"
+                "conjunction_coherence_trust",
+                "legacy_loc_bound_iff_"
+                "conjunction_coherence_trust",
+                "windows_trio_exact_"
+                "conjunction_coherence_trust",
+                "receipt_writes_lag_bound_"
+                "conjunction_coherence_trust",
+                "repair_capacity_cap_count_epoch_"
+                "conjunction_coherence_trust",
+                "anchor_mode_genesis_order_"
+                "conjunction_coherence_trust",
+                "alarms_genesis_seq_"
+                "conjunction_coherence_trust",
+                "bloom_estimate_empty_segments_"
+                "conjunction_coherence_trust"), (
+                _genwin75(), _legacy75(),
+                _windows75(), _lag75(),
+                _repair75(), _modegen75(),
+                _alarmgen75(), _bloom75())):
+            _coh75(_tk75, _st75)
     _finalize62()
     _finalize63()
     _finalize64()
@@ -23406,6 +23606,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize72()
     _finalize73()
     _finalize74()
+    _finalize75()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
