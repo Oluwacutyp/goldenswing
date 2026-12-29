@@ -22813,6 +22813,255 @@ def anchor_record_seq_check(pre, post, status,
                 _segel72(), _ckpt72(),
                 _receipt72(), _genauth72())):
             _coh72(_tk72, _st72)
+
+    def _finalize73():
+        def _coh73(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq73 = _raw("seq")
+        def _seq_ok73():
+            return _has("seq") \
+                and type(_seq73) is int \
+                and _seq73 >= 0
+        def _sha64(_v):
+            return type(_v) is str and len(_v) == 64 \
+                and all(_c in "0123456789abcdef"
+                        for _c in _v)
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        def _segdistinct73():
+            if not _seq_ok73() or not _has(
+                    "anchor_mode", "blocked"):
+                return None
+            _m = _raw("anchor_mode")
+            if not _mode_ok(_m) or \
+                    _raw("blocked") is not None:
+                return False
+            _segs = _m.split("+")
+            return len(_segs) == len(set(_segs))
+        def _witdom73():
+            if not _seq_ok73() or not _has(
+                    "append_witness",
+                    "append_witness_domain",
+                    "append_witness_domain_at_seq",
+                    "blocked"):
+                return None
+            _wit = _raw("append_witness")
+            _dom = _raw("append_witness_domain")
+            _at = _raw(
+                "append_witness_domain_at_seq")
+            if type(_wit) is not str \
+                    or _wit not in _APPEND_VALUES \
+                    or not _domain_ok(_dom) \
+                    or not (_at is None or (
+                        _nat(_at)
+                        and _at <= _seq73)) \
+                    or _raw("blocked") is not None:
+                return False
+            if _wit in (
+                    "unconfigured_named_owed",
+                    "unconfigured_after_seen_named",
+                    "configured_genesis_unverified"):
+                # Genesis: state absent, domain
+                # never stamped yet (breaker).
+                return _dom == \
+                    "unconfigured_named_owed" \
+                    and _at is None
+            return _dom not in (
+                "unconfigured_named_owed",
+                "unconfigured_after_seen_named")
+        def _recdom73():
+            if not _seq_ok73() or not _has(
+                    "append_receipt",
+                    "append_receipt_domain",
+                    "blocked"):
+                return None
+            _rec = _raw("append_receipt")
+            _dom = _raw("append_receipt_domain")
+            if type(_rec) is not str \
+                    or _rec not in _RECEIPT_VALUES \
+                    or not _domain_ok(_dom) \
+                    or _raw("blocked") is not None:
+                return False
+            if _rec == "unconfigured_named_owed":
+                return _dom == \
+                    "unconfigured_named_owed"
+            if _rec == "configured_blocked":
+                return True
+            return _dom not in (
+                "unconfigured_named_owed",
+                "unconfigured_after_seen_named")
+        def _cktail73():
+            if not _seq_ok73() or not _has(
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_tail",
+                    "blocked"):
+                return None
+            _ent = _raw(
+                "append_witness_checkpoint_entries")
+            _tail = _raw(
+                "append_witness_checkpoint_tail")
+            if not _nat(_ent) or \
+                    _raw("blocked") is not None:
+                return False
+            if _ent == 0:
+                return _tail is None
+            return _sha64(_tail)
+        def _lag73():
+            if not _seq_ok73() or not _has(
+                    "append_receipt_writes",
+                    "append_receipt_writes_anchored",
+                    "append_receipt_anchored_lag",
+                    "blocked"):
+                return None
+            _w = _raw("append_receipt_writes")
+            _a = _raw(
+                "append_receipt_writes_anchored")
+            _lag = _raw(
+                "append_receipt_anchored_lag")
+            if not _nat(_a) or \
+                    _raw("blocked") is not None:
+                return False
+            if _w is None:
+                return _lag is None
+            return bool(
+                _nat(_w) and _w >= 1
+                and _a <= _w and _nat(_lag)
+                and _lag <= _w)
+        def _seenhash73():
+            if not _seq_ok73() or not _has(
+                    "seen_txids",
+                    "seen_name_hashes", "blocked"):
+                return None
+            _tx = _raw("seen_txids")
+            _nh = _raw("seen_name_hashes")
+            if type(_tx) is not list \
+                    or type(_nh) is not list \
+                    or len(_tx) != len(_nh) \
+                    or len(_tx) > 4096 \
+                    or _raw("blocked") is not None:
+                return False
+            for _e in _nh:
+                if _e is None:
+                    continue
+                if type(_e) is not list \
+                        or not 0 < len(_e) <= 512 \
+                        or not all(
+                            _sha64(x) for x in _e) \
+                        or _e != sorted(set(_e)):
+                    return False
+            return True
+        def _pruned73():
+            if not _seq_ok73() or not _has(
+                    "pruned_segments", "seen_txids",
+                    "blocked"):
+                return None
+            _segs = _raw("pruned_segments")
+            _seen = _raw("seen_txids")
+            if type(_segs) is not list \
+                    or len(_segs) > 64 \
+                    or type(_seen) is not list \
+                    or _raw("blocked") is not None:
+                return False
+            _total = 0
+            _prev = 0
+            for _s in _segs:
+                if type(_s) is not dict:
+                    return False
+                _up = _s.get("upto_seq")
+                _count = _s.get("count")
+                if not _nat(_up) \
+                        or not _nat(_count) \
+                        or _count == 0 \
+                        or _up <= _prev \
+                        or _up > _seq73:
+                    return False
+                _entries = _s.get("entries")
+                if _entries is not None and (
+                        type(_entries) is not list
+                        or len(_entries) != _count):
+                    return False
+                _heads = _s.get("heads")
+                if _heads is not None and (
+                        type(_heads) is not list
+                        or len(_heads) != _count
+                        or not all(
+                            _sha64(x)
+                            for x in _heads)):
+                    return False
+                _total += _count
+                if _up < _total:
+                    return False
+                _prev = _up
+            return _total + len(_seen) <= \
+                max(_seq73, len(_seen)) \
+                and (_seq73 > 0 or not _segs)
+        def _genwin73():
+            if not _seq_ok73() or not _has(
+                    "status_generation_auth",
+                    "status_generation_window",
+                    "blocked"):
+                return None
+            _auth = _raw("status_generation_auth")
+            _win = _raw("status_generation_window")
+            if _raw("blocked") is not None \
+                    or type(_auth) is not str \
+                    or type(_win) is not str:
+                return False
+            return (_auth, _win) in (
+                ("hmac-sha256",
+                 "hmac_key_holder_authenticity_"
+                 "unkeyed_recompute_forgery_named"),
+                ("junk_key_refused_generation_"
+                 "never_verifies",
+                 "junk_key_blocked_generation_"
+                 "named_never_verifies"),
+                ("unkeyed_consistency_named_"
+                 "not_authenticity",
+                 "field_binding_consistency_"
+                 "recompute_forgery_named_not_"
+                 "authenticity"))
+        for _tk73, _st73 in zip((
+                "anchor_mode_segment_distinct_"
+                "conjunction_coherence_trust",
+                "witness_domain_value_at_seq_"
+                "conjunction_coherence_trust",
+                "receipt_domain_value_blocked_"
+                "conjunction_coherence_trust",
+                "checkpoint_tail_entries_exact_"
+                "conjunction_coherence_trust",
+                "receipt_lag_writes_anchored_"
+                "conjunction_coherence_trust",
+                "seen_name_hash_element_sorted_"
+                "conjunction_coherence_trust",
+                "pruned_count_upto_seen_seq_"
+                "conjunction_coherence_trust",
+                "generation_auth_window_exact_"
+                "conjunction_coherence_trust"), (
+                _segdistinct73(), _witdom73(),
+                _recdom73(), _cktail73(),
+                _lag73(), _seenhash73(),
+                _pruned73(), _genwin73())):
+            _coh73(_tk73, _st73)
     _finalize62()
     _finalize63()
     _finalize64()
@@ -22824,6 +23073,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize70()
     _finalize71()
     _finalize72()
+    _finalize73()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
