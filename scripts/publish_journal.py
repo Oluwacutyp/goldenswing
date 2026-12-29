@@ -22897,6 +22897,11 @@ def anchor_record_seq_check(pre, post, status,
             _rec = _raw("append_receipt")
             _dom = _raw("append_receipt_domain")
             if type(_rec) is not str \
+                    or type(_raw(
+                        "receipt_rollback_window")) is not str \
+                    or type(_raw(
+                        "append_receipt_migration_window")) \
+                    is not str \
                     or _rec not in _RECEIPT_VALUES \
                     or not _domain_ok(_dom) \
                     or _raw("blocked") is not None:
@@ -23135,6 +23140,11 @@ def anchor_record_seq_check(pre, post, status,
                 "append_receipt_head_hash")
             _chain = _raw("append_receipt_chain")
             if type(_rec) is not str \
+                    or type(_raw(
+                        "receipt_rollback_window")) is not str \
+                    or type(_raw(
+                        "append_receipt_migration_window")) \
+                    is not str \
                     or _rec not in _RECEIPT_VALUES \
                     or type(_chain) is not str \
                     or _raw("blocked") is not None:
@@ -23284,6 +23294,11 @@ def anchor_record_seq_check(pre, post, status,
             _anch = _raw(
                 "append_receipt_writes_anchored")
             if type(_rec) is not str \
+                    or type(_raw(
+                        "receipt_rollback_window")) is not str \
+                    or type(_raw(
+                        "append_receipt_migration_window")) \
+                    is not str \
                     or _rec not in _RECEIPT_VALUES \
                     or not _nat(_anch) \
                     or type(_win) is not str \
@@ -25076,7 +25091,450 @@ def anchor_record_seq_check(pre, post, status,
     _finalize76()
     _finalize77()
     _finalize78()
+
+    def _finalize80():
+        def _coh80(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (_tk[:-6] + "_missing_or_junk_"
+                             "named_not_authenticity")
+            elif _state:
+                info[_tk] = ("coherent_named_" +
+                             info["current_seq_trust"])
+            else:
+                info[_tk] = (_tk[:-6] + "_incoherent_"
+                             "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq80 = _raw("seq")
+        def _seq_ok80():
+            return _has("seq") and type(_seq80) is int \
+                and _seq80 >= 0
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        def _hex64(_v):
+            return type(_v) is str and len(_v) == 64 and \
+                all(_c in "0123456789abcdef" for _c in _v)
+        def _blocked_ok():
+            return _raw("blocked") is None
+        def _scope_windows80():
+            if not _seq_ok80() or not _has(
+                    "restore_scope", "restore_scope_bound",
+                    "identical_copy_window",
+                    "post_final_window",
+                    "coordinated_snapshot_replay",
+                    "append_witness", "blocked"):
+                return None
+            _scope = _raw("restore_scope")
+            _bound = _raw("restore_scope_bound")
+            _wit = _raw("append_witness")
+            if type(_scope) is not str or type(_bound) is not str \
+                    or type(_wit) is not str \
+                    or type(_raw("identical_copy_window")) is not str \
+                    or type(_raw("post_final_window")) is not str \
+                    or type(_raw(
+                        "coordinated_snapshot_replay")) is not str \
+                    or _wit not in _APPEND_VALUES \
+                    or not _blocked_ok():
+                return False
+            if _scope not in (
+                    "operator_configured_external",
+                    "operator_configured_external_"
+                    "post_migration",
+                    "configured_sibling_parent_"
+                    "restore_unprotected",
+                    "witness_external",
+                    "witness_external_post_migration",
+                    "witness_weak_unprotected",
+                    "witness_unconfigured_unprotected",
+                    "default_sibling_parent_"
+                    "restore_unprotected",
+                    "in_dir_only_restore_unprotected",
+                    "external_unavailable_unprotected",
+                    "unverified_genesis_or_migration",
+                    "unknown_unverified"):
+                return False
+            if _bound != _restore_scope_bound(_scope) and not (
+                    _scope == "configured_sibling_parent_"
+                              "restore_unprotected"
+                    and _bound ==
+                    "none_parent_restore_unprotected"):
+                return False
+            if _raw("identical_copy_window") != (
+                    "same_inode_same_tick_identical_"
+                    "content_named_not_closed"):
+                return False
+            if _raw("post_final_window") != (
+                    "swap_after_final_recheck_named_"
+                    "caller_window_not_closed"):
+                return False
+            _want = (
+                "append_witness_configured_current_"
+                "keyed_snapshot_replay_refused"
+                if _wit == "configured_current_keyed"
+                else "append_witness_configured_"
+                     "unauthenticated_named_not_proof"
+                if _wit ==
+                "configured_current_unauthenticated_named"
+                else "named_not_closed_external_"
+                     "append_only_witness_owed")
+            return _raw("coordinated_snapshot_replay") == _want
+        def _receipt_windows80():
+            if not _seq_ok80() or not _has(
+                    "receipt_rollback_window",
+                    "append_receipt_migration_window",
+                    "append_receipt",
+                    "append_receipt_writes",
+                    "append_receipt_writes_anchored",
+                    "append_receipt_anchored_lag",
+                    "blocked"):
+                return None
+            _rec = _raw("append_receipt")
+            _writes = _raw("append_receipt_writes")
+            _anch = _raw("append_receipt_writes_anchored")
+            _lag = _raw("append_receipt_anchored_lag")
+            if type(_rec) is not str \
+                    or type(_raw(
+                        "receipt_rollback_window")) is not str \
+                    or type(_raw(
+                        "append_receipt_migration_window")) \
+                    is not str \
+                    or _rec not in _RECEIPT_VALUES \
+                    or not _nat(_anch) or not _blocked_ok():
+                return False
+            if _raw("receipt_rollback_window") != (
+                    "anchored_writes_head_in_state_"
+                    "anchor_coordinated_restore_incl_"
+                    "receipt_and_pre_anchor_migration_"
+                    "rollback_named_not_closed"):
+                return False
+            _pre = ("pre_anchor_migration_receipt_"
+                    "rollback_named_until_first_"
+                    "anchored_publish_not_closed")
+            _mig = _raw("append_receipt_migration_window")
+            if _seq80 == 0:
+                if _mig != _pre:
+                    return False
+            elif _rec != "unconfigured_named_owed" \
+                    and _anch == 0:
+                if _mig != _pre:
+                    return False
+            elif _mig != ("anchored_or_unconfigured_"
+                          "no_migration_window"):
+                return False
+            if _rec == "configured_blocked":
+                return False
+            if _rec == "unconfigured_named_owed":
+                return _writes is None and _lag is None \
+                    and _anch == 0
+            if _writes is None:
+                return False
+            if not _nat(_writes) or _writes < 1 \
+                    or _anch > _writes or not _nat(_lag):
+                return False
+            return _lag == _writes - _anch
+        def _legacy_pre7_80():
+            if not _seq_ok80() or not _has(
+                    "legacy_prefix_bound_entries",
+                    "legacy_loc", "pre7_rotation_due",
+                    "pre7_pruned_tombstone_keys",
+                    "pruned_segments", "blocked"):
+                return None
+            _bound = _raw("legacy_prefix_bound_entries")
+            _loc = _raw("legacy_loc")
+            _due = _raw("pre7_rotation_due")
+            _keys = _raw("pre7_pruned_tombstone_keys")
+            if not _nat(_bound) or type(_loc) is not str \
+                    or type(_due) is not bool \
+                    or type(_keys) is not str \
+                    or type(_raw("pruned_segments")) is not list \
+                    or not _blocked_ok():
+                return False
+            if (_bound > 0) != (
+                    _loc ==
+                    "loc_unproven_named_bound_prefix_only"):
+                return False
+            if _bound == 0 and _loc != "no_legacy_prefix":
+                return False
+            if _bound > _seq80 and _seq80 > 0:
+                return False
+            if _due != (_keys == "underivable_named"):
+                return False
+            if not _due and _keys != "none_or_searchable":
+                return False
+            if _seq80 == 0:
+                return _bound == 0 and not _due
+            return True
+        def _checkpoint_log80():
+            if not _seq_ok80() or not _has(
+                    "append_witness_checkpoint_entries",
+                    "append_witness_checkpoint_tail",
+                    "append_witness_checkpoint_exact",
+                    "append_witness_log_entries",
+                    "append_witness", "blocked"):
+                return None
+            _entries = _raw(
+                "append_witness_checkpoint_entries")
+            _tail = _raw("append_witness_checkpoint_tail")
+            _exact = _raw("append_witness_checkpoint_exact")
+            _log = _raw("append_witness_log_entries")
+            _wit = _raw("append_witness")
+            if not _nat(_entries) or type(_exact) is not bool \
+                    or type(_wit) is not str \
+                    or _wit not in _APPEND_VALUES \
+                    or not _blocked_ok():
+                return False
+            if (_entries == 0) != (_tail is None):
+                return False
+            if _tail is not None and not _hex64(_tail):
+                return False
+            if _log is not None and not _nat(_log):
+                return False
+            if _wit == "configured_blocked":
+                return False
+            if _wit in ("unconfigured_named_owed",
+                        "unconfigured_after_seen_named"):
+                return _entries == 0 and _tail is None \
+                    and _log is None and not _exact
+            if _exact != (_entries > 0 and _log == _entries):
+                return False
+            if _wit.startswith("configured_current"):
+                return _entries > 0 and _log is not None \
+                    and _log >= _entries
+            return True
+        def _repair_digest80():
+            if not _seq_ok80() or not _has(
+                    "repair_head", "repair_chain_digest",
+                    "repair_keys_hash", "repair_count",
+                    "repair_epoch", "repair_chain",
+                    "repair_capacity_remaining",
+                    "head", "blocked"):
+                return None
+            _rhead = _raw("repair_head")
+            _digest = _raw("repair_chain_digest")
+            _keys = _raw("repair_keys_hash")
+            _count = _raw("repair_count")
+            _epoch = _raw("repair_epoch")
+            _chain = _raw("repair_chain")
+            _cap = _raw("repair_capacity_remaining")
+            if not _nat(_count) or not _nat(_epoch) \
+                    or type(_chain) is not str \
+                    or not _nat(_cap) or _cap > _REPAIR_CAP \
+                    or not _blocked_ok():
+                return False
+            if _seq80 == 0:
+                return _rhead is None and _digest is None \
+                    and _keys is None and _count == 0 \
+                    and _epoch == 0 \
+                    and _chain == "genesis_or_epoch_base" \
+                    and _cap == _REPAIR_CAP
+            if not _hex64(_rhead) or not _hex64(_digest):
+                return False
+            if not _hex64(_keys):
+                return False
+            if not _hex64(_raw("head")):
+                return False
+            if _epoch == 0 and _count > 0 and _chain != \
+                    "legacy_base_unverified_named" and \
+                    _cap > max(0, _REPAIR_CAP - _count):
+                return False
+            if _digest == _rhead or _keys == _rhead \
+                    or _keys == _digest:
+                return False
+            if type(_raw("head")) is str \
+                    and _rhead == _raw("head"):
+                return False
+            if _chain == "genesis_or_epoch_base" \
+                    and _count == 0 and _cap != _REPAIR_CAP:
+                return False
+            if _chain == "recomputed_current_epoch" \
+                    and _count == 0:
+                return False
+            return _chain in (
+                "genesis_or_epoch_base",
+                "recomputed_current_epoch",
+                "legacy_base_unverified_named")
+        def _migration_stamps80():
+            if not _seq_ok80() or not _has(
+                    "witness_migration_at_seq",
+                    "append_witness_migration_at_seq",
+                    "anchor_mode", "restore_scope",
+                    "append_witness", "blocked"):
+                return None
+            _wmig = _raw("witness_migration_at_seq")
+            _amig = _raw("append_witness_migration_at_seq")
+            _mode = _raw("anchor_mode")
+            _scope = _raw("restore_scope")
+            _wit = _raw("append_witness")
+            if type(_mode) is not str or not _mode \
+                    or type(_scope) is not str \
+                    or type(_wit) is not str \
+                    or _wit not in _APPEND_VALUES \
+                    or not _blocked_ok():
+                return False
+            for _v in (_wmig, _amig):
+                if _v is not None and (
+                        not _nat(_v) or _v > _seq80):
+                    return False
+            if _seq80 == 0 and (_wmig is not None
+                                or _amig is not None):
+                return False
+            if "witness_migrated_at_seq_" in _mode:
+                if _wmig is None:
+                    return False
+                _tail = _mode.split(
+                    "witness_migrated_at_seq_", 1)[1]
+                _num = ""
+                for _c in _tail:
+                    if _c in "0123456789":
+                        _num += _c
+                    else:
+                        break
+                if not _num or len(_num) > 18 \
+                        or _num != str(_wmig):
+                    return False
+            if _scope in (
+                    "witness_external_post_migration",
+                    "operator_configured_external_"
+                    "post_migration") and _wmig is None:
+                return False
+            if _wit == "configured_migration_unverified" \
+                    and _seq80 > 0 and _amig is None:
+                return False
+            return True
+        def _alarms_fork80():
+            if not _seq_ok80() or not _has(
+                    "anchor_mode", "alarms", "blocked"):
+                return None
+            _mode = _raw("anchor_mode")
+            _alarms = _raw("alarms")
+            if type(_mode) is not str or not _mode \
+                    or type(_alarms) is not list \
+                    or any(type(_a) is not str
+                           for _a in _alarms) \
+                    or not _blocked_ok():
+                return False
+            _base = anchor_alarms(_mode)
+            if _alarms[:len(_base)] != _base:
+                return False
+            _extras = _alarms[len(_base):]
+            _fork = "unauthenticated_anchor_fork_named"
+            _nonfork = [_a for _a in _extras if _a != _fork]
+            if len(_nonfork) != len(set(_nonfork)):
+                return False
+            if _fork in _base and _fork in _extras:
+                return False
+            _append_extras = (
+                "append_witness_unconfigured_after_seen",
+                "append_witness_migration_unverified",
+                "append_witness_behind_heal_owed",
+                "append_witness_unauthenticated",
+                "append_witness_blocked")
+            if sum(1 for _a in _extras
+                   if _a in _append_extras) > 1:
+                return False
+            if "append_witness_blocked" in _extras:
+                return False
+            return all(_a in _append_extras or _a in (
+                _fork, "pre_rotation_predecessor_verified")
+                for _a in _extras)
+        def _seen_segment80():
+            if not _seq_ok80() or not _has(
+                    "seen_txids", "pruned_segments",
+                    "head", "blocked"):
+                return None
+            _seen = _raw("seen_txids")
+            _segs = _raw("pruned_segments")
+            if type(_seen) is not list \
+                    or type(_segs) is not list \
+                    or any(not _hex64(_x) for _x in _seen) \
+                    or len(_seen) != len(set(_seen)) \
+                    or not _blocked_ok():
+                return False
+            if _seq80 > 0 and not _hex64(_raw("head")):
+                return False
+            if _seq80 == 0 and _raw("head") is not None:
+                return False
+            _seg_tx = []
+            _seg_heads = []
+            _total = len(_seen)
+            _prev_upto = 0
+            _cum = 0
+            for _s in _segs:
+                if type(_s) is not dict \
+                        or not _nat(_s.get("count")) \
+                        or _s.get("count") < 1 \
+                        or not _nat(_s.get("upto_seq")) \
+                        or not (_s.get("head") is None
+                                or _hex64(_s.get("head"))) \
+                        or "entries" not in _s:
+                    return False
+                if _s["upto_seq"] <= _prev_upto \
+                        or _s["upto_seq"] > _seq80:
+                    return False
+                _prev_upto = _s["upto_seq"]
+                _cum += _s["count"]
+                if _cum > _s["upto_seq"]:
+                    return False
+                _total += _s["count"]
+                if _s["head"] is not None:
+                    _seg_heads.append(_s["head"])
+                _entries = _s.get("entries")
+                if _entries is not None \
+                        and type(_entries) is not list:
+                    return False
+                if type(_entries) is list:
+                    if len(_entries) != _s["count"]:
+                        return False
+                    for _e in _entries:
+                        if type(_e) is not dict \
+                                or not _hex64(
+                                    _e.get("txid_sha256")):
+                            return False
+                        _seg_tx.append(_e["txid_sha256"])
+            if _total > _seq80:
+                return False
+            if len(_seg_tx) != len(set(_seg_tx)):
+                return False
+            if set(_seen) & set(_seg_tx):
+                return False
+            if len(_seg_heads) != len(set(_seg_heads)):
+                return False
+            if type(_raw("head")) is str \
+                    and _raw("head") in _seg_heads:
+                return False
+            if _seq80 == 0:
+                return _seen == [] and _segs == []
+            return True
+        for _tk80, _st80 in zip((
+                "scope_bound_windows_replay_"
+                "conjunction_coherence_trust",
+                "receipt_windows_lag_exact_"
+                "conjunction_coherence_trust",
+                "legacy_pre7_tombstone_"
+                "conjunction_coherence_trust",
+                "checkpoint_exact_log_"
+                "conjunction_coherence_trust",
+                "repair_head_digest_keys_"
+                "conjunction_coherence_trust",
+                "migration_stamps_mode_"
+                "conjunction_coherence_trust",
+                "alarms_fork_repeats_"
+                "conjunction_coherence_trust",
+                "seen_segment_disjoint_"
+                "conjunction_coherence_trust"), (
+                _scope_windows80(), _receipt_windows80(),
+                _legacy_pre7_80(), _checkpoint_log80(),
+                _repair_digest80(), _migration_stamps80(),
+                _alarms_fork80(), _seen_segment80())):
+            _coh80(_tk80, _st80)
+
     _finalize79()
+    _finalize80()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
