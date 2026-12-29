@@ -24325,6 +24325,234 @@ def anchor_record_seq_check(pre, post, status,
                 _repairepoch77(), _alarmseg77())):
             _coh77(_tk77, _st77)
 
+    def _finalize78():
+        def _coh78(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (_tk[:-6] + "_missing_or_junk_"
+                             "named_not_authenticity")
+            elif _state:
+                info[_tk] = ("coherent_named_" +
+                             info["current_seq_trust"])
+            else:
+                info[_tk] = (_tk[:-6] + "_incoherent_"
+                             "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(_k in status for _k in _ks)
+        _seq78 = _raw("seq")
+        def _seq_ok78():
+            return _has("seq") and type(_seq78) is int and _seq78 >= 0
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        def _blocked_ok():
+            return _raw("blocked") is None
+        def _windows78():
+            if not _seq_ok78() or not _has(
+                    "identical_copy_window", "post_final_window",
+                    "receipt_rollback_window", "blocked"):
+                return None
+            return _blocked_ok() and all(
+                    type(_raw(_k)) is str for _k in (
+                        "identical_copy_window",
+                        "post_final_window",
+                        "receipt_rollback_window")) and \
+                _raw("identical_copy_window") == \
+                "same_inode_same_tick_identical_content_named_not_closed" \
+                and _raw("post_final_window") == \
+                "swap_after_final_recheck_named_caller_window_not_closed" \
+                and _raw("receipt_rollback_window") == \
+                ("anchored_writes_head_in_state_anchor_coordinated_"
+                 "restore_incl_receipt_and_pre_anchor_migration_"
+                 "rollback_named_not_closed")
+        def _genwin78():
+            if not _seq_ok78() or not _has(
+                    "status_generation_window",
+                    "status_generation_auth", "blocked"):
+                return None
+            _auth = _raw("status_generation_auth")
+            if type(_auth) is not str or not _blocked_ok():
+                return False
+            _want = {
+                "hmac-sha256": "hmac_key_holder_authenticity_"
+                               "unkeyed_recompute_forgery_named",
+                "junk_key_refused_generation_never_verifies":
+                    "junk_key_blocked_generation_named_never_verifies",
+                "unkeyed_consistency_named_not_authenticity":
+                    "field_binding_consistency_recompute_forgery_"
+                    "named_not_authenticity"}.get(_auth)
+            return _want is not None and type(
+                _raw("status_generation_window")) is str and \
+                _raw("status_generation_window") == _want
+        def _legacy78():
+            if not _seq_ok78() or not _has(
+                    "legacy_loc", "legacy_prefix_bound_entries",
+                    "blocked"):
+                return None
+            _bound = _raw("legacy_prefix_bound_entries")
+            if not _nat(_bound) \
+                    or not _blocked_ok():
+                return False
+            return type(_raw("legacy_loc")) is str and \
+                _raw("legacy_loc") == (
+                "loc_unproven_named_bound_prefix_only"
+                if _bound > 0 else "no_legacy_prefix")
+        def _lag78():
+            if not _seq_ok78() or not _has(
+                    "append_receipt_writes",
+                    "append_receipt_writes_anchored",
+                    "append_receipt_anchored_lag", "blocked"):
+                return None
+            _w = _raw("append_receipt_writes")
+            _a = _raw("append_receipt_writes_anchored")
+            _lag = _raw("append_receipt_anchored_lag")
+            if not _nat(_a) or not _blocked_ok():
+                return False
+            if _w is None:
+                return _lag is None and _a <= _seq78 + 1
+            if not _nat(_w) or not _nat(_lag) or _a > _w:
+                return False
+            if _a == _w:
+                return _lag == 0 or _lag <= _w - 1
+            return _lag <= _w - _a
+        def _bloom78():
+            if not _seq_ok78() or not _has(
+                    "pruned_bloom_fp_estimate", "pruned_segments",
+                    "blocked"):
+                return None
+            _est = _raw("pruned_bloom_fp_estimate")
+            _segs = _raw("pruned_segments")
+            if type(_segs) is not list or not _blocked_ok() \
+                    or any(type(_s) is not dict for _s in _segs):
+                return False
+            _survive = 1.0
+            _any = False
+            for _s in _segs:
+                if type(_s.get("txid_bloom")) is not str:
+                    continue
+                if type(_s.get("entries")) is list and \
+                        type(_s.get("count")) is int and \
+                        len(_s["entries"]) >= _s["count"]:
+                    continue
+                if len(_s["txid_bloom"]) > 4096:
+                    return False
+                try:
+                    _bits = bin(int(
+                        _s["txid_bloom"], 16)).count("1")
+                except ValueError:
+                    continue
+                _any = True
+                _survive *= 1.0 - (_bits / _BLOOM_BITS) ** _BLOOM_K
+            if not _any:
+                return _est is None
+            return type(_est) is float and \
+                0.0 <= _est <= 1.0 and \
+                abs(_est - (1.0 - _survive)) <= 1e-12
+        def _ckpt78():
+            if not _seq_ok78() or not _has(
+                    "append_witness_checkpoint_exact",
+                    "append_witness_checkpoint_entries",
+                    "append_witness_log_entries",
+                    "append_witness", "blocked"):
+                return None
+            _exact = _raw("append_witness_checkpoint_exact")
+            _entries = _raw("append_witness_checkpoint_entries")
+            _log = _raw("append_witness_log_entries")
+            if type(_exact) is not bool or not _nat(_entries) \
+                    or not _blocked_ok():
+                return False
+            _wit = _raw("append_witness")
+            if type(_wit) is not str or \
+                    _wit not in _APPEND_VALUES:
+                return False
+            if _wit == "configured_blocked":
+                return False
+            if _log is None:
+                if _exact is not False:
+                    return False
+                if _wit == "unconfigured_named_owed":
+                    return _entries == 0
+                return _wit in (
+                    "unconfigured_after_seen_named",
+                    "configured_genesis_unverified",
+                    "configured_migration_unverified") \
+                    and (_wit ==
+                         "unconfigured_after_seen_named"
+                         or _entries == 0)
+            if not _nat(_log):
+                return False
+            if _wit in ("unconfigured_named_owed",
+                        "unconfigured_after_seen_named"):
+                return False
+            if _entries > _log:
+                return _wit == \
+                    "configured_migration_unverified" \
+                    and _exact is False
+            if _wit in ("configured_behind_heal_owed",
+                        "configured_current_keyed",
+                        "configured_current_keyed_"
+                        "shared_writable_named",
+                        "configured_current_"
+                        "unauthenticated_named") \
+                    and _log == 0:
+                return False
+            if _exact:
+                return _entries > 0 and _entries == _log \
+                    and _wit not in (
+                        "configured_genesis_unverified",)
+            if _entries > 0 and _entries == _log:
+                return _wit in (
+                    "configured_migration_unverified",
+                    "configured_genesis_unverified")
+            return True
+        def _anc78():
+            if not _seq_ok78() or not _has(
+                    "ancestor_placement_at_seq",
+                    "ancestor_placement_weakened_at_seq", "blocked"):
+                return None
+            _at = _raw("ancestor_placement_at_seq")
+            _weak = _raw("ancestor_placement_weakened_at_seq")
+            if not _blocked_ok():
+                return False
+            for _v in (_at, _weak):
+                if _v is not None and (not _nat(_v) or _v > _seq78):
+                    return False
+            if _weak is not None and _at is not None:
+                return _weak >= _at
+            return True
+        def _seen78():
+            if not _seq_ok78() or not _has(
+                    "seen_txids", "pruned_segments", "blocked"):
+                return None
+            _seen = _raw("seen_txids")
+            if type(_seen) is not list \
+                    or type(_raw("pruned_segments")) is not list \
+                    or not _blocked_ok():
+                return False
+            return len(_seen) <= _seq78 and \
+                (_seq78 > 0 or len(_seen) == 0)
+        for _tk78, _st78 in zip((
+                "windows_trio_receipt_exact_"
+                "conjunction_coherence_trust",
+                "generation_window_auth_exact_"
+                "conjunction_coherence_trust",
+                "legacy_loc_bound_entries_iff_"
+                "conjunction_coherence_trust",
+                "receipt_lag_writes_bound_"
+                "conjunction_coherence_trust",
+                "bloom_estimate_segments_"
+                "conjunction_coherence_trust",
+                "checkpoint_exact_entries_iff_"
+                "conjunction_coherence_trust",
+                "ancestor_stamps_order_"
+                "conjunction_coherence_trust",
+                "seen_len_seq_bound_conjunction_coherence_trust"), (
+                _windows78(), _genwin78(), _legacy78(), _lag78(),
+                _bloom78(), _ckpt78(), _anc78(), _seen78())):
+            _coh78(_tk78, _st78)
+
     _finalize62()
     _finalize63()
     _finalize64()
@@ -24341,6 +24569,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize75()
     _finalize76()
     _finalize77()
+    _finalize78()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
