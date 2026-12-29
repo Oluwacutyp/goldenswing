@@ -28868,7 +28868,501 @@ def anchor_record_seq_check(pre, post, status,
     _finalize84()
     _finalize85()
     _finalize86()
+
+    def _finalize88():
+        def _coh88(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (_tk[:-6] + "_missing_or_junk_"
+                             "named_not_authenticity")
+            elif _state:
+                info[_tk] = ("coherent_named_" +
+                             info["current_seq_trust"])
+            else:
+                info[_tk] = (_tk[:-6] + "_incoherent_"
+                             "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq88 = _raw("seq")
+        def _seq_ok():
+            return _has("seq") and type(_seq88) is int and _seq88 >= 0
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        def _hex64(_v):
+            return type(_v) is str and len(_v) == 64 and all(
+                _c in "0123456789abcdef" for _c in _v)
+        def _blocked_ok():
+            return _raw("blocked") is None
+        def _value88(_v, _values):
+            # Producer value/seq/key/blocked pairing.
+            if type(_v) is not str or _v not in _values \
+                    or _v == "configured_blocked":
+                return False
+            _auth = _raw("state_auth")
+            _keyed = type(_auth) is str and \
+                _auth.startswith("hmac-sha256")
+            if _v == "configured_genesis_unverified":
+                return _seq88 == 0
+            if _v == "unconfigured_after_seen_named":
+                return _seq88 >= 1
+            if _v in ("configured_current_keyed",
+                      "configured_current_keyed_"
+                      "shared_writable_named"):
+                return _seq88 >= 1 and _keyed
+            if _v == "configured_current_" \
+                    "unauthenticated_named":
+                return _seq88 >= 1 and not _keyed
+            if _v in ("configured_behind_heal_owed",
+                      "configured_migration_unverified"):
+                return _seq88 >= 1
+            return True
+        def _checkpoint88():
+            if not _seq_ok() or not _has(
+                    "append_witness",
+                    "append_witness_checkpoint_entries",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_exact",
+                    "append_receipt",
+                    "append_receipt_writes",
+                    "append_receipt_writes_anchored",
+                    "state_auth", "blocked"):
+                return None
+            _wit, _rec = _raw("append_witness"), _raw(
+                "append_receipt")
+            _ent = _raw(
+                "append_witness_checkpoint_entries")
+            _log = _raw("append_witness_log_entries")
+            _exact = _raw(
+                "append_witness_checkpoint_exact")
+            _writes = _raw("append_receipt_writes")
+            _anch = _raw(
+                "append_receipt_writes_anchored")
+            if not _value88(_wit, _APPEND_VALUES) \
+                    or not _value88(_rec, _RECEIPT_VALUES) \
+                    or not _nat(_ent) \
+                    or not (_log is None or _nat(_log)) \
+                    or type(_exact) is not bool \
+                    or not (_writes is None
+                            or _nat(_writes)) \
+                    or not _nat(_anch) \
+                    or _anch > _seq88 + 1 \
+                    or not _blocked_ok():
+                return False
+            if _rec != "unconfigured_named_owed" and \
+                    _wit == "unconfigured_named_owed":
+                return False
+            if _exact != (_log is not None
+                          and _log == _ent and _ent >= 1):
+                # Producer exact only on a real log match;
+                # behind/migration logs differ or are absent.
+                if _exact or (_log is not None
+                              and _log == _ent
+                              and _ent >= 1
+                              and _wit.startswith(
+                                  "configured_current")):
+                    return False
+            if _log is not None and _log < _ent:
+                return False
+            if _wit in ("unconfigured_named_owed",
+                        "configured_genesis_unverified",
+                        "configured_blocked"):
+                if _ent != 0 or _log is not None or _exact:
+                    return False
+            if _wit == "unconfigured_after_seen_named":
+                if _ent < 1 or _log is not None or _exact:
+                    return False
+            if _wit == "configured_migration_unverified":
+                if _ent != 0 or _log not in (None, 0) \
+                        or _exact:
+                    return False
+            if _wit.startswith("configured_current") \
+                    or _wit == \
+                    "configured_behind_heal_owed":
+                if _ent < 1 or _log is None:
+                    return False
+            # Shared log: checkpoint entries are whole-log,
+            # receipt writes per-dir; no equality/bound.
+            if _rec.startswith("configured_current"):
+                return _nat(_writes) and 1 <= _writes \
+                    <= _seq88 + 1 and _anch <= _writes \
+                    and _anch >= 1
+            if _rec == "configured_behind_heal_owed":
+                return (_writes is None or (
+                    _nat(_writes) and 1 <= _writes
+                    <= _seq88 + 1)) and _anch <= _seq88 + 1
+            if _rec == "configured_migration_unverified":
+                return _writes is None and _anch == 0
+            return _writes is None
+        def _receipt_chain88():
+            if not _seq_ok() or not _has(
+                    "append_receipt",
+                    "append_receipt_chain",
+                    "append_receipt_head_hash",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_writes_anchored",
+                    "append_receipt_migration_window",
+                    "append_witness", "state_auth",
+                    "blocked"):
+                return None
+            _rec = _raw("append_receipt")
+            _chain = _raw("append_receipt_chain")
+            _head = _raw("append_receipt_head_hash")
+            _lag = _raw("append_receipt_anchored_lag")
+            _anch = _raw(
+                "append_receipt_writes_anchored")
+            _win = _raw(
+                "append_receipt_migration_window")
+            _pre = ("pre_anchor_migration_receipt_"
+                    "rollback_named_until_first_"
+                    "anchored_publish_not_closed")
+            _post = ("anchored_or_unconfigured_"
+                     "no_migration_window")
+            if not _value88(_rec, _RECEIPT_VALUES) \
+                    or not _value88(
+                        _raw("append_witness"),
+                        _APPEND_VALUES) \
+                    or (_rec != "unconfigured_named_owed"
+                        and _raw("append_witness") ==
+                        "unconfigured_named_owed") \
+                    or not _nat(_anch) \
+                    or _anch > _seq88 + 1 \
+                    or (_seq88 == 0 and _anch != 0) \
+                    or type(_win) is not str \
+                    or _win not in (_pre, _post) \
+                    or not _blocked_ok():
+                return False
+            _want_pre = _seq88 == 0 or (
+                _rec != "unconfigured_named_owed"
+                and _anch == 0)
+            if (_win == _pre) != _want_pre:
+                return False
+            if _rec == "unconfigured_named_owed":
+                return type(_chain) is str and _chain == \
+                    "unconfigured_named_owed" \
+                    and _lag is None and (
+                        (_anch == 0 and _head is None)
+                        or (_anch >= 1
+                            and _hex64(_head)))
+            if _rec == "configured_migration_unverified":
+                return _lag is None and _anch == 0 and \
+                    type(_chain) is str and _chain == \
+                    "unconfigured_named_owed" \
+                    and _head is None
+            if not _hex64(_chain) or not _hex64(_head) \
+                    or not _nat(_lag):
+                return False
+            if _rec.startswith("configured_current"):
+                return _lag == 0 and _anch >= 1 \
+                    and _chain == _head \
+                    and _win == _post
+            return _rec == \
+                "configured_behind_heal_owed" \
+                and _lag == 1 and _chain != _head
+        def _replay88():
+            if not _seq_ok() or not _has(
+                    "coordinated_snapshot_replay",
+                    "append_witness", "state_auth",
+                    "blocked"):
+                return None
+            _wit = _raw("append_witness")
+            if not _value88(_wit, _APPEND_VALUES) \
+                    or not _blocked_ok():
+                return False
+            _want = (
+                "append_witness_configured_current_"
+                "keyed_snapshot_replay_refused"
+                if _wit == "configured_current_keyed"
+                else "append_witness_configured_"
+                "unauthenticated_named_not_proof"
+                if _wit == "configured_current_"
+                "unauthenticated_named"
+                else "named_not_closed_external_"
+                "append_only_witness_owed")
+            _replay = _raw(
+                "coordinated_snapshot_replay")
+            return type(_replay) is str and _replay == _want
+        def _windows88():
+            if not _seq_ok() or not _has(
+                    "identical_copy_window",
+                    "post_final_window",
+                    "receipt_rollback_window",
+                    "append_receipt", "append_witness",
+                    "state_auth", "blocked"):
+                return None
+            _rec = _raw("append_receipt")
+            if not _value88(_rec, _RECEIPT_VALUES) \
+                    or not _value88(
+                        _raw("append_witness"),
+                        _APPEND_VALUES) \
+                    or (_rec != "unconfigured_named_owed"
+                        and _raw("append_witness") ==
+                        "unconfigured_named_owed") \
+                    or not _blocked_ok():
+                return False
+            if not all(type(_raw(_k)) is str for _k in (
+                    "identical_copy_window",
+                    "post_final_window",
+                    "receipt_rollback_window")):
+                return False
+            return (
+                _raw("identical_copy_window") ==
+                "same_inode_same_tick_identical_"
+                "content_named_not_closed"
+                and _raw("post_final_window") ==
+                "swap_after_final_recheck_named_"
+                "caller_window_not_closed"
+                and _raw("receipt_rollback_window") ==
+                "anchored_writes_head_in_state_"
+                "anchor_coordinated_restore_incl_"
+                "receipt_and_pre_anchor_migration_"
+                "rollback_named_not_closed")
+        def _legacy88():
+            if not _seq_ok() or not _has(
+                    "legacy_prefix_bound_entries",
+                    "legacy_loc", "pre7_rotation_due",
+                    "pre7_pruned_tombstone_keys",
+                    "pruned_segments", "blocked"):
+                return None
+            _leg = _raw("legacy_prefix_bound_entries")
+            _loc = _raw("legacy_loc")
+            _due = _raw("pre7_rotation_due")
+            _tomb = _raw("pre7_pruned_tombstone_keys")
+            _segs = _raw("pruned_segments")
+            if not _nat(_leg) or _leg > _seq88 \
+                    or type(_loc) is not str \
+                    or type(_tomb) is not str \
+                    or type(_due) is not bool \
+                    or type(_segs) is not list \
+                    or not _blocked_ok():
+                return False
+            if _loc != (
+                    "loc_unproven_named_bound_"
+                    "prefix_only" if _leg > 0
+                    else "no_legacy_prefix"):
+                return False
+            if (_tomb == "underivable_named") != _due:
+                return False
+            if _tomb not in ("underivable_named",
+                             "none_or_searchable"):
+                return False
+            _prev = 0
+            for _seg in _segs:
+                if type(_seg) is not dict \
+                        or not _nat(_seg.get("upto_seq")) \
+                        or not _nat(_seg.get("count")) \
+                        or _seg["upto_seq"] <= _prev \
+                        or _seg["upto_seq"] > _seq88:
+                    return False
+                _prev = _seg["upto_seq"]
+            if _due and not _segs:
+                return False
+            return True
+        def _repair_receipts88():
+            if not _seq_ok() or not _has(
+                    "repair_count",
+                    "bloom_repair_receipts",
+                    "repair_capacity_remaining",
+                    "repair_chain", "blocked"):
+                return None
+            _count = _raw("repair_count")
+            _recs = _raw("bloom_repair_receipts")
+            _cap = _raw("repair_capacity_remaining")
+            _chain = _raw("repair_chain")
+            if not _nat(_count) or not _nat(_recs) \
+                    or not _nat(_cap) \
+                    or _cap > _REPAIR_CAP \
+                    or _recs > 64 \
+                    or _cap > _REPAIR_CAP - _recs \
+                    or type(_chain) is not str \
+                    or _chain not in (
+                        "genesis_or_epoch_base",
+                        "recomputed_current_epoch",
+                        "legacy_base_unverified_named") \
+                    or not _blocked_ok():
+                return False
+            if _recs > _count:
+                return False
+            if _count == 0:
+                return _recs == 0 and _cap == _REPAIR_CAP \
+                    and _chain == "genesis_or_epoch_base"
+            if _chain == "recomputed_current_epoch" \
+                    and _cap > _REPAIR_CAP - 1:
+                return False
+            return True
+        def _ancestor88():
+            if not _seq_ok() or not _has(
+                    "restore_ancestor_placement",
+                    "ancestor_placement_attestation",
+                    "ancestor_placement_at_seq",
+                    "ancestor_placement_weakened_at_seq",
+                    "restore_scope",
+                    "restore_scope_bound", "blocked"):
+                return None
+            _place = _raw("restore_ancestor_placement")
+            _att = _raw(
+                "ancestor_placement_attestation")
+            _at = _raw("ancestor_placement_at_seq")
+            _weak = _raw(
+                "ancestor_placement_weakened_at_seq")
+            _scope = _raw("restore_scope")
+            _bound = _raw("restore_scope_bound")
+            if type(_place) is not str \
+                    or type(_att) is not str \
+                    or type(_scope) is not str \
+                    or type(_bound) is not str \
+                    or not _blocked_ok():
+                return False
+            for _stamp in (_at, _weak):
+                if _stamp is not None and (
+                        not _nat(_stamp)
+                        or _stamp > _seq88):
+                    return False
+            if _weak is not None and (
+                    _at is None or _weak < _at):
+                return False
+            _earned_att = _att in (
+                "operator_attested_labels_"
+                "not_restore_domain_proof",
+                "serial_unavailable_attested_"
+                "only_not_restore_domain_proof")
+            if _earned_att != (
+                    _place ==
+                    "earned_separate_mount_domain"
+                    and _att !=
+                    "none_or_disclosure_only"):
+                if _earned_att:
+                    return False
+            if _att not in (
+                    "operator_attested_labels_"
+                    "not_restore_domain_proof",
+                    "serial_unavailable_attested_"
+                    "only_not_restore_domain_proof",
+                    "none_or_disclosure_only"):
+                return False
+            _scopes = (
+                "operator_configured_external",
+                "operator_configured_external_"
+                "post_migration", "witness_external",
+                "witness_external_post_migration",
+                "unverified_genesis_or_migration",
+                "configured_sibling_parent_"
+                "restore_unprotected",
+                "configured_external_weak_"
+                "unprotected",
+                "witness_weak_unprotected",
+                "witness_unconfigured_unprotected",
+                "default_sibling_parent_"
+                "restore_unprotected",
+                "in_dir_only_restore_unprotected",
+                "external_unavailable_unprotected",
+                "unknown_unverified")
+            if _scope not in _scopes or _place not in (
+                    "unverified", "none_weak_scope",
+                    "disclosure_only_same_tree",
+                    "earned_separate_mount_domain") \
+                    or _bound != \
+                    _restore_scope_bound(_scope):
+                return False
+            if _scope in _scopes[:4]:
+                if _place not in (
+                        "disclosure_only_same_tree",
+                        "earned_separate_mount_domain"):
+                    return False
+            elif _scope == \
+                    "unverified_genesis_or_migration":
+                if _place != "unverified":
+                    return False
+            elif _place not in (
+                    "none_weak_scope",
+                    "disclosure_only_same_tree"):
+                return False
+            if (_place ==
+                    "earned_separate_mount_domain") != \
+                    _earned_att:
+                return False
+            if _place == \
+                    "earned_separate_mount_domain" and (
+                    _at is None or _weak is not None):
+                return False
+            if _seq88 == 0:
+                return _at is None and _weak is None
+            return True
+        def _migration_stamps88():
+            if not _seq_ok() or not _has(
+                    "witness_migration_at_seq",
+                    "append_witness_migration_at_seq",
+                    "append_witness",
+                    "append_witness_domain_at_seq",
+                    "state_auth", "blocked"):
+                return None
+            _mig = _raw("witness_migration_at_seq")
+            _amig = _raw(
+                "append_witness_migration_at_seq")
+            _wit = _raw("append_witness")
+            _dat = _raw(
+                "append_witness_domain_at_seq")
+            if not _value88(_wit, _APPEND_VALUES) \
+                    or not _blocked_ok():
+                return False
+            for _stamp in (_mig, _amig, _dat):
+                if _stamp is not None and (
+                        not _nat(_stamp)
+                        or _stamp == 0
+                        or _stamp > _seq88):
+                    return False
+            if _mig is not None and _amig is not None \
+                    and _mig != _amig:
+                return False
+            if _wit == "configured_migration_unverified" \
+                    and _amig is None and _mig is None:
+                # Genuine pre-anchor migration may carry
+                # no stamp until first anchored publish.
+                return _seq88 >= 0
+            if _wit == "unconfigured_named_owed":
+                return _amig is None and _dat is None
+            if _dat is not None and not (
+                    _wit.startswith("configured_current")
+                    or _wit ==
+                    "configured_behind_heal_owed"):
+                return False
+            if _wit.startswith("configured_current") \
+                    and _amig is not None \
+                    and _amig >= _seq88:
+                return False
+            if _dat is not None and _amig is not None \
+                    and _dat < _amig:
+                return False
+            return True
+        for _tk88, _st88 in zip((
+                "checkpoint_receipt_seq_"
+                "conjunction_coherence_trust",
+                "receipt_chain_head_lag_window_"
+                "conjunction_coherence_trust",
+                "replay_witness_value_"
+                "conjunction_coherence_trust",
+                "windows_trio_receipt_"
+                "conjunction_coherence_trust",
+                "legacy_loc_pre7_tombstone_"
+                "conjunction_coherence_trust",
+                "repair_receipts_capacity_count_"
+                "conjunction_coherence_trust",
+                "ancestor_stamps_placement_"
+                "conjunction_coherence_trust",
+                "migration_stamps_witness_"
+                "conjunction_coherence_trust"), (
+                _checkpoint88(), _receipt_chain88(),
+                _replay88(), _windows88(),
+                _legacy88(), _repair_receipts88(),
+                _ancestor88(),
+                _migration_stamps88())):
+            _coh88(_tk88, _st88)
+
     _finalize87()
+    _finalize88()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
