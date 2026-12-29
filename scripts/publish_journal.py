@@ -23062,6 +23062,337 @@ def anchor_record_seq_check(pre, post, status,
                 _lag73(), _seenhash73(),
                 _pruned73(), _genwin73())):
             _coh73(_tk73, _st73)
+
+    def _finalize74():
+        def _coh74(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (
+                    _tk[:-6] + "_missing_or_junk_"
+                    "named_not_authenticity")
+            elif _state:
+                info[_tk] = (
+                    "coherent_named_" +
+                    info["current_seq_trust"])
+            else:
+                info[_tk] = (
+                    _tk[:-6] + "_incoherent_"
+                    "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(
+                status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq74 = _raw("seq")
+        def _seq_ok74():
+            return _has("seq") \
+                and type(_seq74) is int \
+                and _seq74 >= 0
+        def _sha64(_v):
+            return type(_v) is str and len(_v) == 64 \
+                and all(_c in "0123456789abcdef"
+                        for _c in _v)
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        def _ckexact74():
+            if not _seq_ok74() or not _has(
+                    "append_witness_checkpoint_"
+                    "entries",
+                    "append_witness_checkpoint_exact",
+                    "append_witness_log_entries",
+                    "blocked"):
+                return None
+            _ent = _raw(
+                "append_witness_checkpoint_entries")
+            _exact = _raw(
+                "append_witness_checkpoint_exact")
+            _log = _raw(
+                "append_witness_log_entries")
+            if not _nat(_ent) \
+                    or type(_exact) is not bool \
+                    or not (_log is None
+                            or _nat(_log)) \
+                    or _raw("blocked") is not None:
+                return False
+            # Exact False also covers loc-switch
+            # checkpoint nulling at entries==log
+            # (breaker genuine); only True is exact.
+            return not _exact or bool(
+                _ent > 0 and _log == _ent)
+        def _recat74():
+            if not _seq_ok74() or not _has(
+                    "append_receipt",
+                    "append_receipt_at_seq",
+                    "append_receipt_head_hash",
+                    "append_receipt_chain",
+                    "blocked"):
+                return None
+            _rec = _raw("append_receipt")
+            _at = _raw("append_receipt_at_seq")
+            _head = _raw(
+                "append_receipt_head_hash")
+            _chain = _raw("append_receipt_chain")
+            if type(_rec) is not str \
+                    or _rec not in _RECEIPT_VALUES \
+                    or type(_chain) is not str \
+                    or _raw("blocked") is not None:
+                return False
+            if _rec == "unconfigured_named_owed":
+                # Stale head survives unconfigure
+                # (breaker genuine).
+                return _at is None \
+                    and (_head is None
+                         or _sha64(_head)) \
+                    and _chain == \
+                    "unconfigured_named_owed"
+            if _rec == \
+                    "configured_migration_unverified":
+                # Absent-receipt migration: at/head
+                # unstamped, chain unconfigured
+                # (breaker genuine).
+                return (_at is None or (
+                            _nat(_at)
+                            and _at <= _seq74)) \
+                    and (_head is None
+                         or _sha64(_head)) \
+                    and (_chain in (
+                        "unconfigured_named_owed",
+                        "legacy_v1_migration_named")
+                        or _sha64(_chain))
+            if _rec == "configured_blocked":
+                return (_at is None or _nat(_at)) \
+                    and (_head is None
+                         or _sha64(_head)) \
+                    and (_chain in (
+                        "unconfigured_named_owed",
+                        "legacy_v1_migration_named")
+                        or _sha64(_chain))
+            # Legacy v1 chain never anchors head
+            # (breaker genuine head=None).
+            return _nat(_at) and _at <= _seq74 \
+                and ((_sha64(_chain)
+                      and _sha64(_head))
+                     or (_chain ==
+                         "legacy_v1_migration_named"
+                         and (_head is None
+                              or _sha64(_head))))
+        def _ancstamp74():
+            if not _seq_ok74() or not _has(
+                    "ancestor_placement_at_seq",
+                    "ancestor_placement_weakened_"
+                    "at_seq",
+                    "ancestor_placement_attestation",
+                    "restore_ancestor_placement",
+                    "blocked"):
+                return None
+            _at = _raw(
+                "ancestor_placement_at_seq")
+            _weak = _raw(
+                "ancestor_placement_weakened_"
+                "at_seq")
+            _att = _raw(
+                "ancestor_placement_attestation")
+            _place = _raw(
+                "restore_ancestor_placement")
+            if _raw("blocked") is not None \
+                    or type(_att) is not str \
+                    or type(_place) is not str \
+                    or _place not in (
+                        "earned_separate_mount_"
+                        "domain",
+                        "disclosure_only_same_tree",
+                        "none_weak_scope",
+                        "unverified") \
+                    or not (_at is None or (
+                        _nat(_at)
+                        and _at <= _seq74)) \
+                    or not (_weak is None or (
+                        _nat(_weak)
+                        and _weak <= _seq74)):
+                return False
+            # Legacy states stamp weakened
+            # without placement / out of order
+            # (breaker genuine); stamps bounded
+            # by seq only.
+            if _att in (
+                    "operator_attested_labels_"
+                    "not_restore_domain_proof",
+                    "serial_unavailable_attested_"
+                    "only_not_restore_domain_proof"):
+                return _place == \
+                    "earned_separate_mount_domain"
+            return _att == \
+                "none_or_disclosure_only"
+        def _pre774():
+            if not _seq_ok74() or not _has(
+                    "pre7_rotation_due",
+                    "pre7_pruned_tombstone_keys",
+                    "blocked"):
+                return None
+            _due = _raw("pre7_rotation_due")
+            _keys = _raw(
+                "pre7_pruned_tombstone_keys")
+            if type(_due) is not bool \
+                    or type(_keys) is not str \
+                    or _raw("blocked") is not None:
+                return False
+            return _due == (
+                _keys == "underivable_named") \
+                and _keys in (
+                    "underivable_named",
+                    "none_or_searchable")
+        def _coord74():
+            if not _seq_ok74() or not _has(
+                    "append_witness",
+                    "coordinated_snapshot_replay",
+                    "blocked"):
+                return None
+            _wit = _raw("append_witness")
+            _rep = _raw(
+                "coordinated_snapshot_replay")
+            if type(_wit) is not str \
+                    or _wit not in _APPEND_VALUES \
+                    or type(_rep) is not str \
+                    or _raw("blocked") is not None:
+                return False
+            if _wit == "configured_current_keyed":
+                return _rep == \
+                    "append_witness_configured_" \
+                    "current_keyed_snapshot_" \
+                    "replay_refused"
+            if _wit == \
+                    "configured_current_" \
+                    "unauthenticated_named":
+                return _rep == \
+                    "append_witness_configured_" \
+                    "unauthenticated_named_not_proof"
+            return _rep == \
+                "named_not_closed_external_" \
+                "append_only_witness_owed"
+        def _recwin74():
+            if not _seq_ok74() or not _has(
+                    "append_receipt",
+                    "append_receipt_migration_window",
+                    "append_receipt_writes_anchored",
+                    "blocked"):
+                return None
+            _rec = _raw("append_receipt")
+            _win = _raw(
+                "append_receipt_migration_window")
+            _anch = _raw(
+                "append_receipt_writes_anchored")
+            if type(_rec) is not str \
+                    or _rec not in _RECEIPT_VALUES \
+                    or not _nat(_anch) \
+                    or type(_win) is not str \
+                    or _raw("blocked") is not None:
+                return False
+            if _win == \
+                    "anchored_or_unconfigured_" \
+                    "no_migration_window":
+                # Anchored window also covers
+                # persisted-anchored writes the
+                # status does not expose; only
+                # the pre-anchor direction is
+                # exact from exposed fields.
+                return True
+            return _win == \
+                "pre_anchor_migration_receipt_" \
+                "rollback_named_until_first_" \
+                "anchored_publish_not_closed" \
+                and (_rec != \
+                     "unconfigured_named_owed"
+                     or _seq74 == 0)
+        def _scopebound74():
+            if not _seq_ok74() or not _has(
+                    "restore_scope",
+                    "restore_scope_bound",
+                    "blocked"):
+                return None
+            _scope = _raw("restore_scope")
+            _bound = _raw("restore_scope_bound")
+            if type(_scope) is not str \
+                    or _scope not in _scope_values \
+                    or type(_bound) is not str \
+                    or _raw("blocked") is not None:
+                return False
+            if _scope in (
+                    "operator_configured_external",
+                    "witness_external"):
+                return _bound == \
+                    "dir_and_parent_only_" \
+                    "ancestor_restore_unprotected"
+            if _scope in (
+                    "witness_external_post_"
+                    "migration",
+                    "operator_configured_external_"
+                    "post_migration"):
+                return _bound == \
+                    "dir_and_parent_only_post_" \
+                    "migration_ancestor_restore_" \
+                    "unprotected"
+            if _scope == \
+                    "unverified_genesis_or_migration":
+                return _bound == \
+                    "unverified_no_restore_bound"
+            return _bound == \
+                "none_parent_restore_unprotected"
+        def _genstate74():
+            if not _seq_ok74() or not _has(
+                    "status_generation_auth",
+                    "state_auth", "blocked"):
+                return None
+            _gen = _raw(
+                "status_generation_auth")
+            _state = _raw("state_auth")
+            if type(_gen) is not str \
+                    or not (_state is None
+                            and _seq74 == 0
+                            or type(_state) is str
+                            and _state in
+                            _state_auth_values) \
+                    or _raw("blocked") is not None:
+                return False
+            if _gen == "hmac-sha256":
+                # Genesis state unstamped; override
+                # states still keyed generation
+                # (breaker genuine). Only plain
+                # no-key state contradicts hmac.
+                return _state is None \
+                    or _state not in (
+                        "unauthenticated_no_key",
+                        "unauthenticated_no_key"
+                        "+state-transplant-override")
+            return _gen in (
+                "junk_key_refused_generation_"
+                "never_verifies",
+                "unkeyed_consistency_named_"
+                "not_authenticity")
+        for _tk74, _st74 in zip((
+                "checkpoint_exact_entries_log_"
+                "conjunction_coherence_trust",
+                "receipt_at_head_chain_"
+                "conjunction_coherence_trust",
+                "ancestor_placement_stamps_"
+                "attestation_conjunction_"
+                "coherence_trust",
+                "pre7_rotation_tombstone_keys_"
+                "conjunction_coherence_trust",
+                "coordinated_snapshot_witness_"
+                "conjunction_coherence_trust",
+                "receipt_migration_window_writes_"
+                "conjunction_coherence_trust",
+                "restore_scope_bound_exact_"
+                "conjunction_coherence_trust",
+                "generation_state_auth_"
+                "conjunction_coherence_trust"), (
+                _ckexact74(), _recat74(),
+                _ancstamp74(), _pre774(),
+                _coord74(), _recwin74(),
+                _scopebound74(), _genstate74())):
+            _coh74(_tk74, _st74)
     _finalize62()
     _finalize63()
     _finalize64()
@@ -23074,6 +23405,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize71()
     _finalize72()
     _finalize73()
+    _finalize74()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
