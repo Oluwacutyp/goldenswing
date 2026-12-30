@@ -25,7 +25,14 @@ import pandas as pd
 
 from ..golden.detector import DetectorConfig, GoldenSwingDetector
 from ..reader.state import MarketState
-from ._guard import _fc18_bad, _fc18_gate, _fc18_identity, _fc18_token_readings
+from ._guard import (
+    _fc18_bad,
+    _fc18_gate,
+    _fc18_identity,
+    _fc18_token_readings,
+    _fc19_gate,
+    _fc19_token_readings,
+)
 from ._guard import fin as _guard_fin
 
 # Forecast18 pin list: the _guard overlay judges/vocab
@@ -70,7 +77,13 @@ _AUTH16 = (
     "stamped",
     # Forecast18 authority synonyms beside guaranteed.
     "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined", "promulgated", "gazetted", "countersigned",
-    "sworn", "underwritten", "warranted", "crowned", "enthroned", "initialled", "pledged", "bonded")
+    "sworn", "underwritten", "warranted", "crowned", "enthroned", "initialled", "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated")
 _STEM16 = (
     "ok", "filled", "win", "live", "fresh", "healthy",
     "connected", "confirmed", "demo", "valid", "winner",
@@ -146,6 +159,9 @@ _HONEST16 = frozenset({
     "witnessedvolume", "witnessedagent", "stampedvolume",
     "stampedagent", "licensedagent",
     "decreedvolume", "decreedagent", "swornsession",
+    "mandatedvolume", "mandatedagent", "supremesession",
+    "sovereignrange", "bindingagent",
+    "declaredvolume",
     "guaranteedrange",
     "pinbar", "marginused", "marginfree", "marginlevel",
     "margincall", "stoploss", "redacted", "mnchen",
@@ -796,7 +812,7 @@ def _compacts16(text):
     # the compacts (mixed-seam down, dressed decreed
     # beside direction recombines to its twin); honest
     # decreed_volume / registry names read whole.
-    if _fc18_gate(text):
+    if _fc18_gate(text) or _fc19_gate(text):
         _hit18 = _fc18_identity(text.strip())
         if _hit18 is not None:
             out.add(_hit18)
@@ -805,6 +821,14 @@ def _compacts16(text):
             if _tok18:
                 _read18 |= _fc18_token_readings(_tok18)
         _read18 |= _fc18_token_readings(text.strip())
+        # Forecast19 token readings recombine beside
+        # round18 (new-seam down, dressed mandated
+        # beside direction); honest mandated_volume /
+        # registry names read whole.
+        for _tok19 in _re16.split(r"[\s_]+", text.strip()):
+            if _tok19:
+                _read18 |= _fc19_token_readings(_tok19)
+        _read18 |= _fc19_token_readings(text.strip())
         for _r18 in _read18:
             _c18 = _compact16(_r18)
             if _c18 and len(_c18) <= 64:

@@ -69,7 +69,14 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ._guard import _fc18_bad, _fc18_identity, frame_arrays, label01
+from ._guard import (
+    _fc18_bad,
+    _fc18_identity,
+    _fc19_bad,
+    _fc19_identity,
+    frame_arrays,
+    label01,
+)
 from ._guard import bare_secret15 as _bare15
 from ._guard import count as _count_g
 from ._guard import decoded_forms14 as _decoded14
@@ -501,14 +508,16 @@ def _pin_vocab16():
         set(_HONEST_COMPACT), set(_WRAPPER_COMPACT),
         set(_VALUE_KEYS), dict(_COMPACT_CACHE),
         dict(_KNOWN_SET_CACHE), _DISSENT_KEY_RE,
-        _fc18_bad, _fc18_identity)
+        _fc18_bad, _fc18_identity,
+        _fc19_bad, _fc19_identity)
 
 
 def _restore_vocab16(pin) -> None:
     global _DISSENT_KEY_RE
     (value_dissent, phrase, honest, wrapper, value_keys,
      compact_cache, known_cache, dissent_re,
-     fc18_bad, fc18_identity) = pin
+     fc18_bad, fc18_identity,
+     fc19_bad, fc19_identity) = pin
     for live, saved in (
             (_VALUE_DISSENT, value_dissent),
             (_PHRASE_DISSENT, phrase),
@@ -524,6 +533,8 @@ def _restore_vocab16(pin) -> None:
     _DISSENT_KEY_RE = dissent_re
     globals()["_fc18_bad"] = fc18_bad
     globals()["_fc18_identity"] = fc18_identity
+    globals()["_fc19_bad"] = fc19_bad
+    globals()["_fc19_identity"] = fc19_identity
 
 
 def _value_dissent(value: Any, depth: int = 0) -> bool:
@@ -640,6 +651,12 @@ _AUTH17_HEADS = (
     # volume/agent/session/range telemetry only.
     "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined", "promulgated", "gazetted", "countersigned",
     "sworn", "underwritten", "warranted", "crowned", "enthroned", "initialled", "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated",
     "guaranteed")
 _HONEST17_TAILS = (
     "volume", "agent", "range", "count", "index",
@@ -1169,7 +1186,7 @@ def _clean_text(value, limit=80) -> str:
         r"|(?:decreed|ordained|blessed|anointed|canonized"
         r"|enshrined|promulgated|gazetted|countersigned"
         r"|sworn|underwritten|guaranteed|warranted"
-        r"|crowned|enthroned|initialled|pledged|bonded"
+        r"|crowned|enthroned|initialled|pledged|bonded|mandated|commissioned|inaugurated|proclaimed|chartered|credentialed|legitimized|legitimised|conclusive|irrevocable|binding|sovereign|supreme|imperial|consecrated|sanctified|empowered|designated|appointed|declared|hallowed|exalted|entrusted|delegated"
         r"|sealed|registered|accepted|ratified|licensed"
         r"|notarized|witnessed|stamped|official|verified)"
         r"[\s_-](?:session|volume|range|agent|telemetry)"

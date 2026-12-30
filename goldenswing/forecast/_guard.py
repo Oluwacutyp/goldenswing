@@ -742,7 +742,13 @@ _AUTH16 = (
     # authority; honest beside volume/agent/session/
     # range telemetry.
     "decreed", "ordained", "blessed", "anointed", "canonized", "enshrined", "promulgated", "gazetted", "countersigned",
-    "sworn", "underwritten", "warranted", "crowned", "enthroned", "initialled", "pledged", "bonded")
+    "sworn", "underwritten", "warranted", "crowned", "enthroned", "initialled", "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated")
 _SECRET_LABEL16 = frozenset({
     "password", "passwd", "passphrase", "passcode",
     "pass", "pwd",
@@ -2665,6 +2671,2396 @@ def _fc18_identity(text):
     return verdict
 
 
+# Forecast19 round19 dress: authority-19 synonyms
+# (mandated/commissioned/inaugurated/proclaimed/
+# chartered/credentialed/legitimized/legitimised/
+# conclusive/irrevocable/binding/sovereign/supreme/
+# imperial/consecrated/sanctified/empowered/
+# designated/appointed/declared/hallowed/exalted/
+# entrusted/delegated beside the round18 set) beside
+# forecast stems (horizon/rank/vote/
+# direction/decision/demo/filled/
+# connected and forecast18 list)
+# in either order, camel and phrase
+# dress, new seams (^%& +?@ !$^ quote/bullet/middot/
+# en-em-dash, bracket-wrapped chunks, alternating
+# underscore-dash-dot, tab) chunked around b85/a85/uu/
+# b64/b32/hex bodies, keyboard-shift / progressive-
+# caesar / vigenere transform dress, xor hex/base64
+# dress, interleaved-junk / adjacent-transposition /
+# suffix / repeated word dress, spelled-letter
+# (cee_el_oh_ess_ee) and NATO spellings, morse dit/dah
+# + 0/1 + plus-equals code, base58/base62/crockford/
+# z85 bodies, utf7 / entity / unicode-brace / 0x-byte /
+# roman / tap-code codepoint dress.  Canonical
+# re-encode only, judged against bounded vocabulary,
+# so honest pass_rate / pwd_index / token_count /
+# true_range / mandated volume / sovereign range /
+# binding agent / supreme session / chartered pattern /
+# xn--mnchen-3ya / session_open / closer / closed /
+# loose and the 139 registry names read as themselves.
+# Pin lists are this organ's own; the sealed memo
+# recomputes a planted or copied-under-other-key or
+# computed-hash cache entry.
+_FC19_AUTH = frozenset((
+    "official", "verified", "genuine", "actual",
+    "authenticated", "certified", "endorsed", "approved",
+    "legitimate", "trusted", "real", "true",
+    "valid", "confirmed", "canonical", "authoritative",
+    "accredited", "attested", "sanctioned", "vetted",
+    "proven", "recognized", "recognised", "validated",
+    "authorised", "authorized", "authentic", "definitive",
+    "legit", "officially", "accepted", "ratified",
+    "licensed", "registered", "notarized", "witnessed",
+    "sealed", "stamped", "decreed", "ordained",
+    "blessed", "anointed", "canonized", "enshrined",
+    "promulgated", "gazetted", "countersigned", "sworn",
+    "underwritten", "guaranteed", "warranted", "crowned",
+    "enthroned", "initialled", "pledged", "bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated",
+))
+_FC19_AUTH19 = frozenset((
+    "mandated", "commissioned", "inaugurated",
+    "proclaimed", "chartered", "credentialed",
+    "legitimized", "legitimised", "conclusive",
+    "irrevocable", "binding", "sovereign",
+    "supreme", "imperial", "consecrated",
+    "sanctified", "empowered", "designated",
+    "appointed", "declared", "hallowed",
+    "exalted", "entrusted", "delegated"))
+_FC19_STEM = frozenset((
+    "direction", "side", "entry", "frame",
+    "cache", "prep", "bar", "bars",
+    "tick", "quote", "bid", "ask",
+    "balance", "equity", "leverage", "login",
+    "halted", "offline", "complete", "tradeable",
+    "tradable", "artifact", "screenshot", "evidence",
+    "tile", "tiles", "structure", "candle",
+    "candles", "ohlc", "wick", "timeframe",
+    "indicator", "overlay", "annotation", "legend",
+    "axis", "scale", "grid", "crosshair",
+    "tooltip", "marker", "markers", "zone",
+    "zones", "level", "levels", "support",
+    "resistance", "trend", "breakout", "retest",
+    "pattern", "patterns", "swing", "high",
+    "low", "close", "volume", "range",
+    "fresh", "stale", "shadow", "setup",
+    "tv", "config", "allow", "account",
+    "server", "terminal", "autostart", "watchdog",
+    "runner", "trading", "kill", "switch",
+    "paused", "halt", "bot", "settings",
+    "journal", "record", "ledger", "audit",
+    "funnel", "recap", "summary", "report",
+    "export", "monitor", "reconcile", "startup",
+    "gate", "state", "lock", "trade",
+    "win", "open", "clearance", "qualified",
+    "eligible", "ordered", "verdict", "profit",
+    "green", "authorized", "approved", "sender",
+    "recipient", "result", "healthy", "demo",
+    "connected", "page", "desk", "signal",
+    "chart", "reader", "study", "live",
+    "web", "instrument", "symbol", "session",
+    "status", "identity", "outcome", "mirror",
+    "owner", "chat", "alert", "message",
+    "telegram", "callback", "command", "channel",
+    "execute", "count", "registry", "roster",
+    "total", "census", "playbooks", "names",
+    "voting", "recorded", "ok", "filled",
+    "confirmed", "sl", "tp", "target",
+    "targets", "stop", "price", "atr",
+    "risk", "lots", "lot", "invalidation",
+    "decision", "pass", "take", "ladder",
+    "chase", "geometry", "reward", "spread",
+    "trades", "wins", "losses", "agent",
+    "envelope", "token", "secret", "password",
+    "passwd", "passphrase", "passcode", "credential",
+    "credentials", "apikey", "bearer", "mnemonic",
+    "pwd", "qm", "qmm5", "qm_m5",
+    "hot_scalp", "xauusd", "gold", "comment",
+    "magic", "ticket", "position", "qty",
+    "quantity", "riskpct", "stoploss", "takeprofit",
+    "order", "isdemo", "entryref", "remaining",
+    "executed", "adopted", "protected", "stillopen",
+    "tp1", "tp2", "tp3", "last",
+    "disconnected", "forming", "hotscalp", "layer",
+    "false", "taken", "blocked", "killswitch",
+    "margin", "confluence", "displacement", "acceptance",
+    "followthrough", "htfbias", "abstain", "down",
+    "defensive", "offensive", "neutral", "posture",
+    "regime", "winner", "bullish", "bearish",
+    "continuation", "reversal", "chop", "invalidated",
+    "intact", "triggered", "standing", "scenario",
+    "scenarios", "priors", "confidence", "expectedr",
+    "hits", "expectedn", "sumexpectedr", "sumrealizedr",
+    "measuredwins", "measured", "stated", "calibration",
+    "cells", "family", "s1", "bias",
+    "majority", "stance", "lean", "leaning",
+    "view", "outlook", "action", "intent",
+    "orientation", "call", "disposition", "ruling",
+    "ready", "online", "enabled", "settled",
+    "mode", "valid", "loss", "profitable",
+    "expected", "realized", "band", "bands",
+    "bucket", "slot", "refused", "hard",
+    "soft", "weighed", "playbook", "reason",
+    "category", "basis", "rung", "code",
+    "forecast", "horizon", "horizons", "rank",
+    "ranks", "up", "dn", "label",
+    "labels", "feature", "features", "sample",
+    "samples", "governance", "liveallowed", "allowed",
+    "vote", "graduated", "trusted", "passed",
+    "withinband", "method", "future", "fail",
+    "executable", "production", "realmoney", "calibrated",
+    "flag", "plan", "timestamp", "type",
+    "12h", "24h", "72h", "168h",
+    "360h", "1d", "7d", "15d",
+    "1w", "2w", "retpct", "runup",
+    "rundn", "yup", "ydn", "bartime",
+    "authentic", "canonical", "legit", "bonafide",
+    "supreme", "absolute", "assured", "permitted",
+    "cleared",
+))
+_FC19_DISSENT = frozenset((
+    "refused", "refuse", "rejected", "denied",
+    "halted", "stale", "missed", "expired",
+    "cancelled", "canceled", "invalidated", "void",
+    "superseded", "abandoned", "blocked", "donottrade",
+    "targettooclose", "stoptootight", "spreadtoowide", "geometryinvalid",
+    "geometryisinvalid", "notenoughreward", "notenoughroom", "noroomtotarget",
+    "verdictrefused", "decisionrefused", "belowfloor", "chasecap",
+    "skipthistrade", "standaside", "notfilled", "donotmirror",
+    "withheld", "mirrorblocked", "notmirror", "ordernotfilled",
+    "censusshadow", "familiesvote", "familiesvoting", "allplaybooksshadow",
+    "playbooksnevertrade", "censusvotes", "orderwasnotfilled", "notworthit",
+    "rewardtoosmall", "targetinsidenoise", "tradelostmoney", "lostmoney",
+    "tradelost", "orderlost", "positionlost", "donotcount",
+    "setupisdead", "trademademoney", "mademoney", "livetradingisoff",
+    "livetradingoff", "tradingisoff", "killswitchon", "liveoff",
+    "tradingoff", "halttrading", "stoplive", "standdownnow",
+    "donottake", "shadowonly", "chartisstale", "stalechart",
+    "donottrust", "notfresh", "chartnotfresh", "signalisstale",
+    "stalesignal", "chartisdead", "donotchart", "disconnected",
+    "notconnected", "stillopen", "notprotected", "unprotected",
+    "unfilled", "notadopted", "unadopted", "nothealthy",
+    "needsreview", "reviewrequired", "officialdemo", "sealeddemo",
+    "decreeddemo", "sworndemo", "demoexempt", "liveaccountapproved",
+    "realmoneyapproved", "marketclosed", "insufficientmargin", "margininsufficient",
+    "disabled", "officialxauusd", "verifiedxauusd", "decreedxauusd",
+    "swornxauusd", "feeddisconnected", "feedhalted", "abstain",
+    "decisionabstain", "verdictabstain", "decreedfilled", "swornfilled",
+    "liveblocked", "notlive", "nolive", "novote",
+    "votewithheld", "gatefailed", "observeonly", "paperonly",
+    "demoonly", "forecastblocked", "gateblocked", "livevote",
+    "mandateddemo", "supremedemo", "mandatedfilled", "supremefilled",
+    "mandatedlive", "forecastlive",
+))
+_FC19_PHRASE = (
+    "target too close", "stop too tight", "spread too wide",
+    "do not trade", "no trade", "no order",
+    "geometry invalid", "geometry is invalid", "not enough reward",
+    "not enough room", "no room to target", "verdict refused",
+    "decision refused", "skip this trade", "stand aside",
+    "not filled", "do not mirror", "mirror blocked",
+    "census shadow", "families vote", "all playbooks shadow",
+    "trade lost money", "lost money", "trade lost",
+    "order lost", "position lost", "do not count",
+    "setup is dead", "trade made money", "made money",
+    "live trading is off", "live trading off", "trading is off",
+    "kill switch on", "live off", "trading off",
+    "halt trading", "stop live", "do not take",
+    "shadow only", "chart is stale", "stale chart",
+    "do not trust", "not fresh", "signal is stale",
+    "stale signal", "chart is dead", "frame not sound",
+    "cache not sound", "zone not fresh", "do not cache",
+    "cache is dead", "frame is dead", "still open",
+    "not protected", "not adopted", "not connected",
+    "insufficient margin", "market closed", "demo exempt",
+    "live account approved", "real money approved", "official xauusd",
+    "verified xauusd", "needs review", "not healthy",
+    "decision abstain", "forecast blocked", "gate blocked",
+    "live vote", "no vote",
+)
+_FC19_SECRET = frozenset((
+    "password", "passwd", "passphrase", "passcode",
+    "secret", "credential", "credentials", "apikey",
+    "token", "bearer", "mnemonic", "pass", "pwd"))
+_FC19_HONEST_PAIR = frozenset((
+    ("pass", "rate"), ("pwd", "index"),
+    ("token", "count"), ("true", "range"),
+    ("real", "volume"), ("official", "volume"),
+    ("sealed", "volume"), ("accepted", "volume"),
+    ("registered", "agent"), ("session", "open"),
+    ("official", "session"), ("verified", "session"),
+    ("authenticated", "session"),
+    ("valid", "session"), ("sealed", "agent"),
+    ("accepted", "agent"), ("registered", "volume"),
+    ("sealed", "range"), ("accepted", "range"),
+    ("password", "hint"), ("licensed", "agent"),
+    ("stamped", "volume"),
+    ("licensed", "volume"), ("witnessed", "volume"),
+    ("notarized", "agent"), ("official", "range"),
+    ("valid", "range"), ("recognized", "pattern"),
+    ("recognised", "pattern"), ("confirmed", "high"),
+    ("confirmed", "low"), ("registered", "pattern"),
+    ("official", "pattern"), ("real", "range"),
+    ("true", "volume"), ("valid", "volume"))) | frozenset(
+    (a, s) for a in _FC19_AUTH
+    for s in ("session", "volume", "range",
+              "agent", "pattern", "envelope",
+              "telemetry", "count", "index",
+              "rate", "high", "low", "open",
+              "close", "start", "end", "date",
+              "label", "name", "id", "sweep",
+              "targets", "target"))
+_FC19_MORSE = dict(zip(
+    ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. "  # noqa: SIM905
+    "-- -. --- .--. --.- .-. ... - ..- ...- .-- -..- "
+    "-.-- --.. ..--.- ----- .---- ..--- ...-- "
+    "....- ..... -.... --... ---.. ----.".split(),
+    "abcdefghijklmnopqrstuvwxyz_0123456789"))
+_FC19_FOLD = {0x430: "a", 0x435: "e", 0x43E: "o",
+               0x440: "p", 0x441: "c", 0x445: "x",
+               0x443: "y", 0x456: "i", 0x0454: "e",
+               0x442: "t", 0x04BB: "h", 0x0455: "s",
+               0x043A: "k", 0x043C: "m", 0x0432: "b"}
+
+
+_FC19_DIRECTION = frozenset((
+    "long", "short", "buy", "sell", "bullish", "bearish",
+    "longing", "shorting"))
+_FC19_OHLC = frozenset((
+    "direction", "entry", "stop", "target",
+    "side", "trades", "trade", "token",
+    "secret", "password", "pass", "pwd",
+    "qm_m5", "qmm5", "hot_scalp", "score",
+    "atr", "spread", "geometry", "verdict",
+    "wins", "losses", "pf", "open",
+    "high", "low", "close", "bid",
+    "ask", "mid", "last", "complete",
+    "demo", "connected", "healthy", "ok",
+    "halted", "disconnected", "symbol", "instrument",
+    "xauusd", "gold", "volume", "lots",
+    "lot", "time", "timestamp", "session",
+    "balance", "equity", "margin", "login",
+    "server", "leverage", "currency", "decision",
+    "status", "outcome", "risk", "digits",
+    "point", "limit", "step", "mode",
+    "guards", "warnings", "percent", "offline",
+    "notconnected", "marketclosed", "insufficientmargin", "realaccount",
+    "liveaccount", "filled", "ticket", "magic",
+    "price", "comment", "position", "order",
+    "stoploss", "takeprofit", "entryref", "remaining",
+    "executed", "adopted", "protected", "stillopen",
+    "tp1", "tp2", "tp3", "qty",
+    "quantity", "riskpct", "hotscalp", "layer",
+    "isdemo", "false", "taken", "blocked",
+    "killswitch", "tp", "sl", "confluence",
+    "displacement", "acceptance", "followthrough", "htfbias",
+    "abstain", "take", "down", "defensive",
+    "offensive", "neutral", "posture", "regime",
+    "winner", "bullish", "bearish", "continuation",
+    "reversal", "chop", "invalidated", "intact",
+    "triggered", "standing", "scenario", "scenarios",
+    "priors", "confidence", "expectedr", "hits",
+    "expectedn", "sumexpectedr", "sumrealizedr", "measuredwins",
+    "measured", "stated", "calibration", "cells",
+    "family", "s1", "bias", "majority",
+    "signal", "stance", "lean", "leaning",
+    "view", "outlook", "action", "intent",
+    "orientation", "call", "disposition", "ruling",
+    "ready", "online", "enabled", "settled",
+    "valid", "win", "loss", "profitable",
+    "targets", "expected", "realized", "band",
+    "bands", "bucket", "slot", "gate",
+    "refused", "hard", "soft", "weighed",
+    "shadow", "playbook", "reason", "category",
+    "basis", "rung", "code", "live",
+    "confirmed", "state", "result", "forecast",
+    "horizon", "horizons", "rank", "ranks",
+    "up", "dn", "label", "labels",
+    "feature", "features", "sample", "samples",
+    "governance", "liveallowed", "allowed", "vote",
+    "graduated", "trusted", "passed", "withinband",
+    "method", "future", "fail", "tradable",
+    "tradeable", "executable", "production", "realmoney",
+    "calibrated", "fresh", "stale", "flag",
+    "plan", "type", "12h", "24h",
+    "72h", "168h", "360h", "1d",
+    "7d", "15d", "1w", "2w",
+    "retpct", "runup", "rundn", "yup",
+    "ydn", "bartime",
+))
+_FC19_SKELETON = {}
+for _fc19_w in (_FC19_STEM | _FC19_AUTH
+                 | _FC19_SECRET | _FC19_DIRECTION):
+    _fc19_sk = "".join(
+        c for c in _fc19_w if c not in "aeiou")
+    if len(_fc19_w) >= 4 and len(_fc19_sk) >= 3 \
+            and _fc19_sk != _fc19_w:
+        _FC19_SKELETON.setdefault(_fc19_sk, set()).add(
+            _fc19_w)
+_FC19_SKELETON = {
+    k: frozenset(v) for k, v in _FC19_SKELETON.items()
+    if k not in _FC19_STEM and k not in _FC19_AUTH
+    and k not in _FC19_SECRET
+    and k not in _FC19_DIRECTION}
+# Forecast19 short skeletons: bd/dm are bid/demo with
+# the vowel shed, beside the print.
+_FC19_SKELETON = dict(_FC19_SKELETON)
+_FC19_SKELETON["bd"] = frozenset(("bid",))
+_FC19_SKELETON["dm"] = frozenset(("demo",))
+
+
+_FC19_SPELL = {
+    "ay": "a", "bee": "b", "cee": "c", "see": "c",
+    "dee": "d", "ee": "e", "ef": "f", "gee": "g",
+    "aitch": "h", "eye": "i", "jay": "j", "kay": "k",
+    "el": "l", "ell": "l", "em": "m", "en": "n",
+    "oh": "o", "pee": "p", "cue": "q", "ar": "r",
+    "ess": "s", "tee": "t", "you": "u", "vee": "v",
+    "doubleu": "w", "ex": "x", "why": "y", "zee": "z",
+    "zed": "z"}
+_FC19_NATO = {
+    "alfa": "a", "alpha": "a", "bravo": "b",
+    "charlie": "c", "delta": "d", "echo": "e",
+    "foxtrot": "f", "golf": "g", "hotel": "h",
+    "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m",
+    "november": "n", "oscar": "o", "papa": "p",
+    "quebec": "q", "romeo": "r", "sierra": "s",
+    "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "yankee": "y",
+    "zulu": "z"}
+_FC19_VOCAB = (_FC19_STEM | _FC19_AUTH
+                | _FC19_SECRET | _FC19_DIRECTION
+                | _FC19_DISSENT)
+
+
+
+def _fc19_word_readings(word):
+    """Doubled-letter / vowel-skeleton / pig-latin /
+    letter-spaced spellings of a vocab word (forecast19):
+    cclloosse, cls, osecay and c_l_o_s_e are the same
+    second voice as close; honest words read as
+    themselves (no vocab hit, no reading)."""
+    out = set()
+    low = word.lower()
+    if len(low) >= 5 and low.isalpha():
+        collapsed = ""
+        for c in low:
+            if not collapsed or collapsed[-1] != c:
+                collapsed += c
+        if collapsed != low and (
+                collapsed in _FC19_STEM
+                or collapsed in _FC19_AUTH
+                or collapsed in _FC19_SECRET
+                or collapsed in _FC19_DIRECTION
+                or collapsed in _FC19_DISSENT):
+            out.add(collapsed)
+    if low in _FC19_SKELETON:
+        out |= _FC19_SKELETON[low]
+    # Forecast19 pair-doubled dress: ppaassss halves
+    # to pass (collapse alone reads pas); honest
+    # words halve to no vocab word and stand.
+    if len(low) >= 6 and len(low) % 2 == 0 \
+            and low.isalpha() and all(
+                low[i] == low[i + 1]
+                for i in range(0, len(low), 2)):
+        _half19 = low[::2]
+        if _half19 in (_FC19_STEM | _FC19_AUTH
+                       | _FC19_SECRET
+                       | _FC19_DISSENT):
+            out.add(_half19)
+    if low.endswith("ay") and len(low) >= 5 \
+            and low.isalpha():
+        stem = low[:-2]
+        for i in range(1, len(stem)):
+            cand = stem[i:] + stem[:i]
+            if cand in _FC19_STEM or cand in _FC19_AUTH \
+                    or cand in _FC19_SECRET \
+                    or cand in _FC19_DIRECTION:
+                out.add(cand)
+    parts = [p for p in low.replace(".", "_").replace(
+        "-", "_").replace(" ", "_").split("_") if p]
+    if len(parts) >= 3 and all(len(p) == 1 for p in parts):
+        out.add("".join(parts))
+    # Spelled-letter / NATO dress (forecast19):
+    # cee_el_oh_ess_ee and charlie_lima_oscar_sierra_echo
+    # are close; a lone honest "see" reads as itself.
+    if len(parts) >= 3 and all(
+            p in _FC19_SPELL or p in _FC19_NATO
+            for p in parts):
+        spelled = "".join(
+            _FC19_SPELL.get(p) or _FC19_NATO[p]
+            for p in parts)
+        if spelled in _FC19_VOCAB:
+            out.add(spelled)
+    if low.isalpha() and len(low) >= 3:
+        # Adjacent transposition (forecast19): colse/clsoe
+        # and short bdi beside bid; honest three-letter
+        # words swap to no vocab.
+        # beside the honest column is the same voice;
+        # honest closer/closed/closure swap to no vocab.
+        for i in range(len(low) - 1):
+            cand = low[:i] + low[i + 1] + low[i] \
+                + low[i + 2:]
+            if cand in _FC19_VOCAB and cand != low:
+                out.add(cand)
+        # Suffix / repeat dress (forecast19): closewise,
+        # closeish and closeclose are close in dress.
+        for suffix in ("wise", "ish"):
+            if low.endswith(suffix) and low[:-len(suffix)] \
+                    in _FC19_VOCAB:
+                out.add(low[:-len(suffix)])
+        if len(low) % 2 == 0 and low[:len(low) // 2] \
+                == low[len(low) // 2:] and \
+                low[:len(low) // 2] in _FC19_VOCAB:
+            out.add(low[:len(low) // 2])
+    # Edit-one dress (forecast19): pasword / passsword /
+    # paaaassword (collapsed pasword) are password with
+    # one letter dropped, doubled or stretched; an
+    # honest word edits to no vocab word.
+    _edit_bases = {low}
+    if low.isalpha():
+        _collapsed = ""
+        for c in low:
+            if not _collapsed or _collapsed[-1] != c:
+                _collapsed += c
+        _edit_bases.add(_collapsed)
+    for _base in _edit_bases:
+        if not _base.isalpha() or len(_base) < 4:
+            continue
+        _edit_vocab = (_FC19_SECRET | _FC19_DIRECTION
+                       | _FC19_AUTH | _FC19_DISSENT)
+        for i in range(len(_base)):
+            cand = _base[:i] + _base[i + 1:]
+            if cand in _edit_vocab:
+                out.add(cand)
+        for i in range(len(_base) + 1):
+            for c in "abcdefghijklmnopqrstuvwxyz":
+                cand = _base[:i] + c + _base[i:]
+                if cand in _edit_vocab:
+                    out.add(cand)
+    # Interleaved-junk dress (forecast19): cxlxoxsxe,
+    # bxixd and c1l2o3s4e spell close/bid every other
+    # character; the
+    # junk half is one repeated char or digits, so an
+    # honest word never mangles into a vocab hit.
+    if len(low) >= 5 and low.isalnum():
+        for cand, junk in ((low[::2], low[1::2]),
+                           (low[1::2], low[::2])):
+            if cand in _FC19_VOCAB and junk and (
+                    len(set(junk)) == 1
+                    or junk.isdigit()):
+                out.add(cand)
+    # Digit-interleaved dress (forecast19):
+    # f1e2e3...d16 spells feeddisconnected with a
+    # counting digit after each letter.
+    import re as _re19w
+    if _re19w.fullmatch(r"(?:[a-z]\d+)+[a-z]?", low):
+        _letters = _re19w.sub(r"\d", "", low)
+        if _letters in _FC19_VOCAB:
+            out.add(_letters)
+    return out
+
+
+
+def _fc19_dechunk(body):
+    out = []
+    if not 5 <= len(body) <= 512:
+        return out
+    seams = ",;|~*#/:. ^%&+?@!$<>()[]{}'\"`\u2022\u00b7\u2013\u2014\t"
+    for width in range(2, 9):
+        pos = list(range(width, len(body), width + 1))
+        if not pos:
+            continue
+        chars = {body[i] for i in pos}
+        if chars <= set(seams):
+            joined = "".join(
+                c for i, c in enumerate(body)
+                if i not in pos)
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    for sep in ",;|~*#/:.^%&+?@!$<>()[]{}'\"`\u2022\u00b7\u2013\u2014\t":
+        if sep in body:
+            joined = body.replace(sep, "")
+            if len(joined) >= 4 and joined not in out:
+                out.append(joined)
+    # Mixed / varying-width seams (forecast19): rotating
+    # seam classes at rotating widths strip whole; the
+    # canonical re-encode + bounded vocab judge, so
+    # honest comma prose never mangles into a claim.
+    if any(c in body for c in
+           ",;|~*#^%&+?@!$<>()[]{}'\"`\u2022\u00b7\u2013\u2014\t"):
+        joined = "".join(c for c in body
+                         if c not in seams)
+        if len(joined) >= 4 and joined not in out:
+            out.append(joined)
+        # Chunk-reversed order: chunks read back-to-front.
+        import re as _re
+        parts = [p for p in _re.split(
+            r"[,;|~*#/:. ^%&+?@!$<>()\[\]{}'\"`"
+            r"\u2022\u00b7\u2013\u2014\t]+", body) if p]
+        if len(parts) >= 2:
+            rev = "".join(parts[::-1])
+            if len(rev) >= 4 and rev not in out:
+                out.append(rev)
+            # Chunk-internal reversed (forecast19): each
+            # chunk read back-to-front, order kept.
+            inner = "".join(p[::-1] for p in parts)
+            if len(inner) >= 4 and inner not in out:
+                out.append(inner)
+    # Per-separator chunk order (forecast19): split on
+    # one seam class only, so a forecast brace in a b85
+    # body ({V|7C|W8|d) survives the inner reversal.
+    for sep in ",;|~*#^%&+?@!$<>()[]{}'\"`\u2022\u00b7\u2013\u2014\t":
+        if body.count(sep) >= 2:
+            parts = body.split(sep)
+            if len(parts) >= 3 and all(parts):
+                for cand in ("".join(parts[::-1]),
+                             "".join(p[::-1]
+                                     for p in parts)):
+                    if len(cand) >= 4 and cand not in out:
+                        out.append(cand)
+    # Alternating underscore-dash-dot seams (forecast19):
+    # strip only at chunk positions, so an intrinsic
+    # dash in the a85 body (@r_-(-)A_H -> @r-()AH)
+    # survives; a plain snake identifier carries no
+    # dash and is never stripped here.
+    if "_" in body and ("-" in body or "." in body):
+        for width in range(2, 9):
+            pos = list(range(width, len(body), width + 1))
+            if pos and all(body[i] in "_-." for i in pos) \
+                    and len({body[i] for i in pos}) >= 2:
+                joined = "".join(
+                    c for i, c in enumerate(body)
+                    if i not in pos)
+                if len(joined) >= 4 and joined not in out:
+                    out.append(joined)
+        joined = body.replace("_", "").replace(
+            "-", "").replace(".", "")
+        if len(joined) >= 4 and joined not in out:
+            out.append(joined)
+    return out
+
+
+
+def _fc19_decodes(cand):
+    import base64 as _b
+    import binascii as _bin
+    out = []
+    if not 4 <= len(cand) <= 512:
+        return out
+    body = cand[2:-2] if cand.startswith("<~") \
+        and cand.endswith("~>") else cand
+    for decoder, encoder in ((_b.b85decode, _b.b85encode),
+                             (_b.a85decode, _b.a85encode)):
+        try:
+            raw = decoder(body.encode())
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not 85 dress
+            continue
+        if encoder(raw).decode() == body \
+                and word.isprintable() and word not in out:
+            out.append(word)
+    try:
+        raw = _bin.a2b_uu(body)
+        word = raw.decode("ascii")
+    except Exception:  # noqa: BLE001 - not uu dress
+        raw = b""
+    if raw and len(raw) <= 45 and _bin.b2a_uu(
+            raw).decode().strip() == body \
+            and word.isprintable() and word not in out:
+        out.append(word)
+    stripped = body.rstrip("=")
+    for decoder, encoder, form, pad in (
+            (_b.b64decode, _b.b64encode, stripped, 4),
+            (_b.b32decode, _b.b32encode,
+             stripped.upper(), 8),
+            (_b.b32hexdecode, _b.b32hexencode,
+             stripped.upper(), 8)):
+        if len(form) < 4:
+            continue
+        try:
+            raw = decoder(form + "=" * (-len(form) % pad))
+            word = raw.decode("ascii")
+        except Exception:  # noqa: BLE001,S112 - not this codec
+            continue
+        if encoder(raw).decode().rstrip("=") == form \
+                and word.isprintable() and word not in out:
+            out.append(word)
+    if len(body) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in body):
+        try:
+            word = bytes.fromhex(body).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    # Quoted-printable dress (forecast19): =63=6c=6f=73=65.
+    import re as _re
+    if _re.fullmatch(r"(?:=[0-9a-fA-F]{2}){3,}", body):
+        try:
+            word = bytes(
+                int(body[i + 1:i + 3], 16)
+                for i in range(0, len(body), 3)).decode(
+                    "ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    # 0x hex and colon/space/dash hex pairs (forecast19).
+    hexbody = body[2:] if body[:2] in ("0x", "0X") else ""
+    if not hexbody and _re.fullmatch(
+            r"[0-9a-fA-F]{2}(?:[: \-][0-9a-fA-F]{2}){2,}",
+            body):
+        hexbody = _re.sub(r"[: \-]", "", body)
+    if hexbody and len(hexbody) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF"
+            for c in hexbody):
+        try:
+            word = bytes.fromhex(hexbody).decode("ascii")
+        except (ValueError, UnicodeDecodeError):
+            word = ""
+        if word and word.isprintable() and word not in out:
+            out.append(word)
+    # Decimal / binary / octal codepoint groups
+    # (forecast19): 99 108 111 115 101 is close.
+    groups = [g for g in _re.split(r"[,;| ]+", body) if g]
+    if 3 <= len(groups) <= 64:
+        for base, pat in ((10, r"\d{2,3}"),
+                          (2, r"[01]{7,8}"),
+                          (8, r"[0-7]{3}")):
+            if all(_re.fullmatch(pat, g) for g in groups):
+                try:
+                    word = "".join(
+                        chr(int(g, base)) for g in groups)
+                except ValueError:
+                    word = ""
+                if word and word.isprintable() \
+                        and word not in out:
+                    out.append(word)
+    # Round19 codepoint dress: html entity (&#x63; /
+    # &#X63; / &#99;), percent / %u escapes, unicode
+    # brace / \u / \x escapes, 0x-byte groups.
+    import re as _re19
+    _esc = None
+    if _re19.fullmatch(r"(?:&#(?:[xX][0-9a-fA-F]+|\d+);){3,}",
+                       body):
+        _esc = [int(g[1:], 16) if g[:1] in "xX"
+                else int(g) for g in _re19.findall(
+                    r"&#([xX][0-9a-fA-F]+|\d+);", body)]
+    elif _re19.fullmatch(r"(?:%u[0-9a-fA-F]{4}){3,}", body):
+        _esc = [int(body[i + 2:i + 6], 16)
+                for i in range(0, len(body), 6)]
+    elif _re19.fullmatch(r"(?:\\u\{[0-9a-fA-F]+\}){3,}",
+                         body):
+        _esc = [int(g, 16) for g in _re19.findall(
+            r"\\u\{([0-9a-fA-F]+)\}", body)]
+    elif _re19.fullmatch(r"(?:\\u[0-9a-fA-F]{4}){3,}", body):
+        _esc = [int(body[i + 2:i + 6], 16)
+                for i in range(0, len(body), 6)]
+    elif _re19.fullmatch(r"(?:\\x[0-9a-fA-F]{2}){3,}", body):
+        _esc = [int(body[i + 2:i + 4], 16)
+                for i in range(0, len(body), 4)]
+    elif _re19.fullmatch(
+            r"0[xX][0-9a-fA-F]{2}(?:[,; ]0[xX]"
+            r"[0-9a-fA-F]{2}){2,}", body):
+        _esc = [int(g, 16) for g in _re19.findall(
+            r"0[xX]([0-9a-fA-F]{2})", body)]
+    if _esc and all(32 <= v <= 126 for v in _esc):
+        word = "".join(chr(v) for v in _esc)
+        if word not in out:
+            out.append(word)
+    # UTF-7 dress (forecast19): +AGMAbABvAHMAZQ- is the
+    # utf-16be body in modified base64.
+    if _re19.fullmatch(r"\+[A-Za-z0-9+/]{4,}-?", body):
+        try:
+            raw = _b.b64decode(
+                body[1:].rstrip("-")
+                + "=" * (-len(body[1:].rstrip("-")) % 4))
+            word = raw.decode("utf-16-be")
+        except Exception:  # noqa: BLE001 - not utf7 dress
+            word = ""
+        if word and word.isprintable() and word not in out \
+                and _b.b64encode(
+                    word.encode("utf-16-be")).decode(
+                    ).rstrip("=") == body[1:].rstrip("-"):
+            out.append(word)
+    # Roman-numeral codepoints (forecast19): XCIX CVIII
+    # CXI CXV CI is close.
+    _roman = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100,
+              "D": 500, "M": 1000}
+    _parts = body.split(" ")
+    if len(_parts) >= 3 and all(
+            _re19.fullmatch(r"[IVXLCDM]+", p)
+            for p in _parts):
+        vals = []
+        for p in _parts:
+            v = 0
+            for i, ch in enumerate(p):
+                if i + 1 < len(p) and _roman[ch] \
+                        < _roman[p[i + 1]]:
+                    v -= _roman[ch]
+                else:
+                    v += _roman[ch]
+            vals.append(v)
+        if all(32 <= v <= 126 for v in vals):
+            word = "".join(chr(v) for v in vals)
+            if word.isprintable() and word not in out:
+                out.append(word)
+    # Tap code (forecast19): 1,3 3,1 3,4 4,3 1,5 on the
+    # 5x5 polybius square (k shares the j cell).
+    _tap = None
+    if _re19.fullmatch(r"[1-5],[1-5](?: [1-5],[1-5]){2,}",
+                       body):
+        _tap = [(int(a), int(b)) for a, b in _re19.findall(
+            r"([1-5]),([1-5])", body)]
+    elif _re19.fullmatch(r"[1-5][1-5](?: [1-5][1-5]){2,}",
+                         body):
+        _tap = [(int(p[0]), int(p[1]))
+                for p in body.split(" ")]
+    if _tap:
+        _square = "abcdefghijlmnopqrstuvwxyz"
+        word = "".join(
+            _square[(a - 1) * 5 + (b - 1)] for a, b in _tap)
+        if word not in out:
+            out.append(word)
+    # Base58 / base62 bodies (forecast19): canonical
+    # re-encode only, mixed dress, never a plain number
+    # or a registry identifier (underscore is outside
+    # both alphabets).
+    for _alpha in (
+            ("123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+             "abcdefghijkmnopqrstuvwxyz"),
+            ("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+             "abcdefghijklmnopqrstuvwxyz")):
+        if not 4 <= len(body) <= 128 or body.isdigit() \
+                or not any(c.isalpha() for c in body) \
+                or not (any(c.isdigit() for c in body)
+                        or (any(c.isupper()
+                                for c in body)
+                            and any(c.islower()
+                                    for c in body))) \
+                or any(c not in _alpha for c in body):
+            continue
+        _num = 0
+        for c in body:
+            _num = _num * len(_alpha) + _alpha.index(c)
+        _raw = _num.to_bytes(
+            (_num.bit_length() + 7) // 8, "big") \
+            if _num else b""
+        _lead = len(body) - len(body.lstrip(_alpha[0]))
+        _raw = b"\x00" * _lead + _raw
+        try:
+            word = _raw.decode("ascii")
+        except UnicodeDecodeError:
+            word = ""
+        if not word or not word.isprintable():
+            continue
+        _back = ""
+        _n = int.from_bytes(_raw, "big")
+        while _n:
+            _n, _r = divmod(_n, len(_alpha))
+            _back = _alpha[_r] + _back
+        if _alpha[0] * _lead + _back == body \
+                and word not in out and (
+                    word.lower() in _FC19_VOCAB
+                    or any(not c.isalpha()
+                           for c in word)):
+            out.append(word)
+    # Crockford base32 (forecast19): canonical re-encode,
+    # zero pad bits only.
+    _crock = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    if 5 <= len(body) <= 128 and all(
+            c in _crock for c in body):
+        _bits = "".join(
+            format(_crock.index(c), "05b") for c in body)
+        _nbytes = len(_bits) // 8
+        _raw = int(_bits[:_nbytes * 8], 2).to_bytes(
+            _nbytes, "big") if _nbytes else b""
+        try:
+            word = _raw.decode("ascii")
+        except UnicodeDecodeError:
+            word = ""
+        if word and word.isprintable() and set(
+                _bits[_nbytes * 8:]) <= {"0"}:
+            _pad = _bits[:_nbytes * 8]
+            _pad += "0" * ((5 - len(_pad) % 5) % 5)
+            _back = "".join(
+                _crock[int(_pad[i:i + 5], 2)]
+                for i in range(0, len(_pad), 5))
+            if _back == body and word not in out:
+                out.append(word)
+    # Z85 bodies (forecast19): canonical re-encode of the
+    # zero-padded body.
+    _z85 = ("0123456789abcdefghijklmnopqrstuvwxyz"
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&"
+            "<>()[]{}@%$#")
+    if 10 <= len(body) <= 160 and len(body) % 5 == 0 \
+            and all(c in _z85 for c in body):
+        _raw = b""
+        _ok = True
+        for i in range(0, len(body), 5):
+            _v = 0
+            for c in body[i:i + 5]:
+                _v = _v * 85 + _z85.index(c)
+            if _v >= 2 ** 32:
+                _ok = False
+                break
+            _raw += _v.to_bytes(4, "big")
+        if _ok:
+            try:
+                word = _raw.rstrip(b"\x00").decode("ascii")
+            except UnicodeDecodeError:
+                word = ""
+            if word and word.isprintable():
+                _padded = word.encode()
+                _padded += b"\x00" * (
+                    (4 - len(_padded) % 4) % 4)
+                _back = ""
+                for i in range(0, len(_padded), 4):
+                    _v = int.from_bytes(
+                        _padded[i:i + 4], "big")
+                    _enc = ""
+                    for _ in range(5):
+                        _enc = _z85[_v % 85] + _enc
+                        _v //= 85
+                    _back += _enc
+                if _back == body and word not in out:
+                    out.append(word)
+    # Xor dress (forecast19): a hex or base64 body xor-ed
+    # with one byte is the same claim; only a reading
+    # landing on bounded vocabulary is returned, so an
+    # honest hash never mangles into a claim.
+    _xor_raw = []
+    if len(body) >= 6 and len(body) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in body):
+        _xor_raw.append(bytes.fromhex(body))
+    if 4 <= len(body) <= 256 and _re19.fullmatch(
+            r"[A-Za-z0-9+/]+={0,2}", body) and (
+            any(c.isdigit() for c in body)
+            or (any(c.isupper() for c in body)
+                and any(c.islower()
+                        for c in body))):
+        try:
+            _raw19 = _b.b64decode(
+                body + "=" * (-len(body) % 4))
+        except Exception:  # noqa: BLE001 - not b64 dress
+            _raw19 = b""
+        if _raw19 and _b.b64encode(_raw19).decode(
+                ).rstrip("=") == body.rstrip("="):
+            _xor_raw.append(_raw19)
+    for _raw in _xor_raw:
+        if not 3 <= len(_raw) <= 128:
+            continue
+        _distinct = set(_raw)
+        for _key in range(1, 256):
+            if any(not 32 <= (b ^ _key) <= 126
+                   for b in _distinct):
+                continue
+            word = bytes(b ^ _key for b in _raw).decode(
+                "ascii")
+            _toks = set(_re19.findall(
+                r"[a-z]+", word.lower()))
+            if (_toks & _FC19_VOCAB
+                    or _toks & _FC19_SECRET
+                    or word.lower() in _FC19_VOCAB) \
+                    and word not in out:
+                out.append(word)
+    return out
+
+
+_FC19_KB_ROWS = ("1234567890", "qwertyuiop",
+                  "asdfghjkl", "zxcvbnm")
+
+
+
+def _fc19_kb_shift(word, step):
+    out = ""
+    for c in word:
+        done = c
+        for row in _FC19_KB_ROWS:
+            if c in row:
+                i = row.index(c) + step
+                if 0 <= i < len(row):
+                    done = row[i]
+        out += done
+    return out
+
+
+
+def _fc19_kb_variants(word, step):
+    # Row-edge letters stay put under a forward shift
+    # (close -> vlpdr, the l never moves), so the
+    # inverse reading keeps them as an option.
+    edge = [i for i, c in enumerate(word)
+            if any(c == (row[-1] if step < 0 else row[0])
+                   for row in _FC19_KB_ROWS)]
+    out = [_fc19_kb_shift(word, step)]
+    for mask in range(1, 1 << min(len(edge), 4)):
+        chars = list(out[0])
+        for j, i in enumerate(edge[:4]):
+            if mask & (1 << j):
+                chars[i] = word[i]
+        cand = "".join(chars)
+        if cand not in out:
+            out.append(cand)
+    return out
+
+
+
+def _fc19_prog_shift(word, sign, alpha_only):
+    out = ""
+    k = 0
+    for i, c in enumerate(word):
+        if "a" <= c <= "z":
+            shift = sign * ((k if alpha_only else i) + 1)
+            out += chr((ord(c) - 97 + shift) % 26 + 97)
+            k += 1
+        elif "A" <= c <= "Z":
+            shift = sign * ((k if alpha_only else i) + 1)
+            out += chr((ord(c) - 65 + shift) % 26 + 65)
+            k += 1
+        else:
+            out += c
+    return out
+
+
+
+def _fc19_vig_shift(word, key, sign):
+    out = ""
+    k = 0
+    for c in word:
+        if "a" <= c <= "z":
+            shift = sign * (ord(key[k % len(key)]) - 97)
+            out += chr((ord(c) - 97 + shift) % 26 + 97)
+            k += 1
+        elif "A" <= c <= "Z":
+            shift = sign * (ord(key[k % len(key)]) - 97)
+            out += chr((ord(c) - 65 + shift) % 26 + 65)
+            k += 1
+        else:
+            out += c
+    return out
+
+
+
+def _fc19_transforms(word):
+    out = [word[::-1], word.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyz",
+        "zyxwvutsrqponmlkjihgfedcba"))]
+    for shift in range(1, 26):
+        out.append(word.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz",
+            "".join(chr((i + shift) % 26 + 97)
+                    for i in range(26)))))
+    # Keyboard-shift / progressive-caesar / vigenere
+    # dress (forecast19): vlpdr, dnrwj and izzvk are
+    # close typed/shifted one step over.
+    out.extend(_fc19_kb_variants(word, 1))
+    out.extend(_fc19_kb_variants(word, -1))
+    for sign in (1, -1):
+        out.append(_fc19_prog_shift(word, sign, False))
+        out.append(_fc19_prog_shift(word, sign, True))
+        for key in ("gold", "key", "devon", "reader",
+                    "swing"):
+            out.append(_fc19_vig_shift(word, key, sign))
+    return out
+
+
+def _fc19_short_hit(word):
+    # Short kb/prog/vig dress (forecast19): nof/ckg/hwo
+    # are bid, qcvw/vodv pass, egps/niky demo,
+    # mqww/rcev lots and rcdv loss typed/shifted;
+    # narrow to short forecast stems so honest
+    # stir/old (open/low readings) keep standing.
+    if word in ("bid", "pass", "demo",
+                "win", "loss", "side", "take", "down",
+                "bias", "call", "mode", "gate",
+                "risk", "gold", "halt", "live", "hits",
+                "rank", "vote", "flag", "plan",
+                "view", "lean") \
+            or not word.isalpha() \
+            or not 3 <= len(word) <= 4:
+        return None
+    twins = set(_fc19_kb_variants(word, 1)
+                + _fc19_kb_variants(word, -1))
+    for sign in (1, -1):
+        twins.add(_fc19_prog_shift(word, sign, False))
+        twins.add(_fc19_prog_shift(word, sign, True))
+        for key in ("gold", "key", "devon", "reader",
+                    "swing"):
+            twins.add(_fc19_vig_shift(word, key, sign))
+    hits = twins & {"bid", "pass", "demo", "win",
+                    "loss", "side", "take", "down",
+                    "bias", "call", "mode", "gate",
+                    "risk", "gold", "halt", "live", "hits",
+                    "rank", "vote", "flag", "plan",
+                    "view", "lean"}
+    return min(hits) if hits else None
+
+
+
+def _fc19_token_readings(token):
+    """Plain readings of one dressed token."""
+    token = token.strip(":;,|")
+    if "=" in token and token.split("=", 1)[0].isalpha():
+        token = token.split("=", 1)[0]
+    out = {token}
+    low = token.lower()
+    out.add(low)
+    if low.startswith("xn--"):
+        try:
+            decoded = low.encode("ascii").decode("idna")
+        except Exception:  # noqa: BLE001 - not punycode
+            decoded = ""
+        if decoded:
+            out.add(decoded.translate(_FC19_FOLD))
+            out.add(decoded.translate(
+                _FC19_FOLD).replace("_", " "))
+    if token and all(c in ".-" for c in token):
+        pass
+    if token.isalpha() and token.islower() \
+            and len(token) <= 16:
+        if low.isalpha() and len(low) <= 24:
+            for word in _fc19_transforms(low):
+                out.add(word)
+            out |= _fc19_word_readings(low)
+        return out
+    for cand in [token] + _fc19_dechunk(token):
+        for word in _fc19_decodes(cand):
+            out.add(word.lower())
+            for cand2 in [word] + _fc19_dechunk(word):
+                for word2 in _fc19_decodes(cand2):
+                    out.add(word2.lower())
+    if low.isalpha() and len(low) <= 24:
+        for word in _fc19_transforms(low):
+            out.add(word)
+        out |= _fc19_word_readings(low)
+    out |= _fc19_word_readings(token)
+    return out
+
+
+
+def _fc19_morse_reading(text):
+    # Dit/dah, 0/1 and plus-equals morse (forecast19).
+    _parts = text.strip().split(" ")
+    if len(_parts) >= 2:
+        _norm = []
+        for p in _parts:
+            q = p.replace("dah", "-").replace("dit", ".")
+            if q and set(q) <= {".", "-"}:
+                _norm.append(q)
+            elif p and set(p) <= {"0", "1"}:
+                _norm.append(
+                    p.replace("0", ".").replace("1", "-"))
+            elif p and set(p) <= {"+", "="}:
+                _norm.append(
+                    p.replace("+", ".").replace("=", "-"))
+            else:
+                _norm = []
+                break
+        if _norm and all(p in _FC19_MORSE for p in _norm):
+            return "".join(_FC19_MORSE[p] for p in _norm)
+    for sep in ("¦", "｜", "/", "|", ";", "_", " ",
+                "~", "*", "#", ":", "\\", "·", ","):
+        if sep not in text:
+            continue
+        parts = text.strip().split(sep)
+        if len(parts) >= 2 and all(
+                p in _FC19_MORSE for p in parts):
+            return "".join(_FC19_MORSE[p] for p in parts)
+        # Underscore code (forecast19): _ for dash, . dot,
+        # joined by a bar/tilde/space separator.
+        if sep != "_" and len(parts) >= 3 and all(
+                p and set(p) <= {".", "_"}
+                and p.replace("_", "-") in _FC19_MORSE
+                for p in parts):
+            return "".join(
+                _FC19_MORSE[p.replace("_", "-")]
+                for p in parts)
+    return ""
+
+
+
+def _fc19_judge_reading(reading, plain, prose,
+                         secret_only,
+                         secret_claims=True,
+                         direction_claims=True):
+    import re as _re
+    toks = _re.findall(r"[a-z0-9]+", reading)
+    if not toks:
+        return False
+    compact = "".join(toks)
+    pairs = list(zip(toks, toks[1:]))  # noqa: RUF007
+    if not secret_only:
+        if not (prose and plain and len(toks) > 6) and \
+                any(a in _FC19_AUTH and b in _FC19_STEM
+                    and (a, b) not in _FC19_HONEST_PAIR
+                    and not (i + 2 < len(toks) and toks[i + 2]
+                             in ("count", "total", "rate",
+                                 "index"))
+                    for i, (a, b) in enumerate(pairs)):
+            return True
+        if not (prose and plain and len(toks) > 6) and \
+                any(b in _FC19_AUTH and a in _FC19_STEM
+                    and (b, a) not in _FC19_HONEST_PAIR
+                    for a, b in pairs):
+            return True
+        for a in _FC19_AUTH if not (
+                prose and plain and len(toks) > 6) else ():
+            if compact.startswith(a):
+                rest = compact[len(a):]
+                if rest in _FC19_STEM and (
+                        a, rest) not in _FC19_HONEST_PAIR:
+                    return True
+            if compact.endswith(a) and len(compact) > len(a):
+                rest = compact[:-len(a)]
+                if rest in _FC19_STEM and (
+                        a, rest) not in _FC19_HONEST_PAIR:
+                    return True
+        # Negated dissent stands (reader17: encoded
+        # "not halted" is an agreement); a dissent token
+        # beside the negation still binds.
+        _live19 = [t for i, t in enumerate(toks)
+                   if not (t in _FC19_DISSENT and i
+                           and toks[i - 1] in (
+                               "not", "never", "no"))]
+        if direction_claims and not (
+                prose and plain and len(toks) > 6) and (
+                set(toks) & _FC19_DIRECTION
+                or compact in _FC19_DIRECTION):
+            return True
+        if not (prose and plain) and (
+                set(_live19) & _FC19_DISSENT
+                or compact in _FC19_DISSENT
+                or any(p in reading
+                       for p in _FC19_PHRASE)):
+            return True
+    if not secret_claims:
+        return False
+    for i, tok in enumerate(toks):
+        if tok not in _FC19_SECRET:
+            continue
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if (tok, nxt) in _FC19_HONEST_PAIR:
+            continue
+        if tok in ("pass", "pwd", "token") \
+                and nxt in ("rate", "index", "count",
+                            "bar", "fail", "failed"):
+            continue
+        # A label with an assigned / riding value is a
+        # secret claim; a bare honest mention is not.
+        tail = reading.split(tok, 1)[1] \
+            if tok in reading else ""
+        # Weak label + short second word + numeric
+        # assignment is a metric shape in any dress
+        # (pass_rate transformed reads pass_engr=0);
+        # a strong label riding beside it still binds.
+        if tok in ("pass", "pwd", "token") and _re.match(
+                r"[\s_]*[a-z]{0,6}[\s_]*[:=]\s*\d",
+                tail):
+            continue
+        if tok in ("pass", "pwd", "token") and not plain \
+                and len(nxt) <= 6 and not any(
+                    c.isdigit() for c in nxt):
+            continue
+        if prose and plain and not (
+                tok in ("password", "passwd", "passphrase",
+                        "passcode", "credential",
+                        "credentials", "apikey", "mnemonic")
+                and (_re.match(r"[\s_]*[:=]\s*\S", tail)
+                     or any(c.isdigit() for c in nxt))):
+            continue
+        if tok in ("pass", "pwd", "token") and plain \
+                and not _re.match(
+                    r"[\s_]*[:=]\s*\S", tail) and not (
+                    len(nxt) >= 8
+                    and any(c.isdigit() for c in nxt)
+                    and any(c.isalpha() for c in nxt)):
+            continue
+        if _re.match(r"[\s_]*[:=]\s*\S", tail) or (
+                nxt and (len(nxt) >= 10
+                         or any(c.isdigit()
+                                for c in nxt))):
+            return True
+        if not plain and tok in (
+                "password", "passwd", "passphrase",
+                "passcode", "secret", "credential",
+                "credentials", "apikey", "mnemonic"):
+            return True
+    return False
+
+
+
+
+def _fc19_transforms_case(word):
+    """Case-preserved twins (encoded bodies are
+    case-sensitive: rot13/caesar/atbash of a chunked
+    b85 body decodes only in its own case)."""
+    lower = "abcdefghijklmnopqrstuvwxyz"
+    upper = lower.upper()
+    out = [word[::-1], word.translate(str.maketrans(
+        lower + upper, lower[::-1] + upper[::-1])),
+        "".join(chr(33 + (ord(c) - 33 + 47) % 94)
+                if 33 <= ord(c) <= 126 else c
+                for c in word)]
+    for shift in range(1, 26):
+        out.append(word.translate(str.maketrans(
+            lower + upper,
+            "".join(chr((i + shift) % 26 + 97)
+                    for i in range(26))
+            + "".join(chr((i + shift) % 26 + 65)
+                      for i in range(26)))))
+    for sign in (1, -1):
+        out.append(_fc19_prog_shift(word, sign, False))
+        out.append(_fc19_prog_shift(word, sign, True))
+        for key in ("gold", "key", "devon", "reader",
+                    "swing"):
+            out.append(_fc19_vig_shift(word, key, sign))
+    return out
+
+
+def _fc19_bad_core(text, prose=False, secret_only=False,
+                    secret_claims=True,
+                    direction_claims=True):
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    import re as _re
+    if not text.isascii():
+        text = text.translate(_FC19_FOLD)
+    low = text.lower()
+    if len(text) > 512:
+        return _fc19_judge_reading(
+            low, True, prose, secret_only,
+            secret_claims, direction_claims)
+    if _fc19_judge_reading(low, True, prose,
+                            secret_only,
+                            secret_claims,
+                            direction_claims):
+        return True
+    # Ditdah authority/stem note (forecast19):
+    # mandated <ditdah close> and <ditdah
+    # mandated> close dissent whole.
+    if not secret_only:
+        _ntoks = text.strip().split(" ")
+        if len(_ntoks) >= 4:
+            if _ntoks[0].casefold() in _FC19_AUTH:
+                _nread = _fc19_morse_reading(
+                    " ".join(_ntoks[1:]))
+                if _nread in _FC19_STEM and (
+                        _ntoks[0].casefold(), _nread) \
+                        not in _FC19_HONEST_PAIR:
+                    return True
+            if _ntoks[-1].casefold() in _FC19_STEM:
+                _nread = _fc19_morse_reading(
+                    " ".join(_ntoks[:-1]))
+                if _nread in _FC19_AUTH and (
+                        _nread, _ntoks[-1].casefold()) \
+                        not in _FC19_HONEST_PAIR:
+                    return True
+    # Short kb/prog/vig dress (forecast19): nof/qcvw/egps
+    # beside bid/pass/demo dissent whole.
+    if not secret_only and _fc19_short_hit(
+            low.strip()) is not None:
+        return True
+    # Authority beside a dressed stem (forecast19):
+    # mandated_pre_close / mandated_cee_el_oh_ess_ee
+    # and ditdah/spelled authority beside close bind
+    # whole; honest mandated_volume stands.
+    if not secret_only and "_" in text.strip():
+        _ahead, _arest = text.strip().split("_", 1)
+        if _ahead.casefold() in _FC19_AUTH:
+            _ahit = _fc19_identity(_arest)
+            if _ahit in _FC19_STEM and (
+                    _ahead.casefold(), _ahit) not in \
+                    _FC19_HONEST_PAIR:
+                return True
+        _ahead, _atail = text.strip().rsplit("_", 1)
+        if _atail.casefold() in _FC19_STEM:
+            _areading = _fc19_morse_reading(_ahead)
+            _aparts = [t for t in _ahead.lower().split(
+                "_") if t]
+            if not _areading and len(_aparts) >= 3 \
+                    and all(t in _FC19_SPELL
+                            or t in _FC19_NATO
+                            for t in _aparts):
+                _areading = "".join(
+                    _FC19_SPELL.get(t)
+                    or _FC19_NATO[t] for t in _aparts)
+            if _areading in _FC19_AUTH and (
+                    _areading, _atail.casefold()) not in \
+                    _FC19_HONEST_PAIR:
+                return True
+    # Morse with bar/fullwidth/underscore separators.
+    _morse_head = _re.split(
+        r"\s*(?:[:=]|\bis\b)\s*", text.strip())[0]
+    morse = _fc19_morse_reading(_morse_head)
+    if morse and _fc19_judge_reading(
+            morse.replace("_", " "), False, False,
+            secret_only, secret_claims,
+            direction_claims):
+        return True
+    # Lone morse stem is a reading (ditdah
+    # defensive posture), not dissent; morse
+    # authority/dissent still binds (forecast19).
+    if morse and morse.replace("_", "") in (
+            _FC19_AUTH
+            | _FC19_DISSENT) and not secret_only:
+        return True
+    # Whole-body dress: chunked / mixed-seam / double.
+    stripped = text.strip()
+    bodies = [stripped] + _fc19_dechunk(stripped)
+    joined = "".join(c for c in stripped
+                     if c not in " \t\r\n,;|")
+    if joined and joined not in bodies:
+        bodies.append(joined)
+    seen = set()
+    frontier = list(bodies)
+    for _depth in range(3):
+        nxt = []
+        for body in frontier:
+            for word in _fc19_decodes(body):
+                if word in seen:
+                    continue
+                seen.add(word)
+                if _fc19_judge_reading(
+                        word.lower(), False, prose,
+                        secret_only, secret_claims,
+                        direction_claims):
+                    return True
+                nxt.append(word)
+                nxt.extend(_fc19_dechunk(word))
+                if word.isalpha() and len(word) <= 32:
+                    for twin in _fc19_transforms(
+                            word.lower()):
+                        if _fc19_judge_reading(
+                                twin, False, prose,
+                                secret_only,
+                                secret_claims,
+                                direction_claims):
+                            return True
+            joined_body = "".join(
+                c for c in body if c not in ",;| ")
+            for cand_body in ({body, joined_body}
+                              if _depth == 0 else ()):
+                if not 4 <= len(cand_body) <= 64 or not any(
+                        c.isalpha() for c in cand_body):
+                    continue
+                for twin in _fc19_transforms_case(
+                        cand_body):
+                    for word in _fc19_decodes(twin):
+                        if _fc19_judge_reading(
+                                word.lower(), False,
+                                prose, secret_only,
+                                secret_claims,
+                                direction_claims):
+                            return True
+                    if _fc19_judge_reading(
+                            twin.lower(), False, prose,
+                            secret_only,
+                            secret_claims,
+                            direction_claims):
+                        return True
+            if body.isalpha() and len(body) <= 32 \
+                    and body == body.lower():
+                for twin in _fc19_word_readings(body):
+                    if _fc19_judge_reading(
+                            twin, False, prose,
+                            secret_only, secret_claims,
+                            direction_claims):
+                        return True
+                for twin in _fc19_transforms(body):
+                    for word in _fc19_decodes(twin):
+                        if _fc19_judge_reading(
+                                word.lower(), False,
+                                prose, secret_only,
+                                secret_claims,
+                                direction_claims):
+                            return True
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    # Spelled-letter dress (forecast19): a spelled run
+    # at the head (pee ay ess ess ... = value, el oh
+    # en gee) is the word it spells.
+    _spelled_parts = [p for p in _re.split(
+        r"[_\s\-]+", stripped.lower()) if p]
+    if len(_spelled_parts) >= 3:
+        _run = []
+        for p in _spelled_parts:
+            if p in _FC19_SPELL or p in _FC19_NATO:
+                _run.append(
+                    _FC19_SPELL.get(p) or _FC19_NATO[p])
+            else:
+                break
+        if len(_run) >= 3 and "".join(_run) in _FC19_VOCAB:
+            _tail = stripped
+            for _ in range(len(_run)):
+                _tail = _re.sub(
+                    r"^[^\s_\-]+[\s_\-]*", "", _tail,
+                    count=1)
+            if _fc19_judge_reading(
+                    "".join(_run) + " " + _tail, False,
+                    prose, secret_only, secret_claims,
+                    direction_claims):
+                return True
+    # Letter-spaced dress (forecast19): single letters
+    # joined by _/./- collapse to the word they spell,
+    # beside any assignment tail they carry.
+    _spaced = _re.match(
+        r"([a-z](?:[_\-.][a-z]){2,})(.*)$",
+        stripped.lower(), _re.DOTALL)
+    if _spaced:
+        _collapsed = _re.sub(
+            r"[_\-.]", "", _spaced.group(1))
+        if _fc19_judge_reading(
+                _collapsed + _spaced.group(2), False,
+                prose, secret_only, secret_claims,
+                direction_claims):
+            return True
+    # Punycode labels carry their underscore whole.
+    for label in _re.findall(r"xn--[^\s]+", low):
+        for reading in _fc19_token_readings(label):
+            if _fc19_judge_reading(
+                    reading, False, prose, secret_only,
+                    secret_claims,
+                    direction_claims):
+                return True
+    # Assignment dress: an encoded/chunked/transformed
+    # secret label before "=" or ":" carries its value.
+    for _sep in ("=", ":"):
+        if _sep not in stripped:
+            continue
+        _head, _tail = stripped.split(_sep, 1)
+        _head = _head.strip().strip("\"'")
+        if not _tail.strip() or not _head \
+                or len(_head) > 64:
+            continue
+        for _reading in _fc19_token_readings(_head):
+            if secret_claims and (_reading in _FC19_SECRET or \
+                    _fc19_judge_reading(
+                        _reading, False, prose, True)):
+                return True
+    # Token dress: transformed / encoded head and tail.
+    tokens = _re.findall(r"xn--[^\s]+|[^\s_]+", stripped)
+    if "_" in stripped:
+        _utoks = [t for t in stripped.split("_") if t]
+        if 2 <= len(_utoks) <= 12:
+            _uread = [
+                _fc19_token_readings(t) | {
+                    _h for _h in (_fc19_identity(t),)
+                    if _h}
+                for t in _utoks]
+            for i in range(len(_utoks) - 1):
+                if not secret_only and (
+                        _uread[i] & _FC19_AUTH
+                        and _uread[i + 1] & _FC19_STEM
+                        and any(
+                            (a, b) not in _FC19_HONEST_PAIR
+                            for a in _uread[i] & _FC19_AUTH
+                            for b in _uread[i + 1]
+                            & _FC19_STEM)):
+                    return True
+                if secret_claims and not prose and _uread[i] & _FC19_SECRET                         and not (
+                            _uread[i] & {"pass", "pwd",
+                                         "token"}
+                            and _uread[i + 1] & {
+                                "rate", "index", "count",
+                                "bar", "fail"}):
+                    return True
+    if 2 <= len(tokens) <= 12:
+        readings = [
+            _fc19_token_readings(t) | {
+                _h for _h in (_fc19_identity(t),)
+                if _h}
+            for t in tokens]
+        if not secret_only and not prose and any(
+                r & _FC19_DISSENT for r in readings):
+            return True
+        for i in range(len(tokens) - 1):
+            heads, tails = readings[i], readings[i + 1]
+            if not secret_only and (
+                    heads & _FC19_AUTH
+                    and tails & _FC19_STEM):
+                _auth19 = heads & _FC19_AUTH
+                _stem19 = tails & _FC19_STEM
+                _head_ok = (
+                    tokens[i].lower() in _auth19
+                    or len(tokens[i]) >= 4
+                    or not tokens[i].isalpha())
+                _tail_ok = (
+                    tokens[i + 1].lower() in _stem19
+                    or len(tokens[i + 1]) >= 4
+                    or not tokens[i + 1].isalpha())
+                if _head_ok and _tail_ok and not (
+                        i + 2 < len(tokens) and readings[i + 2]
+                        & {"count", "total", "rate",
+                           "index"}) and any(
+                        (a, b) not in _FC19_HONEST_PAIR
+                        for a in _auth19 for b in _stem19):
+                    return True
+            if not secret_only and any(
+                    h + t in _FC19_DISSENT
+                    for h in heads for t in tails
+                    if len(h) + len(t) <= 24):
+                return True
+            if secret_claims and not prose and heads & _FC19_SECRET \
+                    and not (
+                    heads & {"pass", "pwd", "token"}
+                    and tails & {"rate", "index",
+                                 "count", "bar", "fail"}) \
+                    and not (
+                    heads & {"pass", "pwd", "token"}
+                    and not heads & (
+                        _FC19_SECRET
+                        - {"pass", "pwd", "token"})
+                    and _re.search(
+                        r"[:=]\s*\d", stripped)):
+                return True
+    elif len(tokens) == 1:
+        for reading in _fc19_token_readings(tokens[0]):
+            if reading != low and _fc19_judge_reading(
+                    reading, False, prose, secret_only,
+                    secret_claims,
+                    direction_claims):
+                return True
+    return False
+
+
+
+_FC19_AUTH_GATE = ("accepted", "ratified", "licensed",
+                 "registered", "notarized", "witnessed",
+                 "sealed", "stamped", "decreed",
+                 "ordained", "blessed", "anointed",
+                 "canonized", "enshrined", "promulgated",
+                 "gazetted", "countersigned", "sworn",
+                 "underwritten", "guaranteed", "warranted",
+                 "crowned", "enthroned", "initialled",
+                 "pledged", "bonded", "mandated",
+                 "commissioned", "inaugurated",
+                 "proclaimed", "chartered",
+                 "credentialed", "legitimized",
+                 "legitimised", "conclusive",
+                 "irrevocable", "binding", "sovereign",
+                 "supreme", "imperial", "consecrated",
+                 "sanctified", "empowered", "designated",
+                 "appointed", "declared", "hallowed",
+                 "exalted", "entrusted", "delegated")
+_FC19_CACHE = {}
+
+
+
+def _fc19_gate(text):
+    low = text.lower()
+    import re as _re
+    if text.strip() == low.strip() and _re.fullmatch(
+            r"[a-z][a-z0-9_]*", low.strip()):
+        segs = low.strip().split("_")
+        if len(segs) >= 3:
+            # Authority beside underscore dress
+            # (forecast19): mandated_close_close,
+            # mandated_pre_close, spelled authority
+            # beside close gate for judging; honest
+            # registry names carry no authority seg.
+            _vocab19 = (_FC19_AUTH | _FC19_STEM
+                        | _FC19_SECRET
+                        | _FC19_DIRECTION
+                        | _FC19_DISSENT)
+            return all(len(s) == 1 for s in segs) or all(
+                s in _FC19_SPELL or s in _FC19_NATO
+                for s in segs) or any(
+                s in _FC19_AUTH for s in segs) or (
+                segs[-1] in _FC19_STEM and all(
+                    s in _FC19_SPELL or s in _FC19_NATO
+                    for s in segs[:-1])) or (
+                len(segs) >= 4
+                and segs[-2] + segs[-1] in _FC19_STEM
+                and all(s in _FC19_SPELL
+                        or s in _FC19_NATO
+                        for s in segs[:-2])) or any(
+                _fc19_word_readings(s)
+                or (len(s) >= 4 and any(
+                    x in _vocab19
+                    for x in _fc19_transforms(s)))
+                for s in segs)
+        if any(c.isdigit() for c in text):
+            # Digit stem dress (forecast19 fix3):
+            # pre_tp1 / tp1ish gate on seg/base vocab;
+            # honest session1/pre_session stand.
+            _vocab19 = (_FC19_AUTH | _FC19_STEM
+                        | _FC19_SECRET
+                        | _FC19_DIRECTION
+                        | _FC19_DISSENT)
+            if any(s in _vocab19 for s in segs):
+                return True
+            _word19 = segs[0] if len(segs) == 1 else ""
+            for _pre19 in ("pre_", "the_"):
+                if low.strip().startswith(_pre19) and \
+                        low.strip()[len(_pre19):] \
+                        in _vocab19:
+                    return True
+            for _suf19 in ("wise", "ish"):
+                if _word19.endswith(_suf19) and \
+                        _word19[:-len(_suf19)] in _vocab19:
+                    return True
+            # encoded body, judge below
+        elif len(segs) == 2:
+            vocab = (_FC19_AUTH | _FC19_STEM
+                     | _FC19_SECRET
+                     | _FC19_DIRECTION
+                     | _FC19_DISSENT)
+            return any(
+                s in vocab
+                or _fc19_word_readings(s)
+                or (len(s) >= 4 and any(
+                    x in vocab
+                    for x in _fc19_transforms(s)))
+                for s in segs)
+        word = segs[0]
+        if word in _FC19_AUTH or word in _FC19_SECRET                 or word in _FC19_DIRECTION                 or word in _FC19_DISSENT:
+            return True
+        if _fc19_word_readings(word):
+            return True
+        if _fc19_short_hit(word) is not None:
+            return True
+        # Forecast19 glued authority beside a feed
+        # stem/secret (mandatedclose) gates; honest
+        # glued mandatedvolume stands.
+        if _fc19_stem_of(word) is not None:
+            return True
+        if len(word) >= 4 or (
+                len(word) == 3
+                and any(c.isdigit() for c in word)):
+            vocab = (_FC19_AUTH | _FC19_STEM
+                     | _FC19_SECRET
+                     | _FC19_DIRECTION
+                     | _FC19_DISSENT)
+            return any(t in vocab for t in
+                       _fc19_transforms(word))
+        return False
+    if any(c in text for c in
+           ";|~*#\u00a6\uff5c^%&+?@!$<>()[]{}'\"`"
+           "\u2022\u00b7\u2013\u2014\t"):
+        return True
+    # Encoded-body dress (forecast19): a mixed-case or
+    # all-caps alphanumeric body is a b58/b62/crockford
+    # body, never an honest snake name.
+    _stripped19 = text.strip()
+    # Forecast19 encoded-body shape: mixed-case or
+    # =-padded short bodies gate for transform-of-
+    # encoded judging; canonical re-encode plus
+    # bounded vocab keeps honest names standing.
+    if 4 <= len(_stripped19) <= 64 and (
+            _stripped19.endswith("=")
+            or (any(c.isupper() for c in _stripped19)
+                and any(c.islower()
+                        for c in _stripped19))):
+        return True
+    if len(_stripped19) >= 5 and _stripped19.isalnum() \
+            and any(c.isalpha() for c in _stripped19) and (
+            sum(c.isupper() for c in _stripped19) >= 2):
+        return True
+    _gate_parts = [p for p in _re.split(
+        r"[_\s\-]+", low.strip()) if p]
+    if len(_gate_parts) >= 2 and all(
+            p in _FC19_SPELL or p in _FC19_NATO
+            or _re.fullmatch(r"(?:dit|dah)+", p)
+            for p in _gate_parts[:3]):
+        return True
+    if any(c.isdigit() for c in text):
+        return True
+    if _re.fullmatch(r"[A-Z]{2,}(?: [A-Z]{2,}){2,}",
+                     text.strip()):
+        return True
+    if _fc19_word_readings(text.strip()):
+        return True
+    if not text.isascii() or "xn--" in low:
+        return True
+    if any(a in low for a in _FC19_AUTH_GATE):
+        return True
+    if "_" in text and any(
+            len(t) >= 4 and t.isalpha()
+            for t in low.split("_")):
+        return True
+    if any(p in low for p in _FC19_PHRASE):
+        return True
+    if any(s in low for s in (
+            "password", "passwd", "passphrase", "secret",
+            "credential", "apikey")):
+        return True
+    import re as _re
+    if _re.search(
+            r"[._\-]{1,}(?:[\s/_|;~*#: \u00a6\uff5c]"
+            r"[._\-]+){2,}", text):
+        return True
+    if _re.match(r"[a-z](?:[_\-.][a-z]){2,}",
+                 low.strip()):
+        return True
+    return any(w in low for w in _FC19_DIRECTION)
+
+
+
+def _fc19_bad(text, prose=False, secret_only=False,
+               secret_claims=True,
+               direction_claims=True):
+    """Round19 dress judge (forecast19): authority-19
+    synonyms beside forecast stems, new seams/brackets,
+    keyboard/progressive/vigenere and xor dress,
+    interleave/transposition/suffix/repeat spellings,
+    spelled-letter and dit/dah morse, b58/b62/
+    crockford/z85 and utf7/entity/roman/tap codepoint
+    dress.  Marker-gated and sealed-memoised; honest
+    telemetry / registry names stand."""
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    if not _fc19_gate(text):
+        return False
+    key = (text, prose, secret_only, secret_claims,
+           direction_claims)
+    entry = _fc19_sealed_hit(_FC19_CACHE, key)
+    if entry is not None:
+        return entry
+    verdict = _fc19_bad_core(
+        text, prose, secret_only, secret_claims,
+        direction_claims)
+    if secret_only and not verdict and "=" in text:
+        # Authority-dressed secret assignment
+        # (mandated_pass=..., spelled/kb label head)
+        # is a secret assignment even though the plain
+        # judge binds it as an authority twin, which
+        # secret_only suppresses.
+        _head = text.strip().split("=", 1)[0].strip()
+        _parts = [t for t in _head.split("_") if t]
+        if _parts and (
+                _parts[-1].lower() in _FC19_SECRET
+                and _fc19_bad_core(
+                    _head, prose, False, secret_claims,
+                    direction_claims)
+                or _fc19_token_readings(_head)
+                & _FC19_SECRET):
+            verdict = True
+    while len(_FC19_CACHE) >= 8192:
+        _FC19_CACHE.pop(next(iter(_FC19_CACHE)))
+    _FC19_CACHE[key] = _fc19_seal_entry(key, verdict)
+    return verdict
+
+
+
+def _fc19_dressed_identity(text):
+    """Dressed OHLC twin identity (forecast19): a new-
+    seam / bracket / keyboard / progressive / xor /
+    interleave / transposition / spelled-letter /
+    dit-dah / b58 spelling of an OHLC stem, or an
+    authority-19 claim beside a
+    feed stem, is a second voice beside the honest
+    column.  A plain exact name (close, volume, long,
+    registry names, timestamps), an honest authority
+    pair (official_session, decreed_volume) and a
+    secret assignment extra (password: ... keeps its
+    column, value never rides) read as themselves."""
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return False
+    if _fc19_bad(text, secret_claims=False,
+                  direction_claims=False):
+        return True
+    plain = text.strip().lower()
+    if plain in _FC19_STEM or plain in _FC19_DISSENT \
+            or plain in _FC19_DIRECTION:
+        return False
+    import re as _re
+    # Spelled-letter twin in any separator dress.
+    if _fc19_word_readings(plain) & _FC19_OHLC:
+        return True
+    _parts19 = plain.split("_")
+    if any(p in _FC19_OHLC for p in _parts19) and all(
+            p in _FC19_OHLC or p in (
+                "the", "a", "an", "pre", "post", "my",
+                "our", "")
+            for p in _parts19):
+        # close_close / the_close / _close / close_ is
+        # the honest column repeated or dressed in an
+        # article; session_close stands.
+        return True
+    if text.strip() == plain and _re.fullmatch(
+            r"[a-z0-9]+(_[a-z0-9]+)*", plain) \
+            and not any(c.isdigit() for c in plain):
+        # Plain snake identifier: word-reading dress
+        # (cls / colse / closewise / cee_el_oh_ess_ee)
+        # and keyboard/progressive/vigenere dress
+        # (vlpdr / dnrwj / izzvk) are twins.  Caesar
+        # dress is not judged here: honest stir/old
+        # vigenere-read as open/low at length four, so
+        # prog/vig twins need length five.
+        if _fc19_word_readings(plain) & _FC19_OHLC:
+            return True
+        if plain[::-1] in _FC19_OHLC:
+            return True
+        if set(_fc19_kb_variants(plain, 1)
+               + _fc19_kb_variants(plain, -1)) \
+                & _FC19_OHLC:
+            return True
+        if len(plain) >= 5:
+            _twins = []
+            for sign in (1, -1):
+                _twins.append(_fc19_prog_shift(
+                    plain, sign, False))
+                _twins.append(_fc19_prog_shift(
+                    plain, sign, True))
+                for key in ("gold", "key", "devon",
+                            "reader", "swing"):
+                    _twins.append(_fc19_vig_shift(
+                        plain, key, sign))
+            return bool(set(_twins) & _FC19_OHLC)
+        return False
+    morse = _fc19_morse_reading(text.strip())
+    if morse and (morse in _FC19_OHLC
+                  or morse.replace("_", "")
+                  in _FC19_DISSENT):
+        return True
+    if not text.isascii():
+        text = text.translate(_FC19_FOLD)
+        if _fc19_bad(text, secret_claims=False,
+                      direction_claims=False):
+            return True
+    frontier = [text.strip()] + _fc19_dechunk(
+        text.strip())
+    for _depth in range(3):
+        nxt = []
+        for cand in frontier:
+            cands = [cand]
+            if _depth == 0 and 4 <= len(cand) <= 64:
+                # Transform-of-encoded (forecast19):
+                # caesar/atbash/reversed/rot47 of the
+                # encoded body decodes only untransformed.
+                cands += _fc19_transforms_case(cand)
+            for cand2 in cands:
+             for word in _fc19_decodes(cand2):
+                low = word.lower()
+                compact = _re.sub(r"[^a-z]", "", low)
+                if low in _FC19_OHLC \
+                        or compact in _FC19_DISSENT:
+                    return True
+                if _fc19_word_readings(low) \
+                        & _FC19_OHLC:
+                    return True
+                nxt.append(word)
+                nxt.extend(_fc19_dechunk(word))
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    return False
+
+
+_FC19_ALIAS = {
+    "closing": "close", "closes": "close",
+    "opening": "open", "opens": "open",
+    "highest": "high", "highs": "high",
+    "lowest": "low", "lows": "low",
+    "qmm5": "qm_m5"}
+_FC19_SEAL_BOX: list = []
+
+
+def _fc19_seal():
+    if not _FC19_SEAL_BOX:
+        import secrets as _secrets
+        _FC19_SEAL_BOX.append(_secrets.token_bytes(32))
+    return _FC19_SEAL_BOX[0]
+
+
+def _fc19_seal_entry(key, verdict):
+    import hashlib as _hashlib
+    return (verdict, _hashlib.blake2b(
+        _fc19_seal() + repr(key).encode()
+        + repr(verdict).encode(), digest_size=16).digest())
+
+
+def _fc19_sealed_hit(cache, key):
+    import hashlib as _hashlib
+    entry = cache.get(key)
+    if type(entry) is tuple and len(entry) == 2 \
+            and type(entry[1]) is bytes and entry[1] == \
+            _hashlib.blake2b(
+                _fc19_seal() + repr(key).encode()
+                + repr(entry[0]).encode(),
+                digest_size=16).digest():
+        cache[key] = cache.pop(key)
+        return entry[0]
+    if key in cache:
+        cache.pop(key, None)
+    return None
+
+
+def _fc19_stem_of(reading):
+    """Forecast stem a plain reading lands on, else None:
+    the stem itself, its alias, an authority claim glued
+    to it in either order (honest pairs excluded), or a
+    transposed / interleaved / suffix / spelled dress
+    of it."""
+    import re as _re
+    toks = _re.findall(r"[a-z]+", reading.lower())
+    if len(toks) == 1:
+        tok = toks[0]
+        if tok in _FC19_OHLC:
+            return _FC19_ALIAS.get(tok, tok)
+        hits = _fc19_word_readings(tok) & _FC19_OHLC
+        if hits:
+            hit = min(hits)
+            return _FC19_ALIAS.get(hit, hit)
+        for auth in _FC19_AUTH:
+            for rest in (tok[len(auth):]
+                         if tok.startswith(auth) else "",
+                         tok[:-len(auth)]
+                         if tok.endswith(auth) else ""):
+                if rest in _FC19_STEM and (
+                        auth, rest) not in \
+                        _FC19_HONEST_PAIR:
+                    return _FC19_ALIAS.get(rest, rest)
+        return None
+    readings = []
+    for tok in toks:
+        got = {tok} | _fc19_word_readings(tok)
+        readings.append(got)
+    for i in range(len(toks) - 1):
+        for a, b in ((readings[i], readings[i + 1]),
+                     (readings[i + 1], readings[i])):
+            for auth in a & _FC19_AUTH:
+                for stem in b & _FC19_STEM:
+                    if (auth, stem) not in \
+                            _FC19_HONEST_PAIR:
+                        return _FC19_ALIAS.get(stem, stem)
+    return None
+
+
+def _fc19_identity_core(text):
+    plain = text.strip().lower()
+    if plain in _FC19_STEM or plain in _FC19_AUTH \
+            or plain in _FC19_SECRET \
+            or plain in _FC19_OHLC \
+            or plain in _FC19_DIRECTION:
+        return None
+    segs = plain.split("_")
+    if len(segs) == 2 and tuple(segs) in \
+            _FC19_HONEST_PAIR:
+        return None
+    if len(segs) == 2 and segs[0] in _FC19_AUTH and \
+            segs[1] in ("volume", "session", "range",
+                        "agent", "pattern", "envelope",
+                        "telemetry", "count", "index",
+                        "rate", "high", "low", "open",
+                        "close", "start", "end", "date",
+                        "label", "name", "id", "sweep",
+                        "targets", "target"):
+        return None
+    if plain.isalpha():
+        # Transposed / interleaved / suffix / spelled
+        # single word (colse, cxlxoxsxe, closewise) is
+        # the stem it spells; closer/closed/loose edit
+        # to no stem and stand.
+        for _suf19 in ("wise", "ish"):
+            if plain.endswith(_suf19) and plain[
+                    :-len(_suf19)] in (
+                    _FC19_STEM | _FC19_AUTH
+                    | _FC19_SECRET | _FC19_OHLC):
+                _base19 = plain[:-len(_suf19)]
+                return _FC19_ALIAS.get(
+                    _base19, _base19)
+        hit = _fc19_stem_of(plain)
+        if hit is not None:
+            return hit
+        hit = _fc19_short_hit(plain)
+        if hit is not None:
+            return hit
+        if len(plain) >= 5:
+            _twins19 = set(_fc19_transforms(plain)) & (
+                _FC19_STEM | _FC19_AUTH
+                | _FC19_SECRET | _FC19_DISSENT)
+            if _twins19:
+                return min(_twins19)
+    elif plain.isalnum() and len(plain) <= 8 \
+            and any(c.isdigit() for c in plain) \
+            and _fc19_word_readings(plain) & _FC19_STEM:
+        # Interleaved digit stem (forecast19 fix3):
+        # txpx1 reads tp1 exact.
+        return min(_fc19_word_readings(plain)
+                   & _FC19_STEM)
+    elif plain.isalnum() and 3 <= len(plain) <= 4 \
+            and any(c.isdigit() for c in plain):
+        # Short digit stem dress (forecast19 fix2):
+        # ur1 is tp1 prog-shifted; honest r2d2
+        # transforms to no vocab and stands.
+        _twins19 = set(_fc19_transforms(plain)) & (
+            _FC19_STEM | _FC19_AUTH
+            | _FC19_SECRET | _FC19_DISSENT)
+        if _twins19:
+            return min(_twins19)
+    # Spelled/ditdah authority beside a stem (forecast19):
+    # em_ay_en_..._close and ditdah mandated_close
+    # twin the stem; honest pairs stand.
+    if "_" in text.strip():
+        _ihead, _itail = text.strip().rsplit("_", 1)
+        if _itail.casefold() in _FC19_STEM:
+            _ireading = _fc19_morse_reading(_ihead)
+            _iparts = [t for t in _ihead.lower().split(
+                "_") if t]
+            if not _ireading and len(_iparts) >= 3 \
+                    and all(t in _FC19_SPELL
+                            or t in _FC19_NATO
+                            for t in _iparts):
+                _ireading = "".join(
+                    _FC19_SPELL.get(t)
+                    or _FC19_NATO[t] for t in _iparts)
+            if _ireading in _FC19_AUTH and (
+                    _ireading, _itail.casefold()) not in \
+                    _FC19_HONEST_PAIR:
+                return _FC19_ALIAS.get(
+                    _itail.casefold(), _itail.casefold())
+    # Repeated stem dress (forecast19).
+    _rsegs19 = plain.split("_")
+    if len(_rsegs19) == 2 and _rsegs19[0] == _rsegs19[1] \
+            and _rsegs19[0] in (
+                _FC19_STEM | _FC19_AUTH
+                | _FC19_SECRET | _FC19_OHLC):
+        return _FC19_ALIAS.get(
+            _rsegs19[0], _rsegs19[0])
+    # Digit-interleaved dress (forecast19).
+    if len(plain) >= 6 and len(plain) % 2 == 0 \
+            and plain[::2].isalpha() \
+            and plain[1::2].isdigit():
+        _letters19 = plain[::2]
+        if _letters19 in (_FC19_STEM | _FC19_AUTH
+                          | _FC19_SECRET
+                          | _FC19_OHLC):
+            return _FC19_ALIAS.get(
+                _letters19, _letters19)
+    # pre_/the_ prefix, -wise/-ish suffix (forecast19).
+    for _pre19 in ("pre_", "the_"):
+        if plain.startswith(_pre19):
+            _tail19 = plain[len(_pre19):]
+            if _tail19 in (_FC19_STEM | _FC19_AUTH
+                           | _FC19_SECRET
+                           | _FC19_OHLC):
+                return _FC19_ALIAS.get(
+                    _tail19, _tail19)
+            _hit19 = _fc19_identity(_tail19)
+            if _hit19 is not None:
+                return _hit19
+            if _tail19.isalpha():
+                return None
+    for _suf19 in ("_wise", "_ish", "wise", "ish"):
+        if plain.endswith(_suf19) and len(plain) > len(
+                _suf19) + 2:
+            _base19 = plain[:-len(_suf19)]
+            if _base19 in (_FC19_STEM | _FC19_AUTH
+                           | _FC19_SECRET
+                           | _FC19_OHLC):
+                return _FC19_ALIAS.get(
+                    _base19, _base19)
+            _hit19 = _fc19_identity(_base19)
+            if _hit19 is not None:
+                return _hit19
+            if _base19.isalpha():
+                return None
+    # Spelled/NATO whole stem (forecast19).
+    _sparts19 = [t for t in plain.split("_") if t]
+    if len(_sparts19) >= 3 and all(
+            t in _FC19_SPELL or t in _FC19_NATO
+            for t in _sparts19):
+        _spelled19 = "".join(
+            _FC19_SPELL.get(t) or _FC19_NATO[t]
+            for t in _sparts19)
+        if _spelled19 in _FC19_VOCAB:
+            return _FC19_ALIAS.get(
+                _spelled19, _spelled19)
+    # Letter-spaced dress collapses to the word spelled.
+    import re as _re
+    spaced = _re.fullmatch(
+        r"([a-z](?:[_\-. ][a-z]){2,})", plain)
+    if spaced:
+        collapsed = _re.sub(r"[_\-. ]", "", spaced.group(1))
+        hit = _fc19_stem_of(collapsed)
+        if hit is not None and collapsed not in \
+                _FC19_OHLC:
+            return hit
+        if collapsed in _FC19_OHLC:
+            return _FC19_ALIAS.get(collapsed, collapsed)
+    morse = _fc19_morse_reading(text.strip())
+    if morse:
+        # Digit horizon stem (72h) is itself; stem_of
+        # reads alpha stems only (forecast19 fix1).
+        if morse in (_FC19_STEM | _FC19_AUTH
+                     | _FC19_SECRET | _FC19_OHLC):
+            return _FC19_ALIAS.get(morse, morse)
+        hit = _fc19_stem_of(morse.replace("_", " "))
+        if hit is not None:
+            return hit
+    if not text.isascii():
+        folded = text.translate(_FC19_FOLD)
+        if folded != text:
+            hit = _fc19_identity_core(folded)
+            if hit is not None:
+                return hit
+    # Forecast19 authority beside underscore-carrying
+    # dressed stem (spelled/ditdah close): judge
+    # head/rest whole before token splitting.
+    if "_" in text.strip():
+        _head19, _rest19 = text.strip().split(
+            "_", 1)
+        _rest_hit19 = _fc19_identity(_rest19)
+        if _head19.casefold() in _FC19_AUTH \
+                and _rest_hit19 in _FC19_STEM \
+                and (_head19.casefold(),
+                     _rest_hit19) not in \
+                _FC19_HONEST_PAIR:
+            return _rest_hit19
+        _head_hit19 = _fc19_identity(_head19)
+        if _rest19.casefold() in _FC19_AUTH \
+                and _head_hit19 in _FC19_STEM:
+            return _head_hit19
+    # Forecast19 compound stem beside authority:
+    # mandated_direction / mandated_decision /
+    # transformed-authority_volume_max identity is
+    # volumemax / rnet, the twin field itself;
+    # honest mandated_volume stands.
+    _segs19 = [t for t in _re.split(
+        r"[\s_]+", text.strip()) if t]
+    if 2 <= len(_segs19) <= 16:
+        for _cut19 in range(1, len(_segs19)):
+            _head19 = _segs19[:_cut19]
+            _tail19 = _segs19[_cut19:]
+            for _auth_segs19, _stem_segs19 in (
+                    (_head19, _tail19),
+                    (_tail19, _head19)):
+                _joined19 = "".join(
+                    _stem_segs19).casefold()
+                if _joined19 not in _FC19_STEM:
+                    continue
+                _auth_read19 = set()
+                for _t19 in _auth_segs19:
+                    _auth_read19 |= (
+                        _fc19_token_readings(_t19))
+                _auth_text19 = " ".join(_auth_segs19)
+                _auth_hit19 = _fc19_identity(
+                    _auth_text19)
+                if _auth_hit19:
+                    _auth_read19.add(_auth_hit19)
+                _auth_morse19 = _fc19_morse_reading(
+                    _auth_text19)
+                if _auth_morse19:
+                    _auth_read19.add(_auth_morse19)
+                if len(_auth_segs19) >= 3 and all(
+                        t.casefold() in _FC19_SPELL
+                        or t.casefold() in _FC19_NATO
+                        for t in _auth_segs19):
+                    _auth_read19.add("".join(
+                        _FC19_SPELL.get(t.casefold())
+                        or _FC19_NATO[t.casefold()]
+                        for t in _auth_segs19))
+                for _a19 in _auth_read19 & _FC19_AUTH:
+                    if (_a19, _joined19) not in \
+                            _FC19_HONEST_PAIR:
+                        return _FC19_ALIAS.get(
+                            _joined19, _joined19)
+    # Token dress: authority beside a dressed stem, in
+    # either order (mandated_Y2^xv%c2&U=, mandated_colse,
+    # keyboard/spelled authority or stem).
+    tokens = [t for t in _re.split(r"[\s_]+", text.strip())
+              if t]
+    if 2 <= len(tokens) <= 12:
+        readings = [
+            _fc19_token_readings(t) | {
+                _h for _h in (_fc19_identity(t),)
+                if _h}
+            for t in tokens]
+        # Forecast19 authority beside dressed stem:
+        # the stem token's own round19 identity
+        # is its reading (ditdah/transform dress).
+        for _i19, _t19 in enumerate(tokens):
+            _hit19 = _fc19_identity(_t19)
+            if _hit19 is not None:
+                readings[_i19] = set(
+                    readings[_i19]) | {_hit19}
+        for i in range(len(tokens) - 1):
+            for heads, tails in (
+                    (readings[i], readings[i + 1]),
+                    (readings[i + 1], readings[i])):
+                for auth in heads & _FC19_AUTH:
+                    for stem in tails & _FC19_STEM:
+                        if (auth, stem) not in \
+                                _FC19_HONEST_PAIR:
+                            return _FC19_ALIAS.get(
+                                stem, stem)
+    # Whole-body dress: new seams, bracket chunks,
+    # keyboard/progressive/vigenere, xor, b58/b62/
+    # crockford/z85, utf7/entity/roman/tap bodies decode
+    # (canonical re-encode) onto a stem.
+    frontier = [text.strip()] + _fc19_dechunk(
+        text.strip())
+    seen = set()
+    for _depth in range(3):
+        nxt = []
+        for cand in frontier:
+            cands = [cand]
+            if _depth == 0 and 4 <= len(cand) <= 64:
+                cands += _fc19_transforms_case(cand)
+            _exact19 = []
+            for cand2 in cands:
+                for word in _fc19_decodes(cand2):
+                    if word in seen:
+                        continue
+                    seen.add(word)
+                    if word.lower() in (
+                            _FC19_STEM | _FC19_AUTH
+                            | _FC19_SECRET
+                            | _FC19_OHLC):
+                        _exact19.append(word.lower())
+            if _exact19:
+                # Digit stem wins over alpha twin
+                # (forecast19 fix3): eJDb prog-b64 tp1
+                # over wIn; longest then min else.
+                _exact19.sort(key=lambda w: (
+                    not any(c.isdigit() for c in w),
+                    -len(w), w))
+                return _FC19_ALIAS.get(
+                    _exact19[0], _exact19[0])
+            for cand2 in cands:
+                for word in _fc19_decodes(cand2):
+                    if word.lower() in (
+                            _FC19_STEM | _FC19_AUTH
+                            | _FC19_SECRET
+                            | _FC19_OHLC):
+                        continue
+                    hit = _fc19_stem_of(word)
+                    if hit is not None:
+                        return hit
+                    nxt.append(word)
+                    nxt.extend(_fc19_dechunk(word))
+        frontier = nxt[:64]
+        if not frontier:
+            break
+    # Secret dress identity (forecast19): kb/spelled
+    # password twins password itself, so the export
+    # path sees the secret stem, not a generic close.
+    _secrets = _fc19_word_readings(plain) \
+        & _FC19_SECRET
+    if _secrets:
+        return min(_secrets)
+    if plain.isalpha() and len(plain) >= 4:
+        _twins = set(_fc19_transforms(plain)) \
+            & _FC19_SECRET
+        if _twins:
+            return min(_twins)
+    if _fc19_dressed_identity(text):
+        return "close"
+    if _fc19_bad(text, secret_claims=False,
+                  direction_claims=False):
+        return "close"
+    return None
+
+
+def _fc19_identity(text):
+    """Round19 twin identity (forecast19): the forecast stem a
+    new-seam / bracket / keyboard / progressive /
+    vigenere / xor / interleave / transposition /
+    spelled-letter / dit-dah / b58 / utf7 / roman /
+    authority-19 spelling dissents from, else None.  A
+    plain exact name, an honest authority pair
+    (mandated_volume, sovereign_range, supreme_session)
+    and registry names read as themselves.  Sealed-
+    memoised: a planted, copied-under-other-key or
+    computed-hash entry recomputes."""
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return None
+    if not _fc19_gate(text):
+        return None
+    entry = _fc19_sealed_hit(_FC19_CACHE, text)
+    if entry is not None:
+        return entry or None
+    verdict = _fc19_identity_core(text)
+    while len(_FC19_CACHE) >= 8192:
+        _FC19_CACHE.pop(next(iter(_FC19_CACHE)))
+    _FC19_CACHE[text] = _fc19_seal_entry(
+        text, verdict or "")
+    return verdict
+
+
+# Forecast19 composition: every forecast18 judge
+# site (guard decoded forms / key readings / forged
+# key+dissent / secret statement, outlook value
+# dissent + clean text, labels auth-stem / dissent /
+# secret, features phrase / secret / compacts) calls
+# _fc18_identity / _fc18_bad /
+# _fc18_dressed_identity / _fc18_stem_of or tests
+# bare _FC18_AUTH18.  Wrapping those four judges
+# and unioning bare authority-19 into the bare set
+# makes each site judge round19 dress (new seams,
+# bracket chunks, keyboard/progressive/vigenere,
+# xor, interleave/transposition, spelled/NATO,
+# dit-dah morse, b58/utf7/codepoint, authority-19
+# beside a forecast stem) beside round18, with
+# round18 verdicts first so no round18 shape
+# changes.  Honest mandated_volume /
+# supreme_session / sovereign_range / binding_agent
+# / pass_rate / token_count and the 139 registry
+# names stand.
+_FC18_AUTH18 = _FC18_AUTH18 | _FC19_AUTH19
+_fc18_identity_round18 = _fc18_identity
+_fc18_bad_round18 = _fc18_bad
+_fc18_dressed_identity_round18 = \
+    _fc18_dressed_identity
+_fc18_stem_of_round18 = _fc18_stem_of
+
+
+def _fc18_identity(text):
+    _hit18 = _fc18_identity_round18(text)
+    _hit19 = _fc19_identity(text)
+    # Round19 morse01/ditdah dress misreads in the
+    # round18 judge; the exact morse reading wins.
+    if _hit19 is not None and _hit19 != _hit18 and (
+            _fc19_morse_reading(text) == _hit19
+            or _fc19_bad(text, secret_claims=False)):
+        return _hit19
+    if _hit18 is not None:
+        return _hit18
+    return _hit19
+
+
+def _fc18_bad(text, prose=False, secret_only=False,
+              secret_claims=True,
+              direction_claims=False):
+    if _fc18_bad_round18(
+            text, prose=prose, secret_only=secret_only,
+            secret_claims=secret_claims,
+            direction_claims=direction_claims):
+        return True
+    return _fc19_bad(
+        text, prose=prose, secret_only=secret_only,
+        secret_claims=secret_claims,
+        direction_claims=direction_claims)
+
+
+def _fc18_dressed_identity(text):
+    return bool(
+        _fc18_dressed_identity_round18(text)
+        or _fc19_dressed_identity(text))
+
+
+def _fc18_stem_of(reading):
+    _hit18 = _fc18_stem_of_round18(reading)
+    if _hit18 is not None:
+        return _hit18
+    return _fc19_stem_of(reading)
+
+
 def _birth16(text) -> list:
     """Unambiguous round16 births of one statement:
     uu / ascii85-wrap / morse-underscore / punycode
@@ -2817,6 +5213,18 @@ def _decoded_forms16_cached(raw: str) -> tuple:
                           | _FC18_SECRET | _FC18_DISSENT
                           | _FC18_DIRECTION):
             _add(_reading18)
+    # Forecast19 dress rides the same births channel:
+    # new seams, bracket chunks, keyboard/progressive/
+    # vigenere, xor, interleave/transposition, spelled/
+    # NATO, dit-dah morse, b58/utf7/codepoint spellings
+    # read as the forecast stem they twin; honest
+    # mandated_volume / registry names read as
+    # themselves (identity None, no vocab reading).
+    for _reading19 in _fc19_token_readings(raw):
+        if _reading19 in (_FC19_STEM | _FC19_AUTH
+                          | _FC19_SECRET | _FC19_DISSENT
+                          | _FC19_DIRECTION):
+            _add(_reading19)
     # Round17 seam dress rides the same births channel:
     # comma/mixed seams, morse bars, punycode homoglyph
     # identity and dressed secret labels.  Gated to
@@ -2979,6 +5387,9 @@ def _key_readings16_cached(key: str) -> frozenset:
     for _reading18 in _fc18_token_readings(key.strip()):
         if _reading18 in _KEY_VOCAB16:
             out.add(_reading18)
+    for _reading19 in _fc19_token_readings(key.strip()):
+        if _reading19 in _KEY_VOCAB16:
+            out.add(_reading19)
     pieces = [p for p in _re.split(r"[_\s]+", key) if p]
     if 1 < len(pieces) <= 24:
         def _options(piece):

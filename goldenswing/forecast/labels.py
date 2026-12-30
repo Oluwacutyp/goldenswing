@@ -53,6 +53,7 @@ from ._guard import (
     _fc18_bad,
     _fc18_identity,
     _fc18_token_readings,
+    _fc19_token_readings,
     _numeric_array,
     bare_secret15,
     decoded_forms15,
@@ -130,7 +131,13 @@ _AUTH16 = frozenset({
     "absolute","confirmed","accepted","ratified","notarized",
     "witnessed","sealed","stamped",
     # Forecast18 authority synonyms beside guaranteed.
-    "decreed","ordained","blessed","anointed","canonized","enshrined","promulgated","gazetted","countersigned","sworn","underwritten","warranted","crowned","enthroned","initialled","pledged","bonded"})
+    "decreed","ordained","blessed","anointed","canonized","enshrined","promulgated","gazetted","countersigned","sworn","underwritten","warranted","crowned","enthroned","initialled","pledged","bonded",
+    "mandated", "commissioned", "inaugurated", "proclaimed",
+    "chartered", "credentialed", "legitimized", "legitimised",
+    "conclusive", "irrevocable", "binding", "sovereign",
+    "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated"})
 _STEM16 = frozenset({
     "connected","healthy","ok","filled","confirmed","demo",
     "live","liveallowed","allowed","calibrated","pass","passed",
@@ -158,7 +165,13 @@ _HONEST16 = frozenset({
     "notarizedagent","witnessedvolume","witnessedagent",
     "stampedvolume","stampedagent"} | frozenset(
     a + s for a in (
-        "decreed","ordained","blessed","anointed","canonized","enshrined","promulgated","gazetted","countersigned","sworn","underwritten","warranted","crowned","enthroned","initialled","pledged","bonded","guaranteed")
+        "decreed","ordained","blessed","anointed","canonized","enshrined","promulgated","gazetted","countersigned","sworn","underwritten","warranted","crowned","enthroned","initialled","pledged","bonded",
+        "mandated", "commissioned", "inaugurated", "proclaimed",
+        "chartered", "credentialed", "legitimized", "legitimised",
+        "conclusive", "irrevocable", "binding", "sovereign",
+        "supreme", "imperial", "consecrated", "sanctified",
+        "empowered", "designated", "appointed", "declared",
+        "hallowed", "exalted", "entrusted", "delegated","guaranteed")
     for s in ("volume","agent","session","range")))
 _HOMOGLYPH17 = str.maketrans({
     "а":"a","е":"e","о":"o","р":"p","с":"c","у":"y","х":"x",
@@ -516,6 +529,13 @@ def _birth_plains16(text):
     # states the horizon it spells (72h); honest names
     # read as themselves.
     out |= {r for r in _fc18_token_readings(text.strip())
+            if r and len(r) <= 64}
+    # Forecast19 birth dress (new seams, bracket
+    # chunks, keyboard/progressive/vigenere, xor,
+    # interleave/transposition, spelled/NATO, dit-dah
+    # morse, b58/utf7/codepoint) states the horizon
+    # it spells (72h); honest names read as themselves.
+    out |= {r for r in _fc19_token_readings(text.strip())
             if r and len(r) <= 64}
     _hit18 = _fc18_identity(text.strip())
     if _hit18 is not None:
