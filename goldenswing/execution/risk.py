@@ -1110,6 +1110,11 @@ def _field_key17(key) -> bool:
     # / volumemax, authority-18 beside the field).
     if _risk18_identity(key) is not None:
         return True
+    # Risk19 dressed field key (keyboard/spelled
+    # maxpositions / volumemax, authority-19 beside
+    # the field).
+    if _risk19_identity(key) is not None:
+        return True
     return any(stem in compact for stem in (
         "maxpositions", "maxdrawdown", "drawdownpct",
         "consecutivelosses", "lossstreak", "totalrisk",
@@ -6781,6 +6786,458 @@ def _risk18_secret_hit(text):
     return False
 
 
+# Risk19 round19 dress: new seams (^%& +?@ quote/
+# bullet/dash/tab, bracket chunks), keyboard/
+# progressive/vigenere, xor, piece-reversed,
+# interleave/transposition, spelled/NATO, dit-dah
+# morse, b58/utf7/codepoint dress and authority-19
+# synonyms (mandated/commissioned/inaugurated/
+# proclaimed/chartered/credentialed/legitimized/
+# legitimised/conclusive/irrevocable/binding/
+# sovereign/supreme/imperial/consecrated/sanctified/
+# empowered/designated/appointed/declared/hallowed/
+# exalted/entrusted/delegated beside the round18 set)
+# beside risk stems the exec19/sizing19 vocabularies
+# name no stem for (consecutive_losses / halt_causes /
+# max_drawdown / open_count ...), authority-named
+# descriptor containers and the direct secret judge.
+# Clean overlay: canonical readings only, judged
+# exact against bounded risk vocabulary, so honest
+# pass_rate / pwd_index / token_count / true_range /
+# sealed / decreed volume / sworn_session /
+# guaranteed_range / mandated_volume / supreme_session
+# / sovereign_range / binding_agent / chartered_pattern
+# / commissioned_envelope / declared_volume /
+# registered_agent / xn--mnchen-3ya / session_open
+# and the 139 registry names read as themselves.
+# Pin lists are this organ's own; the generic globals
+# snapshot covers the overlay names below.
+_RISK19_AUTH19 = (
+    "mandated", "commissioned", "inaugurated",
+    "proclaimed", "chartered", "credentialed",
+    "legitimized", "legitimised", "conclusive",
+    "irrevocable", "binding", "sovereign", "supreme",
+    "imperial", "consecrated", "sanctified",
+    "empowered", "designated", "appointed", "declared",
+    "hallowed", "exalted", "entrusted", "delegated")
+_RISK19_AUTH = _RISK18_AUTH | frozenset(_RISK19_AUTH19)
+_RISK19_STEM = dict(_RISK18_STEM)
+_RISK19_STEM["haltedfordrawdown"] = "haited"
+_RISK19_HONEST_TAIL = _RISK18_HONEST_TAIL
+_RISK19_CONTAINERS = _RISK18_CONTAINERS | frozenset(
+    _RISK19_AUTH19)
+_RISK19_PIN = (
+    "_RISK19_AUTH19", "_RISK19_AUTH", "_RISK19_STEM",
+    "_RISK19_HONEST_TAIL", "_RISK19_CONTAINERS",
+    "_risk19_identity", "_risk19_bad",
+    "_risk19_secret_hit", "_risk19_readings")
+
+
+def _risk19_compact(text):
+    return _risk18_compact(text)
+
+
+def _risk19_stem_of(compact):
+    if compact in _RISK19_STEM:
+        return _RISK19_STEM[compact]
+    # Suffix / prefix / repeat dress (risk19):
+    # haltedwise, the_halted, pre_halted and
+    # haltedhalted are the stem in dress; honest
+    # tails beside an authority stand below.
+    for suffix in ("wise", "ish"):
+        if compact.endswith(suffix) \
+                and compact[:-len(suffix)] \
+                in _RISK19_STEM:
+            return _RISK19_STEM[compact[:-len(suffix)]]
+    for prefix in ("the", "pre"):
+        if compact.startswith(prefix) \
+                and compact[len(prefix):] \
+                in _RISK19_STEM:
+            return _RISK19_STEM[compact[len(prefix):]]
+    if len(compact) % 2 == 0 and compact \
+            and compact[:len(compact) // 2] \
+            == compact[len(compact) // 2:] \
+            and compact[:len(compact) // 2] \
+            in _RISK19_STEM:
+        return _RISK19_STEM[compact[:len(compact) // 2]]
+    # Interleaved-junk / digit-interleaved dress
+    # (risk19): hxaxlxtxexd and h1a2l3t4e5d spell
+    # halted every other character; the junk half is
+    # one repeated char or digits, so an honest word
+    # never mangles into a stem.
+    if len(compact) >= 5 and compact.isalnum():
+        for cand, junk in ((compact[::2], compact[1::2]),
+                           (compact[1::2], compact[::2])):
+            if cand in _RISK19_STEM and junk and (
+                    len(set(junk)) == 1
+                    or junk.isdigit()):
+                return _RISK19_STEM[cand]
+    import re as _re
+    if _re.fullmatch(r"(?:[a-z]\d+)+[a-z]?", compact):
+        letters = _re.sub(r"\d", "", compact)
+        if letters in _RISK19_STEM:
+            return _RISK19_STEM[letters]
+    # Adjacent-transposition dress (risk19): haltde /
+    # consecutivelosess swap to the stem; honest words
+    # swap to no stem.
+    if compact.isalpha() and len(compact) >= 4:
+        for i in range(len(compact) - 1):
+            cand = compact[:i] + compact[i + 1] \
+                + compact[i] + compact[i + 2:]
+            if cand in _RISK19_STEM and cand != compact:
+                return _RISK19_STEM[cand]
+    # Skeleton / doubled / pig-latin spellings of a
+    # risk stem, as risk18.
+    if len(compact) >= 5:
+        for stem, norm in _RISK19_STEM.items():
+            skeleton = "".join(
+                c for c in stem if c not in "aeiou")
+            if compact == skeleton and len(skeleton) >= 5:
+                return norm
+            collapsed = "".join(
+                c for i, c in enumerate(compact)
+                if i == 0 or c != compact[i - 1])
+            stem_collapsed = "".join(
+                c for i, c in enumerate(stem)
+                if i == 0 or c != stem[i - 1])
+            if collapsed == stem_collapsed \
+                    and compact != stem:
+                return norm
+            if compact.endswith("ay") \
+                    and len(compact) == len(stem) + 2 \
+                    and compact[-3] + compact[:-3] == stem:
+                return norm
+    for auth in _RISK19_AUTH:
+        if compact.startswith(auth):
+            rest = compact[len(auth):]
+            if rest in _RISK19_STEM:
+                return _RISK19_STEM[rest]
+            if rest in _RISK19_HONEST_TAIL:
+                return None
+        if compact.endswith(auth) and len(compact) > len(auth):
+            rest = compact[:-len(auth)]
+            if rest in _RISK19_STEM:
+                return _RISK19_STEM[rest]
+    return None
+
+
+def _risk19_generic(text):
+    """Canonical round19 readings the sizing19/exec19
+    vocabularies gate away from risk stems: spelled /
+    NATO letters, base58 and xor bodies read whole and
+    judged exact by the caller, never vocab-gated."""
+    out = set()
+    plain = text.strip().lower()
+    import re as _re
+    parts = [p for p in _re.split(r"[\s_\-.]+", plain)
+             if p]
+    if len(parts) >= 3 and all(
+            p in _SIZ19_SPELL or p in _SIZ19_NATO
+            for p in parts):
+        out.add("".join(
+            _SIZ19_SPELL.get(p) or _SIZ19_NATO[p]
+            for p in parts))
+    body = text.strip()
+    alpha = ("123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+             "abcdefghijkmnopqrstuvwxyz")
+    if 4 <= len(body) <= 128 and body.isalnum() \
+            and any(c.isdigit() for c in body) \
+            and all(c in alpha for c in body):
+        num = 0
+        for c in body:
+            num = num * 58 + alpha.index(c)
+        raw = num.to_bytes(
+            (num.bit_length() + 7) // 8, "big") \
+            if num else b""
+        lead = len(body) - len(body.lstrip(alpha[0]))
+        raw = b"\x00" * lead + raw
+        try:
+            word = raw.decode("ascii")
+        except UnicodeDecodeError:
+            word = ""
+        if word and word.isprintable():
+            back = ""
+            n = int.from_bytes(raw, "big")
+            while n:
+                n, r = divmod(n, 58)
+                back = alpha[r] + back
+            if alpha[0] * lead + back == body:
+                out.add(_risk19_compact(word))
+    raw_bodies = []
+    if len(body) >= 6 and len(body) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in body):
+        raw_bodies.append(bytes.fromhex(body))
+    if _re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", body) \
+            and 4 <= len(body) <= 256:
+        import base64 as _b
+        try:
+            raw = _b.b64decode(
+                body + "=" * (-len(body) % 4))
+        except Exception:  # noqa: BLE001 - not b64
+            raw = b""
+        if raw and _b.b64encode(raw).decode().rstrip("=") \
+                == body.rstrip("="):
+            raw_bodies.append(raw)
+    for raw in raw_bodies:
+        if not 3 <= len(raw) <= 40:
+            continue
+        # Only keys landing the first byte on a stem /
+        # authority / secret initial can read exact;
+        # an honest hash never mangles into a claim.
+        keys = {raw[0] ^ ord(c) for c in
+                "abcdefghijklmnopqrstuvwxyz"}
+        for key in keys:
+            if not key or any(
+                    not 32 <= (b ^ key) <= 126
+                    for b in set(raw)):
+                continue
+            word = bytes(b ^ key for b in raw).decode(
+                "ascii")
+            out.add(_risk19_compact(word))
+    return out
+
+
+def _risk19_readings(text):
+    """Compact readings of a dressed risk key (risk19):
+    segment identities, dechunked/decoded bodies,
+    keyboard/progressive/vigenere transforms and
+    dit-dah morse, canonical only."""
+    out = set()
+    plain = text.strip().lower()
+    out.add(_risk19_compact(plain))
+    out |= _risk19_generic(text)
+    whole = _risk19_compact(plain)
+    if whole.isalpha() and 9 <= len(whole) <= 22:
+        for word in _siz19_transforms(whole):
+            out.add(_risk19_compact(word))
+    # Progressive/vigenere dress counts the underscore
+    # position, so transforms run on the plain key
+    # too, not only its compact.
+    if 9 <= len(plain) <= 22:
+        for word in _siz19_transforms(plain):
+            out.add(_risk19_compact(word))
+    # Interleaved junk around a compound stem
+    # (cxoxn..._xlxox...): the plain halves are the
+    # stem and the junk; compacting first shifts
+    # parity at the underscore.
+    if len(plain) >= 9:
+        for cand, junk in ((plain[::2], plain[1::2]),
+                           (plain[1::2], plain[::2])):
+            if junk and (len(set(junk)) == 1
+                         or junk.isdigit()):
+                out.add(_risk19_compact(cand))
+    import re as _re
+    for seg in _re.split(r"[\s_]+", plain):
+        if not seg:
+            continue
+        out.add(_risk19_compact(seg))
+        out |= _risk19_generic(seg)
+        for judge in (_siz19_identity, _exe19_identity,
+                      _risk18_identity):
+            hit = judge(seg)
+            if hit:
+                out.add(_risk19_compact(hit))
+        if seg.isalpha() and 9 <= len(seg) <= 22:
+            for word in _siz19_transforms(seg):
+                out.add(_risk19_compact(word))
+    for judge in (_siz19_identity, _exe19_identity,
+                  _risk18_identity):
+        hit = judge(text)
+        if hit:
+            out.add(_risk19_compact(hit))
+    for morse_fn in (_siz19_morse_reading,
+                     _exe19_morse_reading):
+        morse = morse_fn(text.strip())
+        if morse:
+            out.add(_risk19_compact(morse))
+    frontier = [text.strip()]
+    frontier += _siz19_dechunk(text.strip())
+    seen = set()
+    for _depth in range(3):
+        nxt = []
+        for cand in frontier[:32]:
+            out |= _risk19_generic(cand)
+            cands = [cand]
+            if _depth == 0 and cand == text.strip() \
+                    and 4 <= len(cand) <= 512:
+                cands += _siz19_transforms_case(cand)
+            for cand2 in cands:
+                for word in _siz19_decodes(cand2):
+                    if word in seen:
+                        continue
+                    seen.add(word)
+                    out.add(_risk19_compact(word))
+                    out |= _risk19_generic(word)
+                    nxt.append(word)
+                    nxt.extend(_siz19_dechunk(word))
+        frontier = nxt[:32]
+        if not frontier:
+            break
+    return out
+
+
+def _risk19_identity(text):
+    """Risk stem a round19 spelling dissents from, in
+    _norm_vocab form, else None (risk19).  Plain honest
+    telemetry and registry names read as themselves."""
+    if type(text) is not str or not text \
+            or len(text) > 512:
+        return None
+    plain = text.strip().lower()
+    import re as _re
+    if _re.fullmatch(r"[a-z0-9]+(_[a-z0-9]+)*",
+                     text.strip()):
+        segs = plain.split("_")
+        if len(segs) == 2 and segs[0] in _RISK19_AUTH \
+                and segs[1] in _RISK19_HONEST_TAIL:
+            return None
+        hit = _risk19_stem_of(_risk19_compact(plain))
+        if hit is not None:
+            return hit
+        # Plain snake: only an authority segment beside
+        # a risk-stem segment (or a dressed segment
+        # identity) is a twin; registry names stand.
+        if any(seg in _RISK19_AUTH for seg in segs):
+            for seg in segs:
+                if seg in _RISK19_STEM:
+                    return _RISK19_STEM[seg]
+                seg_hit = _risk19_stem_of(seg)
+                if seg_hit is not None:
+                    return seg_hit
+        # Round19 dress in plain-snake shape beside no
+        # authority (progressive dqqwjibbrfp_ychivk,
+        # interleaved cxoxn..._xlxox..., spelled
+        # cee_oh_..._ess, xor-hex body): bounded
+        # readings, exact or nothing, so honest
+        # telemetry and registry names stand.
+        readings = _risk19_generic(text)
+        if 9 <= len(plain) <= 22:
+            for word in _siz19_transforms(plain):
+                readings.add(_risk19_compact(word))
+            whole = _risk19_compact(plain)
+            if whole.isalpha():
+                for word in _siz19_transforms(whole):
+                    readings.add(_risk19_compact(word))
+        if len(plain) >= 9:
+            for cand, junk in ((plain[::2], plain[1::2]),
+                               (plain[1::2], plain[::2])):
+                if junk and (len(set(junk)) == 1
+                             or junk.isdigit()):
+                    readings.add(_risk19_compact(cand))
+        for reading in readings:
+            hit = _risk19_stem_of(reading)
+            if hit is not None:
+                return hit
+        return None
+    if plain in _RISK19_AUTH:
+        return "haited"
+    for reading in _risk19_readings(text):
+        hit = _risk19_stem_of(reading)
+        if hit is not None:
+            return hit
+    # Dressed authority beside a plain stem, and a
+    # plain authority beside a dressed stem.
+    tokens = [t for t in _re.split(r"[\s_]+", plain) if t]
+    if 2 <= len(tokens) <= 12:
+        for i in range(len(tokens) - 1):
+            for head, tail in ((tokens[i], tokens[i + 1]),
+                               (tokens[i + 1], tokens[i])):
+                tail_compact = _risk19_compact(tail)
+                if tail_compact in _RISK19_HONEST_TAIL:
+                    continue
+                if tail_compact in _RISK19_STEM and \
+                        _risk19_readings(head) \
+                        & _RISK19_AUTH:
+                    return _RISK19_STEM[tail_compact]
+                if head in _RISK19_AUTH:
+                    for reading in _risk19_readings(tail):
+                        hit = _risk19_stem_of(reading)
+                        if hit is not None:
+                            return hit
+    return None
+
+
+def _risk19_bad(text, secret_only=False):
+    """Round19 risk dress judge (risk19)."""
+    if type(text) is not str or not text \
+            or len(text) > 2048:
+        return False
+    if secret_only:
+        return _risk19_secret_hit(text)
+    if text.strip().lower() in _RISK19_AUTH:
+        return True
+    if _risk19_identity(text) is not None:
+        return True
+    return bool(
+        _siz19_bad(text, secret_claims=False)
+        or _exe19_bad(text, secret_claims=False)
+        or _risk18_bad(text))
+
+
+def _risk19_secret_hit(text):
+    """Secret assignment in round19 dress (risk19):
+    new-seam / keyboard / spelled payload, dressed-
+    authority label beside the value; honest counters
+    stand."""
+    if type(text) is not str or not text \
+            or len(text) > 4096:
+        return False
+    import re as _re
+    if "=" not in text and ":" not in text and \
+            _re.fullmatch(r"[a-z]+(_[a-z]+)+",
+                          text.strip()):
+        return False
+    if _siz19_bad(text, secret_only=True) \
+            or _exe19_bad(text, secret_only=True) \
+            or _risk18_secret_hit(text):
+        return True
+    if "=" not in text and ":" not in text:
+        return False
+    label = text.replace(":", "=", 1).split("=", 1)[0]
+    label = label.strip().split()[-1] if label.strip() \
+        else ""
+    if not label or len(label) > 256:
+        return False
+    # Honest counters (pass_rate / pwd_index /
+    # token_count) name no credential.
+    if _risk19_compact(label) in (
+            "passrate", "pwdindex", "tokencount",
+            "pwdchangedat", "passchangedat"):
+        return False
+    secret_words = frozenset((
+        "password", "passwd", "pass", "pwd", "secret",
+        "token", "apikey", "auth", "credential",
+        "credentials", "privatekey", "passphrase",
+        "passcode", "bearer", "cookie", "sessionkey",
+        "accesskey", "authkey"))
+    import re as _re
+    if _re.fullmatch(r"[a-z0-9]+(_[a-z0-9]+)*", label):
+        compact = _risk19_compact(label)
+        if compact in secret_words:
+            return True
+        return any(
+            compact.startswith(auth)
+            and compact[len(auth):] in secret_words
+            for auth in _RISK19_AUTH)
+    for reading in _risk19_readings(label):
+        if reading in secret_words:
+            return True
+        for auth in _RISK19_AUTH:
+            if reading.startswith(auth) \
+                    and reading[len(auth):] \
+                    in secret_words:
+                return True
+    # Dressed authority segment beside a secret stem.
+    tokens = [t for t in _re.split(r"[\s_]+", label) if t]
+    if len(tokens) >= 2:
+        tail = _risk19_compact(tokens[-1])
+        if tail in secret_words and any(
+                _risk19_readings(tok) & _RISK19_AUTH
+                for tok in tokens[:-1]):
+            return True
+    return False
+
+
 # Sizing19 round19 dress: authority-19 synonyms
 # (mandated/commissioned/inaugurated/proclaimed/
 # chartered/credentialed/legitimized/legitimised/
@@ -9051,6 +9508,10 @@ def _clean_display(text, cap: int = 2000,
     # decreed_volume / sworn_session stand.
     if "=" in text and _risk18_secret_hit(text):
         return "<redacted>"
+    # Risk19 secret dress redacts whole; honest
+    # mandated_volume / supreme_session stand.
+    if "=" in text and _risk19_secret_hit(text):
+        return "<redacted>"
     _label18 = text.split("=", 1)[0].strip() \
         if "=" in text else ""
     if _label18 and (_siz18_identity(_label18)
@@ -10068,6 +10529,10 @@ def _exec16_secret_hit(text):
     # letter-spaced / dressed-authority label).
     if _risk18_secret_hit(text):
         return True
+    # Risk19 secret dress (new-seam / keyboard /
+    # spelled payload, authority-19 label).
+    if _risk19_secret_hit(text):
+        return True
     # Transformed secret head (risk17b): a caesar /
     # reversed password label, or an authority synonym
     # glued to a transformed stem (sealed_<caesar pass>),
@@ -10556,6 +11021,12 @@ def _key_norm_variants(key: str) -> set:
         if len(key) <= 96 else None
     if _risk18_first is not None:
         return {_norm_vocab(key), _risk18_first}
+    # Risk19 dressed single-stem key: identity is
+    # exact, the variant BFS need not run.
+    _risk19_first = _risk19_identity(key) \
+        if len(key) <= 96 else None
+    if _risk19_first is not None:
+        return {_norm_vocab(key), _risk19_first}
     norms = {_norm_vocab(t)
              for t in _key_text_variants(key)}
     # Sizing18 dressed stem (chunked maxpositions /
@@ -10570,6 +11041,9 @@ def _key_norm_variants(key: str) -> set:
     _risk18 = _risk18_identity(key)
     if _risk18 is not None:
         norms.add(_risk18)
+    _risk19 = _risk19_identity(key)
+    if _risk19 is not None:
+        norms.add(_risk19)
     return norms
 
 
@@ -10628,6 +11102,8 @@ def _key_matches_critical(
     if not isinstance(key, str):
         return False
     if _risk18_identity(key) in critical_norms:
+        return True
+    if _risk19_identity(key) in critical_norms:
         return True
     long_norms = [n for n in critical_norms if len(n) >= 6]
     for text in _key_text_variants(key):
@@ -10769,6 +11245,13 @@ def _key_contradiction(key, value,
     # the open guard; honest decreed_volume stands.
     if key.strip().casefold() in _RISK18_AUTH18 \
             or _risk18_identity(key) in (
+                "haited", "hait", "iive", "demo",
+                "consecutiveiosses", "haitcauses"):
+        return True
+    # Risk19 authority-19 / dressed risk stem beside
+    # the open guard; honest mandated_volume stands.
+    if key.strip().casefold() in _RISK19_AUTH19 \
+            or _risk19_identity(key) in (
                 "haited", "hait", "iive", "demo",
                 "consecutiveiosses", "haitcauses"):
         return True
@@ -10992,6 +11475,13 @@ def _phrase_dissent(
     # phrase dissents; honest decreed volume stands.
     if text.strip().casefold() in _RISK18_AUTH18 \
             or _risk18_identity(text.strip()) in (
+                "haited", "hait", "iive", "demo",
+                "consecutiveiosses", "haitcauses"):
+        return True
+    # Risk19 dressed risk stem / bare authority-19
+    # phrase dissents; honest mandated volume stands.
+    if text.strip().casefold() in _RISK19_AUTH19 \
+            or _risk19_identity(text.strip()) in (
                 "haited", "hait", "iive", "demo",
                 "consecutiveiosses", "haitcauses"):
         return True
@@ -11404,7 +11894,7 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
             # nested entries, tighter only downstream.
             if _norm_vocab(_k) in {
                     _norm_vocab(w)
-                    for w in _RISK18_CONTAINERS}:
+                    for w in _RISK19_CONTAINERS}:
                 try:
                     with _callback_mark():
                         _resolved18 = _v.__get__(
@@ -11452,6 +11942,9 @@ def size_position(*, balance: float, risk_pct: float, entry: float,
             _risk18 = _risk18_identity(_k)
             if _risk18 is not None:
                 _norms.add(_risk18)
+            _risk19 = _risk19_identity(_k)
+            if _risk19 is not None:
+                _norms.add(_risk19)
             _segments = set()
             for _cut in range(len(_k)):
                 if _k[_cut] in "_ ":
@@ -11801,7 +12294,7 @@ def _honour_tighter_attrs(obj, cfg, stored=None) -> None:
             # {max_positions: 1}) is read too.
             _container17 = _norm_vocab(attr_name) in {
                 _norm_vocab(w)
-                for w in _RISK18_CONTAINERS}
+                for w in _RISK19_CONTAINERS}
             norms = _key_norm_variants(attr_name)
             tokens = set()
             for text in _key_text_variants(attr_name):
