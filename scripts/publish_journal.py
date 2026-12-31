@@ -172776,6 +172776,2503 @@ def anchor_record_seq_check(pre, post, status,
                 _alarms_place156(), _repair_bloom156(),
                 _windows156(), _legacy_bloom156())):
             _coh156(_tk156, _st156)
+    def _finalize157():
+        def _coh157(_tk, _state):
+            if _void31:
+                info[_tk] = _void31_name
+            elif _state is None:
+                info[_tk] = (_tk[:-6] + "_missing_or_junk_"
+                             "named_not_authenticity")
+            elif _state:
+                info[_tk] = ("coherent_named_" +
+                             info["current_seq_trust"])
+            else:
+                info[_tk] = (_tk[:-6] + "_incoherent_"
+                             "named_not_authenticity")
+        def _raw(_k):
+            return status.get(_k) if type(status) is dict else None
+        def _has(*_ks):
+            return type(status) is dict and all(
+                _k in status for _k in _ks)
+        _seq157 = _raw("seq")
+        def _seq_ok():
+            return _has("seq") and type(_seq157) is int \
+                and _seq157 >= 0
+        def _nat(_v):
+            return type(_v) is int and _v >= 0
+        def _hex64(_v):
+            return type(_v) is str and len(_v) == 64 \
+                and all(_c in "0123456789abcdef"
+                        for _c in _v)
+        def _rep_word(_v):
+            _w = []
+            _cur = ""
+            for _c in _v:
+                if _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+                    _cur += _c
+                elif _cur:
+                    _w.append(_cur)
+                    _cur = ""
+            if _cur:
+                _w.append(_cur)
+            return any(_w[_i] == _w[_i + 1]
+                       for _i in range(len(_w) - 1))
+        def _phrase_rep(_v):
+            _w = []
+            _cur = ""
+            for _c in _v:
+                if _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+                    _cur += _c
+                elif _cur:
+                    _w.append(_cur)
+                    _cur = ""
+            if _cur:
+                _w.append(_cur)
+            for _i in range(len(_w)):
+                for _l in range(2, (len(_w) - _i) // 2 + 1):
+                    if _w[_i:_i + _l] == \
+                            _w[_i + _l:_i + 2 * _l]:
+                        return True
+            return False
+        def _phrase_gap(_v):
+            _w = []
+            _cur = ""
+            for _c in _v:
+                if _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+                    _cur += _c
+                elif _cur:
+                    _w.append(_cur)
+                    _cur = ""
+            if _cur:
+                _w.append(_cur)
+            for _i in range(len(_w)):
+                for _l in range(2, len(_w) - _i + 1):
+                    for _j in range(_i + _l + 1,
+                            len(_w) - _l + 1):
+                        if _w[_i:_i + _l] == \
+                                _w[_j:_j + _l]:
+                            return True
+            return False
+        def _word_gap(_v):
+            _w = []
+            _cur = ""
+            for _c in _v:
+                if _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+                    _cur += _c
+                elif _cur:
+                    _w.append(_cur)
+                    _cur = ""
+            if _cur:
+                _w.append(_cur)
+            return any(_w[_i] == _w[_j]
+                       for _i in range(len(_w))
+                       for _j in range(_i + 2, len(_w)))
+        def _tok_rep(_v, _tok):
+            _w = []
+            _cur = ""
+            for _c in _v:
+                if _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+                    _cur += _c
+                elif _cur:
+                    _w.append(_cur)
+                    _cur = ""
+            if _cur:
+                _w.append(_cur)
+            return _w.count(_tok) > 1
+        def _nested_hex157(_v):
+            _out157, _stack157 = set(), [_v]
+            while _stack157:
+                _x157 = _stack157.pop()
+                if _hex64(_x157):
+                    _out157.add(_x157)
+                elif type(_x157) is list:
+                    _stack157.extend(_x157)
+                elif type(_x157) is dict:
+                    _stack157.extend(_x157.values())
+            return _out157
+        def _tok_dup157(_v):
+            _w157, _cur157 = [], ""
+            for _c157 in _v:
+                if _c157 in ("abcdefghijklmnopqrstuvwxyz"
+                             "0123456789"):
+                    _cur157 += _c157
+                elif _cur157:
+                    _w157.append(_cur157)
+                    _cur157 = ""
+            if _cur157:
+                _w157.append(_cur157)
+            return len(set(_w157)) != len(_w157)
+        def _blocked_ok():
+            return _raw("blocked") is None
+        def _wit_ok():
+            _v = _raw("append_witness")
+            return type(_v) is str and _v in _APPEND_VALUES \
+                and _v != "configured_blocked"
+        def _rec_ok():
+            _v = _raw("append_receipt")
+            return type(_v) is str and _v in _RECEIPT_VALUES \
+                and _v != "configured_blocked"
+        def _stamp_ok(_v):
+            return _v is None or (_nat(_v)
+                                  and _v <= _seq157)
+        def _bloom_ok(_segs):
+            _fp = _raw("pruned_bloom_fp_estimate")
+            if type(_segs) is not list:
+                return False
+            _survive, _any = 1.0, False
+            for _seg in _segs:
+                if type(_seg) is not dict:
+                    return False
+                if type(_seg.get("txid_bloom")) is not str:
+                    continue
+                if type(_seg.get("entries")) is list \
+                        and type(_seg.get("count")) is int \
+                        and len(_seg["entries"]) >= \
+                        _seg["count"]:
+                    continue
+                try:
+                    _bits = bin(int(
+                        _seg["txid_bloom"], 16)).count("1")
+                except Exception:
+                    continue
+                _any = True
+                _survive *= 1.0 - (
+                    _bits / _BLOOM_BITS) ** _BLOOM_K
+            if not _any:
+                return _fp is None
+            return type(_fp) is float \
+                and 0.0 <= _fp <= 1.0 \
+                and abs(_fp - (1.0 - _survive)) < 1e-12
+        def _behind157():
+            if not _seq_ok() or not _has(
+                    "append_witness", "append_receipt",
+                    "append_receipt_at_seq",
+                    "append_receipt_writes",
+                    "append_receipt_writes_anchored",
+                    "append_receipt_anchored_lag",
+                    "append_receipt_chain",
+                    "append_receipt_head_hash",
+                    "head", "seen_txids",
+                    "seen_name_hashes",
+                    "append_witness_checkpoint_tail",
+                    "alarms", "blocked"):
+                return None
+            _wit, _rec = _raw("append_witness"), _raw(
+                "append_receipt")
+            _at, _writes = _raw("append_receipt_at_seq"), _raw(
+                "append_receipt_writes")
+            _anch = _raw("append_receipt_writes_anchored")
+            _lag = _raw("append_receipt_anchored_lag")
+            _chain, _rhead = _raw("append_receipt_chain"), _raw(
+                "append_receipt_head_hash")
+            _alarms = _raw("alarms")
+            if not _wit_ok() or not _rec_ok() \
+                    or not _nat(_anch) \
+                    or _anch > _seq157 + 1 \
+                    or type(_chain) is not str \
+                    or type(_alarms) is not list \
+                    or not all(type(_a) is str
+                               for _a in _alarms) \
+                    or not _blocked_ok():
+                return False
+            if len(_alarms) != len(set(_alarms)) \
+                    or not all(len(_a) >= 4
+                        and _a[0] in
+                        "abcdefghijklmnopqrstuvwxyz"
+                        and _a[-1] in
+                        "abcdefghijklmnopqrstuvwxyz"
+                        and not _a.startswith("_")
+                        and not _a.endswith("_")
+                        and "__" not in _a
+                        and not _rep_word(_a)
+                        and not _phrase_rep(_a)
+                        and not _phrase_gap(_a)
+                        and not _word_gap(_a)
+                    and not _tok_rep(_a, "append")
+                    and not _tok_rep(_a, "witness")
+                    and not _tok_rep(_a, "owed")
+                    and not _tok_rep(_a, "unverified")
+                    and not _tok_rep(_a, "blocked")
+                    and not _tok_rep(_a, "receipt")
+                    and not _tok_rep(_a, "checkpoint")
+                    and not _tok_rep(_a, "chain")
+                    and not _tok_rep(_a, "head")
+                    and not _tok_rep(_a, "tail")
+                    and not _tok_rep(_a, "anchor")
+                    and not _tok_rep(_a, "behind")
+                    and not _tok_rep(_a, "heal")
+                    and not _tok_rep(_a, "migration")
+                    and not _tok_rep(_a, "unauthenticated")
+                    and not _tok_rep(_a, "configured")
+                    and not _tok_rep(_a, "genesis")
+                    and not _tok_rep(_a, "current")
+                    and not _tok_rep(_a, "refused")
+                    and not _tok_rep(_a, "pruned")
+                    and not _tok_rep(_a, "only")
+                    and not _tok_rep(_a, "default")
+                    and not _tok_rep(_a, "scope")
+                    and not _tok_rep(_a, "bound")
+                    and not _tok_rep(_a, "restore")
+                    and not _tok_rep(_a, "earned")
+                    and not _tok_rep(_a, "domain")
+                    and not _tok_rep(_a, "placement")
+                    and not _tok_rep(_a, "attestation")
+                    and not _tok_rep(_a, "legacy")
+                    and not _tok_rep(_a, "generation")
+                    and not _tok_rep(_a, "state")
+                    and not _tok_rep(_a, "auth")
+                    and not _tok_rep(_a, "window")
+                    and not _tok_rep(_a, "seq")
+                    and not _tok_rep(_a, "snapshot")
+                    and not _tok_rep(_a, "replay")
+                    and not _tok_rep(_a, "rollback")
+                    and not _tok_rep(_a, "fork")
+                    and not _tok_rep(_a, "transplant")
+                    and not _tok_rep(_a, "custody")
+                    and not _tok_rep(_a, "embargo")
+                    and not _tok_rep(_a, "quarantine")
+                    and not _tok_rep(_a, "sequester")
+                    and not _tok_rep(_a, "impound")
+                    and not _tok_rep(_a, "escrow")
+                    and not _tok_rep(_a, "lien")
+                    and not _tok_rep(_a, "pledge")
+                    and not _tok_rep(_a, "surety")
+                    and not _tok_rep(_a, "bailment")
+                    and not _tok_rep(_a, "forfeiture")
+                    and not _tok_rep(_a, "garnishment")
+                    and not _tok_rep(_a, "distraint")
+                    and not _tok_rep(_a, "receivership")
+                    and not _tok_rep(_a, "moratorium")
+                    and not _tok_rep(_a, "attachment")
+                    and not _tok_rep(_a, "injunction")
+                    and not _tok_rep(_a, "restraint")
+                    and not _tok_rep(_a, "impoundment")
+                    and not _tok_rep(_a, "garnishee")
+                    and not _tok_rep(_a, "sequestration")
+                    and not _tok_rep(_a, "conservatorship")
+                    and not _tok_rep(_a, "interpleader")
+                    and not _tok_rep(_a, "replevin")
+                    and not _tok_rep(_a, "distrainment")
+                    and not _tok_rep(_a, "custodianship")
+                    and not _tok_rep(_a, "trusteeship")
+                    and not _tok_rep(_a, "guardianship")
+                    and not _tok_rep(_a, "executorship")
+                    and not _tok_rep(_a, "probate")
+                    and not _tok_rep(_a, "hummockwardship")
+                    and not _tok_rep(_a, "cattailwardship")
+                    and not _tok_rep(_a, "osmundawardship")
+                    and not _tok_rep(_a, "furzewardship")
+                    and not _tok_rep(_a, "pollardwardship")
+                    and all(
+                        _c in "abcdefghijklmnopqrstuvwxyz"
+                        "0123456789_" for _c in _a)
+                        for _a in _alarms):
+                return False
+            _alarm = ("append_witness_behind_heal_owed"
+                      in _alarms)
+            _behind = "configured_behind_heal_owed"
+            if (_wit == _behind or _rec == _behind) \
+                    != _alarm:
+                return False
+            if _seq157 == 0:
+                return _wit in (
+                    "unconfigured_named_owed",
+                    "configured_genesis_unverified") \
+                    and _rec == "unconfigured_named_owed" \
+                    and _at is None and _writes is None \
+                    and _lag is None and _anch == 0 \
+                    and _chain == "unconfigured_named_owed" \
+                    and _rhead is None
+            if _wit == _behind and _rec not in (
+                    _behind, "unconfigured_named_owed"):
+                return False
+            if _rec == _behind and _wit not in (
+                    _behind, "unconfigured_after_seen_named"):
+                return False
+            if _rec in ("unconfigured_named_owed",
+                        "configured_migration_unverified"):
+                if not (_at is None and _writes is None
+                        and _lag is None and _chain ==
+                        "unconfigured_named_owed"):
+                    return False
+                if _rec == "configured_migration_unverified":
+                    return _anch == 0 and _rhead is None
+                return (_anch == 0) == (_rhead is None) \
+                    and (_rhead is None or _hex64(_rhead))
+            if not _nat(_at) or not 1 <= _at <= _seq157 \
+                    or not _nat(_writes) \
+                    or not 1 <= _writes <= _seq157 + 1 \
+                    or not _nat(_lag) or _anch > _writes \
+                    or _lag != _writes - _anch \
+                    or _writes > _seq157 - _at + 2 \
+                    or (_rec != _behind and _writes <
+                        _seq157 - _at + 1) \
+                    or not _hex64(_chain) \
+                    or not _hex64(_rhead):
+                return False
+            _others = {_v for _v in (
+                _raw("head"),
+                _raw("append_witness_checkpoint_tail"),
+                _raw("repair_head"),
+                _raw("repair_chain_digest"),
+                _raw("repair_keys_hash"),
+                _raw("repair_epoch_anchor"),
+                _raw("status_generation"))
+                if _hex64(_v)}
+            _seen = _raw("seen_txids")
+            if type(_seen) is list:
+                _others.update(
+                    _v for _v in _seen if _hex64(_v))
+            _sn = _raw("seen_name_hashes")
+            if type(_sn) is list:
+                for _en in _sn:
+                    if type(_en) is list:
+                        _others.update(
+                            _v for _v in _en if _hex64(_v))
+            _segs157 = _raw("pruned_segments")
+            if type(_segs157) is list:
+                for _seg157 in _segs157:
+                    if type(_seg157) is not dict:
+                        continue
+                    for _k157 in ("head", "commit"):
+                        if _hex64(_seg157.get(_k157)):
+                            _others.add(_seg157[_k157])
+                    for _k157 in ("heads", "name_hashes"):
+                        _v157 = _seg157.get(_k157)
+                        if type(_v157) is list:
+                            _others.update(
+                                _v for _v in _v157
+                                if _hex64(_v))
+                    _ent157 = _seg157.get("entries")
+                    if type(_ent157) is list:
+                        for _e157 in _ent157:
+                            if type(_e157) is not dict:
+                                continue
+                            if _hex64(_e157.get(
+                                    "txid_sha256")):
+                                _others.add(
+                                    _e157["txid_sha256"])
+                            _en157 = _e157.get(
+                                "name_hashes")
+                            if type(_en157) is list:
+                                _others.update(
+                                    _v for _v in _en157
+                                    if _hex64(_v))
+            for _ck157 in (
+                    "append_witness_checkpoint_entries",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_tail"):
+                _cv157 = _raw(_ck157)
+                _stack157 = [_cv157]
+                while _stack157:
+                    _x157 = _stack157.pop()
+                    if _hex64(_x157):
+                        _others.add(_x157)
+                    elif type(_x157) is list:
+                        _stack157.extend(_x157)
+                    elif type(_x157) is dict:
+                        _stack157.extend(_x157.values())
+            _others |= _nested_hex157(
+                _raw("pruned_segments"))
+            _others |= _nested_hex157(
+                _raw("seen_name_hashes"))
+            _others |= _nested_hex157(_raw(
+                "append_witness_checkpoint_entries"))
+            _others |= _nested_hex157(_raw(
+                "append_witness_log_entries"))
+            _others |= _nested_hex157(_raw(
+                "bloom_repair_receipts"))
+            _others |= _nested_hex157(
+                _raw("seen_txids"))
+            _others |= _nested_hex157(_raw("alarms"))
+            _others |= _nested_hex157(
+                _raw("repair_chain"))
+            _others |= _nested_hex157(_raw("state_auth"))
+            _others |= _nested_hex157(_raw(
+                "status_generation_auth"))
+            _others |= _nested_hex157(
+                _raw("append_witness"))
+            _others |= _nested_hex157(
+                _raw("append_receipt"))
+            _others |= _nested_hex157(_raw(
+                "append_witness_domain"))
+            _others |= _nested_hex157(_raw(
+                "append_receipt_domain"))
+            _others |= _nested_hex157(_raw(
+                "append_witness_domain_at_seq"))
+            _others |= _nested_hex157(_raw(
+                "witness_migration_at_seq"))
+            _others |= _nested_hex157(_raw(
+                "coordinated_snapshot_replay"))
+            _others |= _nested_hex157(_raw(
+                "receipt_rollback_window"))
+            _others |= _nested_hex157(_raw(
+                "snapshot_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "rollback_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "custody_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "embargo_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "forfeiture_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "garnishment_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "attachment_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "injunction_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "sequestration_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "conservatorship_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "custodianship_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "trusteeship_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "hummockwardship_replay_window"))
+            _others |= _nested_hex157(_raw(
+                "cattailwardship_replay_window"))
+            if _chain in _others or _rhead in _others:
+                return False
+            if _rec.startswith("configured_current"):
+                return _lag == 0 and _anch == _writes \
+                    and _chain == _rhead and _wit == _rec
+            return _rec == _behind and _lag in (0, 1) \
+                and ((_lag == 0) == (_chain == _rhead))
+        def _seen_seq157():
+            if not _seq_ok() or not _has(
+                    "seen_txids", "seen_name_hashes",
+                    "pruned_segments", "head",
+                    "append_witness_checkpoint_tail",
+                    "repair_head", "repair_chain_digest",
+                    "status_generation", "blocked"):
+                return None
+            _tx, _names = _raw("seen_txids"), _raw(
+                "seen_name_hashes")
+            _segs, _head = _raw("pruned_segments"), _raw("head")
+            if type(_tx) is not list \
+                    or type(_names) is not list \
+                    or type(_segs) is not list \
+                    or len(_tx) != len(_names) \
+                    or not all(_hex64(_v) for _v in _tx) \
+                    or len(set(_tx)) != len(_tx) \
+                    or not _blocked_ok():
+                return False
+            _seen_names = set()
+            for _en in _names:
+                if _en is None:
+                    continue
+                if type(_en) is not list or not _en \
+                        or not all(
+                        _hex64(_v) for _v in _en) \
+                        or _en != sorted(set(_en)):
+                    return False
+                _seen_names.update(_en)
+            if _seen_names & set(_tx):
+                return False
+            _tail157 = _raw(
+                "append_witness_checkpoint_tail")
+            _rhead157 = _raw("repair_head")
+            _rdigest157 = _raw("repair_chain_digest")
+            _gen157 = _raw("status_generation")
+            for _hv in (_tail157, _rhead157, _rdigest157,
+                        _gen157):
+                if _hv is not None and not _hex64(_hv):
+                    return False
+            _disjoint157 = [v for v in (
+                _tail157, _rhead157, _rdigest157, _gen157)
+                if v is not None]
+            if len(set(_disjoint157)) != len(_disjoint157):
+                return False
+            _named157 = _seen_names | set(_tx)
+            if _hex64(_head):
+                _named157 = _named157 | {_head}
+            if set(_disjoint157) & _named157:
+                return False
+            _prev, _total, _pruned_tx = 0, 0, set()
+            _all_heads157 = set()
+            _x_commits157, _x_heads157 = set(), set()
+            _x_snames157, _x_etx157, _x_enames157 = \
+                set(), set(), set()
+            for _xseg157 in _segs:
+                if type(_xseg157) is not dict:
+                    continue
+                if _hex64(_xseg157.get("commit")):
+                    _x_commits157.add(_xseg157["commit"])
+                if _hex64(_xseg157.get("head")):
+                    _x_heads157.add(_xseg157["head"])
+                for _xk157, _xset157 in (
+                        ("heads", _x_heads157),
+                        ("name_hashes", _x_snames157)):
+                    _xv157 = _xseg157.get(_xk157)
+                    if type(_xv157) is list:
+                        _xset157.update(
+                            _v for _v in _xv157
+                            if _hex64(_v))
+                _xent157 = _xseg157.get("entries")
+                if type(_xent157) is list:
+                    for _xe157 in _xent157:
+                        if type(_xe157) is not dict:
+                            continue
+                        if _hex64(_xe157.get(
+                                "txid_sha256")):
+                            _x_etx157.add(
+                                _xe157["txid_sha256"])
+                        _xen157 = _xe157.get("name_hashes")
+                        if type(_xen157) is list:
+                            _x_enames157.update(
+                                _v for _v in _xen157
+                                if _hex64(_v))
+            _x_commit_list157 = [
+                _xseg157["commit"] for _xseg157 in _segs
+                if type(_xseg157) is dict
+                and _hex64(_xseg157.get("commit"))]
+            _x_shead_list157 = [
+                _xseg157["head"] for _xseg157 in _segs
+                if type(_xseg157) is dict
+                and _hex64(_xseg157.get("head"))]
+            if len(set(_x_commit_list157)) != \
+                    len(_x_commit_list157) \
+                    or len(set(_x_shead_list157)) != \
+                    len(_x_shead_list157):
+                return False
+            for _xseg157 in _segs:
+                if type(_xseg157) is not dict:
+                    continue
+                _xsn157 = _xseg157.get("name_hashes")
+                _xent157 = _xseg157.get("entries")
+                if type(_xsn157) is list \
+                        and type(_xent157) is list \
+                        and _xent157 and all(
+                        type(_xe157) is dict
+                        and type(_xe157.get(
+                            "name_hashes")) is list
+                        for _xe157 in _xent157):
+                    _xunion157 = set()
+                    for _xe157 in _xent157:
+                        _xunion157.update(
+                            _v for _v in
+                            _xe157["name_hashes"]
+                            if _hex64(_v))
+                    if set(_xsn157) != _xunion157:
+                        return False
+            for _xseg157 in _segs:
+                if type(_xseg157) is not dict:
+                    continue
+                _xsn157 = _xseg157.get("name_hashes")
+                _xent157 = _xseg157.get("entries")
+                if type(_xent157) is not list \
+                        or not _xent157:
+                    continue
+                if type(_xsn157) is list and any(
+                        type(_xe157) is dict
+                        and _xe157.get("name_hashes")
+                        is None for _xe157 in _xent157):
+                    return False
+                if _xsn157 is None \
+                        and type(_xseg157.get(
+                            "count")) is int \
+                        and _xseg157["count"] >= 1 \
+                        and len(_xent157) \
+                        == _xseg157["count"] \
+                        and _hex64(_xseg157.get("head")) \
+                        and all(
+                            type(_xe157) is dict
+                            and type(_xe157.get(
+                                "name_hashes")) is list
+                            and _xe157["name_hashes"]
+                            and all(_hex64(_v) for _v in
+                                _xe157["name_hashes"])
+                            for _xe157 in _xent157) \
+                        and len({_v for _xe157 in _xent157
+                            for _v in
+                            _xe157["name_hashes"]}) \
+                        <= 512:
+                    return False
+            for _xseg157 in _segs:
+                if type(_xseg157) is not dict:
+                    continue
+                _xsn157 = _xseg157.get("name_hashes")
+                if _xseg157.get("heads") is None \
+                        and type(_xsn157) is list \
+                        and _xsn157 and all(
+                        _hex64(_v) for _v in _xsn157) \
+                        and type(_xseg157.get(
+                            "count")) is int \
+                        and 1 <= _xseg157["count"] \
+                        <= 4096 \
+                        and _hex64(_xseg157.get("head")):
+                    return False
+            for _xseg157 in _segs:
+                if type(_xseg157) is not dict:
+                    continue
+                if _xseg157.get("entries") is None \
+                        and _xseg157.get(
+                            "name_hashes") is None \
+                        and type(_xseg157.get(
+                            "count")) is int \
+                        and 1 <= _xseg157["count"] \
+                        <= 4096 \
+                        and _hex64(_xseg157.get("head")):
+                    return False
+            _seg_others157 = {
+                _v for _v in (
+                    _raw("repair_keys_hash"),
+                    _raw("repair_epoch_anchor"),
+                    _raw("append_receipt_chain"),
+                    _raw("append_receipt_head_hash"),
+                    _raw("append_witness_checkpoint_tail"),
+                    _raw("status_generation"),
+                    _raw("repair_head"),
+                    _raw("repair_chain_digest"))
+                if _hex64(_v)}
+            if _nested_hex157(_segs) & (
+                    set(_tx)
+                    | set(_disjoint157)
+                    | _seg_others157
+                    | _nested_hex157(_raw(
+                        "append_witness_checkpoint_entries"))
+                    | _nested_hex157(_raw(
+                        "append_witness_log_entries"))
+                    | _nested_hex157(_raw(
+                        "bloom_repair_receipts"))
+                    | _nested_hex157(
+                        _raw("append_witness"))
+                    | _nested_hex157(
+                        _raw("append_receipt"))
+                    | _nested_hex157(_raw("repair_chain"))
+                    | _nested_hex157(_raw("state_auth"))
+                    | _nested_hex157(_raw(
+                        "status_generation_auth"))
+                    | _nested_hex157(_raw("alarms"))
+                    | _nested_hex157(_raw(
+                        "restore_ancestor_placement"))
+                    | _nested_hex157(_raw(
+                        "ancestor_placement_attestation"))
+                    | _nested_hex157(_raw(
+                        "ancestor_placement_at_seq"))
+                    | _nested_hex157(_raw(
+                        "ancestor_placement_weakened_at_seq"))
+                    | _nested_hex157(_raw(
+                        "post_final_window"))
+                    | _nested_hex157(_raw(
+                        "identical_copy_window"))
+                    | _nested_hex157(_raw(
+                        "migration_replay_window"))
+                    | _nested_hex157(_raw(
+                        "checkpoint_replay_window"))
+                    | _nested_hex157(_raw(
+                        "quarantine_replay_window"))
+                    | _nested_hex157(_raw(
+                        "sequester_replay_window"))
+                    | _nested_hex157(_raw(
+                        "depot_replay_window"))
+                    | _nested_hex157(_raw(
+                        "storehouse_replay_window"))
+                    | _nested_hex157(_raw(
+                        "strongbox_replay_window"))
+                    | _nested_hex157(_raw(
+                        "lockbox_replay_window"))
+                    | _nested_hex157(_raw(
+                        "coffer_replay_window"))
+                    | _nested_hex157(_raw(
+                        "stronghold_replay_window"))
+                    | _nested_hex157(_raw(
+                        "folio_replay_window"))
+                    | _nested_hex157(_raw(
+                        "codex_replay_window"))
+                    | _nested_hex157(_raw(
+                        "pentacontastylar_replay_window"))
+                    | _nested_hex157(_raw(
+                        "hexacontastylar_replay_window"))
+                    | ({_head} if _hex64(_head)
+                       else set())):
+                return False
+            if _x_commits157 & (_x_heads157
+                    | _x_snames157 | _x_etx157
+                    | _x_enames157) \
+                    or _x_heads157 & (_x_snames157
+                    | _x_etx157 | _x_enames157) \
+                    or _x_snames157 & _x_etx157 \
+                    or _x_etx157 & _x_enames157:
+                return False
+            for _seg in _segs:
+                if type(_seg) is not dict \
+                        or not _nat(_seg.get("count")) \
+                        or _seg["count"] < 1 \
+                        or not _nat(_seg.get("upto_seq")) \
+                        or _seg["upto_seq"] <= _prev \
+                        or _seg["upto_seq"] > _seq157 \
+                        or _seg["upto_seq"] - _prev \
+                        != _seg["count"]:
+                    return False
+                _prev = _seg["upto_seq"]
+                _total += _seg["count"]
+                _shead157 = _seg.get("head")
+                if _shead157 is not None and (
+                        not _hex64(_shead157)
+                        or _shead157 in _tx
+                        or _shead157 in _seen_names
+                        or _shead157 in _disjoint157
+                        or _shead157 == _head):
+                    return False
+                _heads = _seg.get("heads")
+                if _heads is not None:
+                    if type(_heads) is not list \
+                            or len(_heads) != _seg["count"] \
+                            or not all(_hex64(_v)
+                                       for _v in _heads) \
+                            or len(set(_heads)) != len(_heads):
+                        return False
+                    _shead = _seg.get("head")
+                    if _shead is not None and \
+                            _shead != _heads[-1]:
+                        return False
+                    if set(_heads) & _all_heads157 \
+                            or set(_heads) & set(_tx) \
+                            or set(_heads) & _seen_names \
+                            or set(_heads) \
+                            & set(_disjoint157) \
+                            or (_hex64(_head)
+                                and _head in _heads):
+                        return False
+                    _all_heads157.update(_heads)
+                _scommit = _seg.get("commit")
+                if _scommit is not None and (
+                        not _hex64(_scommit)
+                        or _scommit in _tx
+                        or _scommit in _seen_names
+                        or _scommit in _all_heads157
+                        or _scommit == _head
+                        or _scommit == _shead157
+                        or _scommit in _pruned_tx
+                        or _scommit in _disjoint157):
+                    return False
+                _snames = _seg.get("name_hashes")
+                if _snames is not None and (
+                        type(_snames) is not list
+                        or not all(_hex64(_v)
+                                   for _v in _snames)
+                        or _snames != sorted(set(_snames))
+                        or set(_snames) & set(_tx)
+                        or set(_snames) & _all_heads157
+                        or set(_snames)
+                        & set(_disjoint157)
+                        or (_hex64(_head)
+                            and _head in _snames)
+                        or (_shead157 is not None
+                            and _shead157 in _snames)
+                        or (_scommit is not None
+                            and _scommit in _snames)):
+                    return False
+                _entries = _seg.get("entries")
+                if _entries is None:
+                    continue
+                if type(_entries) is not list \
+                        or len(_entries) != _seg["count"]:
+                    return False
+                for _entry in _entries:
+                    if type(_entry) is not dict \
+                            or not _hex64(_entry.get(
+                                "txid_sha256")):
+                        return False
+                    _t = _entry["txid_sha256"]
+                    if _t in _tx or _t in _pruned_tx \
+                            or _t in _seen_names \
+                            or _t in _all_heads157 \
+                            or _t in _disjoint157 \
+                            or _t == _head \
+                            or _t == _shead157 \
+                            or _t == _scommit:
+                        return False
+                    _enames = _entry.get("name_hashes")
+                    if _enames is not None and (
+                            type(_enames) is not list
+                            or not _enames
+                            or not all(_hex64(_v)
+                                       for _v in _enames)
+                            or _enames != sorted(
+                                set(_enames))
+                            or _t in _enames
+                            or set(_enames) & set(_tx)
+                            or set(_enames)
+                            & _all_heads157
+                            or set(_enames)
+                            & set(_disjoint157)
+                            or (_hex64(_head)
+                                and _head in _enames)
+                            or (_shead157 is not None
+                                and _shead157 in _enames)
+                            or (_scommit is not None
+                                and _scommit
+                                in _enames)):
+                        return False
+                    _pruned_tx.add(_t)
+            if _seq157 == 0:
+                return _head is None and not _tx \
+                    and not _segs
+            return _hex64(_head) and _head not in _tx \
+                and _head not in _seen_names \
+                and _head not in _pruned_tx \
+                and len(_tx) + _total <= _seq157
+        def _wit_domain157():
+            if not _seq_ok() or not _has(
+                    "append_witness",
+                    "append_witness_domain",
+                    "append_witness_domain_at_seq",
+                    "append_witness_migration_at_seq",
+                    "witness_migration_at_seq",
+                    "append_witness_checkpoint_entries",
+                    "append_witness_log_entries",
+                    "append_witness_checkpoint_exact",
+                    "append_witness_checkpoint_tail",
+                    "blocked"):
+                return None
+            _wit, _dom = _raw("append_witness"), _raw(
+                "append_witness_domain")
+            _ent = _raw("append_witness_checkpoint_entries")
+            _log = _raw("append_witness_log_entries")
+            _exact = _raw("append_witness_checkpoint_exact")
+            _tail = _raw("append_witness_checkpoint_tail")
+            if not _wit_ok() or type(_dom) is not str \
+                    or not _stamp_ok(_raw(
+                        "append_witness_domain_at_seq")) \
+                    or not _stamp_ok(_raw(
+                        "append_witness_migration_at_seq")) \
+                    or not _stamp_ok(_raw(
+                        "witness_migration_at_seq")) \
+                    or not _nat(_ent) \
+                    or not (_log is None or _nat(_log)) \
+                    or type(_exact) is not bool \
+                    or not _blocked_ok():
+                return False
+            if _wit in ("unconfigured_named_owed",
+                        "configured_genesis_unverified",
+                        "unconfigured_after_seen_named"):
+                if _dom != "unconfigured_named_owed":
+                    return False
+            elif not (_dom.startswith("disclosure_")
+                      or _dom.startswith("earned_")) \
+                    or not all(_c in
+                        "abcdefghijklmnopqrstuvwxyz"
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                        "0123456789_.-" for _c in _dom) \
+                    or _dom != _dom.lower() \
+                    or "_named_named" in _dom \
+                    or "_proof_proof" in _dom \
+                    or "disclosure_disclosure" in _dom \
+                    or "earned_earned" in _dom \
+                    or _rep_word(_dom) \
+                    or _phrase_rep(_dom) \
+                    or _phrase_gap(_dom) \
+                    or _tok_rep(_dom, "proof") \
+                    or _tok_rep(_dom, "named") \
+                    or _tok_rep(_dom, "owed") \
+                    or _tok_rep(_dom, "disclosure") \
+                    or _tok_rep(_dom, "earned") \
+                    or _tok_rep(_dom, "root") \
+                    or _tok_rep(_dom, "separated") \
+                    or _tok_rep(_dom, "unconfigured") \
+                    or _tok_rep(_dom, "after") \
+                    or _tok_rep(_dom, "seen") \
+                    or _tok_rep(_dom, "current") \
+                    or _tok_rep(_dom, "configured") \
+                    or _tok_rep(_dom, "mount") \
+                    or _tok_rep(_dom, "serial") \
+                    or _tok_rep(_dom, "source") \
+                    or _tok_rep(_dom, "device") \
+                    or _tok_rep(_dom, "volume") \
+                    or _tok_rep(_dom, "identity") \
+                    or _tok_rep(_dom, "inode") \
+                    or _tok_rep(_dom, "uuid") \
+                    or _tok_rep(_dom, "filesystem") \
+                    or _tok_rep(_dom, "partition") \
+                    or _tok_rep(_dom, "hostname") \
+                    or _tok_rep(_dom, "pathname") \
+                    or _tok_rep(_dom, "label") \
+                    or _tok_rep(_dom, "geometry") \
+                    or _tok_rep(_dom, "unreadable") \
+                    or _tok_rep(_dom, "junk") \
+                    or _tok_rep(_dom, "path") \
+                    or _tok_rep(_dom, "only") \
+                    or _tok_rep(_dom, "witness") \
+                    or _tok_rep(_dom, "receipt") \
+                    or _tok_rep(_dom, "append") \
+                    or _tok_rep(_dom, "ancestor") \
+                    or _tok_rep(_dom, "placement") \
+                    or _tok_rep(_dom, "attestation") \
+                    or _tok_rep(_dom, "auth") \
+                    or _tok_rep(_dom, "generation") \
+                    or _tok_rep(_dom, "state") \
+                    or _tok_rep(_dom, "seq") \
+                    or _tok_rep(_dom, "migration") \
+                    or _tok_rep(_dom, "checkpoint") \
+                    or _tok_rep(_dom, "anchor") \
+                    or _tok_rep(_dom, "tail") \
+                    or _tok_rep(_dom, "head") \
+                    or _tok_rep(_dom, "vault") \
+                    or _tok_rep(_dom, "ledger") \
+                    or _tok_rep(_dom, "journal") \
+                    or _tok_rep(_dom, "publish") \
+                    or _tok_rep(_dom, "terminal") \
+                    or _tok_rep(_dom, "archive") \
+                    or _tok_rep(_dom, "registry") \
+                    or _tok_rep(_dom, "catalog") \
+                    or _tok_rep(_dom, "index") \
+                    or _tok_rep(_dom, "repository") \
+                    or _tok_rep(_dom, "depot") \
+                    or _tok_rep(_dom, "storehouse") \
+                    or _tok_rep(_dom, "strongroom") \
+                    or _tok_rep(_dom, "depository") \
+                    or _tok_rep(_dom, "treasury") \
+                    or _tok_rep(_dom, "strongbox") \
+                    or _tok_rep(_dom, "lockbox") \
+                    or _tok_rep(_dom, "safekeeping") \
+                    or _tok_rep(_dom, "custodian") \
+                    or _tok_rep(_dom, "wardroom") \
+                    or _tok_rep(_dom, "coffer") \
+                    or _tok_rep(_dom, "stronghold") \
+                    or _tok_rep(_dom, "bullion") \
+                    or _tok_rep(_dom, "specie") \
+                    or _tok_rep(_dom, "mintmark") \
+                    or _tok_rep(_dom, "folio") \
+                    or _tok_rep(_dom, "codex") \
+                    or _tok_rep(_dom, "scroll") \
+                    or _tok_rep(_dom, "tablet") \
+                    or _tok_rep(_dom, "parchment") \
+                    or _tok_rep(_dom, "pentacontastylar") \
+                    or _tok_rep(_dom, "hexacontastylar") \
+                    or _tok_rep(_dom, "ethnos") \
+                    or _tok_rep(_dom, "paroikia") \
+                    or _tok_rep(_dom, "megaron") \
+                    or "__" in _dom or ".." in _dom \
+                    or ".-" in _dom or "-." in _dom \
+                    or "._" in _dom or "_." in _dom \
+                    or "--" in _dom \
+                    or not (_dom.endswith(
+                        "_named_not_proof")
+                        or _dom.endswith("_named")
+                        or _dom.endswith(
+                            "not_restore_domain_proof")):
+                return False
+            _tail_others157 = {
+                    _v for _v in (
+                        _raw("head"),
+                        _raw("repair_head"),
+                        _raw("repair_chain_digest"),
+                        _raw("repair_keys_hash"),
+                        _raw("repair_epoch_anchor"),
+                        _raw("status_generation"),
+                        _raw("append_receipt_chain"),
+                        _raw("append_receipt_head_hash"))
+                    if _hex64(_v)}
+            _tsegs157 = _raw("pruned_segments")
+            if type(_tsegs157) is list:
+                for _tseg157 in _tsegs157:
+                    if type(_tseg157) is not dict:
+                        continue
+                    for _tk157 in ("head", "commit"):
+                        if _hex64(_tseg157.get(_tk157)):
+                            _tail_others157.add(
+                                _tseg157[_tk157])
+                    for _tk157 in ("heads", "name_hashes"):
+                        _tv157 = _tseg157.get(_tk157)
+                        if type(_tv157) is list:
+                            _tail_others157.update(
+                                _v for _v in _tv157
+                                if _hex64(_v))
+                    _tent157 = _tseg157.get("entries")
+                    if type(_tent157) is list:
+                        for _te157 in _tent157:
+                            if type(_te157) is not dict:
+                                continue
+                            if _hex64(_te157.get(
+                                    "txid_sha256")):
+                                _tail_others157.add(
+                                    _te157["txid_sha256"])
+                            _tn157 = _te157.get(
+                                "name_hashes")
+                            if type(_tn157) is list:
+                                _tail_others157.update(
+                                    _v for _v in _tn157
+                                    if _hex64(_v))
+            _seen157 = _raw("seen_txids")
+            if type(_seen157) is list:
+                _tail_others157.update(
+                    _v for _v in _seen157
+                    if _hex64(_v))
+            _sn157 = _raw("seen_name_hashes")
+            if type(_sn157) is list:
+                for _en157 in _sn157:
+                    if type(_en157) is list:
+                        _tail_others157.update(
+                            _v for _v in _en157
+                            if _hex64(_v))
+            _tail_others157 |= _nested_hex157(
+                _raw("pruned_segments"))
+            _tail_others157 |= _nested_hex157(
+                _raw("seen_name_hashes"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "append_witness_checkpoint_entries"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "append_witness_log_entries"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "bloom_repair_receipts"))
+            _tail_others157 |= _nested_hex157(
+                _raw("alarms"))
+            _tail_others157 |= _nested_hex157(
+                _raw("append_witness"))
+            _tail_others157 |= _nested_hex157(
+                _raw("append_receipt"))
+            _tail_others157 |= _nested_hex157(
+                _raw("repair_chain"))
+            _tail_others157 |= _nested_hex157(
+                _raw("state_auth"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "status_generation_auth"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "append_witness_domain"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "append_receipt_domain"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "append_witness_domain_at_seq"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "append_witness_migration_at_seq"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "coordinated_snapshot_replay"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "post_final_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "anchor_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "tail_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "vault_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "ledger_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "treasury_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "depository_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "safekeeping_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "custodian_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "bullion_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "specie_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "scroll_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "tablet_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "ethnos_replay_window"))
+            _tail_others157 |= _nested_hex157(_raw(
+                "paroikia_replay_window"))
+            if _hex64(_tail) and \
+                    _tail in _tail_others157:
+                return False
+            if (_tail is not None) != (_ent >= 1) \
+                    or (_tail is not None
+                        and not _hex64(_tail)):
+                return False
+            if _log is not None and _log < _ent:
+                return False
+            if _exact != (_log is not None
+                          and _log == _ent and _ent >= 1):
+                if _exact or (_log is not None
+                              and _log == _ent
+                              and _ent >= 1):
+                    return False
+            if _wit in ("unconfigured_named_owed",
+                        "configured_genesis_unverified",
+                        "configured_migration_unverified"):
+                return _ent == 0 and _tail is None \
+                    and not _exact
+            if _wit == "unconfigured_after_seen_named":
+                return _ent >= 1 and _log is None
+            return _ent >= 1 and _hex64(_tail) \
+                and _log is not None and _log >= _ent
+        def _rec_domain157():
+            if not _seq_ok() or not _has(
+                    "append_receipt",
+                    "append_receipt_domain",
+                    "append_receipt_migration_window",
+                    "append_receipt_at_seq",
+                    "append_receipt_writes",
+                    "append_receipt_writes_anchored",
+                    "append_receipt_anchored_lag",
+                    "blocked"):
+                return None
+            _rec, _dom = _raw("append_receipt"), _raw(
+                "append_receipt_domain")
+            _win = _raw("append_receipt_migration_window")
+            _at, _writes = _raw("append_receipt_at_seq"), _raw(
+                "append_receipt_writes")
+            _anch = _raw("append_receipt_writes_anchored")
+            _lag = _raw("append_receipt_anchored_lag")
+            _pre = ("pre_anchor_migration_receipt_"
+                    "rollback_named_until_first_"
+                    "anchored_publish_not_closed")
+            _post = ("anchored_or_unconfigured_"
+                     "no_migration_window")
+            if not _rec_ok() or type(_dom) is not str \
+                    or type(_win) is not str \
+                    or _win not in (_pre, _post) \
+                    or not _nat(_anch) \
+                    or _anch > _seq157 + 1 \
+                    or not _blocked_ok():
+                return False
+            if _rec == "unconfigured_named_owed":
+                if _dom != "unconfigured_named_owed":
+                    return False
+            elif not (_dom.startswith("disclosure_")
+                      or _dom.startswith("earned_")) \
+                    or not all(_c in
+                        "abcdefghijklmnopqrstuvwxyz"
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                        "0123456789_.-" for _c in _dom) \
+                    or _dom != _dom.lower() \
+                    or "_named_named" in _dom \
+                    or "_proof_proof" in _dom \
+                    or "disclosure_disclosure" in _dom \
+                    or "earned_earned" in _dom \
+                    or _rep_word(_dom) \
+                    or _phrase_rep(_dom) \
+                    or _phrase_gap(_dom) \
+                    or _tok_rep(_dom, "proof") \
+                    or _tok_rep(_dom, "named") \
+                    or _tok_rep(_dom, "owed") \
+                    or _tok_rep(_dom, "disclosure") \
+                    or _tok_rep(_dom, "earned") \
+                    or _tok_rep(_dom, "root") \
+                    or _tok_rep(_dom, "separated") \
+                    or _tok_rep(_dom, "unconfigured") \
+                    or _tok_rep(_dom, "after") \
+                    or _tok_rep(_dom, "seen") \
+                    or _tok_rep(_dom, "current") \
+                    or _tok_rep(_dom, "configured") \
+                    or _tok_rep(_dom, "mount") \
+                    or _tok_rep(_dom, "serial") \
+                    or _tok_rep(_dom, "source") \
+                    or _tok_rep(_dom, "device") \
+                    or _tok_rep(_dom, "volume") \
+                    or _tok_rep(_dom, "identity") \
+                    or _tok_rep(_dom, "inode") \
+                    or _tok_rep(_dom, "uuid") \
+                    or _tok_rep(_dom, "filesystem") \
+                    or _tok_rep(_dom, "partition") \
+                    or _tok_rep(_dom, "hostname") \
+                    or _tok_rep(_dom, "pathname") \
+                    or _tok_rep(_dom, "label") \
+                    or _tok_rep(_dom, "geometry") \
+                    or _tok_rep(_dom, "unreadable") \
+                    or _tok_rep(_dom, "junk") \
+                    or _tok_rep(_dom, "path") \
+                    or _tok_rep(_dom, "only") \
+                    or _tok_rep(_dom, "witness") \
+                    or _tok_rep(_dom, "receipt") \
+                    or _tok_rep(_dom, "append") \
+                    or _tok_rep(_dom, "ancestor") \
+                    or _tok_rep(_dom, "placement") \
+                    or _tok_rep(_dom, "attestation") \
+                    or _tok_rep(_dom, "auth") \
+                    or _tok_rep(_dom, "generation") \
+                    or _tok_rep(_dom, "state") \
+                    or _tok_rep(_dom, "seq") \
+                    or _tok_rep(_dom, "migration") \
+                    or _tok_rep(_dom, "checkpoint") \
+                    or _tok_rep(_dom, "anchor") \
+                    or _tok_rep(_dom, "tail") \
+                    or _tok_rep(_dom, "head") \
+                    or _tok_rep(_dom, "vault") \
+                    or _tok_rep(_dom, "ledger") \
+                    or _tok_rep(_dom, "journal") \
+                    or _tok_rep(_dom, "publish") \
+                    or _tok_rep(_dom, "terminal") \
+                    or _tok_rep(_dom, "archive") \
+                    or _tok_rep(_dom, "registry") \
+                    or _tok_rep(_dom, "catalog") \
+                    or _tok_rep(_dom, "index") \
+                    or _tok_rep(_dom, "repository") \
+                    or _tok_rep(_dom, "depot") \
+                    or _tok_rep(_dom, "storehouse") \
+                    or _tok_rep(_dom, "strongroom") \
+                    or _tok_rep(_dom, "depository") \
+                    or _tok_rep(_dom, "treasury") \
+                    or _tok_rep(_dom, "strongbox") \
+                    or _tok_rep(_dom, "lockbox") \
+                    or _tok_rep(_dom, "safekeeping") \
+                    or _tok_rep(_dom, "custodian") \
+                    or _tok_rep(_dom, "wardroom") \
+                    or _tok_rep(_dom, "coffer") \
+                    or _tok_rep(_dom, "stronghold") \
+                    or _tok_rep(_dom, "bullion") \
+                    or _tok_rep(_dom, "specie") \
+                    or _tok_rep(_dom, "mintmark") \
+                    or _tok_rep(_dom, "folio") \
+                    or _tok_rep(_dom, "codex") \
+                    or _tok_rep(_dom, "scroll") \
+                    or _tok_rep(_dom, "tablet") \
+                    or _tok_rep(_dom, "parchment") \
+                    or _tok_rep(_dom, "pentacontastylar") \
+                    or _tok_rep(_dom, "hexacontastylar") \
+                    or _tok_rep(_dom, "ethnos") \
+                    or _tok_rep(_dom, "paroikia") \
+                    or _tok_rep(_dom, "megaron") \
+                    or "__" in _dom or ".." in _dom \
+                    or ".-" in _dom or "-." in _dom \
+                    or "._" in _dom or "_." in _dom \
+                    or "--" in _dom \
+                    or not (_dom.endswith(
+                        "_named_not_proof")
+                        or _dom.endswith("_named")
+                        or _dom.endswith(
+                            "not_restore_domain_proof")):
+                return False
+            _want_pre = _seq157 == 0 or (
+                _rec != "unconfigured_named_owed"
+                and _anch == 0)
+            if (_win == _pre) != _want_pre:
+                return False
+            if _rec in ("unconfigured_named_owed",
+                        "configured_migration_unverified"):
+                return _at is None and _writes is None \
+                    and _lag is None and (
+                        _anch == 0 or _rec ==
+                        "unconfigured_named_owed")
+            if not (_nat(_at)
+                    and 1 <= _at <= _seq157
+                    and _nat(_writes)
+                    and 1 <= _writes <= _seq157 + 1
+                    and _nat(_lag)
+                    and _anch <= _writes
+                    and _lag == _writes - _anch
+                    and _writes <= _seq157 - _at + 2):
+                return False
+            if _rec.startswith("configured_current"):
+                return _lag == 0 and _anch == _writes \
+                    and _writes >= _seq157 - _at + 1
+            return _rec == \
+                "configured_behind_heal_owed" \
+                and _lag in (0, 1)
+        def _alarms_place157():
+            if not _seq_ok() or not _has(
+                    "anchor_mode", "restore_scope",
+                    "restore_scope_bound",
+                    "restore_ancestor_placement",
+                    "ancestor_placement_attestation",
+                    "ancestor_placement_at_seq",
+                    "ancestor_placement_weakened_at_seq",
+                    "alarms", "blocked"):
+                return None
+            _mode, _scope = _raw("anchor_mode"), _raw(
+                "restore_scope")
+            _bound = _raw("restore_scope_bound")
+            _place = _raw("restore_ancestor_placement")
+            _attest = _raw("ancestor_placement_attestation")
+            _alarms = _raw("alarms")
+            if type(_mode) is not str or not _mode \
+                    or type(_scope) is not str \
+                    or type(_bound) is not str \
+                    or type(_place) is not str \
+                    or type(_attest) is not str \
+                    or type(_alarms) is not list \
+                    or not all(type(_a) is str
+                               for _a in _alarms) \
+                    or not _stamp_ok(_raw(
+                        "ancestor_placement_at_seq")) \
+                    or not _stamp_ok(_raw(
+                        "ancestor_placement_weakened_at_seq")) \
+                    or not _blocked_ok():
+                return False
+            if not all(_c in
+                    "abcdefghijklmnopqrstuvwxyz"
+                    "0123456789_+[]-:" for _c in _mode) \
+                    or _mode.startswith("+") \
+                    or _mode.endswith("+") \
+                    or _mode.startswith(":") \
+                    or _mode.endswith(":") \
+                    or "++" in _mode or "[]" in _mode \
+                    or "::" in _mode or "+:" in _mode \
+                    or ":+" in _mode or "[+" in _mode \
+                    or "+]" in _mode or "[[" in _mode \
+                    or "]]" in _mode or "[-" in _mode \
+                    or "-]" in _mode or "[:" in _mode \
+                    or ":]" in _mode \
+                    or _mode.count("[") \
+                    != _mode.count("]") \
+                    or not all(_c in
+                        "abcdefghijklmnopqrstuvwxyz_"
+                        for _c in _scope + _bound
+                        + _place + _attest):
+                return False
+            if ":" in _mode and (
+                    _mode.count(":") != 1
+                    or "+pre:" not in _mode
+                    or _mode.index(":")
+                    != _mode.index("+pre:") + 4):
+                return False
+            if _rep_word(_mode):
+                return False
+            if "][" in _mode:
+                return False
+            for _bi157, _bc157 in enumerate(_mode):
+                if _bc157 == "[" and (
+                        _bi157 == 0 or _mode[_bi157 - 1]
+                        not in "abcdefghijklmnopqrstuvwxyz"
+                        "0123456789_"):
+                    return False
+                if _bc157 == "]" and _bi157 + 1 \
+                        < len(_mode) and _mode[
+                        _bi157 + 1] in \
+                        "abcdefghijklmnopqrstuvwxyz" \
+                        "0123456789":
+                    return False
+            _msegs157 = _mode.split("+")
+            if len(set(_msegs157)) != len(_msegs157):
+                return False
+            _mstems157 = [_m157.split("[")[0]
+                          for _m157 in _msegs157]
+            if len(set(_mstems157)) != len(_mstems157):
+                return False
+            _cstems157 = [_m157.split(":")[-1]
+                          for _m157 in _mstems157]
+            if len(set(_cstems157)) != len(_cstems157):
+                return False
+            _bmode157 = _mode
+            for _ba157 in ("[hmac-sha256]",
+                    "[unauthenticated_no_key]",
+                    "[authenticated_unverified_override]",
+                    "[unauthenticated_downgrade_override]"):
+                _bmode157 = _bmode157.replace(_ba157, "")
+            if "[" in _bmode157 or "]" in _bmode157:
+                return False
+            _pat = _raw("ancestor_placement_at_seq")
+            _pweak = _raw(
+                "ancestor_placement_weakened_at_seq")
+            if _pat is not None and _pweak is not None \
+                    and _pweak < _pat:
+                return False
+            if not all(_a and all(_c in
+                    "abcdefghijklmnopqrstuvwxyz"
+                    "0123456789_" for _c in _a)
+                    for _a in _alarms):
+                return False
+            if _tok_rep(_place, "pentacontastylar") \
+                    or _tok_rep(_place, "hexacontastylar") \
+                    or _tok_rep(_place, "megaron") \
+                    or _tok_rep(_attest, "ethnos") \
+                    or _tok_rep(_attest, "paroikia") \
+                    or _tok_rep(_attest, "pentacontastylar") \
+                    or _tok_rep(_attest, "hexacontastylar") \
+                    or _tok_rep(_attest, "megaron") \
+                    or _tok_rep(_place, "folio") \
+                    or _tok_rep(_place, "codex") \
+                    or _tok_rep(_place, "parchment") \
+                    or _tok_rep(_attest, "scroll") \
+                    or _tok_rep(_attest, "tablet") \
+                    or _tok_rep(_attest, "folio") \
+                    or _tok_rep(_attest, "codex") \
+                    or _tok_rep(_attest, "parchment") \
+                    or _tok_rep(_place, "coffer") \
+                    or _tok_rep(_place, "stronghold") \
+                    or _tok_rep(_place, "mintmark") \
+                    or _tok_rep(_attest, "bullion") \
+                    or _tok_rep(_attest, "specie") \
+                    or _tok_rep(_attest, "coffer") \
+                    or _tok_rep(_attest, "stronghold") \
+                    or _tok_rep(_attest, "mintmark") \
+                    or _tok_rep(_place, "strongbox") \
+                    or _tok_rep(_place, "lockbox") \
+                    or _tok_rep(_place, "wardroom") \
+                    or _tok_rep(_attest, "custodian") \
+                    or _tok_rep(_attest, "safekeeping") \
+                    or _tok_rep(_attest, "strongbox") \
+                    or _tok_rep(_attest, "lockbox") \
+                    or _tok_rep(_attest, "wardroom") \
+                    or _tok_rep(_place, "depot") \
+                    or _tok_rep(_place, "storehouse") \
+                    or _tok_rep(_place, "strongroom") \
+                    or _tok_rep(_attest, "treasury") \
+                    or _tok_rep(_attest, "depository") \
+                    or _tok_rep(_attest, "depot") \
+                    or _tok_rep(_attest, "storehouse") \
+                    or _tok_rep(_attest, "strongroom") \
+                    or _tok_rep(_place, "archive") \
+                    or _tok_rep(_place, "registry") \
+                    or _tok_rep(_place, "catalog") \
+                    or _tok_rep(_attest, "index") \
+                    or _tok_rep(_attest, "repository") \
+                    or _tok_rep(_attest, "archive") \
+                    or _tok_rep(_attest, "registry") \
+                    or _tok_rep(_attest, "catalog") \
+                    or _tok_rep(_place, "custody") \
+                    or _tok_rep(_place, "vault") \
+                    or _tok_rep(_place, "ledger") \
+                    or _tok_rep(_attest, "journal") \
+                    or _tok_rep(_attest, "publish") \
+                    or _tok_rep(_attest, "terminal") \
+                    or _tok_rep(_attest, "custody") \
+                    or _tok_rep(_attest, "vault") \
+                    or _tok_rep(_place, "migration") \
+                    or _tok_rep(_place, "checkpoint") \
+                    or _tok_rep(_place, "anchor") \
+                    or _tok_rep(_attest, "generation") \
+                    or _tok_rep(_attest, "state") \
+                    or _tok_rep(_attest, "auth") \
+                    or _tok_rep(_attest, "seq") \
+                    or _tok_rep(_attest, "window") \
+                    or _tok_rep(_place, "witness") \
+                    or _tok_rep(_place, "receipt") \
+                    or _tok_rep(_place, "append") \
+                    or _tok_rep(_attest, "ancestor") \
+                    or _tok_rep(_attest, "restore") \
+                    or _tok_rep(_attest, "attested") \
+                    or _tok_rep(_attest, "placement") \
+                    or _tok_rep(_place, "ancestor") \
+                    or _tok_rep(_place, "restore") \
+                    or _tok_rep(_place, "attested") \
+                    or _tok_rep(_attest, "earned") \
+                    or _tok_rep(_attest, "separate") \
+                    or _tok_rep(_attest, "tree") \
+                    or _tok_rep(_attest, "weak") \
+                    or _tok_rep(_place, "disclosure") \
+                    or _tok_rep(_place, "only") \
+                    or _tok_rep(_attest, "not") \
+                    or _tok_rep(_attest, "missing") \
+                    or _tok_rep(_attest, "same") \
+                    or _tok_rep(_attest, "label") \
+                    or _tok_rep(_place, "unverified") \
+                    or _tok_rep(_place, "none") \
+                    or _tok_rep(_place, "tree") \
+                    or _tok_rep(_place, "same") \
+                    or _tok_rep(_attest, "unavailable") \
+                    or _tok_rep(_attest, "only") \
+                    or _tok_rep(_attest, "restore") \
+                    or _tok_rep(_attest, "domain") \
+                    or _tok_rep(_attest, "or") \
+                    or _tok_rep(_place, "earned") \
+                    or _tok_rep(_place, "separate") \
+                    or _tok_rep(_place, "mount") \
+                    or _tok_rep(_place, "domain") \
+                    or _tok_rep(_attest, "operator") \
+                    or _tok_rep(_attest, "attested") \
+                    or _tok_rep(_attest, "labels") \
+                    or _tok_rep(_attest, "proof") \
+                    or _tok_rep(_attest, "serial") \
+                    or _tok_rep(_place, "weak") \
+                    or _tok_rep(_place, "scope") \
+                    or _tok_rep(_attest, "none") \
+                    or _tok_rep(_attest, "disclosure") \
+                    or _tok_dup157(_scope) or _tok_dup157(_bound) \
+                    or _tok_dup157(_place) \
+                    or _tok_dup157(_attest):
+                return False
+            if _bound != _restore_scope_bound(_scope):
+                return False
+            _expected = _restore_scope(_mode)
+            if _scope != _expected and not (
+                    _expected in (
+                        "operator_configured_external",
+                        "operator_configured_external_"
+                        "post_migration",
+                        "witness_external",
+                        "witness_external_post_migration")
+                    and _scope ==
+                    "default_sibling_parent_"
+                    "restore_unprotected"):
+                return False
+            if _place not in (
+                    "unverified", "none_weak_scope",
+                    "disclosure_only_same_tree",
+                    "earned_separate_mount_domain"):
+                return False
+            _earned = _attest in (
+                "operator_attested_labels_not_"
+                "restore_domain_proof",
+                "serial_unavailable_attested_only_"
+                "not_restore_domain_proof")
+            if _attest != "none_or_disclosure_only" \
+                    and not _earned:
+                return False
+            if (_place == "earned_separate_mount_domain") \
+                    != _earned:
+                return False
+            if _seq157 == 0:
+                return _scope == \
+                    "unverified_genesis_or_migration" \
+                    and _place == "unverified" \
+                    and "genesis_unverified" in _alarms
+            if _scope in ("unverified_genesis_or_migration",
+                          "unknown_unverified"):
+                return False
+            _clean = _scope in (
+                "operator_configured_external",
+                "operator_configured_external_post_migration",
+                "witness_external",
+                "witness_external_post_migration")
+            if _clean:
+                if _place not in (
+                        "disclosure_only_same_tree",
+                        "earned_separate_mount_domain"):
+                    return False
+            elif _place != "none_weak_scope":
+                return False
+            if len(_alarms) != len(set(_alarms)):
+                return False
+            _mode_alarms = anchor_alarms(_mode)
+            if not set(_mode_alarms) <= set(_alarms):
+                return False
+            _extras = set(_alarms) - set(_mode_alarms)
+            return _extras <= {
+                "append_witness_unauthenticated",
+                "append_witness_migration_unverified",
+                "append_witness_unconfigured_after_seen",
+                "append_witness_behind_heal_owed",
+                "append_witness_blocked",
+                "append_witness_shared_writable_named",
+                "repair_epoch_blocked",
+                "pre7_pruned_keys_underivable",
+                "anchor_refused",
+                "genesis_unverified"}
+        def _repair_bloom157():
+            if not _seq_ok() or not _has(
+                    "repair_count", "repair_epoch",
+                    "repair_chain", "repair_head",
+                    "repair_epoch_anchor",
+                    "repair_chain_digest", "repair_keys_hash",
+                    "bloom_repair_receipts",
+                    "repair_capacity_remaining",
+                    "pruned_segments",
+                    "pruned_bloom_fp_estimate", "blocked"):
+                return None
+            _count, _epoch = _raw("repair_count"), _raw(
+                "repair_epoch")
+            _chain, _cap = _raw("repair_chain"), _raw(
+                "repair_capacity_remaining")
+            _recs = _raw("bloom_repair_receipts")
+            _keys, _segs = _raw("repair_keys_hash"), _raw(
+                "pruned_segments")
+            _empty = ("5ae1625b488b3935122d8dd627fe575b"
+                      "388a5aa360378fa4407aad08baaed1e2")
+            if not _nat(_count) or not _nat(_epoch) \
+                    or not _nat(_cap) or not _nat(_recs) \
+                    or type(_chain) is not str \
+                    or _chain not in (
+                        "genesis_or_epoch_base",
+                        "recomputed_current_epoch",
+                        "legacy_base_unverified_named") \
+                    or type(_segs) is not list \
+                    or _cap > _REPAIR_CAP or _recs > 64 \
+                    or _recs > _count \
+                    or _cap > _REPAIR_CAP - _recs \
+                    or not _bloom_ok(_segs) \
+                    or not _blocked_ok():
+                return False
+            _rhead, _anchor = _raw("repair_head"), _raw(
+                "repair_epoch_anchor")
+            _digest = _raw("repair_chain_digest")
+            if _seq157 == 0:
+                return _count == 0 and _epoch == 0 \
+                    and _recs == 0 and _cap == _REPAIR_CAP \
+                    and _chain == "genesis_or_epoch_base" \
+                    and _keys is None and _rhead is None \
+                    and _anchor is None and _digest is None \
+                    and not _segs
+            if not _hex64(_keys) or not _hex64(_rhead) \
+                    or not _hex64(_digest) \
+                    or (_epoch == 0) != (_anchor is None) \
+                    or (_anchor is not None
+                        and not _hex64(_anchor)):
+                return False
+            _repair_hashes = [_keys, _rhead, _digest]
+            if _anchor is not None:
+                _repair_hashes.append(_anchor)
+            if len(set(_repair_hashes)) != \
+                    len(_repair_hashes):
+                return False
+            _others157 = {_v for _v in (
+                _raw("status_generation"),
+                _raw("append_witness_checkpoint_tail"),
+                _raw("head"),
+                _raw("append_receipt_chain"),
+                _raw("append_receipt_head_hash"))
+                if _hex64(_v)}
+            for _k157 in ("seen_txids",):
+                _v157 = _raw(_k157)
+                if type(_v157) is list:
+                    _others157.update(
+                        _v for _v in _v157 if _hex64(_v))
+            _sn157 = _raw("seen_name_hashes")
+            if type(_sn157) is list:
+                for _en157 in _sn157:
+                    if type(_en157) is list:
+                        _others157.update(
+                            _v for _v in _en157
+                            if _hex64(_v))
+            for _seg157 in _segs:
+                if type(_seg157) is not dict:
+                    continue
+                for _k157 in ("head", "commit"):
+                    if _hex64(_seg157.get(_k157)):
+                        _others157.add(_seg157[_k157])
+                for _k157 in ("heads", "name_hashes"):
+                    _h157 = _seg157.get(_k157)
+                    if type(_h157) is list:
+                        _others157.update(
+                            _v for _v in _h157
+                            if _hex64(_v))
+                _ent157 = _seg157.get("entries")
+                if type(_ent157) is list:
+                    for _e157 in _ent157:
+                        if type(_e157) is not dict:
+                            continue
+                        if _hex64(_e157.get(
+                                "txid_sha256")):
+                            _others157.add(
+                                _e157["txid_sha256"])
+                        _en157 = _e157.get("name_hashes")
+                        if type(_en157) is list:
+                            _others157.update(
+                                _v for _v in _en157
+                                if _hex64(_v))
+            _others157 |= _nested_hex157(_segs)
+            _others157 |= _nested_hex157(_raw(
+                "append_witness_checkpoint_entries"))
+            _others157 |= _nested_hex157(_raw(
+                "append_witness_log_entries"))
+            _others157 |= _nested_hex157(
+                _raw("seen_name_hashes"))
+            _others157 |= _nested_hex157(_raw(
+                "bloom_repair_receipts"))
+            _others157 |= _nested_hex157(_raw("alarms"))
+            _others157 |= _nested_hex157(
+                _raw("seen_txids"))
+            _others157 |= _nested_hex157(
+                _raw("append_witness"))
+            _others157 |= _nested_hex157(
+                _raw("append_receipt"))
+            _others157 |= _nested_hex157(
+                _raw("state_auth"))
+            _others157 |= _nested_hex157(
+                _raw("repair_chain"))
+            _others157 |= _nested_hex157(_raw(
+                "status_generation_auth"))
+            _others157 |= _nested_hex157(_raw(
+                "append_witness_domain"))
+            _others157 |= _nested_hex157(_raw(
+                "append_receipt_domain"))
+            _others157 |= _nested_hex157(_raw(
+                "append_witness_domain_at_seq"))
+            _others157 |= _nested_hex157(_raw(
+                "append_receipt_migration_window"))
+            _others157 |= _nested_hex157(_raw(
+                "receipt_rollback_window"))
+            _others157 |= _nested_hex157(_raw(
+                "identical_copy_window"))
+            _others157 |= _nested_hex157(_raw(
+                "head_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "segment_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "journal_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "publish_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "audit_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "forensic_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "docket_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "register_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "ledgerbook_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "daybook_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "vellum_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "papyrus_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "elyaeothesium_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "schola_replay_window"))
+            if _tok_dup157(_chain) \
+                    or _tok_rep(_chain, "vault") \
+                    or _tok_rep(_chain, "ledger") \
+                    or _tok_rep(_chain, "journal") \
+                    or _tok_rep(_chain, "publish") \
+                    or _tok_rep(_chain, "terminal") \
+                    or _tok_rep(_chain, "archive") \
+                    or _tok_rep(_chain, "registry") \
+                    or _tok_rep(_chain, "catalog") \
+                    or _tok_rep(_chain, "index") \
+                    or _tok_rep(_chain, "repository") \
+                    or _tok_rep(_chain, "depot") \
+                    or _tok_rep(_chain, "storehouse") \
+                    or _tok_rep(_chain, "strongroom") \
+                    or _tok_rep(_chain, "depository") \
+                    or _tok_rep(_chain, "treasury") \
+                    or _tok_rep(_chain, "strongbox") \
+                    or _tok_rep(_chain, "lockbox") \
+                    or _tok_rep(_chain, "safekeeping") \
+                    or _tok_rep(_chain, "custodian") \
+                    or _tok_rep(_chain, "wardroom") \
+                    or _tok_rep(_chain, "coffer") \
+                    or _tok_rep(_chain, "stronghold") \
+                    or _tok_rep(_chain, "bullion") \
+                    or _tok_rep(_chain, "specie") \
+                    or _tok_rep(_chain, "mintmark") \
+                    or _tok_rep(_chain, "folio") \
+                    or _tok_rep(_chain, "codex") \
+                    or _tok_rep(_chain, "scroll") \
+                    or _tok_rep(_chain, "tablet") \
+                    or _tok_rep(_chain, "parchment") \
+                    or _tok_rep(_chain, "pentacontastylar") \
+                    or _tok_rep(_chain, "hexacontastylar") \
+                    or _tok_rep(_chain, "ethnos") \
+                    or _tok_rep(_chain, "paroikia") \
+                    or _tok_rep(_chain, "megaron") \
+                    or _tok_rep(_chain, "migration") \
+                    or _tok_rep(_chain, "checkpoint") \
+                    or _tok_rep(_chain, "tail") \
+                    or _tok_rep(_chain, "head") \
+                    or _tok_rep(_chain, "append") \
+                    or _tok_rep(_chain, "generation") \
+                    or _tok_rep(_chain, "state") \
+                    or _tok_rep(_chain, "auth") \
+                    or _tok_rep(_chain, "domain") \
+                    or _tok_rep(_chain, "placement") \
+                    or _tok_rep(_chain, "window") \
+                    or _tok_rep(_chain, "seq") \
+                    or _tok_rep(_chain, "anchor") \
+                    or _tok_rep(_chain, "receipt") \
+                    or _tok_rep(_chain, "witness") \
+                    or _tok_rep(_chain, "legacy") \
+                    or _tok_rep(_chain, "unverified") \
+                    or _tok_rep(_chain, "named") \
+                    or _tok_rep(_chain, "operator") \
+                    or _tok_rep(_chain, "already") \
+                    or _tok_rep(_chain, "or") \
+                    or _tok_rep(_chain, "unavailable") \
+                    or _tok_rep(_chain, "stale") \
+                    or _tok_rep(_chain, "fork") \
+                    or _tok_rep(_chain, "rollback") \
+                    or _tok_rep(_chain, "genesis") \
+                    or _tok_rep(_chain, "epoch") \
+                    or _tok_rep(_chain, "base") \
+                    or _tok_rep(_chain, "recomputed") \
+                    or _tok_rep(_chain, "current"):
+                return False
+            if set(_repair_hashes) & _others157:
+                return False
+            for _seg157 in _segs:
+                if type(_seg157) is not dict:
+                    continue
+                _bl157 = _seg157.get("txid_bloom")
+                if _bl157 is None:
+                    continue
+                if type(_bl157) is not str \
+                        or len(_bl157) != _BLOOM_BITS // 4 \
+                        or not all(_c in
+                            "0123456789abcdef"
+                            for _c in _bl157):
+                    return False
+                _bits157 = bin(int(_bl157, 16)).count("1")
+                _cnt157 = _seg157.get("count")
+                if not _nat(_cnt157) or _cnt157 < 1 \
+                        or _bits157 < 1 \
+                        or _bits157 > _BLOOM_K * _cnt157:
+                    return False
+                _bent157 = _seg157.get("entries")
+                if type(_bent157) is list and \
+                        len(_bent157) != _cnt157:
+                    return False
+                _bheads157 = _seg157.get("heads")
+                if type(_bheads157) is list and \
+                        len(_bheads157) != _cnt157:
+                    return False
+                if _cnt157 == 1 \
+                        and "heads" in _seg157 \
+                        and _bheads157 is None \
+                        and _hex64(_seg157.get("head")):
+                    return False
+                _bsn157 = _seg157.get("name_hashes")
+                if _bent157 is None \
+                        and _bsn157 is None \
+                        and _cnt157 <= 4096:
+                    return False
+                if _bent157 is None \
+                        and type(_bsn157) is list \
+                        and _bsn157 and all(
+                        _hex64(_v) for _v in _bsn157) \
+                        and _cnt157 <= 4096:
+                    return False
+                if type(_bheads157) is list \
+                        and _bheads157 and all(
+                        _hex64(_v) for _v in _bheads157) \
+                        and (len(set(_bheads157))
+                        != len(_bheads157) or (
+                        _hex64(_seg157.get("head"))
+                        and _bheads157[-1]
+                        != _seg157["head"])):
+                    return False
+            if _cap < _REPAIR_CAP - max(_count, _recs) - 64:
+                return False
+            if _recs == 0 and _chain == \
+                    "genesis_or_epoch_base" \
+                    and _keys != _empty:
+                return False
+            if _chain == "recomputed_current_epoch" \
+                    and (_count < 1 or _cap >= _REPAIR_CAP):
+                return False
+            if _count == 0:
+                return _recs == 0 and _cap == _REPAIR_CAP \
+                    and _chain == "genesis_or_epoch_base" \
+                    and _keys == _empty
+            return True
+        def _windows157():
+            if not _seq_ok() or not _has(
+                    "append_witness",
+                    "coordinated_snapshot_replay",
+                    "identical_copy_window",
+                    "post_final_window",
+                    "receipt_rollback_window",
+"status_generation",
+                    "status_generation_auth",
+                    "status_generation_window",
+                    "state_auth", "blocked"):
+                return None
+            _wit = _raw("append_witness")
+            _ga, _gw = _raw("status_generation_auth"), _raw(
+                "status_generation_window")
+            _auth = _raw("state_auth")
+            if not _wit_ok() or type(_ga) is not str \
+                    or type(_gw) is not str \
+                    or not _hex64(_raw("status_generation")) \
+                    or _raw("status_generation") in {
+                        _v for _v in (
+                            _raw("head"),
+                            _raw("append_witness_"
+                                 "checkpoint_tail"),
+                            _raw("repair_head"),
+                            _raw("repair_chain_digest"),
+                            _raw("repair_keys_hash"))
+                        if _hex64(_v)} \
+                    or not _blocked_ok():
+                return False
+            _want = (
+                "append_witness_configured_current_"
+                "keyed_snapshot_replay_refused"
+                if _wit == "configured_current_keyed"
+                else "append_witness_configured_"
+                "unauthenticated_named_not_proof"
+                if _wit == "configured_current_"
+                "unauthenticated_named"
+                else "named_not_closed_external_"
+                "append_only_witness_owed")
+            if _raw("coordinated_snapshot_replay") != _want \
+                    or _raw("identical_copy_window") != (
+                        "same_inode_same_tick_"
+                        "identical_content_named_not_closed") \
+                    or _raw("post_final_window") != (
+                        "swap_after_final_recheck_named_"
+                        "caller_window_not_closed") \
+                    or _raw("receipt_rollback_window") != (
+                        "anchored_writes_head_in_state_"
+                        "anchor_coordinated_restore_incl_"
+                        "receipt_and_pre_anchor_migration_"
+                        "rollback_named_not_closed"):
+                return False
+            _hmac = _ga == "hmac-sha256" and _gw == (
+                "hmac_key_holder_authenticity_"
+                "unkeyed_recompute_forgery_named")
+            _unkeyed = _ga == (
+                "unkeyed_consistency_named_not_authenticity") \
+                and _gw == (
+                    "field_binding_consistency_"
+                    "recompute_forgery_named_not_authenticity")
+            if not (_hmac or _unkeyed):
+                return False
+            _gen157 = _raw("status_generation")
+            _others157 = {_v for _v in (
+                _raw("append_receipt_chain"),
+                _raw("append_receipt_head_hash"),
+                _raw("repair_epoch_anchor"))
+                if _hex64(_v)}
+            _sn157 = _raw("seen_name_hashes")
+            if type(_sn157) is list:
+                for _en157 in _sn157:
+                    if type(_en157) is list:
+                        _others157.update(
+                            _v for _v in _en157
+                            if _hex64(_v))
+            _tx157 = _raw("seen_txids")
+            if type(_tx157) is list:
+                _others157.update(
+                    _v for _v in _tx157 if _hex64(_v))
+            _segs157 = _raw("pruned_segments")
+            if type(_segs157) is list:
+                for _seg157 in _segs157:
+                    if type(_seg157) is not dict:
+                        continue
+                    for _k157 in ("head", "commit"):
+                        if _hex64(_seg157.get(_k157)):
+                            _others157.add(_seg157[_k157])
+                    for _k157 in ("heads", "name_hashes"):
+                        _h157 = _seg157.get(_k157)
+                        if type(_h157) is list:
+                            _others157.update(
+                                _v for _v in _h157
+                                if _hex64(_v))
+                    _ent157 = _seg157.get("entries")
+                    if type(_ent157) is list:
+                        for _e157 in _ent157:
+                            if type(_e157) is not dict:
+                                continue
+                            if _hex64(_e157.get(
+                                    "txid_sha256")):
+                                _others157.add(
+                                    _e157["txid_sha256"])
+                            _en157 = _e157.get(
+                                "name_hashes")
+                            if type(_en157) is list:
+                                _others157.update(
+                                    _v for _v in _en157
+                                    if _hex64(_v))
+            _others157 |= _nested_hex157(
+                _raw("pruned_segments"))
+            _others157 |= _nested_hex157(
+                _raw("seen_name_hashes"))
+            _others157 |= _nested_hex157(_raw(
+                "append_witness_checkpoint_entries"))
+            _others157 |= _nested_hex157(_raw(
+                "append_witness_log_entries"))
+            _others157 |= _nested_hex157(_raw(
+                "bloom_repair_receipts"))
+            _others157 |= _nested_hex157(_raw("alarms"))
+            _others157 |= _nested_hex157(
+                _raw("append_witness"))
+            _others157 |= _nested_hex157(
+                _raw("append_receipt"))
+            _others157 |= _nested_hex157(
+                _raw("repair_chain"))
+            _others157 |= _nested_hex157(
+                _raw("state_auth"))
+            _others157 |= _nested_hex157(_raw(
+                "status_generation_auth"))
+            _others157 |= _nested_hex157(_raw(
+                "append_witness_domain"))
+            _others157 |= _nested_hex157(_raw(
+                "append_receipt_domain"))
+            _others157 |= _nested_hex157(_raw(
+                "append_witness_domain_at_seq"))
+            _others157 |= _nested_hex157(_raw(
+                "status_generation_window"))
+            _others157 |= _nested_hex157(_raw(
+                "coordinated_snapshot_replay"))
+            _others157 |= _nested_hex157(_raw(
+                "receipt_rollback_window"))
+            _others157 |= _nested_hex157(_raw(
+                "repair_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "generation_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "witness_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "receipt_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "evidence_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "provenance_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "chronicle_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "annals_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "cartulary_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "formulary_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "stele_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "obelisk_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "alveus_replay_window"))
+            _others157 |= _nested_hex157(_raw(
+                "laconium_replay_window"))
+            if _gen157 in _others157:
+                return False
+            _gsegs157 = _raw("pruned_segments")
+            if type(_gsegs157) is list:
+                for _gseg157 in _gsegs157:
+                    if type(_gseg157) is dict \
+                            and _gseg157.get(
+                                "heads") is None \
+                            and _gseg157.get(
+                                "name_hashes") is None \
+                            and type(_gseg157.get(
+                                "count")) is int \
+                            and 1 <= _gseg157["count"] \
+                            <= 4096 \
+                            and _hex64(
+                                _gseg157.get("head")):
+                        return False
+            if _seq157 == 0:
+                return _auth is None
+            if type(_auth) is not str or not _auth \
+                    or _auth.startswith(("+", "-", "_")) \
+                    or _auth.endswith(("+", "-", "_")) \
+                    or "++" in _auth or "--" in _auth \
+                    or "+-" in _auth or "-+" in _auth \
+                    or "_+" in _auth or "+_" in _auth \
+                    or _rep_word(_auth) \
+                    or _phrase_rep(_auth) \
+                    or _phrase_gap(_auth) \
+                    or _word_gap(_auth) \
+                    or _tok_rep(_auth, "hmac") \
+                    or _tok_rep(_auth, "sha256") \
+                    or _tok_rep(_auth, "unauthenticated") \
+                    or _tok_rep(_auth, "authenticated") \
+                    or _tok_rep(_auth, "key") \
+                    or _tok_rep(_auth, "no") \
+                    or _tok_rep(_auth, "legacy") \
+                    or _tok_rep(_auth, "fields") \
+                    or _tok_rep(_auth, "state") \
+                    or _tok_rep(_auth, "transplant") \
+                    or _tok_rep(_auth, "unverified") \
+                    or _tok_rep(_auth, "downgrade") \
+                    or _tok_rep(_auth, "holder") \
+                    or _tok_rep(_auth, "claimed") \
+                    or _tok_rep(_auth, "generation") \
+                    or _tok_rep(_auth, "record") \
+                    or _tok_rep(_auth, "dir") \
+                    or _tok_rep(_auth, "mismatch") \
+                    or _tok_rep(_auth, "unbound") \
+                    or _tok_rep(_auth, "authenticity") \
+                    or _tok_rep(_auth, "consistency") \
+                    or _tok_rep(_auth, "binding") \
+                    or _tok_rep(_auth, "recompute") \
+                    or _tok_rep(_auth, "forgery") \
+                    or _tok_rep(_auth, "named") \
+                    or _tok_rep(_auth, "not") \
+                    or _tok_rep(_auth, "adopted") \
+                    or _tok_rep(_auth, "migration") \
+                    or _tok_rep(_auth, "window") \
+                    or _tok_rep(_auth, "seq") \
+                    or _tok_rep(_auth, "anchor") \
+                    or _tok_rep(_auth, "receipt") \
+                    or _tok_rep(_auth, "witness") \
+                    or _tok_rep(_auth, "proof") \
+                    or _tok_rep(_auth, "closed") \
+                    or _tok_rep(_auth, "external") \
+                    or _tok_rep(_auth, "snapshot") \
+                    or _tok_rep(_auth, "replay") \
+                    or _tok_rep(_auth, "earned") \
+                    or _tok_rep(_auth, "current") \
+                    or _tok_rep(_auth, "configured") \
+                    or _tok_rep(_auth, "blocked") \
+                    or _tok_rep(_auth, "domain") \
+                    or _tok_rep(_auth, "witness") \
+                    or _tok_rep(_auth, "receipt") \
+                    or _tok_rep(_auth, "append") \
+                    or _tok_rep(_auth, "ancestor") \
+                    or _tok_rep(_auth, "placement") \
+                    or _tok_rep(_auth, "tail") \
+                    or _tok_rep(_auth, "head") \
+                    or _tok_rep(_auth, "checkpoint") \
+                    or _tok_rep(_auth, "segment") \
+                    or _tok_rep(_auth, "repair") \
+                    or _tok_rep(_auth, "vault") \
+                    or _tok_rep(_auth, "ledger") \
+                    or _tok_rep(_auth, "journal") \
+                    or _tok_rep(_auth, "publish") \
+                    or _tok_rep(_auth, "terminal") \
+                    or _tok_rep(_auth, "archive") \
+                    or _tok_rep(_auth, "registry") \
+                    or _tok_rep(_auth, "catalog") \
+                    or _tok_rep(_auth, "index") \
+                    or _tok_rep(_auth, "repository") \
+                    or _tok_rep(_auth, "depot") \
+                    or _tok_rep(_auth, "storehouse") \
+                    or _tok_rep(_auth, "strongroom") \
+                    or _tok_rep(_auth, "depository") \
+                    or _tok_rep(_auth, "treasury") \
+                    or _tok_rep(_auth, "strongbox") \
+                    or _tok_rep(_auth, "lockbox") \
+                    or _tok_rep(_auth, "safekeeping") \
+                    or _tok_rep(_auth, "custodian") \
+                    or _tok_rep(_auth, "wardroom") \
+                    or _tok_rep(_auth, "coffer") \
+                    or _tok_rep(_auth, "stronghold") \
+                    or _tok_rep(_auth, "bullion") \
+                    or _tok_rep(_auth, "specie") \
+                    or _tok_rep(_auth, "mintmark") \
+                    or _tok_rep(_auth, "folio") \
+                    or _tok_rep(_auth, "codex") \
+                    or _tok_rep(_auth, "scroll") \
+                    or _tok_rep(_auth, "tablet") \
+                    or _tok_rep(_auth, "parchment") \
+                    or _tok_rep(_auth, "pentacontastylar") \
+                    or _tok_rep(_auth, "hexacontastylar") \
+                    or _tok_rep(_auth, "ethnos") \
+                    or _tok_rep(_auth, "paroikia") \
+                    or _tok_rep(_auth, "megaron") \
+                    or "__" in _auth or not all(
+                    _c in "abcdefghijklmnopqrstuvwxyz"
+                    "0123456789_+-" for _c in _auth):
+                return False
+            _base = _auth.split("+state-transplant")[0]
+            if _auth != _base and _auth != _base + \
+                    "+state-transplant-override":
+                return False
+            if _base in ("hmac-sha256",
+                         "hmac-sha256+legacy_fields_"
+                         "unauthenticated"):
+                return _hmac
+            if _base in ("unauthenticated_no_key",
+                         "unauthenticated_downgrade_override"):
+                return _unkeyed
+            return _base == \
+                "authenticated_unverified_override"
+        def _legacy_bloom157():
+            if not _seq_ok() or not _has(
+                    "legacy_loc",
+                    "legacy_prefix_bound_entries",
+                    "pre7_rotation_due",
+                    "pre7_pruned_tombstone_keys",
+                    "pruned_segments",
+                    "pruned_bloom_fp_estimate",
+                    "append_witness",
+                    "append_witness_checkpoint_entries",
+                    "append_witness_domain", "anchor_mode",
+                    "alarms", "repair_epoch", "blocked"):
+                return None
+            _loc, _bound = _raw("legacy_loc"), _raw(
+                "legacy_prefix_bound_entries")
+            _due, _keys = _raw("pre7_rotation_due"), _raw(
+                "pre7_pruned_tombstone_keys")
+            _segs, _wit = _raw("pruned_segments"), _raw(
+                "append_witness")
+            _ent = _raw("append_witness_checkpoint_entries")
+            if type(_loc) is not str or not _nat(_bound) \
+                    or type(_due) is not bool \
+                    or type(_keys) is not str \
+                    or type(_segs) is not list \
+                    or not _wit_ok() or not _nat(_ent) \
+                    or not _bloom_ok(_segs) \
+                    or not _blocked_ok():
+                return False
+            if _bound > _seq157:
+                return False
+            if _bound > 0 and _ent < 1:
+                return False
+            _al157 = _raw("alarms")
+            if type(_al157) is not list or not all(
+                    type(_a) is str and len(_a) >= 4
+                    and _a[0] in
+                    "abcdefghijklmnopqrstuvwxyz"
+                    and _a[-1] in
+                    "abcdefghijklmnopqrstuvwxyz"
+                    and not _a.startswith("_")
+                    and not _a.endswith("_")
+                    and "__" not in _a
+                    and not _rep_word(_a)
+                    and not _phrase_rep(_a)
+                    and not _phrase_gap(_a)
+                    and not _word_gap(_a)
+                    and not _tok_rep(_a, "append")
+                    and not _tok_rep(_a, "witness")
+                    and not _tok_rep(_a, "owed")
+                    and not _tok_rep(_a, "unverified")
+                    and not _tok_rep(_a, "blocked")
+                    and not _tok_rep(_a, "receipt")
+                    and not _tok_rep(_a, "checkpoint")
+                    and not _tok_rep(_a, "chain")
+                    and not _tok_rep(_a, "head")
+                    and not _tok_rep(_a, "tail")
+                    and not _tok_rep(_a, "anchor")
+                    and not _tok_rep(_a, "behind")
+                    and not _tok_rep(_a, "heal")
+                    and not _tok_rep(_a, "migration")
+                    and not _tok_rep(_a, "unauthenticated")
+                    and not _tok_rep(_a, "configured")
+                    and not _tok_rep(_a, "genesis")
+                    and not _tok_rep(_a, "current")
+                    and not _tok_rep(_a, "refused")
+                    and not _tok_rep(_a, "pruned")
+                    and not _tok_rep(_a, "only")
+                    and not _tok_rep(_a, "default")
+                    and not _tok_rep(_a, "scope")
+                    and not _tok_rep(_a, "bound")
+                    and not _tok_rep(_a, "restore")
+                    and not _tok_rep(_a, "earned")
+                    and not _tok_rep(_a, "domain")
+                    and not _tok_rep(_a, "placement")
+                    and not _tok_rep(_a, "attestation")
+                    and not _tok_rep(_a, "legacy")
+                    and not _tok_rep(_a, "generation")
+                    and not _tok_rep(_a, "state")
+                    and not _tok_rep(_a, "auth")
+                    and not _tok_rep(_a, "window")
+                    and not _tok_rep(_a, "seq")
+                    and not _tok_rep(_a, "snapshot")
+                    and not _tok_rep(_a, "replay")
+                    and not _tok_rep(_a, "rollback")
+                    and not _tok_rep(_a, "fork")
+                    and not _tok_rep(_a, "transplant")
+                    and not _tok_rep(_a, "custody")
+                    and not _tok_rep(_a, "embargo")
+                    and not _tok_rep(_a, "quarantine")
+                    and not _tok_rep(_a, "sequester")
+                    and not _tok_rep(_a, "impound")
+                    and not _tok_rep(_a, "escrow")
+                    and not _tok_rep(_a, "lien")
+                    and not _tok_rep(_a, "pledge")
+                    and not _tok_rep(_a, "surety")
+                    and not _tok_rep(_a, "bailment")
+                    and not _tok_rep(_a, "forfeiture")
+                    and not _tok_rep(_a, "garnishment")
+                    and not _tok_rep(_a, "distraint")
+                    and not _tok_rep(_a, "receivership")
+                    and not _tok_rep(_a, "moratorium")
+                    and not _tok_rep(_a, "attachment")
+                    and not _tok_rep(_a, "injunction")
+                    and not _tok_rep(_a, "restraint")
+                    and not _tok_rep(_a, "impoundment")
+                    and not _tok_rep(_a, "garnishee")
+                    and not _tok_rep(_a, "sequestration")
+                    and not _tok_rep(_a, "conservatorship")
+                    and not _tok_rep(_a, "interpleader")
+                    and not _tok_rep(_a, "replevin")
+                    and not _tok_rep(_a, "distrainment")
+                    and not _tok_rep(_a, "custodianship")
+                    and not _tok_rep(_a, "trusteeship")
+                    and not _tok_rep(_a, "guardianship")
+                    and not _tok_rep(_a, "executorship")
+                    and not _tok_rep(_a, "probate")
+                    and not _tok_rep(_a, "hummockwardship")
+                    and not _tok_rep(_a, "cattailwardship")
+                    and not _tok_rep(_a, "osmundawardship")
+                    and not _tok_rep(_a, "furzewardship")
+                    and not _tok_rep(_a, "pollardwardship")
+                    and all(
+                        _c in "abcdefghijklmnopqrstuvwxyz"
+                        "0123456789_" for _c in _a)
+                    for _a in _al157) \
+                    or len(_al157) != len(set(_al157)):
+                return False
+            if (_loc == "loc_unproven_named_bound_prefix_only") \
+                    != (_bound > 0):
+                return False
+            if _loc not in (
+                    "no_legacy_prefix",
+                    "loc_unproven_named_bound_prefix_only"):
+                return False
+            if _bound > 0:
+                if _wit in ("unconfigured_named_owed",
+                            "configured_genesis_unverified"):
+                    return False
+                _dom = _raw("append_witness_domain")
+                if type(_dom) is not str or _dom in (
+                        "unconfigured_named_owed",
+                        "unconfigured_after_seen_named"):
+                    return False
+                if _wit != "unconfigured_after_seen_named" \
+                        and not _bound < _ent:
+                    return False
+            if _due != (_keys == "underivable_named") \
+                    or _keys not in (
+                        "none_or_searchable",
+                        "underivable_named"):
+                return False
+            if _due:
+                _mode, _alarms = _raw("anchor_mode"), _raw(
+                    "alarms")
+                if not _segs or _raw("repair_epoch") != 0 \
+                        or type(_mode) is not str \
+                        or "pre7_pruned_keys_underivable" \
+                        not in _mode \
+                        or type(_alarms) is not list \
+                        or "pre7_pruned_keys_underivable" \
+                        not in _alarms:
+                    return False
+            if _due and _seq157 < 1:
+                return False
+            _lseen157 = set()
+            _ltx157 = _raw("seen_txids")
+            if type(_ltx157) is list:
+                _lseen157.update(
+                    _v for _v in _ltx157 if _hex64(_v))
+            if _hex64(_raw("head")):
+                _lseen157.add(_raw("head"))
+            _lseen157.update(
+                _v for _v in (
+                    _raw("repair_head"),
+                    _raw("repair_chain_digest"),
+                    _raw("repair_keys_hash"),
+                    _raw("repair_epoch_anchor"),
+                    _raw("append_receipt_chain"),
+                    _raw("append_receipt_head_hash"),
+                    _raw("append_witness_checkpoint_tail"),
+                    _raw("status_generation"))
+                if _hex64(_v))
+            _lseen157 |= _nested_hex157(_raw(
+                "append_witness_checkpoint_entries"))
+            _lseen157 |= _nested_hex157(_raw(
+                "append_witness_log_entries"))
+            _lseen157 |= _nested_hex157(_raw(
+                "bloom_repair_receipts"))
+            _lseen157 |= _nested_hex157(_raw("alarms"))
+            _lseen157 |= _nested_hex157(
+                _raw("seen_txids"))
+            _lseen157 |= _nested_hex157(
+                _raw("append_witness"))
+            _lseen157 |= _nested_hex157(
+                _raw("append_receipt"))
+            _lseen157 |= _nested_hex157(
+                _raw("repair_chain"))
+            _lseen157 |= _nested_hex157(
+                _raw("state_auth"))
+            _lseen157 |= _nested_hex157(_raw(
+                "status_generation_auth"))
+            _lseen157 |= _nested_hex157(_raw(
+                "append_witness_domain"))
+            _lseen157 |= _nested_hex157(_raw(
+                "append_receipt_domain"))
+            _lseen157 |= _nested_hex157(_raw(
+                "ancestor_placement_at_seq"))
+            _lseen157 |= _nested_hex157(_raw(
+                "ancestor_placement_weakened_at_seq"))
+            _lseen157 |= _nested_hex157(_raw(
+                "post_final_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "identical_copy_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "legacy_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "bloom_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "placement_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "attestation_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "forensic_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "provenance_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "register_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "annals_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "daybook_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "formulary_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "papyrus_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "obelisk_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "schola_replay_window"))
+            _lseen157 |= _nested_hex157(_raw(
+                "laconium_replay_window"))
+            if _tok_dup157(_loc) or _tok_dup157(_keys):
+                return False
+            if _nested_hex157(_segs) & _lseen157:
+                return False
+            _lcommits157 = [
+                _seg["commit"] for _seg in _segs
+                if type(_seg) is dict
+                and _hex64(_seg.get("commit"))]
+            if len(set(_lcommits157)) != len(_lcommits157):
+                return False
+            _prev = 0
+            for _seg in _segs:
+                if type(_seg) is not dict \
+                        or not _nat(_seg.get("count")) \
+                        or not _nat(_seg.get("upto_seq")) \
+                        or _seg["count"] < 1 \
+                        or _seg["upto_seq"] <= _prev \
+                        or _seg["upto_seq"] > _seq157 \
+                        or _seg["upto_seq"] - _prev \
+                        != _seg["count"]:
+                    return False
+                _lent157 = _seg.get("entries")
+                if type(_lent157) is list and \
+                        len(_lent157) != _seg["count"]:
+                    return False
+                _lheads157 = _seg.get("heads")
+                if type(_lheads157) is list and \
+                        len(_lheads157) != _seg["count"]:
+                    return False
+                if _seg["count"] == 1 \
+                        and "heads" in _seg \
+                        and _lheads157 is None \
+                        and _hex64(_seg.get("head")):
+                    return False
+                if type(_lheads157) is list \
+                        and _lheads157 and all(
+                        _hex64(_v) for _v in _lheads157) \
+                        and (len(set(_lheads157))
+                        != len(_lheads157) or (
+                        _hex64(_seg.get("head"))
+                        and _lheads157[-1]
+                        != _seg["head"])):
+                    return False
+                _lsn157 = _seg.get("name_hashes")
+                if _seg.get("head") is None \
+                        and _lsn157 is None \
+                        and _seg["count"] <= 4096:
+                    return False
+                if _seg.get("head") is None \
+                        and type(_lsn157) is list \
+                        and _lsn157 and all(
+                        _hex64(_v) for _v in _lsn157) \
+                        and _seg["count"] <= 4096:
+                    return False
+                _prev = _seg["upto_seq"]
+                _bl157 = _seg.get("txid_bloom")
+                if _bl157 is not None:
+                    if type(_bl157) is not str \
+                            or len(_bl157) \
+                            != _BLOOM_BITS // 4 \
+                            or not all(_c in
+                                "0123456789abcdef"
+                                for _c in _bl157):
+                        return False
+                    _bits157 = bin(
+                        int(_bl157, 16)).count("1")
+                    if _bits157 < 1 or _bits157 > \
+                            _BLOOM_K * _seg["count"]:
+                        return False
+            return True
+        for _tk157, _st157 in zip((
+                "receipt_chain_disjoint_hummockwardship_replay_window_nested_alarm_cattailwardship_token_repeat_"
+                "conjunction_coherence_trust",
+                "segment_nested_disjoint_pentacontastylar_replay_window_union_entry_none_"
+                "conjunction_coherence_trust",
+                "witness_domain_pentacontastylar_hexacontastylar_repeat_tail_ethnos_replay_nested_disjoint_"
+                "conjunction_coherence_trust",
+                "receipt_domain_pentacontastylar_hexacontastylar_repeat_counter_current_window_"
+                "conjunction_coherence_trust",
+                "placement_pentacontastylar_hexacontastylar_attest_ethnos_token_repeat_auth_stamp_"
+                "conjunction_coherence_trust",
+                "repair_elyaeothesium_replay_nested_disjoint_chain_pentacontastylar_token_repeat_count_"
+                "conjunction_coherence_trust",
+                "generation_auth_pentacontastylar_hexacontastylar_token_repeat_alveus_replay_nested_disjoint_"
+                "conjunction_coherence_trust",
+                "legacy_alarm_segment_nested_disjoint_schola_replay_window_loc_token_dup_"
+                "conjunction_coherence_trust"), (
+                _behind157(), _seen_seq157(),
+                _wit_domain157(), _rec_domain157(),
+                _alarms_place157(), _repair_bloom157(),
+                _windows157(), _legacy_bloom157())):
+            _coh157(_tk157, _st157)
 
     _finalize90()
     _finalize91()
@@ -172844,6 +175341,7 @@ def anchor_record_seq_check(pre, post, status,
     _finalize154()
     _finalize155()
     _finalize156()
+    _finalize157()
     if _pref is not None:
         return alarms, _pref, info
     if type(keyed) is not bool or \
