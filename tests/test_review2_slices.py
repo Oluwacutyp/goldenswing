@@ -75,9 +75,11 @@ class Readiness(unittest.TestCase):
         r = ready_mod.readiness()
         self.assertEqual(r["verdict"], "BLOCKED")
         self.assertFalse(r["live_allowed"])
-        self.assertEqual(len(r["missing"]), 3)
+        self.assertEqual(len(r["missing"]), 4)
 
-    def test_all_present_ready(self):
+    def test_forged_present_never_live(self):
+        # bundle1: junk dir + {} blocks + substring PASS forged READY
+        # live_allowed=true before; readiness promotes nothing now.
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d)
             (p / "bundle").mkdir()
@@ -86,7 +88,8 @@ class Readiness(unittest.TestCase):
             (p / "causal.txt").write_text("causal PASS")
             r = ready_mod.readiness(str(p / "bundle"), str(p / "blocks.json"),
                                     str(p / "causal.txt"))
-            self.assertTrue(r["live_allowed"], r)
+            self.assertEqual(r["verdict"], "BLOCKED", r)
+            self.assertFalse(r["live_allowed"], r)
 
 
 if __name__ == "__main__":
