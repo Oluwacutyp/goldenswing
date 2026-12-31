@@ -261,3 +261,5 @@ functions in 1863 files — pinned against the tree by`tests/test_stale_numbers.
 rot) runs against a fake terminal in the build environment.
 
 Team system gate adopted (review2): tools/team_system_gate.py + team_lanes.json freeze treadmill successors (witness164+ etc.) unless closes_gap names a live/product gap; plan items 1-7 owned; scripts/forecast_readiness.py BLOCKED verdict until fit MT5 bundle + fresh blocks + causal PASS (live_allowed=false until then); CI .github/workflows/team-system-gate.yml. Landed is not live.
+
+Team system gate v3 (review3, Merlin challenge): treadmill <=0.34, real progress >=0.34 across >=2 buckets, evidence audit over diffs catches renamed lexicon slices, finite guard lists must shrink via shape engine or name closes_gap, plan 1-7 named owners verified. Canary motion.py finite registry/exact-keep lists deleted by shape rules (-576KB). Landed is not live.
