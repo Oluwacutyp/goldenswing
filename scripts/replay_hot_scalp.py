@@ -542,12 +542,59 @@ def _duplicate_flag(argv, flags):
     return None
 
 
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _argv_guard(parser, argv, repeat=()):
+    """Hostile argv named generically, never echoed:
+    --help-plus-junk exit 0, unknown/positional echo and
+    non-list/non-str crash in duplicate-only parse_args
+    (hostile19)."""
+    if argv is None:
+        tokens = list(sys.argv[1:])
+    elif type(argv) in (str, bytes):
+        parser.error("argv must be a token list")
+    else:
+        try:
+            tokens = list(argv)
+        except TypeError:
+            parser.error("argv must be a token list")
+    seen = set()
+    for tok in tokens:
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok == "--":
+            break
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen and name not in repeat:
+                parser.error("duplicate flag")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error("unknown flag")
+            if "h" in seen:
+                parser.error("duplicate flag")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is not None and type(argv) not in (list, tuple):
+        print('argv is not a list — refusing', file=sys.stderr)
+        return 2
     if _duplicate_flag(argv, ('--symbol', '--m1', '--m5', '--m15', '--h1', '--ticks', '--store', '--out', '--workdir', '--live-path', '--tick-start', '--tick-end', '--max-ticks')):
         print('duplicate flag — refusing',
               file=sys.stderr)
         return 2
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = _Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--symbol", default="XAUUSD")
     parser.add_argument("--m1", type=Path, required=True)
     parser.add_argument("--m5", type=Path, required=True)
@@ -573,7 +620,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tick-end", type=str,
                         help="only ticks before this UTC timestamp")
     parser.add_argument("--max-ticks", type=_ascii_int)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_argv_guard(parser, argv))
     if type(args.symbol) is not str or not args.symbol.strip() \
             or not args.symbol.isascii() \
             or not all(c.isalnum() or c in "._-" for c in args.symbol):

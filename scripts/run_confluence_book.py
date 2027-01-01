@@ -205,18 +205,65 @@ def _duplicate_flag(argv, flags):
     return None
 
 
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _argv_guard(parser, argv, repeat=()):
+    """Hostile argv named generically, never echoed:
+    --help-plus-junk exit 0, unknown/positional echo and
+    non-list/non-str crash in duplicate-only parse_args
+    (hostile19)."""
+    if argv is None:
+        tokens = list(sys.argv[1:])
+    elif type(argv) in (str, bytes):
+        parser.error("argv must be a token list")
+    else:
+        try:
+            tokens = list(argv)
+        except TypeError:
+            parser.error("argv must be a token list")
+    seen = set()
+    for tok in tokens:
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok == "--":
+            break
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen and name not in repeat:
+                parser.error("duplicate flag")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error("unknown flag")
+            if "h" in seen:
+                parser.error("duplicate flag")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is not None and type(argv) not in (list, tuple):
+        print('argv is not a list — refusing', file=sys.stderr)
+        return 2
     if _duplicate_flag(argv, ('--journal', '--force')):
         print('duplicate flag — refusing',
               file=sys.stderr)
         return 2
-    ap = argparse.ArgumentParser(description="Phase-9 confluence book", allow_abbrev=False)
+    ap = _Parser(description="Phase-9 confluence book", allow_abbrev=False)
     ap.add_argument("--journal", type=str,
                     default=str(REPO_ROOT / "data" / "confluence_journal.jsonl"))
     ap.add_argument("--force", action="store_true",
                     help="replace an existing non-empty journal / a "
                          "journal outside the repo data dir")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(_argv_guard(ap, argv))
     print(_reg_basis.basis_line("run_confluence_book.py"))
     print(_reg_basis.basis_line("run_confluence_book.py", basis="shadow_books"))
     if not args.journal.strip():
