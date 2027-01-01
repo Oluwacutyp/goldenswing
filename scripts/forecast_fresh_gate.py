@@ -983,6 +983,14 @@ def _parse_args(parser, argv):
     stderr verbatim)."""
     # CLI path too (round10): argv=None let argparse echo
     # a secret-shaped flag to stderr verbatim.
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        # --help swallowed junk exit 0 (hostile4, mirrors
+        # fresh ingest/remeasure): help is a sole door.
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
     import contextlib
     import io
     try:
@@ -1039,7 +1047,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         frames = load_frames()
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError,
+            RecursionError, MemoryError):
         print("cannot load export frames", file=sys.stderr)
         return 2
     X = build_mtf_frame(frames)  # open-stamped stack convention

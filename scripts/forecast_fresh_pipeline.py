@@ -1032,6 +1032,14 @@ def _parse_args(parser, argv):
     stderr verbatim)."""
     # CLI path too (round10): argv=None let argparse echo
     # a secret-shaped flag to stderr verbatim.
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        # --help swallowed junk exit 0 (hostile4, mirrors
+        # fresh ingest/remeasure): help is a sole door.
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
     import contextlib
     import io
     try:
@@ -1283,7 +1291,8 @@ def main(argv: list[str] | None = None) -> int:
         result = evaluate_frames(
             frames, now=pd.Timestamp.now(tz="UTC"),
             provenance=provenance)
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError,
+            RecursionError, MemoryError) as exc:
         # Named like ingest/remeasure: a bare refusal left the
         # operator unable to tell which file/timeframe failed.
         print(f"cannot evaluate export: {str(exc)[:300]}",
