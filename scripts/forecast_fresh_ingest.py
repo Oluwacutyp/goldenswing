@@ -85,14 +85,30 @@ def _parse_args(parser, argv):
     --help still prints to stdout, exit codes preserved."""
     import contextlib
     import io
-    try:
-        with contextlib.redirect_stderr(io.StringIO()):
-            return parser.parse_args(argv)
-    except SystemExit as exc:
-        if exc.code:
+    # Exact argv snapshot: bytes/str/non-str argv crashed
+    # or char-split in argparse; --help swallowed junk.
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
             print("invalid arguments (see --help)",
                   file=sys.stderr)
-        raise SystemExit(int(exc.code or 0)) from None
+            return None
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(toks)
+    except SystemExit as exc:
+        if not exc.code:
+            raise
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None
 
 
 def _inside(path, directory) -> bool:
@@ -118,6 +134,8 @@ def main(argv=None) -> int:
              "account/symbol/point); bound under "
              "GS_TERMINAL_IDENTITY_KEY, never committed")
     args = _parse_args(parser, argv)
+    if args is None:
+        return 2
     root = Path(__file__).resolve().parent.parent
     if args.identity is not None and args.export is None:
         # Binding an identity to the committed repo data
@@ -178,7 +196,8 @@ def main(argv=None) -> int:
         if args.out is not None:
             _write_out(args.out, text, inputs)
             print(f"wrote {args.out}")
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError,
+            RecursionError, MemoryError) as exc:
         print(f"cannot ingest: {exc}", file=sys.stderr)
         return 2
     _env = (manifest.get("export_identity") or {}).get(
