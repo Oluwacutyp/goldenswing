@@ -273,6 +273,16 @@ def measure(spec, frames, trigger=None):
 
 
 def main(argv) -> int:
+    # Hostile argv snapshot: non-str tokens crashed startswith/
+    # set below; refuse generically, echo nothing.
+    try:
+        argv = list(argv)
+    except TypeError:
+        argv = []
+    if not all(isinstance(a, str) for a in argv):
+        print("usage: remeasure_m1bos.py <export_dir> "
+              "[--trigger=KIND] [name ...]", file=sys.stderr)
+        return 2
     if list(argv[1:]) in (["-h"], ["--help"]):
         print("usage: remeasure_m1bos.py <export_dir> "
               "[--trigger=KIND] [name ...]")
@@ -288,7 +298,7 @@ def main(argv) -> int:
         trigger = rest[0].split("=", 1)[1]
         if not trigger or not all(
                 c.isalnum() or c == "_" for c in trigger):
-            print(f"junk --trigger={trigger!r}", file=sys.stderr)
+            print("junk --trigger value", file=sys.stderr)
             return 2
         rest = rest[1:]
     if len(rest) != len(set(rest)):
@@ -302,10 +312,15 @@ def main(argv) -> int:
     unknown = want - eligible
     if unknown:
         # Unknown names used to print nothing and exit 0.
-        print(f"not m1_bos earners: {sorted(unknown)}",
-              file=sys.stderr)
+        print("not m1_bos earners: each name must be an "
+              "eligible playbook", file=sys.stderr)
         return 2
-    frames = load_frames(argv[1])
+    try:
+        frames = load_frames(argv[1])
+    except (OSError, ValueError, KeyError, RecursionError,
+            MemoryError):
+        print("cannot load export frames", file=sys.stderr)
+        return 2
     measured = 0
     for spec in PLAYBOOK_REGISTRY:
         if spec.name not in eligible:

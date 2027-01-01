@@ -110,6 +110,16 @@ def measure(frames, label, overrides):
 
 
 def main(argv) -> int:
+    # Hostile argv snapshot: non-str tokens crashed startswith/
+    # set below; refuse generically, echo nothing.
+    try:
+        argv = list(argv)
+    except TypeError:
+        argv = []
+    if not all(isinstance(a, str) for a in argv):
+        print("usage: remeasure_fresh_level.py <export_dir> "
+              "[variant ...]", file=sys.stderr)
+        return 2
     if list(argv) in (["-h"], ["--help"]):
         print("usage: remeasure_fresh_level.py <export_dir> "
               "[variant ...]")
@@ -129,10 +139,17 @@ def main(argv) -> int:
     if unknown:
         # Unknown names used to print nothing and exit 0 in
         # sibling scripts; refuse by name instead.
-        print(f"unknown variants: {sorted(unknown)}",
-              file=sys.stderr)
+        print("unknown variants: each must be a known "
+              "variant name", file=sys.stderr)
         return 2
-    frames = load_frames(argv[0])
+    try:
+        frames = load_frames(argv[0])
+    except (OSError, ValueError, KeyError, RecursionError,
+            MemoryError):
+        # Missing/corrupt export crashed with no verdict;
+        # name it generically (path never echoed).
+        print("cannot load export frames", file=sys.stderr)
+        return 2
     measured = 0
     for label, overrides in VARIANTS:
         if want and label not in want:
