@@ -62,3 +62,72 @@ def test_unwritable_manifest_named_refusal():
         ["--shard", "0", "--shards", "1", "--root", str(ROOT),
          "--manifest", "/proc/nope/x.json"])
     assert rc == 2
+
+
+def test_vacuous_or_destructive_pytest_args_refused():
+    bad = [
+        "--setup-only", "--setup-plan", "--setup-show",
+        "--fixtures", "--fixtures-per-test", "--markers",
+        "--trace-config", "--version", "-V", "--help", "-h",
+        "--cache-show", "--cache-clear", "-c", "--config-file",
+        "-cevil.ini", "-qh", "--stepwise", "--sw",
+        "--stepwise-skip", "--sw-skip", "--basetemp=/tmp/x",
+        "--log-file=/tmp/x", "--junitxml=/tmp/x",
+        "--result-log=/tmp/x", "--pdb", "--trace",
+        "--looponfail", "-f",
+    ]
+    for arg in bad:
+        try:
+            MODULE.validate_pytest_args([arg])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(arg)
+    for arg in ("-q", "--tb=short", "--durations=5", "-rA"):
+        assert MODULE.validate_pytest_args([arg]) == [arg]
+    rc, out, err = _run(
+        ["--shard", "0", "--shards", "1", "--root", str(ROOT),
+         "--pytest-arg=--setup-only"])
+    assert rc == 2
+
+
+def test_manifest_junit_never_overwrite_tests_or_each_other(tmp_path=None):
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "tests").mkdir()
+        test_file = root / "tests" / "test_a.py"
+        test_file.write_text("def test_a():\n    assert False\n")
+        base = ["--root", str(root), "--shards", "1", "--shard", "0"]
+        # Direct, symlink and hardlink aliases of a discovered
+        # test file: refused, bytes unchanged.
+        link = root / "link.json"
+        link.symlink_to(test_file)
+        hard = root / "hard.json"
+        try:
+            hard.hardlink_to(test_file)
+        except (AttributeError, OSError):
+            hard = None
+        for target in (test_file, link, hard):
+            if target is None:
+                continue
+            rc, out, err = _run(base + ["--manifest", str(target)])
+            assert rc == 2, target
+            assert "assert False" in test_file.read_text()
+        # A fresh tests/**/test_*.py manifest would pollute the
+        # next discovery; refused and never created.
+        fresh = root / "tests" / "test_new.py"
+        rc, out, err = _run(base + ["--manifest", str(fresh)])
+        assert rc == 2 and not fresh.exists()
+        # JUnit aliasing the manifest or a test file destroys
+        # evidence; refused before anything is written.
+        man = root / "man.json"
+        rc, out, err = _run(
+            base + ["--manifest", str(man), "--junit", str(man)])
+        assert rc == 2 and not man.exists()
+        rc, out, err = _run(base + ["--junit", str(test_file)])
+        assert rc == 2
+        assert "assert False" in test_file.read_text()
+        # Benign manifest outside tests/ still works.
+        rc, out, err = _run(base + ["--manifest", str(man)])
+        assert rc == 0 and man.exists()

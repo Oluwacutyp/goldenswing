@@ -27,8 +27,23 @@ _SHRINKING_LONG = {
     "--collect-only", "--co", "--deselect", "--ignore",
     "--ignore-glob", "--last-failed", "--lf", "--exitfirst",
     "--maxfail", "--override-ini", "--rootdir", "--confcutdir",
+    # Informational / setup-only doors exit 0 without running
+    # a single test: a vacuous green shard.
+    "--setup-only", "--setup-plan", "--setup-show",
+    "--fixtures", "--fixtures-per-test", "--markers",
+    "--trace-config", "--version", "--help",
+    "--cache-show", "--cache-clear",
+    # A foreign config can smuggle shrinking addopts back in.
+    "--config-file",
+    # Stepwise stops the population at the first failure.
+    "--stepwise", "--sw", "--stepwise-skip", "--sw-skip",
+    # Output doors that overwrite or delete paths on disk
+    # (--basetemp removes its directory if it exists).
+    "--basetemp", "--log-file", "--junitxml", "--result-log",
+    # Interactive / rerun-forever doors never finish a shard.
+    "--pdb", "--pdbcls", "--trace", "--looponfail",
 }
-_SHRINKING_SHORT = set("kmxop")
+_SHRINKING_SHORT = set("kmxopchVf")
 
 
 def validate_build_sha(value: object) -> tuple[str | None, str]:
@@ -134,6 +149,37 @@ def build_manifest(root: Path, shards: int, shard: int,
     }
 
 
+def _aliases(left: Path, right: Path) -> bool:
+    """True when two paths name one file (symlink/hardlink)."""
+    try:
+        if left.resolve() == right.resolve():
+            return True
+    except OSError:
+        pass
+    try:
+        return left.exists() and right.exists() \
+            and os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+def _hits_test_tree(target: Path, root: Path,
+                    test_files: list[str]) -> bool:
+    """Manifest/JUnit must never overwrite a test file, nor
+    create a fresh tests/**/test_*.py that pollutes the next
+    discovery with JSON/XML bytes."""
+    for rel in test_files:
+        if _aliases(target, root / rel):
+            return True
+    try:
+        rel = target.resolve().relative_to(root)
+    except (OSError, ValueError):
+        return False
+    return len(rel.parts) >= 2 and rel.parts[0] == "tests" \
+        and rel.name.startswith("test_") \
+        and rel.name.endswith(".py")
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         # Named codes only; argv values are never echoed.
@@ -181,12 +227,22 @@ def main(argv: list[str] | None = None) -> int:
                         help="extra pytest argument (repeatable)")
     args = parser.parse_args(tokens)
 
+    root = args.root.resolve()
     try:
         validate_pytest_args(args.pytest_arg)
         manifest = build_manifest(
-            args.root.resolve(), args.shards, args.shard,
+            root, args.shards, args.shard,
             build_sha=args.build_sha,
             expected_build_sha=args.expected_build_sha)
+        test_files = discover_test_files(root)
+        if args.manifest is not None and _hits_test_tree(
+                args.manifest, root, test_files):
+            raise ValueError("bad_input:manifest")
+        if args.junit is not None and (
+                _hits_test_tree(args.junit, root, test_files)
+                or (args.manifest is not None
+                    and _aliases(args.junit, args.manifest))):
+            raise ValueError("bad_input:junit")
     except ValueError as exc:
         # Named refusal only; garbage values are never echoed.
         parser.error(str(exc))
