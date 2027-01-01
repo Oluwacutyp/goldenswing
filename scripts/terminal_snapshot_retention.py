@@ -409,18 +409,50 @@ def _add_common(parser):
                         help="output JSON path (default stdout)")
 
 
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _tokens(argv):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        return None
+    repeatable = {'bundle','legal-hold','rebind-proof'}
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            flag = tok[2:].split("=", 1)[0]
+            if flag in seen and flag not in repeatable:
+                return None
+            seen.add(flag)
+    return tokens
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="mode", required=True)
-    plan_parser = subparsers.add_parser(
-        "plan", help="classify bundles; deletes nothing")
+    tokens = _tokens(argv)
+    if tokens is None:
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    parser = _Parser(description=__doc__, allow_abbrev=False)
+    subparsers = parser.add_subparsers(dest="mode", required=True, parser_class=_Parser)
+    plan_parser = subparsers.add_parser("plan", allow_abbrev=False, help="classify bundles; deletes nothing")
     _add_common(plan_parser)
-    verify_parser = subparsers.add_parser(
-        "verify", help="recompute a plan and compare exact")
+    verify_parser = subparsers.add_parser("verify", allow_abbrev=False, help="recompute a plan and compare exact")
     _add_common(verify_parser)
     verify_parser.add_argument("--plan", required=True,
                                help="retention plan JSON")
-    args = parser.parse_args(argv)
+    if tokens in (["-h"], ["--help"]) or (
+            len(tokens) == 2 and not tokens[0].startswith("-")
+            and tokens[1] in ("-h", "--help")):
+        parser.parse_args(tokens)
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    args = parser.parse_args(tokens)
     try:
         _refuse_out_over_input(
             args,

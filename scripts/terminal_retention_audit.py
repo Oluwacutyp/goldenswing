@@ -440,18 +440,50 @@ def _add_common(parser):
                         help="output JSON path (default stdout)")
 
 
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _tokens(argv):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        return None
+    repeatable = {'before-bundle','current-bundle','legal-hold','rebind-proof'}
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            flag = tok[2:].split("=", 1)[0]
+            if flag in seen and flag not in repeatable:
+                return None
+            seen.add(flag)
+    return tokens
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="mode", required=True)
-    audit_parser = subparsers.add_parser(
-        "audit", help="audit observed prune vs plan; read-only")
+    tokens = _tokens(argv)
+    if tokens is None:
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    parser = _Parser(description=__doc__, allow_abbrev=False)
+    subparsers = parser.add_subparsers(dest="mode", required=True, parser_class=_Parser)
+    audit_parser = subparsers.add_parser("audit", allow_abbrev=False, help="audit observed prune vs plan; read-only")
     _add_common(audit_parser)
-    verify_parser = subparsers.add_parser(
-        "verify", help="recompute an audit receipt, compare exact")
+    verify_parser = subparsers.add_parser("verify", allow_abbrev=False, help="recompute an audit receipt, compare exact")
     _add_common(verify_parser)
     verify_parser.add_argument("--receipt", required=True,
                                help="retention audit receipt JSON")
-    args = parser.parse_args(argv)
+    if tokens in (["-h"], ["--help"]) or (
+            len(tokens) == 2 and not tokens[0].startswith("-")
+            and tokens[1] in ("-h", "--help")):
+        parser.parse_args(tokens)
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    args = parser.parse_args(tokens)
     excluded = {Path(p).resolve() for p in (
         args.plan, args.before_index, args.current_index,
         args.before_index_anchor,

@@ -493,8 +493,34 @@ def _rebuild_refusal(args, old_index, built):
     return None
 
 
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _tokens(argv):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        return None
+    repeatable = {'bundle','rebind-proof'}
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            flag = tok[2:].split("=", 1)[0]
+            if flag in seen and flag not in repeatable:
+                return None
+            seen.add(flag)
+    return tokens
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    tokens = _tokens(argv)
+    if tokens is None:
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    parser = _Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--archive-dir", default=None,
                         help="directory of combined bundle JSON")
     parser.add_argument("--bundle", action="append", default=[],
@@ -590,7 +616,15 @@ def main(argv=None) -> int:
     parser.add_argument("--out", default=None,
                         help="output JSON path; must not exist "
                         "or resolve to an input (default stdout)")
-    args = parser.parse_args(argv)
+    if tokens in (["-h"], ["--help"]) or (
+            len(tokens) == 2 and not tokens[0].startswith("-")
+            and tokens[1] in ("-h", "--help")):
+        parser.parse_args(tokens)
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    args = parser.parse_args(tokens)
     if args.build_index and args.index:
         print("usage: --build-index cannot combine with --index",
               file=sys.stderr)
