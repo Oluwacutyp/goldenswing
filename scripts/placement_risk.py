@@ -16,12 +16,36 @@ from goldenswing.execution.placement_risk import (  # noqa: E402
     build_manifest, verify_manifest)
 
 
+def _strict_loads(text):
+    """JSON refusing duplicate keys / non-finite constants.
+
+    Duplicate keys read last-wins: a snapshot stating
+    environment demo then live (or a gate verdict fail
+    then pass) was silently the second value, and NaN /
+    Infinity limits parsed as numbers.  Ambiguous or
+    non-finite input is malformed, named generically.
+    """
+    def _no_dupes(pairs):
+        doc = {}
+        for key, value in pairs:
+            if key in doc:
+                raise ValueError("duplicate JSON key")
+            doc[key] = value
+        return doc
+
+    def _no_constant(_name):
+        raise ValueError("non-finite JSON constant")
+
+    return json.loads(text, object_pairs_hook=_no_dupes,
+                      parse_constant=_no_constant)
+
+
 def _load(path):
     """(data, error_finding); unreadable/malformed JSON never crashes."""
     if not path:
         return {}, None
     try:
-        return json.loads(Path(path).read_text()), None
+        return _strict_loads(Path(path).read_text()), None
     except (OSError, ValueError, RecursionError):
         return None, "input_unreadable_or_malformed_json"
 

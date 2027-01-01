@@ -54,6 +54,30 @@ _MAX_EXISTING_BYTES = 16 * 1024 * 1024
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
+def _strict_loads(text):
+    """JSON refusing duplicate keys / non-finite constants.
+
+    Duplicate keys read last-wins: a snapshot stating
+    environment demo then live (or a gate verdict fail
+    then pass) was silently the second value, and NaN /
+    Infinity limits parsed as numbers.  Ambiguous or
+    non-finite input is malformed, named generically.
+    """
+    def _no_dupes(pairs):
+        doc = {}
+        for key, value in pairs:
+            if key in doc:
+                raise ValueError("duplicate JSON key")
+            doc[key] = value
+        return doc
+
+    def _no_constant(_name):
+        raise ValueError("non-finite JSON constant")
+
+    return json.loads(text, object_pairs_hook=_no_dupes,
+                      parse_constant=_no_constant)
+
+
 def _is_prior_report(path: Path) -> bool:
     """True only for an existing verify report (safe to replace)."""
     try:
@@ -77,7 +101,7 @@ def _is_prior_report(path: Path) -> bool:
     finally:
         os.close(fd)
     try:
-        payload = json.loads(b"".join(chunks).decode("utf-8"))
+        payload = _strict_loads(b"".join(chunks).decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
         return False
     return isinstance(payload, dict) \
