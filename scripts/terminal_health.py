@@ -136,10 +136,26 @@ def _read_json(path):
     def no_constants(name):
         raise InputRefused(f"nonfinite_json_constant:{path}:{name}")
 
+    def bounded_float(text):
+        # 1e999 mints inf without spelling Infinity.
+        value = float(text)
+        if value - value != 0:
+            raise InputRefused(
+                f"nonfinite_json_number:{path}")
+        return value
+
+    def bounded_int(text):
+        if len(text.lstrip("-")) > 30:
+            raise InputRefused(
+                f"integer_too_large:{path}")
+        return int(text)
+
     try:
         return json.loads(raw.decode("utf-8"),
                           object_pairs_hook=no_duplicates,
-                          parse_constant=no_constants)
+                          parse_constant=no_constants,
+                          parse_float=bounded_float,
+                          parse_int=bounded_int)
     except InputRefused:
         raise
     except (UnicodeDecodeError, json.JSONDecodeError,

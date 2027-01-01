@@ -634,6 +634,18 @@ def load_context_maps(path, anchor_info=None,
             raise ValueError(
                 f"non-finite JSON constant {name}")
 
+        def _bounded_float(token):
+            # 1e999 mints inf without spelling Infinity.
+            value = float(token)
+            if value - value != 0:
+                raise ValueError("non-finite JSON number")
+            return value
+
+        def _bounded_int(token):
+            if len(token.lstrip("-")) > 30:
+                raise ValueError("JSON integer too large")
+            return int(token)
+
         try:
             _map_bytes = _journal.reader_read(
                 _held, path.name)
@@ -646,7 +658,9 @@ def load_context_maps(path, anchor_info=None,
             doc = json.loads(
                 _map_bytes.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
-                parse_constant=_no_constant)
+                parse_constant=_no_constant,
+                parse_float=_bounded_float,
+                parse_int=_bounded_int)
         except RecursionError as exc:
             raise ValueError(
                 "context map nested too deep") from exc
@@ -701,7 +715,9 @@ def load_context_maps(path, anchor_info=None,
             _trace = json.loads(
                 _trace_bytes.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
-                parse_constant=_no_constant)
+                parse_constant=_no_constant,
+                parse_float=_bounded_float,
+                parse_int=_bounded_int)
         except (ValueError, UnicodeDecodeError,
                 RecursionError) as exc:
             raise ValueError(

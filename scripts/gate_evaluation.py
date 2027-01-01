@@ -907,6 +907,18 @@ def validate_gate_basis_sidecar(out: Path,
         def _no_constant(name):
             raise ValueError(f"non-finite JSON constant {name}")
 
+        def _bounded_float(token):
+            # 1e999 mints inf without spelling Infinity.
+            value = float(token)
+            if value - value != 0:
+                raise ValueError("non-finite JSON number")
+            return value
+
+        def _bounded_int(token):
+            if len(token.lstrip("-")) > 30:
+                raise ValueError("JSON integer too large")
+            return int(token)
+
         try:
             verdict_bytes = _journal.reader_read(
                 _held, out.name)
@@ -921,11 +933,15 @@ def validate_gate_basis_sidecar(out: Path,
             verdict = json.loads(
                 verdict_bytes.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
-                parse_constant=_no_constant)
+                parse_constant=_no_constant,
+                parse_float=_bounded_float,
+                parse_int=_bounded_int)
             doc = json.loads(
                 sidecar_bytes.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
-                parse_constant=_no_constant)
+                parse_constant=_no_constant,
+                parse_float=_bounded_float,
+                parse_int=_bounded_int)
         except (ValueError, UnicodeDecodeError,
                 RecursionError) as exc:
             raise ValueError(

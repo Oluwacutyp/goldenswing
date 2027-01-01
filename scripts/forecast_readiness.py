@@ -49,10 +49,23 @@ def _strict_json_file(path):
             doc[k] = v
         return doc
     def _no_const(name): raise ValueError(f"non-finite {name}")
+    def _bounded_float(token):
+        # 1e999 mints inf without spelling Infinity.
+        value = float(token)
+        if value - value != 0:
+            raise ValueError("non-finite JSON number")
+        return value
+
+    def _bounded_int(token):
+        if len(token.lstrip("-")) > 30:
+            raise ValueError("JSON integer too large")
+        return int(token)
     try:
         with open(path, encoding="utf-8") as fh:
             return json.load(fh, object_pairs_hook=_no_dupes,
-                             parse_constant=_no_const)
+                             parse_constant=_no_const,
+                             parse_float=_bounded_float,
+                             parse_int=_bounded_int)
     except RecursionError:
         # Hostile nesting is unreadable evidence, a named
         # missing piece -- never a crash with no verdict.

@@ -455,13 +455,19 @@ def _strict_json_obj(raw: bytes) -> dict:
     def _bounded(token):
         v = float(token)
         if not math.isfinite(v):
-            raise ValueError(token)
+            raise ValueError("non-finite JSON number")
         return v
+
+    def _bounded_int(token):
+        if len(token.lstrip("-")) > 30:
+            raise ValueError("JSON integer too large")
+        return int(token)
 
     parsed = json.loads(raw.decode("utf-8") or "{}",
                         object_pairs_hook=_no_dup,
                         parse_constant=_reject,
-                        parse_float=_bounded)
+                        parse_float=_bounded,
+                        parse_int=_bounded_int)
     return parsed if type(parsed) is dict else {}
 
 
@@ -1584,6 +1590,18 @@ def analyze(journal_path: Path, runner, stats: dict,
     def _reject_constant(name):
         raise ValueError(f"journal carries non-JSON constant {name}")
 
+    def _bounded_float(token):
+        # 1e999 mints inf without spelling Infinity.
+        value = float(token)
+        if value - value != 0:
+            raise ValueError("non-finite JSON number")
+        return value
+
+    def _bounded_int(token):
+        if len(token.lstrip("-")) > 30:
+            raise ValueError("JSON integer too large")
+        return int(token)
+
     import stat as _stat
     if Path(journal_path).is_symlink() or not _stat.S_ISREG(
             Path(journal_path).lstat().st_mode):
@@ -1603,7 +1621,9 @@ def analyze(journal_path: Path, runner, stats: dict,
         try:
             records.append(json.loads(
                 line, parse_constant=_reject_constant,
-                object_pairs_hook=_no_dup))
+                object_pairs_hook=_no_dup,
+                parse_float=_bounded_float,
+                parse_int=_bounded_int))
         except ValueError as exc:
             raise ValueError(f"unsound journal line: {exc}") from exc
     _validate_journal(records)

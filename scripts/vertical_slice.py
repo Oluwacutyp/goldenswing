@@ -110,6 +110,22 @@ def _stamp_bundle(out_dir, anchor_info=None) -> str | None:
             doc[k] = v
         return doc
 
+    def _no_constant(name):
+        raise ValueError(
+            f"non-finite JSON constant {name}")
+
+    def _bounded_float(token):
+        # 1e999 mints inf without spelling Infinity.
+        value = float(token)
+        if value - value != 0:
+            raise ValueError("non-finite JSON number")
+        return value
+
+    def _bounded_int(token):
+        if len(token.lstrip("-")) > 30:
+            raise ValueError("JSON integer too large")
+        return int(token)
+
     # --- validate everything before writing anything ---
     path = out_dir / "run_record.json"
     if not _regular(path):
@@ -120,7 +136,10 @@ def _stamp_bundle(out_dir, anchor_info=None) -> str | None:
     try:
         doc = _json.loads(
             path.read_text(encoding="utf-8"),
-            object_pairs_hook=_no_dupes)
+            object_pairs_hook=_no_dupes,
+            parse_constant=_no_constant,
+            parse_float=_bounded_float,
+            parse_int=_bounded_int)
         if type(doc) is not dict or not doc:
             return "bundle run_record.json unstamppable: " \
                 "not a non-empty plain dict"
@@ -422,6 +441,18 @@ def _validate_stamped_bundle(out_dir,
             raise ValueError(
                 f"non-finite JSON constant {name}")
 
+        def _bounded_float(token):
+            # 1e999 mints inf without spelling Infinity.
+            value = float(token)
+            if value - value != 0:
+                raise ValueError("non-finite JSON number")
+            return value
+
+        def _bounded_int(token):
+            if len(token.lstrip("-")) > 30:
+                raise ValueError("JSON integer too large")
+            return int(token)
+
         _sandwich_pairs = []
 
         def _load(name):
@@ -430,7 +461,9 @@ def _validate_stamped_bundle(out_dir,
             return _json.loads(
                 _raw_b.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
-                parse_constant=_no_constant)
+                parse_constant=_no_constant,
+                parse_float=_bounded_float,
+                parse_int=_bounded_int)
 
         try:
             doc = _load("run_record.json")

@@ -783,8 +783,13 @@ def main(argv: list[str] | None = None) -> int:
         def _bounded_float(token):
             value = float(token)
             if not math.isfinite(value):
-                raise ValueError(token)
+                raise ValueError("non-finite JSON number")
             return value
+
+        def _bounded_int(token):
+            if len(token.lstrip("-")) > 30:
+                raise ValueError("JSON integer too large")
+            return int(token)
 
         if sc.is_symlink() or sc.stat().st_size > 5_000_000:
             return _fail(f"sidecar {sc.name} is not a bounded "
@@ -793,7 +798,8 @@ def main(argv: list[str] | None = None) -> int:
             record = json.loads(sc.read_text(encoding="utf-8-sig"),
                                 parse_constant=_reject,
                                 object_pairs_hook=_no_dup,
-                                parse_float=_bounded_float)
+                                parse_float=_bounded_float,
+                                parse_int=_bounded_int)
         except ValueError as exc:
             return _fail(f"sidecar {sc.name} is not strict "
                          f"JSON: {exc}")
