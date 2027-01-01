@@ -396,13 +396,12 @@ def _argv_guard(parser, argv, repeat=()):
     flag echo in duplicate-only parse_args (hostile17)."""
     if argv is None:
         tokens = list(sys.argv[1:])
-    elif type(argv) in (str, bytes):
+    elif type(argv) not in (list, tuple):
+        # Exact snapshot (hostile29): dict/generator/set
+        # dispatched as tokens, generator consumed.
         parser.error("argv must be a token list")
     else:
-        try:
-            tokens = list(argv)
-        except TypeError:
-            parser.error("argv must be a token list")
+        tokens = list(argv)
     seen = set()
     for tok in tokens:
         if type(tok) is not str:

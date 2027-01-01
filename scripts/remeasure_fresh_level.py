@@ -112,10 +112,13 @@ def measure(frames, label, overrides):
 def main(argv) -> int:
     # Hostile argv snapshot: non-str tokens crashed startswith/
     # set below; refuse generically, echo nothing.
-    try:
-        argv = list(argv)
-    except TypeError:
-        argv = []
+    if type(argv) not in (list, tuple):
+        # Exact snapshot (hostile29): dict/generator/set
+        # dispatched as tokens, generator consumed.
+        print("usage: remeasure_fresh_level.py <export_dir> "
+              "[variant ...]", file=sys.stderr)
+        return 2
+    argv = list(argv)
     if not all(isinstance(a, str) for a in argv):
         print("usage: remeasure_fresh_level.py <export_dir> "
               "[variant ...]", file=sys.stderr)
