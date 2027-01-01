@@ -63,6 +63,8 @@ def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
     (help swallows the rest) silently changed the run; refuse.
     Abbreviation is off at the parser (allow_abbrev=False)."""
+    if argv is not None and type(argv) not in (list, tuple):
+        parser.error("argv is not a list")
     tokens = list(sys.argv[1:] if argv is None else argv)
     seen = set()
     for tok in tokens:
@@ -73,12 +75,12 @@ def _argv_guard(parser, argv):
         if tok.startswith("--") and len(tok) > 2:
             name = tok[2:].split("=", 1)[0]
             if name in seen:
-                parser.error(f"duplicate flag --{name}")
+                parser.error("duplicate flag")
             seen.add(name)
         elif tok.startswith("-") and tok != "-" \
                 and not tok[1].isdigit():
             if tok != "-h":
-                parser.error(f"unknown flag {tok}")
+                parser.error("unknown flag")
             if "h" in seen:
                 parser.error("duplicate flag -h")
             seen.add("h")
@@ -298,6 +300,36 @@ def split(trades, key):
     return {k: cells(v) for k, v in sorted(groups.items())}
 
 
+
+def _hostile_parse(parser, argv):
+    """Exact argv snapshot + help-sole + generic refusal
+    (hostile23): non-list argv crashed, argparse/guard
+    echoed unknown/duplicate/positional secret tokens."""
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return None, 2
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(argv), None
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        return None, code
+
 def main(argv=None) -> int:
     global EXPORT, OUT
     import argparse
@@ -309,7 +341,9 @@ def main(argv=None) -> int:
                         "~/workspace/gs-mt5-export-20261211"
                     ).expanduser())
     ap.add_argument("out_json", nargs="?", type=Path, default=None)
-    args = ap.parse_args(_argv_guard(ap, argv))
+    args, _code = _hostile_parse(ap, _argv_guard(ap, argv) if argv is None or type(argv) in (list, tuple) else argv)
+    if args is None:
+        return _code
     if not str(args.export_dir).strip():
         print("export_dir must not be blank", file=sys.stderr)
         return 2

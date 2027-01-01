@@ -345,6 +345,9 @@ def main_multitf():
 
 
 def _cli(argv=None):
+    if argv is not None and (type(argv) not in (list, tuple) or any(type(t) is not str for t in argv)):
+        print("usage: weakest_variants.py [multitf]", file=sys.stderr)
+        raise SystemExit(2)
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv in (["-h"], ["--help"]):
         print("usage: weakest_variants.py [multitf]")

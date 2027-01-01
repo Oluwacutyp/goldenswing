@@ -97,6 +97,8 @@ def _argv_guard(parser, argv):
     (feed11c): argparse echoed unknown/positional/
     boolean=value secret dress, and --help swallowed junk
     (including a duplicated --kill-switch) at exit 0."""
+    if argv is not None and type(argv) not in (list, tuple):
+        parser.error("argv is not a list")
     tokens = list(sys.argv[1:] if argv is None else argv)
     if len(tokens) > 16:
         parser.error("too many arguments")
@@ -135,12 +137,42 @@ def _argv_guard(parser, argv):
             parser.error(
                 "unrecognized arguments (value redacted)")
         if name in seen:
-            parser.error(f"duplicate flag --{name}")
+            parser.error("duplicate flag")
         seen.add(name)
     if "help" in seen and len(tokens) > 1:
         parser.error("--help takes no other arguments")
     return tokens
 
+
+
+def _hostile_parse(parser, argv):
+    """Exact argv snapshot + help-sole + generic refusal
+    (hostile23): non-list argv crashed, argparse/guard
+    echoed unknown/duplicate/positional secret tokens."""
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return None, 2
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(argv), None
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        return None, code
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -155,7 +187,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="also remove the KILL file if present")
     ap.add_argument("--kill-path", default=None,
                     help="KILL file path (default: data/KILL)")
-    args = ap.parse_args(_argv_guard(ap, argv))
+    args, _code = _hostile_parse(ap, _argv_guard(ap, argv) if argv is None or type(argv) in (list, tuple) else argv)
+    if args is None:
+        return _code
     for flag, value in (("--state", args.state),
                         ("--journal", args.journal),
                         ("--kill-path", args.kill_path)):
