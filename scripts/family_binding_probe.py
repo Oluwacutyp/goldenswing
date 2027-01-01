@@ -588,8 +588,52 @@ def _write_report(path, text) -> bool:
         _os.close(fd)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(allow_abbrev=False)
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _argv_guard(parser, argv, repeat=()):
+    """Hostile argv named generically, never echoed:
+    --help-plus-junk exit 0, unknown/positional/type
+    echo and bare parse_args()/duplicate-only guard
+    (hostile20)."""
+    if argv is None:
+        tokens = list(sys.argv[1:])
+    elif type(argv) in (str, bytes):
+        parser.error("argv must be a token list")
+    else:
+        try:
+            tokens = list(argv)
+        except TypeError:
+            parser.error("argv must be a token list")
+    seen = set()
+    for tok in tokens:
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok == "--":
+            break
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen and name not in repeat:
+                parser.error("duplicate flag")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error("unknown flag")
+            if "h" in seen:
+                parser.error("duplicate flag")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def main(argv=None) -> int:
+    ap = _Parser(allow_abbrev=False)
     ap.add_argument("--days", action=_OnceAction, type=_ascii_int, default=30)
     ap.add_argument("--frame-bars", action=_OnceAction, type=_ascii_int, default=400)
     ap.add_argument("--tmpdir", action=_OnceAction, default=None,
@@ -599,7 +643,7 @@ def main() -> int:
                     "beside a running one — the probe wipes its "
                     "state dir at startup, so two runs MUST NOT "
                     "share one.")
-    args = ap.parse_args()
+    args = ap.parse_args(_argv_guard(ap, argv))
     if args.tmpdir is not None and not args.tmpdir.strip():
         # Blank --tmpdir silently wiped the DEFAULT state dir.
         print("error: --tmpdir must not be blank", flush=True)
