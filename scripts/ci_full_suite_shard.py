@@ -65,16 +65,23 @@ def discover_test_files(root: Path) -> list[str]:
     )
 
 
+MAX_SHARDS = 1024
+
+
+def _shards_ok(shards: object) -> bool:
+    return type(shards) is int and 1 <= shards <= MAX_SHARDS
+
+
 def shard_index(path: str, shards: int) -> int:
-    if shards < 1:
-        raise ValueError("shards must be >= 1")
+    if not _shards_ok(shards):
+        raise ValueError("bad_input:shards")
     digest = hashlib.sha256(path.encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big") % shards
 
 
 def partition(files: list[str], shards: int) -> list[list[str]]:
-    if shards < 1:
-        raise ValueError("shards must be >= 1")
+    if not _shards_ok(shards):
+        raise ValueError("bad_input:shards")
     buckets: list[list[str]] = [[] for _ in range(shards)]
     for path in files:
         buckets[shard_index(path, shards)].append(path)
@@ -101,7 +108,9 @@ def build_manifest(root: Path, shards: int, shard: int,
         if not (build_sha.startswith(expected)
                 or expected.startswith(build_sha)):
             raise ValueError("build_sha_mismatch")
-    if not 0 <= shard < shards:
+    if not _shards_ok(shards):
+        raise ValueError("bad_input:shards")
+    if type(shard) is not int or not 0 <= shard < shards:
         raise ValueError("bad_input:shard")
     files = discover_test_files(root)
     if not files:
@@ -125,8 +134,36 @@ def build_manifest(root: Path, shards: int, shard: int,
     }
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Named codes only; argv values are never echoed.
+        named = message if re.fullmatch(
+            r"[a-z][a-z0-9_:]*", message or "") else "bad_input"
+        print(f"usage: {named}", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    if tokens in (["-h"], ["--help"]):
+        _Parser(description=__doc__).print_help()
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            name = tok[2:].split("=", 1)[0]
+            if name != "pytest-arg":
+                if name in seen:
+                    print("usage: bad_input", file=sys.stderr)
+                    return 2
+                seen.add(name)
+    parser = _Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--shards", type=int, default=8)
     parser.add_argument("--shard", type=int, required=True)
@@ -139,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-build-sha")
     parser.add_argument("--pytest-arg", action="append", default=[],
                         help="extra pytest argument (repeatable)")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(tokens)
 
     try:
         validate_pytest_args(args.pytest_arg)
@@ -152,11 +189,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
 
     if args.manifest:
-        args.manifest.parent.mkdir(parents=True, exist_ok=True)
-        args.manifest.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        try:
+            args.manifest.parent.mkdir(parents=True, exist_ok=True)
+            args.manifest.write_text(
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            print("usage: manifest_unwritable", file=sys.stderr)
+            return 2
     print(
         f"full-suite shard {args.shard}/{args.shards}: "
         f"{manifest['shard_test_files']}/{manifest['total_test_files']} files, "
@@ -174,7 +215,11 @@ def main(argv: list[str] | None = None) -> int:
         *manifest["files"],
     ]
     if args.junit:
-        args.junit.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            args.junit.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            print("usage: junit_unwritable", file=sys.stderr)
+            return 2
         command.append(f"--junitxml={args.junit}")
     print("+", " ".join(command), flush=True)
     return subprocess.run(command, cwd=args.root).returncode
