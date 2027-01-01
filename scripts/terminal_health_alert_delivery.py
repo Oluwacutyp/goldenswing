@@ -650,6 +650,11 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _tokens(argv):
+    # Exact argv snapshot (hostile26): argv=123 crashed
+    # list(), str char-split dispatched, dict/generator
+    # keys/items dispatched as tokens.
+    if argv is not None and type(argv) not in (list, tuple):
+        return None
     tokens = list(sys.argv[1:] if argv is None else argv)
     if any(type(t) is not str for t in tokens):
         return None

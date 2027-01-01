@@ -47,6 +47,10 @@ def _argv_guard(parser, argv):
     """Hostile argv named generically, never echoed:
     non-str crash, --help-plus-junk exit 0 and unknown
     flag echo in bare parse_args (hostile14)."""
+    # Exact argv snapshot (hostile26): argv=123 crashed
+    # list(), dict/generator dispatched as tokens.
+    if argv is not None and type(argv) not in (list, tuple):
+        parser.error("argv must be a token list")
     tokens = list(sys.argv[1:] if argv is None else argv)
     seen = set()
     for tok in tokens:

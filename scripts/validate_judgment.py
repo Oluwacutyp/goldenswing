@@ -61,6 +61,8 @@ def _duplicate_flag(argv, flags):
     """Duplicate flags refuse: argparse last-wins silently
     replaced the first stated value (scripts7c).  argv=None
     means the real CLI argv, exactly as parse_args sees it."""
+    if argv is not None and type(argv) not in (list, tuple):
+        return "non-text"  # hostile26: argv=123 crashed list()
     toks = list(sys.argv[1:] if argv is None else argv)
     if any(t in ("-h", "--help") for t in toks
            if type(t) is str):
@@ -92,13 +94,12 @@ def _argv_guard(parser, argv, repeat=()):
     flag echo in duplicate-only parse_args (hostile17)."""
     if argv is None:
         tokens = list(sys.argv[1:])
-    elif type(argv) in (str, bytes):
+    elif type(argv) not in (list, tuple):
+        # Exact snapshot (hostile26): dict/generator
+        # dispatched, generator consumed pre-guard.
         parser.error("argv must be a token list")
     else:
-        try:
-            tokens = list(argv)
-        except TypeError:
-            parser.error("argv must be a token list")
+        tokens = list(argv)
     seen = set()
     for tok in tokens:
         if type(tok) is not str:

@@ -36,6 +36,10 @@ def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
     (help swallows the rest) silently changed the run; refuse.
     Abbreviation is off at the parser (allow_abbrev=False)."""
+    # Exact argv snapshot (hostile26): argv=123 crashed
+    # list(), dict/generator dispatched as tokens.
+    if argv is not None and type(argv) not in (list, tuple):
+        parser.error("argv must be a token list")
     tokens = list(sys.argv[1:] if argv is None else argv)
     seen = set()
     for tok in tokens:

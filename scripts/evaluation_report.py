@@ -399,13 +399,12 @@ def _argv_guard(parser, argv):
     flag echo in bare parse_args (hostile16)."""
     if argv is None:
         tokens = list(sys.argv[1:])
-    elif type(argv) in (str, bytes):
+    elif type(argv) not in (list, tuple):
+        # Exact snapshot (hostile26): dict/generator
+        # dispatched, generator consumed pre-guard.
         parser.error("argv must be a token list")
     else:
-        try:
-            tokens = list(argv)
-        except TypeError:
-            parser.error("argv must be a token list")
+        tokens = list(argv)
     seen = set()
     for tok in tokens:
         if type(tok) is not str:
@@ -452,8 +451,7 @@ def main(argv: list[str] | None = None) -> int:
             or not journal_path.is_file():
         # Missing, a directory, or a FIFO (open would block
         # forever): none of them is a journal to evaluate.
-        print(f"cannot read journal {_one_line(args.journal)}: "
-              "not a regular file")
+        print("cannot read journal: not a regular file")
         return 1
     if args.json:
         json_path = Path(args.json)
@@ -471,8 +469,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         records, malformed = _read_journal_stream(args.journal)
     except OSError as exc:
-        print(f"cannot read journal {_one_line(args.journal)}: "
-              f"{_one_line(exc)}")
+        print(f"cannot read journal: {type(exc).__name__}")
         return 1
     try:
         snapshot = evaluate_records(records)
