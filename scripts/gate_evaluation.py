@@ -367,8 +367,51 @@ def _path_arg(value: str) -> Path:
     return Path(value)
 
 
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _argv_guard(parser, argv, repeat=()):
+    """Hostile argv named generically, never echoed:
+    non-str crash, --help-plus-junk exit 0 and unknown
+    flag echo in duplicate-only parse_args (hostile17)."""
+    if argv is None:
+        tokens = list(sys.argv[1:])
+    elif type(argv) in (str, bytes):
+        parser.error("argv must be a token list")
+    else:
+        try:
+            tokens = list(argv)
+        except TypeError:
+            parser.error("argv must be a token list")
+    seen = set()
+    for tok in tokens:
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok == "--":
+            break
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen and name not in repeat:
+                parser.error("duplicate flag")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error("unknown flag")
+            if "h" in seen:
+                parser.error("duplicate flag")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
+    ap = _Parser(allow_abbrev=False, description=__doc__)
     ap.add_argument("--m1-dir", action=_OnceAction, type=_path_arg,
                     default=M1_DIR_DEFAULT)
     # default=None + resolve in main: action="append" with a
@@ -1177,7 +1220,8 @@ def _ascii_int(value):
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    _p = _build_parser()
+    args = _p.parse_args(_argv_guard(_p, argv, repeat=("tick-file",)))
     if args.tick_file is None:
         args.tick_file = list(TICK_FILES_DEFAULT)
     _inputs = [*args.tick_file, args.bar_spread_file]

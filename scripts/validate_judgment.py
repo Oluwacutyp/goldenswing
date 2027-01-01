@@ -79,12 +79,55 @@ def _duplicate_flag(argv, flags):
     return None
 
 
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _argv_guard(parser, argv, repeat=()):
+    """Hostile argv named generically, never echoed:
+    non-str crash, --help-plus-junk exit 0 and unknown
+    flag echo in duplicate-only parse_args (hostile17)."""
+    if argv is None:
+        tokens = list(sys.argv[1:])
+    elif type(argv) in (str, bytes):
+        parser.error("argv must be a token list")
+    else:
+        try:
+            tokens = list(argv)
+        except TypeError:
+            parser.error("argv must be a token list")
+    seen = set()
+    for tok in tokens:
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok == "--":
+            break
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen and name not in repeat:
+                parser.error("duplicate flag")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error("unknown flag")
+            if "h" in seen:
+                parser.error("duplicate flag")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
 def main(argv: list[str] | None = None) -> int:
     if _duplicate_flag(argv, ('--journal', '--horizon', '--out', '--json')):
         print('duplicate flag — refusing',
               file=sys.stderr)
         return 2
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = _Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--journal", required=True,
                         help="path to mt5_journal.jsonl")
     parser.add_argument("--horizon", type=_ascii_int, default=4,
@@ -95,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true",
                         help="print the full result as JSON "
                              "instead of markdown")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_argv_guard(parser, argv))
     if args.json and args.out is not None:
         # --out was silently ignored under --json: the operator
         # believed a report file was written when none was.
