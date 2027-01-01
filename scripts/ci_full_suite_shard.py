@@ -17,6 +17,7 @@ import hashlib
 import os
 import re
 import json
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -180,6 +181,62 @@ def _hits_test_tree(target: Path, root: Path,
         and rel.name.endswith(".py")
 
 
+def _write_refused(path, protected=()):
+    """True when writing path could truncate through a link.
+
+    hostile30: these were the last bare write_text tails -- a
+    symlinked/hardlinked --out overwrote its victim, an --out
+    aliasing an input artifact destroyed the evidence just
+    read, a symlinked parent redirected the write, and a FIFO
+    would block forever. Refuse all of those, named.
+    """
+    try:
+        if path.is_symlink():
+            return True
+        if any(parent.is_symlink()
+               for parent in path.absolute().parents):
+            return True
+        if path.exists():
+            if not path.is_file() \
+                    or path.stat().st_nlink > 1:
+                return True
+        for other in protected:
+            if other is None:
+                continue
+            other = Path(other)
+            try:
+                if path.resolve() == other.resolve():
+                    return True
+            except OSError:
+                pass
+            try:
+                if path.exists() and other.exists() \
+                        and os.path.samefile(path, other):
+                    return True
+            except OSError:
+                pass
+    except OSError:
+        return True
+    return False
+
+
+def _write_text_exact(path, text):
+    """write_text that cannot follow a swapped-in symlink."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                 | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise OSError("output_refused")
+        with os.fdopen(fd, "w", encoding="utf-8",
+                       newline="\n") as fh:
+            fd = None
+            fh.write(text)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         # Named codes only; argv values are never echoed.
@@ -249,11 +306,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.manifest:
         try:
+            if _write_refused(args.manifest,
+                              protected=(args.junit,)):
+                raise OSError("output_refused")
             args.manifest.parent.mkdir(parents=True, exist_ok=True)
-            args.manifest.write_text(
-                json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
+            if _write_refused(args.manifest,
+                              protected=(args.junit,)):
+                raise OSError("output_refused")
+            _write_text_exact(
+                args.manifest,
+                json.dumps(manifest, indent=2, sort_keys=True)
+                + "\n")
         except OSError:
             print("usage: manifest_unwritable", file=sys.stderr)
             return 2
@@ -275,7 +338,13 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if args.junit:
         try:
+            if _write_refused(args.junit,
+                              protected=(args.manifest,)):
+                raise OSError("output_refused")
             args.junit.parent.mkdir(parents=True, exist_ok=True)
+            if _write_refused(args.junit,
+                              protected=(args.manifest,)):
+                raise OSError("output_refused")
         except OSError:
             print("usage: junit_unwritable", file=sys.stderr)
             return 2
