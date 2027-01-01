@@ -236,18 +236,63 @@ def _record_for(recs, command, outcome):
     return None
 
 
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _argv_guard(parser, argv):
+    """Hostile argv named generically, never echoed:
+    non-str crash, --help-plus-junk exit 0 and unknown
+    flag echo in bare parse_args (hostile16)."""
+    if argv is None:
+        tokens = list(sys.argv[1:])
+    elif type(argv) in (str, bytes):
+        parser.error("argv must be a token list")
+    else:
+        try:
+            tokens = list(argv)
+        except TypeError:
+            parser.error("argv must be a token list")
+    seen = set()
+    for tok in tokens:
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok == "--":
+            break
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error("duplicate flag")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error("unknown flag")
+            if "h" in seen:
+                parser.error("duplicate flag")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
 def main(wait_s: float = 15.0, argv=None) -> int:
     """Exit 0 only on evidence: a fast reply + ``answered``
     latency record, an ack naming the slow command, its result
     after the work, and an ``acked_then_answered`` record.
     Anything missing is a failed demo, exit 1 — never a
     green print over zero evidence."""
-    argparse.ArgumentParser(allow_abbrev=False, 
-        description="Command latency + ack demo.").parse_args(argv if argv is not None else [])
+    _ap = _Parser(allow_abbrev=False,
+        description="Command latency + ack demo.")
+    _ap.parse_args(_argv_guard(
+        _ap, argv if argv is not None else []))
     if type(wait_s) not in (int, float) \
             or not 0 < wait_s <= 120 \
             or not math.isfinite(float(wait_s)):
-        print(f"wait_s must be finite in (0, 120], got {wait_s!r}")
+        print("wait_s must be finite in (0, 120]")
         return 2
     failures: list[str] = []
     # The demo's owner is the fake OWNER: an ambient real chat

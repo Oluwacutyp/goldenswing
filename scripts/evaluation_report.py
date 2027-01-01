@@ -386,14 +386,57 @@ def _ascii_int(value):
     return int(value)
 
 
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _argv_guard(parser, argv):
+    """Hostile argv named generically, never echoed:
+    non-str crash, --help-plus-junk exit 0 and unknown
+    flag echo in bare parse_args (hostile16)."""
+    if argv is None:
+        tokens = list(sys.argv[1:])
+    elif type(argv) in (str, bytes):
+        parser.error("argv must be a token list")
+    else:
+        try:
+            tokens = list(argv)
+        except TypeError:
+            parser.error("argv must be a token list")
+    seen = set()
+    for tok in tokens:
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok == "--":
+            break
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error("duplicate flag")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error("unknown flag")
+            if "h" in seen:
+                parser.error("duplicate flag")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(allow_abbrev=False, 
+    parser = _Parser(allow_abbrev=False,
         description="§G range-family evaluation "
                     "over an exported journal")
     parser.add_argument("journal", help="path to mt5_journal.jsonl")
     parser.add_argument("--json", action=_OnceAction, default=None,
                         help="also write the snapshot JSON here")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_argv_guard(parser, argv))
     if args.json is not None and args.json.strip() in ("", "-"):
         # A blank --json was silently ignored: the operator
         # asked for a snapshot that was never written.
