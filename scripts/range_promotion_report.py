@@ -358,7 +358,40 @@ def _duplicate_flag(argv, flags):
     return None
 
 
+
+def _hostile_parse(parser, argv):
+    """Exact argv snapshot + help-sole + generic refusal
+    (hostile22): non-list argv crashed, --help swallowed
+    junk exit 0, argparse echoed unknown/secret tokens."""
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return None, 2
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(argv), None
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        return None, code
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is not None and (type(argv) not in (list, tuple) or any(type(t) is not str for t in argv)):
+        print("argv is not a list of strings — refusing", file=sys.stderr)
+        return 2
     if _duplicate_flag(argv, ('--json',)):
         print('duplicate flag — refusing',
               file=sys.stderr)
@@ -370,7 +403,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("journal", help="path to mt5_journal.jsonl")
     parser.add_argument("--json", default=None,
                         help="also write the snapshot JSON here")
-    args = parser.parse_args(argv)
+    args, _code = _hostile_parse(parser, argv)
+    if args is None:
+        return _code
     if args.json is not None and not args.json.strip():
         # A blank --json was silently ignored: the operator
         # asked for a snapshot that was never written.
@@ -378,14 +413,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     journal_path = Path(args.journal)
     if journal_path.is_symlink():
-        print(f"cannot read journal {_one_line(args.journal)}: "
-              "symlink — refusing", file=sys.stderr)
+        print("cannot read journal: symlink — refusing", file=sys.stderr)
         return 2
     if not journal_path.is_file():
         # Missing, a directory, or a FIFO (open would block
         # forever): none of them is a journal to evaluate.
-        print(f"cannot read journal {_one_line(args.journal)}: "
-              "not a regular file")
+        print("cannot read journal: not a regular file")
         return 1
     if args.json:
         json_path = Path(args.json)

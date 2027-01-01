@@ -154,6 +154,9 @@ def d1_swings(h, l, i, lookback=20):
 
 
 def main(argv=None):
+    if argv is not None and (type(argv) not in (list, tuple) or any(type(t) is not str for t in argv)):
+        print("argv is not a list of strings — refusing", file=sys.stderr)
+        return 2
     argv = list([] if argv is None else argv)
     if argv in (['-h'], ['--help']):
         print('usage: test_tier1_veto.py (no arguments)')

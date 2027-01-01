@@ -203,12 +203,44 @@ def collect_populations(frames, years, factories=None):
 EXPORT = str(Path.home() / "workspace/gs-mt5-export-20261211")
 
 
+
+def _hostile_parse(parser, argv):
+    """Exact argv snapshot + help-sole + generic refusal
+    (hostile22): non-list argv crashed, --help swallowed
+    junk exit 0, argparse echoed unknown/secret tokens."""
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return None, 2
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(argv), None
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        return None, code
+
 def main(argv: list[str] | None = None) -> int:
     # --help used to be taken as the export directory name.
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("export_dir", nargs="?", default=EXPORT,
                     help="MT5 export directory")
-    args = ap.parse_args(argv)
+    args, _code = _hostile_parse(ap, argv)
+    if args is None:
+        return _code
     if not str(args.export_dir).strip():
         print("export_dir must not be blank", file=sys.stderr)
         return 2
@@ -217,8 +249,7 @@ def main(argv: list[str] | None = None) -> int:
     if _exp.is_symlink() or any(p.is_symlink()
                                 for p in _abs.parents) \
             or not _exp.is_dir():
-        print(f"export dir {args.export_dir} not found",
-              file=sys.stderr)
+        print("export dir not found", file=sys.stderr)
         return 2
     try:
         m15 = load_mt5_export(args.export_dir, "M15")

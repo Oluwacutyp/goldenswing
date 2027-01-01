@@ -278,22 +278,49 @@ def _ascii_int(value):
     return int(value)
 
 
+
+def _hostile_parse(parser, argv):
+    """Exact argv snapshot + help-sole + generic refusal
+    (hostile22): non-list argv crashed, --help swallowed
+    junk exit 0, argparse echoed unknown/secret tokens."""
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return None, 2
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(argv), None
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        return None, code
+
 def main(argv=None) -> int:
-    # allow_abbrev off (geo6c): "--o" silently meant --out;
-    # junk argv returns 2, never runs the measurement.
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--out", action=_OnceAction, default=None)
-    try:
-        args = ap.parse_args(argv)
-    except SystemExit as exc:
-        return int(exc.code or 0)
+    args, _code = _hostile_parse(ap, argv)
+    if args is None:
+        return _code
     if args.out is not None and not args.out.strip():
         print("--out must not be blank")
         return 2
     if args.out and _out_refused(args.out):
         # Refuse before compute: write_text would follow the link
         # and overwrite the victim after a long measurement.
-        print(f"--out {args.out} is a symlink/hardlink/directory"
+        print("--out is a symlink/hardlink/directory"
               " — refusing")
         return 2
     variants = dict(list(dict.items(VARIANTS))[:64]) \

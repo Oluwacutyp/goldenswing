@@ -247,6 +247,9 @@ def run(tf_name, o, h, l, c, buf_mults=(0.25, 0.5, 0.75, 1.0)):
 
 
 def main(argv=None):
+    if argv is not None and (type(argv) not in (list, tuple) or any(type(t) is not str for t in argv)):
+        print("argv is not a list of strings — refusing", file=sys.stderr)
+        return 2
     argv = list([] if argv is None else argv)
     if argv in (['-h'], ['--help']):
         print('usage: test_fvg_htf.py (no arguments)')
