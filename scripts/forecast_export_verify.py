@@ -55,7 +55,7 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 def _strict_loads(text):
-    """JSON refusing duplicate keys / non-finite constants.
+    """JSON refusing duplicate keys / non-finite numbers.
 
     Duplicate keys read last-wins: a snapshot stating
     environment demo then live (or a gate verdict fail
@@ -74,8 +74,22 @@ def _strict_loads(text):
     def _no_constant(_name):
         raise ValueError("non-finite JSON constant")
 
+    def _bounded_float(token):
+        # 1e999 mints inf without spelling Infinity.
+        value = float(token)
+        if value - value != 0:
+            raise ValueError("non-finite JSON number")
+        return value
+
+    def _bounded_int(token):
+        if len(token.lstrip("-")) > 30:
+            raise ValueError("JSON integer out of range")
+        return int(token)
+
     return json.loads(text, object_pairs_hook=_no_dupes,
-                      parse_constant=_no_constant)
+                      parse_constant=_no_constant,
+                      parse_float=_bounded_float,
+                      parse_int=_bounded_int)
 
 
 def _is_prior_report(path: Path) -> bool:
