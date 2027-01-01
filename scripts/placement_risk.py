@@ -22,12 +22,37 @@ def _load(path):
         return {}, None
     try:
         return json.loads(Path(path).read_text()), None
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None, "input_unreadable_or_malformed_json"
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Named codes only; argv values are never echoed.
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _tokens(argv):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        return None
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                return None
+            seen.add(name)
+    return tokens
+
+def main(argv=None) -> int:
+    tokens = _tokens(argv)
+    if tokens is None:
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    parser = _Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("snapshot", nargs="?",
                         help="JSON snapshot path; omit for blocked manifest")
     parser.add_argument("--verify", action="store_true",
@@ -37,7 +62,13 @@ def main() -> int:
     parser.add_argument("--now",
                         help="ISO timestamp for build/verify time "
                              "(freshness is judged against it)")
-    args = parser.parse_args()
+    if tokens in (["-h"], ["--help"]):
+        parser.print_help()
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    args = parser.parse_args(tokens)
     data, error = _load(args.snapshot)
     if args.verify:
         if error:

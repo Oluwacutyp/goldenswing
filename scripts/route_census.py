@@ -13,10 +13,41 @@ from goldenswing.execution.playbook_registry import (
 from goldenswing.execution.route_census import build_route_census
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Named codes only; argv values are never echoed.
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _tokens(argv):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        return None
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                return None
+            seen.add(name)
+    return tokens
+
+def main(argv=None) -> int:
+    tokens = _tokens(argv)
+    if tokens is None:
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    parser = _Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--require-141", action="store_true")
-    args = parser.parse_args()
+    if tokens in (["-h"], ["--help"]):
+        parser.print_help()
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    args = parser.parse_args(tokens)
     names = [spec.name for spec in PLAYBOOK_REGISTRY]
     manifest = build_route_census(
         names, CONNECTED_GROUPS, dict(CONNECTED_ORDER_ROUTES),
