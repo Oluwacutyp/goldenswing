@@ -3842,6 +3842,8 @@ def main(argv: list[str] | None = None) -> int:
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--gs", action=_OnceAction, nargs=0, const=True)
     group.add_argument("--devon", action=_OnceAction, nargs=0, const=True)
+    if argv is not None and type(argv) not in (list, tuple):
+        ap.error("argv must be plain strings")
     tokens = list(sys.argv[1:] if argv is None else argv)
     if any(type(t) is not str for t in tokens):
         ap.error("argv must be plain strings")
@@ -3862,10 +3864,9 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"argument --{flag}: ignored explicit "
                      "argument (value redacted)")
         # Secret-as-flag-name never echoes (config11c).
-        _shown = tok.split("=", 1)[0]
-        if not re.fullmatch(r"--[a-z]+(?:-[a-z]+)*", _shown) \
-                or len(_shown) > 34:
-            _shown = "--(redacted)"
+        # Lowercase shown-name echoed a secret-as-flag
+        # (hostile24): never show any unknown token.
+        _shown = "--(redacted)"
         ap.error("unrecognized arguments: "
                  f"{_shown} (value redacted)")
     if any(t in ("-h", "--help") for t in tokens) \

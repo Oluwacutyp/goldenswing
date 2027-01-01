@@ -266,14 +266,14 @@ def _argv_guard(parser, argv):
         if tok.startswith("--") and len(tok) > 2:
             name = tok[2:].split("=", 1)[0]
             if name in seen:
-                parser.error(f"duplicate flag --{name}")
+                parser.error("duplicate flag (value redacted)")
             seen.add(name)
         elif tok.startswith("-") and tok != "-" \
                 and not tok[1].isdigit():
             if tok != "-h":
-                parser.error(f"unknown flag {tok}")
+                parser.error("unknown flag (value redacted)")
             if "h" in seen:
-                parser.error("duplicate flag -h")
+                parser.error("duplicate flag (value redacted)")
             seen.add("h")
     if ("help" in seen or "h" in seen) and len(tokens) > 1:
         parser.error("--help takes no other arguments")
@@ -921,12 +921,43 @@ def load_context_maps(path, anchor_info=None,
                 **_seq_info})
         return doc
 
+def _hostile_parse(parser, argv):
+    """Exact argv snapshot + help-sole + generic refusal
+    (hostile24): non-list argv crashed, argparse/guard
+    echoed unknown/duplicate/positional secret tokens."""
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return None, 2
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(argv), None
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        return None, code
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="context-performance maps", allow_abbrev=False)
     ap.add_argument("--out", type=str, default=str(
         REPO_ROOT / "goldenswing" / "playbooks" / "context_maps.json"))
-    args = ap.parse_args(_argv_guard(ap, argv))
+    args, _code = _hostile_parse(ap, _argv_guard(ap, argv) if argv is None or type(argv) in (list, tuple) else argv)
+    if _code is not None:
+        return _code
     print(_reg_basis.basis_line("measure_context_maps.py"))
     if not args.out.strip():
         print("--out must not be blank", file=sys.stderr)

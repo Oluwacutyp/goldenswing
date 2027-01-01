@@ -536,10 +536,43 @@ def _ascii_int(value):
     return int(value)
 
 
+def _hostile_parse(parser, argv):
+    """Exact argv snapshot + help-sole + generic refusal
+    (hostile24): non-list argv crashed, argparse/guard
+    echoed unknown/duplicate/positional secret tokens."""
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return None, 2
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(argv), None
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        return None, code
+
 def main(argv: list[str] | None = None) -> int:
     # allow_abbrev=False: --o/--m dispatched to --out/--m1-dir
     # by prefix, so a truncated/typo'd flag silently chose a
     # different output/data dir than the one written (chart6c).
+    if argv is not None and type(argv) not in (list, tuple):
+        print("argv is not a list of strings — refusing",
+              file=sys.stderr)
+        return 2
     if argv is not None:
         argv = [str.__str__(a) if isinstance(a, str) else a
                 for a in (list.__getitem__(argv, slice(None))
@@ -553,7 +586,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="real Dukascopy M1 data dir "
                              "(default: $GS_M1_DATA_DIR or "
                              "<tree>/data/m1)")
-    args = parser.parse_args(argv)
+    args, _code = _hostile_parse(parser, argv)
+    if _code is not None:
+        return _code
     out = args.out
     m1_dir = args.m1_dir
     try:

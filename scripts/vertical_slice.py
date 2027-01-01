@@ -769,7 +769,41 @@ def _duplicate_flag(argv, flags):
     return None
 
 
+def _hostile_parse(parser, argv):
+    """Exact argv snapshot + help-sole + generic refusal
+    (hostile24): non-list argv crashed, argparse/guard
+    echoed unknown/duplicate/positional secret tokens."""
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return None, 2
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(argv), None
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        return None, code
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is not None and (type(argv) not in (list, tuple)
+            or any(type(t) is not str for t in argv)):
+        print("argv is not a list of strings — refusing",
+              file=sys.stderr)
+        return 2
     if _duplicate_flag(argv, ('--as-of', '--out-dir', '--m1-dir')):
         print('duplicate flag — refusing',
               file=sys.stderr)
@@ -781,7 +815,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="bundle output directory")
     ap.add_argument("--m1-dir", default=None,
                     help="directory holding real Dukascopy bid M1 CSVs")
-    args = ap.parse_args(argv)
+    args, _code = _hostile_parse(ap, argv)
+    if _code is not None:
+        return _code
     print(_reg_basis.basis_line("vertical_slice.py", label="bundle_outcomes"))
     for flag, value in (("--out-dir", args.out_dir),
                         ("--m1-dir", args.m1_dir)):

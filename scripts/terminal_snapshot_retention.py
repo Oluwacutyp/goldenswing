@@ -417,6 +417,8 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _tokens(argv):
+    if argv is not None and type(argv) not in (list, tuple):
+        return None
     tokens = list(sys.argv[1:] if argv is None else argv)
     if any(type(t) is not str for t in tokens):
         return None

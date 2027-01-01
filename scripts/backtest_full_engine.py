@@ -1201,6 +1201,35 @@ def _write_report(path, text) -> bool:
         _os.close(fd)
 
 
+def _hostile_parse(parser, argv):
+    """Exact argv snapshot + help-sole + generic refusal
+    (hostile24): non-list argv crashed, argparse/guard
+    echoed unknown/duplicate/positional secret tokens."""
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings — refusing",
+                  file=sys.stderr)
+            return None, 2
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return parser.parse_args(argv), None
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        return None, code
+
 def _main_impl(argv: list[str] | None = None) -> int:
     _LAST_NOTIFY.clear()
     ap = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
@@ -1219,7 +1248,9 @@ def _main_impl(argv: list[str] | None = None) -> int:
                          "For second-terminal runs; the /backtest command "
                          "already delivers via ctx.deliver, so it does not "
                          "pass this flag.")
-    args = ap.parse_args(argv)
+    args, _code = _hostile_parse(ap, argv)
+    if _code is not None:
+        return _code
     if args.out is not None and not args.out.strip():
         # "" used to fall through to a fresh temp dir: the
         # operator's output vanished into /tmp with rc0.

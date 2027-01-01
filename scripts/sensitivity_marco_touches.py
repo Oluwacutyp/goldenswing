@@ -29,6 +29,11 @@ _reg_basis = _ilu_reg.module_from_spec(_spec_reg)
 _spec_reg.loader.exec_module(_reg_basis)
 
 def main(argv=None) -> int:
+    if argv is not None and (type(argv) not in (list, tuple)
+            or any(type(t) is not str for t in argv)):
+        print('usage: sensitivity_marco_touches.py '
+              '(no arguments)', file=sys.stderr)
+        return 2
     argv = list([] if argv is None else argv)
     if argv in (["-h"], ["--help"]):
         print('usage: sensitivity_marco_touches.py '

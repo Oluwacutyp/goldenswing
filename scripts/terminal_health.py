@@ -587,6 +587,9 @@ _REPEATABLE = {"current-bundle", "before-bundle", "rebind-proof"}
 
 
 def main(argv=None) -> int:
+    if argv is not None and type(argv) not in (list, tuple):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
     tokens = list(sys.argv[1:] if argv is None else argv)
     if any(type(t) is not str for t in tokens):
         print("usage: bad_input", file=sys.stderr)
