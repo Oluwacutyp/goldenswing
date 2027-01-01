@@ -326,10 +326,35 @@ def _add_common(parser):
                         help="output JSON path (default stdout)")
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _tokens(argv):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        return None
+    repeatable = set()
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            flag = tok[2:].split("=", 1)[0]
+            if flag in seen and flag not in repeatable:
+                return None
+            seen.add(flag)
+    return tokens
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(
+    tokens = _tokens(argv)
+    if tokens is None:
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    parser = _Parser(
         description=__doc__, allow_abbrev=False)
-    subparsers = parser.add_subparsers(dest="mode", required=True)
+    subparsers = parser.add_subparsers(dest="mode", required=True, parser_class=_Parser)
     watch_parser = subparsers.add_parser(
         "watch", allow_abbrev=False,
         help="watch current vs previous delivery audit; "
@@ -341,7 +366,15 @@ def main(argv=None) -> int:
     _add_common(verify_parser)
     verify_parser.add_argument("--receipt", required=True,
                                help="delivery watch JSON")
-    args = parser.parse_args(argv)
+    if tokens in (["-h"], ["--help"]) or (
+            len(tokens) == 2 and not tokens[0].startswith("-")
+            and tokens[1] in ("-h", "--help")):
+        parser.parse_args(tokens)
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    args = parser.parse_args(tokens)
     if getattr(args, "identity_key_env", "GS_TERMINAL_IDENTITY_KEY") != "GS_TERMINAL_IDENTITY_KEY":
         print("usage: identity_key_env_not_allowed", file=sys.stderr)
         return 2

@@ -188,10 +188,35 @@ def _write_atomic(path, payload):
 
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _tokens(argv):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        return None
+    repeatable = {'anchor'} if tokens[:1] == ['chain'] else set()
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            flag = tok[2:].split("=", 1)[0]
+            if flag in seen and flag not in repeatable:
+                return None
+            seen.add(flag)
+    return tokens
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(
+    tokens = _tokens(argv)
+    if tokens is None:
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    parser = _Parser(
         description=__doc__, allow_abbrev=False)
-    sub = parser.add_subparsers(dest="mode", required=True)
+    sub = parser.add_subparsers(dest="mode", required=True, parser_class=_Parser)
     mint = sub.add_parser("mint", allow_abbrev=False)
     mint.add_argument("--index", required=True)
     mint.add_argument("--role", required=True,
@@ -272,7 +297,15 @@ def main(argv=None) -> int:
                        required=True, metavar="PATH",
                        help="anchor record JSON in kept "
                             "order (repeatable)")
-    args = parser.parse_args(argv)
+    if tokens in (["-h"], ["--help"]) or (
+            len(tokens) == 2 and not tokens[0].startswith("-")
+            and tokens[1] in ("-h", "--help")):
+        parser.parse_args(tokens)
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    args = parser.parse_args(tokens)
     try:
         if args.mode == "chain":
             anchors = []
