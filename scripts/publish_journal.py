@@ -549,6 +549,32 @@ import fcntl
 import hashlib
 import hmac
 import json
+
+
+def _strict_loads(text):
+    """JSON refusing duplicate keys / non-finite constants.
+
+    Duplicate keys read last-wins: a row stating
+    row_basis_applies true then false skipped the
+    append-basis check, a checkpoint manifest stating
+    format 999 then 1 resumed, and a publish receipt
+    stating a foreign dir hash then the matching one
+    chained.  Ambiguous or non-finite input is
+    malformed, named generically.
+    """
+    def _no_dupes(pairs):
+        doc = {}
+        for key, value in pairs:
+            if key in doc:
+                raise ValueError("duplicate JSON key")
+            doc[key] = value
+        return doc
+
+    def _no_constant(_name):
+        raise ValueError("non-finite JSON constant")
+
+    return json.loads(text, object_pairs_hook=_no_dupes,
+                      parse_constant=_no_constant)
 import os
 import re
 import secrets
@@ -1299,9 +1325,8 @@ def _parse_append_entries(raw, derived_key,
                 doc[k] = v
             return doc
         try:
-            doc = json.loads(
-                line.decode("utf-8"),
-                object_pairs_hook=_no_dupes)
+            doc = _strict_loads(
+                line.decode("utf-8"))
         except (ValueError, UnicodeDecodeError,
                 RecursionError) as exc:
             raise PublishRefused(
@@ -1670,8 +1695,7 @@ def _append_receipt_check(directory, state,
                     raise ValueError("duplicate key")
                 _d[_k] = _v
             return _d
-        doc = json.loads(_raw.decode("utf-8"),
-                         object_pairs_hook=_no_dupes)
+        doc = _strict_loads(_raw.decode("utf-8"))
     except (PublishRefused, OSError, ValueError,
             UnicodeDecodeError) as exc:
         return ("configured_blocked",
@@ -1932,7 +1956,7 @@ def _write_append_receipt(directory, state,
     if os.path.lexists(path):
         try:
             _praw = _read_append_log(path)
-            _pdoc = json.loads(
+            _pdoc = _strict_loads(
                 _praw.decode("utf-8"))
             if type(_pdoc) is dict and _pdoc.get(
                     "dir_id_hash") == \
@@ -1988,7 +2012,7 @@ def _write_append_receipt(directory, state,
     if _prev_hash != "0" * 64 and os.path.lexists(
             path):
         try:
-            _cdoc = json.loads(
+            _cdoc = _strict_loads(
                 _read_append_log(path).decode(
                     "utf-8"))
         except (PublishRefused, OSError, ValueError,
@@ -2769,8 +2793,7 @@ def _parse_anchor(raw, derived_key, allow_unauthenticated):
             doc[k] = v
         return doc
     try:
-        doc = json.loads(raw.decode("utf-8"),
-                         object_pairs_hook=_no_dupes)
+        doc = _strict_loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError,
             RecursionError) as exc:
         raise PublishRefused(
@@ -4823,8 +4846,7 @@ def _load_state(directory, derived_key=None, dir_fd=None,
             doc[k] = v
         return doc
     try:
-        doc = json.loads(raw.decode("utf-8"),
-                         object_pairs_hook=_no_dupes)
+        doc = _strict_loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError,
             RecursionError) as exc:
         raise PublishRefused(
@@ -6284,12 +6306,10 @@ def _load_journal(directory: Path, key=None,
         raise ValueError(f"non-finite constant {name}")
 
     try:
-        doc = json.loads(
+        doc = _strict_loads(
             (_read_at(_lock_fd, JOURNAL_NAME)
              if _lock_fd is not None
-             else path.read_bytes()).decode("utf-8"),
-            object_pairs_hook=_no_dupes,
-            parse_constant=_no_constant)
+             else path.read_bytes()).decode("utf-8"))
     except (OSError, ValueError, UnicodeDecodeError,
             RecursionError) as exc:
         raise PublishRefused(

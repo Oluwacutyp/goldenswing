@@ -61,6 +61,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+
+
+def _strict_loads(text):
+    """JSON refusing duplicate keys / non-finite constants.
+
+    Duplicate keys read last-wins: a row stating
+    row_basis_applies true then false skipped the
+    append-basis check, a checkpoint manifest stating
+    format 999 then 1 resumed, and a publish receipt
+    stating a foreign dir hash then the matching one
+    chained.  Ambiguous or non-finite input is
+    malformed, named generically.
+    """
+    def _no_dupes(pairs):
+        doc = {}
+        for key, value in pairs:
+            if key in doc:
+                raise ValueError("duplicate JSON key")
+            doc[key] = value
+        return doc
+
+    def _no_constant(_name):
+        raise ValueError("non-finite JSON constant")
+
+    return json.loads(text, object_pairs_hook=_no_dupes,
+                      parse_constant=_no_constant)
 import os
 import pickle
 import shutil
@@ -175,7 +201,7 @@ def _journal_last_line_parses(path: Path, n_lines: int) -> bool:
     if last is None:
         return False
     try:
-        json.loads(last)
+        _strict_loads(last)
     except Exception:  # noqa: BLE001 -- any parse failure = untrusted
         return False
     return True
@@ -557,7 +583,7 @@ def read_checkpoint(tmp: Path, params: dict) -> dict | None:
         print("[ckpt] no manifest in tmpdir; fresh start", flush=True)
         return None
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        manifest = _strict_loads(manifest_path.read_text(encoding="utf-8-sig"))
     except Exception as exc:  # noqa: BLE001 -- corrupt manifest
         print(f"[ckpt] manifest unreadable ({exc!r}); treating as absent", flush=True)
         return None
