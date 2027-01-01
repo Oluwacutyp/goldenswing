@@ -24,7 +24,21 @@ _reg_basis = _ilu_reg.module_from_spec(_spec_reg)
 _spec_reg.loader.exec_module(_reg_basis)
 
 def _main(argv: list[str] | None = None) -> int:
+    # Exact argv snapshot (hostile25): argv=123 crashed
+    # list(); string argv char-split into the delegate.
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings \u2014 refusing",
+                  file=sys.stderr)
+            return 2
+        argv = list(argv)
     _args = sys.argv[1:] if argv is None else argv
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in _args) and len(_args) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return 2
     if list(_args) in (["-h"], ["--help"]):
         return _delegate(_args)
     print(_reg_basis.basis_line("backtest4.py"))

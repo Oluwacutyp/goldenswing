@@ -264,10 +264,42 @@ def ha_close(df):
     return ha_o, ha_c
 
 
+
+def _hostile_parse(parser, argv, guard=None):
+    """Exact argv snapshot + help-sole + generic refusal
+    (hostile25): non-list argv crashed, guard/argparse
+    echoed unknown/duplicate/positional secret tokens."""
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings \u2014 refusing",
+                  file=sys.stderr)
+            return None, 2
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            _toks = guard(parser, argv) if guard else argv
+            return parser.parse_args(_toks), None
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        return None, code
+
 def main(argv=None):
     _ap = argparse.ArgumentParser(allow_abbrev=False)
-    _ap.parse_args(_argv_guard(
-        _ap, argv))
+    _args, _code = _hostile_parse(_ap, argv, _argv_guard)
+    if _code is not None:
+        return _code
     m1, m5, m15, h1, h4 = (load(t) for t in
                            ("M1", "M5", "M15", "H1", "H4"))
     res = {}

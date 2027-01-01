@@ -261,6 +261,37 @@ def _print_summary(summary) -> int:
     return 0
 
 
+
+def _hostile_parse(parser, argv, guard=None):
+    """Exact argv snapshot + help-sole + generic refusal
+    (hostile25): non-list argv crashed, guard/argparse
+    echoed unknown/duplicate/positional secret tokens."""
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings \u2014 refusing",
+                  file=sys.stderr)
+            return None, 2
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            _toks = guard(parser, argv) if guard else argv
+            return parser.parse_args(_toks), None
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        return None, code
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="GoldenSwing $12 Exness-model paper loop "
@@ -275,7 +306,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="process new closed bars since the last tick, "
                          "then exit (cron mode; state in "
                          "data/exness12/paper_state/)")
-    args = ap.parse_args(_argv_guard(ap, argv))
+    args, _code = _hostile_parse(ap, argv, _argv_guard)
+    if _code is not None:
+        return _code
     if args.max_bars is not None and not 0 < args.max_bars <= 1_000_000:
         ap.error("--max-bars must be in (0, 1000000]")
     if not math.isfinite(args.poll_seconds) \

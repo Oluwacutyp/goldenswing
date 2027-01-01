@@ -344,6 +344,15 @@ def main(argv: list[str] | None = None) -> dict:
     experiments/COSTGATE.md); this demo must print the same numbers —
     the two paths agree by construction (same keep_fn, same harness).
     """
+    # Exact argv snapshot (hostile25): argv=123 crashed
+    # list(); string argv char-split past the usage door.
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings \u2014 refusing",
+                  file=sys.stderr)
+            return 2
+        argv = list(argv)
     if argv is None:
         argv = sys.argv[1:]
     print(_reg_basis.basis_line("experiment_salvage.py"))

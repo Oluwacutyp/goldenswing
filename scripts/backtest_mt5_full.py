@@ -682,6 +682,37 @@ def _write_report(path, text) -> bool:
         _os.close(fd)
 
 
+
+def _hostile_parse(parser, argv, guard=None):
+    """Exact argv snapshot + help-sole + generic refusal
+    (hostile25): non-list argv crashed, guard/argparse
+    echoed unknown/duplicate/positional secret tokens."""
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("argv is not a list of strings \u2014 refusing",
+                  file=sys.stderr)
+            return None, 2
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            _toks = guard(parser, argv) if guard else argv
+            return parser.parse_args(_toks), None
+    except SystemExit as exc:
+        code = int(exc.code or 0)
+        if code:
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+        return None, code
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
     ap.add_argument("--coverage", action=_OnceAction, nargs=0, const=True,
@@ -731,7 +762,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--telegram-chat", action=_OnceAction, type=str, default=None,
                     help="Telegram chat id (default: "
                          "$GS_TELEGRAM_CHAT_ID or 5478650254)")
-    args = ap.parse_args(argv)
+    args, _code = _hostile_parse(ap, argv)
+    if _code is not None:
+        return _code
     print(_reg_basis.basis_line("backtest_mt5_full.py"))
     for refusal in (_symbol_refusal(args.symbol),
                     _chat_refusal(args.telegram_chat)):
