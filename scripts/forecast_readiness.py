@@ -20,7 +20,9 @@ manifest.json object; blocks strict JSON >=1 block record, mtime
 neither stale (>7d) nor future-dated; causal strict JSON
 {"status":"PASS","causal":true} (substring earns nothing); measured
 thresholds must meet 0.55<=p5 AUC<=1, 0<=ECE<=0.10,
-0.50<friction<=1, stability>=3, null/missing/impossible fails. Stdlib only, no network.
+0.50<friction<=1, stability>=3, null/missing/impossible fails;
+now must be finite epoch seconds in datetime range, hostile
+now earns no recency or park. Stdlib only, no network.
 
 Usage: forecast_readiness.py [--decision bundle|park]
  [--park-reason TEXT --review-date YYYY-MM-DD] [--bundle DIR]
@@ -56,7 +58,18 @@ def _strict_json_file(path):
         # missing piece -- never a crash with no verdict.
         raise ValueError("nested too deeply") from None
 
-def _num(v): return type(v) in (int, float) and math.isfinite(v)
+def _num(v):
+    if type(v) not in (int, float): return False
+    try: return math.isfinite(v)
+    except OverflowError: return False
+
+# Datetime-representable epoch range; hostile now outside it
+# (inf/NaN/str/bool/huge) crashed age/park maths with no
+# verdict, and bool now parked at the epoch.
+NOW_MIN, NOW_MAX = -62135596800, 253402300799
+
+def _now_ok(now):
+    return _num(now) and NOW_MIN <= now <= NOW_MAX
 
 def _bundle_ok(bundle):
     if not bundle or os.path.islink(bundle) or not os.path.isdir(bundle):
@@ -72,6 +85,7 @@ def _blocks_ok(blocks, now):
     present = type(records) is list and len(records) >= 1 \
         and all(type(r) is dict and bool(r) for r in records)
     if not present: return False, False
+    if not _now_ok(now): return True, False
     age = now - os.path.getmtime(blocks)
     return True, -FUTURE_SKEW_S <= age <= FRESH_BLOCK_MAX_AGE_S
 
@@ -100,6 +114,10 @@ def readiness(bundle="", blocks="", causal_pass="", now=None,
     now = time.time() if now is None else now
     decision = str(decision or "").strip().lower()
     checks, missing = {}, []
+    checks["now_valid"] = _now_ok(now)
+    if not checks["now_valid"]:
+        missing.append("valid now timestamp (finite epoch seconds; "
+                       "hostile now earns no recency or park)")
     checks["mt5_bundle_manifest"] = _bundle_ok(bundle)
     if not checks["mt5_bundle_manifest"]:
         missing.append("fit MT5 bundle dir with strict manifest.json "
@@ -128,14 +146,16 @@ def readiness(bundle="", blocks="", causal_pass="", now=None,
                        "(p5>=0.55, ECE<=0.10, friction>0.50, "
                        "stability>=3)")
     park_valid = False
-    if decision == "park":
+    if decision == "park" and checks["now_valid"]:
         try:
             review = datetime.date.fromisoformat(str(review_date))
             today = datetime.datetime.fromtimestamp(
                 now, datetime.timezone.utc).date()
-            park_valid = bool(str(park_reason).strip()) and review > today
-        except ValueError:
+            park_valid = bool(str(park_reason).strip()) \
+                and review > today
+        except (ValueError, OverflowError, OSError):
             park_valid = False
+    if decision == "park":
         if not park_valid:
             missing.append("park decision needs a reason and a future "
                            "--review-date YYYY-MM-DD")
