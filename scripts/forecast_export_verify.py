@@ -154,9 +154,25 @@ def _parse_args(parser, argv):
     --help still prints to stdout, exit codes preserved."""
     import contextlib
     import io
+    # Exact argv snapshot + help sole door (hostile21,
+    # mirrors fresh ingest/remeasure): non-list/non-str
+    # argv crashed in argparse, --help swallowed junk.
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("invalid arguments (see --help)",
+                  file=sys.stderr)
+            raise SystemExit(2)
+        argv = list(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        raise SystemExit(2)
     try:
         with contextlib.redirect_stderr(io.StringIO()):
-            return parser.parse_args(argv)
+            return parser.parse_args(toks)
     except SystemExit as exc:
         if exc.code:
             print("invalid arguments (see --help)",

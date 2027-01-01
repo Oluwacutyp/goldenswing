@@ -110,6 +110,12 @@ def _argv_ok(tokens) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Exact argv shape (hostile21): non-list argv crashed
+    # list() before _argv_ok could refuse it.
+    if argv is not None and type(argv) not in (list, tuple):
+        print("live runner: unrecognized arguments "
+              "(value redacted)", file=sys.stderr)
+        return 2
     tokens = list(sys.argv[1:] if argv is None else argv)
     if not _argv_ok(tokens):
         print("live runner: unrecognized arguments "

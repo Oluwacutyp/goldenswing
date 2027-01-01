@@ -81,6 +81,14 @@ def _parse_args(parser, argv):
     stderr verbatim)."""
     # CLI path too (round10): argv=None let argparse echo
     # a secret-shaped flag to stderr verbatim.
+    toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        # --help swallowed junk exit 0 (hostile21, mirrors
+        # fresh gate/pipeline/train): help is a sole door.
+        print("invalid arguments (see --help)",
+              file=sys.stderr)
+        return None, 2
     import contextlib
     import io
     try:

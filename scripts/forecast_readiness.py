@@ -191,7 +191,19 @@ def main(argv=None):
     ap.add_argument("--causal-pass", default=os.environ.get("GS_CAUSAL_PASS", ""))
     ap.add_argument("--measured", default=os.environ.get("GS_MEASURED") or None)
     ap.add_argument("--check", action="store_true")
+    # Exact argv snapshot + help sole door (hostile21):
+    # non-list argv crashed list(), --help swallowed junk.
+    if argv is not None:
+        if type(argv) not in (list, tuple) or any(
+                type(tok) is not str for tok in argv):
+            print("usage error -- refusing", file=sys.stderr)
+            return 2
+        argv = list(argv)
     toks = list(sys.argv[1:] if argv is None else argv)
+    if any(tok.split("=", 1)[0] in ("-h", "--help")
+           for tok in toks) and len(toks) > 1:
+        print("usage error -- refusing", file=sys.stderr)
+        return 2
     flags = ("--decision", "--park-reason", "--review-date",
              "--bundle", "--blocks", "--causal-pass",
              "--measured", "--check")

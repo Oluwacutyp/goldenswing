@@ -96,7 +96,21 @@ def measure(spec, frames, approach):
 
 
 def main(argv) -> int:
-    if len(argv) < 2 or argv[1].startswith("-"):
+    # Exact argv snapshot + help sole door (hostile21,
+    # mirrors remeasure siblings): non-list/non-str argv
+    # crashed startswith/set, str argv char-split and
+    # echoed, unknown names echoed verbatim.
+    if type(argv) not in (list, tuple) or any(
+            type(tok) is not str for tok in argv):
+        print("usage: entry_approach.py <export_dir> [name ...]",
+              file=sys.stderr)
+        return 2
+    argv = list(argv)
+    if argv[1:] in (["-h"], ["--help"]):
+        print("usage: entry_approach.py <export_dir> [name ...]")
+        return 0
+    if len(argv) < 2 or not argv[1].strip() \
+            or argv[1].startswith("-"):
         print("usage: entry_approach.py <export_dir> [name ...]",
               file=sys.stderr)
         return 2
@@ -108,17 +122,22 @@ def main(argv) -> int:
     specs = {s.name: s for s in PLAYBOOK_REGISTRY}
     missing = want - set(specs)
     if missing:
-        print(f"unregistered names: {sorted(missing)}",
-              file=sys.stderr)
+        print("unregistered names: each must be a "
+              "registered playbook", file=sys.stderr)
         return 2
     outside = want - set(WIRE_FAIL_28)
     if outside:
         # Registered-but-unlisted names used to print nothing and
         # exit 0 (the loop only walks the 28).
-        print(f"not in the wire-fail 28: {sorted(outside)}",
-              file=sys.stderr)
+        print("not in the wire-fail 28: each name must "
+              "be a wire-fail earner", file=sys.stderr)
         return 2
-    frames = load_frames(argv[1])
+    try:
+        frames = load_frames(argv[1])
+    except (OSError, ValueError, KeyError, RecursionError,
+            MemoryError):
+        print("cannot load export frames", file=sys.stderr)
+        return 2
     for name in WIRE_FAIL_28:
         if name not in want:
             continue
