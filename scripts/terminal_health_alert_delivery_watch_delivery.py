@@ -353,11 +353,38 @@ def _add_common(parser):
                         help="output JSON path (default stdout)")
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Named codes only; argv values are never echoed
+        # (hostile27: bare argparse echoed secret tokens).
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+_REPEATABLE = {'ack', 'prior-receipt', 'delivery-record'}
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(
+    if argv is not None and type(argv) not in (list, tuple):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            name = tok[2:].split("=", 1)[0]
+            if name not in _REPEATABLE:
+                if name in seen:
+                    print("usage: bad_input", file=sys.stderr)
+                    return 2
+                seen.add(name)
+    parser = _Parser(
         description=__doc__, allow_abbrev=False)
-    subparsers = parser.add_subparsers(dest="mode",
-                                       required=True)
+    subparsers = parser.add_subparsers(
+        dest="mode", required=True, parser_class=_Parser)
     audit_parser = subparsers.add_parser(
         "audit", allow_abbrev=False,
         help="audit declared watch-escalation delivery/ack "
@@ -370,7 +397,18 @@ def main(argv=None) -> int:
     _add_common(verify_parser)
     verify_parser.add_argument("--receipt", required=True,
                                help="watch-delivery JSON")
-    args = parser.parse_args(argv)
+    if tokens in (["-h"], ["--help"]):
+        parser.print_help()
+        return 0
+    if len(tokens) == 2 and tokens[0] in ("audit", "verify") \
+            and tokens[1] in ("-h", "--help"):
+        (audit_parser if tokens[0] == "audit"
+         else verify_parser).print_help()
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    args = parser.parse_args(tokens)
     if getattr(args, "identity_key_env", "GS_TERMINAL_IDENTITY_KEY") != "GS_TERMINAL_IDENTITY_KEY":
         print("usage: identity_key_env_not_allowed", file=sys.stderr)
         return 2
