@@ -576,10 +576,33 @@ def _keymap_from_args(args, identity_key):
     return identity_keys, proofs or None
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Named codes only; argv values are never echoed.
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+_REPEATABLE = {"current-bundle", "before-bundle", "rebind-proof"}
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(
-        description=__doc__, allow_abbrev=False)
-    subparsers = parser.add_subparsers(dest="mode", required=True)
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            name = tok[2:].split("=", 1)[0]
+            if name not in _REPEATABLE:
+                if name in seen:
+                    print("usage: bad_input", file=sys.stderr)
+                    return 2
+                seen.add(name)
+    parser = _Parser(description=__doc__, allow_abbrev=False)
+    subparsers = parser.add_subparsers(
+        dest="mode", required=True, parser_class=_Parser)
     score_parser = subparsers.add_parser(
         "score", allow_abbrev=False, help="score terminal health; read-only, "
                       "never deletes or sends")
@@ -590,7 +613,18 @@ def main(argv=None) -> int:
     _add_common(verify_parser)
     verify_parser.add_argument("--receipt", required=True,
                                help="health receipt JSON")
-    args = parser.parse_args(argv)
+    if tokens in (["-h"], ["--help"]):
+        parser.print_help()
+        return 0
+    if len(tokens) == 2 and tokens[0] in ("score", "verify") \
+            and tokens[1] in ("-h", "--help"):
+        (score_parser if tokens[0] == "score"
+         else verify_parser).print_help()
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    args = parser.parse_args(tokens)
     if getattr(args, "identity_key_env",
                "GS_TERMINAL_IDENTITY_KEY") \
             != "GS_TERMINAL_IDENTITY_KEY":
