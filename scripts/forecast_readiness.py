@@ -19,8 +19,8 @@ Strict pieces: bundle real non-symlink dir with strict JSON
 manifest.json object; blocks strict JSON >=1 block record, mtime
 neither stale (>7d) nor future-dated; causal strict JSON
 {"status":"PASS","causal":true} (substring earns nothing); measured
-thresholds must meet p5 AUC>=0.55, ECE<=0.10, friction>0.50,
-stability>=3, null/missing fails. Stdlib only, no network.
+thresholds must meet 0.55<=p5 AUC<=1, 0<=ECE<=0.10,
+0.50<friction<=1, stability>=3, null/missing/impossible fails. Stdlib only, no network.
 
 Usage: forecast_readiness.py [--decision bundle|park]
  [--park-reason TEXT --review-date YYYY-MM-DD] [--bundle DIR]
@@ -84,9 +84,9 @@ def _measured_ok(measured):
     if type(measured) is not dict: return False
     auc, ece = measured.get("p5_auc"), measured.get("ece")
     fric, stab = measured.get("friction"), measured.get("stability")
-    return _num(auc) and auc >= THRESHOLDS["p5_auc_min"] \
-        and _num(ece) and ece <= THRESHOLDS["ece_max"] \
-        and _num(fric) and fric > THRESHOLDS["friction_min"] \
+    return _num(auc) and THRESHOLDS["p5_auc_min"] <= auc <= 1 \
+        and _num(ece) and 0 <= ece <= THRESHOLDS["ece_max"] \
+        and _num(fric) and THRESHOLDS["friction_min"] < fric <= 1 \
         and type(stab) is int and stab >= THRESHOLDS["stability_min"]
 
 def readiness(bundle="", blocks="", causal_pass="", now=None,
