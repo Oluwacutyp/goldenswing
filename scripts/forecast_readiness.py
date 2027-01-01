@@ -28,7 +28,7 @@ Usage: forecast_readiness.py [--decision bundle|park]
 Env: GS_DECISION GS_MT5_BUNDLE GS_FRESH_BLOCKS GS_CAUSAL_PASS GS_MEASURED.
 --check exits 1 while BLOCKED (until gate, not this tool, earns live).
 """
-import argparse, datetime, json, math, os, time
+import argparse, contextlib, datetime, io, json, math, os, sys, time
 
 THRESHOLDS = {"p5_auc_min": 0.55, "ece_max": 0.10,
               "friction_min": 0.50, "stability_min": 3}
@@ -47,9 +47,14 @@ def _strict_json_file(path):
             doc[k] = v
         return doc
     def _no_const(name): raise ValueError(f"non-finite {name}")
-    with open(path, encoding="utf-8") as fh:
-        return json.load(fh, object_pairs_hook=_no_dupes,
-                         parse_constant=_no_const)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh, object_pairs_hook=_no_dupes,
+                             parse_constant=_no_const)
+    except RecursionError:
+        # Hostile nesting is unreadable evidence, a named
+        # missing piece -- never a crash with no verdict.
+        raise ValueError("nested too deeply") from None
 
 def _num(v): return type(v) in (int, float) and math.isfinite(v)
 
@@ -166,7 +171,35 @@ def main(argv=None):
     ap.add_argument("--causal-pass", default=os.environ.get("GS_CAUSAL_PASS", ""))
     ap.add_argument("--measured", default=os.environ.get("GS_MEASURED") or None)
     ap.add_argument("--check", action="store_true")
-    a = ap.parse_args(argv)
+    toks = list(sys.argv[1:] if argv is None else argv)
+    flags = ("--decision", "--park-reason", "--review-date",
+             "--bundle", "--blocks", "--causal-pass",
+             "--measured", "--check")
+    seen = set()
+    for tok in toks:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            print("usage error -- refusing", file=sys.stderr)
+            return 2
+        name = tok.split("=", 1)[0]
+        if name in flags:
+            if name in seen:
+                # Argparse last-wins silently replaced the
+                # first stated decision/path; refuse.
+                print(f"duplicate flag {name} -- refusing",
+                      file=sys.stderr)
+                return 2
+            seen.add(name)
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            a = ap.parse_args(toks)
+    except SystemExit as exc:
+        if exc.code == 0:
+            raise
+        # Never echo an unknown/secret-shaped token.
+        print("usage error -- refusing", file=sys.stderr)
+        return 2
     report = readiness(a.bundle, a.blocks, a.causal_pass,
                        decision=a.decision, park_reason=a.park_reason,
                        review_date=a.review_date, measured=a.measured)
