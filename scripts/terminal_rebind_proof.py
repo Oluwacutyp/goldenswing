@@ -169,8 +169,33 @@ def _write_atomic(path, payload):
                 pass
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _tokens(argv):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        return None
+    repeatable = set()
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            flag = tok[2:].split("=", 1)[0]
+            if flag in seen and flag not in repeatable:
+                return None
+            seen.add(flag)
+    return tokens
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    tokens = _tokens(argv)
+    if tokens is None:
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    parser = _Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--old-bundle", required=True,
                         help="bundle captured under the "
                              "retired generation")
@@ -201,13 +226,13 @@ def main(argv=None) -> int:
                         help="proof JSON path; must not exist "
                              "or resolve to an input "
                              "(default stdout)")
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if sum(1 for a in raw_argv
-           if a == "--archive-index"
-           or a.startswith("--archive-index=")) > 1:
-        print("usage: archive_index_repeated", file=sys.stderr)
+    if tokens in (["-h"], ["--help"]):
+        parser.parse_args(tokens)
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
         return 2
-    args = parser.parse_args(argv)
+    args = parser.parse_args(tokens)
     # Env names pinned: swapping active/prev roles via
     # flags must refuse, never mint reversed generations.
     if args.identity_key_env != "GS_TERMINAL_IDENTITY_KEY":

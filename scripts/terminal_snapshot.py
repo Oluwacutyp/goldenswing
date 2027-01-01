@@ -187,8 +187,33 @@ def _write_all_atomic(outputs) -> None:
         raise
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _tokens(argv):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        return None
+    repeatable = set()
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            flag = tok[2:].split("=", 1)[0]
+            if flag in seen and flag not in repeatable:
+                return None
+            seen.add(flag)
+    return tokens
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__,
+    tokens = _tokens(argv)
+    if tokens is None:
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    parser = _Parser(description=__doc__,
                                      allow_abbrev=False)
     parser.add_argument("--symbol", required=True)
     parser.add_argument("--initialize", action="store_true",
@@ -219,12 +244,13 @@ def main(argv=None) -> int:
         "--expected-build-sha", default=None,
         help="require the stamped build sha to match "
              "(default: GS_BUILD_SHA env)")
-    args = parser.parse_args(argv)
-    _flags = [a.split("=", 1)[0] for a in (argv or sys.argv[1:])
-              if a.startswith("--")]
-    if len(_flags) != len(set(_flags)):
-        print("usage: duplicate flag refused", file=sys.stderr)
+    if tokens in (["-h"], ["--help"]):
+        parser.parse_args(tokens)
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
         return 2
+    args = parser.parse_args(tokens)
 
     # Usage + output guards first: a refused path or bad argument
     # must never launch/execute the pinned terminal binary.

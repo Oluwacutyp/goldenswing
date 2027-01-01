@@ -260,8 +260,33 @@ def _write_atomic(path, payload):
             f"out_unwritable:{type(exc).__name__}") from exc
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _tokens(argv):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if any(type(t) is not str for t in tokens):
+        return None
+    repeatable = {'rebind-proof'}
+    seen = set()
+    for tok in tokens:
+        if tok.startswith("--"):
+            flag = tok[2:].split("=", 1)[0]
+            if flag in seen and flag not in repeatable:
+                return None
+            seen.add(flag)
+    return tokens
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__,
+    tokens = _tokens(argv)
+    if tokens is None:
+        print("usage: bad_input", file=sys.stderr)
+        return 2
+    parser = _Parser(description=__doc__,
                                      allow_abbrev=False)
     parser.add_argument("--runbook", action="store_true",
                         help="print the ordered host runbook")
@@ -310,15 +335,13 @@ def main(argv=None) -> int:
                              "GS_TERMINAL_PREV_IDENTITY_KEY)")
     parser.add_argument("--out", default=None,
                         help="verdict JSON path (default stdout)")
-    args = parser.parse_args(argv)
-    _flags = [a.split("=", 1)[0]
-              for a in (argv or sys.argv[1:])
-              if a.startswith("--")
-              and a.split("=", 1)[0] != "--rebind-proof"]
-    if len(_flags) != len(set(_flags)):
-        print("usage: duplicate flag refused",
-              file=sys.stderr)
+    if tokens in (["-h"], ["--help"]):
+        parser.parse_args(tokens)
+        return 0
+    if any(t in ("-h", "--help") for t in tokens):
+        print("usage: bad_input", file=sys.stderr)
         return 2
+    args = parser.parse_args(tokens)
 
     if args.runbook:
         combined = [name for name in (
