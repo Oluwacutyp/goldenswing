@@ -5,6 +5,7 @@ method x every exit mode.  Gate ablations on combined entries.
 """
 import argparse
 import json
+import sys
 
 from goldenswing.playbooks.strategy_breadth import load
 from goldenswing.playbooks.trend_following import (
@@ -36,9 +37,44 @@ def _basis(row, source, rule, scope="population"):
 
 _FLAT = _sn_basis.FLAT_SPREAD_SOURCE
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _argv_guard(parser, argv):
+    """Hostile argv named generically, never echoed:
+    non-str crash, --help-plus-junk exit 0 and unknown
+    flag echo in bare parse_args (hostile14)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for tok in tokens:
+        if tok == "--":
+            break
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error("duplicate flag")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error("unknown flag")
+            if "h" in seen:
+                parser.error("duplicate flag")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
 def main(argv=None):
     # argv used to be ignored: --help/junk started a full replay.
-    argparse.ArgumentParser(description=__doc__, allow_abbrev=False).parse_args(argv)
+    _ap = _Parser(description=__doc__, allow_abbrev=False)
+    _ap.parse_args(_argv_guard(_ap, argv))
     frames = {tf: load(tf) for tf in ("D1", "H4", "H1", "M15", "M5")}
     out = {}
     for tf in ("H1", "M15", "M5"):

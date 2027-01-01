@@ -26,6 +26,12 @@ def _basis(row, source, rule, scope="population"):
 
 _FLAT = _sn_basis.FLAT_SPREAD_SOURCE
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def _argv_guard(parser, argv):
     """Duplicate flags (argparse last-wins) and --help-plus-junk
     (help swallows the rest) silently changed the run; refuse.
@@ -40,14 +46,14 @@ def _argv_guard(parser, argv):
         if tok.startswith("--") and len(tok) > 2:
             name = tok[2:].split("=", 1)[0]
             if name in seen:
-                parser.error(f"duplicate flag --{name}")
+                parser.error("duplicate flag")
             seen.add(name)
         elif tok.startswith("-") and tok != "-" \
                 and not tok[1].isdigit():
             if tok != "-h":
-                parser.error(f"unknown flag {tok}")
+                parser.error("unknown flag")
             if "h" in seen:
-                parser.error("duplicate flag -h")
+                parser.error("duplicate flag")
             seen.add("h")
     if ("help" in seen or "h" in seen) and len(tokens) > 1:
         parser.error("--help takes no other arguments")
@@ -57,7 +63,7 @@ def _argv_guard(parser, argv):
 
 def main(argv=None):
     # argv used to be ignored: --help/junk started a full replay.
-    _ap = argparse.ArgumentParser(description=__doc__,
+    _ap = _Parser(description=__doc__,
                                   allow_abbrev=False)
     _ap.parse_args(_argv_guard(_ap, argv))
     h1, h4 = load("H1"), load("H4")
