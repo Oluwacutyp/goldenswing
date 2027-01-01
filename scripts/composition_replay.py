@@ -6,6 +6,7 @@ Spread $0.24, stop-first, non-overlap headline.
 from __future__ import annotations
 
 import argparse
+import sys
 import json
 from pathlib import Path
 
@@ -123,9 +124,53 @@ def _subset(trades, direction):
         "sequential_exit_bar_v1")
 
 
-def main() -> int:
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _argv_guard(parser, argv):
+    """Hostile argv named generically, never echoed:
+    non-str crash, --help-plus-junk exit 0 and unknown
+    flag echo in bare parse_args (hostile15)."""
+    if argv is None:
+        tokens = list(sys.argv[1:])
+    elif type(argv) in (str, bytes):
+        parser.error("argv must be a token list")
+    else:
+        try:
+            tokens = list(argv)
+        except TypeError:
+            parser.error("argv must be a token list")
+    seen = set()
+    for tok in tokens:
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok == "--":
+            break
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error("duplicate flag")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error("unknown flag")
+            if "h" in seen:
+                parser.error("duplicate flag")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
+def main(argv=None) -> int:
     # argv used to be ignored: --help/junk started a full replay.
-    argparse.ArgumentParser(allow_abbrev=False, description=__doc__).parse_args()
+    _ap = _Parser(allow_abbrev=False, description=__doc__)
+    _ap.parse_args(_argv_guard(_ap, argv))
     m15, m5, h1, h4, d1 = (load(t) for t in
                            ("M15", "M5", "H1", "H4", "D1"))
     ctx = build_context(m15, m5, h1, h4)

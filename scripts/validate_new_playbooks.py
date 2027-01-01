@@ -129,11 +129,54 @@ def load() -> pd.DataFrame:
         df[["open", "high", "low", "close", "volume"]], DATA.name)
 
 
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _argv_guard(parser, argv):
+    """Hostile argv named generically, never echoed:
+    non-str crash, --help-plus-junk exit 0 and unknown
+    flag echo in bare parse_args (hostile15)."""
+    if argv is None:
+        tokens = list(sys.argv[1:])
+    elif type(argv) in (str, bytes):
+        parser.error("argv must be a token list")
+    else:
+        try:
+            tokens = list(argv)
+        except TypeError:
+            parser.error("argv must be a token list")
+    seen = set()
+    for tok in tokens:
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok == "--":
+            break
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error("duplicate flag")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error("unknown flag")
+            if "h" in seen:
+                parser.error("duplicate flag")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
 def main(argv: list[str] | None = None) -> int:
     # argv used to be ignored entirely: --help started the full
     # measurement.  argparse owns it now (unknown -> rc2).
-    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    ap.parse_args(argv)
+    ap = _Parser(description=__doc__, allow_abbrev=False)
+    ap.parse_args(_argv_guard(ap, argv))
     print(_reg_basis.basis_line("validate_new_playbooks.py"))
     try:
         df = load()

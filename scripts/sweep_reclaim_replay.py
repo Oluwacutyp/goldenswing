@@ -6,6 +6,7 @@ $0.24/trade charged in R, stop-first, hold 64 M15 bars.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -161,15 +162,57 @@ def stats(rs) -> dict:
             "h2": round(float(rs[half:].mean()), 3)}, _FLAT, "cooldown_5_signal_suppression_v1", "population_once_subsets_inherit")
 
 
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print("usage: bad_input", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _argv_guard(parser, argv):
+    """Hostile argv named generically, never echoed:
+    non-str crash, --help-plus-junk exit 0 and unknown
+    flag echo in bare parse_args (hostile15)."""
+    if argv is None:
+        tokens = list(sys.argv[1:])
+    elif type(argv) in (str, bytes):
+        parser.error("argv must be a token list")
+    else:
+        try:
+            tokens = list(argv)
+        except TypeError:
+            parser.error("argv must be a token list")
+    seen = set()
+    for tok in tokens:
+        if type(tok) is not str:
+            parser.error("argv must be plain strings")
+        if tok == "--":
+            break
+        if tok.startswith("--") and len(tok) > 2:
+            name = tok[2:].split("=", 1)[0]
+            if name in seen:
+                parser.error("duplicate flag")
+            seen.add(name)
+        elif tok.startswith("-") and tok != "-" \
+                and not tok[1].isdigit():
+            if tok != "-h":
+                parser.error("unknown flag")
+            if "h" in seen:
+                parser.error("duplicate flag")
+            seen.add("h")
+    if ("help" in seen or "h" in seen) and len(tokens) > 1:
+        parser.error("--help takes no other arguments")
+    return tokens
+
+
 def main(argv=None) -> int:
     global EXPORT
-    import argparse
-    ap = argparse.ArgumentParser(
+    ap = _Parser(
         description="Sweep-reclaim replay [export_dir]",
         allow_abbrev=False)
     ap.add_argument("export_dir", nargs="?",
                     default=str(EXPORT))
-    _parsed = ap.parse_args(argv).export_dir
+    _parsed = ap.parse_args(_argv_guard(ap, argv)).export_dir
     if not str(_parsed).strip():
         print('export_dir must not be blank',
               file=sys.stderr)
