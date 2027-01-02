@@ -467,6 +467,12 @@ def _wt_tick(when_s, bid=4000.0):
 
 
 def test_webterminal_future_jump_and_mutated_cache():
+    # Battery92: TS/NOW are import-time stamps; under a
+    # full battery the test runs minutes after collection
+    # and TS+300 stops being a future print.  Re-stamp at
+    # test time — every assertion below is unchanged.
+    TS = int(time.time())
+    NOW = datetime.now(timezone.utc)
     client = _Client()
     feed = WebTerminalFeed(client, "XAUUSD")
     client.cb(_wt_tick(TS + 300))

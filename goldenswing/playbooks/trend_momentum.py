@@ -124,7 +124,33 @@ _SECRET_SYNONYMS = frozenset({
 })
 
 
+import functools as _functools92
+import re as _re92
+
+_SECRET_SYNONYM_RE = _re92.compile(
+    "|".join(_re92.escape(w) for w in _SECRET_SYNONYMS))
+
+
 def _secret_synonym_text(value, _depth=0) -> bool:
+    # Memoized (battery92 batch08): set_situation
+    # re-judged every snapshot string through recursive
+    # reverse/rot13/b64/b32 blobs at every sweep eval
+    # (~44ms per modest snapshot).  The verdict is pure
+    # in (text, depth) — secret_text_r12 is itself
+    # memoized pure — so repeated snapshot strings and
+    # repeated blob nodes (rot13/reverse involutions)
+    # hit instead of re-branching.
+    if type(value) is str:
+        return _secret_synonym_text_cached(value, _depth)
+    return _secret_synonym_text_inner(value, _depth)
+
+
+@_functools92.lru_cache(maxsize=8192)
+def _secret_synonym_text_cached(value, _depth) -> bool:
+    return _secret_synonym_text_inner(value, _depth)
+
+
+def _secret_synonym_text_inner(value, _depth=0) -> bool:
     if type(value) is not str or _depth > 3:
         return False
     # Round13: confusable/zero-width/bidi dress and the
@@ -132,7 +158,7 @@ def _secret_synonym_text(value, _depth=0) -> bool:
     if secret_text_r12(value):
         return True
     norm = "".join(ch for ch in value.lower() if ch.isalnum())
-    if any(word in norm for word in _SECRET_SYNONYMS):
+    if _SECRET_SYNONYM_RE.search(norm):
         return True
     if norm == "login" or value.strip().lower().startswith(
             ("login:", "login =")):

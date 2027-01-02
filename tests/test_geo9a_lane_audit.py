@@ -68,14 +68,25 @@ def test_honest_exact_floors_pass():
     assert assess_r_floor(
         entry_fill=3700.0, stop=3690.0, direction=1,
         targets=[Fraction(7430, 2)])["decision"] == "trade"
-    # Exact Decimal is friction's sizing shape; refused (fail
-    # closed) in r-floor/geometry by declared doctrine.
+    # Exact Decimal is friction's sizing shape and, since
+    # geo14, geometry's exact shape too: measured exact,
+    # exact floor passes and a hair under refuses (the
+    # geo9 refuse-unmeasured doctrine is superseded;
+    # r-floor still refuses Decimal unmeasured).
     assert assess_entry_friction(
         entry=Decimal(3700), stop=Decimal(3690),
         spread_price=Decimal("0.24")).refused is False
     assert assess_geometry(
+        entry=Decimal(3700), invalidation=Decimal(3697),
+        targets=[Decimal(3710)], direction=1,
+        atr=Decimal(10)).refused is False
+    assert assess_geometry(
         entry=Decimal(3700), invalidation=3690.0,
-        targets=[3720.0], direction=1, atr=10.0).refused
+        targets=[Decimal(3710) - Decimal("1e-18")],
+        direction=1, atr=10.0).refused is True
+    assert assess_r_floor(
+        entry_fill=3700.0, stop=3690.0, direction=1,
+        targets=[Decimal(3715)])["decision"] == "refuse"
 
 
 def test_honest_extension_list_and_source_pass():

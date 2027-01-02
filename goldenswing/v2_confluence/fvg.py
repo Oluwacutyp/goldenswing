@@ -310,6 +310,15 @@ class FVGTracker:
         # a few extra for safety. Stores (idx, high, low).
         self._bars: deque[tuple[int, float, float]] = deque(maxlen=keep_bars)
         self.zones: list[FVGZone] = []
+        # Content-keyed soundness memo (battery92): id(zone) ->
+        # (zone, field snapshot, verdict).  ACTIVE/MITIGATED
+        # zones are never age-pruned, so retained zones grow
+        # with history and re-judging every one twice per bar
+        # made a replay O(bars x retained) full checks.  A zone
+        # whose fields are byte-identical to the judged
+        # snapshot keeps its verdict; ANY mutation (forged or
+        # lifecycle) changes the snapshot and re-judges.
+        self._sound_cache: dict = {}
         self.last_idx: int = -1
         # Feed gaps the tracker was told about (gap_before=True): wall-clock
         # bars missed with no backfill. Detection was skipped across them.
@@ -330,8 +339,17 @@ class FVGTracker:
         recorded in state for audit. Callers must treat zones formed around
         a gap as suspect: prefer backfill (ordered re-feed, no flag needed).
         """
-        idx_i = _exact_int(idx)
-        high_f, low_f = _finite(high), _finite(low)
+        # Exact-type fast path (battery92): the replay feed
+        # passes int/float; _exact_int/_finite verdicts for
+        # those types are identity/finite-check.  Any other
+        # type (numpy, Decimal, bool, subclass) takes the
+        # full helpers, unchanged.
+        idx_i = idx if type(idx) is int else _exact_int(idx)
+        if type(high) is float and type(low) is float:
+            high_f = high if math.isfinite(high) else None
+            low_f = low if math.isfinite(low) else None
+        else:
+            high_f, low_f = _finite(high), _finite(low)
         if idx_i is None or idx_i < 0:
             raise ValueError(f"bar idx must be an int >= 0, got {idx!r}")
         if high_f is None or low_f is None or low_f <= 0 \
@@ -366,16 +384,82 @@ class FVGTracker:
                     self.zones.append(zone)
                     new_zones.append(zone)
 
-        # Lifecycle update for all existing zones (skip the ones just formed)
-        self._update_lifecycle(high, low, idx)
-
-        # Prune: drop filled zones older than max_age to bound memory
+        # Lifecycle + prune in ONE pass (battery92): the old
+        # shape judged every retained zone's soundness twice
+        # per bar (lifecycle scan, then prune scan).  Verdicts
+        # come from the content-keyed memo; a transition
+        # re-judges and refreshes the snapshot, so the kept
+        # set is exactly the old two-scan kept set.
         max_age = _exact_int(self.max_age_bars)
-        self.zones = [
-            z for z in self.zones if _sound_zone(z)
-            and not (z.status == "FILLED" and max_age is not None
-                     and idx - int(z.formed_idx) > max_age)
-        ]
+        cache = getattr(self, "_sound_cache", None)
+        if cache is None:
+            cache = self._sound_cache = {}
+        kept: list[FVGZone] = []
+        for z in self.zones:
+            if type(z) is FVGZone:
+                snap = (z.top, z.bottom, z.mid, z.direction,
+                        z.formed_idx, z.anchor_idx, z.status,
+                        z.mitigated_idx, z.suspect)
+                entry = cache.get(id(z))
+                if entry is not None and entry[0] is z \
+                        and entry[1] == snap:
+                    sound = entry[2]
+                else:
+                    sound = _sound_zone(z)
+                    if len(cache) > 100000:
+                        cache.clear()
+                    cache[id(z)] = (z, snap, sound)
+            else:
+                snap = None
+                sound = _sound_zone(z)
+            if not sound:
+                cache.pop(id(z), None)
+                continue
+            status = z.status
+            if status != "FILLED" and z.formed_idx < idx:
+                # Reach equivalence for a sound zone and a
+                # valid bar: touched-or-gapped-through is
+                # low <= top (bullish) / high >= bottom
+                # (bearish) — gapping through implies the
+                # reach, and reach without overlap IS the
+                # gap-through.  Unreached zones cannot
+                # transition, suspect included.
+                if z.direction == 1:
+                    if low <= z.top:
+                        if z.suspect:
+                            z.suspect = False
+                        if status == "ACTIVE":
+                            z.status = "MITIGATED"
+                            z.mitigated_idx = idx
+                        if low < z.bottom:
+                            z.status = "FILLED"
+                elif high >= z.bottom:
+                    if z.suspect:
+                        z.suspect = False
+                    if status == "ACTIVE":
+                        z.status = "MITIGATED"
+                        z.mitigated_idx = idx
+                    if high > z.top:
+                        z.status = "FILLED"
+                if snap is not None and (
+                        z.status != status
+                        or z.suspect != snap[8]):
+                    # Transitioned: re-judge the new state
+                    # exactly as the old prune scan did.
+                    if not _sound_zone(z):
+                        cache.pop(id(z), None)
+                        continue
+                    cache[id(z)] = (z, (
+                        z.top, z.bottom, z.mid, z.direction,
+                        z.formed_idx, z.anchor_idx, z.status,
+                        z.mitigated_idx, z.suspect), True)
+            # Prune: filled zones older than max_age.
+            if z.status == "FILLED" and max_age is not None \
+                    and idx - int(z.formed_idx) > max_age:
+                cache.pop(id(z), None)
+                continue
+            kept.append(z)
+        self.zones = kept
         return new_zones
 
     @staticmethod
@@ -397,9 +481,31 @@ class FVGTracker:
                            direction=-1, formed_idx=idx, anchor_idx=idx - 1)
         return None
 
+    def _sound_cached(self, z) -> bool:
+        """_sound_zone via the content-keyed memo (battery92):
+        identical field snapshot, identical verdict; any
+        mutation re-judges.  Non-exact zone types never memoize
+        (a subclass property could flip behind the snapshot)."""
+        if type(z) is not FVGZone:
+            return _sound_zone(z)
+        cache = getattr(self, "_sound_cache", None)
+        if cache is None:
+            cache = self._sound_cache = {}
+        snap = (z.top, z.bottom, z.mid, z.direction,
+                z.formed_idx, z.anchor_idx, z.status,
+                z.mitigated_idx, z.suspect)
+        entry = cache.get(id(z))
+        if entry is not None and entry[0] is z and entry[1] == snap:
+            return entry[2]
+        sound = _sound_zone(z)
+        if len(cache) > 100000:
+            cache.clear()
+        cache[id(z)] = (z, snap, sound)
+        return sound
+
     def _update_lifecycle(self, high: float, low: float, idx: int) -> None:
         for z in self.zones:
-            if not _sound_zone(z):
+            if not self._sound_cached(z):
                 continue
             if z.status == "FILLED" or z.formed_idx >= idx:
                 continue
@@ -446,7 +552,7 @@ class FVGTracker:
             return []
         return [
             z for z in (_stored(self.zones) or [])
-            if _sound_zone(z)
+            if self._sound_cached(z)
             and z.status != "FILLED"
             and not z.suspect
             and last - int(z.formed_idx) <= max_age

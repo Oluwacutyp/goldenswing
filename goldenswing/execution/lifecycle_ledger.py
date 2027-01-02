@@ -321,32 +321,62 @@ def _strip_affixes_uncached(squash: str) -> str:
     return out
 
 
-def _phrase_polarities(text) -> set:
-    if not isinstance(text, str):
-        return set()
-    stored = str.__str__(text)[:8192]
-    # perf22b/battery90: keys/labels repeat per record and
-    # the same journal prose is rescanned by every ledger
-    # pass; pure memo at every admitted length, copy on
-    # return so a caller mutating its set cannot poison
-    # the cache.  The phrase tuples ride the key: a rebind
-    # misses, exactly.
-    return set(_phrase_polarities_cached(
-        stored, _PHRASE_LOSS, _PHRASE_WIN))
+#: battery92: the phrase tuples as shipped.  Identity
+#: against these is the exact rebind test — a rebound
+#: vocabulary judges uncached by the new words, while the
+#: shipped one memoizes on the text alone (hashing both
+#: 46-phrase tuples per call cost ~0.2s per acceptance
+#: fold for zero verdict value).
+_PHRASE_LOSS_DEFAULT = _PHRASE_LOSS
+_PHRASE_WIN_DEFAULT = _PHRASE_WIN
+
+#: battery92 hitting set: every shipped phrase contains
+#: at least one of these words, so a folded text with none
+#: of them as a [a-z]+ token cannot match any phrase —
+#: the empty verdict is exact, and long honest prose
+#: (372 distinct ~3KB assessment texts per acceptance
+#: journal) stays out of the memo instead of evicting the
+#: short keys/labels that actually repeat (4,658 distinct
+#: strings vs a 4096-entry cache thrashed every pass).
+_PHRASE_GATE_RE = re.compile(
+    r"(?<![a-z])(?:filled|rejected|fill|money|lost|lose|"
+    r"losing|dead|win|loss|hit|stopped|cancelled|canceled|"
+    r"failed|won|profit)(?![a-z])")
 
 
-@functools.lru_cache(maxsize=4096)
-def _phrase_polarities_cached(stored, loss, win):
-    return frozenset(_phrase_polarities_uncached(stored))
-
-
-def _phrase_polarities_uncached(stored) -> set:
+def _phrase_fold(stored: str) -> str:
     # NFKC + small-caps translate are identity on ASCII.
     folded = stored if stored.isascii() else \
         unicodedata.normalize(
             "NFKC", stored.translate(_SMALL_CAPS))
-    folded = folded.casefold().replace("n't", " not") \
+    return folded.casefold().replace("n't", " not") \
         .replace("’", "'").replace("'", "")
+
+
+def _phrase_polarities(text) -> set:
+    if not isinstance(text, str):
+        return set()
+    stored = str.__str__(text)[:8192]
+    if _PHRASE_LOSS is not _PHRASE_LOSS_DEFAULT \
+            or _PHRASE_WIN is not _PHRASE_WIN_DEFAULT:
+        return _phrase_polarities_uncached(stored)
+    if len(stored) > 256 and not _PHRASE_GATE_RE.search(
+            _phrase_fold(stored)):
+        return set()
+    # perf22b/battery90: keys/labels repeat per record and
+    # the same journal prose is rescanned by every ledger
+    # pass; pure memo, copy on return so a caller mutating
+    # its set cannot poison the cache.
+    return set(_phrase_polarities_cached(stored))
+
+
+@functools.lru_cache(maxsize=4096)
+def _phrase_polarities_cached(stored):
+    return frozenset(_phrase_polarities_uncached(stored))
+
+
+def _phrase_polarities_uncached(stored) -> set:
+    folded = _phrase_fold(stored)
     found = set()
     # Head-indexed scan (battery90): only phrases whose
     # head stands at this position can match here.
@@ -405,7 +435,14 @@ def _record_dissent(rec: dict) -> bool:
     Walks the whole record (dict/list/set/generator dress,
     junk floods included), bounded; an unreadable container
     beside booked facts is corrupt, never clean."""
-    booked, phrases = set(), set()
+    # battery92: phrase polarities are verdict-relevant
+    # only beside booked signs (or an open fill claim) —
+    # on the acceptance journal no record needs a
+    # polarity (0/1282), yet every string was phrase-
+    # scanned and the result discarded.  Collect the
+    # strings during the walk (same order, same budget)
+    # and judge phrases only if the verdict can use them.
+    booked, strings = set(), []
     unreadable = [False]
     budget = [200_000]
     seen: set = set()
@@ -416,7 +453,7 @@ def _record_dissent(rec: dict) -> bool:
             unreadable[0] = True
             return
         if isinstance(node, str):
-            phrases.update(_phrase_polarities(node))
+            strings.append(str.__str__(node))
             return
         if isinstance(node, dict):
             if id(node) in seen:
@@ -424,7 +461,7 @@ def _record_dissent(rec: dict) -> bool:
             seen.add(id(node))
             for key, value in list(dict.items(node)):
                 if isinstance(key, str):
-                    phrases.update(_phrase_polarities(key))
+                    strings.append(str.__str__(key))
                     squash = _leet_squash(str.__str__(key))
                     stripped = _strip_affixes(squash)
                     if stripped not in _ALL_SQUASH \
@@ -481,19 +518,24 @@ def _record_dissent(rec: dict) -> bool:
     scan(rec, 0)
     if unreadable[0]:
         return True
-    # An open record is a fill claim: not-filled prose
-    # beside it mints no fill.
-    if rec.get("type") == "open" and -1 in phrases:
-        return True
-    if not booked:
-        return False
     if len(booked) > 1:
         # Affix voice/econ contradicting the exact booked
         # sign (outcome_usd=loss beside r_net=+2).
         return True
-    if -1 in phrases and booked & {0, 1}:
-        return True
-    return 1 in phrases and -1 in booked
+    # An open record is a fill claim: not-filled prose
+    # beside it mints no fill.  Otherwise only the
+    # polarity contradicting the booked sign can dissent.
+    needed = set()
+    if rec.get("type") == "open" or booked & {0, 1}:
+        needed.add(-1)
+    if -1 in booked:
+        needed.add(1)
+    if not needed:
+        return False
+    for text in dict.fromkeys(strings):
+        if _phrase_polarities(text) & needed:
+            return True
+    return False
 
 
 def _foreign_money(rec: dict) -> bool:

@@ -127,6 +127,7 @@ order).
 """
 from __future__ import annotations
 
+import functools
 import math
 
 import numpy as np
@@ -336,6 +337,17 @@ _SECRET_SYNONYMS = frozenset({
 
 
 def _secret_synonym_text(value, _depth=0) -> bool:
+    if type(value) is str:
+        return _secret_synonym_text_cached(value, _depth)
+    return _secret_synonym_text_inner(value, _depth)
+
+
+@functools.lru_cache(maxsize=8192)
+def _secret_synonym_text_cached(value, _depth) -> bool:
+    return _secret_synonym_text_inner(value, _depth)
+
+
+def _secret_synonym_text_inner(value, _depth=0) -> bool:
     if type(value) is not str or _depth > 3:
         return False
     # Round13: confusable/zero-width/bidi dress and the

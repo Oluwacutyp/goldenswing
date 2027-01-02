@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import binascii
 import codecs
+import functools
 import html
 import math
 import re
@@ -206,6 +207,7 @@ _R13_CONFUSABLES.update({
     if len(ch.upper()) == 1 and ch.upper() != ch})
 
 
+@functools.lru_cache(maxsize=4096)
 def _r13_fold(text: str) -> str:
     """Confusable/zero-width/bidi/combining dress folded to
     the plain text it dresses as (round13)."""
@@ -242,6 +244,17 @@ def _r13_norm_key(key) -> str | None:
 
 
 def _r12_decoded(text: str):
+    if type(text) is str:
+        return list(_r12_decoded_cached(text))
+    return _r12_decoded_inner(text)
+
+
+@functools.lru_cache(maxsize=4096)
+def _r12_decoded_cached(text: str):
+    return tuple(_r12_decoded_inner(text))
+
+
+def _r12_decoded_inner(text: str):
     """One decoding layer: percent/entity/rot13 dress and
     canonical base64/hex blobs (round12 triple encoding is
     judged by recursing this, bounded)."""
@@ -282,6 +295,19 @@ def _r12_decoded(text: str):
 
 
 def secret_text_r12(value, _depth=0) -> bool:
+    # Memoized (batch08): situation keys/values re-judge
+    # at every sweep eval; verdict is pure in text+depth.
+    if type(value) is str:
+        return _secret_text_r12_cached(value, _depth)
+    return _secret_text_r12_inner(value, _depth)
+
+
+@functools.lru_cache(maxsize=8192)
+def _secret_text_r12_cached(value, _depth) -> bool:
+    return _secret_text_r12_inner(value, _depth)
+
+
+def _secret_text_r12_inner(value, _depth=0) -> bool:
     """Credential-shaped text, round12 vocabulary: synonyms,
     plurals, compounds, reversed order/strings, wrapper JSON
     and up to six encoding layers over the shared floor."""

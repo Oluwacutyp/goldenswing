@@ -25,10 +25,21 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import subprocess
+import time
 from pathlib import Path
 
 from ..state_io import sanitize_name_component
+
+# Battery92 (batch08 stall): untracked hashing is bounded
+# in time and memory — streamed in chunks, regular files
+# only (read_bytes on an untracked fifo blocks forever; a
+# multi-GB data artifact was loaded whole), and past the
+# budget the remaining files are named honestly as
+# unhashed instead of stalling startup.
+_HASH_BUDGET_SECONDS = 10.0
+_HASH_CHUNK = 1024 * 1024
 
 
 def _git_out(argv: list[str], repo_root: Path,
@@ -77,7 +88,16 @@ def capture_source_snapshot(repo_root: str | Path | None = None,
     diff = ""
     diff_hash: str | None = None
     if dirty:
-        raw = _git_out(["diff", "HEAD"], root, timeout)
+        # Same floor as status (battery92): the 3s cap on
+        # a loaded box timed the diff out and journaled an
+        # empty diff under dirty_tree=True — provenance
+        # named but unreconstructable.  --no-ext-diff /
+        # --no-textconv: external drivers are unbounded
+        # per-file subprocesses and their output is not
+        # the raw source diff an audit reconstructs from.
+        raw = _git_out(
+            ["diff", "--no-ext-diff", "--no-textconv",
+             "HEAD"], root, max(timeout, 15.0))
         diff = raw or ""
         # Untracked files make the tree dirty but never appear
         # in ``git diff HEAD``: a tree dirty ONLY from untracked
@@ -87,21 +107,61 @@ def capture_source_snapshot(repo_root: str | Path | None = None,
         # (battery2).  Name every untracked path with size +
         # sha256 in the saved diff so the snapshot is honest
         # and the hash covers what actually differed.
-        untracked = _git_out(
-            ["ls-files", "--others", "--exclude-standard"],
-            root, timeout)
-        names = [n for n in (untracked or "").splitlines()
-                 if n.strip()]
+        # ls-files only when status actually names an
+        # untracked path ("??" porcelain lines): a tree
+        # dirty only in tracked files paid the extra git
+        # call on every capture (battery92).
+        names = []
+        if status is not None and any(
+                line.startswith("??")
+                for line in status.splitlines()):
+            untracked = _git_out(
+                ["ls-files", "--others",
+                 "--exclude-standard"], root, timeout)
+            names = [n for n in (untracked or "").splitlines()
+                     if n.strip()]
         if names:
             lines = ["# untracked files (not in git diff HEAD):"]
+            deadline = time.monotonic() \
+                + _HASH_BUDGET_SECONDS
             for name in names:
                 path = root / name
                 try:
-                    data = path.read_bytes()
-                    digest = hashlib.sha256(data).hexdigest()
+                    mode = path.stat().st_mode
+                except OSError:
+                    lines.append(f"#   {name} (unreadable)")
+                    continue
+                if not stat.S_ISREG(mode):
                     lines.append(
-                        f"#   {name} size={len(data)} "
-                        f"sha256={digest}")
+                        f"#   {name} (not a regular file)")
+                    continue
+                if time.monotonic() > deadline:
+                    lines.append(
+                        f"#   {name} (unhashed: "
+                        "snapshot budget)")
+                    continue
+                try:
+                    hasher = hashlib.sha256()
+                    size = 0
+                    complete = False
+                    with path.open("rb") as handle:
+                        while True:
+                            chunk = handle.read(_HASH_CHUNK)
+                            if not chunk:
+                                complete = True
+                                break
+                            hasher.update(chunk)
+                            size += len(chunk)
+                            if time.monotonic() > deadline:
+                                break
+                    if not complete:
+                        lines.append(
+                            f"#   {name} size={size} "
+                            "(unhashed: snapshot budget)")
+                    else:
+                        lines.append(
+                            f"#   {name} size={size} "
+                            f"sha256={hasher.hexdigest()}")
                 except OSError:
                     lines.append(f"#   {name} (unreadable)")
             section = "\n".join(lines) + "\n"

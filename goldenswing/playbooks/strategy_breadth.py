@@ -362,17 +362,25 @@ def ichimoku(df, tenkan=9, kijun=26, senkou_b=52, disp=26):
             or not sound_ohlc_frame(df) or disp >= len(df):
         raise ValueError(
             "ichimoku displacement must be in [1, len(df))")
-    if not sound_ohlc_frame(df):
-        raise ValueError("ichimoku frame is not sound OHLC")
+    # (sound_ohlc_frame already enforced above; a second full
+    # scan here was unreachable and doubled validation cost on
+    # every backtest call.)
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     c = df["close"].to_numpy(float); n = len(df)
 
     def mid(period):
-        out = np.full(n, np.nan)
-        for i in range(period - 1, n):
-            out[i] = (h[i - period + 1:i + 1].max()
-                      + lo[i - period + 1:i + 1].min()) / 2
-        return out
+        # Rolling (deque, O(n)) window extremes: the per-bar
+        # slice loop cost ~7s per 100k bars and stalled the
+        # batch13 full backtest inside _amax.  sound_ohlc_frame
+        # above guarantees finite bars, so rolling max/min
+        # select exactly the values the slices did, and
+        # min_periods=period keeps the first period-1 bars NaN
+        # (all-NaN when period > n), bit-identical output.
+        hi = pd.Series(h).rolling(
+            period, min_periods=period).max().to_numpy()
+        lw = pd.Series(lo).rolling(
+            period, min_periods=period).min().to_numpy()
+        return (hi + lw) / 2
 
     tk, kj = mid(tenkan), mid(kijun)
     span_a_raw = (tk + kj) / 2

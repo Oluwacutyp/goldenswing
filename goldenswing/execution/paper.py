@@ -467,26 +467,85 @@ def _snapshot_request(request) -> OrderRequest | None:
         return None
 
 
+# Respelled-form memo (battery92): the bar pump judged
+# the same key set bar after bar, re-canonicalizing the
+# known fields and re-deriving every extra key's encoded
+# variants per bar (batch18 stall in run_bars).  Forms
+# are a pure function of the key spelling, so memoize
+# them per key; the twin verdict is still computed
+# against the known set asked about, every call.
+# Bounded: a key flood clears the memo (honest key sets
+# re-warm in one bar) and over-long keys are judged
+# direct, never stored.
+_RESPELL_MEMO: dict = {}
+_RESPELL_MEMO_CAP = 2048
+_RESPELL_MEMO_MAX_KEY = 128
+
+
+def _respell_forms(value) -> tuple:
+    """(canon, affix canon, variant canons or None) for
+    one key spelling; variants fill lazily on demand."""
+    if not isinstance(value, str):
+        return "", "", ()
+    key = str.__str__(value)
+    if len(key) > _RESPELL_MEMO_MAX_KEY:
+        canon = _bar_key(key)
+        return canon, _affix_base(canon), None
+    forms = _RESPELL_MEMO.get(key)
+    if forms is None:
+        canon = _bar_key(key)
+        forms = (canon, _affix_base(canon), None)
+        if len(_RESPELL_MEMO) >= _RESPELL_MEMO_CAP:
+            _RESPELL_MEMO.clear()
+        _RESPELL_MEMO[key] = forms
+    return forms
+
+
+def _respell_variants(value) -> tuple:
+    canon, affix, variants = _respell_forms(value)
+    if variants is not None:
+        return variants
+    variants = _variant_canons14(value)
+    if isinstance(value, str):
+        key = str.__str__(value)
+        if len(key) <= _RESPELL_MEMO_MAX_KEY:
+            if len(_RESPELL_MEMO) >= _RESPELL_MEMO_CAP \
+                    and key not in _RESPELL_MEMO:
+                _RESPELL_MEMO.clear()
+            _RESPELL_MEMO[key] = (canon, affix, variants)
+    return variants
+
+
 def _field_canon(value) -> str:
     """Canonical field spelling for import twins (exec10c):
     a respelled duplicate (balanc3 / v0lume) beside the exact
     field made the restored state ambiguous."""
-    if not isinstance(value, str):
-        return ""
-    return _bar_key(value)
+    return _respell_forms(value)[0]
 
 
 def _has_respelled_twin(raw: dict, known) -> bool:
+    if isinstance(known, (tuple, list, set, frozenset)):
+        # No string key outside the known set is no twin,
+        # whatever the canons say — the honest bar shape
+        # never pays for canonicalizing the known fields.
+        extras = [k for k in list(dict.keys(raw))
+                  if isinstance(k, str) and k not in known]
+        if not extras:
+            return False
+    else:
+        extras = None
     canon = {_field_canon(k) for k in known}
     # Encoded twin (exec14c): a base85 "open"/"entry_price"
     # beside the exact field filled/restored on ambiguous
     # truth.  Honest extra keys have no variants.
+    keys = extras if extras is not None \
+        else list(dict.keys(raw))
     return any(isinstance(k, str) and k not in known
                and (_field_canon(k) in canon
                     or any(variant in canon
                            for variant in
-                           _variant_canons14(k)))
-               for k in list(dict.keys(raw)))
+                           _respell_variants(k)))
+               for k in keys)
 
 
 def _valid_bar(bar, book_symbol=None) -> tuple[int, float, float, float, float] | None:
@@ -519,7 +578,7 @@ def _valid_bar(bar, book_symbol=None) -> tuple[int, float, float, float, float] 
                    "ask", "prlce", "last", "o", "h", "l", "c")
     _twins = []
     for _k, _v in list(dict.items(bar))[:512]:
-        _canon = _affix_base(_bar_key(_k))
+        _canon = _respell_forms(_k)[1]
         # Container/generator dissent (exec13c): list/set/
         # generator wrappers and deeper nests filled beside
         # the exact bar.
@@ -533,7 +592,7 @@ def _valid_bar(bar, book_symbol=None) -> tuple[int, float, float, float, float] 
             _twins.append((_canon, _v))
         elif _k not in ("open", "high", "low", "close"):
             # Encoded price twin (exec14c).
-            for _variant in _variant_canons14(_k):
+            for _variant in _respell_variants(_k):
                 if _variant in _price_keys:
                     _twins.append((_variant, _v))
                     break
@@ -1778,7 +1837,7 @@ class PaperExecutor(Executor):
         for _k, _v in list(dict.items(raw)):
             if _k == "banked_legs":
                 continue
-            _canon = _affix_base(_bar_key(_k))
+            _canon = _respell_forms(_k)[1]
             # Container/affix dissent (exec13c): a list-wrapped
             # or currency-affixed entry/account_kind restored
             # ambiguous exposure beside the exact row.
@@ -2049,10 +2108,13 @@ for _pin14_name in ("_bar_key", "_affix_base",
                     "_is_secret_key", "_scrub_secret_text",
                     "_fold_secret_text", "_clean_label",
                     "_has_respelled_twin", "_valid_bar",
-                    "_field_canon"):
+                    "_field_canon", "_respell_forms",
+                    "_respell_variants"):
     _PIN14_FUNCS[_pin14_name] = globals()[_pin14_name]
 for _pin14_name in ("_SECRET_KEY_NORMS", "_SECRET_HONEST",
                     "_SECRET_HONEST_PREFIX", "_SECRET_SUFFIX",
-                    "_SECRET_PREFIX", "_CONFUSABLES"):
+                    "_SECRET_PREFIX", "_CONFUSABLES",
+                    "_RESPELL_MEMO", "_RESPELL_MEMO_CAP",
+                    "_RESPELL_MEMO_MAX_KEY"):
     _PIN14_TABLES[_pin14_name] = globals()[_pin14_name]
 del _pin14_name

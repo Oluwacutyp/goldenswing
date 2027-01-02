@@ -37,6 +37,7 @@ diamond, rounding bottom, bump-and-run, harmonics
 """
 from __future__ import annotations
 
+import hashlib
 import math
 
 import numpy as np
@@ -119,9 +120,14 @@ def bias_series(df, tf, bias_df):
     """direction_series of bias_df asof each df bar close.
     Mislabelled spacing or a stale (dead-feed) bias bar reads
     NaN — no bias vote, never an ancient one."""
+    return _bias_series(df, tf, bias_df, validated=False)
+
+
+def _bias_series(df, tf, bias_df, validated):
     if type(tf) is not str or tf not in BIAS_TF \
-            or not _frame_ok(df, tf) \
-            or not _frame_ok(bias_df, BIAS_TF[tf]):
+            or (not validated and (not _frame_ok(df, tf)
+                                   or not _frame_ok(
+                                       bias_df, BIAS_TF[tf]))):
         try:
             n = len(df)
         except Exception:  # noqa: BLE001 - junk frame absent
@@ -139,13 +145,40 @@ def bias_series(df, tf, bias_df):
             and med > 0 and 0.5 * med <= bias_med <= 2.0 * med):
         return np.full(len(df), np.nan)
     values = direction_series(bias_df).astype(float)
-    end = (bias_df["time"]
-           + pd.Timedelta(minutes=DUR[BIAS_TF[tf]])).to_numpy()
-    q = (df["time"] + pd.Timedelta(minutes=DUR[tf])).to_numpy()
+    # battery92: the asof arithmetic in int64 ns.  The old form
+    # materialised an object array of every bias Timestamp
+    # ((time + Timedelta).to_numpy() on a tz-aware column,
+    # ~224ms at 47924 bias bars) only to searchsorted it and
+    # read its asi8 back.  _frame_ok spacing already proved
+    # both clocks ns-resolution, so asi8 + offset is the exact
+    # same end/query instants; near the int64 ceiling the old
+    # construction (and its overflow verdict) runs instead.
+    bias_asi8 = pd.DatetimeIndex(bias_df["time"]).asi8
+    df_asi8 = pd.DatetimeIndex(df["time"]).asi8
+    bias_offset = DUR[BIAS_TF[tf]] * 60_000_000_000
+    df_offset = DUR[tf] * 60_000_000_000
+    ceiling = np.iinfo(np.int64).max
+    if (len(bias_asi8) and int(bias_asi8.max())
+            > ceiling - bias_offset) \
+            or (len(df_asi8) and int(df_asi8.max())
+                > ceiling - df_offset):
+        end = (bias_df["time"]
+               + pd.Timedelta(minutes=DUR[BIAS_TF[tf]])).to_numpy()
+        q = (df["time"]
+             + pd.Timedelta(minutes=DUR[tf])).to_numpy()
+        idx = np.searchsorted(end, q, side="right") - 1
+        out = np.full(len(df), np.nan)
+        age = (pd.DatetimeIndex(q).asi8
+               - pd.DatetimeIndex(end).asi8[
+                   np.maximum(idx, 0)]) / 60e9
+        ok = (idx >= 0) & (age <= DUR[BIAS_TF[tf]] + 96 * 60)
+        out[ok] = values[idx[ok]]
+        return out
+    end = bias_asi8 + bias_offset
+    q = df_asi8 + df_offset
     idx = np.searchsorted(end, q, side="right") - 1
     out = np.full(len(df), np.nan)
-    age = (pd.DatetimeIndex(q).asi8
-           - pd.DatetimeIndex(end).asi8[np.maximum(idx, 0)]) / 60e9
+    age = (q - end[np.maximum(idx, 0)]) / 60e9
     ok = (idx >= 0) & (age <= DUR[BIAS_TF[tf]] + 96 * 60)
     out[ok] = values[idx[ok]]
     return out
@@ -209,6 +242,53 @@ def _rectangle_arrays(h, lo, w=32):
     return top, bot
 
 
+#: battery92: one compute per distinct (scan, tf, bias)
+#: content.  The 14 MTF earners share 4 distinct contents per
+#: cycle (M5x4, M15x5, H1x4, H4x1) and every earner used to
+#: recompute ALL families (~400-520ms each, 7.9s a pass).
+#: The key hashes exactly what the compute reads — scan
+#: time/OHLC and bias time/close as int64/float64 bytes, both
+#: clock dtypes and tz-awareness — and is built only AFTER
+#: _frame_ok validated both frames whole, so an unsound aux
+#: column still refuses before any cache lookup and a sound
+#: aux revision (never read by the compute) hits honestly.
+#: Any bar revised/appended/swapped changes the key.  The
+#: store is never handed out: every caller gets fresh lists.
+_TRADES_CACHE: dict = {}
+_TRADES_CACHE_MAX = 16
+
+
+def _trades_cache_key(tf, df, bias_df):
+    try:
+        scan_times = pd.DatetimeIndex(df["time"])
+        bias_times = pd.DatetimeIndex(bias_df["time"])
+        digest = hashlib.blake2b(digest_size=16)
+        for part in (tf.encode(),
+                     str(scan_times.dtype).encode(),
+                     str(bias_times.dtype).encode(),
+                     b"aware" if scan_times.tz is not None
+                     else b"naive",
+                     b"aware" if bias_times.tz is not None
+                     else b"naive"):
+            digest.update(len(part).to_bytes(8, "little"))
+            digest.update(part)
+        for arr in (scan_times.asi8,
+                    df["open"].to_numpy(float),
+                    df["high"].to_numpy(float),
+                    df["low"].to_numpy(float),
+                    df["close"].to_numpy(float),
+                    bias_times.asi8,
+                    bias_df["close"].to_numpy(float)):
+            raw = np.ascontiguousarray(arr).tobytes()
+            digest.update(len(raw).to_bytes(8, "little"))
+            digest.update(raw)
+        return digest.hexdigest()
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # noqa: BLE001 - unkeyable: fresh
+        return None
+
+
 def pattern_trades_mtf(df, tf, bias_df):
     """All pattern families on one TF. dict variant -> trades.
 
@@ -218,6 +298,22 @@ def pattern_trades_mtf(df, tf, bias_df):
             or not _frame_ok(df, tf) \
             or not _frame_ok(bias_df, BIAS_TF[tf]):
         return {}
+    key = _trades_cache_key(tf, df, bias_df)
+    if key is not None:
+        hit = _TRADES_CACHE.get(key)
+        if hit is not None:
+            _TRADES_CACHE[key] = _TRADES_CACHE.pop(key)
+            return {name: list(rows) for name, rows in hit.items()}
+    out = _pattern_trades_mtf_compute(df, tf, bias_df)
+    if key is not None:
+        while len(_TRADES_CACHE) >= _TRADES_CACHE_MAX:
+            _TRADES_CACHE.pop(next(iter(_TRADES_CACHE)))
+        _TRADES_CACHE[key] = out
+        return {name: list(rows) for name, rows in out.items()}
+    return out
+
+
+def _pattern_trades_mtf_compute(df, tf, bias_df):
     h = df["high"].to_numpy(float); lo = df["low"].to_numpy(float)
     o = df["open"].to_numpy(float); c = df["close"].to_numpy(float)
     n = len(df)
@@ -232,9 +328,58 @@ def pattern_trades_mtf(df, tf, bias_df):
     alt_idx = np.array([i for i, _, _ in sw], dtype=int)
     alt_px = np.array([p for _, p, _ in sw], float)
     alt_k = np.array([k for _, _, k in sw], dtype=int)
-    bias = bias_series(df, tf, bias_df)
+    bias = _bias_series(df, tf, bias_df, validated=True)
     rb_coef, rb_ss, rb_bot, rb_rim, rb_depth = _rounding_arrays(c, h)
     rect_top, rect_bot = _rectangle_arrays(h, lo)
+    # Rectangle touches for every decision bar at once: bar i
+    # reads h/lo[i-32:i] against rect_top/bot[i] -/+ 0.25 ATR.
+    # Same float comparisons as the per-bar form, one matrix.
+    rect_touch_top = np.zeros(n, dtype=int)
+    rect_touch_bot = np.zeros(n, dtype=int)
+    if n > 32:
+        seg_h = np.lib.stride_tricks.sliding_window_view(h, 32)
+        seg_l = np.lib.stride_tricks.sliding_window_view(lo, 32)
+        rect_touch_top[32:] = (
+            seg_h[:n - 32]
+            >= (rect_top[32:] - 0.25 * atr[32:])[:, None]
+        ).sum(axis=1)
+        rect_touch_bot[32:] = (
+            seg_l[:n - 32]
+            <= (rect_bot[32:] + 0.25 * atr[32:])[:, None]
+        ).sum(axis=1)
+    # Flag/pennant slice extremes for every decision bar at
+    # once (rolling max/min, exact same sets): flag reads
+    # h/lo[i-cons:i], pennant its two halves and the whole.
+    # The per-bar form re-reduced those slices up to 22x a bar
+    # across directions/cons lengths.
+    def _roll(arr, w, want_max):
+        out_roll = np.full(n, np.nan)
+        if n > w:
+            win = np.lib.stride_tricks.sliding_window_view(arr, w)
+            vals = win.max(axis=1) if want_max else win.min(axis=1)
+            out_roll[w:] = vals[:n - w]
+        return out_roll.tolist()
+
+    roll_h_max = {w: _roll(h, w, True)
+                  for w in (3, 5, 6, 7, 10, 14)}
+    roll_lo_min = {w: _roll(lo, w, False)
+                   for w in (3, 5, 6, 7, 10, 14)}
+    # Scalar reads as Python floats/ints (exact float64
+    # values): numpy scalar arithmetic per bar per family was
+    # the loop's dominant cost.  Arrays stay for slice reads.
+    cl = c.tolist()
+    atr_l = atr.tolist()
+    bias_l = bias.tolist()
+    rb_coef_l = rb_coef.tolist(); rb_ss_l = rb_ss.tolist()
+    rb_bot_l = rb_bot.tolist(); rb_rim_l = rb_rim.tolist()
+    rb_depth_l = rb_depth.tolist()
+    rect_top_l = rect_top.tolist(); rect_bot_l = rect_bot.tolist()
+    rect_touch_top_l = rect_touch_top.tolist()
+    rect_touch_bot_l = rect_touch_bot.tolist()
+    hi_idx_l = hi_idx.tolist(); hi_px_l = hi_px.tolist()
+    lo_idx_l = lo_idx.tolist(); lo_px_l = lo_px.tolist()
+    alt_idx_l = alt_idx.tolist(); alt_px_l = alt_px.tolist()
+    alt_k_l = alt_k.tolist()
     out = {}
     fired = set()
 
@@ -242,117 +387,189 @@ def pattern_trades_mtf(df, tf, bias_df):
 
     def add(name, i, d, stop):
         if i < WARMUP or _exact_dir(d) == 0 \
-                or not np.isfinite(atr[i]) or atr[i] <= 0 \
+                or not np.isfinite(atr_l[i]) or atr_l[i] <= 0 \
                 or _finite_pos(stop) is None \
-                or _finite_pos(c[i]) is None:
+                or _finite_pos(cl[i]) is None:
             return
-        risk = (c[i] - stop) * d
-        if risk < 0.3 * atr[i] or risk > MAX_RISK_ATR * atr[i]:
+        risk = (cl[i] - stop) * d
+        if risk < 0.3 * atr_l[i] \
+                or risk > MAX_RISK_ATR * atr_l[i]:
             return
         key = (name, i, d, float(stop))
         if key in _seen_add:
             return
         _seen_add.add(key)
         out.setdefault(name, []).append((i, d, float(stop), name))
-        if bias[i] == d:
+        if bias_l[i] == d:
             out.setdefault(name + "_bias", []).append(
                 (i, d, float(stop), name))
 
+    # Neckline aggregates repeat identically on every bar until
+    # the next swing confirms (same j1/j3, same confirmed cap):
+    # cache (count, min, max) per exact slice instead of two
+    # searchsorted + a slice reduction per family per bar.
+    _neck_cache = {}
+
+    def neck_lo(j1, j3, cap):
+        key = (0, int(j1), int(j3), cap)
+        hit = _neck_cache.get(key)
+        if hit is None:
+            s = int(lo_idx.searchsorted(j1, side="right"))
+            e = min(int(lo_idx.searchsorted(j3, side="left")), cap)
+            seg = lo_px[s:e]
+            hit = (len(seg), seg.min() if len(seg) else None)
+            _neck_cache[key] = hit
+        return hit
+
+    def neck_hi(j1, j3, cap):
+        key = (1, int(j1), int(j3), cap)
+        hit = _neck_cache.get(key)
+        if hit is None:
+            s = int(hi_idx.searchsorted(j1, side="right"))
+            e = min(int(hi_idx.searchsorted(j3, side="left")), cap)
+            seg = hi_px[s:e]
+            hit = (len(seg), seg.max() if len(seg) else None)
+            _neck_cache[key] = hit
+        return hit
+
+    # Bump-and-run extremes h/lo[j3:i] with j3 fixed for a
+    # stretch of bars: extend the running extreme by the one
+    # new bar instead of re-reducing an unbounded slice (in a
+    # long trend j3 sits hundreds of bars back) every bar.
+    _bump_dn = [None, 0, None]   # j3, i covered, h max
+    _bump_up = [None, 0, None]   # j3, i covered, lo min
+
+    def bump_extreme(state, arr, j3, i, want_max):
+        if state[0] == j3 and state[1] == i - 1:
+            state[2] = max(state[2], arr[i - 1]) if want_max \
+                else min(state[2], arr[i - 1])
+        elif state[0] == j3 and state[1] < i:
+            seg = arr[state[1]:i]
+            state[2] = max(state[2], seg.max()) if want_max \
+                else min(state[2], seg.min())
+        else:
+            seg = arr[j3:i]
+            state[2] = seg.max() if want_max else seg.min()
+        state[0] = j3
+        state[1] = i
+        return state[2]
+
+    # Harmonic segment extremes over [jc, i+1]: jc fixed for a
+    # stretch, extend by the one new bar (same running shape
+    # as bump-and-run above).
+    _harm_seg = [None, 0, None, None, None, None]
+
+    def harm_extremes(jc, i):
+        if _harm_seg[0] == jc and _harm_seg[1] == i - 1:
+            _harm_seg[2] = min(_harm_seg[2], lo[i])
+            _harm_seg[3] = max(_harm_seg[3], h[i])
+            _harm_seg[4] = min(_harm_seg[4], cl[i])
+            _harm_seg[5] = max(_harm_seg[5], cl[i])
+        elif _harm_seg[0] == jc and _harm_seg[1] < i:
+            start = _harm_seg[1] + 1
+            _harm_seg[2] = min(_harm_seg[2],
+                               lo[start:i + 1].min())
+            _harm_seg[3] = max(_harm_seg[3],
+                               h[start:i + 1].max())
+            _harm_seg[4] = min(_harm_seg[4],
+                               c[start:i + 1].min())
+            _harm_seg[5] = max(_harm_seg[5],
+                               c[start:i + 1].max())
+        else:
+            _harm_seg[2] = lo[jc:i + 1].min()
+            _harm_seg[3] = h[jc:i + 1].max()
+            _harm_seg[4] = c[jc:i + 1].min()
+            _harm_seg[5] = c[jc:i + 1].max()
+        _harm_seg[0] = jc
+        _harm_seg[1] = i
+        return _harm_seg[2], _harm_seg[3], \
+            _harm_seg[4], _harm_seg[5]
+
     nh = nl = na = 0
     for i in range(WARMUP, n - 1):
-        if np.isnan(atr[i]):
+        if math.isnan(atr_l[i]):
             continue
-        while nh < len(hi_idx) and hi_idx[nh] + 3 <= i:
+        while nh < len(hi_idx_l) and hi_idx_l[nh] + 3 <= i:
             nh += 1
-        while nl < len(lo_idx) and lo_idx[nl] + 3 <= i:
+        while nl < len(lo_idx_l) and lo_idx_l[nl] + 3 <= i:
             nl += 1
-        while na < len(alt_idx) and alt_idx[na] + 3 <= i:
+        while na < len(alt_idx_l) and alt_idx_l[na] + 3 <= i:
             na += 1
         if nh < 2 or nl < 1:
             continue
-        a = atr[i]
-
-        def necks_lo(j1, j3, nl=nl):
-            s = np.searchsorted(lo_idx, j1, side="right")
-            e = np.searchsorted(lo_idx, j3, side="left")
-            return lo_px[s:min(e, nl)]
-
-        def necks_hi(j1, j3, nh=nh):
-            s = np.searchsorted(hi_idx, j1, side="right")
-            e = np.searchsorted(hi_idx, j3, side="left")
-            return hi_px[s:min(e, nh)]
+        a = atr_l[i]
 
         # ---- double top / bottom (breadth)
-        j1, p1 = hi_idx[nh - 2], hi_px[nh - 2]
-        j2, p2 = hi_idx[nh - 1], hi_px[nh - 1]
-        neck = necks_lo(j1, j2)
-        if len(neck) and abs(p1 - p2) <= 0.25 * a \
+        j1, p1 = hi_idx_l[nh - 2], hi_px_l[nh - 2]
+        j2, p2 = hi_idx_l[nh - 1], hi_px_l[nh - 1]
+        neck_n, neck_ext = neck_lo(j1, j2, nl)
+        if neck_n and abs(p1 - p2) <= 0.25 * a \
                 and ("dt", j2) not in fired \
-                and c[i] < neck.min() <= c[i - 1]:
+                and cl[i] < neck_ext <= cl[i - 1]:
             fired.add(("dt", j2)); add("double_top", i, -1, max(p1, p2))
         if nl >= 2:
-            j1, p1 = lo_idx[nl - 2], lo_px[nl - 2]
-            j2, p2 = lo_idx[nl - 1], lo_px[nl - 1]
-            neck = necks_hi(j1, j2)
-            if len(neck) and abs(p1 - p2) <= 0.25 * a \
+            j1, p1 = lo_idx_l[nl - 2], lo_px_l[nl - 2]
+            j2, p2 = lo_idx_l[nl - 1], lo_px_l[nl - 1]
+            neck_n, neck_ext = neck_hi(j1, j2, nh)
+            if neck_n and abs(p1 - p2) <= 0.25 * a \
                     and ("db", j2) not in fired \
-                    and c[i] > neck.max() >= c[i - 1]:
+                    and cl[i] > neck_ext >= cl[i - 1]:
                 fired.add(("db", j2))
                 add("double_bottom", i, 1, min(p1, p2))
 
         # ---- head & shoulders / inverse (breadth)
         if nh >= 3:
-            ja, pa = hi_idx[nh - 3], hi_px[nh - 3]
-            pb = hi_px[nh - 2]
-            je, pe = hi_idx[nh - 1], hi_px[nh - 1]
-            neck = necks_lo(ja, je)
-            if len(neck) and pb > pa + 0.3 * a and pb > pe + 0.3 * a \
+            ja, pa = hi_idx_l[nh - 3], hi_px_l[nh - 3]
+            pb = hi_px_l[nh - 2]
+            je, pe = hi_idx_l[nh - 1], hi_px_l[nh - 1]
+            neck_n, neck_ext = neck_lo(ja, je, nl)
+            if neck_n and pb > pa + 0.3 * a and pb > pe + 0.3 * a \
                     and abs(pa - pe) <= 0.6 * a \
                     and ("hs", je) not in fired \
-                    and c[i] < neck.min() <= c[i - 1]:
+                    and cl[i] < neck_ext <= cl[i - 1]:
                 fired.add(("hs", je)); add("head_shoulders", i, -1, pe)
         if nl >= 3:
-            ja, pa = lo_idx[nl - 3], lo_px[nl - 3]
-            pb = lo_px[nl - 2]
-            je, pe = lo_idx[nl - 1], lo_px[nl - 1]
-            neck = necks_hi(ja, je)
-            if len(neck) and pb < pa - 0.3 * a and pb < pe - 0.3 * a \
+            ja, pa = lo_idx_l[nl - 3], lo_px_l[nl - 3]
+            pb = lo_px_l[nl - 2]
+            je, pe = lo_idx_l[nl - 1], lo_px_l[nl - 1]
+            neck_n, neck_ext = neck_hi(ja, je, nh)
+            if neck_n and pb < pa - 0.3 * a and pb < pe - 0.3 * a \
                     and abs(pa - pe) <= 0.6 * a \
                     and ("ihs", je) not in fired \
-                    and c[i] > neck.max() >= c[i - 1]:
+                    and cl[i] > neck_ext >= cl[i - 1]:
                 fired.add(("ihs", je))
                 add("inv_head_shoulders", i, 1, pe)
 
         # ---- triple top / bottom (sheet)
         if nh >= 3:
-            j1, p1 = hi_idx[nh - 3], hi_px[nh - 3]
-            p2 = hi_px[nh - 2]
-            j3, p3 = hi_idx[nh - 1], hi_px[nh - 1]
-            neck = necks_lo(j1, j3)
-            if len(neck) and max(p1, p2, p3) - min(p1, p2, p3) \
+            j1, p1 = hi_idx_l[nh - 3], hi_px_l[nh - 3]
+            p2 = hi_px_l[nh - 2]
+            j3, p3 = hi_idx_l[nh - 1], hi_px_l[nh - 1]
+            neck_n, neck_ext = neck_lo(j1, j3, nl)
+            if neck_n and max(p1, p2, p3) - min(p1, p2, p3) \
                     <= 0.35 * a and j3 - j1 >= 12 \
                     and ("tt", j3) not in fired \
-                    and c[i] < neck.min() <= c[i - 1]:
+                    and cl[i] < neck_ext <= cl[i - 1]:
                 fired.add(("tt", j3))
                 add("triple_top", i, -1, max(p1, p2, p3))
         if nl >= 3:
-            j1, p1 = lo_idx[nl - 3], lo_px[nl - 3]
-            p2 = lo_px[nl - 2]
-            j3, p3 = lo_idx[nl - 1], lo_px[nl - 1]
-            neck = necks_hi(j1, j3)
-            if len(neck) and max(p1, p2, p3) - min(p1, p2, p3) \
+            j1, p1 = lo_idx_l[nl - 3], lo_px_l[nl - 3]
+            p2 = lo_px_l[nl - 2]
+            j3, p3 = lo_idx_l[nl - 1], lo_px_l[nl - 1]
+            neck_n, neck_ext = neck_hi(j1, j3, nh)
+            if neck_n and max(p1, p2, p3) - min(p1, p2, p3) \
                     <= 0.35 * a and j3 - j1 >= 12 \
                     and ("tb", j3) not in fired \
-                    and c[i] > neck.max() >= c[i - 1]:
+                    and cl[i] > neck_ext >= cl[i - 1]:
                 fired.add(("tb", j3))
                 add("triple_bottom", i, 1, min(p1, p2, p3))
 
         # ---- triangles / wedges / channel (breadth)
         if nh >= 2 and nl >= 2:
-            ha, pha = hi_idx[nh - 2], hi_px[nh - 2]
-            hb, phb = hi_idx[nh - 1], hi_px[nh - 1]
-            la, pla = lo_idx[nl - 2], lo_px[nl - 2]
-            lb, plb = lo_idx[nl - 1], lo_px[nl - 1]
+            ha, pha = hi_idx_l[nh - 2], hi_px_l[nh - 2]
+            hb, phb = hi_idx_l[nh - 1], hi_px_l[nh - 1]
+            la, pla = lo_idx_l[nl - 2], lo_px_l[nl - 2]
+            lb, plb = lo_idx_l[nl - 1], lo_px_l[nl - 1]
             if hb > ha and lb > la and i - max(hb, lb) <= 30:
                 up_line = _line(ha, pha, hb, phb, i)
                 dn_line = _line(la, pla, lb, plb, i)
@@ -361,25 +578,25 @@ def pattern_trades_mtf(df, tf, bias_df):
                 width = up_line - dn_line
                 if 0.5 * a < width < 6 * a:
                     converging = slope_h < slope_l
-                    if converging and c[i] > up_line >= c[i - 1] \
+                    if converging and cl[i] > up_line >= cl[i - 1] \
                             and ("tri_u", hb, lb) not in fired:
                         fired.add(("tri_u", hb, lb))
                         name = "wedge_break_up" if slope_h < 0 \
                             and slope_l < 0 else "triangle_break_up"
                         add(name, i, 1, dn_line)
-                    if converging and c[i] < dn_line <= c[i - 1] \
+                    if converging and cl[i] < dn_line <= cl[i - 1] \
                             and ("tri_d", hb, lb) not in fired:
                         fired.add(("tri_d", hb, lb))
                         name = "wedge_break_dn" if slope_h > 0 \
                             and slope_l > 0 else "triangle_break_dn"
                         add(name, i, -1, up_line)
                     if not converging and abs(slope_h - slope_l) \
-                            < 0.02 * a and c[i] > up_line >= c[i - 1] \
+                            < 0.02 * a and cl[i] > up_line >= cl[i - 1] \
                             and ("ch_u", hb, lb) not in fired:
                         fired.add(("ch_u", hb, lb))
                         add("channel_break_up", i, 1, dn_line)
                     if not converging and abs(slope_h - slope_l) \
-                            < 0.02 * a and c[i] < dn_line <= c[i - 1] \
+                            < 0.02 * a and cl[i] < dn_line <= cl[i - 1] \
                             and ("ch_d", hb, lb) not in fired:
                         fired.add(("ch_d", hb, lb))
                         add("channel_break_dn", i, -1, up_line)
@@ -390,69 +607,75 @@ def pattern_trades_mtf(df, tf, bias_df):
                 a0 = i - cons
                 if a0 < 12:
                     continue
-                leg = d * (c[a0] - c[a0 - 10])
-                rng = h[a0:i].max() - lo[a0:i].min()
-                if leg >= 2.5 * a and rng <= 1.2 * a:
-                    edge = h[a0:i].max() if d > 0 else lo[a0:i].min()
-                    brk = c[i] > edge if d > 0 else c[i] < edge
+                leg = d * (cl[a0] - cl[a0 - 10])
+                if leg < 2.5 * a:
+                    continue
+                seg_h_max = roll_h_max[cons][i]
+                seg_lo_min = roll_lo_min[cons][i]
+                rng = seg_h_max - seg_lo_min
+                if rng <= 1.2 * a:
+                    edge = seg_h_max if d > 0 else seg_lo_min
+                    brk = cl[i] > edge if d > 0 else cl[i] < edge
                     key = ("flag", d, a0)
                     if brk and key not in fired:
                         fired.add(key)
-                        stop = lo[a0:i].min() if d > 0 \
-                            else h[a0:i].max()
+                        stop = seg_lo_min if d > 0 else seg_h_max
                         add("flag", i, d, stop)
                     break
 
         # ---- rounding bottom (sheet)
-        if rb_coef[i] > 0 and rb_ss[i] >= 0.55 \
-                and 16 <= rb_bot[i] <= 32 \
-                and 1.5 * a <= rb_depth[i] <= 6 * a \
+        if rb_coef_l[i] > 0 and rb_ss_l[i] >= 0.55 \
+                and 16 <= rb_bot_l[i] <= 32 \
+                and 1.5 * a <= rb_depth_l[i] <= 6 * a \
                 and ("rb", i // 12) not in fired \
-                and c[i] > rb_rim[i] >= c[i - 1]:
+                and cl[i] > rb_rim_l[i] >= cl[i - 1]:
             fired.add(("rb", i // 12))
             add("rounding_bottom", i, 1, c[i - 48:i].min())
 
         # ---- bump and run (sheet)
         if nl >= 3:
-            j1, p1 = lo_idx[nl - 3], lo_px[nl - 3]
-            j3, p3 = lo_idx[nl - 1], lo_px[nl - 1]
+            j1, p1 = lo_idx_l[nl - 3], lo_px_l[nl - 3]
+            j3, p3 = lo_idx_l[nl - 1], lo_px_l[nl - 1]
             if j3 - j1 >= 24 and p3 > p1 + 0.5 * a and i > j3:
                 line_i = _line(j1, p1, j3, p3, i)
-                bump = h[j3:i].max()
+                bump = bump_extreme(_bump_dn, h, j3, i, True)
                 if bump > _line(j1, p1, j3, p3, j3) + 2.0 * a \
                         and ("bar_d", j3) not in fired \
-                        and c[i] < line_i <= c[i - 1]:
+                        and cl[i] < line_i <= cl[i - 1]:
                     fired.add(("bar_d", j3))
                     add("bump_run_dn", i, -1, bump)
         if nh >= 3:
-            j1, p1 = hi_idx[nh - 3], hi_px[nh - 3]
-            j3, p3 = hi_idx[nh - 1], hi_px[nh - 1]
+            j1, p1 = hi_idx_l[nh - 3], hi_px_l[nh - 3]
+            j3, p3 = hi_idx_l[nh - 1], hi_px_l[nh - 1]
             if j3 - j1 >= 24 and p3 < p1 - 0.5 * a and i > j3:
                 line_i = _line(j1, p1, j3, p3, i)
-                bump = lo[j3:i].min()
+                bump = bump_extreme(_bump_up, lo, j3, i, False)
                 if bump < _line(j1, p1, j3, p3, j3) - 2.0 * a \
                         and ("bar_u", j3) not in fired \
-                        and c[i] > line_i >= c[i - 1]:
+                        and cl[i] > line_i >= cl[i - 1]:
                     fired.add(("bar_u", j3))
                     add("bump_run_up", i, 1, bump)
 
         # ---- diamond (sheet)
         if nh >= 3 and nl >= 3:
-            hs = list(zip(hi_idx[nh - 3:nh], hi_px[nh - 3:nh]))
-            ls = list(zip(lo_idx[nl - 3:nl], lo_px[nl - 3:nl]))
-            widths = [hs[t][1] - ls[t][1] for t in range(3)]
-            if widths[1] > widths[0] + 0.3 * a \
-                    and widths[2] < widths[1] - 0.3 * a \
-                    and i - max(hs[-1][0], ls[-1][0]) <= 20:
-                up = _line(hs[1][0], hs[1][1], hs[2][0], hs[2][1], i)
-                dn = _line(ls[1][0], ls[1][1], ls[2][0], ls[2][1], i)
-                if up > dn and c[i] > up >= c[i - 1] \
-                        and ("dia_u", hs[2][0]) not in fired:
-                    fired.add(("dia_u", hs[2][0]))
+            width0 = hi_px_l[nh - 3] - lo_px_l[nl - 3]
+            width1 = hi_px_l[nh - 2] - lo_px_l[nl - 2]
+            width2 = hi_px_l[nh - 1] - lo_px_l[nl - 1]
+            if width1 > width0 + 0.3 * a \
+                    and width2 < width1 - 0.3 * a \
+                    and i - max(hi_idx_l[nh - 1],
+                                lo_idx_l[nl - 1]) <= 20:
+                up = _line(hi_idx_l[nh - 2], hi_px_l[nh - 2],
+                           hi_idx_l[nh - 1], hi_px_l[nh - 1], i)
+                dn = _line(lo_idx_l[nl - 2], lo_px_l[nl - 2],
+                           lo_idx_l[nl - 1], lo_px_l[nl - 1], i)
+                if up > dn and cl[i] > up >= cl[i - 1] \
+                        and ("dia_u", hi_idx_l[nh - 1]) not in fired:
+                    fired.add(("dia_u", hi_idx_l[nh - 1]))
                     add("diamond_up", i, 1, dn)
-                if up > dn and c[i] < dn <= c[i - 1] \
-                        and ("dia_d", ls[2][0]) not in fired:
-                    fired.add(("dia_d", ls[2][0]))
+                if up > dn and cl[i] < dn <= cl[i - 1] \
+                        and ("dia_d", lo_idx_l[nl - 1]) not in fired:
+                    fired.add(("dia_d", lo_idx_l[nl - 1]))
                     add("diamond_dn", i, -1, up)
 
         # ---- pennant (sheet)
@@ -461,49 +684,52 @@ def pattern_trades_mtf(df, tf, bias_df):
                 a0 = i - cons
                 if a0 < 12:
                     continue
-                leg = d * (c[a0] - c[a0 - 10])
+                leg = d * (cl[a0] - cl[a0 - 10])
                 if leg < 2.5 * a:
                     continue
                 half = cons // 2
-                w1 = h[a0:a0 + half].max() - lo[a0:a0 + half].min()
-                w2 = h[a0 + half:i].max() - lo[a0 + half:i].min()
+                w1 = roll_h_max[half][a0 + half] \
+                    - roll_lo_min[half][a0 + half]
+                half_h_max = roll_h_max[half][i]
+                half_lo_min = roll_lo_min[half][i]
+                w2 = half_h_max - half_lo_min
+                seg_h_max = roll_h_max[cons][i]
+                seg_lo_min = roll_lo_min[cons][i]
                 if not (w2 < 0.75 * w1 and w1 <= 1.6 * a):
                     continue
-                edge = h[a0 + half:i].max() if d > 0 \
-                    else lo[a0 + half:i].min()
-                brk = c[i] > edge if d > 0 else c[i] < edge
+                edge = half_h_max if d > 0 else half_lo_min
+                brk = cl[i] > edge if d > 0 else cl[i] < edge
                 key = ("pen", d, a0)
                 if brk and key not in fired:
                     fired.add(key)
-                    stop = lo[a0:i].min() if d > 0 else h[a0:i].max()
+                    stop = seg_lo_min if d > 0 else seg_h_max
                     add("pennant", i, d, stop)
                 break
 
         # ---- rectangle (sheet)
-        top, bot = rect_top[i], rect_bot[i]
-        if not np.isnan(top):
+        top, bot = rect_top_l[i], rect_bot_l[i]
+        if not math.isnan(top):
             height = top - bot
             if 1.0 * a <= height <= 4.0 * a:
-                seg_h = h[i - 32:i]; seg_l = lo[i - 32:i]
-                touches_top = int((seg_h >= top - 0.25 * a).sum())
-                touches_bot = int((seg_l <= bot + 0.25 * a).sum())
+                touches_top = int(rect_touch_top_l[i])
+                touches_bot = int(rect_touch_bot_l[i])
                 mid = (top + bot) / 2
                 if touches_top >= 3 and touches_bot >= 3 \
                         and ("rect_u", i // 16) not in fired \
-                        and c[i] > top >= c[i - 1]:
+                        and cl[i] > top >= cl[i - 1]:
                     fired.add(("rect_u", i // 16))
                     add("rectangle_up", i, 1, mid)
                 if touches_top >= 3 and touches_bot >= 3 \
                         and ("rect_d", i // 16) not in fired \
-                        and c[i] < bot <= c[i - 1]:
+                        and cl[i] < bot <= cl[i - 1]:
                     fired.add(("rect_d", i // 16))
                     add("rectangle_dn", i, -1, mid)
 
         # ---- harmonics (sheet)
         if na >= 4:
-            px, kx = alt_px[na - 4], alt_k[na - 4]
-            pa, pb = alt_px[na - 3], alt_px[na - 2]
-            jc, pc = alt_idx[na - 1], alt_px[na - 1]
+            px, kx = alt_px_l[na - 4], alt_k_l[na - 4]
+            pa, pb = alt_px_l[na - 3], alt_px_l[na - 2]
+            jc, pc = alt_idx_l[na - 1], alt_px_l[na - 1]
             xa = abs(pa - px); ab = abs(pb - pa); bc = abs(pc - pb)
             if xa > 1.5 * a and ab > 0.3 * a and bc > 0.3 * a \
                     and jc + 3 <= i <= jc + 60:
@@ -514,6 +740,15 @@ def pattern_trades_mtf(df, tf, bias_df):
                     "abcd": pc - d_dir * ab,
                 }
                 b_ratio = ab / xa
+                # Segment extremes + confirmation candle are
+                # the same read for all 3 families x 2
+                # tolerances; the old form re-reduced
+                # lo/h/cl[jc:i+1] and re-copied all four arrays
+                # inside _pattern_arrays up to 6x per bar.
+                seg_lo_min, seg_h_max, seg_c_min, seg_c_max = \
+                    harm_extremes(jc, i)
+                pat = None
+                pat_read = False
                 for fam, d_price in cands.items():
                     for tol_name, tol in (("strict", 0.05),
                                           ("loose", 0.12)):
@@ -527,20 +762,31 @@ def pattern_trades_mtf(df, tf, bias_df):
                                 0.382 - tol <= bc / ab <= 0.886 + tol):
                             continue
                         zone = tol * xa + 0.15 * a
-                        reached = lo[jc:i + 1].min() <= d_price + zone \
+                        reached = seg_lo_min <= d_price + zone \
                             if d_dir > 0 else \
-                            h[jc:i + 1].max() >= d_price - zone
+                            seg_h_max >= d_price - zone
                         if not reached:
                             continue
                         extreme = d_price - d_dir * 0.5 * a
-                        if d_dir > 0 and (c[jc:i + 1] < extreme).any():
+                        if d_dir > 0 and seg_c_min < extreme:
                             continue
-                        if d_dir < 0 and (c[jc:i + 1] > extreme).any():
+                        if d_dir < 0 and seg_c_max > extreme:
                             continue
                         key = (fam, tol_name, jc)
                         if key in fired:
                             continue
-                        pat = _pattern_arrays(o, h, lo, c, i, d_dir)
+                        if not pat_read:
+                            # _pattern_arrays reads only bars
+                            # k-2..k; the 4-bar window with
+                            # k=3 is the exact same read, and
+                            # its _float_array validation no
+                            # longer copies all four full
+                            # arrays per candidate bar.
+                            pat = _pattern_arrays(
+                                o[i - 3:i + 1], h[i - 3:i + 1],
+                                lo[i - 3:i + 1], c[i - 3:i + 1],
+                                3, d_dir)
+                            pat_read = True
                         if pat in ("engulfing", "pin", "star",
                                    "doji_reject", "tweezer"):
                             fired.add(key)
@@ -585,10 +831,14 @@ def earner_triggers_mtf(name, tf, df, bias_df):
         if type(name) is str and type(tf) is str else None
     if variant is None:
         return []  # unknown earner vocabulary: named refusal
-    if not _frame_ok(df, tf) or not _frame_ok(bias_df,
-                                              BIAS_TF[tf]):
-        return []
+    # pattern_trades_mtf validates both frames whole before
+    # any cache lookup; re-validating here was a second full
+    # sound scan per earner per bar.  Empty trades (junk or
+    # simply no setup) return before df is read again, so a
+    # junk frame still refuses instead of raising on close.
     trades = pattern_trades_mtf(df, tf, bias_df).get(variant, [])
+    if not trades:
+        return []
     close = df["close"].to_numpy(float)
     pairs = []
     for i, d, stop, _tag in trades:

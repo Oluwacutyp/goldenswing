@@ -25,6 +25,8 @@ from __future__ import annotations
 import base64 as _b64
 import codecs as _codecs
 import datetime as _dt
+import functools as _functools
+import hashlib
 import html as _html
 import io
 import itertools
@@ -32,6 +34,7 @@ import math
 import os
 import re
 import stat
+import threading
 import unicodedata
 from pathlib import Path
 from urllib.parse import unquote as _unquote
@@ -383,7 +386,7 @@ def _scrub_secret_tails(text: str) -> str:
     return _TAIL_RE.sub(_tail, text)
 
 
-def redact_secrets(text: str) -> str:
+def _redact_secrets_uncached(text: str) -> str:
     """Credential-shaped values in plain text, redacted: a
     thesis/reason/record carrying api_key=... must not ride
     into the bundle page or run record (intel8b)."""
@@ -421,6 +424,20 @@ def redact_secrets(text: str) -> str:
         for i, kept in enumerate(sheltered):
             out = out.replace(f"{sentinel}{i}{sentinel}", kept)
     return out
+
+
+@_functools.lru_cache(maxsize=4096)
+def _redact_secrets_cached(text: str) -> str:
+    return _redact_secrets_uncached(text)
+
+
+def redact_secrets(text: str) -> str:
+    # Exact verdict memo (battery92): thesis/reason/
+    # record text repeats at every bundle revalidation
+    # per setup; pure in the exact text.
+    if type(text) is str and len(text) <= 8192:
+        return _redact_secrets_cached(text)
+    return _redact_secrets_uncached(text)
 
 
 def safe_text(v, cap: int, *, allow_empty: bool = False,
@@ -771,7 +788,25 @@ _INVERSE_FX = re.compile(r"^(?:USD(?:EUR|GBP|AUD|NZD)"
                          r"|(?:CHF|CAD)USD)$")
 
 
-def symbol_scale_ok(symbol, price) -> bool:
+def _symbol_scale_interval(up: str):
+    """(lo, hi, lo_exclusive) honest interval for the
+    compacted symbol, or None when the family is not
+    judged here.  Inverse pairs quote the reciprocal;
+    a single-letter broker prefix twin is judged as the
+    instrument it prefixes (reader13c)."""
+    if _INVERSE_TINY.match(up):
+        return (0.0, 0.1, True)
+    if _INVERSE_FX.match(up):
+        return (0.1, 10.0, False)
+    band = _symbol_band(up)
+    if band is None and len(up) > 1:
+        band = _symbol_band(up[1:])
+    if band is None:
+        return None
+    return (band[0], band[1], False)
+
+
+def _symbol_scale_ok_uncached(symbol, price) -> bool:
     """A price at the named instrument's scale: gold candles
     under EURUSD (or FX/BTC-scale under XAUUSD) are another
     series, never dressed as this one.  Unknown families and
@@ -785,16 +820,62 @@ def symbol_scale_ok(symbol, price) -> bool:
     if price is None:
         return False
     up = re.sub(r"[^A-Z0-9]", "", plain_str(symbol).upper())
-    if _INVERSE_TINY.match(up):
-        return 0.0 < price <= 0.1
-    if _INVERSE_FX.match(up):
-        return 0.1 <= price <= 10.0
-    band = _symbol_band(up)
-    if band is None and len(up) > 1:
-        # Single-letter broker prefix: the affix twin is
-        # the same instrument, judged at its scale.
-        band = _symbol_band(up[1:])
-    return band is None or band[0] <= price <= band[1]
+    band = _symbol_scale_interval(up)
+    if band is None:
+        return True
+    lo, hi, exclusive = band
+    return (lo < price if exclusive else lo <= price) \
+        and price <= hi
+
+
+# Canonical band memo (battery92): bundle validation
+# re-judges every frame/chart candle OHLC at every setup
+# revalidation -- millions of calls, far more than any
+# per-price cache holds distinct prices, so a per-price
+# memo thrashed and paid the full regex/band-chain body
+# plus eviction per call.  The verdict is a pure interval
+# test once the symbol's band is resolved, and the band
+# is pure in the exact symbol text, so memoize the band
+# per symbol (honest symbols are few and short) and judge
+# each price by comparison alone.  Shape gates are a
+# strict subset of the uncached path: exact str (a
+# subclass dress reads its underlying value there),
+# bounded length (long junk falls through, bounding memo
+# keys), exact int/float price (bool/None/str/Decimal/
+# numpy dress falls through).  Every band bound is
+# finite, so nan/inf/huge-int prices fail the comparison
+# exactly as the finite gate refuses them; an unjudged
+# family still pays the finite gate.  Int prices compare
+# exactly against the float bounds (bounds are <= 3e6,
+# far inside float's exact-integer range, and an int
+# beyond them is out under either reading).  If the
+# band globals are replaced, the identity gate falls
+# through to the uncached body, so a poisoned verdict is
+# never stored in or served from the canonical memo.
+_SCALE_BAND_FN = _symbol_band
+_SCALE_TINY_RE = _INVERSE_TINY
+_SCALE_FX_RE = _INVERSE_FX
+
+
+@_functools.lru_cache(maxsize=1024)
+def _symbol_scale_band_cached(symbol: str):
+    up = re.sub(r"[^A-Z0-9]", "", symbol.upper())
+    return _symbol_scale_interval(up)
+
+
+def symbol_scale_ok(symbol, price) -> bool:
+    if type(symbol) is str and len(symbol) <= 64 \
+            and type(price) in (int, float) \
+            and _symbol_band is _SCALE_BAND_FN \
+            and _INVERSE_TINY is _SCALE_TINY_RE \
+            and _INVERSE_FX is _SCALE_FX_RE:
+        band = _symbol_scale_band_cached(symbol)
+        if band is None:
+            return finite_number(price) is not None
+        lo, hi, exclusive = band
+        return (lo < price if exclusive else lo <= price) \
+            and price <= hi
+    return _symbol_scale_ok_uncached(symbol, price)
 
 
 def tape_coherent(frame, symbol="XAUUSD") -> bool:
@@ -855,6 +936,14 @@ def finite_number(v) -> float | None:
     """``v`` as a finite float, or None.  Exact types only: bool,
     Decimal/str/complex are not measurements, and a huge int is
     absent rather than an OverflowError from math.isfinite."""
+    if type(v) is float:
+        return v if math.isfinite(v) else None
+    if type(v) is int:
+        try:
+            f = float(v)
+        except OverflowError:
+            return None
+        return f if math.isfinite(f) else None
     if isinstance(v, (bool, np.bool_)):
         return None
     try:
@@ -1251,8 +1340,14 @@ def _regular_csv(path: Path) -> None:
 
 
 def _open_csv(path: Path):
-    """Open the checked csv itself (TOCTOU, intel7b): the fd is
-    opened O_NOFOLLOW|O_NONBLOCK and fstat-verified regular, so
+    return io.BytesIO(_csv_bytes_and_stat(path)[0])
+
+
+def _csv_bytes_and_stat(path: Path):
+    """(raw bytes, mtime_ns, size) of the checked csv itself:
+    the fd is opened O_NOFOLLOW|O_NONBLOCK and fstat-verified
+    regular (the stat names the same file the bytes came
+    from), so
     a symlink/FIFO swapped in after any path check is never
     read through or hung on.  Missing stays FileNotFoundError.
     A symlinked ancestor redirects exactly as a symlinked file
@@ -1293,7 +1388,66 @@ def _open_csv(path: Path):
             len(line) > MAX_CSV_LINE
             for line in raw.split(b"\n")):
         raise ValueError(f"{_label(path)}: corrupt csv bytes")
-    return io.BytesIO(raw)
+    return raw, info.st_mtime_ns, info.st_size
+
+
+# Content-keyed parsed-frame cache (battery92): every
+# load_frames re-read and re-parsed the same H1/M15/M5 OANDA
+# csvs plus the M1 month csvs (acceptance loads frames twice
+# per cycle and the second-run test runs the cycle twice;
+# batch08 stalled inside that read_csv).  The parse of a csv
+# is pure in its exact bytes, so the parsed sound-bars frame
+# is cached under (kind, path, mtime_ns, size, sha256 of the
+# bytes read through the checked fd above) — a same-size,
+# same-mtime rewrite still misses on the hash, and the fd
+# checks (symlink/hardlink/FIFO/oversize/corrupt bytes) run
+# before every serve, hit or miss.  Only the parse is cached:
+# the now/closed filter and the post-filter verdicts (gold
+# scale, filename granularity, interior hole) re-run on every
+# call, so a forming bar enters exactly when it closes and no
+# verdict is frozen; a parse refusal is never cached.  Copy-in
+# and copy-out: a served frame is never the stored frame, so a
+# consumer's in-place write cannot rewrite the cache.  Bounded
+# LRU (entries and total rows); an oversize frame is served
+# uncached rather than evicting everything else.
+_CSV_FRAME_CACHE: dict = {}
+_CSV_FRAME_CACHE_LOCK = threading.Lock()
+_CSV_CACHE_MAX_ENTRIES = 16
+_CSV_CACHE_MAX_ROWS = 750_000
+
+
+def _now_utc() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="UTC")
+
+
+def _csv_cache_key(kind: str, path: Path, raw: bytes,
+                   mtime_ns: int, size: int) -> tuple:
+    return (kind, str(path), mtime_ns, size,
+            hashlib.sha256(raw).hexdigest())
+
+
+def _csv_cache_get(key: tuple) -> pd.DataFrame | None:
+    with _CSV_FRAME_CACHE_LOCK:
+        frame = _CSV_FRAME_CACHE.pop(key, None)
+        if frame is not None:
+            _CSV_FRAME_CACHE[key] = frame  # LRU touch
+    if frame is None:
+        return None
+    return frame.copy(deep=True)
+
+
+def _csv_cache_put(key: tuple, frame: pd.DataFrame) -> None:
+    if len(frame) > _CSV_CACHE_MAX_ROWS:
+        return
+    stored = frame.copy(deep=True)
+    with _CSV_FRAME_CACHE_LOCK:
+        _CSV_FRAME_CACHE.pop(key, None)
+        _CSV_FRAME_CACHE[key] = stored
+        rows = sum(len(f) for f in _CSV_FRAME_CACHE.values())
+        while len(_CSV_FRAME_CACHE) > _CSV_CACHE_MAX_ENTRIES \
+                or rows > _CSV_CACHE_MAX_ROWS:
+            oldest = next(iter(_CSV_FRAME_CACHE))
+            rows -= len(_CSV_FRAME_CACHE.pop(oldest))
 
 
 def _dedupe_divergent(frame: pd.DataFrame) -> pd.DataFrame:
@@ -1713,9 +1867,48 @@ def _load_oanda(path: Path) -> pd.DataFrame:
             for pair in itertools.pairwise(_tokens)):
         raise ValueError(
             f"{_label(path)}: foreign-instrument filename")
+    raw, mtime_ns, size = _csv_bytes_and_stat(path)
+    key = _csv_cache_key("oanda", path, raw, mtime_ns, size)
+    out = _csv_cache_get(key)
+    if out is None:
+        out = _parse_oanda(raw, path)
+        _csv_cache_put(key, out)
+    # Closed bars only: a future bar cannot exist yet and the
+    # still-forming bar of the filename's timeframe is not a
+    # final print — serving either as file history is
+    # lookahead the closed-bar consumers had to re-filter
+    # (data11a).  No filename claim: future opens still drop.
+    # Judged on every call, cache hit or miss: time passing is
+    # not in the cache key, so this filter and the verdicts
+    # below must never be frozen into the cached frame.
+    claims = _filename_tf_claims(path.name)
+    now = _now_utc()
+    if not len(out):
+        pass
+    elif len(claims) == 1:
+        step = pd.Timedelta(
+            minutes=_TF_CLAIM_MINUTES[claims.pop()])
+        out = out[out.index + step <= now]
+    else:
+        out = out[out.index <= now]
+    if len(out) and not _gold_scale_ok(out):
+        raise ValueError(
+            f"{_label(path)}: foreign-scale bars in gold file")
+    if not _filename_granularity_ok(out, path.name):
+        raise ValueError(
+            f"{_label(path)}: bars do not prove the filename "
+            "granularity")
+    if not _hole_ok(out):
+        raise ValueError(
+            f"{_label(path)}: interior hole in gold file")
+    return out
+
+
+def _parse_oanda(raw: bytes, path: Path) -> pd.DataFrame:
+    """The byte-pure half of _load_oanda: parse + sound bars,
+    before the now/closed filter and its verdicts."""
     try:
-        with _open_csv(path) as fh:
-            df = pd.read_csv(fh)
+        df = pd.read_csv(io.BytesIO(raw))
     except pd.errors.EmptyDataError as e:
         raise ValueError(f"{_label(path)}: empty csv") from e
     except pd.errors.ParserError as e:
@@ -1758,33 +1951,55 @@ def _load_oanda(path: Path) -> pd.DataFrame:
     df = df.set_index("ts").sort_index(kind="stable")
     df = _dedupe_divergent(
         df[["open", "high", "low", "close", "volume"]])
-    out = sound_bars(df)
-    # Closed bars only: a future bar cannot exist yet and the
-    # still-forming bar of the filename's timeframe is not a
-    # final print — serving either as file history is
-    # lookahead the closed-bar consumers had to re-filter
-    # (data11a).  No filename claim: future opens still drop.
-    claims = _filename_tf_claims(path.name)
-    now = pd.Timestamp.now(tz="UTC")
-    if not len(out):
-        pass
-    elif len(claims) == 1:
-        step = pd.Timedelta(
-            minutes=_TF_CLAIM_MINUTES[claims.pop()])
-        out = out[out.index + step <= now]
-    else:
-        out = out[out.index <= now]
-    if len(out) and not _gold_scale_ok(out):
+    return sound_bars(df)
+
+
+def _parse_m1_month(raw: bytes, path: Path,
+                    month: pd.Timestamp) -> pd.DataFrame:
+    """The byte-pure half of one M1 month file: parse, stamp
+    and month-identity checks, OHLC frame (possibly empty)."""
+    try:
+        d = pd.read_csv(io.BytesIO(raw))
+    except pd.errors.EmptyDataError as e:
+        raise ValueError(f"{_label(path)}: empty csv") from e
+    except pd.errors.ParserError as e:
         raise ValueError(
-            f"{_label(path)}: foreign-scale bars in gold file")
-    if not _filename_granularity_ok(out, path.name):
+            f"{_label(path)}: corrupt csv") from e
+    need = ["timestamp", "open", "high", "low", "close"]
+    _check_csv_headers(d, need, path)
+    if not claim_columns_ok(d, ("XAUUSD", "XAU", "GOLD")):
         raise ValueError(
-            f"{_label(path)}: bars do not prove the filename "
-            "granularity")
-    if not _hole_ok(out):
+            f"{_label(path)}: foreign identity claim "
+            "column")
+    if not len(d):
+        return d[["open", "high", "low", "close"]]
+    if d["timestamp"].dtype.kind not in "fiu":
         raise ValueError(
-            f"{_label(path)}: interior hole in gold file")
-    return out
+            f"{_label(path)}: timestamp must be epoch ms numbers")
+    stamps = pd.to_numeric(
+        d["timestamp"], errors="coerce").astype("float64")
+    # Epoch ms must be exact whole milliseconds on
+    # the minute: a fractional-ms stamp is a
+    # subsecond bar, never an M1 open.
+    if not bool(((stamps % 60000) == 0).all()):
+        raise ValueError(
+            f"{_label(path)}: timestamp must be whole-minute "
+            "epoch ms")
+    d["ts"] = pd.to_datetime(d["timestamp"], unit="ms",
+                             utc=True, errors="coerce")
+    d = d[d["ts"].notna()]
+    d = d.set_index("ts").sort_index()
+    # The month filename is the identity: another
+    # month's bars in this file are not this
+    # month's M1 tape, even when the requested
+    # window matches the bars (data11a).
+    month_end = month + pd.DateOffset(months=1)
+    if len(d) and (d.index.min() < month
+                   or d.index.max() >= month_end):
+        raise ValueError(
+            f"{_label(path)}: bars outside the "
+            "filename month")
+    return d[["open", "high", "low", "close"]]
 
 
 def _load_m1(m1_dir: Path, start: pd.Timestamp,
@@ -1801,49 +2016,18 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
     while month <= last:
         path = m1_dir / f"xauusd_bid_m1_{month.year}_{month.month:02d}.csv"
         if path.exists() or path.is_symlink():
-            try:
-                with _open_csv(path) as fh:
-                    d = pd.read_csv(fh)
-            except pd.errors.EmptyDataError as e:
-                raise ValueError(f"{_label(path)}: empty csv") from e
-            except pd.errors.ParserError as e:
-                raise ValueError(
-                    f"{_label(path)}: corrupt csv") from e
-            need = ["timestamp", "open", "high", "low", "close"]
-            _check_csv_headers(d, need, path)
-            if not claim_columns_ok(d, ("XAUUSD", "XAU", "GOLD")):
-                raise ValueError(
-                    f"{_label(path)}: foreign identity claim "
-                    "column")
-            if len(d):
-                if d["timestamp"].dtype.kind not in "fiu":
-                    raise ValueError(
-                        f"{_label(path)}: timestamp must be epoch ms numbers")
-                stamps = pd.to_numeric(
-                    d["timestamp"], errors="coerce").astype("float64")
-                # Epoch ms must be exact whole milliseconds on
-                # the minute: a fractional-ms stamp is a
-                # subsecond bar, never an M1 open.
-                if not bool(((stamps % 60000) == 0).all()):
-                    raise ValueError(
-                        f"{_label(path)}: timestamp must be whole-minute "
-                        "epoch ms")
-                d["ts"] = pd.to_datetime(d["timestamp"], unit="ms",
-                                         utc=True, errors="coerce")
-                d = d[d["ts"].notna()]
-                d = d.set_index("ts").sort_index()
-                # The month filename is the identity: another
-                # month's bars in this file are not this
-                # month's M1 tape, even when the requested
-                # window matches the bars (data11a).
-                month_end = month + pd.DateOffset(months=1)
-                if len(d) and (d.index.min() < month
-                               or d.index.max() >= month_end):
-                    raise ValueError(
-                        f"{_label(path)}: bars outside the "
-                        "filename month")
-                if len(d):
-                    frames.append(d[["open", "high", "low", "close"]])
+            # Per-month-file parse cached by content (see
+            # _CSV_FRAME_CACHE); the window, dedupe, sound,
+            # now/closed filter and verdicts below re-run on
+            # every call, so no window or verdict is frozen.
+            raw, mtime_ns, size = _csv_bytes_and_stat(path)
+            key = _csv_cache_key("m1", path, raw, mtime_ns, size)
+            frame = _csv_cache_get(key)
+            if frame is None:
+                frame = _parse_m1_month(raw, path, month)
+                _csv_cache_put(key, frame)
+            if len(frame):
+                frames.append(frame)
         month += pd.DateOffset(months=1)
     if not frames:
         raise FileNotFoundError(
@@ -1860,7 +2044,7 @@ def _load_m1(m1_dir: Path, start: pd.Timestamp,
     # any future bar) is not a final print (data11a).
     if len(out):
         out = out[out.index + pd.Timedelta(minutes=1)
-                  <= pd.Timestamp.now(tz="UTC")]
+                  <= _now_utc()]
     if len(out) and not _gold_scale_ok(out):
         raise ValueError("foreign-scale bars in gold M1 file")
     if not _filename_granularity_ok(out, "", default_tf="M1"):

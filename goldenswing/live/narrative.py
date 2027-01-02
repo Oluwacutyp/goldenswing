@@ -81,6 +81,7 @@ TF-close refresh, before any order decision on the new bars.
 
 from __future__ import annotations
 
+import copy as _copy
 import hashlib
 import json
 import math
@@ -1075,6 +1076,9 @@ def _htf_atr(frames: dict, entry) -> float:
     try:
         h4 = frames.get("H4")
         if h4 is not None and len(h4):
+            pair = _h4_atr_baseline(h4)
+            if pair is not None:
+                return pair[0]
             return float(atr14(h4))
     except Exception:
         pass
@@ -1082,6 +1086,98 @@ def _htf_atr(frames: dict, entry) -> float:
         return float(atr14(entry))
     except Exception:
         return 0.0
+
+
+def _baseline_atr(frames: dict) -> float:
+    pair = _h4_atr_baseline(frames.get("H4"))
+    if pair is not None:
+        return pair[1]
+    return baseline_atr(frames.get("H4"))
+
+
+# _major_zones content memo (battery92): zones are a pure
+# function of the HTF slices, but the chain scan advances
+# bar-by-bar over H1 while the causal HTF slices change
+# only when an HTF bar closes -- re-seeding a fresh store
+# over the whole HTF history per H1 bar was ~60% of the
+# scan.  The key hashes exactly what ZoneStore.seed reads
+# (index stamps/tz, column names, OHLC + volume values and
+# dtype kinds); anything outside that shape bypasses the
+# memo and computes directly.  Cached zones are copies,
+# and every return is a fresh copy list, so a caller
+# mutating a returned zone cannot poison the next read.
+_MAJOR_ZONES_CACHE: dict = {}
+_MAJOR_ZONES_CACHE_CAP = 1024
+
+
+def _htf_content_key(htf: dict):
+    parts = []
+    for tf in ("MN1", "W1", "D1", "H4"):
+        frame = htf.get(tf)
+        if frame is None:
+            parts.append(None)
+            continue
+        if not isinstance(frame.index, pd.DatetimeIndex) \
+                or frame.columns.duplicated().any() \
+                or any(c not in frame.columns for c in (
+                    "open", "high", "low", "close")):
+            return None
+        digest = hashlib.blake2b(digest_size=16)
+        digest.update(str(frame.index.tz).encode())
+        digest.update(frame.index.asi8.tobytes())
+        kinds = []
+        for col in ("open", "high", "low", "close",
+                    "volume", "real_volume"):
+            if col not in frame.columns:
+                kinds.append(None)
+            else:
+                kinds.append(frame[col].dtype.kind)
+        if all(dt.kind in "fiu" for dt in frame.dtypes):
+            # Fast path: whole-frame values in column order
+            # (columns tuple is in the key); extra numeric
+            # columns only make the key more conservative.
+            digest.update(
+                frame.to_numpy(dtype=float).tobytes())
+        else:
+            for col, kind in zip(
+                    ("open", "high", "low", "close",
+                     "volume", "real_volume"), kinds):
+                if kind is not None and kind in "fiu":
+                    digest.update(
+                        frame[col].to_numpy(
+                            dtype=float).tobytes())
+        parts.append((tuple(frame.columns), tuple(kinds),
+                      len(frame), digest.digest()))
+    return tuple(parts)
+
+
+# H4 ATR + baseline content memo (battery92): both are
+# pure functions of the H4 slice, which changes only when
+# an H4 bar closes; the Wilder series over the whole slice
+# was recomputed on every H1 bar of the chain scan.
+_H4_ATR_CACHE: dict = {}
+
+
+def _h4_atr_baseline(h4):
+    """(atr14, baseline_atr) for an H4 frame, or None when
+    the frame shape bypasses the memo / computation raises
+    (callers keep their original direct-call behaviour)."""
+    if not isinstance(h4, pd.DataFrame) or not len(h4):
+        return None
+    key = _htf_content_key({"H4": h4})
+    if key is None:
+        return None
+    hit = _H4_ATR_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
+        pair = (float(atr14(h4)), float(baseline_atr(h4)))
+    except Exception:  # noqa: BLE001 - caller direct path
+        return None
+    if len(_H4_ATR_CACHE) >= _MAJOR_ZONES_CACHE_CAP:
+        _H4_ATR_CACHE.clear()
+    _H4_ATR_CACHE[key] = pair
+    return pair
 
 
 def _major_zones(frames: dict) -> list:
@@ -1093,6 +1189,11 @@ def _major_zones(frames: dict) -> list:
            if _is_frame(frames.get(tf))}
     if not htf:
         return []
+    key = _htf_content_key(htf)
+    if key is not None:
+        hit = _MAJOR_ZONES_CACHE.get(key)
+        if hit is not None:
+            return [_copy.copy(z) for z in hit]
     store = RealZoneStore(":memory:")
     try:
         store.seed(htf)
@@ -1100,15 +1201,23 @@ def _major_zones(frames: dict) -> list:
     finally:
         store.close()
     # Only honest zones arm: numeric geometry, a real side.
-    return [z for z in zones
-            if _is_num(getattr(z, "level", None))
-            and _is_num(getattr(z, "top", None))
-            and _is_num(getattr(z, "bottom", None))
-            and z.top >= z.bottom
-            and z.bottom <= z.level <= z.top
-            and getattr(z, "side", None) in ("support", "resistance")
-            and isinstance(getattr(z, "tf", None), str)
-            and isinstance(getattr(z, "zone_id", None), str)]
+    honest = [z for z in zones
+              if _is_num(getattr(z, "level", None))
+              and _is_num(getattr(z, "top", None))
+              and _is_num(getattr(z, "bottom", None))
+              and z.top >= z.bottom
+              and z.bottom <= z.level <= z.top
+              and getattr(z, "side", None) in (
+                  "support", "resistance")
+              and isinstance(getattr(z, "tf", None), str)
+              and isinstance(getattr(z, "zone_id", None), str)]
+    if key is not None:
+        if len(_MAJOR_ZONES_CACHE) >= _MAJOR_ZONES_CACHE_CAP:
+            _MAJOR_ZONES_CACHE.clear()
+        _MAJOR_ZONES_CACHE[key] = tuple(
+            _copy.copy(z) for z in honest)
+        return [_copy.copy(z) for z in honest]
+    return honest
 
 
 def _nearest_zone(zones: list, price: float):
@@ -1184,7 +1293,7 @@ def _high_vol(frames: dict, atr: float) -> bool:
     (current ATR > 1.5x its 100-bar median baseline), or the
     NY open killzone."""
     try:
-        reg = atr_regime(atr, baseline_atr(frames.get("H4")))
+        reg = atr_regime(atr, _baseline_atr(frames))
         if reg["regime"] in ("HIGH", "EXTREME"):
             return True
         killzone = None
@@ -1221,7 +1330,8 @@ def _bar_dict(frame, pos: int) -> dict:
 # ------------------------------------------------------------------ advance
 
 def advance(state: NarrativeState, frames: dict,
-            *, regime: str = "unknown") -> NarrativeState:
+            *, regime: str = "unknown",
+            _validated: bool = False) -> NarrativeState:
     """Advance the machine one refresh over CLOSED bars.
 
     Loops ``_advance_once`` while the state keeps changing (up to
@@ -1243,7 +1353,13 @@ def advance(state: NarrativeState, frames: dict,
         return NarrativeState()
     if regime not in _REGIMES:
         regime = "unknown"
-    clean = _validate_frames(frames)
+    # _validated (battery92): caller proved every frame
+    # passes _validate_frames and these are causal prefix
+    # slices of them -- every _validate_frames property is
+    # per-bar/index-hereditary, so slices pass identically
+    # and the clean dict is the slices dict.  The chain
+    # scan validates once instead of per H1 bar.
+    clean = frames if _validated else _validate_frames(frames)
     if clean is None or not clean:
         return state
     _tf, entry = _entry_frame(clean)
@@ -1318,7 +1434,7 @@ def advance(state: NarrativeState, frames: dict,
     for _ in range(8):
         before = state.state
         state = _advance_once(state, clean, regime=regime,
-                              zones=zones)
+                              zones=zones, _validated=True)
         if state.state == before:
             break
         if _state_poisoned(state) or _leg_poisoned(state):
@@ -1328,19 +1444,29 @@ def advance(state: NarrativeState, frames: dict,
 
 def _advance_once(state: NarrativeState, frames: dict,
                   *, regime: str = "unknown",
-                  zones: list | None = None) -> NarrativeState:
+                  zones: list | None = None,
+                  _validated: bool = False) -> NarrativeState:
     if not isinstance(state, NarrativeState) \
             or _state_poisoned(state) or _leg_poisoned(state):
         return state
-    clean = _validate_frames(frames)
-    if not clean:
-        return state
-    frames = clean
+    # _validated (battery92): advance() already validated
+    # these exact frames and transitions never mutate them;
+    # re-validating per transition re-scanned every frame
+    # per H1 bar of the chain scan.  Direct callers keep
+    # the validation.
+    if not _validated:
+        clean = _validate_frames(frames)
+        if not clean:
+            return state
+        frames = clean
     entry_tf, entry = _entry_frame(frames)
     if entry is None:
         return state
     price = _num(entry["close"].iloc[-1])
-    atr = _htf_atr(frames, entry)
+    # One H4 content-key lookup serves ATR + baseline.
+    _pair = _h4_atr_baseline(frames.get("H4"))
+    atr = _pair[0] if _pair is not None else _htf_atr(
+        frames, entry)
     if price is None or not _is_num(atr) or atr <= 0:
         return state
     if zones is None:
@@ -1349,7 +1475,9 @@ def _advance_once(state: NarrativeState, frames: dict,
     # thresholds scale with CURRENT ATR.  HIGH/EXTREME raises
     # the displacement bar (1.75x), the volume bar (2.0x), and
     # switches confirmation to the M5 fast path.
-    atr_info = atr_regime(atr, baseline_atr(frames.get("H4")))
+    atr_info = atr_regime(
+        atr, _pair[1] if _pair is not None
+        else _baseline_atr(frames))
     atr_thresh = scaled_thresholds(atr_info["regime"])
     if atr_info["regime"] != state.atr_regime:
         state.log(atr_info["log"])
