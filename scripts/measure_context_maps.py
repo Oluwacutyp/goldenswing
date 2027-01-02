@@ -568,6 +568,29 @@ def _validate_context_maps(all_maps) -> None:
                     "does not earn overall_avg_r")
 
 
+def _no_lone_surrogates(value):
+    """Refuse lone-surrogate strings anywhere in a strict
+    JSON value: a "\\ud800" escape parses in Python but
+    crashes every UTF-8 consumer downstream and re-emits
+    as JSON text no strict parser reads the same.  A
+    valid surrogate pair already combined into one code
+    point at parse time and stays accepted."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if type(node) is str:
+            if any(0xD800 <= ord(ch) <= 0xDFFF
+                   for ch in node):
+                raise ValueError(
+                    "lone surrogate in strict JSON")
+        elif type(node) is dict:
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif type(node) is list:
+            stack.extend(node)
+    return value
+
+
 def load_context_maps(path, anchor_info=None,
                       require_current=None,
                       max_seq_lag=None,
@@ -655,12 +678,12 @@ def load_context_maps(path, anchor_info=None,
                 "context map pinned read refused: "
                 f"{exc}") from exc
         try:
-            doc = json.loads(
+            doc = _no_lone_surrogates(json.loads(
                 _map_bytes.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
                 parse_constant=_no_constant,
                 parse_float=_bounded_float,
-                parse_int=_bounded_int)
+                parse_int=_bounded_int))
         except RecursionError as exc:
             raise ValueError(
                 "context map nested too deep") from exc
@@ -712,12 +735,12 @@ def load_context_maps(path, anchor_info=None,
         try:
             _trace_bytes = _journal.reader_read(
                 _held, _trace_path.name)
-            _trace = json.loads(
+            _trace = _no_lone_surrogates(json.loads(
                 _trace_bytes.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
                 parse_constant=_no_constant,
                 parse_float=_bounded_float,
-                parse_int=_bounded_int)
+                parse_int=_bounded_int))
         except (ValueError, UnicodeDecodeError,
                 RecursionError) as exc:
             raise ValueError(

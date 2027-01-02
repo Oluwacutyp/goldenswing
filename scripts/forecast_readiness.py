@@ -37,6 +37,29 @@ THRESHOLDS = {"p5_auc_min": 0.55, "ece_max": 0.10,
 FRESH_BLOCK_MAX_AGE_S = 7 * 24 * 3600
 FUTURE_SKEW_S = 300
 
+def _no_lone_surrogates(value):
+    """Refuse lone-surrogate strings anywhere in a strict
+    JSON value: a "\\ud800" escape parses in Python but
+    crashes every UTF-8 consumer downstream and re-emits
+    as JSON text no strict parser reads the same.  A
+    valid surrogate pair already combined into one code
+    point at parse time and stays accepted."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if type(node) is str:
+            if any(0xD800 <= ord(ch) <= 0xDFFF
+                   for ch in node):
+                raise ValueError(
+                    "lone surrogate in strict JSON")
+        elif type(node) is dict:
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif type(node) is list:
+            stack.extend(node)
+    return value
+
+
 def _strict_json_file(path):
     if not path or os.path.islink(path) or not os.path.isfile(path):
         raise ValueError("missing or aliased")
@@ -62,10 +85,10 @@ def _strict_json_file(path):
         return int(token)
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh, object_pairs_hook=_no_dupes,
+            return _no_lone_surrogates(json.load(fh, object_pairs_hook=_no_dupes,
                              parse_constant=_no_const,
                              parse_float=_bounded_float,
-                             parse_int=_bounded_int)
+                             parse_int=_bounded_int))
     except RecursionError:
         # Hostile nesting is unreadable evidence, a named
         # missing piece -- never a crash with no verdict.

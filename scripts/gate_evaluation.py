@@ -843,6 +843,29 @@ def _write_verdict_with_basis(out: Path, verdict,
         where="gate-postbind")
     return sidecar
 
+def _no_lone_surrogates(value):
+    """Refuse lone-surrogate strings anywhere in a strict
+    JSON value: a "\\ud800" escape parses in Python but
+    crashes every UTF-8 consumer downstream and re-emits
+    as JSON text no strict parser reads the same.  A
+    valid surrogate pair already combined into one code
+    point at parse time and stays accepted."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if type(node) is str:
+            if any(0xD800 <= ord(ch) <= 0xDFFF
+                   for ch in node):
+                raise ValueError(
+                    "lone surrogate in strict JSON")
+        elif type(node) is dict:
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif type(node) is list:
+            stack.extend(node)
+    return value
+
+
 def validate_gate_basis_sidecar(out: Path,
                                anchor_info=None,
                                require_current=None,
@@ -930,18 +953,18 @@ def validate_gate_basis_sidecar(out: Path,
                 "gate verdict/basis pinned read "
                 f"refused: {exc}") from exc
         try:
-            verdict = json.loads(
+            verdict = _no_lone_surrogates(json.loads(
                 verdict_bytes.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
                 parse_constant=_no_constant,
                 parse_float=_bounded_float,
-                parse_int=_bounded_int)
-            doc = json.loads(
+                parse_int=_bounded_int))
+            doc = _no_lone_surrogates(json.loads(
                 sidecar_bytes.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
                 parse_constant=_no_constant,
                 parse_float=_bounded_float,
-                parse_int=_bounded_int)
+                parse_int=_bounded_int))
         except (ValueError, UnicodeDecodeError,
                 RecursionError) as exc:
             raise ValueError(

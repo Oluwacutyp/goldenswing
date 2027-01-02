@@ -108,6 +108,29 @@ def _nesting_depth(line: str) -> int:
     return peak
 
 
+def _no_lone_surrogates(value):
+    """Refuse lone-surrogate strings anywhere in a strict
+    JSON value: a "\\ud800" escape parses in Python but
+    crashes every UTF-8 consumer downstream and re-emits
+    as JSON text no strict parser reads the same.  A
+    valid surrogate pair already combined into one code
+    point at parse time and stays accepted."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if type(node) is str:
+            if any(0xD800 <= ord(ch) <= 0xDFFF
+                   for ch in node):
+                raise ValueError(
+                    "lone surrogate in strict JSON")
+        elif type(node) is dict:
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif type(node) is list:
+            stack.extend(node)
+    return value
+
+
 def _read_journal_stream(path) -> tuple[list[dict], int]:
     """Stream the journal line by line (never whole-file): torn
     or oversized lines are counted malformed, never fatal.
@@ -162,11 +185,11 @@ def _read_journal_stream(path) -> tuple[list[dict], int]:
                 malformed += 1
                 continue
             try:
-                row = json.loads(line,
+                row = _no_lone_surrogates(json.loads(line,
                                  parse_constant=reject_constant,
                                  object_pairs_hook=no_duplicates,
                                  parse_int=bounded_int,
-                                 parse_float=bounded_float)
+                                 parse_float=bounded_float))
             except (ValueError, RecursionError):
                 malformed += 1
                 continue

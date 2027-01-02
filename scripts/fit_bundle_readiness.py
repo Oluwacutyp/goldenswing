@@ -60,6 +60,29 @@ def _piece(status, detail):
             "row_basis_applies": False}
 
 
+def _no_lone_surrogates(value):
+    """Refuse lone-surrogate strings anywhere in a strict
+    JSON value: a "\\ud800" escape parses in Python but
+    crashes every UTF-8 consumer downstream and re-emits
+    as JSON text no strict parser reads the same.  A
+    valid surrogate pair already combined into one code
+    point at parse time and stays accepted."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if type(node) is str:
+            if any(0xD800 <= ord(ch) <= 0xDFFF
+                   for ch in node):
+                raise ValueError(
+                    "lone surrogate in strict JSON")
+        elif type(node) is dict:
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif type(node) is list:
+            stack.extend(node)
+    return value
+
+
 def _strict_json(path):
     """Strict JSON object: aliased/duplicate/NaN refuse."""
     path = Path(path)
@@ -89,12 +112,12 @@ def _strict_json(path):
             raise ValueError("JSON integer too large")
         return int(token)
 
-    doc = json.loads(
+    doc = _no_lone_surrogates(json.loads(
         path.read_bytes().decode("utf-8"),
         object_pairs_hook=_no_dupes,
         parse_constant=_no_constant,
         parse_float=_bounded_float,
-        parse_int=_bounded_int)
+        parse_int=_bounded_int))
     if type(doc) is not dict:
         raise ValueError("not a plain JSON object")
     return doc

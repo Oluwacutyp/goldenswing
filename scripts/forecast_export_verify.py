@@ -54,6 +54,29 @@ _MAX_EXISTING_BYTES = 16 * 1024 * 1024
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
+def _no_lone_surrogates(value):
+    """Refuse lone-surrogate strings anywhere in a strict
+    JSON value: a "\\ud800" escape parses in Python but
+    crashes every UTF-8 consumer downstream and re-emits
+    as JSON text no strict parser reads the same.  A
+    valid surrogate pair already combined into one code
+    point at parse time and stays accepted."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if type(node) is str:
+            if any(0xD800 <= ord(ch) <= 0xDFFF
+                   for ch in node):
+                raise ValueError(
+                    "lone surrogate in strict JSON")
+        elif type(node) is dict:
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif type(node) is list:
+            stack.extend(node)
+    return value
+
+
 def _strict_loads(text):
     """JSON refusing duplicate keys / non-finite numbers.
 
@@ -86,10 +109,10 @@ def _strict_loads(text):
             raise ValueError("JSON integer out of range")
         return int(token)
 
-    return json.loads(text, object_pairs_hook=_no_dupes,
+    return _no_lone_surrogates(json.loads(text, object_pairs_hook=_no_dupes,
                       parse_constant=_no_constant,
                       parse_float=_bounded_float,
-                      parse_int=_bounded_int)
+                      parse_int=_bounded_int))
 
 
 def _is_prior_report(path: Path) -> bool:

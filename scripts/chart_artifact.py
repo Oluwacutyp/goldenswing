@@ -565,6 +565,29 @@ def _hostile_parse(parser, argv):
                   file=sys.stderr)
         return None, code
 
+def _no_lone_surrogates(value):
+    """Refuse lone-surrogate strings anywhere in a strict
+    JSON value: a "\\ud800" escape parses in Python but
+    crashes every UTF-8 consumer downstream and re-emits
+    as JSON text no strict parser reads the same.  A
+    valid surrogate pair already combined into one code
+    point at parse time and stays accepted."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if type(node) is str:
+            if any(0xD800 <= ord(ch) <= 0xDFFF
+                   for ch in node):
+                raise ValueError(
+                    "lone surrogate in strict JSON")
+        elif type(node) is dict:
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif type(node) is list:
+            stack.extend(node)
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     # allow_abbrev=False: --o/--m dispatched to --out/--m1-dir
     # by prefix, so a truncated/typo'd flag silently chose a
@@ -795,11 +818,11 @@ def main(argv: list[str] | None = None) -> int:
             return _fail(f"sidecar {sc.name} is not a bounded "
                          "regular file")
         try:
-            record = json.loads(sc.read_text(encoding="utf-8-sig"),
+            record = _no_lone_surrogates(json.loads(sc.read_text(encoding="utf-8-sig"),
                                 parse_constant=_reject,
                                 object_pairs_hook=_no_dup,
                                 parse_float=_bounded_float,
-                                parse_int=_bounded_int)
+                                parse_int=_bounded_int))
         except ValueError as exc:
             return _fail(f"sidecar {sc.name} is not strict "
                          f"JSON: {exc}")

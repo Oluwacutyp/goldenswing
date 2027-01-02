@@ -57,6 +57,29 @@ _spec_journal = _ilu_reg.spec_from_file_location(
 _journal = _ilu_reg.module_from_spec(_spec_journal)
 _spec_journal.loader.exec_module(_journal)
 
+def _no_lone_surrogates(value):
+    """Refuse lone-surrogate strings anywhere in a strict
+    JSON value: a "\\ud800" escape parses in Python but
+    crashes every UTF-8 consumer downstream and re-emits
+    as JSON text no strict parser reads the same.  A
+    valid surrogate pair already combined into one code
+    point at parse time and stays accepted."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if type(node) is str:
+            if any(0xD800 <= ord(ch) <= 0xDFFF
+                   for ch in node):
+                raise ValueError(
+                    "lone surrogate in strict JSON")
+        elif type(node) is dict:
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif type(node) is list:
+            stack.extend(node)
+    return value
+
+
 def _stamp_bundle(out_dir, anchor_info=None) -> str | None:
     """Stamp the published bundle files with the registered
     basis: per-outcome row_basis inside run_record.json, a
@@ -134,12 +157,12 @@ def _stamp_bundle(out_dir, anchor_info=None) -> str | None:
         return "bundle bundle.json missing/aliased: " \
             f"{out_dir / 'bundle.json'}"
     try:
-        doc = _json.loads(
+        doc = _no_lone_surrogates(_json.loads(
             path.read_text(encoding="utf-8"),
             object_pairs_hook=_no_dupes,
             parse_constant=_no_constant,
             parse_float=_bounded_float,
-            parse_int=_bounded_int)
+            parse_int=_bounded_int))
         if type(doc) is not dict or not doc:
             return "bundle run_record.json unstamppable: " \
                 "not a non-empty plain dict"
@@ -458,12 +481,12 @@ def _validate_stamped_bundle(out_dir,
         def _load(name):
             _raw_b = _journal.reader_read(_held, name)
             _sandwich_pairs.append((name, _raw_b))
-            return _json.loads(
+            return _no_lone_surrogates(_json.loads(
                 _raw_b.decode("utf-8"),
                 object_pairs_hook=_no_dupes,
                 parse_constant=_no_constant,
                 parse_float=_bounded_float,
-                parse_int=_bounded_int)
+                parse_int=_bounded_int))
 
         try:
             doc = _load("run_record.json")

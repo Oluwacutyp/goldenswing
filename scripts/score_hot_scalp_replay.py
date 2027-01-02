@@ -89,6 +89,29 @@ def _clean_label(v) -> str:
     return cleaned[:64] or "unknown"
 
 
+def _no_lone_surrogates(value):
+    """Refuse lone-surrogate strings anywhere in a strict
+    JSON value: a "\\ud800" escape parses in Python but
+    crashes every UTF-8 consumer downstream and re-emits
+    as JSON text no strict parser reads the same.  A
+    valid surrogate pair already combined into one code
+    point at parse time and stays accepted."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if type(node) is str:
+            if any(0xD800 <= ord(ch) <= 0xDFFF
+                   for ch in node):
+                raise ValueError(
+                    "lone surrogate in strict JSON")
+        elif type(node) is dict:
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif type(node) is list:
+            stack.extend(node)
+    return value
+
+
 def _strict_loads(line: str):
     """JSON with duplicate keys / NaN / 1e999 / huge ints refused:
     json.loads last-wins a respelled duplicate direction and
@@ -112,11 +135,11 @@ def _strict_loads(line: str):
             raise ValueError("integer too large")
         return int(text)
 
-    return json.loads(
+    return _no_lone_surrogates(json.loads(
         line, object_pairs_hook=no_dupes,
         parse_float=bounded_float, parse_int=bounded_int,
         parse_constant=lambda c: (_ for _ in ()).throw(
-            ValueError(f"non-finite constant {c!r}")))
+            ValueError(f"non-finite constant {c!r}"))))
 
 
 def _ts(v):

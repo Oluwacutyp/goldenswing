@@ -437,6 +437,29 @@ def format_notify_message(report: dict | None, out_dir, *, error=None,
     return "\n".join(lines)
 
 
+def _no_lone_surrogates(value):
+    """Refuse lone-surrogate strings anywhere in a strict
+    JSON value: a "\\ud800" escape parses in Python but
+    crashes every UTF-8 consumer downstream and re-emits
+    as JSON text no strict parser reads the same.  A
+    valid surrogate pair already combined into one code
+    point at parse time and stays accepted."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if type(node) is str:
+            if any(0xD800 <= ord(ch) <= 0xDFFF
+                   for ch in node):
+                raise ValueError(
+                    "lone surrogate in strict JSON")
+        elif type(node) is dict:
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif type(node) is list:
+            stack.extend(node)
+    return value
+
+
 def _strict_json_obj(raw: bytes) -> dict:
     """Bot API reply, strict (scripts7a): duplicate keys
     ({"ok": false, "ok": true}) read last-wins as sent, and
@@ -463,11 +486,11 @@ def _strict_json_obj(raw: bytes) -> dict:
             raise ValueError("JSON integer too large")
         return int(token)
 
-    parsed = json.loads(raw.decode("utf-8") or "{}",
+    parsed = _no_lone_surrogates(json.loads(raw.decode("utf-8") or "{}",
                         object_pairs_hook=_no_dup,
                         parse_constant=_reject,
                         parse_float=_bounded,
-                        parse_int=_bounded_int)
+                        parse_int=_bounded_int))
     return parsed if type(parsed) is dict else {}
 
 
@@ -1619,11 +1642,11 @@ def analyze(journal_path: Path, runner, stats: dict,
             return obj
 
         try:
-            records.append(json.loads(
+            records.append(_no_lone_surrogates(json.loads(
                 line, parse_constant=_reject_constant,
                 object_pairs_hook=_no_dup,
                 parse_float=_bounded_float,
-                parse_int=_bounded_int))
+                parse_int=_bounded_int)))
         except ValueError as exc:
             raise ValueError(f"unsound journal line: {exc}") from exc
     _validate_journal(records)
